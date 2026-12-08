@@ -5,7 +5,7 @@ use fret_syntax::{
 };
 
 use super::{bindings::read_binding, *};
-use crate::semantic::index::{child, key, trimmed};
+use crate::semantic::index::{child, enclosing_node, key, trimmed};
 
 #[derive(Default)]
 pub(crate) struct FixSites(BTreeMap<u32, Parse>);
@@ -30,23 +30,7 @@ pub(crate) fn set_edits(issue: &mut Diagnostic, edits: Vec<TextEdit>) {
 }
 
 fn site(root: &SyntaxNode, span: SourceSpan, kind: K) -> Option<SyntaxNode> {
-    if span.len == 0 {
-        return None;
-    }
-    let mut node = root.clone();
-    loop {
-        let next = node.children().find(|node| {
-            let range = bytes(node.range());
-            range.start <= span.start && span.start + span.len <= range.end
-        });
-        match next {
-            Some(next) => node = next,
-            None => break,
-        }
-    }
-    std::iter::successors(Some(&node), |node| node.parent())
-        .find(|node| node.kind() == kind)
-        .cloned()
+    enclosing_node(root, span.into(), |node| node.kind() == kind)
 }
 
 fn property(root: &SyntaxNode, span: SourceSpan, name: &str) -> Option<SyntaxNode> {

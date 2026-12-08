@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "fret_uri": "hud.fret",
+      "fret_offset": 27,
+      "symbol": "hp",
+      "kind": "extern",
+      "rust_path": "hud.rs",
+      "rust_line": 3
+    },
+    {
+      "fret_uri": "hud.fret",
+      "fret_offset": 52,
+      "symbol": "cast",
+      "kind": "action",
+      "rust_path": "hud.rs",
+      "rust_line": 7
+    }
+  ]
+}

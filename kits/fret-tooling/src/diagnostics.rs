@@ -15,6 +15,9 @@ use super::semantic::{
 };
 use crate::{Source, TextEdit};
 
+mod authoring;
+mod quotes;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceDiagnosticCode {
     Syntax(DiagnosticCode),
@@ -26,6 +29,9 @@ pub enum SourceDiagnosticCode {
     UnknownOutput,
     InvalidBinding,
     InvalidDirectiveOwner,
+    InvalidClipPolygon,
+    MissingInoutForwarding,
+    UnknownEnumCase,
     NonStandardAcronym,
     UnusedBinding,
     NonSnakeModuleFilename,
@@ -74,6 +80,9 @@ impl SourceDiagnosticCode {
             Self::UnknownOutput => "descriptor.unknown-output",
             Self::InvalidBinding => "descriptor.invalid-binding",
             Self::InvalidDirectiveOwner => "descriptor.invalid-directive-owner",
+            Self::InvalidClipPolygon => "authoring.invalid-clip-polygon",
+            Self::MissingInoutForwarding => "authoring.missing-inout-forwarding",
+            Self::UnknownEnumCase => "authoring.unknown-enum-case",
             Self::NonStandardAcronym => "non_standard_acronym",
             Self::UnusedBinding => "unused_binding",
             Self::NonSnakeModuleFilename => "non_snake_module_filename",
@@ -99,6 +108,8 @@ pub struct SourceDiagnostic {
     pub related: Vec<Location>,
     pub message: String,
     pub inferred: bool,
+    /// Guidance to display when there is no automatic edit.
+    pub help: Option<String>,
     pub fixes: Vec<QuickFix>,
 }
 
@@ -127,9 +138,19 @@ impl SourceDiagnostic {
             result.fix = Some(fix.title);
             result.edits = fix.edits;
             result.applicability = Some(Applicability::MachineApplicable);
+        } else if let Some(help) = self.help {
+            result.set_help(help);
         }
         result.version = Some(self.revision);
         result
+    }
+
+    fn suggest_edit(&mut self, title: impl Into<String>, edit: TextEdit) {
+        self.fixes.push(QuickFix {
+            title: title.into(),
+            revision: self.revision.clone(),
+            edits: vec![edit],
+        });
     }
 
     fn new(
@@ -147,6 +168,7 @@ impl SourceDiagnostic {
             related: Vec::new(),
             message,
             inferred: false,
+            help: None,
             fixes: Vec::new(),
         }
     }
@@ -240,6 +262,8 @@ pub fn projection_diagnostics(
             .collect();
         if let Some(fix) = syntax_quick_fix(index, syntax) {
             diagnostic.fixes.push(fix);
+        } else if index.parse().revision() == Some("1") {
+            quotes::suggest(index, syntax, &mut diagnostic);
         }
         Some(diagnostic)
     }));
@@ -306,6 +330,11 @@ pub fn projection_diagnostics(
                     );
                     if let Some(fix) = make_fix(index, catalog, scope, &site, candidates) {
                         diagnostic.fixes.push(fix);
+                    } else if site.kind == DescriptorSiteKind::Property {
+                        diagnostic.help = Some(format!(
+                            "Run `fret docs {}` for the accepted properties. Check for an existing assignment before renaming.",
+                            tag.key
+                        ));
                     }
                     diagnostics.push(diagnostic);
                 } else if let Some((code, message)) = site_error(tag, &site) {
@@ -315,6 +344,7 @@ pub fn projection_diagnostics(
             _ => {}
         }
     }
+    authoring::check(projection, documents, catalog, scope, &mut diagnostics);
     diagnostics.sort_by_key(|diagnostic| diagnostic.primary.bytes);
     diagnostics
 }
@@ -492,21 +522,53 @@ fn site_error(
     None
 }
 
-fn one_typo(a: &str, b: &str) -> bool {
-    let (a, b) = if a.len() <= b.len() {
-        (a.as_bytes(), b.as_bytes())
+fn one_typo(left: &str, right: &str) -> bool {
+    let (short, long) = if left.len() <= right.len() {
+        (left.as_bytes(), right.as_bytes())
     } else {
-        (b.as_bytes(), a.as_bytes())
+        (right.as_bytes(), left.as_bytes())
     };
-    if b.len() - a.len() > 1 {
+    if long.len() - short.len() > 1 {
         return false;
     }
-    let prefix = a.iter().zip(b).take_while(|(a, b)| a == b).count();
-    if a.len() == b.len() {
-        prefix < a.len() && a[prefix + 1..] == b[prefix + 1..]
+    let prefix = short
+        .iter()
+        .zip(long)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if short.len() == long.len() {
+        prefix < short.len()
+            && (short[prefix + 1..] == long[prefix + 1..]
+                || prefix + 1 < short.len()
+                    && short[prefix] == long[prefix + 1]
+                    && short[prefix + 1] == long[prefix]
+                    && short[prefix + 2..] == long[prefix + 2..])
     } else {
-        a[prefix..] == b[prefix + 1..]
+        short[prefix..] == long[prefix + 1..]
     }
+}
+
+pub(crate) fn unique_typo<'a>(
+    word: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let candidates: std::collections::BTreeSet<_> = candidates.into_iter().collect();
+    if candidates.contains(word) {
+        return None;
+    }
+    let mut folded = candidates
+        .iter()
+        .copied()
+        .filter(|candidate| word.eq_ignore_ascii_case(candidate));
+    if let Some(candidate) = folded.next() {
+        return folded.next().is_none().then_some(candidate);
+    }
+    let mut typos = candidates
+        .iter()
+        .copied()
+        .filter(|candidate| one_typo(word, candidate));
+    let candidate = typos.next()?;
+    typos.next().is_none().then_some(candidate)
 }
 
 fn make_fix(
@@ -514,17 +576,9 @@ fn make_fix(
     catalog: &DescriptorCatalog,
     scope: &TagScope,
     site: &DescriptorSite,
-    mut candidates: Vec<&str>,
+    candidates: Vec<&str>,
 ) -> Option<QuickFix> {
-    candidates.sort_unstable();
-    candidates.dedup();
-    let mut candidates = candidates
-        .into_iter()
-        .filter(|candidate| one_typo(&site.name, candidate));
-    let replacement = candidates.next()?;
-    if candidates.next().is_some() {
-        return None;
-    }
+    let replacement = unique_typo(&site.name, candidates.iter().copied())?;
     let edit = TextEdit {
         start: site.range.start as usize,
         end: site.range.end as usize,
@@ -567,8 +621,10 @@ fn make_fix(
                 && other.kind == corrected.kind
                 && other.owner == corrected.owner
                 && other.container == corrected.container
-                && canonical_descriptor_property(tag, &other.name)
-                    .is_some_and(|property| property.key == target.key)
+                && canonical_descriptor_property(tag, &other.name).map_or_else(
+                    || unique_typo(&other.name, candidates.iter().copied()) == Some(replacement),
+                    |property| property.key == target.key,
+                )
         }) {
             return None;
         }

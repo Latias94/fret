@@ -1,6 +1,6 @@
 //! Revision-pinned diagnostics and candidate edits for common authoring mistakes.
 
-mod bindings;
+pub(crate) mod bindings;
 pub(crate) mod lint_edits;
 mod visual;
 mod web;

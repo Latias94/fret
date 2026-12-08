@@ -12,12 +12,34 @@ pub(crate) fn child(node: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
     node.children().find(|child| child.kind() == kind)
 }
 
-pub(super) fn direct_tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + '_ {
+pub(crate) fn direct_tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + '_ {
     node.children_with_tokens()
         .filter_map(|element| match element {
             SyntaxElement::Token(token) if !token.kind().is_trivia() => Some(token),
             _ => None,
         })
+}
+
+pub(crate) fn enclosing_node(
+    root: &SyntaxNode,
+    span: ByteSpan,
+    matches: impl Fn(&SyntaxNode) -> bool,
+) -> Option<SyntaxNode> {
+    if span.start >= span.end {
+        return None;
+    }
+    let mut node = root.clone();
+    loop {
+        let next = node.children().find(|child| {
+            let range = bytes(child.range());
+            range.start <= span.start && span.end <= range.end
+        });
+        let Some(child) = next else { break };
+        node = child;
+    }
+    std::iter::successors(Some(&node), |node| node.parent())
+        .find(|node| matches(node))
+        .cloned()
 }
 
 pub fn documentation(node: &SyntaxNode) -> Option<String> {

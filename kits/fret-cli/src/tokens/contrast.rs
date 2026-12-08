@@ -1,4 +1,66 @@
 use fret_render::Color;
+use serde::Serialize;
+
+use super::color::{Oklch, hex};
+
+#[derive(Serialize)]
+pub(super) struct Suggestion {
+    pub(super) lightness: f64,
+    pub(super) replacement: String,
+    pub(super) cr: f64,
+}
+
+pub(super) fn suggest(
+    foreground: Color,
+    background: Color,
+    surface: Option<Color>,
+    min_cr: f64,
+    min_lc: Option<f64>,
+) -> Option<Suggestion> {
+    let original = Oklch::from_color(foreground);
+    let passes = |color| {
+        measure(color, background, surface, min_lc.is_some()).is_some_and(|(cr, lc)| {
+            cr >= min_cr && min_lc.is_none_or(|min| lc.is_some_and(|lc| lc.abs() >= min))
+        })
+    };
+    let best = [0.0, 1.0]
+        .into_iter()
+        .filter_map(|end| toward(original, end, passes))
+        .min_by(|left, right| {
+            (left.lightness - original.lightness)
+                .abs()
+                .total_cmp(&(right.lightness - original.lightness).abs())
+        })?;
+    let (cr, _) = measure(best.projected(), background, surface, false)?;
+    Some(Suggestion {
+        lightness: best.lightness,
+        replacement: hex(best.srgb()),
+        cr,
+    })
+}
+
+pub(super) fn toward(color: Oklch, end: f64, passes: impl Fn(Color) -> bool) -> Option<Oklch> {
+    let start = color.lightness.clamp(0.0, 1.0);
+    let initial = color.tone(start);
+    if passes(initial.projected()) {
+        return Some(initial);
+    }
+    let mut best = color.tone(end);
+    if !passes(best.projected()) {
+        return None;
+    }
+    let mut failing = start;
+    for _ in 0..28 {
+        let lightness = f64::midpoint(failing, best.lightness);
+        let candidate = color.tone(lightness);
+        if passes(candidate.projected()) {
+            best = candidate;
+        } else {
+            failing = lightness;
+        }
+    }
+    Some(best)
+}
 
 pub(super) fn measure(
     foreground: Color,

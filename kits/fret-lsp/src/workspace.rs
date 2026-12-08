@@ -13,7 +13,7 @@ use fret_tooling::{
     ByteSpan, Diagnostic as Issue, Severity, Source, TextEdit,
     catalog::standard_descriptor_catalog,
     diagnostics::DiagnosticTag as IssueTag,
-    semantic::{RenameDocument, RenameError, plan_rename_with_catalog},
+    semantic::{DocumentIndex, RenameDocument, RenameError, plan_rename_with_catalog},
 };
 use serde_json::json;
 use tower_lsp_server::{
@@ -28,7 +28,11 @@ use tower_lsp_server::{
 };
 
 use crate::{
-    files::{BuiltinSources, canonical_path, is_source, lock_path, raw_file_path},
+    bindings::read_index,
+    files::{
+        BuiltinSources, Files, canonical_path, is_rust_source, is_source, lock_path, raw_file_path,
+        read_text,
+    },
     index::Location as SymbolLocation,
     positions::{apply_changes, document_edit, offset, range, span},
     project::{Issue as ProjectIssue, Overlays, Project, locate_file},
@@ -113,9 +117,12 @@ impl Workspace {
     }
 
     pub(crate) fn open(&mut self, document: TextDocumentItem) -> Vec<Publication> {
-        let Some(raw_path) = raw_file_path(&document.uri).filter(|path| is_source(path)) else {
+        let Some(raw_path) =
+            raw_file_path(&document.uri).filter(|path| is_source(path) || is_rust_source(path))
+        else {
             return Vec::new();
         };
+        let fret = is_source(&raw_path);
         let Some((_, path)) = locate_file(&self.folders, &self.builtin_sources, &raw_path, None)
         else {
             return Vec::new();
@@ -141,7 +148,11 @@ impl Workspace {
                 updated: self.generation,
             },
         );
-        self.refresh(BTreeSet::from([path]), false)
+        if fret {
+            self.refresh(BTreeSet::from([path]), false)
+        } else {
+            Vec::new()
+        }
     }
 
     pub(crate) fn change(
@@ -172,6 +183,9 @@ impl Workspace {
         open.desynced = false;
         self.generation += 1;
         open.updated = self.generation;
+        if !is_source(&open.raw_path) {
+            return Vec::new();
+        }
         let path = open.path.clone();
         self.refresh(BTreeSet::from([path]), false)
     }
@@ -180,6 +194,9 @@ impl Workspace {
         let Some(open) = self.open.remove(&uri) else {
             return Vec::new();
         };
+        if !is_source(&open.raw_path) {
+            return Vec::new();
+        }
         self.published.remove(&uri);
         let mut results = vec![Publication {
             uri,
@@ -220,6 +237,9 @@ impl Workspace {
         let mut active = BTreeMap::<PathBuf, Vec<_>>::new();
         let mut results = Vec::new();
         for (uri, document) in &self.open {
+            if !is_source(&document.raw_path) {
+                continue;
+            }
             if let Some(root) = document_root(&self.folders, &self.builtin_sources, document) {
                 active.entry(root).or_default().push((uri, document));
             } else if self.published.remove(uri).is_some() {
@@ -338,6 +358,138 @@ impl Workspace {
         let (project, uri, source) = self.document(&params.text_document.uri)?;
         let byte = offset(source, params.position)?;
         Some((project, uri, source, byte))
+    }
+
+    pub(crate) fn definitions(&self, params: &TextDocumentPositionParams) -> Vec<Location> {
+        if raw_file_path(&params.text_document.uri).is_some_and(|path| is_rust_source(&path)) {
+            return self.rust_definitions(params).unwrap_or_default();
+        }
+        let Some((project, uri, _, byte)) = self.at(params) else {
+            return Vec::new();
+        };
+        let targets = project.index.definitions(&uri, byte);
+        let mut locations: Vec<_> = targets
+            .iter()
+            .cloned()
+            .filter_map(|target| lsp_location(project, target))
+            .collect();
+        if targets.is_empty() {
+            return locations;
+        }
+        let files = &project.files;
+        let root = &files.root;
+        let bindings = read_index(root);
+        if bindings.is_empty() {
+            return locations;
+        }
+        for target in targets {
+            let Some(index) = project.index.semantic(&target.uri) else {
+                continue;
+            };
+            let mut matching = bindings
+                .iter()
+                .filter_map(|binding| {
+                    let symbol = binding.fret_symbol(index)?;
+                    (symbol.span.bytes == target.span).then_some((binding, symbol))
+                })
+                .peekable();
+            if matching.peek().is_none() {
+                continue;
+            }
+            let Some(path) = files.source_path(&target.uri) else {
+                continue;
+            };
+            if self
+                .binding_source(root, &path)
+                .is_none_or(|(_, source)| source.version() != index.revision())
+            {
+                continue;
+            }
+            let generated = matching.filter_map(|(binding, symbol)| {
+                if binding.fret_path(files)? != path {
+                    return None;
+                }
+                let (uri, rust) = self.binding_source(root, &binding.rust_path(root)?)?;
+                let span = binding.rust_span(index, symbol, &rust)?;
+                Some(Location::new(uri, range(&rust, span)?))
+            });
+            for location in generated {
+                if !locations.contains(&location) {
+                    locations.push(location);
+                }
+            }
+        }
+        locations
+    }
+
+    fn rust_definitions(&self, params: &TextDocumentPositionParams) -> Option<Vec<Location>> {
+        let requested = &params.text_document.uri;
+        let raw = raw_file_path(requested)?;
+        let open = self.open.get(requested);
+        let (root, path) = locate_file(
+            &self.folders,
+            &self.builtin_sources,
+            &raw,
+            open.map(|doc| doc.path.as_path()),
+        )?;
+        let bindings = read_index(&root);
+        if bindings.is_empty() {
+            return None;
+        }
+        let (_, rust) = self.binding_source(&root, &path)?;
+        if open.is_some_and(|doc| doc.desynced || doc.source.version() != rust.version()) {
+            return None;
+        }
+        let byte = offset(&rust, params.position)?;
+        let standalone;
+        let files = if let Some(project) = self.projects.get(&root) {
+            &project.files
+        } else {
+            standalone = Files::new(root.clone(), self.builtin_sources.clone());
+            &standalone
+        };
+        let mut locations = Vec::new();
+        let authored = bindings.iter().filter_map(|binding| {
+            if binding.rust_line != params.position.line as usize
+                || binding.rust_path(&root)?.as_path() != path.as_ref()
+            {
+                return None;
+            }
+            let (uri, source) = self.binding_source(&root, &binding.fret_path(files)?)?;
+            let index = DocumentIndex::new(source.uri(), source.text());
+            let symbol = binding.fret_symbol(&index)?;
+            let identifier = binding.rust_span(&index, symbol, &rust)?;
+            if !(identifier.start..identifier.end).contains(&byte) {
+                return None;
+            }
+            Some(Location::new(uri, range(&source, symbol.span.bytes)?))
+        });
+        for location in authored {
+            if !locations.contains(&location) {
+                locations.push(location);
+            }
+        }
+        Some(locations)
+    }
+
+    fn binding_source(&self, root: &Path, path: &Path) -> Option<(Uri, Cow<'_, Source>)> {
+        if !path.starts_with(root) {
+            return None;
+        }
+        if let Some((uri, document)) = self
+            .open
+            .iter()
+            .filter(|(_, doc)| {
+                doc.path == path
+                    && document_root(&self.folders, &self.builtin_sources, doc).is_some()
+            })
+            .max_by_key(|(_, doc)| doc.updated)
+        {
+            return (!document.desynced).then(|| (uri.clone(), Cow::Borrowed(&document.source)));
+        }
+        let uri = Uri::from_file_path(path)?;
+        let source = Source::new(uri.as_str(), read_text(root, path)?);
+        Some((uri, Cow::Owned(source)))
     }
 
     pub(crate) fn code_actions(&mut self, params: CodeActionParams) -> CodeActionResponse {
@@ -709,6 +861,9 @@ fn document_root(
 fn open_overlays<'a>(docs: impl IntoIterator<Item = (&'a Uri, &'a OpenDocument)>) -> Overlays<'a> {
     let mut overlays = Overlays::new();
     for (uri, doc) in docs {
+        if !is_source(&doc.raw_path) {
+            continue;
+        }
         // Versions are scoped to the client URI. Use the most recently synchronized buffer
         // if the editor has more than one URI open for the same file.
         let slot = overlays.entry(doc.path.as_path()).or_insert((uri, doc));
@@ -820,7 +975,9 @@ fn convert_diagnostic(
     } else {
         issue.message.clone()
     };
-    if let Some(fix) = &issue.fix {
+    if let Some(help) = issue.help() {
+        message.push_str(&format!("\nhelp: {help}"));
+    } else if let Some(fix) = &issue.fix {
         message.push_str(&format!("\nFix: {fix}"));
     }
     Diagnostic {

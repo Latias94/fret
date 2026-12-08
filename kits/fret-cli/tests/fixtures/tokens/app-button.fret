@@ -1,0 +1,20 @@
+@fret(1)
+
+import "app-base.fret" as app
+import "brand.fret" as brand
+
+// `brand.fret` is the output of `fret tokens import` or `fret tokens derive`.
+theme brand_button {
+    @tokens {
+        override app::accent.primary: $(brand::accent.primary)
+        override app::text.on-accent: $(brand::text.on-accent)
+    }
+}
+
+export template Main {
+    box @theme(apply: brand_button) {
+        app::Button &button(label: "Continue") {
+            root { width: 160px }
+        }
+    }
+}

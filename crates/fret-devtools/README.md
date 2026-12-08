@@ -61,3 +61,23 @@ recorded blockers and skipped hits in a currently exiting branch. Node IDs use t
 representation as the other models. Axis pairs are horizontal then vertical. A zero scroll
 range can explain why a candidate passed the delta. Ctrl+Wheel can bypass default scrolling
 without a node blocker. Layout bounds are `[x, y, width, height]` in logical layout pixels.
+
+## Code-first workbench
+
+`workbench::mock::AutoMock` mounts a preview with its own store. Use `externs` and
+`actions` to build the mock editor, `dispatch` to route input, and `frame` to publish and
+settle edits. `ChaosBench::seed` captures the fault settings for replay with the same input
+and frame samples. The event tap records input and edit phases as the frame publishes them.
+
+`workbench::inspector::compile_inspector_package` produces the portable overlay and its
+admission manifest. Mount them with `InspectorSession::from_fretb` and register the panel's
+fonts. Route input to the session before the subject, then publish an `InspectorSnapshot`
+with copied geometry after the subject's paint extraction. Composite the returned geometry
+and panel streams after the subject using the inspector's font cache. F12 toggles inspection.
+Call `record_rollback` when a reload rolls back and `clear_rollback` when one succeeds.
+
+For literal scrubbing, build a `LiteralSite` from the latest CST and pass it to
+`LiteralOverrideTable`. Read the preview value during `Live` and apply the single edit returned
+by `commit` in one editor transaction. Process the lock and restore effects at the host's
+pointer grab boundary. Give `preempt_shortcut` the first chance to handle Escape and Undo
+during a drag. `SectionSync` tracks which open sections still need the latest revision.

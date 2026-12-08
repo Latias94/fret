@@ -1,0 +1,27 @@
+{
+  "primitives": {
+    "swatches": {
+      "$type": "color",
+      "brand": {"$value": {"colorSpace": "display-p3", "components": [0.921234567890123456789, 0.28, 0.06], "alpha": 0.8}},
+      "night": {"$value": {"colorSpace": "oklch", "components": [0.734567890123456789, 0.243, 275.51003]}}
+    }
+  },
+  "semantic/day": {
+    "accent": {
+      "$type": "color",
+      "primary": {"$value": "{swatches.brand}", "$extensions": {"studio.tokens": {"originalType": "color"}}}
+    },
+    "day-only": {"$type": "color", "$value": "#ffffff"}
+  },
+  "semantic/night": {
+    "accent": {"$type": "color", "primary": {"$value": "{swatches.night}"}}
+  },
+  "aaa-adjustment": {
+    "accent": {"$type": "color", "primary": {"$value": "#334455"}}
+  },
+  "$themes": [
+    {"id": "day", "name": "Day", "group": "Scheme", "selectedTokenSets": {"primitives": "source", "semantic/day": "enabled", "semantic/night": "disabled"}},
+    {"id": "night", "name": "Night", "group": "Scheme", "$figmaModeId": "1:1", "selectedTokenSets": {"primitives": "source", "semantic/day": "disabled", "semantic/night": "enabled", "aaa-adjustment": "enabled"}}
+  ],
+  "$metadata": {"tokenSetOrder": ["primitives", "semantic/day", "semantic/night", "aaa-adjustment"]}
+}

@@ -3,7 +3,7 @@ use std::{
     fmt::Write,
 };
 
-use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, UiBlueprint, UiValue, parse_blueprint};
+use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, UiBlueprint, UiValue};
 
 use super::json::{self, Number, Value};
 use super::reference::{Reference, ResolvedToken};
@@ -137,12 +137,13 @@ impl TokenMetadata {
     }
 }
 
-pub(super) fn write(
+pub(super) fn write_layer(
+    output: &mut String,
     document: &Document,
     resolved: &BTreeMap<&str, ResolvedToken<'_>>,
     theme: Option<&str>,
-) -> Result<String, Error> {
-    let mut output = String::from("@fret(1)\n\n");
+    palette: Option<&str>,
+) -> Result<(), Error> {
     let mut indent = "";
     if let Some(theme) = theme {
         if theme.trim().is_empty() {
@@ -150,6 +151,9 @@ pub(super) fn write(
         }
         output.push_str("theme ");
         output.push_str(&theme_name(theme));
+        if let Some(palette) = palette {
+            write!(output, " @theme(palette: {palette:?})").ok();
+        }
         output.push_str(" {\n");
         indent = "    ";
     }
@@ -160,14 +164,14 @@ pub(super) fn write(
     };
     for (path, token) in &document.tokens {
         write!(output, "{indent}    ").ok();
-        if let Some(entry) = write_token(&mut output, path, token, &resolved[path.as_str()])? {
+        if let Some(entry) = write_token(output, path, token, &resolved[path.as_str()])? {
             metadata.tokens.insert(encode_path(path), entry);
         }
         output.push('\n');
     }
     if !metadata.groups.is_empty() || !metadata.tokens.is_empty() {
         write!(output, "{indent}    {METADATA}: ").ok();
-        quote(&mut output, &json::to_string(&metadata.to_value()));
+        quote(output, &json::to_string(&metadata.to_value()));
         output.push('\n');
     }
     output.push_str(indent);
@@ -175,8 +179,7 @@ pub(super) fn write(
     if theme.is_some() {
         output.push_str("}\n");
     }
-    parse_blueprint(&output)?;
-    Ok(output)
+    Ok(())
 }
 
 fn write_token(
@@ -259,7 +262,7 @@ pub(super) fn read(
                 .and_then(BlueprintEntry::as_str)
                 .is_some_and(|name| {
                     let name = blueprint.canonical_name(layer.span.file_id, name);
-                    name == theme || name == theme_name(theme)
+                    name == theme || name == theme_name(theme) || display_theme_name(&name) == theme
                 })
         }) {
             found = true;
@@ -543,6 +546,11 @@ fn read_literal(
             };
             (Color, color)
         }
+        PropExpr::Expression(raw) => (
+            Color,
+            value::read_color_expression(raw, path)?
+                .ok_or_else(|| invalid(path, "expected a literal or a bare token reference"))?,
+        ),
         PropExpr::Literal(UiValue::Length(_)) => {
             let value = literal_unit(source, entry, &["px", "rem"])?
                 .ok_or_else(|| invalid(path, "dimension unit must be px or rem"))?;
@@ -704,6 +712,16 @@ fn theme_name(name: &str) -> String {
         write!(encoded, "{byte:02x}").ok();
     }
     encoded
+}
+
+pub(super) fn display_theme_name(name: &str) -> String {
+    let (scope, local) = name.rsplit_once("::").unwrap_or(("", name));
+    let decoded = local.strip_prefix(ESCAPED_THEME).and_then(decode_segment);
+    match decoded.filter(|decoded| theme_name(decoded) == local) {
+        Some(decoded) if scope.is_empty() => decoded,
+        Some(decoded) => format!("{scope}::{decoded}"),
+        None => name.to_owned(),
+    }
 }
 
 fn encode_path(path: &str) -> String {

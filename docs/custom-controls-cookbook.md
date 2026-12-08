@@ -1,150 +1,116 @@
 # Custom controls cookbook
 
-This keyframe timeline paints a draggable keyframe over an authored track. The horizontal wheel
-pans and the vertical wheel zooms about the pointer. A primary-button drag moves the keyframe
-and produces one document edit. The controller lives beside the retained tree and borrows it
-for input, mount updates, and paint.
-[Timeline source](../crates/fret-canvas/tests/custom_control_cookbook.rs)
+| Tier | Use it when | Compiled example |
+| --- | --- | --- |
+| 1. Compose in `.fret` | Registry components already provide the behavior. | [Cookbook CLI check](../kits/fret-cli/tests/skill_sync.rs) |
+| 2. Skin a headless control | A Base primitive provides the interaction, and you own the visual tree. | [Dual-skin input and semantics test](../crates/fret-devtools/tests/cookbook_skins.rs) |
+| 3. Write a Rust controller | The interaction or paint is specific to your domain. | [Keyframe timeline](../crates/fret-canvas/tests/custom_control_cookbook.rs) |
 
-## Mount a track
+## Tier 1. Compose and theme a registry component
 
-Register `CustomTagSpec::new("timeline", &[])` when compiling the blueprint. Seed the host-owned
-`key_time` path in `DataStore`, then pass its `PathId` and current value to the controller. Create
-one controller per tree and enable `MountOptions::track_changes` on the mount.
+Import the registry package and its default palette, then declare brand overrides in the app. The example
+forwards a layout grant to the card, exports a caption part for instance styling, and supplies
+its named content slot. Slot content keeps the caller's lexical theme. [Component boundaries](fret-language-spec.md#32-component-boundaries-and-control-ports)
 
 ```fret
 @fret(1)
-extern key_time: Number
-template Timeline {
-    timeline &track {
-        key: "track"
-        width: 200px
-        height: 100px
-        bg: #202630
+
+import "@fret-ui/app/index.fret" as app
+import "@fret-ui/app/themes/light.fret"
+
+theme brand @theme(palette: "light") {
+    import "@fret-ui/app/themes/light.fret" as app
+    @tokens {
+        override app::accent.primary: #254994
+    }
+}
+
+template BrandCard {
+    forward root: Props<Layout>
+    col ...root {
+        gap: 8px
+        text("Launch settings") export @part(caption)
+        slot content {
+            text("Ready")
+        }
+    }
+}
+
+export template Main {
+    box @theme(apply: brand) {
+        BrandCard {
+            root { width: 240px }
+            style (::part(caption)) { color: $(app::accent.primary) }
+            slot content {
+                app::Button(label: "Launch")
+            }
+        }
     }
 }
 ```
 
-The descriptor grants the track its layout and paint properties. `&track` is lexical and `key: "track"` supplies the public lookup and retained identity. [Component boundaries](fret-language-spec.md#32-component-boundaries-and-control-ports)
+Use `fret check panel.fret --builtin` with the App or Studio registry.
+`fret tokens derive --accent '#254994' --neutral '#64748b'` generates light and dark App palettes.
+`fret tokens import --from shadcn theme.json` converts the light and dark `cssVars` in a
+shadcn/ui or tweakcn export. Use `fret tokens dtcg-to-fret` to import DTCG colors, aliases,
+and modes. Export the theme layers together with `fret tokens fret-to-dtcg --all-modes`.
+Run `fret tokens check panel.fret --builtin --wcag aa` to check foreground and background
+pairs in the assembled theme. Use `--wcag aaa` for the 7:1 text threshold.
+[Button theme using a generated palette](../kits/fret-cli/tests/fixtures/tokens/app-button.fret)
 
-After the initial mount, take its `MountDelta` and attach a `ViewPanner` for each spawned
-`timeline` node. The integration test calls `MountedBlueprint::take_delta` after mounting,
-reloading, and resetting state. Its `receive` helper handles those deltas and the one returned
-by `MountedBlueprint::unmount`. Run the receiver before layout. With `fret-base` or `fret-host`,
-you can also call the receiver from a `flush_with_mount_deltas` callback.
-[Mount lifecycle test](../crates/fret-devtools/tests/custom_control_lifecycle.rs)
+Use `fret icons import ./svg --select arrow-left circle-check -o icons.fret` to import a
+subset of 24×24 stroke icons. Import that module or its named alias and use an icon token
+as the `path` of an `icon`. Use sprites and an atlas for multicolor artwork.
+[Icon package](../registries/README.md)
 
-```rust,ignore
-let tracks = delta.spawned.iter().copied().filter(|&node| mount.tag(node) == Some("timeline"));
-timeline.reconcile(tree, &delta.removed, &delta.sessions_reset, tracks);
-```
+## Tier 2. Skin a Base controller
 
-## Draw and route input
+Run `fret docs base_button` (or `slider`, `combobox`, `dialog`, or `tree_view`) for the
+registered parts, events, and value ports. Author the visual tree with the required
+private `@part` attachments. Style a local class or use `@visual-from(&control, output)`
+for a declared read-only output. Forward a writable port with `param inout` and `<=>?`
+when the caller controls the value. [Headless control contracts](adr/0012-skin-agnostic-controls.md)
 
-Pass the controller as a `PaintOverlay` to `extract_draw_list_with_overlay`, or lend it through
-`HostApp::paint_overlay`. The overlay paints after the node's inline children. Use
-`PaintOverlayContext::bounds` as the pane in pre-transform logical pixels. The overlay inherits
-the node transform, ancestor clips, and group compositing. The example pushes a pane clip to
-contain the keyframe and applies the supplied opacity to its color. Mark paint dirty after
-changing the viewport or updating the displayed document value.
-[Paint contract](contracts.md#contract-3-unified-input-cues-semantics--dock-host-fret-core-fret-a11y-fret-host)
+The [two button skins](../crates/fret-devtools/tests/fixtures/button_skins.fret) use the same
+`base_button` contract. One styles the root. The other nests a custom `@part(trigger)`
+beside a decorative marker. The L1 test mounts both templates with `BaseRuntime` and checks
+button semantics, pointer activation, and Enter activation. If a Base controller cannot
+express the interaction, use the [timeline controller](../crates/fret-canvas/tests/custom_control_cookbook.rs)
+as a starting point.
 
-Dispatch input through `UiTree` first and route its target to the controller. Convert the surface
-point with `UiTree::layout_point` so hit testing uses the same space as `Painter2D`. Use
-`ViewPanner::data_to_screen` for both the drawn center and the keyframe's radius test. Claim
-controller edit capture on a hit and keep the grab offset in timeline units. Core releases the
-capture on pointer-up. The routed target still identifies the owner on that event, even beyond
-the pane, so the controller can commit at the release position. Escape or capture loss cancels.
+## Tier 3. Register a Rust controller
 
-On desktop, route the event and its `InputResponse` to the controller from
-`HostApp::on_actions`. The host calls it after input routing, with access to the active
-`HostedSurface` and the session clipboard.
+The [keyframe timeline](../crates/fret-canvas/tests/custom_control_cookbook.rs) pans with the
+horizontal wheel, zooms around the pointer with the vertical wheel, and drags a keyframe
+through one Undo transaction. The [mount test](../crates/fret-devtools/tests/custom_control_lifecycle.rs)
+reuses that controller with a declarative mount.
 
-Emit path edits with `UiTree::emit_path_edit`. The resulting `UiAction::SetPath` carries the
-same transaction, seat and surface from `Begin` through `Live` and `Commit` or `Cancel`. Drain
-through `DataStore::drain_actions` and handle the extern write in the document. Keep the old
-time on `Begin`, update the preview on `Live`, record a single before-and-after Undo entry on
-`Commit`, and restore the old time on `Cancel`. Publish the accepted time back to the store and
-feed it to the controller for painting.
-[State and edit contracts](contracts.md)
+1. Register `CustomTagSpec::new("timeline", &[])` at compile time. Seed the host's `key_time`
+   path before mount. Attach one `ViewPanner` per spawned track. Enable `MountOptions::track_changes`
+   and consume the initial `MountDelta` before layout. [Runtime contracts](contracts.md)
+2. Paint with `PaintOverlay` through `extract_draw_list_with_overlay` or `HostApp::paint_overlay`.
+   `PaintOverlayContext::bounds` is the pane in pre-transform logical pixels. Clip to it and
+   apply the supplied opacity. Mark paint dirty when the viewport or keyframe changes.
+3. Route input through `UiTree`, then hand the routed target to the controller. Convert the
+   pointer with `UiTree::layout_point`. Use `ViewPanner::data_to_screen` for both paint and
+   hit testing. Capture on a primary-button hit and keep the grab offset in document units.
+4. Call `UiTree::emit_path_edit` with `Begin`, `Live`, then `Commit` or `Cancel` on the same
+   transaction, seat, and surface. The host previews `Live`, records one Undo entry on
+   `Commit`, and restores the baseline on Escape or capture loss. Publish accepted values
+   through the `DataStore`. [Host-settled edits](adr/0011-host-settled-edits.md)
+5. Preserve the view on a compatible keyed reload. Apply `sessions_reset` before rebinding and
+   remove the entries reported in `removed`, including during unmount. For raw tree removals,
+   keep a `RemovalCursor` per subscriber. If its journal lagged, retain only entries whose node
+   IDs still resolve, then resume incremental drains. [Retained lifecycle](adr/0013-retained-lifecycle.md)
 
-## Reload and retire
-
-A color-only reload keeps the public track key, tag and write contract. The resulting property
-delta reuses the same `NodeId`, so attachment keeps the pan, zoom and drag in progress. When a delta
-reports `sessions_reset`, cancel the affected gesture before rebinding and keep the retained view.
-Remove the entries in `removed`, including those reported by `MountedBlueprint::unmount`. The core
-retires capture and closes any path edit it still owns. Explicit controller cancellation also
-works when capture disappears while the node remains live.
-
-Use the removal journal for raw tree removals and other retirements outside the mount callback.
-Call `prune_removals` before routing input or painting after such mutations.
-Keep one `RemovalCursor` per subscriber and store view state in `NodeStateMap<T>`, Fret's
-`SecondaryMap<NodeId, T>` alias. Drain recorded IDs incrementally. When the cursor falls more
-than 4,096 removals behind, `RemovalLagged` advances it to the current tail. Retain only the
-controller's entries whose IDs still resolve in `UiTree`, then resume incremental drains.
-[Lifecycle contract](adr/0013-retained-lifecycle.md)
-
-## Extend the paint path
-
-Use `DrawCmd::CustomMaterial` for shader-backed canvas geometry. The renderer owner registers the
-pipeline and passes its `MaterialId` to the painter. `Painter2D::emit_material` can feed a
-vertex-pulling pipeline with triangle payloads. For an external renderer that needs to draw in
-paint order, emit `DrawCmd::RenderSlot` and handle its ID in `render_screen_with_slots` or
-`render_with_projection_and_slots`. A slot runs in the root pass and receives a physical scissor.
-[Renderer contracts](contracts.md) | [Slot recording example](../crates/fret-host/examples/phantom_hud/gpu.rs)
-
-### Batch animated graph wires
-
-Keep a `StrokeMesh`, `PathBuilder`, and upload byte buffer per canvas layer. Clear and reuse them
-as the wires move. In this example the wire controls and stroke width are in data units. Use
-`ViewPanner::visible_data_rect()` to cull. Pass a finite, positive `zoom × device_scale` so the
-feather width is `1 / scale` in data units, or one physical pixel. The canvas transform maps the
-data-space vertices into surface coordinates. Offscreen dash lengths advance the pattern phase
-without counting toward the dash subdivision limit. If an append reaches that limit,
-`mesh.dash_truncated()` reports it and the mesh retains the dashed prefix in path order.
-
-```rust,ignore
-let viewport = panner.visible_data_rect();
-let scale = panner.zoom() as f32 * device_scale;
-let tolerance = 0.25 / scale;
-mesh.clear();
-for &[start, first, second, end] in &wires {
-    path.clear().move_to(start).cubic_to(first, second, end);
-    mesh.append_path(path.as_path(), stroke, scale, tolerance, Some(viewport));
-}
-upload.clear();
-mesh.append_vertex_bytes(&mut upload);
-let base_index = u32::try_from(upload.len() / 4)?;
-mesh.append_index_bytes(&mut upload);
-mesh.emit_vertex_pulled_material(draw_list, wire_material, base_index, opacity);
-```
-
-Upload the bytes to a grow-only storage buffer in material group 1. Register a `TriangleList`
-pipeline with `PREMULTIPLIED_ALPHA_BLENDING` and `shader_clipped: true`. Read `item.payload[0u].x`
-as the starting word of the indices. Pull `indices[vertex_index]` from that offset and read the
-vertex at `6 * index` in the same buffer. Each vertex has six tightly packed `f32` words for XY
-and premultiplied linear RGBA. Build the position with `fret_vertex`, interpolate the color, and
-multiply it by `fret_clip_coverage` and `fret_material_opacity` before `fret_target_color`. Emit
-one draw inside the pane clip and data transform for each batch sharing that clip and transform.
-For multiple layers, call `mesh.finish_batch()` at each layer boundary without clearing the mesh.
-Upload the combined mesh once, then emit each `StrokeBatch` under its own clip and transform
-using the same `base_index` for the uploaded index stream.
-
-For picking, map the routed pointer through `panner.screen_to_data`, then pass the same cubic
-and tolerance to `hit_test_cubic`. Convert the pick radius from logical pixels by dividing by
-`panner.zoom()`. For transition arrows and labels, use `sample_cubic_at_arc_fraction` for the
-anchor and tangent. The mesh bypasses glyph atlas rasterization and its `MAX_MASK_EXTENT = 1022`
-mask downsampling. `Painter2D::emit_draw_list` remains available for small static and CPU shapes.
-[Vertex-pulling test](../crates/fret-wgpu/tests/support/feathered_wires.rs)
-
-## Run the headless tests
+Use `DrawCmd::CustomMaterial` or `Painter2D::emit_material` for shader-backed geometry. Reuse the
+`StrokeMesh`, `PathBuilder`, and upload buffer for animated wires. Cull with
+`ViewPanner::visible_data_rect()` and pass `zoom × device_scale` for a one-physical-pixel feather.
+Use `DrawCmd::RenderSlot` when the host must draw external content in paint order.
+[Vertex-pulling test](../crates/fret-wgpu/tests/support/feathered_wires.rs) |
+[Slot recording example](../crates/fret-host/examples/phantom_hud/gpu.rs)
 
 ```sh
+cargo test -p fret-devtools --test cookbook_skins --test custom_control_lifecycle
 cargo test -p fret-canvas --test custom_control_cookbook
-cargo test -p fret-devtools --test custom_control_lifecycle mount_
 ```
-
-The Canvas target exercises drawing, hit testing, captured dragging, Undo phases, zoom, pan, and
-4,097 removals. The DevTools integration target reuses the controller with `fret-data` to exercise
-initial mount, hot reload during a live drag, session reset, and unmount.

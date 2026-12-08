@@ -18,12 +18,7 @@ pub(super) fn proposals(analysis: &Analysis<'_>, root: &SyntaxNode, out: &mut Ve
         let Some(Some(tag)) = analysis.tag(&owner, node.range().start as usize) else {
             continue;
         };
-        if bindings(&node).any(|site| {
-            binding_key(&site).is_some_and(|(key, _)| {
-                matches!(key.as_str(), "read-only" | "read_only" | "disabled")
-                    && read_binding(&site).is_some_and(|(_, value)| value.text().trim() == "true")
-            })
-        }) {
+        if read_only(&node) {
             continue;
         }
         for site in bindings(&node) {
@@ -138,7 +133,16 @@ pub(super) fn declaration(index: &DocumentIndex, symbol: &Symbol, kind: K) -> Op
     })
 }
 
-pub(super) fn bindings(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
+pub(crate) fn read_only(node: &SyntaxNode) -> bool {
+    bindings(node).any(|site| {
+        binding_key(&site).is_some_and(|(key, _)| {
+            matches!(key.as_str(), "read-only" | "read_only" | "disabled")
+                && read_binding(&site).is_some_and(|(_, value)| value.text().trim() == "true")
+        })
+    })
+}
+
+pub(crate) fn bindings(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
     node.children().flat_map(|child| match child.kind() {
         K::Actuals => child
             .children()
@@ -149,7 +153,7 @@ pub(super) fn bindings(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + 
     })
 }
 
-pub(super) fn binding_key(site: &SyntaxNode) -> Option<(String, TextRange)> {
+pub(crate) fn binding_key(site: &SyntaxNode) -> Option<(String, TextRange)> {
     if site.kind() == K::Property {
         let key = key(site)?;
         let (text, range) = trimmed(&key);
@@ -160,13 +164,13 @@ pub(super) fn binding_key(site: &SyntaxNode) -> Option<(String, TextRange)> {
     }
 }
 
-pub(super) fn read_binding(site: &SyntaxNode) -> Option<(SyntaxToken, SyntaxNode)> {
+pub(crate) fn read_binding(site: &SyntaxNode) -> Option<(SyntaxToken, SyntaxNode)> {
     let binding = child(site, K::Binding)?;
     let token = tokens(&binding).next()?;
     (token.kind() == K::Colon).then_some((token, binding.children().next()?))
 }
 
-pub(super) fn bare_value(expression: &SyntaxNode) -> Option<SyntaxToken> {
+pub(crate) fn bare_value(expression: &SyntaxNode) -> Option<SyntaxToken> {
     if expression.kind() != K::NameExpr {
         return None;
     }
@@ -176,7 +180,7 @@ pub(super) fn bare_value(expression: &SyntaxNode) -> Option<SyntaxToken> {
     (token.kind() == K::Ident && parts.next().is_none()).then_some(token)
 }
 
-pub(super) fn has_pattern_shadow(node: &SyntaxNode, name: &str) -> bool {
+pub(crate) fn has_pattern_shadow(node: &SyntaxNode, name: &str) -> bool {
     std::iter::successors(node.parent(), |parent| parent.parent()).any(|parent| {
         match parent.kind() {
             K::ForNode => tokens(parent)
@@ -195,7 +199,10 @@ pub(super) fn has_pattern_shadow(node: &SyntaxNode, name: &str) -> bool {
     })
 }
 
-fn writable_port<'a>(tag: &'a TagDescriptor, property: &str) -> Option<&'a PortDescriptor> {
+pub(crate) fn writable_port<'a>(
+    tag: &'a TagDescriptor,
+    property: &str,
+) -> Option<&'a PortDescriptor> {
     let property = canonical_descriptor_property(tag, property)?;
     if !property.modes.contains(&BindingMode::Write) {
         return None;

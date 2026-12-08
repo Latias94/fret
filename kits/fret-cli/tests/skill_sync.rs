@@ -11,6 +11,7 @@ const SKILL: &str = include_str!("../../../skills/fret-authoring/SKILL.md");
 const QUICKREF: &str = include_str!("../../../skills/fret-authoring/references/ebnf-quickref.md");
 const CLI_README: &str = include_str!("../README.md");
 const ROUTING_SNIPPET: &str = include_str!("../../../docs/ai/AGENTS-snippet.md");
+const COOKBOOK: &str = include_str!("../../../docs/custom-controls-cookbook.md");
 
 fn fenced_blocks(markdown: &str, language: &str) -> Vec<String> {
     let mut lines = markdown.lines();
@@ -122,6 +123,19 @@ fn skill_is_under_300_lines_and_cli_examples_preview_cleanly() {
         check(dir.path(), &file);
         let report = preview(dir.path(), &file);
         assert_clean_preview(&report);
+    }
+}
+
+#[test]
+fn cookbook_fret_blocks_compile_with_the_builtin_packages() {
+    assert!(COOKBOOK.lines().count() <= 180);
+    let blocks = fenced_blocks(COOKBOOK, "fret");
+    assert!(!blocks.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    for (index, source) in blocks.into_iter().enumerate() {
+        let file = format!("cookbook_{}.fret", index + 1);
+        fs::write(dir.path().join(&file), source).unwrap();
+        check(dir.path(), &file);
     }
 }
 

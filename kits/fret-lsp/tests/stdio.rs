@@ -134,6 +134,7 @@ fn binary_runs_the_editor_stdio_lifecycle_without_arguments() {
     let init = server.expect(|message| message["id"] == 1);
     assert_eq!(init["result"]["serverInfo"]["name"], "fret-lsp");
     assert_eq!(init["result"]["capabilities"]["positionEncoding"], "utf-16");
+    assert_eq!(init["result"]["capabilities"]["inlayHintProvider"], true);
     server.send(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
     server.send(
         json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {

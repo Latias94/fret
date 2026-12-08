@@ -1,0 +1,7 @@
+@fret(1)
+/* 🦊 */ extern hp: Number = "player.hp"
+action cast() = "hud.cast"
+
+template Hud {
+    text(f"{hp:.0}")
+}

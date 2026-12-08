@@ -17,6 +17,7 @@ use crate::lint::SkinChecks;
 use crate::{ByteSpan, EditError, Source, TextEdit, sha256};
 
 mod craft;
+mod externs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +74,8 @@ pub struct Diagnostic {
     pub span: ByteSpan,
     pub message: String,
     pub fix: Option<String>,
+    #[serde(skip)]
+    help_only: bool,
     pub edits: Vec<TextEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_spans: Vec<RelatedSpan>,
@@ -117,10 +120,11 @@ impl Diagnostic {
         };
         let code = self.code;
         let message = one_line(&self.message);
+        let label = if self.help().is_some() { "help" } else { "fix" };
         let fix = self
             .fix
             .as_deref()
-            .map_or_else(String::new, |fix| format!(" | fix: {}", one_line(fix)));
+            .map_or_else(String::new, |fix| format!(" | {label}: {}", one_line(fix)));
         let uri = self.uri.replace(char::is_control, "");
         format!(
             "{uri}:{}:{} [{code}] {message}{fix}",
@@ -130,6 +134,18 @@ impl Diagnostic {
 
     pub fn render_json(diagnostics: &[Self]) -> serde_json::Result<String> {
         serde_json::to_string_pretty(diagnostics)
+    }
+
+    /// Guidance for authoring decisions that have no mechanical edit.
+    pub fn help(&self) -> Option<&str> {
+        self.fix
+            .as_deref()
+            .filter(|_| self.help_only && self.edits.is_empty())
+    }
+
+    pub(crate) fn set_help(&mut self, help: String) {
+        self.fix = Some(help);
+        self.help_only = true;
     }
 
     /// Content revision for resolving a related span against the corresponding source.
@@ -169,6 +185,7 @@ impl Diagnostic {
             span,
             message,
             fix: None,
+            help_only: false,
             edits: Vec::new(),
             related_spans: Vec::new(),
             related_source_versions: BTreeMap::new(),
@@ -269,7 +286,7 @@ fn adapt(
             error.message.clone(),
             severity,
         );
-        classify(&mut result, "", None, tags);
+        classify(&mut result, None, "", None, tags);
         return vec![result];
     }
     error
@@ -296,12 +313,18 @@ fn adapt_source(
     result.line = diagnostic.line;
     result.column = diagnostic.column;
     result.snippet = Some(diagnostic.snippet.to_string());
-    let subject = std::str::from_utf8(source)
-        .ok()
+    let source = std::str::from_utf8(source).ok();
+    let subject = source
         .and_then(|text| text.get(result.span.start..result.span.end))
         .unwrap_or_default();
-    classify(&mut result, subject, diagnostic.suggestion.as_deref(), tags);
-    if let Ok(source) = std::str::from_utf8(source) {
+    classify(
+        &mut result,
+        source,
+        subject,
+        diagnostic.suggestion.as_deref(),
+        tags,
+    );
+    if let Some(source) = source {
         craft::decorate(
             &mut result,
             source,
@@ -314,6 +337,7 @@ fn adapt_source(
 
 fn classify(
     result: &mut Diagnostic,
+    source: Option<&str>,
     subject: &str,
     suggested: Option<&str>,
     tags: &[CustomTagSpec],
@@ -381,7 +405,7 @@ fn classify(
                 }
                 _ => None,
             });
-        enum_hint(result, subject, values.unwrap_or(&[]));
+        enum_hint(result, source, subject, values.unwrap_or(&[]));
     } else if message.starts_with("unknown element") {
         result.code = "E022_UNKNOWN_TAG";
         result.fix =
@@ -434,35 +458,52 @@ fn disallowed_selector(selector: &str) -> bool {
     selector.contains("::before") || selector.contains("::after")
 }
 
-fn enum_hint(result: &mut Diagnostic, subject: &str, values: &[&str]) {
-    // Offer a machine edit only for an entire literal at the compiler's span.
+fn enum_hint(result: &mut Diagnostic, source: Option<&str>, subject: &str, values: &[&str]) {
+    use crate::semantic::{
+        bytes,
+        index::{direct_tokens, enclosing_node},
+    };
+    use fret_syntax::SyntaxKind as K;
+
     let text = subject.trim();
     let offset = subject.len() - subject.trim_start().len();
     let bare = text
         .strip_prefix('"')
         .and_then(|text| text.strip_suffix('"'))
         .unwrap_or(text);
-    if !bare
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if bare == "bottom-left" && values.contains(&"end") && values.contains(&"baseline") {
+        result.set_help("use `end` or `baseline`, depending on the intended alignment".into());
         return;
     }
-    if bare == "bottom-left" {
-        result.fix = Some("use `end` or `baseline`, depending on the intended alignment".into());
-    }
-    if bare == "no-wrap" && values.contains(&"nowrap") {
-        result.fix = Some("use `nowrap`".into());
-    }
-    if let Some(best) = nearest(bare, values.iter().copied(), 1) {
-        let replacement = if bare == text {
-            best.to_owned()
-        } else {
-            format!("\"{best}\"")
+    result.set_help("Use one of the listed quoted keywords".into());
+    let Some(best) = crate::diagnostics::unique_typo(bare, values.iter().copied()) else {
+        return;
+    };
+    result.set_help(did_you_mean(best));
+    if bare != text
+        && bare
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && let Some(source) = source
+    {
+        let start = result.span.start + offset;
+        let span = ByteSpan {
+            start,
+            end: start + text.len(),
         };
-        mechanical(result, "E012_INVALID_ENUM", offset, text.len(), replacement);
-    } else if result.fix.is_none() {
-        result.fix = nearest(bare, values.iter().copied(), 3).map(did_you_mean);
+        let root = fret_syntax::parse(source).root();
+        if enclosing_node(&root, span, |node| node.kind() == K::LiteralExpr)
+            .and_then(|node| direct_tokens(&node).next())
+            .is_some_and(|token| token.kind() == K::String && bytes(token.range()) == span)
+        {
+            mechanical(
+                result,
+                "E012_INVALID_ENUM",
+                offset,
+                text.len(),
+                format!("\"{best}\""),
+            );
+        }
     }
 }
 
@@ -475,6 +516,7 @@ fn mechanical(
 ) {
     result.code = code;
     result.fix = Some(format!("use `{replacement}`"));
+    result.help_only = false;
     if result.version.is_some() {
         let start = result.span.start + offset;
         result.edits.push(TextEdit {
@@ -584,8 +626,8 @@ pub struct BlueprintChecks<'a> {
 }
 
 impl<'a> BlueprintChecks<'a> {
-    /// Allows the provider's palette catalog for a standalone package module with
-    /// no linked palette of its own. Use the default for entry point validation.
+    /// Checks standalone package modules using the provider's palette catalog
+    /// and allowing implicit host reads. Use the default for entry point validation.
     pub fn with_library_palettes() -> Self {
         Self {
             library_palettes: true,
@@ -687,6 +729,7 @@ fn check_blueprint_diagnostics<'a>(
             .iter()
             .flat_map(|error| adapt(error, uri, tags, Severity::Warning)),
     );
+    diagnostics.extend(externs::undeclared(&compiled, uri, tags, library_palettes));
     let mut warnings = BTreeSet::new();
     diagnostics.retain(|item| {
         item.severity != Severity::Warning

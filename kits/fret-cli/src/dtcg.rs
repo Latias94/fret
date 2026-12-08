@@ -5,16 +5,20 @@
 //! so the blueprint parser sees a literal instead of a binding. Named `dtcg-*`
 //! properties carry group metadata, explicit types, and any original scalar data
 //! that the Fret representation would otherwise lose.
+//! Wide-gamut colors use mountable sRGB literals and retain their original components
+//! and alpha in the round-trip metadata.
 
 mod fret;
 mod group;
 mod json;
+mod modes;
 mod reference;
 mod value;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fret_data::{
+    BlueprintEntry, UiBlueprint,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
     parse_blueprint,
 };
@@ -34,18 +38,54 @@ pub enum Error {
     Invalid { path: String, message: String },
 }
 
-/// Imports DTCG tokens into a base `tokens` block or into the given named theme.
+/// Imports DTCG tokens into a base `@tokens` block and any supplied modes into themes.
 ///
 /// Groups are expanded so every inherited token has a runtime declaration.
 /// Whole-token references remain live aliases. Component references use their
 /// resolved value in Fret and retain their pointer for DTCG export.
+/// A supplied theme selects one mode, or names the layer of a single-mode document.
 pub fn dtcg_to_fret(source: &str, theme: Option<&str>) -> Result<String, Error> {
-    let json = json::from_str(source).map_err(Error::Json)?;
+    let raw = json::from_str(source).map_err(Error::Json)?;
+    let modes::Documents { base, modes } = modes::read(raw)?;
+    let mut output = String::from("@fret(1)\n\n");
+    if let Some(theme) = theme {
+        let selected = if modes.is_empty() {
+            &base
+        } else {
+            modes
+                .get(theme)
+                .ok_or_else(|| invalid("", format!("unknown mode {theme:?}")))?
+        };
+        import_layer(&mut output, selected, Some(theme), None)?;
+    } else {
+        import_layer(&mut output, &base, None, None)?;
+        let mut palettes = BTreeSet::new();
+        for (name, mode) in &modes {
+            let palette = ["light", "dark"].into_iter().find(|palette| {
+                name.eq_ignore_ascii_case(palette)
+                    && (!modes.contains_key(*palette) || name.as_str() == *palette)
+                    && palettes.insert(*palette)
+            });
+            output.push('\n');
+            import_layer(&mut output, mode, Some(name), palette)
+                .map_err(|error| invalid(name, error.to_string()))?;
+        }
+    }
+    parse_blueprint(&output)?;
+    Ok(output)
+}
+
+fn import_layer(
+    output: &mut String,
+    json: &Value,
+    theme: Option<&str>,
+    palette: Option<&str>,
+) -> Result<(), Error> {
     let mut document = Document::default();
-    document.read_group(group::expand(&json)?.as_ref(), "")?;
+    document.read_group(group::expand(json)?.as_ref(), "")?;
     document.validate()?;
-    let resolved = reference::compile(&document, &json)?;
-    fret::write(&document, &resolved, theme)
+    let resolved = reference::compile(&document, json)?;
+    fret::write_layer(output, &document, &resolved, theme, palette)
 }
 
 /// Exports base tokens, optionally overlaid by the named theme, as DTCG JSON.
@@ -63,8 +103,45 @@ pub fn fret_to_dtcg_with_provider(
     root: &AssetUri,
     theme: Option<&str>,
 ) -> Result<String, Error> {
+    export(fret::read(&load(provider, root)?, None, theme)?)
+}
+
+/// Exports base tokens and each named token theme in `$extensions.fret.modes`.
+///
+/// Each mode is a DTCG document with the theme overlaid onto the base declarations.
+/// The base tokens remain available to consumers that read the core DTCG format.
+pub fn fret_to_dtcg_modes_with_provider(
+    provider: &mut dyn AssetProvider,
+    root: &AssetUri,
+) -> Result<String, Error> {
+    let blueprint = load(provider, root)?;
+    let mut modes = Object::new();
+    for theme in blueprint.declarations("theme") {
+        if !theme.children.iter().any(|node| node.tag == "tokens") {
+            continue;
+        }
+        let Some(name) = theme.arg(0).and_then(BlueprintEntry::as_str) else {
+            continue;
+        };
+        let name = blueprint.canonical_name(theme.span.file_id, name);
+        let display_name = fret::display_theme_name(&name);
+        if let std::collections::btree_map::Entry::Vacant(entry) = modes.entry(display_name) {
+            let mode = fret::read(&blueprint, None, Some(&name))?;
+            entry.insert(export_json(mode)?);
+        }
+    }
+    let mut base = if !modes.is_empty() && blueprint.declarations("tokens").next().is_none() {
+        Value::Object(Object::new())
+    } else {
+        export_json(fret::read(&blueprint, None, None)?)?
+    };
+    modes::attach(&mut base, modes)?;
+    Ok(format!("{}\n", json::to_string_pretty(&base)))
+}
+
+fn load(provider: &mut dyn AssetProvider, root: &AssetUri) -> Result<UiBlueprint, Error> {
     match load_blueprint(provider, root)? {
-        LoadOutcome::Ready(blueprint) => export(fret::read(&blueprint, None, theme)?),
+        LoadOutcome::Ready(blueprint) => Ok(blueprint),
         LoadOutcome::Pending { uris, .. } => Err(invalid(
             root.as_str(),
             format!(
@@ -79,12 +156,17 @@ pub fn fret_to_dtcg_with_provider(
 }
 
 fn export(document: Document) -> Result<String, Error> {
+    Ok(format!(
+        "{}\n",
+        json::to_string_pretty(&export_json(document)?)
+    ))
+}
+
+fn export_json(document: Document) -> Result<Value, Error> {
     document.validate()?;
     let json = document.to_json()?;
     reference::compile(&document, &json)?;
-    let mut output = json::to_string_pretty(&json);
-    output.push('\n');
-    Ok(output)
+    Ok(json)
 }
 
 #[derive(Default)]

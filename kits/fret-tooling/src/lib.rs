@@ -24,6 +24,7 @@ mod source;
 pub mod stories;
 pub mod stress;
 pub mod upgrade;
+pub mod workbench;
 
 pub use catalog::{
     load_descriptor_catalog_json, merge_descriptor_catalogs, standard_descriptor_catalog,

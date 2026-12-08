@@ -5,6 +5,8 @@ mod ai;
 mod author;
 mod check;
 mod files;
+mod icons;
+mod init;
 mod l10n;
 mod mcp;
 mod patch;
@@ -41,10 +43,12 @@ const CHECK_USAGE: &str = "Usage: fret check <source.fret|dir> [--root <dir>] \
 [--sandbox [--max-nodes <N>] [--max-backdrop-blurs <M>]]";
 const TOKENS_USAGE: &str =
     "Usage: fret tokens dtcg-to-fret <input> [-o|--output|--out <output>] [--theme <name>]
-       fret tokens fret-to-dtcg <input> [-o|--output|--out <output>] [--theme <name>] \
+       fret tokens fret-to-dtcg <input> [-o|--output|--out <output>] [--theme <name> | --all-modes] \
 [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]
-       fret tokens check <entry.fret> [--apca] [--apca-threshold <Lc>] [--json] \
-[--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
+       fret tokens check <entry.fret> [--wcag <aa|aaa>] [--apca] [--apca-threshold <Lc>] [--json] \
+[--root <dir>] [--package @org/pkg=<dir>]... [--builtin]
+       fret tokens import --from shadcn <theme.json> [-o <theme.fret>]
+       fret tokens derive --accent <color> --neutral <color> [-o <theme.fret>]";
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).flat_map(split_long_flag);
@@ -54,6 +58,8 @@ fn main() -> ExitCode {
         Some("fmt") => author::fmt_run(args),
         Some("docs") => author::docs_run(args),
         Some("add") => add::run(args),
+        Some("init") => init::run(args),
+        Some("icons") => icons::run(args),
         Some("diff") => upgrade::diff_run(args),
         Some("upgrade") => upgrade::run(args),
         Some("context-pack") => ai::context_run(args),
@@ -109,6 +115,8 @@ fn print_help() {
         theme::USAGE,
         patch::USAGE,
         add::USAGE,
+        init::USAGE,
+        icons::USAGE,
         upgrade::DIFF_USAGE,
         upgrade::USAGE,
         ai::CONTEXT_USAGE,
@@ -264,6 +272,8 @@ fn tokens_command(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let command = args.next().ok_or(TOKENS_USAGE)?;
     let exporting = match command.to_str() {
         Some("check") => return tokens::run(args),
+        Some("import") => return tokens::import_run(args),
+        Some("derive") => return tokens::derive_run(args),
         Some("dtcg-to-fret") => false,
         Some("fret-to-dtcg") => true,
         Some("-h" | "--help") => {
@@ -275,6 +285,7 @@ fn tokens_command(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let mut input = None;
     let mut output = None;
     let mut theme = None;
+    let mut all_modes = false;
     let mut sources = Sources::default();
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -288,6 +299,7 @@ fn tokens_command(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
                 "--output",
             )?,
             Some("--theme") => set_once(&mut theme, utf8(next(&mut args, &arg)?)?, "--theme")?,
+            Some("--all-modes") if exporting => all_modes = true,
             Some("--root" | "--package" | "--builtin") if exporting => {
                 source_option(&mut sources, &arg, &mut args)?;
             }
@@ -297,12 +309,19 @@ fn tokens_command(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             _ => set_once(&mut input, PathBuf::from(arg), "input")?,
         }
     }
+    if all_modes && theme.is_some() {
+        return Err("--all-modes and --theme are mutually exclusive".into());
+    }
     let path = input.ok_or(TOKENS_USAGE)?;
     let generation = if exporting {
         let (files, input) = sources.resolve(&path)?;
         let uri = files.project_uri(&input)?;
         let mut provider = files.into_provider()?;
-        dtcg::fret_to_dtcg_with_provider(&mut *provider, &uri, theme.as_deref())
+        if all_modes {
+            dtcg::fret_to_dtcg_modes_with_provider(&mut *provider, &uri)
+        } else {
+            dtcg::fret_to_dtcg_with_provider(&mut *provider, &uri, theme.as_deref())
+        }
     } else {
         dtcg::dtcg_to_fret(&fs::read_to_string(&path)?, theme.as_deref())
     }

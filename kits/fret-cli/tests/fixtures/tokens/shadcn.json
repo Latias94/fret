@@ -1,0 +1,30 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "ocean",
+  "cssVars": {
+    "theme": {"font-sans": "Inter", "radius": "0.625rem"},
+    "light": {
+      "background": "oklch(98.5% 0.012 250deg)",
+      "foreground": "222.2 84% 4.9%",
+      "card": "#fff",
+      "popover": "#f6faff",
+      "primary": "oklch(0.5 0.14 245)",
+      "primary-foreground": "#ffffff",
+      "secondary": "#ebf3ff",
+      "muted-foreground": "hsl(215, 20%, 32%)",
+      "accent": "#d8edff",
+      "border": "#768396",
+      "input": "#697686",
+      "ring": "hsl(210 80% 44% / 75%)",
+      "destructive": "#b91c1c",
+      "chart-1": "unused"
+    },
+    "dark": {
+      "--background": "#101828",
+      "foreground": "210 40% 98%",
+      "primary": "oklch(0.8 0.12 245)",
+      "primary-foreground": "#102030",
+      "ring": "#baf"
+    }
+  }
+}

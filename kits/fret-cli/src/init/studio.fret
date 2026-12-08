@@ -1,0 +1,35 @@
+@fret(1)
+
+import { SplitPanel } from "@fret-ui/studio/components/split_panel.fret"
+import "@fret-ui/studio/themes/dark.fret"
+
+export template Main {
+    state split: Number = 0.6
+
+    SplitPanel(ratio <=> split, min_first: 128, min_second: 128) {
+        root {
+            width: 100vw
+            height: 100vh
+        }
+        slot first {
+            col {
+                padding: 16px
+                height: 100%
+                bg: $(surface.viewport)
+                text("Scene") {
+                    color: $(text.primary)
+                }
+            }
+        }
+        slot second {
+            col {
+                padding: 16px
+                height: 100%
+                bg: $(surface.panel)
+                text("Inspector") {
+                    color: $(text.primary)
+                }
+            }
+        }
+    }
+}

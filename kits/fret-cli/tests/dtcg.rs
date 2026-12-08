@@ -334,6 +334,35 @@ fn a_named_import_round_trips_and_keeps_base_types_under_new_group_defaults() {
 }
 
 #[test]
+fn direct_mode_extensions_preserve_a_dtcg_group_named_modes() {
+    let tokens = json!({
+        "$extensions": {
+            "modes": { "Dark": { "fill": { "$type": "color", "$value": "#182033" } } },
+            "org.example": { "version": 1 }
+        },
+        "fill": { "$type": "color", "$value": "#ffffff" },
+        "ink": { "$type": "color", "$value": "#121212", "$extensions": {
+            "modes": { "Dark": "#f1f5f9" }
+        } },
+        "modes": { "count": { "$type": "number", "$value": 2 } }
+    });
+    let source = import(&tokens, None);
+    let base = export(&source, None);
+    let dark = export(&source, Some("Dark"));
+    assert_eq!(base["fill"]["$value"], "#ffffff");
+    assert_eq!(dark["fill"]["$value"], "#182033");
+    assert_eq!(base["ink"]["$value"], "#121212");
+    assert_eq!(dark["ink"]["$value"], "#f1f5f9");
+    assert_eq!(dark["modes"], tokens["modes"]);
+    assert_eq!(base["modes"], tokens["modes"]);
+    assert_eq!(
+        dark["$extensions"],
+        json!({ "org.example": { "version": 1 } })
+    );
+    assert_eq!(dark["$extensions"], base["$extensions"]);
+}
+
+#[test]
 fn rejects_invalid_dtcg_shapes_values_and_references() {
     let cases = [
         (json!([]), "group object"),
@@ -764,31 +793,72 @@ fn a_red_edit_preserves_unmodified_components_alpha_and_exact_extension_numbers(
 }
 
 #[test]
-fn wide_gamut_and_linear_srgb_project_into_fret_colors() {
+fn wide_gamut_keeps_exact_components_when_projected_to_mountable_colors() {
+    let input = r##"{
+        "p3": { "$type": "color", "$value": {"colorSpace": "display-p3", "components": [1, 0.1234567890123456789, "none"], "hex": "#123456", "alpha": 0.25} },
+        "lch": { "$type": "color", "$value": {"colorSpace": "oklch", "components": [0.7016123456789012345, 0.3225, 328.363]} }
+    }"##;
+    let source = dtcg_to_fret(input, None).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted_source =
+        format!("{source}\ntemplate Main {{ box {{ key: \"sample\"; bg: $(p3) }} }}\n");
+    let mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(&mounted_source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let swatch = tree.find_by_key(mount.root(), "sample").unwrap();
+    assert_eq!(
+        tree.style(swatch).unwrap().background,
+        Color::from_hex("#12345640").unwrap()
+    );
+    let unchanged = fret_to_dtcg(&source, None).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&unchanged).unwrap(),
+        serde_json::from_str::<Value>(input).unwrap()
+    );
+    for number in ["0.7016123456789012345", "0.1234567890123456789"] {
+        assert!(unchanged.contains(number), "{unchanged}");
+    }
+
+    let authored = r#"@fret(1)
+@tokens {
+    p3: display_p3(1, 0.1234567890123456789, 0, 0.25)
+    lch: oklch(0.7016123456789012345, 0.3225, 328.363deg)
+}
+"#;
+    let authored = fret_to_dtcg(authored, None).unwrap();
+    let value: Value = serde_json::from_str(&authored).unwrap();
+    assert_eq!(value["p3"]["$value"]["colorSpace"], "display-p3");
+    assert_eq!(value["p3"]["$value"]["alpha"], 0.25);
+    assert_eq!(value["lch"]["$value"]["colorSpace"], "oklch");
+    assert_eq!(value["lch"]["$value"]["components"][1], 0.3225);
+    let round_trip = fret_to_dtcg(&dtcg_to_fret(&authored, None).unwrap(), None).unwrap();
+    assert_eq!(round_trip, authored);
+}
+
+#[test]
+fn linear_srgb_projection_and_p3_fallback_remain_editable() {
     let tokens = json!({
         "fallback": { "$type": "color", "$value": { "colorSpace": "display-p3", "components": [1, 0, 0], "hex": "#123456", "alpha": 0.25 } },
-        "gamut": { "$type": "color", "$value": { "colorSpace": "display-p3", "components": [1, 0.4, 0.2] } },
         "linear": { "$type": "color", "$value": { "colorSpace": "srgb-linear", "components": [0.25, 0.5, 0.75] } }
     });
     let source = assert_round_trip(&tokens);
     let blueprint = parse_blueprint(&source).unwrap();
     let declarations = &blueprint.declarations("tokens").next().unwrap().children;
-    for (name, rgba) in [
-        ("fallback", [18, 52, 86, 64]),
-        ("gamut", [255, 87, 18, 255]),
-        ("linear", [137, 188, 225, 255]),
-    ] {
-        let [r, g, b, a] = rgba;
-        let token = declarations
-            .iter()
-            .find(|node| node.tag.trim_start_matches('$') == name)
-            .unwrap();
-        assert_eq!(
-            token.arg(0).unwrap().value,
-            PropExpr::Literal(UiValue::Color(Color::from_srgb8(r, g, b, a))),
-            "{source}"
-        );
-    }
+    let linear = declarations
+        .iter()
+        .find(|node| node.tag.trim_start_matches('$') == "linear")
+        .unwrap();
+    assert_eq!(
+        linear.arg(0).unwrap().value,
+        PropExpr::Literal(UiValue::Color(Color::from_srgb8(137, 188, 225, 255))),
+        "{source}"
+    );
     let edited = source.replace("fallback: #12345640", "fallback: #22345640");
     let value = &export(&edited, None)["fallback"]["$value"];
     assert_eq!(value["hex"], "#223456");
