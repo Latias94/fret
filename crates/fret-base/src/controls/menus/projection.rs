@@ -12,11 +12,15 @@ impl Menus {
         control: &ControlState,
     ) {
         let is_entry = self.checkable() || self.kind == ControlKind::MenuItem;
-        let disabled = |tree: &UiTree, node| tree.pseudo_state(node).contains(P::DISABLED);
         let mut root = Projection {
             pseudo: control.projected_state(),
             ..Default::default()
         };
+        let disabled = |tree: &UiTree, node| {
+            tree.pseudo_state(node).contains(P::DISABLED)
+                || tree.semantic_flags(node).contains(F::DISABLED)
+        };
+        let root_disabled = root.pseudo.contains(P::DISABLED) || disabled(tree, control.root);
         if self.popup() {
             root.pseudo.set(P::OPEN, self.open.presented);
         }
@@ -30,7 +34,7 @@ impl Menus {
             root.state = self
                 .checkable()
                 .then_some(if checked { "checked" } else { "unchecked" });
-            if !disabled(tree, control.root) && control.writable() {
+            if !root_disabled && control.writable() {
                 root.semantics.actions = A::ACTIVATE;
             }
             root.semantics.focus_when_disabled = true;
@@ -48,7 +52,7 @@ impl Menus {
                 tree.interaction_root(control.root),
                 SeatId::PRIMARY,
             );
-            if control.writable() && !disabled(tree, control.root) {
+            if control.writable() && !root_disabled {
                 root.semantics.actions = A::ACTIVATE;
             }
             activation(tree, control.root, FocusMode::All, BAR_KEYS);

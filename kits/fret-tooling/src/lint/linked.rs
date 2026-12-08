@@ -44,7 +44,7 @@ const INTERACTIVE_VALUE_CONTROLS: &[&str] = &[
     "text_input",
     "text_area",
 ];
-const MODAL_EXIT_EVENTS: &[&str] = &["dismiss", "open-change"];
+const MODAL_EXIT_EVENTS: &[&str] = &["dismiss", "open-change", "open_change"];
 const VALUE_REQUEST_EVENTS: &[&str] = &[
     "change",
     "value-change",

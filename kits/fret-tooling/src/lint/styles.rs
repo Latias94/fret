@@ -1,12 +1,19 @@
-use fret_core::NodeStyle;
-use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint};
+use fret_core::{NodeStyle, layout::Length};
+use fret_data::{
+    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, ValueKind,
+    schema::{Members, Type, TypeGraph},
+};
+use fret_syntax::{SyntaxKind as K, decode_string_literal};
 
-use crate::compiler_diagnostics::{Palettes, palette_package};
+use crate::{
+    compiler_diagnostics::{Palettes, palette_package},
+    semantic::index::{key, trimmed},
+};
 
 use super::{
     SkinLint,
-    cascade::{Collision, NodeStyles},
-    descendants, literal_bool, text,
+    cascade::{Collision, NodeStyles, StyleIndex},
+    descendants, literal_bool, not_rendered, text,
 };
 
 const SCROLL_PROPS: &[&str] = &["overscroll-behavior", "scroll-axis"];
@@ -306,6 +313,328 @@ impl<'a> SkinLint<'a> {
         item.related_spans = related;
         self.diagnostics.push(item);
     }
+
+    /// W130: `text` / `text_input` combining `text-box-trim` + `clip-children: true` + `height: 100%`
+    /// can clip glyph descenders (`g`, `j`, `p`, `q`, `y`) against the node's own clip box.
+    pub(super) fn descender_self_clip(
+        &mut self,
+        node: &'a BlueprintNode,
+        local: &NodeStyles<'a, '_>,
+    ) {
+        if !matches!(node.tag.as_str(), "text" | "text_input" | "text-input") || not_rendered(node)
+        {
+            return;
+        }
+        let trimmed_metrics = matches!(
+            text(local.definite_property("text-box-trim")),
+            Some("cap-alphabetic" | "cap-baseline")
+        );
+        if !trimmed_metrics || !literal_bool(local.definite_property("clip-children"), true) {
+            return;
+        }
+        let Some(height) = local
+            .definite_property("height")
+            .filter(|entry| is_full_percent_height(&entry.value))
+        else {
+            return;
+        };
+        let mut item = self.warning(
+            height.span,
+            "W130_DESCENDER_SELF_CLIP",
+            format!(
+                "`{}` combines `text-box-trim` with `clip-children: true` and `height: 100%`, which can clip glyph descenders",
+                node.tag
+            ),
+            "replace `height: 100%` with `align-self: \"stretch\"` or remove `clip-children: true` so glyph descenders are not clipped",
+        );
+        if height.span != node.span {
+            item.related_spans.push(self.related(
+                node.span,
+                format!("This `{}` node can clip its own descenders", node.tag),
+            ));
+        }
+        self.warn_once(item);
+    }
+
+    /// W131: Static Taffy flex/scroll layout traps:
+    /// 1. Direct layout child of a vertical `scroll_view` setting percentage `height` (`height: 100%`).
+    /// 2. Flexible child (`flex-grow > 0`, no fixed `width`) with `text-overflow: "ellipsis"` inside
+    ///    a horizontal flex container omitting `min-width`.
+    pub(super) fn taffy_layout_traps(
+        &mut self,
+        node: &'a BlueprintNode,
+        local: &NodeStyles<'a, '_>,
+        index: &StyleIndex<'a>,
+    ) {
+        if not_rendered(node) {
+            return;
+        }
+        if matches!(node.tag.as_str(), "scroll_view" | "scroll-view")
+            && text(local.definite_property("scroll-mode")) != Some("never")
+            && text(local.definite_property("scroll-axis")) != Some("horizontal")
+        {
+            for child in &node.children {
+                if !is_layout_child(child) || not_rendered(child) {
+                    continue;
+                }
+                let child_styles = index.for_node(child);
+                if is_out_of_flow(&child_styles) {
+                    continue;
+                }
+                if let Some(height) = child_styles
+                    .definite_property("height")
+                    .filter(|entry| is_percent_length(&entry.value))
+                {
+                    let mut item = self.warning(
+                        height.span,
+                        "W131_TAFFY_LAYOUT_TRAP",
+                        "direct child of vertical `scroll_view` sets percentage `height`, which can collapse or trap scrolling in Taffy",
+                        "remove percentage `height` (use intrinsic sizing or `min-height: 100%`) so scroll content can grow beyond the viewport",
+                    );
+                    item.related_spans.push(self.related(
+                        node.span,
+                        "This vertical `scroll_view` constrains percentage heights to its viewport",
+                    ));
+                    self.warn_once(item);
+                }
+            }
+        }
+        let horizontal_flex = match text(local.definite_property("flex-direction")) {
+            Some("row" | "row-reverse") => true,
+            Some("column" | "column-reverse") => false,
+            _ => node.tag == "row",
+        };
+        if horizontal_flex {
+            for child in &node.children {
+                if !is_layout_child(child) || not_rendered(child) {
+                    continue;
+                }
+                let child_styles = index.for_node(child);
+                if is_out_of_flow(&child_styles) {
+                    continue;
+                }
+                if text(child_styles.definite_property("text-overflow")) == Some("ellipsis")
+                    && has_positive_flex_grow(&child_styles)
+                    && child_styles.definite_property("width").is_none()
+                    && child_styles.definite_property("min-width").is_none()
+                    && !child_styles.could_style("min-width", |_| true)
+                {
+                    let mut item = self.warning(
+                        child.span,
+                        "W131_TAFFY_LAYOUT_TRAP",
+                        "flexible item with `text-overflow: \"ellipsis\"` inside a horizontal flex container omits `min-width: 0px`",
+                        "add `min-width: 0px` so Taffy can shrink the item below its intrinsic text width and render the ellipsis",
+                    );
+                    item.related_spans.push(self.related(
+                        node.span,
+                        "This horizontal flex container defaults flex items to `min-width: auto`",
+                    ));
+                    self.warn_once(item);
+                }
+            }
+        }
+    }
+
+    /// W132: Style selector attribute equality predicates (`[attr=val]` / `[attr="val"]`) targeting
+    /// a closed domain — either a `@style-facts` enum/union/bool or a standard closed-domain
+    /// runtime `data-*` attribute (`data-side`, `data-align`, `data-edge`, `data-orientation`,
+    /// `data-drop-zone`, boolean `data-*` flags) — must match a valid value (catching typos and
+    /// wrong-case values that would otherwise compile silently and never match at runtime).
+    pub(super) fn enum_selector_variants(&mut self, types: &TypeGraph) {
+        for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
+            let file_id = style.span.file_id;
+            for entry in style.entries.iter().filter(|entry| {
+                entry.name.is_none() || entry.name.as_deref() == Some("@predicates")
+            }) {
+                let Some(fragment) = entry.as_str() else {
+                    continue;
+                };
+                let parse = fret_syntax::parse_selector(fragment);
+                if !parse.is_ok() {
+                    continue;
+                }
+                for attr_node in parse
+                    .root()
+                    .descendants()
+                    .filter(|node| node.kind() == K::Attribute)
+                {
+                    let Some(attr_name) = key(&attr_node).map(|k| trimmed(&k).0.to_owned()) else {
+                        continue;
+                    };
+                    let mut tail = attr_node
+                        .children_with_tokens()
+                        .filter(|item| !item.kind().is_trivia())
+                        .skip_while(|item| item.kind() != K::Eq);
+                    if tail.next().is_none() {
+                        continue;
+                    }
+                    let raw = tail
+                        .take_while(|item| item.kind() != K::RBracket)
+                        .map(|item| item.text().to_owned())
+                        .collect::<String>();
+                    let expected = decode_string_literal(&raw).unwrap_or(raw);
+                    let domain = types
+                        .style_fact_type(file_id, &attr_name)
+                        .and_then(|ty| closed_type_domain(types, ty, &attr_name))
+                        .or_else(|| known_runtime_data_domain(&attr_name));
+                    let Some((type_label, allowed, nullable)) = domain else {
+                        continue;
+                    };
+                    if nullable && expected == "null" {
+                        continue;
+                    }
+                    if allowed.is_empty() || allowed.iter().any(|v| v == &expected) {
+                        continue;
+                    }
+                    let suggestion = allowed
+                        .iter()
+                        .find(|variant| variant.eq_ignore_ascii_case(&expected));
+                    let valid_list = allowed.join(", ");
+                    let fix = match suggestion {
+                        Some(candidate) => format!(
+                            "did you mean `[{attr_name}=\"{candidate}\"]`? Valid values: {valid_list}"
+                        ),
+                        None => format!("use one of the valid values: {valid_list}"),
+                    };
+                    let item = self.warning(
+                        entry.span,
+                        "W132_ENUM_SELECTOR_VARIANT",
+                        format!(
+                            "selector predicate `[{attr_name}={expected}]` does not match any valid value of `{type_label}`"
+                        ),
+                        &fix,
+                    );
+                    self.warn_once(item);
+                }
+            }
+        }
+    }
+}
+
+type ClosedDomain = (String, Vec<String>, bool);
+
+fn known_runtime_data_domain(attr: &str) -> Option<ClosedDomain> {
+    let values: &[&str] = match attr {
+        "data-side" | "data-edge" => &["top", "bottom", "left", "right"],
+        "data-align" => &["start", "center", "end"],
+        "data-orientation" => &["horizontal", "vertical"],
+        "data-drop-zone" => &["inside", "before", "after"],
+        "data-instant" => &["group", "true", "false"],
+        "data-active"
+        | "data-disabled"
+        | "data-open"
+        | "data-selected"
+        | "data-placeholder"
+        | "data-editing"
+        | "data-loading"
+        | "data-readonly"
+        | "data-invalid"
+        | "data-required"
+        | "data-empty"
+        | "data-mixed"
+        | "data-capturing"
+        | "data-transfer-active"
+        | "data-picked"
+        | "data-drop-target"
+        | "data-paused"
+        | "data-dragging"
+        | "data-pinned"
+        | "data-indeterminate"
+        | "data-filled"
+        | "data-urgent"
+        | "data-closable"
+        | "data-dirty"
+        | "data-today"
+        | "data-in-range"
+        | "data-outside"
+        | "data-preview" => &["true", "false"],
+        _ => return None,
+    };
+    Some((
+        attr.to_owned(),
+        values.iter().map(|v| (*v).to_owned()).collect(),
+        false,
+    ))
+}
+
+fn closed_type_domain(
+    types: &TypeGraph,
+    mut ty: fret_data::schema::TypeId,
+    attr_name: &str,
+) -> Option<ClosedDomain> {
+    let mut nullable = false;
+    loop {
+        match types.get_type(ty) {
+            Some(Type::Consensus(inner)) => ty = *inner,
+            Some(Type::Nullable(inner)) => {
+                nullable = true;
+                ty = *inner;
+            }
+            _ => break,
+        }
+    }
+    match types.get_type(ty) {
+        Some(Type::Nominal(_)) => match types.nominal_type(ty) {
+            Some((name, Members::Enum(cases))) => Some((
+                name.to_owned(),
+                cases.iter().map(|(case, _)| case.to_string()).collect(),
+                nullable,
+            )),
+            _ => None,
+        },
+        Some(Type::Union(literals)) => Some((
+            format!("@{attr_name}"),
+            literals.iter().map(|lit| lit.to_string()).collect(),
+            nullable,
+        )),
+        Some(Type::Scalar(_, ValueKind::Bool)) => Some((
+            "Bool".to_owned(),
+            vec!["true".to_owned(), "false".to_owned()],
+            nullable,
+        )),
+        _ => None,
+    }
+}
+
+fn is_layout_child(node: &BlueprintNode) -> bool {
+    !matches!(
+        node.tag.as_str(),
+        "style" | "on" | "if" | "else-if" | "else" | "for" | "slot" | "state" | "param" | "let"
+    )
+}
+
+fn is_out_of_flow(styles: &NodeStyles<'_, '_>) -> bool {
+    matches!(
+        text(styles.definite_property("position")),
+        Some("absolute" | "fixed")
+    )
+}
+
+fn is_percent_length(value: &PropExpr) -> bool {
+    matches!(
+        value,
+        PropExpr::Literal(UiValue::Length(Length::Percent(_)))
+    ) || matches!(value, PropExpr::Literal(UiValue::Str(text)) if text.trim().ends_with('%'))
+}
+
+fn is_full_percent_height(value: &PropExpr) -> bool {
+    matches!(value, PropExpr::Literal(UiValue::Length(Length::Percent(p))) if (*p - 100.0).abs() < f32::EPSILON)
+        || matches!(value, PropExpr::Literal(UiValue::Str(text)) if text.trim() == "100%")
+}
+
+fn has_positive_flex_grow(styles: &NodeStyles<'_, '_>) -> bool {
+    let positive = |entry: Option<&BlueprintEntry>| match entry.map(|entry| &entry.value) {
+        Some(PropExpr::Literal(UiValue::F64(n))) => *n > 0.0,
+        Some(PropExpr::Literal(UiValue::I64(n))) => *n > 0,
+        Some(PropExpr::Literal(UiValue::U64(n))) => *n > 0,
+        Some(PropExpr::Literal(UiValue::Str(text))) => text
+            .split_whitespace()
+            .next()
+            .and_then(|token| token.parse::<f64>().ok())
+            .is_some_and(|n| n > 0.0),
+        _ => false,
+    };
+    positive(styles.definite_property("flex-grow")) || positive(styles.definite_property("flex"))
 }
 
 pub(super) fn style_visible(style: &BlueprintNode, part: &BlueprintNode) -> bool {

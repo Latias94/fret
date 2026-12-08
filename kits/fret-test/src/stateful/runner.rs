@@ -211,26 +211,37 @@ impl Oracle {
             TreeChange { at, insert } => self.outline.change(&mut self.ui, at, insert),
             TreeFocus { at, cancel } => {
                 self.outline
-                    .focus(&mut self.ui, at, cancel, &mut self.observed)
+                    .focus(&mut self.ui, at, cancel, &mut self.observed);
+                self.number.on_programmatic_blur(&self.ui);
             }
-            RenameRow(at) => self.outline.rename(&mut self.ui, at, &mut self.observed),
+            RenameRow(at) => {
+                self.outline.rename(&mut self.ui, at, &mut self.observed);
+                self.number.on_programmatic_blur(&self.ui);
+            }
             ImePreedit => self.outline.preedit(&mut self.ui, &mut self.observed),
             ImeCommit => self.outline.commit(&mut self.ui, &mut self.observed),
             ImeCancel => self.outline.cancel_ime(&mut self.ui, &mut self.observed),
-            Pointer(value) if !self.outline.editing() || value % 4 == 1 => self.pointer(value),
+            Pointer(value) if !self.outline.editing() || value % 4 == 1 => {
+                let was_focused = self.ui.tree.focused() == Some(node(&self.ui, "editor"));
+                self.pointer(value);
+                self.number.on_dispatch_blur(&self.ui, was_focused);
+            }
             Key(value) if !self.outline.editing() => {
                 let _ = self.ui.tree.set_focus_in(self.ui.root(), self.drag_handle);
+                self.number.on_programmatic_blur(&self.ui);
                 let key_code = match value % 3 {
                     0 => KeyCode::Tab,
                     1 => KeyCode::Arrow(fret_core::NavDirection::Down),
                     _ => KeyCode::Space,
                 };
                 let stroke = KeyStroke::logical(key_code, Default::default());
+                let was_focused = self.ui.tree.focused() == Some(node(&self.ui, "editor"));
                 let _ = self.ui.dispatch(InputEvent::KeyDown {
                     stroke: stroke.clone(),
                     repeat: false,
                 });
                 let _ = self.ui.dispatch(InputEvent::KeyUp { stroke });
+                self.number.on_dispatch_blur(&self.ui, was_focused);
             }
             Pointer(_) | Key(_) => {}
             Gamepad(value) => {
@@ -248,8 +259,12 @@ impl Oracle {
                     return;
                 }
                 self.open_overlay(hide_when_detached, autofocus, false);
+                self.number.on_programmatic_blur(&self.ui);
             }
-            OpenMatchedLayer => self.open_overlay(true, false, true),
+            OpenMatchedLayer => {
+                self.open_overlay(true, false, true);
+                self.number.on_programmatic_blur(&self.ui);
+            }
             ResizeAnchor(width) => {
                 if let Some(layer) = &mut self.overlay {
                     layer.resize_anchor(&mut self.ui, width);
@@ -492,6 +507,7 @@ impl Oracle {
             self.number.edit_key(ui).is_none(),
             "storm left a live draft"
         );
+        self.number.on_scrub_cancelled();
         self.observed.gesture_storms += 1;
     }
 
@@ -546,6 +562,7 @@ impl Oracle {
             && self.ui.tree.eligibility(target).is_focus_eligible()
         {
             let _ = self.ui.tree.set_focus_for_seat(root, seat, target);
+            self.number.on_programmatic_blur(&self.ui);
         }
         let direction = match (mode >> 4) % 4 {
             0 => NavDirection::Down,
@@ -553,11 +570,13 @@ impl Oracle {
             2 => NavDirection::Right,
             _ => NavDirection::Left,
         };
+        let was_focused = self.ui.tree.focused() == Some(node(&self.ui, "editor"));
         let _ = self.ui.dispatch(InputEvent::Navigate {
             direction,
             device: ActiveInputDevice::Gamepad,
             seat,
         });
+        self.number.on_dispatch_blur(&self.ui, was_focused);
         let _ = self.ui.dispatch(InputEvent::GamepadAxis {
             seat,
             axis: GamepadAxis::LeftStickY,
@@ -576,6 +595,7 @@ impl Oracle {
             let pre_disconnect: [Option<NodeId>; 4] =
                 all_seats.map(|id| self.ui.tree.focused_for_seat(id));
             self.ui.tree.clear_focus_for_seat(seat);
+            self.number.on_programmatic_blur(&self.ui);
             assert_eq!(
                 self.ui.tree.focused_for_seat(seat),
                 None,
@@ -598,6 +618,10 @@ impl Oracle {
                     seat,
                 });
             }
+        }
+        if seat == SeatId::PRIMARY {
+            self.ui.pump(STORM_STEP).unwrap();
+            self.outline.sync_primary_focus(&self.ui);
         }
         self.observed.seat_storms += 1;
     }
@@ -685,6 +709,7 @@ impl Oracle {
             self.number.edit_key(&self.ui).is_none(),
             "drag_reload_escape left a live draft after cancel"
         );
+        self.number.on_scrub_cancelled();
         assert!(
             self.ui.tree.pointer_capture(pointer).is_none(),
             "drag_reload_escape leaked pointer capture after cancel"
@@ -769,6 +794,7 @@ impl Oracle {
                     );
                     self.observed.accesskit_actions += 1;
                 }
+                self.number.on_programmatic_blur(&self.ui);
             }
             1 => {
                 let target = self
@@ -783,6 +809,7 @@ impl Oracle {
                 {
                     self.observed.accesskit_actions += 1;
                 }
+                self.number.on_programmatic_blur(&self.ui);
             }
             step => {
                 let _ =

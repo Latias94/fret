@@ -222,8 +222,29 @@ impl FretTester {
         template: &str,
         size: (f32, f32),
         tags: &[CustomTagSpec],
+        store: DataStore,
+        options: MountOptions,
+    ) -> Result<Self, TestError> {
+        Self::mount_with_virtual_adapters(
+            blueprint,
+            template,
+            size,
+            tags,
+            store,
+            options,
+            fret_data::patch::VirtualAdapters::default(),
+        )
+    }
+
+    /// Mounts with explicit options and virtual window adapters, attaching `BaseRuntime`.
+    pub fn mount_with_virtual_adapters(
+        blueprint: UiBlueprint,
+        template: &str,
+        size: (f32, f32),
+        tags: &[CustomTagSpec],
         mut store: DataStore,
         mut options: MountOptions,
+        adapters: fret_data::patch::VirtualAdapters,
     ) -> Result<Self, TestError> {
         let viewport = ViewportMetrics::new(size.into());
         let mut tree = UiTree::new();
@@ -235,7 +256,7 @@ impl FretTester {
         options.track_changes = true;
         let mounted = blueprint
             .compile(tags)?
-            .mount(&mut tree, &mut store, template, options)?;
+            .mount_with_virtual_adapters(&mut tree, &mut store, template, options, adapters)?;
         let mut tester = Self::from_parts(tree, store, mounted.root(), viewport);
         tester
             .base

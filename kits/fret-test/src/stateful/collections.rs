@@ -627,6 +627,24 @@ template TreeLine {
         self.editor.is_some()
     }
 
+    pub(super) fn sync_primary_focus(&mut self, ui: &FretTester) {
+        let view = self.view(ui);
+        let key = view.pending_focus_key(SeatId::PRIMARY).or_else(|| {
+            let active = ui
+                .tree
+                .semantic_node(node(ui, "outline"))
+                .and_then(|sem| sem.active_descendant);
+            active
+                .or_else(|| ui.tree.focused())
+                .and_then(|target| view.row_key(target))
+        });
+        if let Some(key) = key
+            && let Some(&id) = self.keys.iter().find(|&&id| row_key(id) == *key)
+        {
+            self.active_key = Some(id);
+        }
+    }
+
     fn publish(&self, ui: &mut FretTester, disabled: Option<u32>) {
         ui.base
             .set_tree_view_rows(

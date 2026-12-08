@@ -44,6 +44,8 @@ pub(super) fn check_controls<'a>(
             lint.template_dismiss(control, definition);
         }
         let local = index.for_node(control);
+        lint.descender_self_clip(control, &local);
+        lint.taffy_layout_traps(control, &local, index);
         for collision in local.collisions() {
             lint.state_override(collision);
         }

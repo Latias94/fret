@@ -569,7 +569,24 @@ impl UiTree {
             .filter(|opener| opener_allowed(self, opener));
         let panel = portal
             .as_ref()
-            .and_then(|portal| portal.modal_extent(layer));
+            .and_then(|portal| portal.modal_extent(layer))
+            .or_else(|| {
+                (layer.kind == LayerKind::Modal).then(|| {
+                    successors(layer.parent_layer, |&parent| {
+                        self.layers
+                            .layer(parent)
+                            .and_then(|layer| layer.parent_layer)
+                    })
+                    .find_map(|parent| {
+                        self.portal_modal_panel(parent).or_else(|| {
+                            self.layers
+                                .portals
+                                .get(&parent)
+                                .and_then(|portal| portal.modal_extent(layer))
+                        })
+                    })
+                })?
+            });
         if reopening {
             self.close_exiting_layer_for_reopen(id);
         } else {
@@ -1176,6 +1193,28 @@ impl UiTree {
     pub(crate) fn close_layers_in(&mut self, root: NodeId, exiting: Option<NodeId>) {
         let inside = |tree: &Self, id| authored_within(tree, id, root);
         let mut recoveries = self.close_layers_where(exiting, LayerClose::Cancel, inside);
+        let mut detach_openers = SmallVec::<[NodeId; 2]>::new();
+        for entry in &mut self.layers.open {
+            if !Self::layer_survives_opener_removal(entry.layer) {
+                continue;
+            }
+            if entry
+                .layer
+                .anchor
+                .is_some_and(|node| authored_within_links(&self.links, node, root))
+            {
+                entry.layer.anchor = None;
+            }
+            detach_openers.push(entry.layer.root);
+        }
+        for layer_root in detach_openers {
+            if self
+                .stored_layer_opener(layer_root)
+                .is_some_and(|opener| inside(self, opener.node))
+            {
+                self.scope_tree.clear_presentation_opener(layer_root);
+            }
+        }
         if let Some(entry) = exiting.and_then(|root| self.layers.open_layer(root)) {
             let surface = entry.surface;
             let blocking = self.layer_is_blocking(surface, root, true);
@@ -1748,6 +1787,19 @@ impl UiTree {
         self.layers_to_close(None, |_, id| id == root)
     }
 
+    fn layer_survives_opener_removal(layer: Layer) -> bool {
+        layer.kind == LayerKind::Modal
+            && !layer.hide_when_detached
+            && matches!(
+                layer.placement_target,
+                Some(
+                    PlacementTarget::ViewportCenter
+                        | PlacementTarget::ViewportTop(_)
+                        | PlacementTarget::Point(_)
+                )
+            )
+    }
+
     fn layers_to_close(
         &self,
         keep: Option<NodeId>,
@@ -1757,15 +1809,22 @@ impl UiTree {
         loop {
             let count = closing.len();
             for entry in &self.layers.open {
+                let opener_bound = !Self::layer_survives_opener_removal(entry.layer);
                 if keep != Some(entry.layer.root)
                     && !closing.contains(&entry.layer.root)
                     && [
                         Some(entry.layer.root),
                         self.layer_mount(entry.layer.root),
-                        entry.layer.anchor,
-                        entry.layer.placement_anchor(),
-                        self.stored_layer_opener(entry.layer.root)
-                            .map(|opener| opener.node),
+                        opener_bound.then_some(entry.layer.anchor).flatten(),
+                        opener_bound
+                            .then(|| entry.layer.placement_anchor())
+                            .flatten(),
+                        opener_bound
+                            .then(|| {
+                                self.stored_layer_opener(entry.layer.root)
+                                    .map(|opener| opener.node)
+                            })
+                            .flatten(),
                         self.scope_layer_parent(entry.layer.root),
                         self.portal_parent(entry.layer.root),
                         Some(entry.surface),
@@ -1813,12 +1872,17 @@ impl UiTree {
             }
             pending.extend(self.layers.open.iter().filter_map(|entry| {
                 let layer = entry.layer;
+                let opener_bound = !Self::layer_survives_opener_removal(layer);
                 ([
-                    layer.anchor,
-                    layer.placement_anchor(),
+                    opener_bound.then_some(layer.anchor).flatten(),
+                    opener_bound.then(|| layer.placement_anchor()).flatten(),
                     self.scope_layer_parent(layer.root),
-                    self.stored_layer_opener(entry.layer.root)
-                        .map(|opener| opener.node),
+                    opener_bound
+                        .then(|| {
+                            self.stored_layer_opener(entry.layer.root)
+                                .map(|opener| opener.node)
+                        })
+                        .flatten(),
                 ]
                 .into_iter()
                 .flatten()
@@ -1828,6 +1892,27 @@ impl UiTree {
             }));
             if pending.is_empty() {
                 break;
+            }
+        }
+        // Detach retired openers/anchors from surviving unanchored modals so no dangling IDs remain.
+        let mut detach_openers = SmallVec::<[NodeId; 2]>::new();
+        for entry in &mut self.layers.open {
+            if reset.contains(&entry.layer.root)
+                || !Self::layer_survives_opener_removal(entry.layer)
+            {
+                continue;
+            }
+            if entry.layer.anchor.is_some_and(|node| reset.contains(&node)) {
+                entry.layer.anchor = None;
+            }
+            detach_openers.push(entry.layer.root);
+        }
+        for root in detach_openers {
+            if self
+                .stored_layer_opener(root)
+                .is_some_and(|opener| reset.contains(&opener.node))
+            {
+                self.scope_tree.clear_presentation_opener(root);
             }
         }
         let focused: SmallVec<[_; 1]> = self
@@ -1888,4 +1973,12 @@ impl UiTree {
 
 fn authored_within(tree: &UiTree, id: NodeId, root: NodeId) -> bool {
     successors(Some(id), |&node| tree.parent(node)).any(|node| node == root)
+}
+
+fn authored_within_links(
+    links: &slotmap::SlotMap<NodeId, crate::tree::NodeLinks>,
+    id: NodeId,
+    root: NodeId,
+) -> bool {
+    successors(Some(id), |&node| links.get(node).and_then(|l| l.parent)).any(|node| node == root)
 }

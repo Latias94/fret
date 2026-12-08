@@ -366,6 +366,15 @@ impl ScopeTree {
         }
     }
 
+    pub(super) fn clear_presentation_opener(&mut self, root: NodeId) {
+        if let Some(mut scope) = self.presentation(root)
+            && scope.logical_opener.is_some()
+        {
+            scope.logical_opener = None;
+            self.update(scope);
+        }
+    }
+
     pub(super) fn park_presentation(&mut self, root: NodeId) {
         if let Some(mut scope) = self.presentation(root) {
             scope.logical_parent = None;
