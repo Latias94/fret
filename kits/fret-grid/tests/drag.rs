@@ -1008,3 +1008,89 @@ fn drag_of_selected_item_moves_the_ordered_selection_once() {
     assert_eq!(keys(&grid), ["two", "four", "five", "one:", "three"]);
     assert!(!grid.apply_drop(&tree, &action, None).unwrap());
 }
+
+#[test]
+fn grid_spring_hover_fires_once_and_retracts_its_deadline_on_leave() {
+    use fret_core::{SpringLoad, WakeDemand, WakeReason};
+    use std::time::Duration;
+
+    let category = GridCategory {
+        key: "band".into(),
+        label: "Band".into(),
+    };
+    let mut grid = responsive(&[]);
+    grid.set_sections(vec![GridSection {
+        category: Some(category),
+        items: ["source", "folder"].map(item).into(),
+    }])
+    .unwrap();
+    let folder = GridSlot::Item("folder".into());
+    let band = GridSlot::Header("band".into());
+    for target in [&folder, &band] {
+        assert!(grid.set_spring_load(
+            target.clone(),
+            Some(SpringLoad {
+                dwell: Duration::from_millis(25)
+            })
+        ));
+    }
+    let (mut tree, root) = surface(&mut grid);
+    let wake = |tree: &UiTree| {
+        tree.surface_wake_snapshot(root, tree.frame_monotonic_ns())
+            .unwrap()
+            .sources
+            .into_iter()
+            .find(|source| source.reason == WakeReason::SpringLoad)
+            .map(|source| source.demand)
+    };
+    let tick = |tree: &mut UiTree, ms: u64| {
+        tree.sample_frame_time(ms * 1_000_000);
+        let _ = tree.tick_animations(0.0);
+    };
+    let hover = |tree: &mut UiTree, point| {
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Move([0.0; 2]).at(POINTER, point),
+            Default::default(),
+        );
+    };
+    let folder_point = [60.0, 15.0];
+    let band_point = [60.0, 5.0];
+    tick(&mut tree, 100);
+    hover(&mut tree, folder_point);
+    assert_eq!(wake(&tree), None);
+    start_drag(&mut tree, root, [5.0, 15.0]);
+    let drag = tree.drag_session().unwrap().identity();
+    hover(&mut tree, folder_point);
+    assert_eq!(
+        wake(&tree),
+        Some(WakeDemand::OneShotDeadline {
+            deadline_ns: 125_000_000
+        })
+    );
+    tick(&mut tree, 124);
+    assert!(grid.take_spring_load(&mut tree).is_none());
+    tick(&mut tree, 125);
+    let (slot, event) = grid.take_spring_load(&mut tree).unwrap();
+    assert_eq!(slot, folder);
+    assert_eq!(event.drag_id, drag);
+    assert_eq!(event.target.node, grid.node(&slot).unwrap());
+    assert_eq!(wake(&tree), None);
+    hover(&mut tree, folder_point);
+    tick(&mut tree, 150);
+    assert!(grid.take_spring_load(&mut tree).is_none());
+    hover(&mut tree, band_point);
+    assert_eq!(
+        wake(&tree),
+        Some(WakeDemand::OneShotDeadline {
+            deadline_ns: 175_000_000
+        })
+    );
+    hover(&mut tree, [60.0, 50.0]);
+    assert_eq!(wake(&tree), None);
+    tick(&mut tree, 200);
+    assert!(grid.take_spring_load(&mut tree).is_none());
+    hover(&mut tree, band_point);
+    tick(&mut tree, 225);
+    assert_eq!(grid.take_spring_load(&mut tree).unwrap().0, band);
+}

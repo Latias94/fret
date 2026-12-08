@@ -3,6 +3,7 @@
 
 mod axis;
 mod interaction;
+mod marquee;
 mod mount;
 mod selection;
 
@@ -155,6 +156,7 @@ pub struct Grid {
     locations: HashMap<RowKey, ItemLocation>,
     item_generation: u64,
     selection: GridSelection,
+    marquee_drag: Option<marquee::MarqueeDrag>,
     typeahead: Typeahead,
     content_revision: u64,
     options: GridOptions,
@@ -215,6 +217,7 @@ impl Grid {
             locations: HashMap::new(),
             item_generation: 0,
             selection: GridSelection::default(),
+            marquee_drag: None,
             typeahead: Typeahead::default(),
             content_revision: 0,
             options: GridOptions::default(),
