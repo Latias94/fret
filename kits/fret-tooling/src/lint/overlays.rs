@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use fret_core::{FocusMode, NodeStyle, layout::Length};
 use fret_data::{
-    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiValue, patch::CustomTagSpec,
+    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, patch::CustomTagSpec,
 };
 use fret_syntax::{
     SyntaxKind as K,
@@ -12,7 +12,7 @@ use fret_syntax::{
 use crate::semantic::index::{child, trimmed};
 
 use super::{
-    SkinLint, descendants, literal_bool, not_rendered, parts::scoped_descendants,
+    SkinLint, descendants, emit_action, literal_bool, not_rendered, parts::scoped_descendants,
     styles::style_prop, template_call, text,
 };
 
@@ -216,8 +216,9 @@ impl<'a> SkinLint<'a> {
                     {
                         continue;
                     }
-                    let direct_emission =
-                        |emit: &&BlueprintNode| same_emission(click, emit, control, close, content);
+                    let direct_emission = |emit: &&BlueprintNode| {
+                        same_emission(self.blueprint, click, emit, control, close, content)
+                    };
                     if let Some(dismiss) =
                         unconditional_emits(content, "dismiss").find(direct_emission)
                     {
@@ -321,29 +322,30 @@ fn unconditional_emits<'a>(
 }
 
 fn same_emission(
+    blueprint: &UiBlueprint,
     left: &BlueprintNode,
     right: &BlueprintNode,
     control: &BlueprintNode,
     close: &BlueprintNode,
     content: &BlueprintNode,
 ) -> bool {
-    // Linked action aliases lower to their ActionId. Self events can be compared
+    // Linked action aliases resolve to their ActionId. Self events can be compared
     // only when both handlers belong to the same authored template instance.
-    let same_action = match (
-        left.arg(0).map(|arg| &arg.value),
-        right.arg(0).map(|arg| &arg.value),
-    ) {
-        (Some(PropExpr::Literal(UiValue::Str(a))), Some(PropExpr::Literal(UiValue::Str(b)))) => {
-            a == b
-        }
-        (Some(PropExpr::Expression(a)), Some(PropExpr::Expression(b))) => {
-            a == b
-                && a.starts_with("self::")
-                && [close, content]
-                    .into_iter()
-                    .all(|part| descendants(&control.children).any(|node| node.span == part.span))
-        }
-        _ => false,
+    let same_action = match (emit_action(blueprint, left), emit_action(blueprint, right)) {
+        (Some(a), Some(b)) => a == b,
+        _ => match (
+            left.arg(0).map(|arg| &arg.value),
+            right.arg(0).map(|arg| &arg.value),
+        ) {
+            (Some(PropExpr::Expression(a)), Some(PropExpr::Expression(b))) => {
+                a == b
+                    && a.starts_with("self::")
+                    && [close, content].into_iter().all(|part| {
+                        descendants(&control.children).any(|node| node.span == part.span)
+                    })
+            }
+            _ => false,
+        },
     };
     same_action
         && match (left.prop("arg"), right.prop("arg")) {

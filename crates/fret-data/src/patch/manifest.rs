@@ -6,7 +6,7 @@ use super::expand::is_rest_marker;
 use super::{CompiledModule, Template, is_flow};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, ManifestEntry, Parsed,
-    PropExpr, SourceSpan as Span, UiBlueprint, invalid, parameter_name, path_head, use_argument,
+    PropExpr, SourceSpan as Span, UiBlueprint, invalid, parameter_name, use_argument,
 };
 use crate::expr::{CompiledExpr as Expr, PathAccess};
 use crate::motion::{MarkerDependency, marker_dependencies};
@@ -45,6 +45,7 @@ enum SiteEntry {
     SetTarget(PathSite),
     Write(ManifestEntry),
     Extern(ManifestEntry),
+    InputSeat(ManifestEntry),
     Action(ManifestEntry),
     ActionResult(actions::Value),
     Asset(ManifestEntry),
@@ -231,6 +232,10 @@ impl ManifestBody {
             && let Some(role) = entry.as_str()
         {
             self.input_roles.push(site(role, entry.span));
+            self.sites.push(SiteEntry::InputSeat(site(
+                &format!("$input.{role}.device"),
+                entry.span,
+            )));
         }
     }
 
@@ -264,7 +269,10 @@ impl ManifestBody {
 
     fn index_rest_nodes(&mut self, nodes: &[Node]) {
         for node in nodes {
-            if matches!(node.tag.as_str(), "if" | "else-if" | "else") {
+            if matches!(
+                node.tag.as_str(),
+                "if" | "else-if" | "else" | "match" | "match-arm"
+            ) {
                 self.index_rest_nodes(&node.children);
             } else if node.entries.iter().any(is_rest_marker) {
                 // This address identifies a node only during the manifest's compilation.
@@ -347,15 +355,7 @@ impl ManifestBody {
                 channel: access.channel,
                 ..site(canonical.as_ref(), span)
             },
-            scope: self.action_scopes.capture(
-                locals
-                    .iter()
-                    .rev()
-                    .find(|local| name == **local)
-                    .copied()
-                    .unwrap_or_else(|| path_head(name)),
-                locals,
-            ),
+            scope: self.action_scopes.capture(name, locals),
         })
     }
 

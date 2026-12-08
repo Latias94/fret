@@ -350,6 +350,14 @@ fn descriptor_target(id: &str, tag: &TagDescriptor) -> Target {
             PayloadDescriptor::Value { kind, nullable, .. } => {
                 format!("{kind}{}", if *nullable { "?" } else { "" })
             }
+            PayloadDescriptor::Fields { fields } => fields
+                .iter()
+                .map(|field| {
+                    let nullable = if field.nullable { "?" } else { "" };
+                    format!("{}: {}{nullable}", field.name, field.kind)
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
         };
         rows.push((2, format!("event {}({payload})", event.key)));
     }

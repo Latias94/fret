@@ -2,10 +2,94 @@
 
 mod support;
 
-use fret_tooling::registry_lock::FRET_LOCK_FILE;
+use fret_tooling::{
+    DocumentIndex, Severity,
+    catalog::{TagScope, standard_descriptor_catalog},
+    registry_lock::FRET_LOCK_FILE,
+    source_diagnostics,
+};
 use serde_json::{Value, json};
 use std::fs;
 use support::{Session, at, position, uri};
+
+#[tokio::test]
+async fn naming_warnings_match_the_source_api_even_when_loading_or_parsing_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = uri(&directory.path().join("MyModule.fret"));
+    let mut lsp = Session::new(directory.path()).await;
+    let source = "@fret(1)\nexport enum Direction { Self, Other }\naction choose(Direction)\ntemplate UIButton { let value = 0; box }\n";
+    let missing = source.replacen("@fret(1)\n", "@fret(1)\nimport \"missing.fret\"\n", 1);
+    let invalid = source.replace("box }", "box { disabled: #true } }");
+    let catalog = standard_descriptor_catalog();
+    for (version, text, error, codes) in [
+        (
+            1,
+            source,
+            false,
+            &[
+                "non_snake_module_filename",
+                "rust_keyword_collision",
+                "non_standard_acronym",
+                "unused_binding",
+            ][..],
+        ),
+        (
+            2,
+            missing.as_str(),
+            true,
+            &[
+                "non_snake_module_filename",
+                "rust_keyword_collision",
+                "non_standard_acronym",
+                "unused_binding",
+            ][..],
+        ),
+        (
+            3,
+            invalid.as_str(),
+            true,
+            &["non_snake_module_filename"][..],
+        ),
+    ] {
+        if version == 1 {
+            lsp.open(&file, version, text).await;
+        } else {
+            lsp.change(&file, version, json!([{"text": text}])).await;
+        }
+        let actual = lsp.diagnostics(&file, Some(version)).await;
+        assert_eq!(
+            actual.iter().any(|item| item["severity"] == 1),
+            error,
+            "{actual:?}"
+        );
+        let actual: Vec<_> = actual.iter().filter(|item| item["severity"] == 2).collect();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|item| item["code"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            codes
+        );
+        let index = DocumentIndex::new(file.as_str(), text);
+        let expected = source_diagnostics(&index, &catalog, &TagScope::default());
+        let expected: Vec<_> = expected
+            .iter()
+            .filter(|item| item.severity == Severity::Warning)
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+        for (published, local) in actual.into_iter().zip(expected) {
+            assert_eq!(published["code"], local.code.as_str());
+            assert_eq!(published["message"], local.message);
+            assert_eq!(
+                published["range"],
+                json!({
+                    "start": position(text, local.primary.bytes.start),
+                    "end": position(text, local.primary.bytes.end),
+                })
+            );
+        }
+    }
+}
 
 #[tokio::test]
 async fn unsaved_import_revalidates_every_open_dependent() {
@@ -1064,11 +1148,16 @@ async fn canonical_story_resolves_to_its_exact_builtin_source() {
         "StoryDraft { box; }",
         "StoryDraft { box { disabled: #true }; }",
     );
+    let assert_invalid_color = |diagnostics: Vec<Value>| {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| { item["severity"] == 1 && item["code"] == "syntax.invalid-color" }),
+            "{diagnostics:?}"
+        );
+    };
     lsp.change(&target, 3, json!([{"text": invalid}])).await;
-    assert_eq!(
-        lsp.diagnostics(&entry, Some(1)).await[0]["code"],
-        "syntax.invalid-color"
-    );
+    assert_invalid_color(lsp.diagnostics(&entry, Some(1)).await);
     lsp.notify(
         "textDocument/didClose",
         json!({"textDocument": {"uri": target}}),
@@ -1096,10 +1185,7 @@ async fn canonical_story_resolves_to_its_exact_builtin_source() {
     assert_eq!(fs::read_to_string(path).unwrap(), opened);
 
     lsp.open(&target, 1, &invalid).await;
-    assert_eq!(
-        lsp.diagnostics(&entry, Some(1)).await[0]["code"],
-        "syntax.invalid-color"
-    );
+    assert_invalid_color(lsp.diagnostics(&entry, Some(1)).await);
     let disk = root.path().join("vendor/ui/app/pin_input.fret");
     fs::create_dir_all(disk.parent().unwrap()).unwrap();
     fs::write(&disk, "@fret(1)\nexport template Story { box; }\n").unwrap();

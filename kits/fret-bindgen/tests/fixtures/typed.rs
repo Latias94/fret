@@ -196,7 +196,7 @@ fn fret_decode_9(value: &::fret_data::UiValue) -> ::core::option::Option<::core:
 }
 
 #[allow(dead_code)]
-pub const ENGINE_SCHEMA_DIGEST: &str = "f5659cd54bf0cacfe81d33b53b9c6f4f54386d016c0214799c159b87698c8d80";
+pub const ENGINE_SCHEMA_DIGEST: &str = "00a1f7de63e6f8b8ed1bbdf06b6d16c6138c19ac71a57a7d50b87c1e54b5840f";
 
 
 #[allow(dead_code)]
@@ -389,6 +389,7 @@ impl Action {
         let payload = match &envelope.payload {
             ::fret_data::ActionWirePayload::NoPayload => None,
             ::fret_data::ActionWirePayload::Payload(value) => Some(value),
+            ::fret_data::ActionWirePayload::Fields(_) => return Err(::fret_data::ActionWireError::InvalidValue),
         };
         Self::decode(&envelope.action, payload)
     }

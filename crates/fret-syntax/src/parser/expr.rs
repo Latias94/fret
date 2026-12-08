@@ -78,7 +78,7 @@ impl Parser<'_> {
             }),
             K::Ident if !scalar_word(self.word()) => {
                 let m = self.mark();
-                self.path_ref();
+                self.path_ref(true);
                 if self.kind() == K::LParen {
                     self.args(K::LParen, K::RParen, true, Self::arg);
                     self.finish(m, K::CallExpr);

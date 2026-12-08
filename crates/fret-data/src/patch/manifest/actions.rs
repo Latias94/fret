@@ -3,9 +3,9 @@ use std::ops::Range;
 use super::{
     CompiledModule, Element, Entry, IncomingCalls, ManifestBody, ManifestEntry, ManifestScope,
     Node, Parsed, PathId, PathSite, PropExpr, Property, SiteEntry, Span, UiBlueprint, ValueSite,
-    path_head, site, token_path, use_argument,
+    site, token_path, use_argument,
 };
-use crate::blueprint::{BlueprintManifest, parameter_name};
+use crate::blueprint::{BlueprintManifest, parameter_name, path_head};
 use crate::expr::{ActionResult, VectorChannel};
 use crate::patch::expand::{argument_winners, property_winners, writable_provider};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -108,8 +108,13 @@ impl Scopes {
             .map(|index| &self.frames[index])
     }
 
-    pub(super) fn capture(&self, name: &str, locals: &[&str]) -> LexicalScope {
-        // A loop local hides outer declarations, while slot exports resolve in the outlet.
+    pub(super) fn capture(&self, path: &str, locals: &[&str]) -> LexicalScope {
+        let name = if locals.contains(&path) {
+            path
+        } else {
+            path_head(path)
+        };
+        // Lexical bindings hide outer declarations. Slot exports resolve in the outlet.
         let after = locals
             .iter()
             .enumerate()
@@ -498,7 +503,9 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             SiteEntry::Call(call) => self.describe_arguments(context, *call, out),
             SiteEntry::SetTarget(path) => self.describe_access(context, path, Access::Set, out),
             SiteEntry::Write(entry) => out.write_paths.push(entry.clone()),
-            SiteEntry::Extern(entry) => out.read_paths.push(entry.clone()),
+            SiteEntry::Extern(entry) | SiteEntry::InputSeat(entry) => {
+                out.read_paths.push(entry.clone())
+            }
             SiteEntry::Action(entry) => out.actions.push(entry.clone()),
             SiteEntry::ActionResult(value) => {
                 self.describe_actions(context, value, &mut out.actions)

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CompiledExpr, ExprCode, ExprOp, Ops, Program, UiValue,
-    compiler::{ColorSpace, Intrinsic},
+    CompiledExpr, ExprCode, ExprOp, ExpressionScope, Ops, Program, ScanCost, UiValue,
+    compiler::{ColorSpace, Intrinsic, MatchTable, PortablePattern},
 };
 use crate::value::PathInterner;
 
@@ -25,6 +25,21 @@ pub(crate) struct FormatSegment {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScopedExpression {
+    keep: Vec<bool>,
+    bindings: Vec<(bool, Expression)>,
+    tail: Expression,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MatchExpression {
+    arity: usize,
+    arms: Vec<(PortablePattern, Expression)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Instruction {
     Read(String),
     Literal(UiValue),
@@ -35,6 +50,14 @@ pub(crate) enum Instruction {
     Constructor(String, usize),
     List(usize),
     Record(Vec<String>),
+    ListSpread(Vec<bool>),
+    RecordSpread(Vec<Option<String>>),
+    GridTracks,
+    RichSpans,
+    FilterContains,
+    Local(usize),
+    Match(Box<MatchExpression>),
+    Scope(Box<ScopedExpression>),
     Channel(fret_core::value::VectorChannel),
     Field(String),
     JumpIfFalse(usize),
@@ -63,6 +86,9 @@ impl Expression {
                             ExprOp::IntrinsicCall(Intrinsic::Checked(op)) => {
                                 Instruction::Checked(op.portable_name()?.into())
                             }
+                            ExprOp::IntrinsicCall(Intrinsic::FilterContains { .. }) => {
+                                Instruction::FilterContains
+                            }
                             ExprOp::IntrinsicCall(Intrinsic::Color(space, count)) => {
                                 Instruction::Color(
                                     match space {
@@ -79,6 +105,7 @@ impl Expression {
                             ExprOp::IntrinsicCall(
                                 intrinsic @ (Intrinsic::Repeat
                                 | Intrinsic::Minmax
+                                | Intrinsic::Span(_)
                                 | Intrinsic::Polygon(_)
                                 | Intrinsic::Gradient { .. }
                                 | Intrinsic::TextEffect { .. }),
@@ -86,6 +113,7 @@ impl Expression {
                                 let name = match intrinsic {
                                     Intrinsic::Repeat => "repeat",
                                     Intrinsic::Minmax => "minmax",
+                                    Intrinsic::Span(_) => "span",
                                     Intrinsic::Polygon(_) => "polygon",
                                     Intrinsic::Gradient { linear: true, .. } => "linear_gradient",
                                     Intrinsic::Gradient { linear: false, .. } => "radial_gradient",
@@ -97,8 +125,48 @@ impl Expression {
                             ExprOp::IntrinsicCall(Intrinsic::List(count)) => {
                                 Instruction::List(*count)
                             }
+                            ExprOp::IntrinsicCall(Intrinsic::GridTracks) => Instruction::GridTracks,
+                            ExprOp::RichSpans => Instruction::RichSpans,
                             ExprOp::IntrinsicCall(Intrinsic::Record(names)) => {
                                 Instruction::Record(names.iter().map(ToString::to_string).collect())
+                            }
+                            ExprOp::ListSpread(items) => Instruction::ListSpread(items.to_vec()),
+                            ExprOp::RecordSpread(fields) => Instruction::RecordSpread(
+                                fields
+                                    .iter()
+                                    .map(|field| field.as_ref().map(ToString::to_string))
+                                    .collect(),
+                            ),
+                            ExprOp::MatchPayload(index, _) => Instruction::Local(*index),
+                            ExprOp::Match(table) => Instruction::Match(Box::new(MatchExpression {
+                                arity: table.arity,
+                                arms: table
+                                    .program
+                                    .names
+                                    .iter()
+                                    .zip(table.branches())
+                                    .map(|(pattern, branch)| {
+                                        Some((
+                                            PortablePattern::encode(pattern),
+                                            Self::encode(branch, symbols)?,
+                                        ))
+                                    })
+                                    .collect::<Option<_>>()?,
+                            })),
+                            ExprOp::Scope(scope, _)
+                                if scope.pure_cost.is_none_or(|cost| cost <= 4096) =>
+                            {
+                                Instruction::Scope(Box::new(ScopedExpression {
+                                    keep: scope.keep.to_vec(),
+                                    bindings: scope
+                                        .bindings
+                                        .iter()
+                                        .map(|(keep, expr)| {
+                                            Some((*keep, Self::encode(expr, symbols)?))
+                                        })
+                                        .collect::<Option<_>>()?,
+                                    tail: Self::encode(&scope.tail, symbols)?,
+                                }))
                             }
                             ExprOp::Channel(channel) => Instruction::Channel(*channel),
                             ExprOp::Field(field) => Instruction::Field(field.to_string()),
@@ -126,6 +194,9 @@ impl Expression {
                             Self::Stack(vec![Instruction::Literal(value.clone())])
                         }
                         ExprOp::Nested(expression) => Self::encode(expression, symbols)?,
+                        ExprOp::MatchPayload(index, _) => {
+                            Self::Stack(vec![Instruction::Local(*index)])
+                        }
                         _ => return None,
                     };
                     segments.push(FormatSegment {
@@ -144,20 +215,27 @@ impl Expression {
         symbols: &mut PathInterner,
         limit: usize,
         max_string_bytes: usize,
+        max_for_items: usize,
     ) -> Option<CompiledExpr> {
-        self.decode_inner(symbols, &mut limit.min(4096), max_string_bytes, 0)
+        let limits = ScanCost {
+            bytes: max_string_bytes,
+            items: max_for_items,
+        };
+        self.decode_inner(symbols, &mut limit.min(4096), limits, 0, 0)
     }
 
     fn decode_inner(
         &self,
         symbols: &mut PathInterner,
         remaining: &mut usize,
-        max_string_bytes: usize,
+        limits: ScanCost,
         depth: usize,
+        locals: usize,
     ) -> Option<CompiledExpr> {
         if depth > 32 {
             return None;
         }
+        let max_string_bytes = limits.bytes;
         let read = |symbols: &mut PathInterner, name: &str| {
             (name.len() <= 1024.min(max_string_bytes)
                 && crate::expr::resolve_path_access(name, |_| None).is_ok())
@@ -183,8 +261,9 @@ impl Expression {
                     let operand = segment.expression.decode_inner(
                         symbols,
                         remaining,
-                        max_string_bytes,
+                        limits,
                         depth + 1,
+                        locals,
                     )?;
                     ops.push(ExprOp::Nested(Arc::new(operand)));
                 }
@@ -211,7 +290,7 @@ impl Expression {
                 Instruction::Literal(_) => return None,
                 Instruction::Eval(expression) => ExprOp::Nested(
                     expression
-                        .decode_inner(symbols, remaining, max_string_bytes, depth + 1)?
+                        .decode_inner(symbols, remaining, limits, depth + 1, locals)?
                         .into(),
                 ),
                 Instruction::Apply(name) => match ExprOp::portable_opcode(name)? {
@@ -221,6 +300,10 @@ impl Expression {
                 Instruction::Checked(name) => {
                     ExprOp::IntrinsicCall(Intrinsic::Checked(ExprOp::portable_opcode(name)?))
                 }
+                Instruction::FilterContains => ExprOp::IntrinsicCall(Intrinsic::FilterContains {
+                    max_items: limits.items,
+                    max_bytes: limits.bytes,
+                }),
                 Instruction::Color(name, count) => {
                     let mut intrinsic = Intrinsic::named(
                         if name == "oklch_rad" { "oklch" } else { name },
@@ -242,6 +325,7 @@ impl Expression {
                         intrinsic,
                         Intrinsic::Repeat
                             | Intrinsic::Minmax
+                            | Intrinsic::Span(_)
                             | Intrinsic::Polygon(_)
                             | Intrinsic::Gradient { .. }
                             | Intrinsic::TextEffect { .. }
@@ -250,6 +334,8 @@ impl Expression {
                     }
                     ExprOp::IntrinsicCall(intrinsic)
                 }
+                Instruction::GridTracks => ExprOp::IntrinsicCall(Intrinsic::GridTracks),
+                Instruction::RichSpans => ExprOp::RichSpans,
                 Instruction::List(count) if *count <= 1024 => {
                     ExprOp::IntrinsicCall(Intrinsic::List(*count))
                 }
@@ -268,6 +354,90 @@ impl Expression {
                     ))
                 }
                 Instruction::List(_) | Instruction::Record(_) => return None,
+                Instruction::ListSpread(items) if !items.is_empty() && items.len() <= 1024 => {
+                    ExprOp::ListSpread(items.clone().into())
+                }
+                Instruction::RecordSpread(fields) if !fields.is_empty() && fields.len() <= 1024 => {
+                    let mut names = std::collections::BTreeSet::new();
+                    if fields.iter().flatten().any(|field| {
+                        field.is_empty() || field.len() > max_string_bytes || !names.insert(field)
+                    }) {
+                        return None;
+                    }
+                    ExprOp::RecordSpread(
+                        fields
+                            .iter()
+                            .map(|field| field.as_deref().map(Into::into))
+                            .collect(),
+                    )
+                }
+                Instruction::Local(index) if *index < locals => ExprOp::MatchPayload(*index, None),
+                Instruction::Match(table) => {
+                    let MatchExpression { arity, arms } = table.as_ref();
+                    if !(1..=1024).contains(&arms.len()) {
+                        return None;
+                    }
+                    *remaining = remaining.checked_sub(arms.len())?;
+                    let mut patterns = Vec::with_capacity(arms.len());
+                    let mut branches = Ops::new();
+                    for (pattern, branch) in arms {
+                        let pattern = pattern.decode(*arity, remaining, max_string_bytes)?;
+                        let branch = branch.decode_inner(
+                            symbols,
+                            remaining,
+                            limits,
+                            depth + 1,
+                            locals + pattern.bindings().len(),
+                        )?;
+                        patterns.push(pattern);
+                        branches.push(ExprOp::Nested(branch.into()));
+                    }
+                    ExprOp::Match(Arc::new(MatchTable {
+                        program: Program::pack(branches, patterns.into(), false),
+                        arity: *arity,
+                        result: None,
+                    }))
+                }
+                Instruction::Scope(scope)
+                    if scope.keep.len() <= 1024 && scope.bindings.len() <= 1024 =>
+                {
+                    let ScopedExpression {
+                        keep,
+                        bindings,
+                        tail,
+                    } = scope.as_ref();
+                    *remaining = remaining.checked_sub(keep.len() + bindings.len())?;
+                    let mut locals = locals + keep.iter().filter(|keep| **keep).count();
+                    let bindings = bindings
+                        .iter()
+                        .map(|(keep, expression)| {
+                            let expr = expression.decode_inner(
+                                symbols,
+                                remaining,
+                                limits,
+                                depth + 1,
+                                locals,
+                            )?;
+                            locals += usize::from(*keep);
+                            Some((*keep, expr))
+                        })
+                        .collect::<Option<_>>()?;
+                    let tail = tail.decode_inner(symbols, remaining, limits, depth + 1, locals)?;
+                    ExprOp::Scope(
+                        Arc::new(ExpressionScope::new(
+                            keep.clone().into(),
+                            bindings,
+                            tail,
+                            None,
+                            false,
+                        )),
+                        limits,
+                    )
+                }
+                Instruction::ListSpread(_)
+                | Instruction::RecordSpread(_)
+                | Instruction::Local(_)
+                | Instruction::Scope(_) => return None,
                 Instruction::Channel(channel) => ExprOp::Channel(*channel),
                 Instruction::Field(field)
                     if !field.is_empty() && field.len() <= 1024.min(max_string_bytes) =>
@@ -347,7 +517,7 @@ fn verify_stack(ops: &[ExprOp]) -> Option<()> {
             Some(())
         };
         match op {
-            Path(_) | Literal(_) | Nested(_) => assign(index + 1, height + 1)?,
+            Path(_) | Literal(_) | Nested(_) | MatchPayload(..) => assign(index + 1, height + 1)?,
             Jump(target) => assign(*target, height)?,
             JumpIfFalse(target) => {
                 let height = height.checked_sub(1)?;
@@ -359,7 +529,10 @@ fn verify_stack(ops: &[ExprOp]) -> Option<()> {
                 assign(*target, height)?;
             }
             Try(target) => {
-                if !matches!(ops.get(index + 1), Some(Path(_) | Literal(_) | Nested(_))) {
+                if !matches!(
+                    ops.get(index + 1),
+                    Some(Path(_) | Literal(_) | Nested(_) | MatchPayload(..))
+                ) {
                     return None;
                 }
                 assign(index + 2, height + 1)?;

@@ -23,6 +23,7 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
     let _ = tree.set_text_selection_utf16(root, [0, 2]);
     let command = Modifiers::PRIMARY;
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(KeyStroke {
             physical_key: None,
@@ -516,6 +517,7 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
             modifiers: Modifiers::PRIMARY,
         };
         ui.tree.keymap_mut().bind(KeyBinding {
+            when: None,
             args: None,
             chord: KeyChord::single(stroke.clone()),
             context: None,

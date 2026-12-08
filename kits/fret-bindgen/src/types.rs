@@ -127,6 +127,12 @@ impl<'a> Codecs<'a> {
         }
         let (rust, encode, decode) = match self.get(id).clone() {
             Type::Scalar(_, kind) => self.scalar(kind),
+            Type::Auto | Type::Size => self.scalar(ValueKind::Length),
+            Type::TrackSize | Type::Record(_) | Type::PayloadFields(_) => {
+                return Err(fret_data::BlueprintError::new(
+                    Default::default(), "linked type has no Rust wire codec"
+                ).into());
+            }
             Type::NodeRef => {
                 return Err(fret_data::BlueprintError::new(
                     Default::default(), "NodeRef has no generic Rust wire codec"

@@ -35,9 +35,15 @@ pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlue
 
 /// Parses an @fret(1) document with strict syntax and declaration lowering.
 pub fn parse_blueprint_document(source: &str, file_id: u32) -> Parsed<UiBlueprint> {
-    parse_document_with_limits(source, file_id, ParseLimits::default(), || {
-        Arc::new(SourceSnapshot::anonymous(source))
-    })
+    let snapshot = Arc::new(SourceSnapshot::anonymous(source));
+    let mut blueprint =
+        parse_document_with_limits(source, file_id, ParseLimits::default(), || {
+            Arc::clone(&snapshot)
+        })?;
+    if file_id == 0 {
+        blueprint.source_snapshots.push(snapshot);
+    }
+    Ok(blueprint)
 }
 
 pub(crate) fn parse_document_with_limits(
@@ -96,8 +102,13 @@ fn lower_document(parse: &fret_syntax::Parse, file_id: u32) -> Parsed<UiBlueprin
         let action = SmolStr::new(declaration.name()?);
         let payload = declaration.text("@type");
         let declared = (
-            payload.map(str::to_owned),
+            payload.is_some(),
             declaration.text("@codec").map(SmolStr::new),
+            declaration
+                .children
+                .iter()
+                .map(|field| Ok(SmolStr::new(field.name()?)))
+                .collect::<Parsed<Vec<_>>>()?,
         );
         if let Some(registered) = signatures.get(&action) {
             lower.at(&node).ensure(
@@ -207,6 +218,7 @@ impl Lower {
                 "anchor" => true,
                 "codec" => matches!(node.kind(), K::Extern | K::Action),
                 "theme" => node.kind() == K::Theme,
+                "deprecated" => true,
                 "input-seat" => node.kind() == K::Template,
                 _ => false,
             };
@@ -224,6 +236,70 @@ impl Lower {
             }
         }
         Ok(())
+    }
+
+    fn push_deprecation(&self, node: &SyntaxNode, entries: &mut Vec<Entry>) -> Parsed<()> {
+        for attachment in children(node, K::DirectiveAttachment)
+            .filter(|attachment| directive_key(attachment).as_deref() == Some("deprecated"))
+        {
+            let payload = self.get(&attachment, K::DirectivePayload)?;
+            for field in children(&payload, K::DirectiveField) {
+                let key = format!("@deprecated:{}", self.field_name(&field)?);
+                self.at(&field).ensure(
+                    !entries.iter().any(|entry| entry.field() == key),
+                    "duplicate deprecation attachment",
+                )?;
+                let token = need(
+                    strings(&field).next(),
+                    self.at(&field),
+                    "expected deprecation text",
+                )?;
+                entries.push(self.literal(&field, Some(&key), self.string(&token)?));
+            }
+        }
+        Ok(())
+    }
+
+    fn payload_fields(&self, node: &SyntaxNode) -> Parsed<Vec<Node>> {
+        let mut names = rustc_hash::FxHashSet::default();
+        children(node, K::PayloadField)
+            .map(|field| {
+                let name = self.ident(&field, 0)?;
+                self.at(&field)
+                    .ensure(names.insert(name.clone()), "duplicate payload field")?;
+                let ty = self.get(&field, K::TypeExpr)?;
+                Ok(self.node(
+                    &field,
+                    "@payload-field",
+                    vec![
+                        self.literal(&field, None, name),
+                        self.literal(&ty, Some("@type"), compact(&ty)),
+                    ],
+                    Vec::new(),
+                ))
+            })
+            .collect()
+    }
+
+    fn declared_body(&self, node: &SyntaxNode) -> Parsed<Option<Entry>> {
+        if let Some(block) = child(node, K::PureBlock) {
+            let mut entry = self.entry(&block, None, PropExpr::Expression(block.text().into()));
+            entry.annotation = Some("@pure-block".into());
+            Ok(Some(entry))
+        } else {
+            expressions(node)
+                .next()
+                .map(|expr| {
+                    let mut entry = self.value(&expr, None)?;
+                    if matches!(entry.value, PropExpr::Literal(UiValue::F64(_)))
+                        && let Some(unit @ ("Duration" | "Angle")) = types::literal_unit(&expr)
+                    {
+                        entry.annotation = Some(format!("@unit:{unit}").into());
+                    }
+                    Ok(entry)
+                })
+                .transpose()
+        }
     }
 
     fn push_source_anchor(&self, anchor: &SyntaxNode, entries: &mut Vec<Entry>) -> Parsed<()> {
@@ -279,11 +355,6 @@ impl Lower {
         {
             return Ok(self.literal(node, name, value));
         }
-        if node.kind() == K::NameExpr
-            && let Some((action, _)) = self.actions.get(compact(node).as_str())
-        {
-            return Ok(self.literal(node, name, action.as_str()));
-        }
         if let Some(path) =
             crate::expr::query_path(node).map_err(|error| self.error(node, error.to_string()))?
             && !path.starts_with("$self.")
@@ -291,6 +362,16 @@ impl Lower {
             return Ok(self.entry(node, name, PropExpr::Token(path)));
         }
         Ok(self.entry(node, name, PropExpr::Expression(node.text().into())))
+    }
+
+    fn value_with_unit(&self, node: &SyntaxNode, name: Option<&str>) -> Parsed<Entry> {
+        let mut entry = self.value(node, name)?;
+        if matches!(entry.value, PropExpr::Literal(UiValue::F64(_)))
+            && matches!(types::literal_unit(node), Some("Duration" | "Angle"))
+        {
+            entry.value = PropExpr::Expression(node.text().into());
+        }
+        Ok(entry)
     }
 
     fn declaration(
@@ -309,6 +390,59 @@ impl Lower {
         }
         self.validate_declaration_attachments(node)?;
         let mut declaration = match node.kind() {
+            K::TypeAlias | K::ConstDecl | K::FnDecl => {
+                let exported = usize::from(
+                    tokens(node)
+                        .next()
+                        .is_some_and(|token| token.text() == "export"),
+                );
+                let name = if node.kind() == K::TypeAlias {
+                    compact(&self.get(node, K::Name)?).into()
+                } else {
+                    self.ident(node, exported + 1)?
+                };
+                let ty = self.get(node, K::TypeExpr)?;
+                let mut entries = vec![
+                    self.literal(node, None, name),
+                    self.literal(&ty, Some("@type"), compact(&ty)),
+                ];
+                if let Some(params) = child(node, K::TypeParams) {
+                    entries.push(self.literal(&params, Some("@type-params"), compact(&params)));
+                }
+                let tag = match node.kind() {
+                    K::TypeAlias => "@alias",
+                    K::ConstDecl => "@const",
+                    _ => "@fn",
+                };
+                if tag != "@alias" {
+                    // Keep pure bodies in CST form until their lexical declarations are linked.
+                    let body = child(node, K::PureBlock).or_else(|| expressions(node).next());
+                    let body = need(body, self.at(node), "missing pure declaration body")?;
+                    let mut entry =
+                        self.entry(&body, None, PropExpr::Expression(body.text().into()));
+                    if body.kind() == K::PureBlock {
+                        entry.annotation = Some("@pure-block".into());
+                    }
+                    entries.push(entry);
+                }
+                let mut params = Vec::new();
+                if let Some(list) = child(node, K::FnParams) {
+                    for param in children(&list, K::FnParam) {
+                        let name = self.ident(&param, 0)?;
+                        let ty = self.get(&param, K::TypeExpr)?;
+                        params.push(self.node(
+                            &param,
+                            "@fn-param",
+                            vec![
+                                self.literal(&param, None, name),
+                                self.literal(&ty, Some("@type"), compact(&ty)),
+                            ],
+                            Vec::new(),
+                        ));
+                    }
+                }
+                self.node(node, tag, entries, params)
+            }
             K::Import => {
                 let asset = need(strings(node).next(), self.at(node), "missing import path")?;
                 let reference = AssetRef::new(&self.string(&asset)?)
@@ -326,11 +460,15 @@ impl Lower {
             }
             K::Template => {
                 let name = compact(&self.get(node, K::Name)?);
-                let body: Vec<_> = items(node).collect();
                 let mut entries = vec![self.literal(node, None, name)];
-                if let Some(seat) = directive(node, "input-seat") {
-                    entries.push(self.input_seat(&seat)?);
+                let seat = |item: &SyntaxNode| {
+                    matches!(item.kind(), K::DirectiveAttachment | K::StandaloneLeaf)
+                        && directive_key(item).as_deref() == Some("input-seat")
+                };
+                for item in node.children().filter(seat) {
+                    self.input_seat(&item, &mut entries)?;
                 }
+                let body: Vec<_> = items(node).filter(|item| !seat(item)).collect();
                 for forward in children(node, K::Forward) {
                     self.at(&forward).ensure(
                         !entries.iter().any(|entry| entry.field() == "@props-pack"),
@@ -376,7 +514,14 @@ impl Lower {
                     if let Some(default) = expressions(&member).next() {
                         entries.push(self.value(&default, Some("default"))?);
                     }
-                    members.push(self.node(&member, "@member", entries, Vec::new()));
+                    self.validate_declaration_attachments(&member)?;
+                    self.push_deprecation(&member, &mut entries)?;
+                    members.push(self.node(
+                        &member,
+                        "@member",
+                        entries,
+                        self.payload_fields(&member)?,
+                    ));
                 }
                 self.node(
                     node,
@@ -450,14 +595,22 @@ impl Lower {
             }
             _ => return Err(self.error(node, "unsupported declaration")),
         };
-        let mut anchors = children(node, K::DirectiveAttachment)
-            .filter(|attachment| directive_key(attachment).as_deref() == Some("anchor"))
+        let mut attachments = children(node, K::DirectiveAttachment)
+            .filter(|attachment| {
+                matches!(
+                    directive_key(attachment).as_deref(),
+                    Some("anchor" | "deprecated")
+                )
+            })
             .peekable();
-        if anchors.peek().is_some() {
+        if attachments.peek().is_some() {
             let mut entries = declaration.entries.to_vec();
-            for anchor in anchors {
+            for anchor in attachments
+                .filter(|attachment| directive_key(attachment).as_deref() == Some("anchor"))
+            {
                 self.push_source_anchor(&anchor, &mut entries)?;
             }
+            self.push_deprecation(node, &mut entries)?;
             declaration.entries = entries.into();
         }
         out.push(declaration);
@@ -499,9 +652,8 @@ impl Lower {
         {
             entries.push(self.literal(node, Some("@codec"), codec));
         }
-        let expression = expressions(node).next();
-        if let Some(expr) = &expression {
-            let mut entry = self.value(expr, None)?;
+        let mut expression = self.declared_body(node)?;
+        if let Some(entry) = &mut expression {
             if ty
                 .as_ref()
                 .is_some_and(|ty| matches!(compact(ty).trim_end_matches('?'), "Number" | "Angle"))
@@ -513,11 +665,19 @@ impl Lower {
             if matches!(tag.as_str(), "computed" | "out")
                 && matches!(entry.value, PropExpr::Literal(_))
             {
-                entry.value = PropExpr::Expression(expr.text().into());
+                entry.annotation = None;
+                entry.value = PropExpr::Expression(
+                    expressions(node)
+                        .next()
+                        .expect("literal initializer")
+                        .text()
+                        .into(),
+                );
             }
-            entries.push(entry);
         }
-        if tag == "param" && expression.is_none() {
+        let has_initializer = expression.is_some();
+        entries.extend(expression);
+        if tag == "param" && !has_initializer {
             entries.push(self.literal(node, Some("required"), true));
         }
         if tag == "extern" {
@@ -531,7 +691,7 @@ impl Lower {
             entries.push(self.literal(node, Some("inout"), true));
             if has_token(node, K::Bang) {
                 self.at(node).ensure(
-                    expression.is_none(),
+                    !has_initializer,
                     "required write route cannot have a default",
                 )?;
                 entries.push(self.literal(node, Some("inout-required"), true));
@@ -542,7 +702,12 @@ impl Lower {
         {
             self.push_source_anchor(&anchor, &mut entries)?;
         }
-        Ok(self.node(node, tag, entries, Vec::new()))
+        let fields = self.payload_fields(node)?;
+        if !fields.is_empty() && entries.iter().any(|entry| entry.field() == "@codec") {
+            return Err(self.error(node, "@codec requires a single positional payload"));
+        }
+        self.push_deprecation(node, &mut entries)?;
+        Ok(self.node(node, tag, entries, fields))
     }
 }
 
@@ -596,12 +761,13 @@ fn items(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
                 | K::SetOp
                 | K::EmitOp
                 | K::IfHandler
+                | K::MatchHandler
         )
     })
 }
 
 fn bindable(name: &str) -> bool {
-    !matches!(name, "true" | "false" | "null" | "match")
+    !matches!(name, "true" | "false" | "null" | "match" | "auto" | "let")
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && name.split('_').all(|part| {
             !part.is_empty()

@@ -28,6 +28,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
     tree.set_focus(Some(root));
     let shortcut = ActionId(1);
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(KeyStroke {
             physical_key: None,
@@ -185,6 +186,7 @@ fn physical_primary_shortcuts_work_on_non_latin_layouts_and_shift_case_matches()
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let mut bind = |key, action| {
         tree.keymap_mut().bind(KeyBinding {
+            when: None,
             args: None,
             chord: KeyChord::single(key),
             context: None,
@@ -250,6 +252,7 @@ fn modified_dead_key_uses_unmodified_ascii_for_shortcuts_without_committing() {
         ..Default::default()
     };
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(KeyStroke::logical(KeyCode::Character("`".into()), ctrl)),
         context: None,

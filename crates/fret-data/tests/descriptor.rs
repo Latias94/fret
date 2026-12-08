@@ -55,6 +55,15 @@ fn with_default(kind: &str, default: &str) -> String {
 }
 
 #[test]
+fn descriptor_defaults_distinguish_size_from_length() {
+    assert!(load(&with_default("Size", r#""auto""#)).is_ok());
+    assert!(load(&with_default("Length", r#""auto""#)).is_err());
+    for kind in ["Size", "Length"] {
+        assert!(load(&with_default(kind, r#""15px""#)).is_ok());
+    }
+}
+
+#[test]
 fn consensus_defaults_use_the_linked_variant_shape() {
     for default in [
         r#"{"Same":2.5}"#,

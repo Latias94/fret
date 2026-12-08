@@ -116,6 +116,14 @@ pub fn symbol_docs(tag: &TagDescriptor) -> String {
                         .map_or_else(String::new, |codec| format!(" - codec `{codec}`"));
                     format!("`{kind}{suffix}`{codec}")
                 }
+                PayloadDescriptor::Fields { fields } => fields
+                    .iter()
+                    .map(|field| {
+                        let nullable = if field.nullable { "?" } else { "" };
+                        format!("`{}: {}{nullable}`", field.name, field.kind)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
             };
             format!("`{}` - owner `{}` - {payload}", event.key, event.owner)
         }),
@@ -204,7 +212,7 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
         .parts
         .iter()
         .zip(counts)
-        .filter(|(_, count)| *count != 0)
+        .filter(|(part, count)| *count != 0 && !super::parts::is_implicit_root_part(part))
     {
         match part.placement {
             Placement::Root if count == 1 && root.is_none() => root = Some(part),
@@ -269,11 +277,12 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
         write_parts(&mut output, tag, child_tag, &children, &part.id, 2)?;
     }
     output.push_str("    }\n}\n");
-    let index = super::semantic::DocumentIndex::new("generated-skin.fret", &output);
-    if let Some(diagnostic) =
-        super::diagnostics::source_diagnostics(&index, &catalog, &scope).first()
+    let index = super::semantic::DocumentIndex::new("generated_skin.fret", &output);
+    if let Some(diagnostic) = super::diagnostics::source_diagnostics(&index, &catalog, &scope)
+        .into_iter()
+        .find(|diagnostic| diagnostic.severity == crate::Severity::Error)
     {
-        return Err(SkinError::InvalidSource(diagnostic.message.clone()));
+        return Err(SkinError::InvalidSource(diagnostic.message));
     }
     let control = index
         .parse()

@@ -7,7 +7,8 @@ use smol_str::SmolStr;
 use super::{
     CompiledModule, Desired, MountedNode, Template,
     expand::{
-        call_properties, forwards_rest, is_rest_marker, pack, projected_content, slot_arguments,
+        call_instance_child, call_properties, event_binders, forwards_rest, is_rest_marker,
+        match_arms, match_tests, pack, projected_content, slot_arguments,
     },
     is_flow,
 };
@@ -97,7 +98,7 @@ fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
         nullable: false,
     });
     if let Some(row) = declared {
-        let key_kind = if key == "self" && row.kind != ValueKind::Object {
+        let key_kind = if key.is_empty() || key == "self" && row.kind != ValueKind::Object {
             Some(row.kind)
         } else {
             loop_path_kind(node, row.kind, key)
@@ -120,8 +121,10 @@ fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
             );
         }
     }
-    locals.push((item, declared));
-    if let Some(index) = node.text("@index") {
+    if item != "_" {
+        locals.push((item, declared));
+    }
+    if let Some(index) = node.text("@index").filter(|name| *name != "_") {
         locals.push((
             index,
             Some(DeclaredType {
@@ -624,10 +627,30 @@ impl<'a> SourceValidation<'a> {
 
     fn bind_let(&self, node: &'a Node, locals: &mut Locals<'a>) -> Parsed<()> {
         self.default(node, locals)?;
-        let value = node.require_arg(1)?;
-        let kind = DeclaredType::read(node)?.or_else(|| self.inferred_type(value, locals));
-        locals.push((node.name()?, kind));
+        let name = node.name()?;
+        if name != "_" {
+            let value = node.require_arg(1)?;
+            let kind = DeclaredType::read(node)?.or_else(|| self.inferred_type(value, locals));
+            locals.push((name, kind));
+        }
         Ok(())
+    }
+
+    fn add_pattern_locals(&self, node: &Node, locals: &mut Locals<'a>) {
+        if let Some(pattern) = self.module.type_tables.pattern(node.span) {
+            locals.extend(pattern.bindings().iter().map(|binding| {
+                let ty = binding.ty;
+                (
+                    binding.name.as_str(),
+                    Some(DeclaredType {
+                        name: kind_name(ty.kind),
+                        kind: ty.kind,
+                        nullable: ty.nullable,
+                        row: None,
+                    }),
+                )
+            }));
+        }
     }
 
     fn default(&self, node: &Node, locals: &[(&str, Option<DeclaredType<'a>>)]) -> Parsed<()> {
@@ -681,7 +704,7 @@ impl<'a> SourceValidation<'a> {
                         .flat_map(|guard| dependencies(module, guard)),
                 );
                 if node.tag == "match" {
-                    controls.extend(dependencies(module, node.require_arg(0)?));
+                    controls.extend(match_tests(node).flat_map(|test| dependencies(module, test)));
                 }
                 if node.tag == "for" {
                     controls.extend(
@@ -878,7 +901,7 @@ impl<'a> SourceValidation<'a> {
                 let exports = self.call_slot_exports(index, node, locals, &scope)?;
                 let mut implicit = false;
                 for child in &node.children {
-                    if matches!(child.tag.as_str(), "on" | "@root" | "style") {
+                    if call_instance_child(child) {
                         self.visit(child, locals)?;
                         continue;
                     }
@@ -894,11 +917,10 @@ impl<'a> SourceValidation<'a> {
                     if let Some(exports) = exports.get(slot) {
                         locals.extend(self.projected_bindings(named.then_some(child), exports)?);
                     }
-                    for child in content.iter().filter(|child| {
-                        named
-                            || !child.slot_input()
-                                && !matches!(child.tag.as_str(), "on" | "@root" | "style")
-                    }) {
+                    for child in content
+                        .iter()
+                        .filter(|child| named || !child.slot_input() && !call_instance_child(child))
+                    {
                         if child.tag == "let" {
                             self.bind_let(child, locals)?;
                         } else {
@@ -926,8 +948,27 @@ impl<'a> SourceValidation<'a> {
             "param" | "state" | "computed" => {
                 return fail(node.span, "declaration must be a direct template child");
             }
-            "on" | "emit" | "provide" | "consume" => {}
-            "event-if" | "event-arm" => {}
+            "on" => {
+                for (field, binder) in event_binders(node) {
+                    let kind = self.module.type_tables.get(node.span).and_then(|ty| {
+                        let ty = match field {
+                            Some(field) => ty.field(field)?,
+                            None => ty,
+                        };
+                        let (kind, nullable) = ty.storage();
+                        let kind = kind?;
+                        Some(DeclaredType {
+                            name: kind_name(kind),
+                            kind,
+                            row: None,
+                            nullable,
+                        })
+                    });
+                    locals.push((binder, kind));
+                }
+            }
+            "match-arm" | "event-arm" => self.add_pattern_locals(node, locals),
+            "event-if" | "event-match" | "emit" | "provide" | "consume" => {}
             "style" | "@root" => return Ok(()),
             _ if !is_flow(&node.tag) && (self.check_properties || node.tag == "render-slot") => {
                 self.element_properties(node, locals)?
@@ -1056,6 +1097,13 @@ impl<'a> SourceValidation<'a> {
         for slot in call.children.iter().filter(|node| node.slot_input()) {
             let name = slot.name()?;
             if !signature.slots.contains(name) {
+                if name == "default"
+                    && slot.arg(0).is_some_and(|entry| {
+                        entry.annotation.as_deref() == Some("@empty-call-body")
+                    })
+                {
+                    continue;
+                }
                 return fail(slot.span, format!("unknown slot `{name}`"));
             }
             if !passed.insert(name) {
@@ -1149,13 +1197,11 @@ impl<'a> SourceValidation<'a> {
                     }
                 }
                 "match" => {
-                    let arms = constant(self.module, node.require_arg(0)?)
-                        .and_then(|v| v.as_i64())
-                        .and_then(|index| usize::try_from(index).ok())
-                        .and_then(|index| node.children.get(index))
-                        .map_or(node.children.as_slice(), std::slice::from_ref);
                     let mut alternative = None;
-                    for arm in arms {
+                    let selected = self.selected_match_arm(node, &scope);
+                    for arm in match_arms(node)
+                        .filter(|arm| selected.is_none_or(|selected| std::ptr::eq(*arm, selected)))
+                    {
                         let bound =
                             self.topology_bounds(&arm.children, scope.flow(), leaf, descend)?;
                         alternative = Some(alternative.map_or(bound, |other| union(other, bound)));
@@ -1770,6 +1816,7 @@ impl<'a> SourceValidation<'a> {
                     continue;
                 }
                 "for" => add_loop_locals(locals, node)?,
+                "match-arm" => self.add_pattern_locals(node, locals),
                 "slot" => {
                     let bindings = self.slot_exports(node, locals);
                     let name = node.name()?;
@@ -2104,7 +2151,7 @@ impl<'a> SourceValidation<'a> {
                         self.validate_projected_parts(nodes, &projected)?;
                     }
                 }
-                "for" | "if" | "else-if" | "else" => {
+                "for" | "if" | "else-if" | "else" | "match" | "match-arm" => {
                     self.validate_projected_parts(&node.children, &scope.flow())?;
                 }
                 _ => {
@@ -2241,6 +2288,22 @@ impl<'a> SourceValidation<'a> {
             "if" | "else-if" | "else" => {
                 return self.possible_parts(&node.children, &scope.flow(), parent, query);
             }
+            "match" => {
+                if let Some(arm) = self.selected_match_arm(node, scope) {
+                    return self.possible_parts(&arm.children, &scope.flow(), parent, query);
+                }
+                let mut count = None;
+                for arm in match_arms(node) {
+                    let next = self.possible_parts(&arm.children, &scope.flow(), parent, query)?;
+                    let combine = if query.guaranteed {
+                        usize::min
+                    } else {
+                        usize::max
+                    };
+                    count = Some(count.map_or(next, |count| combine(count, next)));
+                }
+                return Ok(count.unwrap_or_default());
+            }
             _ => {}
         }
         let value = self.static_part(node, scope);
@@ -2273,6 +2336,18 @@ impl<'a> SourceValidation<'a> {
             )?);
         }
         Ok(count.min(query.limit))
+    }
+
+    fn selected_match_arm<'n>(&self, node: &'n Node, scope: &PartScope<'_>) -> Option<&'n Node> {
+        let tests = match_tests(node)
+            .map(|entry| self.static_value(entry, scope))
+            .collect::<Option<SmallVec<[UiValue; 8]>>>()?;
+        match_arms(node).find(|arm| {
+            self.module
+                .type_tables
+                .pattern(arm.span)
+                .is_some_and(|pattern| pattern.select_product(&tests).is_some())
+        })
     }
 
     fn static_part(&self, node: &Node, scope: &PartScope<'_>) -> Option<UiValue> {
@@ -2438,9 +2513,19 @@ fn valid_property_kind(name: &str, expected: PropType, actual: ValueKind) -> boo
             Any => true,
             Bool => actual == K::Bool,
             Text if name == "value" => true,
+            Text if matches!(
+                name,
+                "grid-template-columns"
+                    | "grid-template-rows"
+                    | "grid-auto-columns"
+                    | "grid-auto-rows"
+            ) =>
+            {
+                matches!(actual, K::Str | K::List)
+            }
             Text | Enum(_) => actual == K::Str,
             Color | Value(K::Color) => matches!(actual, K::Color | K::Str),
-            Length => matches!(actual, K::Length | K::I64 | K::F64 | K::Str),
+            Length | Value(K::Length) => matches!(actual, K::Length | K::I64 | K::F64 | K::Str),
             Scalar if crate::motion::authored_spatial_scalar(name).is_some() => {
                 matches!(actual, K::I64 | K::F64 | K::Str)
                     || actual == K::Length
@@ -2458,13 +2543,16 @@ fn valid_property_kind(name: &str, expected: PropType, actual: ValueKind) -> boo
                 matches!(actual, K::Str | K::Texture)
                     || name == "material" && matches!(actual, K::I64 | K::U64)
             }
-            Value(K::Length) => matches!(actual, K::Length | K::I64 | K::F64 | K::Str),
             Value(kind) => kind == actual || matches!((kind, actual), (K::F64, K::I64)),
         }
 }
 
 fn valid_property_value(name: &str, expected: PropType, value: &UiValue) -> bool {
     use PropType::*;
+    if crate::schema::grid_track_property("", name).is_some() {
+        return crate::expr::encode_grid_tracks(value, usize::MAX)
+            .is_ok_and(|value| super::style::valid_authored_value(name, &value));
+    }
     let coerced = match expected {
         Color | Value(ValueKind::Color) => {
             Some(super::style::coerce_kind(value.clone(), ValueKind::Color))

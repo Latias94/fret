@@ -1,5 +1,4 @@
 use super::*;
-use fret_syntax::ast::On;
 use rustc_hash::FxHashSet;
 
 impl Lower {
@@ -20,7 +19,13 @@ impl Lower {
                 K::Choreo => output.push(crate::motion::choreography::syntax::lower(
                     item,
                     self.file_id,
-                    |node, name| self.value(node, name),
+                    |node, name| {
+                        if matches!(name, Some("duration" | "at" | "overlap")) {
+                            self.value_with_unit(node, name)
+                        } else {
+                            self.value(node, name)
+                        }
+                    },
                 )?),
                 K::InlineStyle => self.style(item, None, &mut output)?,
                 K::Provide | K::Consume => output.push(self.context(item)?),
@@ -93,12 +98,17 @@ impl Lower {
     }
 
     fn writable(&self, node: &SyntaxNode) -> Parsed<String> {
-        let path = compact(node);
-        for token in tokens(node).filter(|token| token.kind() == K::NumCandidate) {
-            token
-                .text()
-                .parse::<u64>()
-                .map_err(|_| self.error(node, "writable index exceeds u64"))?;
+        let mut path = String::new();
+        for token in tokens(node) {
+            if token.kind() == K::NumCandidate {
+                let index = token.text().replace('_', "");
+                index
+                    .parse::<u64>()
+                    .map_err(|_| self.error(node, "writable index exceeds u64"))?;
+                path.push_str(&index);
+            } else {
+                path.push_str(token.text());
+            }
         }
         Ok(path)
     }
@@ -135,7 +145,9 @@ impl Lower {
             for actual in children(&actuals, K::Actual) {
                 if let Some(binding) = child(&actual, K::Binding) {
                     let name = self.ident(&actual, 0)?;
-                    entries.push(self.binding(&binding, &name)?);
+                    let name =
+                        crate::schema::grid_track_property(&authored, &name).unwrap_or(&name);
+                    entries.push(self.binding(&binding, name)?);
                 } else {
                     let field = match tag {
                         "text" | "button" | "rich_text" => Some("value"),
@@ -151,40 +163,55 @@ impl Lower {
                 }
             }
         }
-        for attachment in children(node, K::DirectiveAttachment) {
-            self.node_directive(&attachment, &mut entries, &mut nested)?;
-        }
-        for part in children(node, K::ExportPart) {
-            let mut names = children(&part, K::SurfaceKey);
-            let public = compact(&need(
-                names.next(),
-                self.at(&part),
-                "missing public part name",
-            )?);
-            let target = names
-                .next()
-                .map_or_else(|| public.clone(), |name| compact(&name));
-            let mut entry = self.literal(&part, Some(&format!("@export-part:{public}")), target);
-            entry.annotation = Some(child(&part, K::DirectiveField).map_or_else(
-                || "auto".into(),
-                |field| {
-                    children(&field, K::SurfaceKey)
-                        .map(|key| compact(&key))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                        .into()
-                },
-            ));
-            entries.push(entry);
-        }
-        if child(node, K::RootSpread).is_some() {
-            entries.push(self.literal(node, None, "...rest"));
-        }
         let mut has_root = false;
-        for item in items(node) {
+        let mut has_body_items = false;
+        for item in node.children() {
+            if matches!(item.kind(), K::Name | K::Actuals) {
+                continue;
+            }
+            has_body_items = true;
             match item.kind() {
+                K::Ref => continue,
+                K::DirectiveAttachment => {
+                    self.node_directive(&item, &mut entries, &mut nested)?;
+                    continue;
+                }
+                K::ExportPart | K::RootSpread => {
+                    self.node_self_modifier(&item, &mut entries)?;
+                    continue;
+                }
+                _ => {}
+            }
+            match item.kind() {
+                K::NodeSelfMod => {
+                    let modifier = need(
+                        item.children().next(),
+                        self.at(&item),
+                        "missing node self-modifier",
+                    )?;
+                    self.node_self_modifier(&modifier, &mut entries)?;
+                }
                 K::Property if !call => {
                     for mut entry in self.property(&item)? {
+                        if let Some(name) =
+                            crate::schema::grid_track_property(&authored, entry.field())
+                        {
+                            entry.name = Some(name.into());
+                        }
+                        if let Some(name) =
+                            crate::schema::duration_runtime_property(tag, entry.field())
+                        {
+                            entry.name = Some(name.into());
+                        }
+                        if (tag, entry.field()) == ("hold_button", "cancel-threshold")
+                            && let PropExpr::Literal(UiValue::Length(
+                                fret_core::layout::Length::Px(value),
+                            )) = entry.value
+                        {
+                            self.at(&item)
+                                .ensure(value >= 0.0, "cancel threshold must be nonnegative")?;
+                            entry.value = PropExpr::Literal(UiValue::F64(f64::from(value)));
+                        }
                         if crate::schema::property_kind(tag, entry.field(), &[])
                             == Some(crate::schema::PropType::Asset)
                             && let PropExpr::Literal(UiValue::Str(uri)) = &entry.value
@@ -234,8 +261,7 @@ impl Lower {
                     nested.push(self.node(&item, "@root", values, Vec::new()));
                 }
                 K::StandaloneBlock if directive_key(&item).as_deref() == Some("focus") => {
-                    self.at(&item)
-                        .ensure(!call, "focus topology requires a retained node")?;
+                    let first = entries.len();
                     let mut unavailable = None;
                     for field in children(&item, K::FocusEntry) {
                         let name = compact(&self.get(&field, K::SurfaceKey)?);
@@ -274,24 +300,29 @@ impl Lower {
                                     )),
                                 ),
                             );
-                        } else if tokens(&field).any(|token| token.text() == "block") {
-                            entries.push(self.literal(&field, Some(&property), "block"));
+                        } else if let Some(target) =
+                            tokens(&field).find(|token| matches!(token.text(), "auto" | "block"))
+                        {
+                            entries.push(self.literal(&field, Some(&property), target.text()));
                         }
                     }
                     if unavailable.as_deref() == Some("block") {
                         entries.push(self.literal(&item, Some("@focus-unavailable"), true));
                     }
+                    if call {
+                        for entry in &mut entries[first..] {
+                            entry.annotation = Some("@call-root".into());
+                        }
+                    }
                 }
-                K::StandaloneLeaf
-                    if matches!(
-                        directive_key(&item).as_deref(),
-                        Some("transition" | "animation" | "cue" | "material")
-                    ) =>
-                {
+                K::StandaloneLeaf => {
                     self.node_directive(&item, &mut entries, &mut nested)?;
                 }
                 _ => nested.extend(self.body(&[item], call)?),
             }
+        }
+        if !has_body_items && has_token(node, K::LBrace) {
+            self.empty_call_body(node, call, &authored, &mut entries, &mut nested)?;
         }
         if let Some((field, value)) = layout
             && !entries
@@ -328,6 +359,102 @@ impl Lower {
         Ok(self.node(node, tag, entries, nested))
     }
 
+    fn node_self_modifier(&self, modifier: &SyntaxNode, entries: &mut Vec<Entry>) -> Parsed<()> {
+        match modifier.kind() {
+            K::RootSpread => {
+                self.at(modifier).ensure(
+                    !entries
+                        .iter()
+                        .any(|entry| entry.name.is_none() && entry.as_str() == Some("...rest")),
+                    "duplicate root spread",
+                )?;
+                entries.push(self.literal(modifier, None, "...rest"));
+            }
+            K::ExportPart => {
+                let mut names = children(modifier, K::SurfaceKey);
+                let public = compact(&need(
+                    names.next(),
+                    self.at(modifier),
+                    "missing public part name",
+                )?);
+                let target = names
+                    .next()
+                    .map_or_else(|| public.clone(), |name| compact(&name));
+                let field = format!("@export-part:{public}");
+                self.at(modifier).ensure(
+                    !entries.iter().any(|entry| entry.field() == field),
+                    "duplicate public endpoint",
+                )?;
+                let mut entry = self.literal(modifier, Some(&field), target);
+                entry.annotation = Some(child(modifier, K::DirectiveField).map_or_else(
+                    || "auto".into(),
+                    |field| {
+                        children(&field, K::SurfaceKey)
+                            .map(|key| compact(&key))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                            .into()
+                    },
+                ));
+                entries.push(entry);
+                let start = entries.len();
+                self.push_deprecation(modifier, entries)?;
+                for entry in &mut entries[start..] {
+                    entry.name = Some(format!("{}:part:{public}", entry.field()).into());
+                }
+            }
+            _ => return Err(self.error(modifier, "unsupported node self-modifier")),
+        }
+        Ok(())
+    }
+
+    fn empty_call_body(
+        &self,
+        node: &SyntaxNode,
+        call: bool,
+        authored: &str,
+        entries: &mut Vec<Entry>,
+        nested: &mut Vec<Node>,
+    ) -> Parsed<()> {
+        if !call
+            && !authored.contains("::")
+            && !authored
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_uppercase)
+        {
+            return Ok(());
+        }
+        let open = need(
+            tokens(node).find(|token| token.kind() == K::LBrace),
+            self.at(node),
+            "missing body opener",
+        )?;
+        let close = need(
+            tokens(node).find(|token| token.kind() == K::RBrace),
+            self.at(node),
+            "missing body closer",
+        )?;
+        let span = span(
+            self.file_id,
+            TextRange::new(open.range().start, close.range().end),
+        );
+        if call {
+            let mut name = self.literal(node, None, "default");
+            name.span = span;
+            name.annotation = Some("@empty-call-body".into());
+            let mut slot = self.node(node, "slot", vec![name], Vec::new());
+            slot.span = span;
+            nested.push(slot);
+        } else {
+            // The linker decides whether a qualified or external name is a template.
+            let mut marker = self.literal(node, Some("@empty-body"), true);
+            marker.span = span;
+            entries.push(marker);
+        }
+        Ok(())
+    }
+
     fn node_directive(
         &self,
         node: &SyntaxNode,
@@ -338,7 +465,8 @@ impl Lower {
         let payload = self.get(node, K::DirectivePayload)?;
         match key.as_str() {
             "anchor" => self.push_source_anchor(node, entries)?,
-            "input-seat" => entries.push(self.input_seat(node)?),
+            "key" => self.push_site_key(node, entries)?,
+            "input-seat" => self.input_seat(node, entries)?,
             "fact" => {
                 let name = compact(&self.get(&payload, K::SurfaceKey)?);
                 let name = format!("@fact:{name}");
@@ -420,11 +548,7 @@ impl Lower {
                 )?;
                 entries.push(self.literal(&field, Some("@container-axis"), axis.text()));
             }
-            "virtual" => {
-                for field in children(&payload, K::DirectiveField) {
-                    entries.push(self.virtual_field(&field)?);
-                }
-            }
+            "virtual" => self.virtual_fields(node, &payload, entries)?,
             "class" => {
                 let class = compact(&self.get(&payload, K::SurfaceKey)?);
                 let expr = need(
@@ -432,7 +556,9 @@ impl Lower {
                     self.at(node),
                     "missing class guard",
                 )?;
-                entries.push(self.value(&expr, Some(&format!("class:{class}")))?);
+                let mut entry = self.value(&expr, Some(&format!("class:{class}")))?;
+                entry.annotation = Some("@call-root".into());
+                entries.push(entry);
             }
             "visual-from" => {
                 let id = self.ident(&self.get(&payload, K::Ref)?, 0)?;
@@ -493,9 +619,14 @@ impl Lower {
         Ok(())
     }
 
-    pub(super) fn input_seat(&self, directive: &SyntaxNode) -> Parsed<Entry> {
-        let payload = self.get(directive, K::DirectivePayload)?;
-        Ok(self.literal(directive, Some("@input-seat"), self.ident(&payload, 0)?))
+    pub(super) fn input_seat(&self, node: &SyntaxNode, entries: &mut Vec<Entry>) -> Parsed<()> {
+        self.at(node).ensure(
+            !entries.iter().any(|entry| entry.field() == "@input-seat"),
+            "duplicate input seat role",
+        )?;
+        let role = self.ident(&self.get(node, K::DirectivePayload)?, 0)?;
+        entries.push(self.literal(node, Some("@input-seat"), role));
+        Ok(())
     }
 
     fn branches(
@@ -509,13 +640,15 @@ impl Lower {
             self.at(node),
             "missing branch condition",
         )?;
-        let else_at = tokens(node)
+        let mut tail = tokens(node);
+        let else_at = tail
             .find(|token| token.text() == "else")
             .map(|token| token.range().start);
-        let (first, second): (Vec<_>, Vec<_>) =
-            items(node).partition(|item| else_at.is_none_or(|at| item.range().start < at));
+        let else_has_block = tail.any(|token| token.kind() == K::LBrace);
+        let (first, second): (Vec<_>, Vec<_>) = structural_items(node)
+            .partition(|item| else_at.is_none_or(|at| item.range().start < at));
         let mut entries = vec![self.value(&test, None)?];
-        self.branch_key(node, &mut entries, |directive| {
+        self.structural_directives(node, &mut entries, |directive| {
             else_at.is_none_or(|at| directive.range().start < at)
         })?;
         let anchor = entries
@@ -535,13 +668,16 @@ impl Lower {
             body,
         ));
         if let Some(at) = else_at {
-            if let [branch] = second.as_slice()
+            if !else_has_block
+                && let [branch] = second.as_slice()
                 && branch.kind() == K::IfNode
             {
                 return self.branches(branch, true, out);
             }
             let mut entries = Vec::new();
-            self.branch_key(node, &mut entries, |directive| directive.range().start > at)?;
+            self.structural_directives(node, &mut entries, |directive| {
+                directive.range().start > at
+            })?;
             if !entries.iter().any(|entry| entry.field() == "@site-key") {
                 entries.push(self.literal(node, Some("@derived-key"), format!("{anchor}:else")));
             }
@@ -551,65 +687,117 @@ impl Lower {
         Ok(())
     }
 
-    fn branch_key(
+    fn structural_directives(
         &self,
         node: &SyntaxNode,
         entries: &mut Vec<Entry>,
         test: impl Fn(&SyntaxNode) -> bool,
     ) -> Parsed<()> {
-        for branch in children(node, K::DirectiveAttachment).filter(test) {
+        let directives = node
+            .children()
+            .filter(|child| matches!(child.kind(), K::DirectiveAttachment | K::StandaloneLeaf));
+        for branch in directives.filter(test) {
             match directive_key(&branch).as_deref() {
                 Some("anchor") => self.push_source_anchor(&branch, entries)?,
                 Some("bounded") => {
+                    self.at(&branch).ensure(
+                        !entries.iter().any(|entry| entry.field() == "@bounded-max"),
+                        "duplicate bounded loop maximum",
+                    )?;
                     let payload = self.get(&branch, K::DirectivePayload)?;
                     let field = self.get(&payload, K::DirectiveField)?;
-                    let max = self.field_token(&field)?.text().parse::<u32>().ok();
-                    let max = need(max, self.at(&field), "invalid bounded loop maximum")?;
-                    entries.push(self.literal(
-                        &field,
-                        Some("@bounded-max"),
-                        UiValue::U64(max.into()),
+                    let entry =
+                        self.static_count(&field, "@bounded-max", "invalid bounded loop maximum")?;
+                    entry.span.ensure(
+                        !matches!(&entry.value, PropExpr::Literal(UiValue::U64(max)) if *max > u64::from(u32::MAX)),
+                        "invalid bounded loop maximum",
+                    )?;
+                    entries.push(entry);
+                }
+                Some("key" | "branch") => self.push_site_key(&branch, entries)?,
+                Some("virtual") => {
+                    let payload = self.get(&branch, K::DirectivePayload)?;
+                    self.virtual_fields(&branch, &payload, entries)?;
+                }
+                Some("deprecated") if node.kind() == K::Slot => {}
+                key => {
+                    return Err(self.error(
+                        &branch,
+                        format!(
+                            "unsupported structural directive @{}",
+                            key.unwrap_or_default()
+                        ),
                     ));
                 }
-                Some("key") => {
-                    let payload = self.get(&branch, K::DirectivePayload)?;
-                    let label = need(
-                        strings(&payload).next(),
-                        self.at(&branch),
-                        "missing structural key",
-                    )?;
-                    entries.push(self.literal(&branch, Some("@site-key"), self.string(&label)?));
-                }
-                _ => {}
             }
         }
         Ok(())
     }
 
-    fn node_match(&mut self, node: &SyntaxNode) -> Parsed<Node> {
-        let scrutinee = need(
-            expressions(node).next(),
-            self.at(node),
-            "missing match scrutinee",
+    fn push_site_key(&self, node: &SyntaxNode, entries: &mut Vec<Entry>) -> Parsed<()> {
+        self.at(node).ensure(
+            !entries.iter().any(|entry| entry.field() == "@site-key"),
+            "duplicate structural key attachment",
         )?;
-        let mut arms = Vec::new();
-        for arm in children(node, K::NodeArm) {
-            let pattern = self.get(&arm, K::Pattern)?;
-            let mut entries = vec![self.literal(&pattern, Some("@pattern"), pattern.text().trim())];
-            self.branch_key(&arm, &mut entries, |_| true)?;
-            let body = self.body(&items_of(&arm), false)?;
-            arms.push(self.node(&arm, "match-arm", entries, body));
-        }
-        let mut entries = vec![self.value(&scrutinee, None)?];
-        self.branch_key(node, &mut entries, |_| true)?;
+        let payload = self.get(node, K::DirectivePayload)?;
+        let label = need(
+            strings(&payload).next(),
+            self.at(node),
+            "missing structural key",
+        )?;
+        entries.push(self.literal(node, Some("@site-key"), self.string(&label)?));
+        Ok(())
+    }
+
+    fn node_match(&mut self, node: &SyntaxNode) -> Parsed<Node> {
+        let mut entries = self.match_tests(node)?;
+        self.structural_directives(node, &mut entries, |_| true)?;
         if !entries.iter().any(|entry| entry.field() == "@site-key") {
-            entries.push(self.literal(
-                node,
-                Some("@derived-key"),
-                format!("match:{}", compact(&scrutinee)),
-            ));
+            let scrutinees = expressions(node)
+                .map(|expr| compact(&expr))
+                .collect::<Vec<_>>()
+                .join(",");
+            entries.push(self.literal(node, Some("@derived-key"), format!("match:{scrutinees}")));
+        }
+        let mut arms = Vec::new();
+        for arm in structural_items(node) {
+            if arm.kind() == K::NodeArm {
+                let mut entries = vec![self.arm_pattern(&arm)?];
+                self.structural_directives(&arm, &mut entries, |_| true)?;
+                let body = self.body(&structural_items(&arm).collect::<Vec<_>>(), false)?;
+                arms.push(self.node(&arm, "match-arm", entries, body));
+            } else {
+                arms.extend(self.body(&[arm], false)?);
+            }
         }
         Ok(self.node(node, "match", entries, arms))
+    }
+
+    fn match_tests(&self, node: &SyntaxNode) -> Parsed<Vec<Entry>> {
+        let tests = expressions(node).collect::<Vec<_>>();
+        self.at(node)
+            .ensure(!tests.is_empty(), "missing match scrutinee")?;
+        let name = (tests.len() > 1).then_some("test");
+        tests
+            .iter()
+            .map(|test| self.value_with_unit(test, name))
+            .collect()
+    }
+
+    fn arm_pattern(&self, arm: &SyntaxNode) -> Parsed<Entry> {
+        let mut patterns = arm
+            .children()
+            .filter(|child| matches!(child.kind(), K::Pattern | K::TuplePattern));
+        let first = need(patterns.next(), self.at(arm), "missing match pattern")?;
+        let end = patterns
+            .last()
+            .map_or(first.range().end, |last| last.range().end);
+        let range = TextRange::new(first.range().start, end);
+        let offset = arm.range().start;
+        let pattern = &arm.text()[(range.start - offset) as usize..(range.end - offset) as usize];
+        let mut entry = self.literal(&first, Some("@pattern"), pattern.trim());
+        entry.span = span(self.file_id, range);
+        Ok(entry)
     }
 
     fn iteration(&mut self, node: &SyntaxNode) -> Parsed<Node> {
@@ -620,45 +808,69 @@ impl Lower {
         let key = need(values.next(), self.at(node), "missing key expression")?;
         let item = self.ident(node, 1)?;
         let key_text = compact(&key);
-        let field = key_text
-            .strip_prefix(item.as_str())
-            .and_then(|value| value.strip_prefix('.'))
-            .filter(|value| {
-                !value.is_empty() && value.split('.').all(crate::blueprint::namespace_segment)
-            })
-            .ok_or_else(|| self.error(&key, "loop key must be a stable field of the row"))?;
+        let field = if key_text == item.as_str() {
+            ""
+        } else {
+            let path = if item == "_" {
+                Some(key_text.as_str())
+            } else {
+                key_text
+                    .strip_prefix(item.as_str())
+                    .and_then(|path| path.strip_prefix('.'))
+            };
+            path.filter(|path| path.split('.').all(crate::blueprint::namespace_segment))
+                .ok_or_else(|| self.error(&key, "loop key must be a stable field of the row"))?
+        };
         let mut entries = vec![
             self.value(&list, Some("in"))?,
             self.literal(node, Some("item"), item.as_str()),
             self.literal(&key, Some("key"), field),
         ];
-        if has_token(node, K::Comma) {
-            entries.push(self.literal(node, Some("@index"), self.ident(node, 2)?.as_str()));
-        }
-        self.branch_key(node, &mut entries, |_| true)?;
-        let nested = self.body(&items_of(node), false)?;
+        entries.extend(self.loop_index_entry(node)?);
+        self.structural_directives(node, &mut entries, |_| true)?;
+        let nested = self.body(&structural_items(node).collect::<Vec<_>>(), false)?;
         Ok(self.node(node, "for", entries, nested))
     }
 
     fn virtual_iteration(&mut self, node: &SyntaxNode) -> Parsed<Node> {
         let item = self.ident(node, 1)?;
-        let directive = need(
-            children(node, K::DirectiveAttachment)
-                .find(|directive| directive_key(directive).as_deref() == Some("virtual")),
-            self.at(node),
+        let mut entries = vec![self.literal(node, Some("item"), item.as_str())];
+        entries.extend(self.loop_index_entry(node)?);
+        self.structural_directives(node, &mut entries, |_| true)?;
+        self.at(node).ensure(
+            entries
+                .iter()
+                .any(|entry| entry.field() == "@virtual-adapter"),
             "adapter-owned loop requires @virtual",
         )?;
-        let payload = self.get(&directive, K::DirectivePayload)?;
-        let mut entries = vec![self.literal(node, Some("item"), item.as_str())];
-        for field in children(&payload, K::DirectiveField) {
+        let nested = self.body(&structural_items(node).collect::<Vec<_>>(), false)?;
+        Ok(self.node(node, "virtual-for", entries, nested))
+    }
+
+    fn loop_index_entry(&self, node: &SyntaxNode) -> Parsed<Option<Entry>> {
+        if !has_token(node, K::Comma) {
+            return Ok(None);
+        }
+        let index = self.ident(node, 2)?;
+        Ok((index != "_").then(|| self.literal(node, Some("@index"), index.as_str())))
+    }
+
+    fn virtual_fields(
+        &self,
+        directive: &SyntaxNode,
+        payload: &SyntaxNode,
+        entries: &mut Vec<Entry>,
+    ) -> Parsed<()> {
+        self.at(directive).ensure(
+            !entries
+                .iter()
+                .any(|entry| entry.field() == "@virtual-adapter"),
+            "duplicate virtual adapter attachment",
+        )?;
+        for field in children(payload, K::DirectiveField) {
             entries.push(self.virtual_field(&field)?);
         }
-        if has_token(node, K::Comma) {
-            entries.push(self.literal(node, Some("@index"), self.ident(node, 2)?.as_str()));
-        }
-        self.branch_key(node, &mut entries, |_| true)?;
-        let nested = self.body(&items_of(node), false)?;
-        Ok(self.node(node, "virtual-for", entries, nested))
+        Ok(())
     }
 
     fn virtual_field(&self, field: &SyntaxNode) -> Parsed<Entry> {
@@ -676,17 +888,33 @@ impl Lower {
                 self.value(&value, Some("@virtual-when"))
             }
             name @ ("capacity" | "rows" | "cols" | "overscan" | "frozen-rows" | "frozen-cols") => {
-                let value = self.field_token(field)?.text().parse::<u64>().ok();
-                let value = need(value, self.at(field), "invalid virtual budget")?;
                 let name = match name {
                     "frozen-rows" => "@virtual-frozen-rows",
                     "frozen-cols" => "@virtual-frozen-cols",
                     _ => name,
                 };
-                Ok(self.literal(field, Some(name), UiValue::U64(value)))
+                self.static_count(field, name, "invalid virtual budget")
             }
             _ => Err(self.error(field, "unsupported virtual field")),
         }
+    }
+
+    fn static_count(&self, field: &SyntaxNode, name: &str, message: &'static str) -> Parsed<Entry> {
+        if let Some(symbol) = child(field, K::Name) {
+            return Ok(self.entry(
+                &symbol,
+                Some(name),
+                PropExpr::Expression(symbol.text().into()),
+            ));
+        }
+        let value = self
+            .field_token(field)?
+            .text()
+            .replace('_', "")
+            .parse::<u64>()
+            .ok();
+        let value = need(value, self.at(field), message)?;
+        Ok(self.literal(field, Some(name), UiValue::U64(value)))
     }
 
     fn slot(&mut self, node: &SyntaxNode, call: bool) -> Parsed<Node> {
@@ -745,12 +973,13 @@ impl Lower {
                 }
             }
         }
-        self.branch_key(node, &mut entries, |_| true)?;
+        self.structural_directives(node, &mut entries, |_| true)?;
+        self.push_deprecation(node, &mut entries)?;
         if !entries.iter().any(|entry| entry.field() == "@site-key") {
             let name = entries[0].as_str().unwrap_or_default();
             entries.push(self.literal(node, Some("@derived-key"), format!("slot:{name}")));
         }
-        let body = self.body(&items_of(node), false)?;
+        let body = self.body(&structural_items(node).collect::<Vec<_>>(), false)?;
         let mut slot = self.node(node, "slot", entries, body);
         slot.has_block |= slot.flag("@slot-relay");
         Ok(slot)
@@ -808,15 +1037,37 @@ impl Lower {
 
     fn event(&self, node: &SyntaxNode) -> Parsed<Node> {
         let event = compact(&self.get(node, K::EventKey)?);
-        let owner = child(node, K::Handler).unwrap_or_else(|| node.clone());
-        let operations = items(&owner)
-            .map(|op| self.operation(&op))
-            .collect::<Parsed<_>>()?;
         let mut entries = vec![self.literal(node, None, event)];
-        if let Some(binder) = On::cast(node.clone()).and_then(|on| on.payload_binder()) {
-            entries.push(self.literal(node, Some("@event-binder"), binder.text()));
+        let fields = children(node, K::BindField).collect::<Vec<_>>();
+        let mut bound_fields = FxHashSet::default();
+        let mut bindings = FxHashSet::default();
+        for field in &fields {
+            let name = self.ident(field, 0)?;
+            if fields.len() == 1 && !has_token(field, K::Colon) {
+                entries.push(self.literal(field, Some("@event-binder"), name));
+                continue;
+            }
+            let binder = if has_token(field, K::Colon) {
+                self.ident(field, 1)?
+            } else {
+                name.clone()
+            };
+            self.at(field).ensure(
+                bound_fields.insert(name.clone()),
+                "duplicate event payload field binding",
+            )?;
+            self.at(field).ensure(
+                binder == "_" || bindings.insert(binder.clone()),
+                "duplicate lexical event binding",
+            )?;
+            entries.push(self.literal(field, Some(&format!("@bind:{name}")), binder));
         }
-        Ok(self.node(node, "on", entries, operations))
+        Ok(self.node(node, "on", entries, self.event_operations(node)?))
+    }
+
+    fn event_operations(&self, node: &SyntaxNode) -> Parsed<Vec<Node>> {
+        let owner = child(node, K::Handler).unwrap_or_else(|| node.clone());
+        items(&owner).map(|op| self.operation(&op)).collect()
     }
 
     pub(super) fn operation(&self, node: &SyntaxNode) -> Parsed<Node> {
@@ -852,27 +1103,20 @@ impl Lower {
                     )
                 } else {
                     let action = if let Some(target) = target {
-                        let alias = compact(&target);
-                        if let Some((action, signature)) = self.actions.get(alias.as_str()) {
-                            self.at(node).ensure(
-                                signature.is_some() == expressions(node).next().is_some(),
-                                "action payload does not match its signature",
-                            )?;
-                            self.literal(&target, None, action.as_str())
-                        } else {
-                            self.entry(&target, None, PropExpr::Expression(alias.into()))
-                        }
+                        let mut entry = self.entry(
+                            &target,
+                            None,
+                            PropExpr::Expression(compact(&target).into()),
+                        );
+                        entry.annotation = Some("@emit-bare".into());
+                        entry
                     } else {
-                        self.value(&required(values.next())?, None)?
+                        let mut entry = self.value(&required(values.next())?, None)?;
+                        entry.annotation = Some("@emit-dynamic".into());
+                        entry
                     };
                     let mut args = vec![action];
-                    if let Some(arg) = values.next() {
-                        args.push(self.value(&arg, Some("arg"))?);
-                    }
-                    self.at(node).ensure(
-                        values.next().is_none(),
-                        "an action accepts at most one payload",
-                    )?;
+                    self.emit_actuals(node, &mut args)?;
                     ("emit", args)
                 }
             }
@@ -905,12 +1149,67 @@ impl Lower {
                     blocks,
                 ));
             }
+            K::MatchHandler => {
+                let entries = self.match_tests(node)?;
+                let arms = children(node, K::HandlerArm)
+                    .map(|arm| {
+                        Ok(self.node(
+                            &arm,
+                            "event-arm",
+                            vec![self.arm_pattern(&arm)?],
+                            self.event_operations(&arm)?,
+                        ))
+                    })
+                    .collect::<Parsed<_>>()?;
+                return Ok(self.node(node, "event-match", entries, arms));
+            }
             _ => return Err(self.error(node, "unsupported compound event operation")),
         };
         Ok(self.node(node, tag, entries, Vec::new()))
     }
+
+    fn emit_actuals(&self, node: &SyntaxNode, args: &mut Vec<Entry>) -> Parsed<()> {
+        let actuals = node.children().filter(|child| {
+            child.kind() == K::RecordField || fret_syntax::ast::Expr::cast(child.clone()).is_some()
+        });
+        // The parenthesized action target is the first expression in the CST.
+        let actuals = actuals.skip(usize::from(child(node, K::Name).is_none()));
+        let mut fields = FxHashSet::default();
+        let mut positional = false;
+        for actual in actuals {
+            if actual.kind() == K::RecordField {
+                self.at(&actual).ensure(
+                    !positional,
+                    "action payload cannot mix positional and named arguments",
+                )?;
+                let name = self.ident(&actual, 0)?;
+                self.at(&actual).ensure(
+                    fields.insert(name.clone()),
+                    "duplicate named action payload field",
+                )?;
+                let value = need(
+                    expressions(&actual).next(),
+                    self.at(&actual),
+                    "missing action payload field value",
+                )?;
+                args.push(self.value(&value, Some(&format!("@arg:{name}")))?);
+            } else {
+                self.at(&actual).ensure(
+                    fields.is_empty(),
+                    "action payload cannot mix positional and named arguments",
+                )?;
+                self.at(&actual).ensure(
+                    !positional,
+                    "an action accepts at most one positional payload",
+                )?;
+                args.push(self.value(&actual, Some("arg"))?);
+                positional = true;
+            }
+        }
+        Ok(())
+    }
 }
 
-fn items_of(node: &SyntaxNode) -> Vec<SyntaxNode> {
-    items(node).collect()
+fn structural_items(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
+    items(node).filter(|item| item.kind() != K::StandaloneLeaf)
 }

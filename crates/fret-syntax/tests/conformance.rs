@@ -1780,3 +1780,20 @@ fn wave_one_block_head_ownership() {
         check("self-modifier owner", source, parse_body_item, false);
     }
 }
+#[test]
+fn expressions_read_underscore_prefixed_locals() {
+    for source in ["_row", "_row.value", "match (7) { _n => _n }"] {
+        let parsed = fret_syntax::parse_expr(source);
+        assert!(
+            parsed.diagnostics().is_empty(),
+            "{source}: {:?}",
+            parsed.diagnostics()
+        );
+    }
+    for source in ["_", "_row::value"] {
+        assert!(
+            !fret_syntax::parse_expr(source).diagnostics().is_empty(),
+            "{source}"
+        );
+    }
+}

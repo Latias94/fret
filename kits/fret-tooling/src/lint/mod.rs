@@ -6,6 +6,7 @@ mod icons;
 mod keyed;
 #[cfg(test)]
 mod lint_tests;
+mod naming;
 mod overlays;
 mod parts;
 mod styles;
@@ -20,6 +21,7 @@ use crate::{Diagnostic, RelatedSpan, compiler_diagnostics::Palettes};
 use self::cascade::StyleIndex;
 use self::parts::{template, template_call};
 
+pub(crate) use naming::{check as naming_lints, filename_warning};
 pub(crate) use parts::rejected_duplicate_parts;
 
 pub(crate) fn skin_contracts(
@@ -128,4 +130,27 @@ fn has_part(node: &BlueprintNode, name: &str) -> bool {
 
 fn literal_bool(entry: Option<&BlueprintEntry>, expected: bool) -> bool {
     matches!(entry.map(|entry| &entry.value), Some(PropExpr::Literal(UiValue::Bool(value))) if *value == expected)
+}
+
+fn emit_action<'a>(blueprint: &'a UiBlueprint, emit: &'a BlueprintNode) -> Option<&'a str> {
+    let target = emit.arg(0)?;
+    if let Some(action) = target.as_str() {
+        return Some(action);
+    }
+    if target.annotation.as_deref() == Some("@emit-bare")
+        && let PropExpr::Expression(alias) = &target.value
+        && !alias.starts_with("self::")
+    {
+        return blueprint
+            .declarations("action")
+            .find(|decl| {
+                decl.span.file_id == emit.span.file_id
+                    && decl
+                        .arg(0)
+                        .and_then(|entry| entry.annotation.as_deref().or_else(|| entry.as_str()))
+                        == Some(alias.as_str())
+            })
+            .and_then(|decl| decl.arg(0)?.as_str());
+    }
+    None
 }

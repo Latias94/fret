@@ -133,7 +133,17 @@ impl Lower {
                 }
             }
             K::StandaloneLeaf => properties.push(self.motion(item)?),
-            K::EmitOp => properties.push(self.operation(item)?),
+            K::EmitOp => {
+                let mut marker = self.operation(item)?;
+                let target = &mut Arc::make_mut(&mut marker.entries)[0];
+                if target.annotation.as_deref() == Some("@emit-bare")
+                    && let PropExpr::Expression(alias) = &target.value
+                    && let Some((action, _)) = self.actions.get(alias)
+                {
+                    target.value = PropExpr::Literal(UiValue::from(action.as_str()));
+                }
+                properties.push(marker);
+            }
             _ => return Err(self.error(item, "unsupported style declaration")),
         }
         Ok(())
@@ -209,8 +219,8 @@ impl Lower {
                     "missing transition curve",
                 )?;
                 let span = span(self.file_id, duration.range());
-                let milliseconds = crate::blueprint::literal_string(duration.text())
-                    .flatten()
+                let milliseconds = crate::value::normalize_numeric(duration.text())
+                    .and_then(|text| crate::blueprint::literal_string(&text).flatten())
                     .filter(|value| matches!(value, UiValue::F64(_)));
                 entries.push(Entry {
                     name: None,
@@ -298,23 +308,20 @@ impl Lower {
         Ok(match value.text() {
             "true" => self.literal(field, Some(name), true),
             "false" => self.literal(field, Some(name), false),
-            text => {
-                if let Ok(number) = text.parse::<i64>() {
-                    self.literal(field, Some(name), number)
-                } else if value.kind() == K::NumCandidate {
-                    self.literal(
-                        field,
-                        Some(name),
-                        UiValue::U64(
-                            text.parse().map_err(|_| {
-                                self.error(field, "directive integer is out of range")
-                            })?,
-                        ),
-                    )
-                } else {
-                    self.literal(field, Some(name), text)
-                }
+            text if value.kind() == K::NumCandidate => {
+                let number = crate::value::normalize_numeric(text).and_then(|text| {
+                    text.parse::<i64>()
+                        .map(UiValue::I64)
+                        .or_else(|_| text.parse::<u64>().map(UiValue::U64))
+                        .ok()
+                });
+                self.literal(
+                    field,
+                    Some(name),
+                    need(number, self.at(field), "directive integer is out of range")?,
+                )
             }
+            text => self.literal(field, Some(name), text),
         })
     }
 
@@ -333,7 +340,12 @@ impl Lower {
                 self.at(&frame),
                 "missing keyframe offset",
             )?;
-            let spelling = value.text();
+            let spelling = need(
+                crate::value::normalize_numeric(value.text()),
+                self.at(&frame),
+                "invalid keyframe offset",
+            )?;
+            let spelling = spelling.as_ref();
             let value = match spelling {
                 "from" => 0.,
                 "to" => 1.,
@@ -387,7 +399,11 @@ impl Lower {
                 self.at(&item),
                 "missing shortcut action",
             )?;
-            let alias = compact(&action);
+            self.at(&action).ensure(
+                matches!(action.kind(), K::NameExpr | K::CallExpr),
+                "shortcut requires an action name or call",
+            )?;
+            let alias = compact(&self.get(&action, K::Name)?);
             let command = self
                 .actions
                 .get(alias.as_str())
@@ -396,10 +412,12 @@ impl Lower {
                 self.literal(&item, None, self.string(&chord)?),
                 self.literal(&action, None, command),
             ];
-            self.at(&action).ensure(
-                action.kind() == K::NameExpr,
-                "shortcut requires an action name",
-            )?;
+            if action.kind() == K::CallExpr {
+                entries[1].annotation = Some("@shortcut-call".into());
+                if let Some(args) = self.shortcut_arguments(&action)? {
+                    entries.push(args);
+                }
+            }
             for field in children(&payload, K::DirectiveField) {
                 let name = self.field_name(&field)?;
                 entries.push(self.field_entry(&field, &name)?);
@@ -413,6 +431,48 @@ impl Lower {
             .into_iter()
             .collect();
         Ok(self.node(node, "keymap", entries, bindings))
+    }
+
+    fn shortcut_arguments(&self, call: &SyntaxNode) -> Parsed<Option<Entry>> {
+        let mut positional = expressions(call);
+        let first = positional.next();
+        if child(call, K::RecordField).is_none() {
+            self.at(call).ensure(
+                positional.next().is_none(),
+                "shortcut expects one positional payload",
+            )?;
+            return first
+                .map(|value| self.value(&value, Some("args")))
+                .transpose();
+        }
+        self.at(call).ensure(
+            first.is_none(),
+            "shortcut cannot mix positional and named payload arguments",
+        )?;
+        let mut delimiters = tokens(call);
+        let open = need(
+            delimiters.find(|token| token.kind() == K::LParen),
+            self.at(call),
+            "missing opening shortcut delimiter",
+        )?;
+        let close = need(
+            delimiters.find(|token| token.kind() == K::RParen),
+            self.at(call),
+            "missing closing shortcut delimiter",
+        )?;
+        let text = call.text();
+        let start = call.range().start;
+        let fields =
+            &text[(open.range().end - start) as usize..(close.range().start - start) as usize];
+        Ok(Some(Entry {
+            name: Some("args".into()),
+            annotation: Some("@shortcut-fields".into()),
+            value: PropExpr::Expression(format!("{{{fields}}}").into()),
+            span: span(
+                self.file_id,
+                TextRange::new(open.range().start, close.range().end),
+            ),
+        }))
     }
 }
 
