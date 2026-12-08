@@ -353,6 +353,7 @@ enum HoldInput {
         gesture: GestureId,
         candidate: ArenaCandidateId,
         started_ns: u64,
+        resumed: Duration,
     },
     Key(HoldKey),
     GamepadTrigger(GamepadAxis),
@@ -508,7 +509,7 @@ impl Hold {
             (
                 InputEvent::PointerLeave { id } | InputEvent::PointerCancel { id },
                 HoldInput::Pointer { id: held, .. },
-            ) => *id == held,
+            ) if *id == held && !self.decaying => true,
             (InputEvent::PointerMove { id, point, .. }, HoldInput::Pointer { id: held, .. })
                 if *id == held && !self.decaying =>
             {
@@ -1774,15 +1775,24 @@ impl BaseRuntime {
                     strict_tap: false,
                 });
             }
-            ControlKind::HoldButton if choices.hold.is_none() => {
+            ControlKind::HoldButton
+                if choices.hold.is_none_or(|hold| {
+                    hold.decaying && hold.seat == seat && hold.target == target
+                }) =>
+            {
                 let Some(action) = press_target(control, target) else {
                     return;
                 };
+                let resumed = choices
+                    .hold
+                    .filter(|hold| hold.decaying && hold.seat == seat && hold.target == target)
+                    .map_or(Duration::ZERO, |hold| hold.elapsed);
                 let identity = tree.semantics_id(target);
                 let focused = tree.focused_for_seat(seat) == Some(target);
                 let duration = choices.hold_duration;
+                let remaining = duration.saturating_sub(resumed);
                 let millis =
-                    u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
+                    u64::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
                 let Ok(candidate) =
                     collect.register_hold(owner, depth, millis, choices.cancel_threshold)
                 else {
@@ -1803,9 +1813,10 @@ impl BaseRuntime {
                         gesture,
                         candidate,
                         started_ns: sequence.time_ns,
+                        resumed,
                     },
                     duration,
-                    elapsed: Duration::ZERO,
+                    elapsed: resumed,
                     decaying: false,
                 };
                 if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
@@ -2036,8 +2047,11 @@ impl BaseRuntime {
         {
             return (true, None);
         }
+        let mut resumed_elapsed = Duration::ZERO;
         if let Some(hold) = choices.hold {
-            if hold.live(tree, control) {
+            if hold.decaying && hold.seat == seat && hold.target == target {
+                resumed_elapsed = hold.elapsed;
+            } else if hold.live(tree, control) {
                 if !matches!(hold.input, HoldInput::Confirm)
                     || hold.seat != seat
                     || hold.source != source
@@ -2050,8 +2064,9 @@ impl BaseRuntime {
                 self.end_hold(tree, id);
                 self.project(tree, id);
                 return (true, emitted);
+            } else {
+                self.end_hold(tree, id);
             }
-            self.end_hold(tree, id);
         }
         let control = &self.controls[id];
         let Behavior::Choices(choices) = &control.behavior else {
@@ -2075,7 +2090,7 @@ impl BaseRuntime {
             focused: true,
             input: HoldInput::Confirm,
             duration: choices.hold_duration,
-            elapsed: Duration::ZERO,
+            elapsed: resumed_elapsed,
             decaying: false,
         };
         self.begin_hold(tree, id, hold);
@@ -2138,6 +2153,7 @@ impl BaseRuntime {
             gesture,
             candidate,
             started_ns,
+            resumed,
             ..
         } = hold.input
         else {
@@ -2149,9 +2165,10 @@ impl BaseRuntime {
         let elapsed = hold
             .elapsed
             .saturating_add(elapsed.min(Duration::from_millis(50)));
-        let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        let since_start = elapsed.saturating_sub(resumed);
+        let since_start_ns = u64::try_from(since_start.as_nanos()).unwrap_or(u64::MAX);
         let now = started_ns
-            .saturating_add(elapsed_ns)
+            .saturating_add(since_start_ns)
             .max((tree.input_time() * 1e9) as u64);
         if tree
             .next_gesture_deadline()
@@ -2167,7 +2184,8 @@ impl BaseRuntime {
             hold.elapsed = if claimed {
                 hold.duration
             } else {
-                let sampled = Duration::from_nanos(now.saturating_sub(started_ns));
+                let sampled =
+                    resumed.saturating_add(Duration::from_nanos(now.saturating_sub(started_ns)));
                 sampled.min(hold.duration.saturating_sub(Duration::from_nanos(1)))
             };
             if let Behavior::Choices(choices) = &mut self.controls[id].behavior {

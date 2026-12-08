@@ -38,7 +38,16 @@ impl Menus {
                 root.semantics.actions = A::ACTIVATE;
             }
             root.semantics.focus_when_disabled = true;
-            activation(tree, control.root, FocusMode::Click, MENU_KEYS);
+            activation(
+                tree,
+                control.root,
+                if self.focus_order.contains(&control.root) {
+                    FocusMode::All
+                } else {
+                    FocusMode::Click
+                },
+                MENU_KEYS,
+            );
         } else if self.kind == ControlKind::MenuBar {
             root.semantics.orientation = Some(Orientation::Horizontal);
         } else if self.kind == ControlKind::ContextMenu && control.part(TRIGGER).is_none() {

@@ -197,6 +197,7 @@ impl BaseRuntime {
                 .then_some(contact)
             })
             .collect();
+        let root = self.controls[id].root;
         let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
             return;
         };
@@ -213,6 +214,11 @@ impl BaseRuntime {
             menu.focus_order.clear();
             if from_bar {
                 menu.focus_order.extend(trigger);
+            }
+        } else if menu.checkable() || menu.kind == ControlKind::MenuItem {
+            menu.focus_order.clear();
+            if from_bar {
+                menu.focus_order.push(root);
             }
         }
         if menu.layer != content {
@@ -388,8 +394,17 @@ impl BaseRuntime {
             {
                 let node = part.node;
                 if let Some(nested) = self.control(node) {
-                    if is_bar && let Some(entry) = self.controls[nested].part(TRIGGER) {
-                        activation(tree, entry, FocusMode::All, BAR_KEYS | Typeahead::KEYS);
+                    if is_bar {
+                        if let Some(entry) = self.controls[nested].part(TRIGGER) {
+                            activation(tree, entry, FocusMode::All, BAR_KEYS | Typeahead::KEYS);
+                        } else if matches!(
+                            self.controls[nested].spec.kind,
+                            ControlKind::MenuItem
+                                | ControlKind::MenuItemCheckbox
+                                | ControlKind::MenuItemRadio
+                        ) {
+                            activation(tree, node, FocusMode::All, MENU_KEYS);
+                        }
                     }
                     continue;
                 }

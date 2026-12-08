@@ -6,6 +6,7 @@ impl BaseRuntime {
     pub(crate) fn menu_typeahead_active(
         &self,
         tree: &UiTree,
+        seat: SeatId,
         target: NodeId,
         now: std::time::Duration,
     ) -> bool {
@@ -13,7 +14,7 @@ impl BaseRuntime {
             let (id, _) = self.target(tree, target)?;
             self.menu_bar_for(tree, id)
         }).and_then(|id| self.controls.get(id)).is_some_and(|control| {
-            matches!(&control.behavior, Behavior::Menus(menu) if menu.typeahead.iter().any(|(surface, seat, search)| *surface == tree.interaction_root(target) && *seat == SeatId::PRIMARY && search.buffer.is_active(now)))
+            matches!(&control.behavior, Behavior::Menus(menu) if menu.typeahead.iter().any(|(surface, owner, search)| *surface == tree.interaction_root(target) && *owner == seat && search.buffer.is_active(now)))
         })
     }
 
@@ -397,7 +398,7 @@ impl BaseRuntime {
                 .handled();
         }
         if let Some(bar) = bar
-            && horizontal
+            && (horizontal || (popup == Some(bar) && matches!(key, KeyCode::Home | KeyCode::End)))
         {
             let previous = self.bar_popup(input.tree, bar);
             let current = previous
@@ -420,15 +421,22 @@ impl BaseRuntime {
                         && menu_scope_eligible(input.tree, node, input.surface)
                 })
                 .collect();
-            let step = fret_core::behaviors::FocusStep {
-                direction: if forward {
-                    fret_core::behaviors::FocusDirection::Forward
-                } else {
-                    fret_core::behaviors::FocusDirection::Backward
-                },
-                wrap: true,
+            let next = match key {
+                KeyCode::Home => order.first().copied(),
+                KeyCode::End => order.last().copied(),
+                _ => {
+                    let step = fret_core::behaviors::FocusStep {
+                        direction: if forward {
+                            fret_core::behaviors::FocusDirection::Forward
+                        } else {
+                            fret_core::behaviors::FocusDirection::Backward
+                        },
+                        wrap: true,
+                    };
+                    fret_core::behaviors::RovingFocus::step(&order, current, step)
+                }
             };
-            if let Some(next) = fret_core::behaviors::RovingFocus::step(&order, current, step) {
+            if let Some(next) = next {
                 self.switch_bar_menu(input, bar, previous, next);
             }
             return true;
@@ -436,6 +444,9 @@ impl BaseRuntime {
         let Some(popup) = popup.or(bar.filter(|_| menu.kind == ControlKind::MenuBar)) else {
             return false;
         };
+        if self.controls[popup].spec.kind == ControlKind::MenuBar {
+            return false;
+        }
         let next = next_roving(
             input.tree,
             input.surface,

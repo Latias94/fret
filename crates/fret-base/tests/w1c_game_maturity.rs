@@ -176,6 +176,184 @@ fn hold_button_supports_arbitrary_key_gamepad_trigger_and_smooth_decay() {
 }
 
 #[test]
+fn hold_button_pointer_and_confirm_resume_smooth_decay_and_survive_pointer_leave() {
+    let source = r#"@fret(1)
+    action fired()
+    template Main {
+        hold_button {
+            key: "hold_ptr"
+            hold-ms: 400
+            decay-rate: 1.0
+            on press => emit fired()
+            box @part(trigger) { key: "trig_ptr"; width: 100px; height: 40px }
+        }
+    }
+    "#;
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let root = mounted.root();
+    let trig = tree.find_by_key(root, "trig_ptr").unwrap();
+    let rect = tree.bounds(trig).unwrap();
+    let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+
+    // 1. Pointer hold for 200ms (halfway), then release early.
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point: center,
+            button: PointerButton::Primary,
+        },
+    );
+    let mut frame = 1u64;
+    for _ in 0..4 {
+        runtime.advance(&mut tree, &mut store, frame, Duration::from_millis(50));
+        frame += 1;
+    }
+    assert_eq!(tree.state_attr(trig, "data-state"), Some("holding"));
+
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            point: center,
+            button: PointerButton::Primary,
+        },
+    );
+    // Moving the pointer out of the window during smooth decay must not snap decay progress to zero.
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerLeave {
+            id: PointerId::Mouse,
+        },
+    );
+    for _ in 0..2 {
+        runtime.advance(&mut tree, &mut store, frame, Duration::from_millis(50));
+        frame += 1;
+    }
+    assert_eq!(
+        tree.state_attr(trig, "data-state"),
+        Some("holding"),
+        "decaying pointer hold should stay active after PointerLeave until elapsed decays to zero"
+    );
+
+    // 2. Re-press with pointer mid-decay (~100ms remaining progress -> needs 300ms, NOT full 400ms).
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point: center,
+            button: PointerButton::Primary,
+        },
+    );
+    for _ in 0..6 {
+        runtime.advance(&mut tree, &mut store, frame, Duration::from_millis(50));
+        frame += 1;
+    }
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .actions;
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action.action, UiAction::Trigger { .. })),
+        "pointer re-press during smooth decay must resume progress and fire after remaining duration"
+    );
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            point: center,
+            button: PointerButton::Primary,
+        },
+    );
+
+    // 3. Keyboard hold -> early release -> Confirm mid-decay resumes from partial progress.
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, trig));
+    let enter = KeyStroke {
+        key: KeyCode::Enter,
+        modifiers: Modifiers::default(),
+        physical_key: None,
+    };
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::KeyDown {
+            stroke: enter.clone(),
+            repeat: false,
+        },
+    );
+    for _ in 0..4 {
+        runtime.advance(&mut tree, &mut store, frame, Duration::from_millis(50));
+        frame += 1;
+    }
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::KeyUp { stroke: enter },
+    );
+    for _ in 0..2 {
+        runtime.advance(&mut tree, &mut store, frame, Duration::from_millis(50));
+        frame += 1;
+    }
+    assert_eq!(tree.state_attr(trig, "data-state"), Some("holding"));
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            seat: SeatId::PRIMARY,
+            device: ActiveInputDevice::Gamepad,
+        },
+    );
+    for _ in 0..6 {
+        runtime.advance(&mut tree, &mut store, frame, Duration::from_millis(50));
+        frame += 1;
+    }
+    // Second Confirm commits once the resumed Confirm hold reaches full duration.
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            seat: SeatId::PRIMARY,
+            device: ActiveInputDevice::Gamepad,
+        },
+    );
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .actions;
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action.action, UiAction::Trigger { .. })),
+        "Confirm during smooth decay must resume progress and fire after remaining duration"
+    );
+}
+
+#[test]
 fn radial_menu_handles_gamepad_stick_snapback_guard_dpad_ring_step_and_confirm() {
     let source = r#"@fret(1)
     action picked(String)

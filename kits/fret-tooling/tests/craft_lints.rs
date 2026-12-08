@@ -371,8 +371,14 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
         .iter()
         .flat_map(|uri| check_assets(&mut provider, uri, &tags))
         .filter(|item| {
-            matches!(item.code, IMPORT | STYLE)
-                || item.message.starts_with("unused file-private style ")
+            matches!(
+                item.code,
+                IMPORT
+                    | STYLE
+                    | "W142_ARIA_HIDDEN_BLOCKS_PAINT"
+                    | "W143_FIXED_LINE_HEIGHT_WITH_SCALABLE_FONT"
+                    | "W144_FULL_WIDTH_CHILD_IN_HORIZONTAL_BOX"
+            ) || item.message.starts_with("unused file-private style ")
         })
         .map(|item| item.compact())
         .collect();

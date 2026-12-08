@@ -1606,3 +1606,101 @@ template Main { text("Item") { class: "row" } }"#,
         0,
     );
 }
+
+#[test]
+fn w144_full_width_flow_child_in_horizontal_box_warns_while_column_wrap_and_absolute_pass() {
+    let count = |body: &str, expected: usize| {
+        let source = format!("@fret(1)\n{body}\n");
+        let blueprint = parse_blueprint(&source).unwrap();
+        let mut provider = MemoryAssetProvider::default();
+        let (compiled, diagnostics) = check_blueprint(&blueprint, &mut provider, &standard_tags());
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        let hits: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|issue| {
+                issue.code == "W144_FULL_WIDTH_CHILD_IN_HORIZONTAL_BOX"
+                    && issue.severity == Severity::Warning
+            })
+            .collect();
+        assert_eq!(hits.len(), expected, "{hits:?}\nsource:\n{source}");
+    };
+
+    // 1. Plain horizontal `box` with sibling text + `width: 100%` cooldown bar -> W144 = 1.
+    count(
+        r#"template Main {
+    box {
+        text("Medkit")
+        box { width: 100%; height: 4px }
+    }
+}"#,
+        1,
+    );
+
+    // 2. Column `box` (`flex-direction: "column"`) -> W144 = 0.
+    count(
+        r#"template Main {
+    box {
+        flex-direction: "column"
+        text("Medkit")
+        box { width: 100%; height: 4px }
+    }
+}"#,
+        0,
+    );
+
+    // 3. Wrapping horizontal `box` (`flex-wrap: "wrap"`) -> W144 = 0.
+    count(
+        r#"template Main {
+    box {
+        flex-wrap: "wrap"
+        text("Header")
+        box { width: 100%; height: 4px }
+    }
+}"#,
+        0,
+    );
+
+    // 4. Absolute-positioned full-width fill overlay inside horizontal `box` -> W144 = 0.
+    count(
+        r#"template Main {
+    box {
+        box { position: "absolute"; width: 100%; height: 100% }
+        text("Label")
+    }
+}"#,
+        0,
+    );
+
+    // 5. Single full-width child inside horizontal `box` -> W144 = 0.
+    count(
+        r#"template Main {
+    box {
+        box { width: 100%; height: 4px }
+    }
+}"#,
+        0,
+    );
+
+    // 6. Forwarded `...root` container that may receive `flex-direction: "column"` -> W144 = 0.
+    count(
+        r#"template Card {
+    forward root: Props<Layout>
+    box ...root {
+        text("Title")
+        box { width: 100%; height: 4px }
+    }
+}"#,
+        0,
+    );
+
+    // 7. Layered popover sibling (`layer: "popover"`) is out-of-flow -> W144 = 0.
+    count(
+        r#"template Picker {
+    box {
+        button &trigger { width: 100%; label: "Choose" }
+        box &panel { layer: "popover"; text("Option") }
+    }
+}"#,
+        0,
+    );
+}

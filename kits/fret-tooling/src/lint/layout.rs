@@ -112,6 +112,9 @@ impl<'a> SkinLint<'a> {
                 Some(display @ ("flex" | "grid")) => {
                     self.check_layout(node, &styles, parent);
                     if !node.children.is_empty() {
+                        if display == "flex" {
+                            self.check_horizontal_box_full_width_children(node, &styles, index);
+                        }
                         let child_parent = LayoutParent::new(node, &styles, display);
                         self.walk_layout(&node.children, index, child_parent);
                     }
@@ -221,6 +224,96 @@ impl<'a> SkinLint<'a> {
             );
         }
     }
+
+    /// W144: Plain `box`/`row`/`button` defaults to `flex-direction: "row"` (`nowrap`).
+    /// Placing a `width: 100%` in-flow child beside siblings crushes or pushes siblings off-screen
+    /// (usually caused by forgetting `flex-direction: "column"` / `<col>`).
+    fn check_horizontal_box_full_width_children(
+        &mut self,
+        container: &'a BlueprintNode,
+        styles: &NodeStyles<'a, '_>,
+        index: &StyleIndex<'a>,
+    ) {
+        if !matches!(container.tag.as_str(), "box" | "row" | "button")
+            || forwards_layout(container)
+            || styles.could_supply("flex-direction", |entry| {
+                matches!(entry.as_str(), Some("column" | "column-reverse"))
+            })
+            || styles.could_supply("flex-wrap", |entry| {
+                matches!(entry.as_str(), Some("wrap" | "wrap-reverse"))
+            })
+        {
+            return;
+        }
+        let mut in_flow_siblings = 0usize;
+        let mut full_width_children: Vec<&'a BlueprintEntry> = Vec::new();
+        for child in &container.children {
+            if literal_bool(child.prop("when"), false) {
+                continue;
+            }
+            match child.tag.as_str() {
+                "if" | "else-if" | "else" | "for" | "match" | "match-arm" | "slot"
+                | "virtual-for" | "use" | "param" | "state" | "computed" | "out" | "let"
+                | "event" | "provide" | "consume" | "on" | "tokens" | "style" => continue,
+                tag if tag.starts_with('@') => continue,
+                _ => {}
+            }
+            if has_part(child, "content")
+                || child.prop("layer").is_some()
+                || child.prop("@anchor-to").is_some()
+            {
+                continue;
+            }
+            let child_styles = index.for_node(child);
+            if keyword(&child_styles, "display", "flex") == Some("none")
+                || child_styles.could_supply("position", |entry| {
+                    matches!(entry.as_str(), Some("absolute" | "fixed"))
+                })
+            {
+                continue;
+            }
+            in_flow_siblings += 1;
+            if let Some(width) = child_styles
+                .definite_property("width")
+                .filter(|entry| full_height(&entry.value))
+            {
+                full_width_children.push(width);
+            }
+        }
+        if in_flow_siblings < 2 {
+            return;
+        }
+        for width in full_width_children {
+            let mut item = self.warning(
+                width.span,
+                "W144_FULL_WIDTH_CHILD_IN_HORIZONTAL_BOX",
+                format!(
+                    "`width: 100%` on a flow child beside siblings inside a non-wrapping horizontal `{}` crushes or overflows its siblings",
+                    container.tag
+                ),
+                "add `flex-direction: \"column\"` (or use `col`) on the parent container, or replace `width: 100%` with `flex-grow: 1; min-width: 0px`",
+            );
+            item.related_spans.push(self.related(
+                container.span,
+                format!(
+                    "Parent `{}` defaults to horizontal `row` layout without wrapping",
+                    container.tag
+                ),
+            ));
+            self.warn_once(item);
+        }
+    }
+}
+
+fn forwards_layout(node: &BlueprintNode) -> bool {
+    node.entries.iter().any(|entry| {
+        (entry.name.is_none() && entry.as_str() == Some("...rest"))
+            || entry.name.as_deref().is_some_and(|name| {
+                name.starts_with("@forward:") || name.starts_with("@export-part:")
+            })
+    }) || node
+        .prop("class")
+        .is_some_and(|entry| !matches!(entry.value, PropExpr::Literal(_)))
 }
 
 fn keyword<'a>(styles: &NodeStyles<'a, '_>, name: &str, default: &'a str) -> Option<&'a str> {

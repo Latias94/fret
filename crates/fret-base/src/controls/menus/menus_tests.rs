@@ -266,3 +266,152 @@ fn radio_loser_settles_through_its_writer_authority() {
         );
     }
 }
+
+#[test]
+fn menu_bar_respects_horizontal_axis_disabled_home_end_and_seat_typeahead_space() {
+    use fret_core::{DispatchOptions, InputEvent, KeyCode, KeyStroke, Modifiers};
+
+    let module = parse_blueprint(
+        r#"
+            @fret(1)
+            action pick(String)
+            template Main {
+                menu_bar &bar {
+                    key: "bar"
+                    flex-direction: "row"
+                    menu &disabled_first @part(entry) {
+                        disabled: true
+                        box @part(trigger) { key: "disabled_first"; width: 60px; height: 28px; aria-label: "Alpha" }
+                        col @part(content) {
+                            menu_item @part(entry) { key: "a1"; height: 24px; aria-label: "One" }
+                        }
+                    }
+                    menu_item &direct_a @part(entry) {
+                        key: "direct_a"
+                        width: 60px
+                        height: 28px
+                        aria-label: "Direct One"
+                        on select => emit pick("direct_a")
+                    }
+                    menu &file @part(entry) {
+                        box @part(trigger) { key: "file"; width: 60px; height: 28px; aria-label: "File" }
+                        col @part(content) {
+                            menu_item @part(entry) { key: "save_all"; height: 24px; aria-label: "Save All" }
+                            menu_item @part(entry) { key: "save_as"; height: 24px; aria-label: "Save As" }
+                        }
+                    }
+                    menu_item &direct_b @part(entry) {
+                        key: "direct_b"
+                        width: 60px
+                        height: 28px
+                        aria-label: "Direct Two"
+                        on select => emit pick("direct_b")
+                    }
+                    menu &disabled_last @part(entry) {
+                        disabled: true
+                        box @part(trigger) { key: "disabled_last"; width: 60px; height: 28px; aria-label: "Omega" }
+                        col @part(content) {
+                            menu_item @part(entry) { key: "z1"; height: 24px; aria-label: "Last" }
+                        }
+                    }
+                }
+            }
+        "#,
+    )
+    .unwrap()
+    .compile(CONTROL_TAGS)
+    .unwrap();
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = module
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let surface = mount.root();
+    let mut base = BaseRuntime::default();
+    base.attach(&mut tree, &mut store, &mount).unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([400.0, 200.0])));
+    base.sync_layout(&mut tree);
+
+    let [direct_a, file, direct_b] =
+        ["direct_a", "file", "direct_b"].map(|name| tree.find_by_key(surface, name).unwrap());
+
+    // 1. Direct non-trigger items inside a horizontal menu_bar must ignore ArrowUp/ArrowDown.
+    assert!(tree.set_focus_for_seat(surface, SeatId::PRIMARY, direct_a));
+    for key in [
+        KeyCode::Arrow(NavDirection::Down),
+        KeyCode::Arrow(NavDirection::Up),
+    ] {
+        let _ = base.dispatch(
+            &mut tree,
+            &mut store,
+            surface,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(key, Modifiers::default()),
+                repeat: false,
+            },
+            DispatchOptions::default(),
+        );
+        assert_eq!(
+            tree.focused_for_seat(SeatId::PRIMARY),
+            Some(direct_a),
+            "vertical arrow must not step sideways across a horizontal menu_bar"
+        );
+    }
+
+    // 2. Home and End on a menu_bar must skip disabled menu triggers at both ends.
+    assert!(tree.set_focus_for_seat(surface, SeatId::PRIMARY, file));
+    let _ = base.dispatch(
+        &mut tree,
+        &mut store,
+        surface,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Home, Modifiers::default()),
+            repeat: false,
+        },
+        DispatchOptions::default(),
+    );
+    assert_eq!(tree.focused_for_seat(SeatId::PRIMARY), Some(direct_a));
+
+    let _ = base.dispatch(
+        &mut tree,
+        &mut store,
+        surface,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::End, Modifiers::default()),
+            repeat: false,
+        },
+        DispatchOptions::default(),
+    );
+    assert_eq!(tree.focused_for_seat(SeatId::PRIMARY), Some(direct_b));
+
+    // 3. Multi-seat menu_typeahead_active must isolate typeahead buffers by seat.
+    let seat2 = SeatId(2);
+    let now = Typeahead::input_time(&tree);
+    assert!(!base.menu_typeahead_active(&tree, SeatId::PRIMARY, direct_a, now));
+    assert!(!base.menu_typeahead_active(&tree, seat2, direct_a, now));
+    let _ = base.dispatch(
+        &mut tree,
+        &mut store,
+        surface,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Character("d".into()), Modifiers::default()),
+            repeat: false,
+        },
+        DispatchOptions::default(),
+    );
+    let now = Typeahead::input_time(&tree);
+    assert!(base.menu_typeahead_active(&tree, SeatId::PRIMARY, direct_a, now));
+    assert!(
+        !base.menu_typeahead_active(&tree, seat2, direct_a, now),
+        "primary seat typeahead must not mark secondary seat typeahead active"
+    );
+}

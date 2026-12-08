@@ -770,7 +770,7 @@ impl BaseRuntime {
                 || self
                     .tree_view(id)
                     .is_some_and(|view| view.typeahead_active(now))
-                || self.menu_typeahead_active(tree, node, now);
+                || self.menu_typeahead_active(tree, event.seat(), node, now);
             tree.set_control_typeahead_space(node, active && !snapshot.composing);
         }
         if snapshot.composing
