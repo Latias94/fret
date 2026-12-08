@@ -4,7 +4,7 @@ version = "0.1.0"
 schema_version = 1
 authors = ["Fret contributors"]
 description = "Native Fret UI language configuration and optional language server support."
-repository = "https://github.com/Latias94/fret"
+repository = "https://github.com/fret-ui/fret"
 
 [language_servers.fret-lsp]
 name = "Fret Language Server"

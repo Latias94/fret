@@ -6,7 +6,7 @@
 2. Implement `HostApp` to consume UI actions and update application state. Run the session with `HostSession::run`.
 3. Let the session create its GPU context, or supply one with `HostSession::with_gpu` and implement the shared-GPU recovery hooks.
 
-If you already own the event loop and render passes, use `fret-core`, `fret-base`, and `fret-wgpu` directly. See the [engine integration guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md) for that route.
+If you already own the event loop and render passes, use `fret-core`, `fret-base`, and `fret-wgpu` directly. See the [engine integration guide](https://github.com/fret-ui/fret/blob/main/docs/engine-integration.md) for that route.
 
 ## Docking
 

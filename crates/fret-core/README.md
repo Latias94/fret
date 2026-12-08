@@ -7,6 +7,6 @@
 3. Translate platform input into `InputEvent`s, dispatch them through `UiTree::dispatch`, and drain `UiAction`s to update the application model.
 4. Extract a backend-neutral `DrawList` with `paint::extract_draw_list`. Use `fret-a11y` separately if you need native accessibility projection.
 
-Optional `complex-scripts` and `system-fonts` features enable additional text shaping and system font discovery, respectively. See the [engine integration guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md) for the full hostless frame flow.
+Optional `complex-scripts` and `system-fonts` features enable additional text shaping and system font discovery, respectively. See the [engine integration guide](https://github.com/fret-ui/fret/blob/main/docs/engine-integration.md) for the full hostless frame flow.
 
 Licensed under either MIT or Apache-2.0, at your option.

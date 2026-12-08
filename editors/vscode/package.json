@@ -7,7 +7,7 @@
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Latias94/fret.git",
+    "url": "https://github.com/fret-ui/fret.git",
     "directory": "editors/vscode"
   },
   "engines": { "vscode": "^1.90.0" },
