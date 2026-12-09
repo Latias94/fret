@@ -4,7 +4,9 @@ use std::{
 };
 
 use accesskit::{Action, Node, NodeId as AccessId, Role};
-use fret_core::{NodeEligibility, NodeId, OccupantId, UiTree, behaviors::Interaction};
+use fret_core::{
+    NodeEligibility, NodeId, OccupantId, UiTree, behaviors::Interaction, layout::RevealAlignment,
+};
 
 use crate::{
     ExposureIdentity, F, ProjectionScope, ancestors, next_exposure, without_inline_objects,
@@ -46,6 +48,8 @@ pub struct VirtualReveal {
     pub container: NodeId,
     /// Focus or scroll action requested by the accessibility consumer.
     pub action: Action,
+    /// Preferred physical horizontal and vertical reveal alignment.
+    pub alignment: [RevealAlignment; 2],
     pub(super) address: AccessId,
 }
 

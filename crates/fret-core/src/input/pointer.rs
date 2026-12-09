@@ -18,7 +18,8 @@ use crate::{
     ActiveInputDevice, InputRoutePolicy, NodeId, OccupantId, PseudoState, RoutingVerdict, SeatId,
     UiTree,
     behaviors::{DismissReason, FocusCause, Interaction, Layer, OutsidePressPolicy},
-    layout::scroll::WheelRoute,
+    layout::{logical_axis::drag_sign, scroll::WheelRoute},
+    semantics::Orientation,
     tree::accessors,
 };
 
@@ -2414,10 +2415,19 @@ impl UiTree {
             if self.styles.flags[id].scroll_axes() != attempted {
                 continue;
             }
-            if self.scroll_can_move(id, axis, delta[axis]) || self.scroll_contains(id, delta) {
+            let orientation = if axis == 0 {
+                Orientation::Horizontal
+            } else {
+                Orientation::Vertical
+            };
+            let sign = drag_sign(orientation, self.layout.direction(id).is_rtl());
+            let mut physical = delta;
+            physical[axis] *= sign;
+            if self.scroll_can_move(id, axis, physical[axis]) || self.scroll_contains(id, physical)
+            {
                 let (changed, residual, contained) =
-                    self.step_wheel::<TRACE>(hit, id, delta, attempted);
-                delta = residual;
+                    self.step_wheel::<TRACE>(hit, id, physical, attempted);
+                delta[axis] = residual[axis] * sign;
                 consumed |= changed || contained;
                 if delta[axis].abs() < 0.01 {
                     break;

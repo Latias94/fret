@@ -11,8 +11,8 @@ use fret_base::BaseRuntime;
 use fret_canvas::Painter2D;
 use fret_core::{
     ChangeSource, CueId, CueTrigger, EditMode, EditPhase, EventKind, HapticKind, InputEvent,
-    InputResponse, NodeId, NodeKind, PathId, PseudoState, SeatId, TransactionId, UiAction, UiCue,
-    UiTree,
+    InputResponse, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, PathId, PseudoState, SeatId,
+    TransactionId, UiAction, UiCue, UiTree,
     layout::{LayoutPass, Length, ViewportMetrics},
     observe::{CoreFrameStats, UiObserver},
     semantics::SemanticsFlags,
@@ -990,6 +990,117 @@ fn replacing_a_computed_expression_revokes_its_old_value_in_store_and_dag() {
             &UiValue::Null
         );
     }
+}
+
+#[test]
+fn store_draft_conflicts_keep_the_text_and_the_newer_host_value() {
+    let mut scene = Scene::new();
+    let count = scene.store.find_path("host.count").unwrap();
+    let credential = scene.store.find_path("host.credential").unwrap();
+    scene.open();
+    scene.click("show_store");
+    scene.action(actions::SELECT_PATH, count.0);
+    assert_eq!(scene.model("store_draft"), &"7".into());
+
+    let draft = scene.path("store_draft");
+    assert!(scene.store.set(draft, "13".into()));
+    assert!(scene.store.set(count, 19.into()));
+    let revision = scene.store.revision(count);
+    scene.sync();
+    scene.click("apply");
+    assert_eq!(
+        get(get(scene.model("store_model"), "issue"), "code"),
+        &"revision-conflict".into()
+    );
+    assert_eq!(scene.model("store_draft"), &"13".into());
+    assert_eq!(scene.store.get(count), Some(&19.into()));
+    assert_eq!(scene.store.revision(count), revision);
+
+    scene.action(actions::SELECT_PATH, credential.0);
+    scene.action(actions::SELECT_PATH, count.0);
+    assert_eq!(scene.model("store_draft"), &"19".into());
+    assert!(scene.store.set(draft, "21".into()));
+    scene.click("apply");
+    assert_eq!(get(scene.model("store_model"), "issue"), &UiValue::Null);
+    assert_eq!(scene.store.get(count), Some(&21.into()));
+
+    assert!(scene.store.set(count, 23.into()));
+    scene.action(actions::APPLY_DRAFT, 27);
+    assert_eq!(
+        get(get(scene.model("store_model"), "issue"), "code"),
+        &"revision-conflict".into()
+    );
+    assert_eq!(scene.model("store_draft"), &"21".into());
+    assert_eq!(scene.store.get(count), Some(&23.into()));
+}
+
+#[test]
+fn store_draft_keeps_its_revision_during_an_unpublished_text_edit() {
+    let mut scene = Scene::new();
+    let count = scene.store.find_path("host.count").unwrap();
+    scene.open();
+    let enter_skin = skin(&SKIN.replace(
+        "value <=> store_draft using change",
+        "value <=> store_draft using enter",
+    ));
+    scene
+        .tools
+        .replace_skin(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.subject],
+            &enter_skin,
+        )
+        .unwrap();
+    scene.click("show_store");
+    scene.action(actions::SELECT_PATH, count.0);
+
+    let editor = scene.control("draft");
+    let root = scene.subject.root();
+    scene.tree.set_focus(Some(editor));
+    assert!(scene.tree.set_text_selection_utf16(editor, [0, 1]));
+    let _ = scene.tree.dispatch(
+        root,
+        InputEvent::TextCommit("13".into()),
+        Default::default(),
+    );
+    assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "13");
+    assert_eq!(scene.model("store_draft"), &"7".into());
+
+    assert!(scene.store.set(count, 19.into()));
+    scene.sync();
+    assert_eq!(scene.model("store_draft"), &"7".into());
+    assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "13");
+    let _ = scene.tree.dispatch(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke {
+                physical_key: None,
+                key: KeyCode::Enter,
+                modifiers: Modifiers::default(),
+            },
+            repeat: false,
+        },
+        Default::default(),
+    );
+    scene.sync();
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .next()
+            .is_none()
+    );
+    assert_eq!(scene.model("store_draft"), &"13".into());
+    scene.click("apply");
+    assert_eq!(
+        get(get(scene.model("store_model"), "issue"), "code"),
+        &"revision-conflict".into()
+    );
+    assert_eq!(scene.model("store_draft"), &"13".into());
+    assert_eq!(scene.store.get(count), Some(&19.into()));
 }
 
 #[test]

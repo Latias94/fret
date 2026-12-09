@@ -41,7 +41,7 @@ impl ChatOverlay {
     ) -> Result<Self, StackError> {
         let root = tree.occupant_id(root).ok_or(StackError::InvalidLayer)?;
         stack.check_layer(tree, root)?;
-        if stack.has_layer_any_seat(root) {
+        if stack.has_layer_any_seat(tree, root) {
             return Err(StackError::LayerAlreadyOpen);
         }
         set_pointer_filter(tree, root, PointerFilter::IgnoreTree);

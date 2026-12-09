@@ -1716,7 +1716,7 @@ impl UiTree {
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
         /// Reports retained work that needs frame ticks, including caller-driven shortcut timeouts.
         /// Infinite animations only wake while their branch is eligible for paint.
-        pub fn has_active_animations(&self) -> bool = self.scroll_motion.running() || self.has_tooltip_work()
+        pub fn has_active_animations(&self) -> bool = self.scroll_motion.running()
             || self.has_edge_scroll_work()
             || self.has_gamepad_work()
             || self.keymap_needs_frame()

@@ -322,6 +322,10 @@ impl TouchPositions {
         self.mouse_echo.clear();
     }
 
+    pub(super) fn drain_presses(&mut self) -> impl Iterator<Item = PhysicalPress> + '_ {
+        self.positions.drain().map(|(_, contact)| contact.press)
+    }
+
     pub(super) fn forget(&mut self, pointer: PointerId) {
         if matches!(pointer, PointerId::Touch(_)) {
             self.positions

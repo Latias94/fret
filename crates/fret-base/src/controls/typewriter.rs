@@ -12,7 +12,7 @@ use fret_core::{
     semantics::{LiveRegion, SemanticsRole as R},
 };
 use fret_data::{
-    DataStore, UiValue,
+    UiValue,
     schema::{PropSpec, PropType},
 };
 use smol_str::SmolStr;
@@ -67,9 +67,9 @@ pub(crate) struct Typewriter {
     paused: bool,
     reduced_motion: bool,
     until_next: Duration,
+    deadline: Option<Duration>,
     completed_emitted: bool,
     advance_requested: bool,
-    needs_schedule: bool,
 }
 
 impl Default for Typewriter {
@@ -85,17 +85,16 @@ impl Default for Typewriter {
             paused: false,
             reduced_motion: false,
             until_next: Duration::ZERO,
+            deadline: None,
             completed_emitted: false,
             advance_requested: false,
-            needs_schedule: false,
         }
     }
 }
 
 impl Typewriter {
-    pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
+    pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue, now: Duration) {
         let prev_speed = self.chars_per_sec;
-        let prev_paused = self.paused;
         let next_speed = scalar(&prop("speed"))
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or(30.0);
@@ -116,18 +115,14 @@ impl Typewriter {
         } else {
             self.has_text_prop = false;
         }
-        if (next_speed - prev_speed).abs() > f64::EPSILON && !self.is_complete() {
+        let speed_changed = (next_speed - prev_speed).abs() > f64::EPSILON;
+        if (self.paused || speed_changed)
+            && let Some(deadline) = self.deadline.take()
+        {
+            self.until_next = deadline.saturating_sub(now);
+        }
+        if speed_changed {
             self.until_next = self.until_next.min(self.char_delay(1.0));
-            self.needs_schedule = true;
-        }
-        if prev_paused && !self.paused && !self.is_complete() {
-            self.needs_schedule = true;
-        }
-        if self.reduced_motion && !self.is_complete() {
-            self.reveal_all();
-        }
-        if self.paused || self.reduced_motion || self.is_complete() {
-            self.needs_schedule = false;
         }
     }
 
@@ -147,10 +142,7 @@ impl Typewriter {
         self.completed_emitted = self.total_chars == 0;
         self.advance_requested = false;
         self.until_next = self.char_delay(1.0);
-        if self.reduced_motion {
-            self.reveal_all();
-        }
-        self.needs_schedule = !self.paused && !self.is_complete();
+        self.deadline = None;
     }
 
     fn is_complete(&self) -> bool {
@@ -161,11 +153,18 @@ impl Typewriter {
         self.reduced_motion || tree.reduced_motion()
     }
 
-    fn reveal_all(&mut self) {
+    fn finish(&mut self) -> bool {
         self.visible_chars = self.total_chars;
         self.visible_bytes = self.text.len();
         self.until_next = Duration::ZERO;
-        self.needs_schedule = false;
+        self.deadline = None;
+        !std::mem::replace(&mut self.completed_emitted, true)
+    }
+
+    fn rebase_deadline(&mut self, old: Duration, now: Duration) {
+        self.deadline = self
+            .deadline
+            .map(|deadline| now.saturating_add(deadline.saturating_sub(old)));
     }
 
     fn char_delay(&self, multiplier: f64) -> Duration {
@@ -275,45 +274,17 @@ impl Typewriter {
         if !tree.can_interact_for_seat(surface, seat, target, Interaction::Activate) {
             return false;
         }
-        let reduced = tree.reduced_motion();
-        let (completed_now, emit_advance) = {
-            let Some(control) = runtime.controls.get_mut(id) else {
-                return false;
-            };
-            let Behavior::Typewriter(tw) = &mut control.behavior else {
-                return false;
-            };
-            if reduced && !tw.is_complete() {
-                tw.reveal_all();
-                tw.completed_emitted = true;
-            }
-            if !tw.is_complete() {
-                tw.reveal_all();
-                let first_complete = !tw.completed_emitted;
-                tw.completed_emitted = true;
-                (first_complete, false)
-            } else if !tw.advance_requested {
-                tw.advance_requested = true;
-                (false, true)
-            } else {
-                (false, false)
-            }
-        };
-        runtime.timed.remove(&id);
-        let origin = EditOrigin {
-            target,
-            surface,
-            seat,
-            source: ChangeSource::Programmatic,
-        };
-        if completed_now {
-            let _ = runtime.emit_control_action(tree, id, origin, "complete", None);
-        }
-        if emit_advance {
-            let _ = runtime.emit_control_action(tree, id, origin, "advance", None);
-        }
-        runtime.project(tree, id);
-        completed_now || emit_advance
+        Self::request_advance(
+            runtime,
+            tree,
+            id,
+            EditOrigin {
+                target,
+                surface,
+                seat,
+                source: ChangeSource::Programmatic,
+            },
+        )
     }
 
     pub(in crate::runtime) fn route(
@@ -321,18 +292,6 @@ impl Typewriter {
         id: ControlId,
         input: &mut RoutedInput<'_>,
     ) -> bool {
-        let should_schedule = {
-            let Some(control) = runtime.controls.get(id) else {
-                return false;
-            };
-            let Behavior::Typewriter(tw) = &control.behavior else {
-                return false;
-            };
-            tw.needs_schedule && !tw.effective_reduced_motion(input.tree)
-        };
-        if should_schedule {
-            Self::schedule_next(runtime, input.tree, id);
-        }
         if input.cleanup_only {
             return false;
         }
@@ -382,53 +341,54 @@ impl Typewriter {
         {
             return false;
         }
-        let reduced = input.tree.reduced_motion();
-        let (completed_now, emit_advance) = {
-            let Behavior::Typewriter(tw) = &mut runtime.controls[id].behavior else {
-                return false;
-            };
-            if reduced && !tw.is_complete() {
-                tw.reveal_all();
-                tw.completed_emitted = true;
-            }
-            if !tw.is_complete() {
-                tw.reveal_all();
-                let first_complete = !tw.completed_emitted;
-                tw.completed_emitted = true;
-                (first_complete, false)
-            } else if !tw.advance_requested {
-                tw.advance_requested = true;
-                (false, true)
-            } else {
-                (false, false)
-            }
-        };
-        runtime.timed.remove(&id);
-        let origin = EditOrigin {
-            target,
-            surface,
-            seat,
-            source,
-        };
-        if completed_now {
-            let _ = runtime.emit_control_action(input.tree, id, origin, "complete", None);
-        }
-        if emit_advance {
-            let _ = runtime.emit_control_action(input.tree, id, origin, "advance", None);
-        }
-        runtime.project(input.tree, id);
+        Self::request_advance(
+            runtime,
+            input.tree,
+            id,
+            EditOrigin {
+                target,
+                surface,
+                seat,
+                source,
+            },
+        );
         true
+    }
+
+    fn request_advance(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        origin: EditOrigin,
+    ) -> bool {
+        Self::sync_timer(runtime, tree, id);
+        let Some(control) = runtime.controls.get_mut(id) else {
+            return false;
+        };
+        let Behavior::Typewriter(tw) = &mut control.behavior else {
+            return false;
+        };
+        let action = if !tw.is_complete() {
+            tw.finish().then_some("complete")
+        } else if !std::mem::replace(&mut tw.advance_requested, true) {
+            Some("advance")
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            let _ = runtime.emit_control_action(tree, id, origin, action, None);
+        }
+        runtime.project(tree, id);
+        action.is_some()
     }
 
     pub(crate) fn sync_timer(runtime: &mut BaseRuntime, tree: &mut UiTree, id: ControlId) {
         if let Some(control) = runtime.controls.get_mut(id)
             && let Behavior::Typewriter(tw) = &mut control.behavior
-            && tw.reduced_motion
-            && tw.total_chars > 0
-            && tw.is_complete()
-            && !tw.completed_emitted
+            && tw.effective_reduced_motion(tree)
+            && !tw.is_complete()
+            && tw.finish()
         {
-            tw.completed_emitted = true;
             let root = control.root;
             Self::emit_programmatic_complete(runtime, tree, id, root);
         }
@@ -436,146 +396,61 @@ impl Typewriter {
     }
 
     fn sync_deadline(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) {
-        let (should_run, pending_reduced_flush) = match runtime.controls.get(id) {
-            Some(control) => match &control.behavior {
-                Behavior::Typewriter(tw) => {
-                    let reduced = tw.effective_reduced_motion(tree);
-                    let hidden_glyphs = control
-                        .part(TEXT)
-                        .and_then(|node| tree.text_style(node))
-                        .and_then(|style| style.visible_chars)
-                        .is_some();
-                    (
-                        !tw.paused && !reduced && !tw.is_complete(),
-                        !tw.paused && reduced && !tw.is_complete() && hidden_glyphs,
-                    )
-                }
-                _ => (false, false),
-            },
-            None => (false, false),
-        };
-        if !should_run && !pending_reduced_flush {
-            runtime.timed.remove(&id);
-            if let Some(control) = runtime.controls.get_mut(id)
-                && let Behavior::Typewriter(tw) = &mut control.behavior
-            {
-                tw.needs_schedule = false;
-            }
-            return;
-        }
-        if pending_reduced_flush {
-            let now = runtime.timed.now(tree);
-            let root = runtime.controls[id].root;
-            let _ = runtime
-                .timed
-                .schedule_deadline(tree, id, root, WakeReason::Controller, now);
-            if let Some(control) = runtime.controls.get_mut(id)
-                && let Behavior::Typewriter(tw) = &mut control.behavior
-            {
-                tw.needs_schedule = false;
-            }
-            return;
-        }
-        let needs_reschedule = matches!(
-            runtime.controls.get(id).map(|c| &c.behavior),
-            Some(Behavior::Typewriter(tw)) if tw.needs_schedule
-        ) || !runtime.timed.contains(&id);
-        if needs_reschedule {
-            Self::schedule_next(runtime, tree, id);
-            if let Some(control) = runtime.controls.get_mut(id)
-                && let Behavior::Typewriter(tw) = &mut control.behavior
-            {
-                tw.needs_schedule = false;
-            }
-        }
-    }
-
-    pub(crate) fn schedule_next(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) {
-        let Some(control) = runtime.controls.get(id) else {
+        let Some(control) = runtime.controls.get_mut(id) else {
             return;
         };
-        let Behavior::Typewriter(tw) = &control.behavior else {
+        let Behavior::Typewriter(tw) = &mut control.behavior else {
             return;
         };
-        if tw.paused || tw.effective_reduced_motion(tree) || tw.is_complete() {
+        let reduced = tw.effective_reduced_motion(tree);
+        if tw.is_complete() || tw.paused && !reduced {
             runtime.timed.remove(&id);
             return;
         }
         let now = runtime.timed.now(tree);
-        let wait = tw.until_next.max(Duration::from_millis(1));
-        let root = control.root;
-        let _ = runtime.timed.schedule_deadline(
-            tree,
-            id,
-            root,
-            WakeReason::Controller,
-            now.saturating_add(wait),
-        );
+        let deadline = if reduced {
+            now
+        } else {
+            *tw.deadline
+                .get_or_insert_with(|| now.saturating_add(tw.until_next))
+        };
+        runtime
+            .timed
+            .schedule_deadline(tree, id, control.root, WakeReason::Controller, deadline);
     }
 
-    pub(crate) fn advance(
-        runtime: &mut BaseRuntime,
-        tree: &mut UiTree,
-        _store: &mut DataStore,
-        id: ControlId,
-        elapsed: Duration,
-    ) {
-        let Some(control) = runtime.controls.get(id) else {
+    pub(crate) fn advance(runtime: &mut BaseRuntime, tree: &mut UiTree, id: ControlId) {
+        let now = runtime.timed.now(tree);
+        let Some(control) = runtime.controls.get_mut(id) else {
             return;
         };
         let root = control.root;
-        let reduced = tree.reduced_motion();
-        let (changed, completed_now, still_active) = {
-            let Behavior::Typewriter(tw) = &mut runtime.controls[id].behavior else {
-                return;
-            };
-            if tw.paused || tw.is_complete() {
-                tw.needs_schedule = false;
-                (false, false, false)
-            } else if tw.reduced_motion || reduced {
-                tw.reveal_all();
-                let first_complete = !tw.completed_emitted;
-                tw.completed_emitted = true;
-                (true, first_complete, false)
-            } else {
-                let mut remaining = elapsed;
-                let before = tw.visible_chars;
-                while tw.visible_bytes < tw.text.len() {
-                    if remaining < tw.until_next {
-                        tw.until_next = tw.until_next.saturating_sub(remaining);
-                        break;
-                    }
-                    remaining = remaining.saturating_sub(tw.until_next);
-                    let Some(grapheme) =
-                        fret_core::text::next_reveal_grapheme(&tw.text[tw.visible_bytes..])
-                    else {
-                        break;
-                    };
-                    let mult = tw.pause_multiplier(grapheme);
-                    tw.visible_bytes += grapheme.len();
-                    tw.visible_chars += 1;
-                    tw.until_next = tw.char_delay(mult);
-                }
-                let done = tw.is_complete();
-                let first_complete = done && !tw.completed_emitted;
-                if done {
-                    tw.completed_emitted = true;
-                    tw.needs_schedule = false;
-                }
-                (tw.visible_chars != before, first_complete, !done)
-            }
+        let Behavior::Typewriter(tw) = &mut control.behavior else {
+            return;
         };
-        if still_active {
-            Self::schedule_next(runtime, tree, id);
-        } else {
-            runtime.timed.remove(&id);
+        if tw.effective_reduced_motion(tree) {
+            runtime.project(tree, id);
+            return;
         }
-        if completed_now {
+        let Some(mut deadline) = tw.deadline.filter(|&deadline| now >= deadline) else {
+            return;
+        };
+        while now >= deadline && !tw.is_complete() {
+            let Some(grapheme) =
+                fret_core::text::next_reveal_grapheme(&tw.text[tw.visible_bytes..])
+            else {
+                break;
+            };
+            let delay = tw.char_delay(tw.pause_multiplier(grapheme));
+            tw.visible_bytes += grapheme.len();
+            tw.visible_chars += 1;
+            deadline = deadline.saturating_add(delay);
+        }
+        tw.deadline = Some(deadline);
+        if tw.is_complete() && tw.finish() {
             Self::emit_programmatic_complete(runtime, tree, id, root);
         }
-        if changed || completed_now {
-            runtime.project(tree, id);
-        }
+        runtime.project(tree, id);
     }
 
     fn emit_programmatic_complete(
@@ -600,6 +475,19 @@ impl Typewriter {
 }
 
 impl BaseRuntime {
+    pub(in crate::runtime) fn rebase_typewriter_control(
+        &mut self,
+        tree: &UiTree,
+        id: ControlId,
+        old: Duration,
+        now: Duration,
+    ) {
+        if let Behavior::Typewriter(tw) = &mut self.controls[id].behavior {
+            tw.rebase_deadline(old, now);
+        }
+        Typewriter::sync_deadline(self, tree, id);
+    }
+
     /// Arms a mounted `typewriter` control's `OneShotDeadline` schedule immediately after mount/prop update.
     pub fn arm_typewriter(&mut self, tree: &UiTree, id: ControlId) {
         Typewriter::sync_deadline(self, tree, id);

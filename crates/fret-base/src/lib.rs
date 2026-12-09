@@ -5,7 +5,7 @@
 mod controls;
 mod fuzzy;
 pub(crate) mod hover;
-pub(crate) mod logical_axis;
+use fret_core::layout::logical_axis;
 mod mounted_parts;
 mod overlay;
 pub(crate) mod pending_intent;

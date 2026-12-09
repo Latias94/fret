@@ -204,6 +204,16 @@ impl LinkedType {
         })
     }
 
+    pub(crate) fn accepts_list_item(&self, value: &UiValue) -> bool {
+        match self.graph.types[self.graph.nonnull(self.id).0] {
+            Type::List(item) => self.graph.accepts(item, value, 1),
+            Type::Value | Type::Scalar(_, ValueKind::List) => {
+                crate::action_wire::valid_dynamic_payload(value, 1)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn member(&self, name: &str) -> Option<Self> {
         Some(Self {
             graph: Arc::clone(&self.graph),
@@ -338,13 +348,20 @@ impl TypeGraph {
         self.facts.get(&(file, name.into())).copied()
     }
 
-    pub(crate) fn check_fact_selector(&self, ty: TypeId, value: &UiValue, label: bool) -> bool {
-        if label {
-            return value
-                .as_str()
-                .is_some_and(|case| self.case(ty, case).is_some());
+    pub(crate) fn normalize_fact_value(&self, ty: TypeId, value: &mut UiValue) -> bool {
+        if !self.accepts(ty, value, 0) {
+            return false;
         }
-        self.accepts(ty, value, 0)
+        if let UiValue::I64(integer) = *value
+            && matches!(
+                self.types[self.nonnull(ty).0],
+                Type::Scalar(_, ValueKind::F64)
+            )
+        {
+            // Type validation already checked that the integer fits exactly.
+            *value = UiValue::F64(integer as f64);
+        }
+        true
     }
 
     pub(crate) fn pattern(&self, span: SourceSpan) -> Option<&TypedPattern> {

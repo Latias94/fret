@@ -15,6 +15,7 @@ use crate::{
     ChangeSource, DirtyFlags, EditMode, EditPhase, EventKind, NodeId, NodeKind, PseudoState,
     SeatId, UiTree, UiValue,
     behaviors::{Interaction, LayerKind},
+    layout::RevealAlignment,
     observe::InvalidationCause,
     state::SEMANTIC_STATES,
     text::TextEditState,
@@ -1192,6 +1193,18 @@ impl UiTree {
             A::HIDE_TOOLTIP => self.hide_semantic_tooltip(root, id),
             _ => false,
         }
+    }
+
+    /// Handles a semantic reveal with the requested physical x and y alignment.
+    #[must_use]
+    pub fn run_semantic_reveal(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        alignment: [RevealAlignment; 2],
+    ) -> bool {
+        self.semantic_action_allowed(root, id, A::SCROLL_INTO_VIEW)
+            && self.scroll_into_view_aligned(root, id, alignment)
     }
 
     fn step_semantic_scroll(

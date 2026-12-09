@@ -947,11 +947,35 @@ impl CalendarState {
             Enter | NumpadEnter | Space => return self.activate_focused(),
             _ => return CalendarKeyAction::Ignored,
         };
-        let next = add_days(self.focused, day_step)
-            .and_then(|date| self.find_enabled(date, day_step, MAX_FOCUS_STEPS));
+        let next = successors(self.next_arrow_date(self.focused, day_step), |&date| {
+            self.next_arrow_date(date, day_step)
+        })
+        .take(MAX_FOCUS_STEPS)
+        .find(|&date| self.allows_endpoint(date));
         next.map_or(CalendarKeyAction::Unchanged, |date| {
             self.move_focus(date, self.viewport_for(date))
         })
+    }
+
+    fn next_arrow_date(&self, date: Date, step: i32) -> Option<Date> {
+        let next = add_days(date, step)?;
+        let (CalendarSelection::RangePending(anchor), Some(min_span)) =
+            (self.selection, self.options.constraint.min_span)
+        else {
+            return Some(next);
+        };
+        let nights = next.duration_since(anchor).as_secs() / SECONDS_PER_DAY as i64;
+        let minimum = i64::from(min_span);
+        if nights.abs() >= minimum {
+            return Some(next);
+        }
+        // Skip the entire invalid span while preserving the weekly stride of Up and Down.
+        let direction = step.signum();
+        let remaining = minimum - nights * i64::from(direction);
+        let skip = remaining
+            .unsigned_abs()
+            .next_multiple_of(u64::from(step.unsigned_abs()));
+        add_days(next, i32::try_from(skip).ok()? * direction)
     }
 
     fn activate_focused(&mut self) -> CalendarKeyAction {
@@ -972,7 +996,7 @@ impl CalendarState {
         let next = offsets
             .into_iter()
             .filter_map(|offset| add_days(self.focused, offset))
-            .find(|&date| self.options.constraint.allows(date));
+            .find(|&date| self.allows_endpoint(date));
         next.map_or(CalendarKeyAction::Unchanged, |date| {
             self.move_focus(date, self.month)
         })
@@ -1005,7 +1029,7 @@ impl CalendarState {
     fn find_enabled(&self, start: Date, step: i32, limit: usize) -> Option<Date> {
         successors(Some(start), |&date| add_days(date, step))
             .take(limit)
-            .find(|&date| self.options.constraint.allows(date))
+            .find(|&date| self.allows_endpoint(date))
     }
 }
 

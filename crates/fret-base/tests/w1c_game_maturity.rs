@@ -1586,6 +1586,118 @@ fn input_capture_swallows_key_repeats_arms_from_trigger_child_and_blocks_disable
 }
 
 #[test]
+fn slow_typewriter_uses_monotonic_deadlines_and_keeps_the_remaining_wait_on_pause() {
+    use fret_core::{FrameClockSample, WakeDemand};
+
+    let source = r#"@fret(1)
+    extern paused: Bool = "paused"
+    template Main {
+        typewriter { key: "tw"; text: "AB"; speed: 2; paused: paused
+            text @part(text) { key: "text" }
+        }
+    }
+    "#;
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let root = mounted.root();
+    let id = control_id(&tree, &runtime, root, "tw");
+    let pause = store.path("paused");
+    let ns = |ms: u64| ms * 1_000_000;
+    let mut frame_epoch = 0;
+    let mut frame = |runtime: &mut BaseRuntime, tree: &mut UiTree, store: &mut DataStore, ms| {
+        frame_epoch += 1;
+        runtime.advance_with_timer_clock(
+            tree,
+            store,
+            FrameClockSample {
+                frame_epoch,
+                monotonic_ns: ns(ms),
+                dt_seconds: 0.1,
+            },
+        );
+    };
+    let wake = |runtime: &BaseRuntime, tree: &UiTree, ms| {
+        runtime.surface_timer_wake_demand(tree, root, ns(ms)).demand
+    };
+    frame(&mut runtime, &mut tree, &mut store, 1000);
+    assert_eq!(wake(&runtime, &tree, 1299).deadline_ns(), Some(ns(1500)));
+    assert_eq!(runtime.typewriter_visible_chars(id), Some(0));
+
+    runtime.sample_timer_time(&tree, ns(1300));
+    assert!(store.set(pause, true.into()));
+    runtime.flush(&mut tree, &mut store, &mut mounted).unwrap();
+    assert_eq!(wake(&runtime, &tree, 1300), WakeDemand::Parked);
+    frame(&mut runtime, &mut tree, &mut store, 4000);
+    assert_eq!(runtime.typewriter_visible_chars(id), Some(0));
+
+    assert!(store.set(pause, false.into()));
+    runtime.flush(&mut tree, &mut store, &mut mounted).unwrap();
+    assert_eq!(wake(&runtime, &tree, 4000).deadline_ns(), Some(ns(4200)));
+    frame(&mut runtime, &mut tree, &mut store, 4199);
+    assert_eq!(runtime.typewriter_visible_chars(id), Some(0));
+    frame(&mut runtime, &mut tree, &mut store, 4200);
+    assert_eq!(runtime.typewriter_visible_chars(id), Some(1));
+    assert_eq!(wake(&runtime, &tree, 4200).deadline_ns(), Some(ns(4700)));
+    frame(&mut runtime, &mut tree, &mut store, 4700);
+    assert_eq!(runtime.typewriter_visible_chars(id), Some(2));
+    assert_eq!(wake(&runtime, &tree, 4700), WakeDemand::Parked);
+}
+
+#[test]
+fn reduced_motion_at_mount_completes_the_typewriter_once_for_either_source() {
+    let source = r#"@fret(1)
+    action done()
+    extern reduced: Bool = "reduced"
+    template Main {
+        typewriter { key: "writer"; text: "Hello"; speed: 1; paused: true; reduced-motion: reduced
+            on complete => emit done()
+            text @part(text) { key: "text" }
+        }
+    }
+    "#;
+    for (tree_reduced, prop_reduced) in [(true, false), (false, true), (true, true)] {
+        let mut tree = UiTree::new();
+        tree.set_reduced_motion(tree_reduced);
+        let mut store = DataStore::new();
+        let reduced = store.path("reduced");
+        assert!(store.set(reduced, prop_reduced.into()));
+        let mut runtime = BaseRuntime::default();
+        let mut mounted = runtime
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                "Main",
+                Default::default(),
+            )
+            .unwrap();
+        let writer = tree.find_by_key(mounted.root(), "writer").unwrap();
+        let text = tree.find_by_key(mounted.root(), "text").unwrap();
+        assert_eq!(
+            runtime.typewriter_visible_chars(runtime.control(writer).unwrap()),
+            Some(5)
+        );
+        assert_eq!(tree.text_style(text).unwrap().visible_chars, None);
+        let actions = store
+            .publish_frame(&mut tree, [&mut mounted])
+            .unwrap()
+            .actions;
+        assert!(matches!(
+            actions.as_slice(),
+            [published] if matches!(published.action, UiAction::Trigger { source, .. } if source == writer)
+        ));
+        runtime.advance(&mut tree, &mut store, 1, Duration::from_secs(2));
+        runtime.flush(&mut tree, &mut store, &mut mounted).unwrap();
+        assert!(
+            store
+                .publish_frame(&mut tree, [&mut mounted])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn typewriter_honors_tree_reduced_motion_clicks_part_children_and_respects_disabled() {
     let source = r#"@fret(1)
     action done()

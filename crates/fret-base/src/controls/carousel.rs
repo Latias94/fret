@@ -5,6 +5,7 @@ use fret_core::{
     PseudoState as P, SeatId, UiTree, WakeReason,
     behaviors::Interaction,
     input::{ArenaCandidateId, CandidateState, DragAxis, arena::AxisDragOptions},
+    layout::Direction,
     semantics::{AriaCurrent, LiveRegion, Orientation, SemanticsRole as Role},
 };
 use fret_data::{
@@ -87,6 +88,7 @@ struct Swipe {
     slide: OccupantId,
     page: usize,
     orientation: Orientation,
+    direction: Direction,
     origin: [f32; 2],
 }
 
@@ -558,8 +560,9 @@ impl Carousel {
             return None;
         }
         let horizontal = carousel.orientation == Orientation::Horizontal;
-        let rtl = horizontal && is_rtl(tree, root);
-        let (negative, positive) = if horizontal_reversed(carousel.orientation, rtl) {
+        let direction = tree.resolved_layout_direction(root);
+        let (negative, positive) = if horizontal_reversed(carousel.orientation, direction.is_rtl())
+        {
             (previous, next)
         } else {
             (next, previous)
@@ -587,6 +590,7 @@ impl Carousel {
             slide,
             page,
             orientation: carousel.orientation,
+            direction,
             origin: point,
         })
     }
@@ -649,10 +653,7 @@ impl Carousel {
             let movement = delta
                 .filter(|delta| held && delta.is_finite() && delta.abs() >= self.threshold)
                 .map(|delta| {
-                    let physical_sign = if delta < 0.0 { -1.0 } else { 1.0 };
-                    let rtl = horizontal && is_rtl(input.tree, root);
-                    let logical_sign = physical_sign * drag_sign(self.orientation, rtl);
-                    if logical_sign < 0.0 {
+                    if delta * drag_sign(swipe.orientation, swipe.direction.is_rtl()) < 0.0 {
                         Move::Next
                     } else {
                         Move::Previous

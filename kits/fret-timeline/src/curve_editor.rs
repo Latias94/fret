@@ -126,9 +126,12 @@ impl ValueAxisTransform {
         true
     }
 
+    /// Fits the value range, keeping the current transform if either endpoint stays outside
+    /// the pane after clamping the center and zoom.
     pub fn fit_values(&mut self, pane: Rect, min: f64, max: f64, padding: f64) -> bool {
         let span = max - min;
-        let available = f64::from(pane.height) - 2.0 * padding;
+        let height = f64::from(pane.height);
+        let available = height - 2.0 * padding;
         if !span.is_finite()
             || span < 0.0
             || !available.is_finite()
@@ -137,11 +140,23 @@ impl ValueAxisTransform {
         {
             return false;
         }
+        let visible_y = f64::from(pane.y)..bottom(pane);
+        let mut fitted = *self;
         if span > 0.0 {
-            self.pixels_per_value = (available / span).clamp(1e-6, 1e9);
+            // Leave room for key centers to round to f32 inside the half-open clip.
+            let rounding = visible_y.start.abs().max(visible_y.end.abs()) * f64::from(f32::EPSILON);
+            let available = available.min(height - 2.0 * rounding);
+            fitted.pixels_per_value = (available / span).clamp(1e-6, 1e9);
         }
-        self.set_center(min.midpoint(max));
-        true
+        fitted.set_center(min.midpoint(max));
+        let visible = [min, max].into_iter().all(|value| {
+            let y = fitted.value_to_screen(pane, value) as f32;
+            visible_y.contains(&f64::from(y))
+        });
+        if visible {
+            *self = fitted;
+        }
+        visible
     }
 
     pub fn grid(self, pane: Rect) -> Option<ViewGrid> {

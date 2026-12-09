@@ -421,6 +421,22 @@ pub(crate) fn values_equal(left: &UiValue, right: &UiValue) -> bool {
     true
 }
 
+pub(crate) fn computed_values_equal(left: &UiValue, right: &UiValue) -> bool {
+    use fret_core::layout::CalcLengths;
+
+    match (left, right) {
+        // Typed length calculations use a bounded list carrier.
+        (UiValue::List(a), UiValue::List(b)) => {
+            Arc::ptr_eq(a, b)
+                || CalcLengths::is_expression(left)
+                    && CalcLengths::is_expression(right)
+                    && values_equal(left, right)
+        }
+        (UiValue::Object(left), UiValue::Object(right)) => Arc::ptr_eq(left, right),
+        _ => values_equal(left, right),
+    }
+}
+
 fn length_payload(length: Length) -> (Option<fret_core::layout::SafeEdge>, f32) {
     match length {
         Length::Auto | Length::MinContent | Length::MaxContent | Length::Calc(_) => (None, 0.0),

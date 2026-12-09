@@ -64,6 +64,11 @@ impl Layers {
         self.recovery = None;
     }
 
+    pub(super) fn lost_swipe_capture(&self, tree: &UiTree) -> bool {
+        self.swipe
+            .is_some_and(|swipe| !swipe.has_capture(tree) && !swipe.scroll_capture(tree))
+    }
+
     pub(super) fn reconcile_swipe(&mut self, tree: &mut UiTree, content: Option<NodeId>) {
         if !self.swipe_enabled
             || self
@@ -74,6 +79,10 @@ impl Layers {
                 .is_some_and(|swipe| swipe.direction != self.placement.side.into())
         {
             self.reset_swipe(tree);
+        } else if self.lost_swipe_capture(tree) {
+            let previous = self.swipe;
+            cancel_swipe(tree, &mut self.swipe);
+            self.recover_swipe(tree, previous);
         }
     }
 }
@@ -133,7 +142,8 @@ pub(in crate::runtime) struct Swipe {
     direction: SwipeDirection,
     drawer: Option<DrawerCandidate>,
     origin: [f32; 2],
-    sample_at: Duration,
+    // A sample from before the injected clock's epoch can have a negative timestamp.
+    sample_at_ns: i128,
     sample_distance: f32,
     velocity: f32,
     pub(in crate::runtime) offset: f32,
@@ -169,7 +179,7 @@ impl Swipe {
             direction,
             drawer: None,
             origin: point,
-            sample_at: now,
+            sample_at_ns: now.as_nanos() as i128,
             sample_distance: 0.0,
             velocity: 0.0,
             offset: 0.0,
@@ -243,17 +253,25 @@ impl Swipe {
     }
 
     fn sample(&mut self, distance: f32, now: Duration) {
-        let elapsed = now.saturating_sub(self.sample_at);
-        if elapsed.is_zero() {
+        let elapsed = self.sample_age_ns(now);
+        if elapsed == 0 {
             return;
         }
-        self.velocity = if elapsed <= SWIPE_SAMPLE_WINDOW {
-            (distance - self.sample_distance) / elapsed.as_secs_f32().max(0.004)
+        self.velocity = if elapsed <= SWIPE_SAMPLE_WINDOW.as_nanos() as i128 {
+            (distance - self.sample_distance) / (elapsed as f32 * 1e-9).max(0.004)
         } else {
             0.0
         };
-        self.sample_at = now;
+        self.sample_at_ns = now.as_nanos() as i128;
         self.sample_distance = distance;
+    }
+
+    fn sample_age_ns(&self, now: Duration) -> i128 {
+        (now.as_nanos() as i128 - self.sample_at_ns).max(0)
+    }
+
+    pub(super) fn rebase_sample(&mut self, old: Duration, now: Duration) {
+        self.sample_at_ns = now.as_nanos() as i128 - self.sample_age_ns(old);
     }
 
     fn handoff_scroll(&mut self, tree: &mut UiTree, point: [f32; 2], now: Duration) {
@@ -265,7 +283,7 @@ impl Swipe {
         drawer.scroll_has_room = !at_scroll_edge(tree, self.pressed.node, owner, self.direction);
         if had_room || drawer.scroll_has_room {
             self.origin = point;
-            self.sample_at = now;
+            self.sample_at_ns = now.as_nanos() as i128;
             self.sample_distance = 0.0;
             self.velocity = 0.0;
         } else if let Some(gesture) = self.lease.gesture {
@@ -294,7 +312,7 @@ impl Swipe {
         let (distance, cross) = self
             .direction
             .axes([point[0] - self.origin[0], point[1] - self.origin[1]]);
-        let fresh = now.saturating_sub(self.sample_at) <= SWIPE_SAMPLE_WINDOW;
+        let fresh = self.sample_age_ns(now) <= SWIPE_SAMPLE_WINDOW.as_nanos() as i128;
         self.sample(distance, now);
         let fling = fresh
             && self.velocity >= SWIPE_FLING_SPEED

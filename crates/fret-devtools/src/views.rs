@@ -1,11 +1,12 @@
 use fret_base::WriteRejection;
 use fret_core::{
-    NodeId, NodeKind, PathId, PseudoState, UiTree, layout::Length, semantics::SemanticsFlags,
+    NodeId, NodeKind, PathId, PseudoState, UiAction, UiTree, layout::Length,
+    semantics::SemanticsFlags,
 };
 use fret_data::{
     DataStore, UiValue, ValueKind,
     patch::{CascadePropertyTrace, CascadeTier, MountedBlueprint},
-    store::{InspectedValue, InspectionWriteError, PathInspection},
+    store::{InspectedValue, InspectionWriteError, PathInspection, StoreId},
 };
 use fret_render::{Color, TextureId};
 use smol_str::SmolStr;
@@ -408,11 +409,18 @@ pub(crate) fn perf(history: &PerfHistory, counters: Option<FrameCounters>) -> Ui
 #[derive(Default)]
 pub(crate) struct StoreView {
     selected: Option<PathId>,
-    draft_seed: Option<String>,
+    draft_seed: Option<DraftSeed>,
     draft_redacted: bool,
     issue: Option<WriteRejection>,
     page: usize,
     query: SmolStr,
+}
+
+struct DraftSeed {
+    store: StoreId,
+    path: PathId,
+    revision: u64,
+    draft_revision: u64,
 }
 
 impl StoreView {
@@ -425,8 +433,32 @@ impl StoreView {
         }
     }
 
-    fn sync_draft(&mut self, store: &mut DataStore, draft: PathId) {
-        let Some(info) = self.selected.and_then(|path| store.inspect_path(path)) else {
+    fn sync_draft(
+        &mut self,
+        store: &mut DataStore,
+        draft: PathId,
+        has_live_draft: impl FnOnce() -> bool,
+    ) {
+        let Some(path) = self.selected else {
+            return;
+        };
+        let Some(revision) = store.revision(path) else {
+            return;
+        };
+        if self.draft_seed.as_ref().is_some_and(|seed| {
+            seed.store != store.id()
+                || seed.path != path
+                || seed.revision == revision
+                || store.revision(draft) != Some(seed.draft_revision)
+                || has_live_draft()
+        }) || self
+            .issue
+            .as_ref()
+            .is_some_and(|issue| issue.code == InspectionWriteError::RevisionConflict.code())
+        {
+            return;
+        }
+        let Some(info) = store.inspect_path(path) else {
             return;
         };
         if !info.writable {
@@ -440,18 +472,13 @@ impl StoreView {
         let Some(value) = value else {
             return;
         };
-        let current = store
-            .public_value(draft)
-            .and_then(UiValue::as_str)
-            .unwrap_or_default();
-        if self
-            .draft_seed
-            .as_deref()
-            .is_none_or(|seed| seed == current)
-        {
-            let _ = store.set(draft, value.as_str().into());
-            self.draft_seed = Some(value);
-        }
+        let _ = store.set(draft, value.into());
+        self.draft_seed = store.revision(draft).map(|draft_revision| DraftSeed {
+            store: store.id(),
+            path,
+            revision,
+            draft_revision,
+        });
     }
 
     fn write(&mut self, store: &mut DataStore, draft: PathId, input: Option<&UiValue>) {
@@ -465,6 +492,14 @@ impl StoreView {
             if matches!(info.value, InspectedValue::Redacted) {
                 return Err(rejection(InspectionWriteError::Redacted));
             }
+            let seed = self.draft_seed.as_ref();
+            if seed.is_some_and(|seed| {
+                seed.store != store.id()
+                    || seed.path != path
+                    || store.revision(path) != Some(seed.revision)
+            }) {
+                return Err(rejection(InspectionWriteError::RevisionConflict));
+            }
             let value = match input {
                 Some(input) => input.clone(),
                 None => {
@@ -472,19 +507,24 @@ impl StoreView {
                         .public_value(draft)
                         .and_then(UiValue::as_str)
                         .unwrap_or_default();
-                    parse_draft(info.kind, text).ok_or_else(|| WriteRejection {
-                        code: "invalid-draft".into(),
-                        message: "The draft does not match the path's value type".into(),
-                    })?
+                    seed.and_then(|_| parse_draft(info.kind, text))
+                        .ok_or_else(|| WriteRejection {
+                            code: "invalid-draft".into(),
+                            message: "The draft does not match the path's value type".into(),
+                        })?
                 }
             };
-            store.edit_inspected_path(path, value).map_err(rejection)
+            match seed {
+                Some(seed) => store.edit_inspected_path_if_revision(path, seed.revision, value),
+                None => store.edit_inspected_path(path, value),
+            }
+            .map_err(rejection)
         })();
         match result {
             Ok(_) => {
                 self.issue = None;
                 self.draft_seed = None;
-                self.sync_draft(store, draft);
+                self.sync_draft(store, draft, || false);
             }
             Err(issue) => self.issue = Some(issue),
         }
@@ -557,7 +597,7 @@ impl Session {
             self.store_view.draft_redacted = false;
             self.store_view.issue = None;
             self.store_view
-                .sync_draft(store, self.panel.ports.store_draft);
+                .sync_draft(store, self.panel.ports.store_draft, || false);
         }
     }
 
@@ -611,8 +651,20 @@ impl Session {
     }
 
     pub(crate) fn project_store(&mut self, store: &mut DataStore, tree: &UiTree) -> UiValue {
-        self.store_view
-            .sync_draft(store, self.panel.ports.store_draft);
+        let draft = self.panel.ports.store_draft;
+        self.store_view.sync_draft(store, draft, || {
+            tree.pending_actions()
+                .iter()
+                .any(|action| matches!(action, UiAction::SetPath { path, .. } if *path == draft))
+                || tree.focused_seats().any(|(_, node)| {
+                    tree.is_text_editing(node)
+                        && self
+                            .panel
+                            .mount
+                            .write_binding(node, "value")
+                            .is_some_and(|binding| binding.path == draft)
+                })
+        });
         let query = store
             .public_value(self.panel.ports.store_query)
             .and_then(UiValue::as_str)
@@ -626,14 +678,14 @@ impl Session {
         let selected = self
             .store_view
             .selected
-            .and_then(|path| store.inspect_path(path))
+            .and_then(|path| store.inspect_path_with_tree(path, tree))
             .map_or(UiValue::Null, |info| {
                 let invalidation = |node| {
                     self.live_invalidation(tree, node)
                         .map_or(UiValue::Null, invalidation)
                 };
                 path_info(store, info, |subscriber| {
-                    if subscriber.tree == tree.id() && tree.kind(subscriber.node).is_some() {
+                    if subscriber.tree == tree.id() {
                         invalidation(subscriber.node)
                     } else {
                         UiValue::Null

@@ -7,13 +7,15 @@ use fret_timeline::{
     CurveSegment, CurveTangentMode, EventKey, FrameRate, KeyId, ScaleHandle, TimeAxisTransform,
     TimeSnapMode, TimelineCancel, TimelineCommandError, TimelineController, TimelineDirection,
     TimelineEdit, TimelineError, TimelineKeyInput, TimelineKeyOutcome, TimelineMode, TimelinePane,
-    TimelineSelectId, TimelineSnapshot, TimelineTrack, TimelineTransaction, TrackId, ValueSnapMode,
+    TimelineSelectId, TimelineSnapshot, TimelineTrack, TimelineTransaction, TrackId,
+    ValueAxisTransform, ValueSnapMode,
 };
 
 const PANE: Rect = Rect::new(0.0, 0.0, 800.0, 120.0);
 const CURVES: Rect = Rect::new(0.0, 120.0, 800.0, 160.0);
 const NUMERIC: TrackId = TrackId(1);
 const EVENTS: TrackId = TrackId(2);
+const SECONDARY: SeatId = SeatId(1);
 
 fn event(id: u64, time_secs: f64) -> EventKey {
     EventKey {
@@ -70,13 +72,13 @@ impl TransactionSink<TimelineTransaction> for Document {
     }
 }
 
-fn escape(timeline: &mut TimelineController) -> TimelineKeyOutcome<TransactionId> {
+fn escape(timeline: &mut TimelineController, seat: SeatId) -> TimelineKeyOutcome<TransactionId> {
     timeline
         .handle_key(
             TimelineKeyInput {
                 key: &KeyCode::Escape,
                 modifiers: Modifiers::default(),
-                seat: SeatId::PRIMARY,
+                seat,
                 pane: TimelinePane::DopeSheet,
                 bounds: PANE,
             },
@@ -218,7 +220,14 @@ fn playhead_scrub_reports_phases_and_restores_host_position_on_cancel() {
     let live = timeline.scrub_to(begin.id, 206.3).unwrap();
     assert_eq!((live.id, live.phase), (begin.id, EditPhase::Live));
     assert!((live.time_secs - 50.0 / 24.0).abs() < 1e-12);
-    let TimelineKeyOutcome::Cancelled(TimelineCancel::Scrub(cancelled)) = escape(&mut timeline)
+    assert_eq!(
+        escape(&mut timeline, SECONDARY),
+        TimelineKeyOutcome::Ignored
+    );
+    assert_eq!(timeline.active_transaction(), Some(begin.id));
+    assert_eq!(timeline.playhead(), live.time_secs);
+    let TimelineKeyOutcome::Cancelled(TimelineCancel::Scrub(cancelled)) =
+        escape(&mut timeline, SeatId::PRIMARY)
     else {
         panic!("expected Escape to end the scrub")
     };
@@ -227,12 +236,58 @@ fn playhead_scrub_reports_phases_and_restores_host_position_on_cancel() {
         (begin.id, EditPhase::Cancel, 0.33)
     );
     assert!(timeline.commit_scrub(begin.id).is_none());
-    let second = timeline.begin_scrub(250.0).unwrap();
+    let second = timeline.begin_scrub_for_seat(SECONDARY, 250.0).unwrap();
+    assert_eq!(
+        escape(&mut timeline, SeatId::PRIMARY),
+        TimelineKeyOutcome::Ignored
+    );
     let commit = timeline.commit_scrub(second.id).unwrap();
     assert_eq!(
         (commit.id, commit.phase, timeline.playhead()),
         (second.id, EditPhase::Commit, 2.5)
     );
+}
+
+#[test]
+fn key_drags_use_the_owning_seats_range_anchor_and_escape() {
+    let owner = SECONDARY;
+    let other = SeatId::PRIMARY;
+    for pane in [TimelinePane::DopeSheet, TimelinePane::CurveEditor] {
+        let (initial, [a, b, _]) = snapshot();
+        let mut timeline = TimelineController::new(initial);
+        let previous = TimelineSelectId::Key(NUMERIC, a.into());
+        let target = TimelineSelectId::Key(NUMERIC, b.into());
+        assert!(timeline.select(other, previous, Modifiers::default()));
+
+        let grab = [200.0, 168.0];
+        let edit = match pane {
+            TimelinePane::DopeSheet => timeline.begin_key_drag_for_seat(owner, target, grab[0]),
+            TimelinePane::CurveEditor => {
+                timeline.begin_curve_key_drag_for_seat(owner, target, grab, CURVES)
+            }
+        }
+        .unwrap();
+        let cursor = timeline.selection().cursor(owner).unwrap();
+        assert_eq!(
+            (cursor.anchor, cursor.range_head),
+            (Some(target), Some(target))
+        );
+        assert_eq!(
+            timeline.selection().cursor(other).unwrap().anchor,
+            Some(previous)
+        );
+        assert!(timeline.drag_keys(edit, [grab[0] + 25.0, grab[1]]));
+        assert_eq!(escape(&mut timeline, other), TimelineKeyOutcome::Ignored);
+        assert_eq!(timeline.active_transaction(), Some(edit));
+        assert_eq!(position(timeline.snapshot(), NUMERIC, b), [2.25, 1.0]);
+
+        assert_eq!(
+            escape(&mut timeline, owner),
+            TimelineKeyOutcome::Cancelled(TimelineCancel::Edit(edit))
+        );
+        assert_eq!(timeline.active_transaction(), None);
+        assert_eq!(position(timeline.snapshot(), NUMERIC, b), [2.0, 1.0]);
+    }
 }
 
 #[test]
@@ -286,7 +341,7 @@ fn marquee_and_multitrack_drag_snap_cancel_reject_and_commit_as_one_undo() {
     assert_eq!(timeline.edit_phase(), Some(EditPhase::Live));
     assert_eq!(selected_positions(timeline.snapshot()), after);
     assert_eq!(
-        escape(&mut timeline),
+        escape(&mut timeline, SeatId::PRIMARY),
         TimelineKeyOutcome::Cancelled(TimelineCancel::Edit(first))
     );
     assert_eq!(selected_positions(timeline.snapshot()), before);
@@ -545,7 +600,7 @@ fn panning_and_zooming_keep_the_curve_drag_on_its_begin_axes() {
         assert_eq!(position(timeline.snapshot(), NUMERIC, a), [1.25, 0.5]);
         if !commit {
             assert_eq!(
-                escape(&mut timeline),
+                escape(&mut timeline, SeatId::PRIMARY),
                 TimelineKeyOutcome::Cancelled(TimelineCancel::Edit(edit))
             );
             assert_eq!(position(timeline.snapshot(), NUMERIC, a), before);
@@ -690,7 +745,7 @@ fn tangent_drag_and_modes_share_one_batch_with_cancel_and_rejection_rollback() {
     };
     let cancelled = change(&mut timeline);
     assert_eq!(
-        escape(&mut timeline),
+        escape(&mut timeline, SeatId::PRIMARY),
         TimelineKeyOutcome::Cancelled(TimelineCancel::Edit(cancelled))
     );
     assert_eq!(read(&timeline), original);
@@ -782,7 +837,22 @@ fn value_zoom_pan_and_fit_never_modify_shared_time_projection() {
             .iter()
             .any(|tick| tick.major && tick.data == 0.0 && tick.label.parse::<f64>() == Ok(0.0))
     }));
+    assert!(value.fit_values(CURVES, min, max, 0.0));
+    for endpoint in [min, max] {
+        let y = value.value_to_screen(CURVES, endpoint) as f32;
+        assert!((CURVES.y..(CURVES.y + CURVES.height)).contains(&y));
+    }
     assert_eq!(*timeline.time_axis(), initial);
+}
+
+#[test]
+fn value_fit_rejects_ranges_outside_pan_and_zoom_limits() {
+    let initial = ValueAxisTransform::default();
+    for [min, max] in [[1.0e24, 1.0e24], [-1.0e24, -1.0e24], [-1.0e9, 1.0e9]] {
+        let mut axis = initial;
+        assert!(!axis.fit_values(CURVES, min, max, 16.0));
+        assert_eq!(axis, initial);
+    }
 }
 
 #[test]
@@ -1197,6 +1267,38 @@ fn curve_keyboard_navigation_frames_displayed_curves_and_steps_in_frames() {
     assert!((right - 776.0).abs() < 1e-9);
     assert!((top - 136.0).abs() < 1e-9);
     assert!((bottom - 264.0).abs() < 1e-9);
+    assert_eq!(doc.attempts, 0);
+}
+
+#[test]
+fn curve_frame_reports_handled_when_an_extreme_key_cannot_fit() {
+    let extreme = 1.0e24;
+    let mut curve = BezierCurve::new(0.0..=10.0, 0.0..=extreme).unwrap();
+    let key = curve.add_key([2.0, extreme]).unwrap();
+    let initial =
+        TimelineSnapshot::new(vec![TimelineTrack::numeric(NUMERIC, "Value", curve)]).unwrap();
+    let mut timeline = TimelineController::new(initial);
+    select_keys(&mut timeline, &[TimelineSelectId::Key(NUMERIC, key.into())]);
+    let axes = (*timeline.time_axis(), *timeline.value_axis());
+    let mut doc = Document::default();
+
+    assert_eq!(
+        press(
+            &mut timeline,
+            &mut doc,
+            character("f"),
+            Modifiers::default(),
+            TimelinePane::CurveEditor,
+        )
+        .unwrap(),
+        TimelineKeyOutcome::Handled
+    );
+    assert_eq!((*timeline.time_axis(), *timeline.value_axis()), axes);
+    let [_, y] = timeline
+        .curve_editor(CURVES, f64::from(CURVES.height))
+        .data_to_screen([2.0, f64::from(extreme)])
+        .map(|coordinate| coordinate as f32);
+    assert!(y.is_finite() && y < CURVES.y);
     assert_eq!(doc.attempts, 0);
 }
 

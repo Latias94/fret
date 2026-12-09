@@ -14,7 +14,7 @@ use super::cpu::WindowCpu;
 use super::input::{TouchPositions, TrackpadHandoff};
 use super::key::input_modifiers;
 use super::popup::{InTreePopups, PopupWindow};
-use super::{HostEnvironment, HostedSurface, SurfacePaintIdentity, Surfaces, frame_input};
+use super::{HostApp, HostEnvironment, HostedSurface, SurfacePaintIdentity, Surfaces, frame_input};
 use crate::a11y::{Accessibility, GraftTarget};
 use crate::{HostSessionDriver, HostWindowId, PlatformEffect, SurfaceId, accessors, records};
 
@@ -197,15 +197,16 @@ impl NativeWindow {
 
     pub(super) fn publish_accessibility(
         &mut self,
-        ui: Option<&mut HostedSurface>,
+        active: Option<(SurfaceId, &mut HostedSurface)>,
+        app: &mut impl HostApp,
         text: &mut fret_core::text::TextLayoutCache,
         now: Instant,
     ) -> Option<Instant> {
         publish_accessibility(
             &mut self.a11y,
-            ui,
+            active,
             self.coordinates,
-            text,
+            (text, app),
             &mut self.a11y_sampled_at,
             now,
             |update| self.accesskit.update_if_active(update),
@@ -499,14 +500,14 @@ impl NativeWindow {
 
 pub(super) fn publish_accessibility(
     bridge: &mut Accessibility,
-    ui: Option<&mut HostedSurface>,
+    active: Option<(SurfaceId, &mut HostedSurface)>,
     coordinates: SurfaceCoordinates,
-    text: &mut fret_core::text::TextLayoutCache,
+    (text, app): (&mut fret_core::text::TextLayoutCache, &mut impl HostApp),
     sampled_at: &mut Option<Instant>,
     now: Instant,
     deliver: impl FnMut(&mut dyn FnMut() -> accesskit::TreeUpdate),
 ) -> Option<Instant> {
-    let Some(ui) = ui else {
+    let Some((surface, ui)) = active else {
         *sampled_at = None;
         bridge.clear_window_if_active(deliver);
         return None;
@@ -514,6 +515,7 @@ pub(super) fn publish_accessibility(
     if !bridge.is_active() {
         return None;
     }
+    app.publish_virtual_viewports(surface, ui, bridge);
     let target = GraftTarget {
         tree_id: ui.tree_id,
         scale: coordinates.scale(),

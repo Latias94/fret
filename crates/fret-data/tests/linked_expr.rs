@@ -109,6 +109,30 @@ fn integer_boundaries_are_checked_without_binary64_rounding() {
 }
 
 #[test]
+fn mixed_signed_integer_and_number_order_is_exact() {
+    for (source, expected) in [
+        ("9007199254740993 > 9007199254740992.0", true),
+        ("9007199254740993 <= 9007199254740992.0", false),
+        ("9007199254740992.0 < 9007199254740993", true),
+        ("9007199254740992.0 >= 9007199254740993", false),
+        ("-9007199254740993 < -9007199254740992.0", true),
+        ("9223372036854775807 < 9223372036854775808.0", true),
+        ("-9223372036854775808 >= -9223372036854775808.0", true),
+        ("-9223372036854775808 > -9223372036854777856.0", true),
+        ("-3 > -3.5", true),
+        ("3 < 3.5", true),
+        ("0 >= -0.0", true),
+        ("-0.0 <= 0", true),
+    ] {
+        assert_eq!(
+            evaluate(&compile(source), &[]),
+            UiValue::Bool(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn queries_and_capabilities_record_static_reads() {
     let source = r#"[$(space.md), $(app::space["2xs"]), $(app::font.size-2xs), $(app::font["size-2xs"]),
         $(app::font["size.with.dot"]), $(env.color-scheme), $(env.reduced-motion), $(input.device),

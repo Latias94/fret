@@ -181,17 +181,17 @@ impl Selector {
                 &compound.tag
             };
             let attrs = std::mem::take(&mut compound.attrs);
-            for (name, expected) in attrs {
+            for (name, mut expected) in attrs {
                 if let Some((id, ty)) = program.type_tables.fact(span.file_id, &name) {
-                    let valid = match &expected {
+                    let valid = match &mut expected {
                         #[cfg(feature = "source")]
                         Some(AttributeValue::Value(value)) => {
-                            program.type_tables.check_fact_selector(ty, value, false)
+                            program.type_tables.normalize_fact_value(ty, value)
                         }
                         #[cfg(feature = "source")]
-                        Some(AttributeValue::Label(label)) => program
-                            .type_tables
-                            .check_fact_selector(ty, &UiValue::from(label.as_str()), true),
+                        Some(AttributeValue::Label(label)) => {
+                            program.type_tables.case(ty, label).is_some()
+                        }
                         _ => true,
                     };
                     if !valid {

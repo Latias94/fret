@@ -539,6 +539,111 @@ fn pointer_marquee_ignores_another_mouse_and_another_seats_cancel() {
 }
 
 #[test]
+fn retired_seats_late_marquee_release_does_not_commit_selection() {
+    let mut fixture = MountedGrid::new(
+        "multiple: true\nselection <=> picked",
+        UiValue::List([UiValue::I64(7)].into()),
+    );
+    let grid = fixture.grids.get_mut(fixture.node).unwrap();
+    grid.set_drag_payload_mapper(|_| None);
+    grid.sync_nodes(&mut fixture.tree, fixture.node, &[], |_, _| {})
+        .unwrap();
+    fixture
+        .tree
+        .layout(LayoutPass::new(ViewportMetrics::new([120.0, 24.0])));
+
+    let device = InputDeviceId(11);
+    let seat = SeatId(2);
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    fixture.tree.set_pointer_device_seat(device, seat);
+    assert!(!fixture.send_on(device, PointerPhase::Down(button).at(id, [42.0, 2.0])));
+    assert!(fixture.send_on(
+        device,
+        PointerPhase::Move([40.0, 20.0]).at(id, [82.0, 22.0])
+    ));
+    let capture = fixture.tree.pointer_capture_for_device(device, id).unwrap();
+    let preview = fixture
+        .grids
+        .get(fixture.node)
+        .unwrap()
+        .node(&GridSlot::Item(RowKey::from("7")))
+        .unwrap();
+    assert!(
+        fixture
+            .tree
+            .pseudo_state(preview)
+            .contains(fret_core::PseudoState::SELECTED)
+    );
+    assert!(fixture.publish().is_empty());
+
+    fixture.tree.retire_input_seat(seat);
+    fixture.tree.set_pointer_device_seat(device, seat);
+    assert!(fixture.send_on(device, PointerPhase::Up(button).at(id, [82.0, 22.0])));
+    assert!(fixture.publish().is_empty());
+    fixture.assert_selection(&[RowKey::Int(7)]);
+    assert!(
+        !fixture
+            .tree
+            .pseudo_state(preview)
+            .contains(fret_core::PseudoState::SELECTED)
+    );
+    assert!(
+        fixture
+            .tree
+            .pointer_capture_for_device(device, id)
+            .is_none()
+    );
+    assert!(fixture.tree.kind(capture.target).is_none());
+}
+
+#[test]
+fn grid_typeahead_restarts_when_the_seat_is_reused() {
+    let mut fixture = MountedGrid::new("", UiValue::Null);
+    let grid = fixture.grids.get_mut(fixture.node).unwrap();
+    grid.set_sections(vec![GridSection {
+        items: ["Amber", "Abacus", "Blue"]
+            .map(|label| GridItem {
+                key: RowKey::from(label),
+                value: label.into(),
+            })
+            .into(),
+        ..Default::default()
+    }])
+    .unwrap();
+    grid.sync_nodes(&mut fixture.tree, fixture.node, &[], |_, _| {})
+        .unwrap();
+    fixture
+        .tree
+        .layout(LayoutPass::new(ViewportMetrics::new([120.0, 24.0])));
+    let cursor = |fixture: &MountedGrid| {
+        fixture
+            .grids
+            .get(fixture.node)
+            .unwrap()
+            .selection_cursor()
+            .cloned()
+    };
+
+    assert!(
+        fixture
+            .tree
+            .set_focus_in(fixture.mount.root(), fixture.node)
+    );
+    assert!(fixture.send(InputEvent::TextCommit("a".into())));
+    assert_eq!(cursor(&fixture), Some(RowKey::from("Amber")));
+
+    fixture.tree.retire_input_seat(SeatId::PRIMARY);
+    assert!(
+        fixture
+            .tree
+            .set_focus_in(fixture.mount.root(), fixture.node)
+    );
+    assert!(fixture.send(InputEvent::TextCommit("b".into())));
+    assert_eq!(cursor(&fixture), Some(RowKey::from("Blue")));
+}
+
+#[test]
 fn bound_pointer_marquee_cancels_without_a_host_write() {
     use fret_core::PseudoState;
 

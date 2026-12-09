@@ -253,6 +253,73 @@ fn table_resize_tracks_the_device_even_with_another_mouse_press() {
 }
 
 #[test]
+fn host_column_updates_retire_a_resize_without_restoring_the_old_width() {
+    for update_specification in [true, false] {
+        for terminal_release in [true, false] {
+            let mut ui = Fixture::new();
+            let table = &mut ui.tables.get_mut(ui.id).unwrap().table;
+            table
+                .set_columns(vec![ColumnDef::new("name", 40.0)])
+                .unwrap();
+            ui.tree
+                .layout(LayoutPass::new(ViewportMetrics::new([240.0, 120.0])));
+            let bounds = ui.tree.bounds(ui.divider).unwrap();
+            let point = [bounds.x + 2.0, bounds.y + 2.0];
+            let [x, y] = point;
+            let id = PointerId::Mouse;
+            let primary = PointerButton::Primary;
+            let width = |ui: &Fixture| {
+                ui.tables
+                    .get(ui.id)
+                    .unwrap()
+                    .table
+                    .column("name")
+                    .unwrap()
+                    .size
+            };
+            assert!(
+                ui.resize_input(PointerPhase::Down(primary).at(id, point), true)
+                    .consumed
+            );
+            assert!(
+                ui.resize_input(PointerPhase::Move([20.0, 0.0]).at(id, [x + 20.0, y]), false)
+                    .consumed
+            );
+            assert_eq!(width(&ui), 60.0);
+
+            let table = &mut ui.tables.get_mut(ui.id).unwrap().table;
+            if update_specification {
+                table
+                    .set_columns(vec![ColumnDef::new("name", 80.0)])
+                    .unwrap();
+                // Cancellation can be the first continuation after a specification change.
+                if terminal_release {
+                    ui.resize_input(PointerPhase::Move([30.0, 0.0]).at(id, [x + 50.0, y]), false);
+                    assert_eq!(width(&ui), 80.0);
+                }
+            } else {
+                assert!(table.set_column_size("name", 80.0));
+            }
+            let terminal = if terminal_release {
+                PointerPhase::Up(primary).at(id, [x + 55.0, y])
+            } else {
+                InputEvent::PointerCancel { id }
+            };
+            ui.resize_input(terminal, false);
+            assert!(ui.tree.pointer_capture(id).is_none());
+            assert_eq!(width(&ui), 80.0);
+
+            assert!(
+                ui.resize_input(PointerPhase::Down(primary).at(id, point), true)
+                    .consumed
+            );
+            ui.resize_input(PointerPhase::Up(primary).at(id, [x + 10.0, y]), false);
+            assert_eq!(width(&ui), 90.0);
+        }
+    }
+}
+
+#[test]
 fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
     let source = SOURCE.replace(" &orders", "");
     let mut ui = Fixture::from_source(&source);
@@ -1630,6 +1697,47 @@ fn paging_select_all_typeahead_and_reorder_share_the_projected_rows() {
             seat: SeatId(1)
         }
     ));
+}
+
+#[test]
+fn table_typeahead_restarts_when_the_seat_is_reused() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let seat = SeatId(2);
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_rows(["start", "amber", "abacus", "blue"].map(Row::new).into())
+        .unwrap();
+    let window = table.table.window(WindowRequest {
+        viewport: [120.0, 120.0],
+        ..Default::default()
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    for (text, expected) in [("a", "amber"), ("b", "blue")] {
+        assert!(
+            ui.tree
+                .set_focus_for_seat(surface, seat, table.row_node(&row("start")).unwrap())
+        );
+        assert!(table.handle_row_key_for_seat(
+            &mut ui.tree,
+            &window,
+            seat,
+            &InputEvent::TextCommit(text.into())
+        ));
+        table
+            .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+            .unwrap();
+        layout_and_settle(&mut ui.tree, table);
+        assert_eq!(
+            ui.tree.focused_for_seat(seat),
+            table.row_node(&row(expected))
+        );
+        ui.tree.retire_input_seat(seat);
+    }
 }
 
 #[test]

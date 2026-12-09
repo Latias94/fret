@@ -533,11 +533,10 @@ impl BaseRuntime {
             }
             layers.touch_target = touch_target;
         }
-        if layers.recovery.is_some() || layers.swipe.is_some() {
+        if layers.recovery.is_some() {
             if self.timed.insert(tree, id, root) {
                 tree.request_anim_frame(root);
             } else {
-                cancel_swipe(tree, &mut layers.swipe);
                 layers.recovery = None;
             }
         } else {
@@ -594,6 +593,7 @@ impl BaseRuntime {
                 (opening != layers.opening
                     || opening.is_some_and(|opening| opening.surface != owner)
                     || layers.modal_exit_changed(tree, control)
+                    || layers.lost_swipe_capture(tree)
                     || anchor_changed)
                     .then_some(id)
             })

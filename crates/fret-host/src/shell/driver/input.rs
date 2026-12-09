@@ -1702,6 +1702,142 @@ fn locked_relative_burst_coalesces_without_counting_absolute_cursor_events() {
 
 pub(super) use crate::driver_core::redraw_after_input;
 
+fn retire_window_presses(
+    window: HostWindowId,
+    native: &mut super::super::input::NativeInput,
+    touches: &mut super::super::input::TouchPositions,
+) -> Vec<PhysicalPress> {
+    let cancelled = std::cell::RefCell::new(Vec::new());
+    native.forget_uncaptured_presses(window, |press| {
+        cancelled.borrow_mut().push(press);
+        false
+    });
+    let mut cancelled = cancelled.into_inner();
+    cancelled.extend(touches.drain_presses());
+    cancelled
+}
+
+#[test]
+fn changing_dpi_retires_mouse_and_touch_captures_before_the_scaled_tail() {
+    use super::super::input::{NativeInput, TouchPositions};
+    use fret_core::{ActionId, NodeKind, NodeStyle};
+    use winit::dpi::PhysicalSize;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(fret_render::Rect::new(0.0, 0.0, 80.0, 40.0))
+        .unwrap();
+    tree.set_click_action(root, Some(ActionId(1)));
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let id = HostWindowId::PRIMARY;
+    let other = HostWindowId(2);
+    let mut native = NativeInput::default();
+    let mut touches = TouchPositions::default();
+    let mouse = native.device(None);
+    let finger = native.device(Some(1));
+    let other_mouse = native.device(Some(2));
+    let button = PointerButton::Primary;
+    let pointer = PointerId::Mouse;
+    let mouse_press = native.begin_press(mouse, pointer, button, id);
+    let other_press = native.begin_press(other_mouse, pointer, button, other);
+    native.note_primary_release(mouse);
+
+    let mut coordinates = SurfaceCoordinates::new([80, 40], 1.0, 1.0);
+    let now = Instant::now();
+    let touch = |phase| TouchSample {
+        id: 7,
+        phase,
+        location: PhysicalPosition::new(44.0, 24.0),
+        device_id: None,
+    };
+    let (touch_down, touch_press) = touches
+        .route(
+            &mut native,
+            finger,
+            coordinates.mapping(),
+            touch(ContactPhase::Started),
+            now,
+        )
+        .unwrap();
+    let mouse_down = Mouse::Down(button).at(pointer, [20.0, 10.0]);
+    for (event, press) in [(mouse_down, mouse_press.id), (touch_down, touch_press)] {
+        dispatch_stamped_input(
+            &mut ui,
+            &event,
+            InputOrigin::Real,
+            InputStamp::for_press(Some(press)),
+            |_| None,
+        );
+        assert_eq!(
+            ui.tree
+                .pointer_capture_for_device(press.device, press.pointer)
+                .unwrap()
+                .target,
+            root
+        );
+    }
+
+    let _ = coordinates.change_dpi(2.0, PhysicalSize::new(80, 40), None);
+    assert_eq!(coordinates.logical([44.0, 24.0]), [22.0, 12.0]);
+    let retired = retire_window_presses(id, &mut native, &mut touches);
+    assert_eq!(retired, [mouse_press.id, touch_press]);
+    for press in retired {
+        dispatch_stamped_input(
+            &mut ui,
+            &InputEvent::PointerCancel { id: press.pointer },
+            InputOrigin::Real,
+            InputStamp::for_press(Some(press)),
+            |_| None,
+        );
+        assert!(
+            ui.tree
+                .pointer_capture_for_device(press.device, press.pointer)
+                .is_none()
+        );
+    }
+    assert!(ui.active_touches.is_empty());
+    assert!(ui.tree.pending_actions().is_empty());
+    assert!(native.end_press(mouse, pointer, button).is_none());
+    assert_eq!(
+        native.primary_press(other_mouse).unwrap().id,
+        other_press.id
+    );
+    let release = native.take_releases().pop().unwrap();
+    assert!(native.reconcile_release(release).is_none());
+    for phase in [ContactPhase::Moved, ContactPhase::Ended] {
+        assert!(
+            touches
+                .route(
+                    &mut native,
+                    finger,
+                    coordinates.mapping(),
+                    touch(phase),
+                    now
+                )
+                .is_none()
+        );
+    }
+    let (down, next) = touches
+        .route(
+            &mut native,
+            finger,
+            coordinates.mapping(),
+            touch(ContactPhase::Started),
+            now,
+        )
+        .unwrap();
+    assert_ne!(next, touch_press);
+    assert!(matches!(
+        down,
+        InputEvent::PointerDown {
+            point: [22.0, 12.0],
+            ..
+        }
+    ));
+}
+
 impl<A: HostApp> Driver<A> {
     pub(super) fn cancel_dock_pointer(
         &mut self,
@@ -3645,7 +3781,11 @@ impl<A: HostApp> Driver<A> {
             } => {
                 let limit = self.session.max_surface_extent();
                 if let Some(window) = live_window(&mut self.session.windows, id) {
+                    let previous_dpi = window.coordinates.dpi();
                     window.scale_factor_changed(scale_factor, surface_size_writer, limit);
+                    if window.coordinates.dpi() != previous_dpi {
+                        self.cancel_scaled_pointer_sequences(event_loop, id);
+                    }
                 }
                 self.sync_environment(id, None, false);
                 self.sync_popups(event_loop, id);
@@ -4329,6 +4469,36 @@ impl<A: HostApp> Driver<A> {
                 },
                 press.id.device,
                 Some(press.id),
+            );
+        }
+    }
+
+    fn cancel_scaled_pointer_sequences(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        id: HostWindowId,
+    ) {
+        self.cancel_window_drags(event_loop, id);
+        if id == HostWindowId::PRIMARY
+            && self
+                .session
+                .dock
+                .as_ref()
+                .is_some_and(|dock| dock.has_active_manipulation())
+        {
+            self.cancel_dock_pointer(event_loop, id);
+        }
+        let Some(window) = live_window(&mut self.session.windows, id) else {
+            return;
+        };
+        let presses = retire_window_presses(id, &mut self.session.drag.native, &mut window.touches);
+        for press in presses {
+            self.dispatch_native_pointer(
+                event_loop,
+                id,
+                InputEvent::PointerCancel { id: press.pointer },
+                press.device,
+                Some(press),
             );
         }
     }

@@ -272,6 +272,7 @@ fn only_the_splitter_press_is_admitted_to_the_host_continuation_set() {
             let splitter = frame.layout().all_splitters().next().unwrap();
             let start = center(splitter.hit_bounds);
             let resized = LogicalPoint::new(start.x() + 60.0, start.y()).unwrap();
+            let released = LogicalPoint::new(start.x() + 96.0, start.y()).unwrap();
             let scroll = center(
                 frame
                     .strips()
@@ -348,7 +349,7 @@ fn only_the_splitter_press_is_admitted_to_the_host_continuation_set() {
                         &mut dock,
                         &mut chrome,
                         &frame,
-                        resized,
+                        released,
                         PointerButton::Primary,
                         &DefaultMetrics
                     )
@@ -362,7 +363,7 @@ fn only_the_splitter_press_is_admitted_to_the_host_continuation_set() {
                         &mut dock,
                         &mut chrome,
                         &frame,
-                        resized,
+                        released,
                         PointerButton::Primary,
                         &DefaultMetrics
                     )
@@ -370,15 +371,9 @@ fn only_the_splitter_press_is_admitted_to_the_host_continuation_set() {
                     .repaint
             );
             let settled = solve(&dock, &mut chrome, &mut titles, &mut text, 640.0);
+            let settled_splitter = settled.layout().all_splitters().next().unwrap();
             assert!(
-                settled
-                    .layout()
-                    .all_splitters()
-                    .next()
-                    .unwrap()
-                    .draw_bounds
-                    .x()
-                    > splitter.draw_bounds.x()
+                (settled_splitter.draw_bounds.x() - splitter.draw_bounds.x() - 96.0).abs() < 0.01
             );
         }
     }

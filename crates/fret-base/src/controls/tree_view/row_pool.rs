@@ -474,9 +474,7 @@ impl Rows {
         let viewport = self.host.viewport;
         let mut requested = tree.scroll_offset(viewport);
         requested[1] = geometry.clamp_native(geometry.native(offset));
-        if tree.scroll_offset(viewport) != requested {
-            let _ = tree.set_scroll_offset(viewport, requested);
-        }
+        let _ = tree.set_scroll_offset_for_reveal(viewport, requested);
     }
 
     pub(super) fn bound_parts(&self, tree: &UiTree, key: &RowKey) -> Option<RowParts> {

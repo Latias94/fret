@@ -260,6 +260,18 @@ struct GestureCursor {
     previous: Option<(GestureEvent, GraphPoint)>,
 }
 
+fn register_graph_drag(press: &mut GestureCollector<'_>, owner: OwnerStamp, depth: usize) {
+    press
+        .register(GestureRegistration {
+            owner,
+            spec: GestureSpec::FreeDrag { slop: 0.0 },
+            depth,
+            immediate: true,
+            strict_tap: false,
+        })
+        .unwrap();
+}
+
 impl GestureCursor {
     // Core exposes the last winning sample and retains the sequence's terminal phase.
     fn read(&mut self, tree: &UiTree) -> Option<(PointerSequence, GestureEvent)> {
@@ -394,15 +406,7 @@ impl PlayInEditor {
                     return;
                 }
             } else {
-                press
-                    .register(GestureRegistration {
-                        owner,
-                        spec: GestureSpec::FreeDrag { slop: 0.0 },
-                        depth,
-                        immediate: true,
-                        strict_tap: false,
-                    })
-                    .unwrap();
+                register_graph_drag(press, owner, depth);
             }
             assert!(
                 self.gestures[index]
@@ -461,12 +465,15 @@ impl PlayInEditor {
                     .unwrap();
                 assert!(stick.handle_gesture(seq.key.pointer, sample, position));
             } else {
-                self.route_graph(seq, sample);
+                assert!(
+                    self.route_graph(seq, sample),
+                    "graph rejected its routed gesture {sample:?}"
+                );
             }
         }
     }
 
-    fn route_graph(&mut self, seq: PointerSequence, sample: GestureEvent) {
+    fn route_graph(&mut self, seq: PointerSequence, sample: GestureEvent) -> bool {
         let pointer = seq.key.pointer;
         let button = seq.key.button;
         let position = seq.last;
@@ -503,10 +510,12 @@ impl PlayInEditor {
         };
         let routed = self
             .graph
-            .handle_input(input.clone(), &PortRules, &mut self.host)
+            .handle_input_for_device(seq.key.device, input, &PortRules, &mut self.host)
             .unwrap();
-        assert!(routed, "graph rejected its routed input {input:?}");
-        self.publish_graph();
+        if routed {
+            self.publish_graph();
+        }
+        routed
     }
 
     fn publish_graph(&mut self) {
@@ -693,6 +702,120 @@ fn assert_transaction(samples: &[GraphTransaction], terminal: EditPhase) {
 }
 
 #[test]
+fn mounted_wire_drag_ignores_other_mouse_updates_and_terminals() {
+    let mut play = PlayInEditor::new();
+    let canvas = play.owners[2];
+    let root = play.ui.root();
+    let other_device = InputDeviceId(14);
+    let pointer = PointerId::Mouse;
+    let output = play.screen(OUTPUT_ANCHOR);
+    let input = play.screen(INPUT_ANCHOR);
+    let delta = [input[0] - output[0], input[1] - output[1]];
+    let owner = OwnerStamp {
+        node: canvas,
+        occupant: play.ui.tree.occupant_epoch(canvas).unwrap(),
+        registration_gen: 0,
+    };
+    let depth = std::iter::successors(play.ui.tree.parent(canvas), |&parent| {
+        play.ui.tree.parent(parent)
+    })
+    .count();
+    let mut other_gesture = None;
+    // Deliver both mice's arena samples to the mounted canvas while the first owns the draft.
+    let mut dispatch_other = |play: &mut PlayInEditor, event| {
+        let mut collect = |press: &mut GestureCollector<'_>| {
+            assert_eq!(press.target(), canvas);
+            register_graph_drag(press, owner, depth);
+            other_gesture = Some(GestureCursor {
+                id: press.gesture(),
+                previous: None,
+            });
+        };
+        let _ = play.ui.tree.dispatch_with_pointer_options(
+            root,
+            event,
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(other_device),
+                collect_gestures: Some(&mut collect),
+            },
+        );
+        let (seq, sample) = other_gesture
+            .as_mut()
+            .unwrap()
+            .read(&play.ui.tree)
+            .expect("the second mouse delivered a sample");
+        assert_eq!((seq.key.device, seq.key.pointer), (other_device, pointer));
+        assert_eq!(sample.owner.node, canvas);
+        assert!(!play.route_graph(seq, sample), "foreign sample {sample:?}");
+        assert!(play.ui.tree.pending_actions().is_empty());
+        sample.delivery
+    };
+
+    for terminal in [EditPhase::Cancel, EditPhase::Commit] {
+        let start = play.host.transactions.len();
+        assert_eq!(
+            play.pointer(MOUSE, PointerPhase::Down(PRIMARY), output),
+            Some(canvas)
+        );
+        play.motion(MOUSE, play.screen(WIRE_MIDPOINT));
+        let preview = play.preview().clone();
+        assert_eq!(preview.cubic[3], WIRE_MIDPOINT);
+        assert_eq!(preview.target, None);
+
+        assert!(matches!(
+            dispatch_other(&mut play, PointerPhase::Down(PRIMARY).at(pointer, output)),
+            GestureDelivery::Begin { .. }
+        ));
+        assert!(matches!(
+            dispatch_other(&mut play, PointerPhase::Move(delta).at(pointer, input)),
+            GestureDelivery::Update { .. }
+        ));
+        assert_eq!(play.preview(), &preview);
+        assert_eq!(play.host.transactions.len(), start + 1);
+
+        play.motion(MOUSE, input);
+        let snapped = play.preview().clone();
+        assert_eq!(
+            snapped.target,
+            Some(ConnectionTarget::Valid {
+                port: INPUT,
+                draft: DRAFT,
+            })
+        );
+
+        let (event, delivery) = if terminal == EditPhase::Cancel {
+            (
+                InputEvent::PointerCancel { id: pointer },
+                GestureDelivery::Cancel,
+            )
+        } else {
+            (
+                PointerPhase::Up(PRIMARY).at(pointer, input),
+                GestureDelivery::End,
+            )
+        };
+        assert_eq!(dispatch_other(&mut play, event), delivery);
+        assert_eq!(play.preview(), &snapped);
+        assert_eq!(play.host.transactions.len(), start + 2);
+        assert!(play.host.edges.is_empty());
+
+        if terminal == EditPhase::Cancel {
+            play.cancel(MOUSE);
+            assert!(play.host.edges.is_empty());
+        } else {
+            play.pointer(MOUSE, PointerPhase::Up(PRIMARY), input);
+            let [edge] = play.host.edges.as_slice() else {
+                panic!("expected one committed edge")
+            };
+            assert_eq!((edge.from(), edge.to()), (OUTPUT, INPUT));
+        }
+        assert!(play.graph.connection_preview().is_none());
+        assert_transaction(&play.host.transactions[start..], terminal);
+    }
+}
+
+#[test]
 fn hud_modal_cancels_both_sticks_and_the_sibling_graph_commits_once() {
     let mut play = PlayInEditor::new();
     let [left, right] = play.stick_origins();
@@ -872,7 +995,8 @@ fn wire_preview_survives_finite_inverse_overflow_and_recovers_on_the_canvas() {
             assert!(
                 !play
                     .graph
-                    .handle_input(
+                    .handle_input_for_device(
+                        MOUSE.0,
                         GraphInput::Move {
                             pointer: MOUSE.1,
                             position: [invalid, 0.0]

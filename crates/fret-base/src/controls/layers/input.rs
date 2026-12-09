@@ -79,14 +79,20 @@ impl BaseRuntime {
         if !input.cleanup_only {
             consumed |= self.route_attached_context(input, seat);
         }
-        let mut ids: SmallVec<[ControlId; 8]> = self.timed.iter().copied().filter(|&id| {
-            let control = &self.controls[id];
-            matches!(&control.behavior, Behavior::Layers(layers) if layers.hover_kind() || layers.swipe.is_some())
-                && input.tree.interaction_root(control.root) == input.surface
-        }).collect();
+        let mut ids: SmallVec<[ControlId; 8]> = self
+            .timed
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let control = &self.controls[id];
+                matches!(&control.behavior, Behavior::Layers(layers) if layers.hover_kind())
+                    && input.tree.interaction_root(control.root) == input.surface
+            })
+            .collect();
         for layer in input.tree.layers().paint_order_in(input.surface) {
             if let Some(owner) = self.part_owner(layer.root)
-                && matches!(&self.controls[owner.control].behavior, Behavior::Layers(layers) if layers.hover_kind() || layers.kind == ControlKind::Popover)
+                && matches!(&self.controls[owner.control].behavior, Behavior::Layers(layers)
+                    if layers.hover_kind() || layers.kind == ControlKind::Popover || layers.swipe.is_some())
                 && !ids.contains(&owner.control)
             {
                 ids.push(owner.control);

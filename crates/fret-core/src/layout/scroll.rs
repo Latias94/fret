@@ -24,6 +24,18 @@ const WHEEL_IDLE_SECONDS: f32 = 0.12;
 const PHASED_WHEEL_IDLE_SECONDS: f32 = 2.0;
 const PREWARM_WINDOW: usize = 128;
 
+/// Physical alignment of the revealed item along one viewport axis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RevealAlignment {
+    /// Move the minimum distance needed to show the item.
+    #[default]
+    Nearest,
+    /// Align the left or top edges.
+    Start,
+    /// Align the right or bottom edges.
+    End,
+}
+
 /// Projects exponential fling decay down to the runtime's stop speed (8 px/s),
 /// then returns the nearest finite detent. Detents must be within the caller's
 /// scroll range. Exact ties select the smaller detent.
@@ -965,25 +977,43 @@ impl UiTree {
     /// Reveals a node through its enclosing scroll views on this surface.
     #[must_use]
     pub fn scroll_into_view(&mut self, root: NodeId, id: NodeId) -> bool {
+        self.scroll_into_view_aligned(root, id, [RevealAlignment::Nearest; 2])
+    }
+
+    /// Reveals a node with the requested physical horizontal and vertical alignment.
+    #[must_use]
+    pub fn scroll_into_view_aligned(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        alignment: [RevealAlignment; 2],
+    ) -> bool {
         if self.has_presentation_flag(id, crate::semantics::SemanticsFlags::HIDDEN) {
             return false;
         }
         let Some(rect) = self.bounds(id) else {
             return false;
         };
-        self.reveal_in_scroll_ancestors(root, id, rect)
+        self.reveal_rect_aligned(root, id, rect, alignment)
     }
 
     fn write_scroll(&mut self, id: NodeId, offset: [f32; 2], limit: [f32; 2]) -> bool {
-        let previous = self.scroll_offset(id);
-        let offset = std::array::from_fn(|i| {
+        let offset = Self::clamped_scroll(self.scroll_offset(id), offset, limit);
+        self.write_clamped_scroll(id, offset)
+    }
+
+    fn clamped_scroll(previous: [f32; 2], offset: [f32; 2], limit: [f32; 2]) -> [f32; 2] {
+        std::array::from_fn(|i| {
             let value = if offset[i].is_finite() {
                 offset[i]
             } else {
                 previous[i]
             };
             value.clamp(limit[i].min(0.0), limit[i].max(0.0))
-        });
+        })
+    }
+
+    fn write_clamped_scroll(&mut self, id: NodeId, offset: [f32; 2]) -> bool {
         let changed = update_sparse(
             &mut self.scroll_offsets,
             id,
@@ -1003,24 +1033,52 @@ impl UiTree {
         );
     }
 
-    pub(crate) fn scroll_by(&mut self, id: NodeId, delta: [f32; 2], reveal: bool) -> bool {
-        if reveal && self.measured_scroll_limit(id).is_none() {
+    pub(crate) fn reveal_scroll_by(&mut self, id: NodeId, delta: [f32; 2]) -> bool {
+        let previous = self.scroll_offset(id);
+        let offset = std::array::from_fn(|axis| previous[axis] + delta[axis]);
+        if let Some(limit) = self.measured_scroll_limit(id) {
+            self.apply_reveal_offset(id, previous, offset, limit)
+        } else {
             let Some(style) = self.styles.flags.get(id) else {
                 return false;
             };
             let axes = style.scroll_axes();
-            let previous = self.scroll_offset(id);
-            let sum = std::array::from_fn(|axis| previous[axis] + delta[axis]);
             let limit = std::array::from_fn(|axis| {
-                if axes[axis] && sum[axis].is_finite() {
-                    sum[axis]
+                if axes[axis] && offset[axis].is_finite() {
+                    offset[axis]
                 } else {
                     previous[axis]
                 }
             });
-            return self.write_scroll(id, sum, limit);
+            self.apply_reveal_offset(id, previous, offset, limit)
         }
-        self.step_scroll_immediate(id, delta).0
+    }
+
+    /// Reveals a caller-positioned item by moving to a clamped offset. Leases on
+    /// axes whose offsets remain unchanged continue to own those axes.
+    #[must_use]
+    pub fn set_scroll_offset_for_reveal(&mut self, id: NodeId, offset: [f32; 2]) -> bool {
+        self.measured_scroll_limit(id).is_some_and(|limit| {
+            self.apply_reveal_offset(id, self.scroll_offset(id), offset, limit)
+        })
+    }
+
+    fn apply_reveal_offset(
+        &mut self,
+        id: NodeId,
+        previous: [f32; 2],
+        offset: [f32; 2],
+        limit: [f32; 2],
+    ) -> bool {
+        let offset = Self::clamped_scroll(previous, offset, limit);
+        if offset == previous {
+            return false;
+        }
+        self.stop_scroll_axes(
+            id,
+            std::array::from_fn(|axis| previous[axis] != offset[axis]),
+        );
+        self.write_clamped_scroll(id, offset)
     }
 
     /// Compensates for a signed extent inserted before the visible content.
@@ -3096,7 +3154,7 @@ mod tests {
             .consumed
         );
         let horizontal_lease = tree.scroll_write_lease(root, 0).unwrap();
-        assert!(tree.scroll_by(root, [0.0, 20.0], true));
+        assert!(tree.reveal_scroll_by(root, [0.0, 20.0]));
         assert_eq!(tree.scroll_offset(root), [15.0, 30.0]);
         assert_eq!(tree.scroll_write_lease(root, 1), None);
         assert_eq!(tree.scroll_write_lease(root, 0), Some(horizontal_lease));
