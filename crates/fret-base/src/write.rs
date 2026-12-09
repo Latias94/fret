@@ -1,6 +1,6 @@
 use fret_core::{
     ChangeReason, ChangeSource, CoreEditProposal, EditMode, EditPhase, EditSession, NodeId,
-    OccupantId, SeatId, SurfaceOrigin, TransactionId, UiTree,
+    OccupantId, SeatId, SeatStamp, SurfaceOrigin, TransactionId, UiTree,
 };
 use fret_data::{PathId, UiValue, WriterAuthority, expr::VectorChannel};
 use smol_str::SmolStr;
@@ -116,6 +116,7 @@ impl DraftMode {
 #[derive(Debug)]
 pub(crate) struct Draft {
     pub key: EditKey,
+    pub seat_stamp: SeatStamp,
     pub target: NodeId,
     pub control_occupant: OccupantId,
     pub target_occupant: OccupantId,
@@ -144,6 +145,7 @@ impl Draft {
             && self.control_occupant.is_live_in(tree)
             && self.surface_occupant.is_live_in(tree)
             && self.origin_occupant(tree).is_some()
+            && tree.is_seat_stamp_live(self.seat_stamp)
     }
 
     fn origin_occupant(&self, tree: &UiTree) -> Option<OccupantId> {

@@ -95,6 +95,15 @@ records! {
         /// Host-assigned seat number. Zero denotes [`SeatId::PRIMARY`].
         pub u32
     );
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+    /// Pairs a [`SeatId`] with its retirement generation so stateful sessions cannot survive
+    /// seat retirement and ID reuse.
+    pub struct SeatStamp {
+        /// Owning seat identifier.
+        pub seat: SeatId,
+        /// Seat retirement generation captured from [`UiTree::input_seat_generation`].
+        pub generation: u64,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(transparent)]
     /// Identifies an input gesture or an atomic group of actions.
@@ -1479,16 +1488,19 @@ impl InputEvent {
         (delta != [0.0; 2]).then_some(delta)
     }
 
-    /// Returns a seat explicitly carried by this event, or the primary seat.
-    /// Pointer dispatch can resolve a different seat from a physical device binding.
-    pub fn seat(&self) -> SeatId {
+    /// Returns the seat explicitly carried by a non-pointer event (`Navigate`, `Confirm`,
+    /// `Cancel`, `GamepadAxis`, or `GamepadNavigationHold`), or `None` for pointer, keyboard,
+    /// IME, and window events whose seat depends on physical device bindings.
+    ///
+    /// Use [`UiTree::seat_for_input`] to resolve the effective seat for arbitrary events.
+    pub fn explicit_seat(&self) -> Option<SeatId> {
         match *self {
             Self::Navigate { seat, .. }
             | Self::GamepadAxis { seat, .. }
             | Self::GamepadNavigationHold { seat, .. }
             | Self::Confirm { seat, .. }
-            | Self::Cancel { seat, .. } => seat,
-            _ => SeatId::PRIMARY,
+            | Self::Cancel { seat, .. } => Some(seat),
+            _ => None,
         }
     }
 }
@@ -2277,6 +2289,19 @@ impl UiTree {
             .unwrap_or_default()
     }
 
+    /// Captures a seat together with its current retirement generation.
+    pub fn seat_stamp(&self, seat: SeatId) -> SeatStamp {
+        SeatStamp {
+            seat,
+            generation: self.input_seat_generation(seat),
+        }
+    }
+
+    /// Returns whether a captured [`SeatStamp`] still belongs to the live seat generation.
+    pub fn is_seat_stamp_live(&self, stamp: SeatStamp) -> bool {
+        self.input_seat_generation(stamp.seat) == stamp.generation
+    }
+
     fn switch_device(&mut self, seat: SeatId, device: ActiveInputDevice) {
         self.switch_device_with_focus(seat, device, false);
     }
@@ -2449,7 +2474,7 @@ impl UiTree {
         if event.pointer_id().is_some() {
             self.pointer_device_seat(device)
         } else {
-            event.seat()
+            event.explicit_seat().unwrap_or(SeatId::PRIMARY)
         }
     }
 

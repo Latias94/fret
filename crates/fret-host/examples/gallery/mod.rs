@@ -844,7 +844,9 @@ impl HostApp for GalleryApp {
             return true;
         }
         if matches!(event, InputEvent::KeyDown { .. })
-            && let Some(focused) = ui.tree.focused_for_seat(event.seat())
+            && let Some(focused) = ui
+                .tree
+                .focused_for_seat(event.explicit_seat().unwrap_or(fret_core::SeatId::PRIMARY))
             && let Some(view) = ui
                 .controls
                 .control(focused)

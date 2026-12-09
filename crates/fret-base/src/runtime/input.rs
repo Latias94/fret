@@ -141,7 +141,7 @@ impl RoutedInput<'_> {
     }
 
     pub fn source(&self) -> ChangeSource {
-        input_source(self.tree, self.event)
+        input_source(self.tree, self.seat, self.event)
     }
 
     pub fn pointer_contact(&self) -> Option<PointerContact> {
@@ -149,11 +149,11 @@ impl RoutedInput<'_> {
     }
 }
 
-fn input_source(tree: &UiTree, event: &InputEvent) -> ChangeSource {
+fn input_source(tree: &UiTree, seat: SeatId, event: &InputEvent) -> ChangeSource {
     match event {
         InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. } => ChangeSource::Keyboard,
         _ => event.pointer_id().map_or_else(
-            || tree.active_input_device_for_seat(event.seat()).source(),
+            || tree.active_input_device_for_seat(seat).source(),
             PointerId::source,
         ),
     }
@@ -709,7 +709,12 @@ impl BaseRuntime {
             return response;
         }
         if sample.origin != InputOrigin::TouchEmulated {
-            self.offer_number_wheel(tree, store, surface, &sample.event, options);
+            let pointer_device = press
+                .map(|key| key.device)
+                .or(device)
+                .unwrap_or(InputDeviceId::DEFAULT);
+            let seat = tree.seat_for_input(&sample.event, pointer_device);
+            self.offer_number_wheel(tree, store, surface, seat, &sample.event, options);
         }
         let collect_primary = matches!(
             sample.event,
@@ -746,7 +751,7 @@ impl BaseRuntime {
     ) -> Option<InputResponse> {
         let response = self.prepare_input(tree, store, surface, event, options, snapshot);
         if response.is_none() {
-            self.offer_number_wheel(tree, store, surface, event, options);
+            self.offer_number_wheel(tree, store, surface, snapshot.seat, event, options);
         }
         response
     }
@@ -765,7 +770,12 @@ impl BaseRuntime {
         }
         self.retire_stale_edits(tree);
         if let Some(response) = super::input_capture::InputCapture::intercept_pre_dispatch(
-            self, tree, store, surface, event,
+            self,
+            tree,
+            store,
+            surface,
+            snapshot.pointer_device,
+            event,
         ) {
             return Some(response);
         }
@@ -868,7 +878,7 @@ impl BaseRuntime {
         if event.scroll_delta().is_some()
             && let Some(target) = tree.take_number_wheel_sample(surface)
         {
-            self.commit_number_wheel(tree, store, surface, event, target);
+            self.commit_number_wheel(tree, store, surface, seat, event, target);
             return;
         }
         if response.ime_owned {
@@ -932,7 +942,7 @@ impl BaseRuntime {
             self.emit_tree_drop(tree, surface, seat, action_start);
         }
         let editor = before.and_then(|node| self.number_input(node));
-        let source = input_source(tree, event);
+        let source = input_source(tree, seat, event);
         let confirm = matches!(event, InputEvent::KeyDown { stroke, repeat: false } if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter) && !stroke.modifiers.shortcut());
         let escape = matches!(event, InputEvent::Cancel { .. })
             || matches!(event, InputEvent::KeyDown { stroke, repeat: false } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
@@ -2259,6 +2269,7 @@ impl BaseRuntime {
         tree: &mut UiTree,
         store: &DataStore,
         surface: NodeId,
+        seat: SeatId,
         event: &InputEvent,
         options: DispatchOptions<'_>,
     ) {
@@ -2276,7 +2287,7 @@ impl BaseRuntime {
                 .and_then(|hit| self.target(tree, hit))
                 .map(|(_, target)| target)
                 .filter(|&target| {
-                    self.number_wheel_proposal(tree, store, surface, event, target)
+                    self.number_wheel_proposal(tree, store, surface, seat, event, target)
                         .is_some()
                 })
         } else {
@@ -2290,6 +2301,7 @@ impl BaseRuntime {
         tree: &UiTree,
         store: &DataStore,
         surface: NodeId,
+        seat: SeatId,
         event: &InputEvent,
         target: NodeId,
     ) -> Option<EditProposal> {
@@ -2319,7 +2331,7 @@ impl BaseRuntime {
             || number.pressed.is_some()
             || control.port.is_secret(store)
             || tree.marked_range_utf16(input).is_some()
-            || !tree.can_interact_in(surface, target, Interaction::Edit)
+            || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
         {
             return None;
         }
@@ -2337,13 +2349,15 @@ impl BaseRuntime {
         tree: &mut UiTree,
         store: &mut DataStore,
         surface: NodeId,
+        seat: SeatId,
         event: &InputEvent,
         target: NodeId,
     ) {
-        let Some(proposal) = self.number_wheel_proposal(tree, store, surface, event, target) else {
+        let Some(proposal) = self.number_wheel_proposal(tree, store, surface, seat, event, target)
+        else {
             return;
         };
-        let source = input_source(tree, event);
+        let source = input_source(tree, seat, event);
         self.handle_with_reason(
             tree,
             store,
@@ -2351,7 +2365,7 @@ impl BaseRuntime {
             ControlInput {
                 target,
                 source,
-                seat: event.seat(),
+                seat,
                 event: ControlEvent::Commit(proposal.value),
             },
             proposal.reason,

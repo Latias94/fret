@@ -483,9 +483,10 @@ impl AssetPicker {
                     ..
                 }
             ) {
-                self.browser.click(id, event.seat(), tree.input_modifiers());
+                let seat = tree.seat_for_input(&event, fret_core::InputDeviceId::DEFAULT);
+                self.browser.click(id, seat, tree.input_modifiers());
             } else {
-                let seat = event.seat();
+                let seat = tree.seat_for_input(&event, fret_core::InputDeviceId::DEFAULT);
                 let source = tree.active_input_device_for_seat(seat).source();
                 self.emit_pick(tree, id, source, seat);
             }

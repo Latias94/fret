@@ -262,7 +262,10 @@ impl Hierarchy {
                     | KeyCode::PageDown
                     | KeyCode::Arrow(_)
             )
-            && ui.tree.focused_for_seat(event.seat()) == Some(self.outline)
+            && ui
+                .tree
+                .focused_for_seat(event.explicit_seat().unwrap_or(fret_core::SeatId::PRIMARY))
+                == Some(self.outline)
             && self
                 .base
                 .state(self.control)
@@ -278,7 +281,7 @@ impl Hierarchy {
                 ControlInput {
                     target,
                     source: ChangeSource::Keyboard,
-                    seat: event.seat(),
+                    seat: event.explicit_seat().unwrap_or(fret_core::SeatId::PRIMARY),
                     event: ControlEvent::Activate,
                 },
             );

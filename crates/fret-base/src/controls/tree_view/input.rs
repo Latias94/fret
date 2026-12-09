@@ -370,7 +370,7 @@ impl BaseRuntime {
     }
 
     pub(in crate::runtime) fn route_tree_view(&mut self, input: &mut RoutedInput<'_>) -> bool {
-        let seat = input.event.seat();
+        let seat = input.seat;
         if matches!(input.event, InputEvent::WindowFocus(_)) {
             self.note_tree_surface_presentation_changed(input.surface);
         }
@@ -603,7 +603,7 @@ impl BaseRuntime {
         if !view.multiple {
             return false;
         }
-        let seat = input.event.seat();
+        let seat = input.seat;
         let mut selection = std::mem::take(&mut view.selection);
         let mut delta = std::mem::take(&mut view.selection_delta);
         let (value, cursor) = {
@@ -658,7 +658,7 @@ impl BaseRuntime {
         let Behavior::TreeView(view) = &mut control.behavior else {
             return false;
         };
-        let seat = input.event.seat();
+        let seat = input.seat;
         let Some(entry) = view.active_entry(&control.value_state.accepted, seat) else {
             return false;
         };
@@ -718,7 +718,7 @@ impl BaseRuntime {
         {
             return false;
         }
-        let seat = input.event.seat();
+        let seat = input.seat;
         let current = view
             .navigation_entry(
                 input.tree,
@@ -749,7 +749,7 @@ impl BaseRuntime {
         node: NodeId,
         key: &KeyCode,
     ) -> bool {
-        let seat = input.event.seat();
+        let seat = input.seat;
         let Some(view) = self.tree_view(id) else {
             return false;
         };

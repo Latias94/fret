@@ -108,7 +108,7 @@ impl UiTree {
 
     /// Reports whether an IME candidate owns this input before platform shortcuts run.
     pub fn ime_owns_input(&self, root: NodeId, event: &InputEvent) -> bool {
-        let seat = event.seat();
+        let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
         let editor = self.shortcut_editor(root, seat);
         let composing = editor
             .and_then(|id| self.selection_edit(id))
@@ -132,7 +132,7 @@ impl UiTree {
     }
 
     fn route_ime_ownership(&mut self, root: NodeId, event: &InputEvent) -> Option<InputResponse> {
-        let seat = event.seat();
+        let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
         let target = self.shortcut_editor(root, seat);
         let composing = target
             .and_then(|id| self.selection_edit(id))
@@ -321,7 +321,7 @@ impl UiTree {
         use InputEvent::*;
         use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
         use RoutingVerdict::*;
-        let seat = event.seat();
+        let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
         let primary = seat == SeatId::PRIMARY;
         match &event {
             Navigate { direction, .. } => self.note_nav_direction(root, seat, *direction),

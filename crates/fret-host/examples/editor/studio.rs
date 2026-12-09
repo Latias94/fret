@@ -787,7 +787,9 @@ impl Preview {
         {
             let value = state.accepted_value().clone();
             let pick = ui.store.action_interner_mut().intern(ASSET_PICK_ACTION);
-            let seat = event.seat();
+            let seat = ui
+                .tree
+                .seat_for_input(event, fret_core::InputDeviceId::DEFAULT);
             let source = ui.tree.active_input_device_for_seat(seat).source();
             ui.tree
                 .emit_trigger(self.picker.parts().results, pick, Some(value), source, seat);

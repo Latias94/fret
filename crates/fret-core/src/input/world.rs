@@ -248,7 +248,7 @@ impl UiTree {
             self.start_number_wheel_dispatch();
             return self.finish_input_dispatch(
                 root,
-                sample.event.seat(),
+                self.seat_for_input(&sample.event, InputDeviceId::DEFAULT),
                 super::suppressed_input(),
             );
         }
@@ -287,7 +287,11 @@ impl UiTree {
                 self.forget_pointer_in(root, id);
             }
             self.start_number_wheel_dispatch();
-            return self.finish_input_dispatch(root, sample.event.seat(), InputResponse::default());
+            return self.finish_input_dispatch(
+                root,
+                self.seat_for_input(&sample.event, InputDeviceId::DEFAULT),
+                InputResponse::default(),
+            );
         };
         if let InputEvent::Pen(pen) = &mut sample.event {
             Arc::make_mut(pen).map_surface(mapping, point);
@@ -323,7 +327,7 @@ impl UiTree {
             self.start_number_wheel_dispatch();
             return self.finish_input_dispatch(
                 root,
-                sample.event.seat(),
+                self.seat_for_input(&sample.event, InputDeviceId::DEFAULT),
                 super::suppressed_input(),
             );
         }

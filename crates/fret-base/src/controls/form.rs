@@ -2799,7 +2799,7 @@ impl BaseRuntime {
         pin_paste: Option<PinPasteSnapshot>,
     ) -> bool {
         let before = input.before;
-        if input.event.seat() != SeatId::PRIMARY {
+        if input.seat != SeatId::PRIMARY {
             return false;
         }
         if let Some(node) = before
@@ -2910,7 +2910,7 @@ impl BaseRuntime {
     }
 
     pub(super) fn route_form(&mut self, input: &mut RoutedInput<'_>, action_start: usize) -> bool {
-        let seat = input.event.seat();
+        let seat = input.seat;
         let source = input.source();
         let tree = &mut *input.tree;
         let focused = tree.focused_for_seat(seat);

@@ -6,8 +6,9 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeReason, ChangeSource, FocusMode, InputEvent, InputResponse, InputRoutingVerdict,
-    Modifiers, NodeId, OccupantId, PseudoState as P, SeatId, UiTree,
+    ChangeReason, ChangeSource, FocusMode, InputDeviceId, InputEvent, InputResponse,
+    InputRoutingVerdict, Modifiers, NodeId, OccupantId, PseudoState as P, SeatId, SeatStamp,
+    UiTree,
     behaviors::Interaction,
     input::{ControlKeys, GamepadAxis, KeyCode, NavDirection, PointerButton},
     semantics::SemanticsRole as R,
@@ -61,13 +62,17 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
 #[derive(Debug, Clone, Copy)]
 struct ArmedCapture {
     surface: NodeId,
-    seat: SeatId,
+    seat_stamp: SeatStamp,
     trigger: OccupantId,
 }
 
 impl ArmedCapture {
+    fn seat(self) -> SeatId {
+        self.seat_stamp.seat
+    }
+
     fn key(self) -> (NodeId, SeatId) {
-        (self.surface, self.seat)
+        (self.surface, self.seat_stamp.seat)
     }
 }
 
@@ -154,6 +159,7 @@ impl InputCapture {
         tree: &mut UiTree,
         store: &mut DataStore,
         surface: NodeId,
+        pointer_device: InputDeviceId,
         event: &InputEvent,
     ) -> Option<InputResponse> {
         if runtime.armed_captures.is_empty() {
@@ -176,7 +182,7 @@ impl InputCapture {
             return None;
         }
 
-        let seat = event.seat();
+        let seat = tree.seat_for_input(event, pointer_device);
         let key = (surface, seat);
         let id = *runtime.armed_captures.get(&key)?;
         let Some((allow_modifiers, target, root, writable, armed)) =
@@ -204,13 +210,14 @@ impl InputCapture {
 
         let still_focused = armed.trigger.node == target
             && armed.trigger.is_live_in(tree)
+            && tree.is_seat_stamp_live(armed.seat_stamp)
             && writable
-            && tree.focused_for_seat(armed.seat).is_some_and(|focused| {
+            && tree.focused_for_seat(armed.seat()).is_some_and(|focused| {
                 focused == armed.trigger.node || crate::runtime::within(tree, focused, root)
             })
             && tree.can_interact_for_seat(
                 armed.surface,
-                armed.seat,
+                armed.seat(),
                 armed.trigger.node,
                 Interaction::Focus,
             );
@@ -340,7 +347,7 @@ impl InputCapture {
             EditOrigin {
                 target,
                 surface: armed.surface,
-                seat: armed.seat,
+                seat: armed.seat(),
                 source,
             },
             "cancel",
@@ -368,7 +375,7 @@ impl InputCapture {
             ControlInput {
                 target,
                 source,
-                seat: armed.seat,
+                seat: armed.seat(),
                 event: ControlEvent::Commit(UiValue::Str(binding.as_str().into())),
             },
             ChangeReason::TriggerToggle,
@@ -425,7 +432,7 @@ impl InputCapture {
         };
         capture.armed = Some(ArmedCapture {
             surface,
-            seat,
+            seat_stamp: tree.seat_stamp(seat),
             trigger: trigger_occupant,
         });
         runtime.armed_captures.insert(key, id);
