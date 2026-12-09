@@ -372,6 +372,7 @@ fn glyph_scale_animation_reuses_one_distance_field_per_glyph() {
     let revision = atlas.revision();
     let scope = FontScope::new(1, 0);
     let mut pins = Vec::new();
+    let mut ink = crate::atlas::ClippedInk::default();
     let mut prepare_frame = |atlas: &mut GlyphAtlas, frame, source| {
         let zoom = 1.0 + 0.5 * frame as f32 / (FRAMES - 1) as f32;
         let mut transform = IDENTITY;
@@ -387,7 +388,7 @@ fn glyph_scale_animation_reuses_one_distance_field_per_glyph() {
                     (scope, glyph, 0.0),
                     (raster, glyph_distance(transform, false)),
                     &|_| source,
-                    &mut pins,
+                    (&mut pins, &mut ink),
                     |_| true,
                 )
                 .unwrap_or_else(|err| panic!("animation frame {frame}: {err}"));

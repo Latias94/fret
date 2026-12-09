@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use fret_cpu::{CpuPixelFormat, CpuTarget, CpuUiRenderer};
-use fret_render::DamageRegion;
+use fret_render::{ColorTransfer, DamageRegion};
 use fret_wgpu::{
     BackdropSource, BatchBreakReason, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer,
 };
@@ -158,8 +158,11 @@ impl GpuPresenter {
         let mut config = surface
             .get_default_config(&adapter, 1, 1)
             .ok_or_else(|| error("WebGPU canvas format unavailable"))?;
+        config.alpha_mode = transparent_alpha_mode(&surface.get_capabilities(&adapter).alpha_modes);
+        let premultiplied = config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
         let srgb = config.format.add_srgb_suffix();
-        if srgb != config.format
+        if !premultiplied
+            && srgb != config.format
             && adapter
                 .get_texture_format_features(srgb)
                 .allowed_usages
@@ -174,7 +177,12 @@ impl GpuPresenter {
             .unwrap_or(config.format);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let renderer = WgpuUiRenderer::new(&device, &adapter).map_err(error)?;
-        let pass = renderer.create_pass_state();
+        let mut pass = renderer.create_pass_state();
+        if premultiplied {
+            // The browser composites premultiplied sRGB canvas values. Encode straight
+            // RGB in the shaders before multiplying by alpha on the unorm view.
+            pass.set_target_encoding(ColorTransfer::Srgb);
+        }
         if let Some(failure) = validation.pop().await {
             return Err(error(failure));
         }
@@ -209,7 +217,12 @@ impl GpuPresenter {
         }
         let ui = &player.session;
         let current = (ui.size, ui.painted);
-        if ui.painted == 0 || self.last == Some(current) {
+        // The player polls on requestAnimationFrame even when layout and paint are idle.
+        if !gpu_needs_frame(
+            ui.painted,
+            self.last == Some(current),
+            self.pass.has_deferred_glyphs(),
+        ) {
             return Ok(None);
         }
         let [width, height] = ui.size.pixels;
@@ -285,5 +298,44 @@ impl GpuPresenter {
             draw_calls: stats.draw_calls,
             pso_switches: Some(stats.batch_breaks.count(BatchBreakReason::PipelineKind)),
         }))
+    }
+}
+
+fn transparent_alpha_mode(supported: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
+    use wgpu::CompositeAlphaMode as Alpha;
+    [Alpha::PreMultiplied, Alpha::PostMultiplied, Alpha::Opaque]
+        .into_iter()
+        .find(|mode| supported.contains(mode))
+        .unwrap_or(Alpha::Auto)
+}
+
+fn gpu_needs_frame(paint: u64, unchanged: bool, deferred: bool) -> bool {
+    paint != 0 && (!unchanged || deferred)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webgpu_prefers_canvas_alpha_over_the_default_opaque_mode() {
+        use wgpu::CompositeAlphaMode as Alpha;
+        assert_eq!(
+            transparent_alpha_mode(&[Alpha::Opaque, Alpha::PostMultiplied, Alpha::PreMultiplied]),
+            Alpha::PreMultiplied
+        );
+        assert_eq!(
+            transparent_alpha_mode(&[Alpha::Opaque, Alpha::PostMultiplied]),
+            Alpha::PostMultiplied
+        );
+        assert_eq!(transparent_alpha_mode(&[Alpha::Opaque]), Alpha::Opaque);
+    }
+
+    #[test]
+    fn gpu_retries_static_paint_until_glyph_preparation_settles() {
+        assert!(!gpu_needs_frame(0, false, false));
+        assert!(gpu_needs_frame(1, false, false));
+        assert!(gpu_needs_frame(1, true, true));
+        assert!(!gpu_needs_frame(1, true, false));
     }
 }

@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -30,7 +31,8 @@ HUD = {"fret-hud-bench": ("HudTelemetry", "HudScene10k", "HudReload5000", "HudRe
 SUITES = {"legacy": dict.fromkeys(FRAMEWORKS, WORKLOADS), "matrix": MATRIX, "gui": GUI, "hud": HUD,
           "wave6": MATRIX | GUI | HUD}
 FRET_GPU_WORKLOADS = ("B1", "B2", "B4")
-B1_INSTANCE_UPLOAD_BUDGET = 64 * 10_000 + 48 * 2_000 + 112 + 32
+B1_BUDGET = json.loads((ROOT / "b1.json").read_text(encoding="utf-8"))["budget"]
+HUD_FRAME_BUDGET_MS = 1000 / 240
 DIRECT_FRETB = ("fret-core", "fret-data", "fret-render")
 EXE = ".exe" if os.name == "nt" else ""
 
@@ -90,7 +92,7 @@ def binary_env(case, args):
     }
 
 
-def validate_workloads(framework, results, samples, *, allow_skips=False, replay=False,
+def validate_workloads(framework, results, samples, *, allow_skips=False,
                        expected=WORKLOADS, gui_backend="wgpu"):
     ids = {result.get("id") for result in results}
     if missing := set(expected) - ids:
@@ -116,13 +118,7 @@ def validate_workloads(framework, results, samples, *, allow_skips=False, replay
             gpu = result.get("gpu_max") or {}
             if gpu.get("draw_calls", 0) < 1 or not result.get("details", {}).get("render_target", {}).get("adapter"):
                 raise ValueError(f"{framework} {case}: missing evaluated GPU work or adapter metadata")
-        if framework != "fret":
-            continue
-        if case in ("B1", "B3"):
-            allocations = result.get("max_allocations")
-            if type(allocations) is not int or allocations != 0:
-                raise ValueError(f"{framework} {case}: expected 0 allocations, got {allocations}")
-        if case not in FRET_GPU_WORKLOADS:
+        if framework != "fret" or case not in FRET_GPU_WORKLOADS:
             continue
         gpu = result.get("gpu_max")
         if gpu is None and allow_skips:
@@ -130,17 +126,68 @@ def validate_workloads(framework, results, samples, *, allow_skips=False, replay
         draws = gpu.get("draw_calls") if isinstance(gpu, dict) else None
         if type(draws) is not int or draws < 1:
             raise ValueError(f"{framework} {case}: missing or invalid GPU draw metrics (got {draws} draw calls)")
+
+
+def budget_metrics(framework, result, *, replay):
+    case = result["id"]
+    if framework == "fret":
         if case == "B1":
-            if draws > 2:
-                raise ValueError(f"{framework} {case}: expected at most 2 draw calls, got {draws} draw calls")
-            metric = "instance_upload_bytes"
-            if replay and metric not in gpu:
-                metric = "uploaded_bytes"
-            uploaded = gpu.get(metric)
-            if type(uploaded) is not int or not 0 <= uploaded <= B1_INSTANCE_UPLOAD_BUDGET:
-                raise ValueError(
-                    f"{framework} {case}: expected {metric} <= {B1_INSTANCE_UPLOAD_BUDGET}, got {uploaded}"
+            gpu = result["gpu_max"]
+            upload = "instance_upload_bytes"
+            if replay and upload not in gpu and "uploaded_bytes" in gpu:
+                upload = "uploaded_bytes"
+            return [
+                ("max_allocations", result.get("max_allocations"), B1_BUDGET["max_allocations"]),
+                ("draw_calls", gpu.get("draw_calls"), B1_BUDGET["draw_calls"]),
+                (upload, gpu.get(upload), B1_BUDGET["instance_upload_bytes"]),
+            ]
+        if case == "B3":
+            return [("max_allocations", result.get("max_allocations"), 0)]
+        return []
+
+    metrics = [("p999_ms", result.get("p999_ms"), HUD_FRAME_BUDGET_MS)]
+    details = result.get("details")
+    if not isinstance(details, dict):
+        details = {}
+    if case == "HudTelemetry":
+        metrics.append(("max_allocated_bytes", result.get("max_allocated_bytes"), 0))
+    elif case == "HudScene10k":
+        metrics.append(("tree_heap_bytes", details.get("tree_heap_bytes"), 8_600_000))
+    elif case == "HudReload5000":
+        metrics += [(metric, details.get(metric), 0.5) for metric in ("publication_p99_ms", "publication_max_ms")]
+    return metrics
+
+
+def budget_failures(data, *, replay):
+    checked = False
+    failures = []
+    for framework, suite in data["frameworks"].items():
+        for result in suite["workloads"]:
+            case = result["id"]
+            requires_gpu = framework == "fret" and case in FRET_GPU_WORKLOADS
+            if not (requires_gpu or (framework == "fret" and case == "B3") or framework in HUD):
+                continue
+            checked = True
+            label = f"{framework} {case}"
+            if "reason" in result:
+                failures.append(f"{label} skipped ({result['reason']})")
+                continue
+            if requires_gpu and result.get("gpu_max") is None:
+                failures.append(f"{label} is missing required GPU metrics")
+                continue
+            for metric, value, limit in budget_metrics(framework, result, replay=replay):
+                valid = type(value) is int or (
+                    type(limit) is float and type(value) is float and math.isfinite(value)
                 )
+                if value is None:
+                    failures.append(f"{label} is missing {metric}")
+                elif not valid or value < 0:
+                    failures.append(f"{label} has invalid {metric} ({value})")
+                elif value > limit:
+                    failures.append(f"{label} exceeded {metric} ({value} > {limit})")
+    if not checked:
+        failures.append("The receipt has no workloads with budget checks")
+    return failures
 
 
 def workloads(binary, framework, cases, args):
@@ -293,6 +340,10 @@ strip = "symbols"
     return result
 
 
+def format_metric(value, format_spec):
+    return format(value, format_spec) if type(value) in (int, float) else "—"
+
+
 def markdown(data):
     if data.get("receipt_version") == 2:
         return wave6_markdown(data)
@@ -324,9 +375,10 @@ def markdown(data):
             gpu = result.get("gpu_max") or {}
             rss = result["rss_bytes"]
             memory = f"{rss / (1024 ** 2):.1f}" if rss is not None else "—"
+            peak_allocations = format_metric(result.get("max_allocations"), ",")
             lines.append(
                 f"| {name} | {case} | {result['median_ms']:.4f} | {result['p95_ms']:.4f} | "
-                f"{result['p99_ms']:.4f} | {result['median_allocations']:,} / {result['max_allocations']:,} | "
+                f"{result['p99_ms']:.4f} | {result['median_allocations']:,} / {peak_allocations} | "
                 f"{gpu.get('draw_calls', '—')} | {gpu.get('uploaded_bytes', '—')} | {memory} |"
             )
             scopes.append(scope)
@@ -382,15 +434,20 @@ def wave6_markdown(data):
                     lines.append(f"| {name} | {case} | Skip | — | — | — | — | — | — | — | — | — | — |")
                     details.append(f"  {result['reason']}")
                     continue
-                counts = f"{result['median_allocations']:,} / {result['max_allocations']:,}"
-                allocated = f"{result['median_allocated_bytes']:,} / {result['max_allocated_bytes']:,}"
+                peak_allocations = format_metric(result.get("max_allocations"), ",")
+                peak_allocated = format_metric(result.get("max_allocated_bytes"), ",")
+                p999 = format_metric(result.get("p999_ms"), ".4f")
+                counts = f"{result['median_allocations']:,} / {peak_allocations}"
+                allocated = f"{result['median_allocated_bytes']:,} / {peak_allocated}"
                 rss = result["rss_bytes"]
-                gpu = result.get("gpu_max")
                 memory = "—" if rss is None else f"{rss / (1024 ** 2):.2f}"
-                draw = "—" if gpu is None else f"{gpu['draw_calls']:,} / {gpu['uploaded_bytes']:,}"
+                draw = "—"
+                if gpu := result.get("gpu_max"):
+                    uploaded = format_metric(gpu.get("uploaded_bytes"), ",")
+                    draw = f"{gpu['draw_calls']:,} / {uploaded}"
                 lines.append(f"| {name} | {case} | {result['samples']:,} | {result['window_seconds']:.3f} | "
                              f"{result['median_ms']:.4f} | {result['p95_ms']:.4f} | {result['p99_ms']:.4f} | "
-                             f"{result['p999_ms']:.4f} | {result['max_ms']:.4f} | {allocated} | {counts} | {memory} | {draw} |")
+                             f"{p999} | {result['max_ms']:.4f} | {allocated} | {counts} | {memory} | {draw} |")
                 if extra := result.get("details"):
                     details.append("  `" + json.dumps(extra, sort_keys=True) + "`")
         lines += ["", f"Warmup frames per process {env['warmup']}. GuiStartup uses zero warmup.", "",
@@ -420,6 +477,8 @@ def main():
     parser.add_argument("--fretb-only", action="store_true", help="measure only the standalone production asset consumer")
     parser.add_argument("--gui-backend", choices=("wgpu", "cpu"), default="wgpu",
                         help="renderer for GUI workloads (cpu requires the gui_cpu Cargo feature)")
+    parser.add_argument("--check-budgets", action="store_true",
+                        help="check the Fret legacy and HUD budgets after writing reports")
     parser.add_argument("--require-no-syntax", action="store_true", help="fail if a FRETB receipt still includes fret-syntax")
     parser.add_argument("--samples", type=int, help="override each workload's default sample count")
     parser.add_argument("--warmup", default=16, type=int, help="live warmup frames (default: 16)")
@@ -461,6 +520,10 @@ def main():
         if args.require_no_syntax and receipt["has_fret_syntax"]:
             parents = ", ".join(receipt["fret_syntax_parents"])
             parser.error(f"FRETB consumer includes fret-syntax via {parents}")
+    if args.check_budgets:
+        if failures := budget_failures(data, replay=args.replay is not None):
+            parser.exit(1, "Benchmark budget check failed\n" + "\n".join(failures) + "\n")
+        print("Benchmark budget check passed", file=sys.stderr)
 
 
 def validate_replay(data, args):
@@ -484,7 +547,7 @@ def validate_replay(data, args):
         if not expected or not set(expected) <= valid or len(expected) != len(set(expected)):
             raise ValueError(f"{framework}: invalid workload list in replay")
         validate_workloads(framework, suite.get("workloads", []), samples,
-                           allow_skips=args.allow_skips, replay=True, expected=expected,
+                           allow_skips=args.allow_skips, expected=expected,
                            gui_backend=data["environment"].get("gui_backend", "wgpu"))
 
 

@@ -5,14 +5,17 @@ use accesskit::{
 };
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{
-    A11yFrame, A11yValueUpdate, Accessibility, ActionResult, GraftTarget, VirtualItem,
-    VirtualViewport,
+    A11yFrame, A11yScrollFrame, A11yValueUpdate, Accessibility, ActionResult, GraftTarget,
+    VirtualItem, VirtualViewport,
 };
 use fret_base::{SizeModel, VirtualAxis};
 use fret_core::{
     FocusMode, NodeId, NodeKind, NodeStyle, UiTree, Utf16Range,
     layout::{FlexDirection, LayoutPass, Length, Overflow, Position, ViewportMetrics},
-    semantics::{LiveRegion, SemanticsFlags, SemanticsNode, SemanticsNumeric, SemanticsRole},
+    semantics::{
+        ControlSemantics, LiveRegion, SemanticsFlags, SemanticsNode, SemanticsNumeric,
+        SemanticsRole,
+    },
     text::{TextEditConfig, TextLayoutCache},
 };
 
@@ -197,6 +200,145 @@ fn request(id: AccessId, action: Action) -> ActionRequest {
         target_tree: TreeId::ROOT,
         data: None,
     }
+}
+
+#[test]
+fn native_scroll_factory_retries_due_work_and_keeps_discrete_updates_urgent() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let viewport = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(150.0);
+                style.height = Length::Px(40.0);
+                style.flex_direction = FlexDirection::Column;
+                style.overflow_y = Overflow::Scroll;
+            }),
+        )
+        .unwrap();
+    tree.spawn_child(
+        viewport,
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.height = Length::Px(200.0);
+            style.flex_shrink = 0.0;
+        }),
+    )
+    .unwrap();
+    let mut text = TextLayoutCache::new();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([150.0, 40.0])).with_text(&mut text, 1.0));
+    let mut bridge = active_bridge();
+    let mut consumer = Consumer::default();
+    let mut publish = |bridge: &mut Accessibility,
+                       tree: &UiTree,
+                       consumer: &mut Consumer,
+                       ms,
+                       scrolling,
+                       accept| {
+        let (mut offers, mut deliveries) = (0, 0);
+        bridge.update_if_active_with_scroll(
+            tree,
+            root,
+            &mut text,
+            WINDOW,
+            A11yScrollFrame {
+                dt: Duration::from_millis(ms),
+                scrolling,
+            },
+            |produce| {
+                offers += 1;
+                if accept {
+                    deliveries += 1;
+                    consumer.apply(vec![produce()]);
+                }
+            },
+        );
+        (offers, deliveries)
+    };
+    let mut scroll =
+        |bridge: &mut Accessibility, tree: &UiTree, consumer: &mut Consumer, ms, accept| {
+            publish(bridge, tree, consumer, ms, true, accept)
+        };
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 0, false), (1, 0));
+    assert_eq!(bridge.published_id(viewport), None);
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 0, true), (1, 1));
+    let viewport_access = bridge.published_id(viewport).unwrap();
+    let offset = |consumer: &Consumer| consumer.node(viewport_access).data().scroll_y();
+
+    for y in [2.0, 4.0, 6.0, 8.0] {
+        assert!(tree.set_scroll_offset(viewport, [0.0, y]));
+        assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 20, true), (0, 0));
+        assert_eq!(offset(&consumer), Some(0.0));
+    }
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 19, true), (0, 0));
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 1, false), (1, 0));
+    assert_eq!(offset(&consumer), Some(0.0));
+    assert_eq!(bridge.next_scroll_update_after(), Some(Duration::ZERO));
+    assert!(tree.set_scroll_offset(viewport, [0.0, 9.0]));
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 0, true), (1, 1));
+    assert_eq!(offset(&consumer), Some(9.0));
+    assert_eq!(bridge.next_scroll_update_after(), None);
+
+    assert!(tree.set_scroll_offset(viewport, [0.0, 12.0]));
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 10, true), (0, 0));
+    let button = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.focus_mode = FocusMode::All;
+            }),
+        )
+        .unwrap();
+    tree.set_control_semantics(
+        button,
+        Some(ControlSemantics {
+            role: SemanticsRole::Button,
+            label: Some("Current control".into()),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 1, false), (1, 0));
+    assert_eq!(bridge.published_id(button), None);
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 0, true), (1, 1));
+    let button_access = bridge.published_id(button).unwrap();
+    assert_eq!(
+        consumer.node(button_access).data().role(),
+        accesskit::Role::Button
+    );
+    assert_eq!(
+        consumer.node(button_access).data().label(),
+        Some("Current control")
+    );
+    assert_eq!(offset(&consumer), Some(9.0));
+
+    assert!(tree.set_focus_in(root, button));
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 1, true), (1, 1));
+    assert_eq!(
+        consumer.tree().state().focus().unwrap().locate().0,
+        button_access
+    );
+    assert_eq!(offset(&consumer), Some(12.0));
+    assert_eq!(bridge.next_scroll_update_after(), None);
+
+    assert!(tree.set_scroll_offset(viewport, [0.0, 15.0]));
+    assert_eq!(scroll(&mut bridge, &tree, &mut consumer, 1, true), (0, 0));
+    assert_eq!(
+        publish(&mut bridge, &tree, &mut consumer, 1, false, false),
+        (1, 0)
+    );
+    assert_eq!(offset(&consumer), Some(12.0));
+    assert_eq!(
+        publish(&mut bridge, &tree, &mut consumer, 0, false, true),
+        (1, 1)
+    );
+    assert_eq!(offset(&consumer), Some(15.0));
+    assert_eq!(
+        publish(&mut bridge, &tree, &mut consumer, 1, false, true),
+        (0, 0)
+    );
 }
 
 #[test]

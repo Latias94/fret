@@ -1046,8 +1046,9 @@ impl<A: HostApp> Driver<A> {
                             }
                             let focus = request.action == accesskit::Action::Focus;
                             let host = &mut self.session;
-                            let bridge =
-                                &host.dock.as_ref().expect("dock window").a11y.panes[&surface];
+                            let bridge = &host.dock.as_ref().expect("dock window").a11y.panes
+                                [&surface]
+                                .bridge;
                             let (ui, _) = host.surfaces.get_mut(&surface).expect("published pane");
                             if !ui.accessibility_action(surface, &mut self.app, bridge, request) {
                                 return;
@@ -1086,10 +1087,12 @@ impl<A: HostApp> Driver<A> {
                 };
                 match event {
                     AccessEventKind::InitialTreeRequested => {
-                        window.a11y.set_active(true);
+                        window.set_accessibility_active(true);
                         window.semantic_flush = true;
                     }
-                    AccessEventKind::AccessibilityDeactivated => window.a11y.set_active(false),
+                    AccessEventKind::AccessibilityDeactivated => {
+                        window.set_accessibility_active(false)
+                    }
                     AccessEventKind::ActionRequested(request) => {
                         let Some((surface, ui)) = window.active_surface(&mut self.session.surfaces)
                         else {

@@ -15,7 +15,7 @@ use std::{
 use etagere::{Allocation, Size, size2};
 pub(crate) use fret_render::raster::GlyphRaster;
 use fret_render::{
-    FontScope, FontSource, IconId, PositionedGlyph, Rect,
+    DrawListCacheKey, FontScope, FontSource, IconId, PositionedGlyph, Rect,
     glyph::{GlyphMaskKind, GlyphMaskMeta},
     raster::{
         GlyphPlacement, GlyphRasterizer, GlyphVariant, IconRasterizer, MAX_MASK_EXTENT, fit_image,
@@ -34,6 +34,7 @@ use page::{Page, PageKind};
 const PAGE_SIZE: u32 = MAX_MASK_EXTENT + 2 * PADDING;
 const PADDING: u32 = 1;
 const MAX_EMPTY_GLYPHS: usize = 256;
+const RETAINED_CLIPPED_INK: usize = 4096;
 const DEFAULT_NEW_GLYPHS: u32 = 384;
 const SDF_PPEM: f32 = 48.0;
 
@@ -86,6 +87,43 @@ struct Variant {
     font_scope: FontScope,
     raster: GlyphVariant,
     distance: bool,
+}
+
+type IconVariant = (IconId, u32);
+
+#[derive(Debug, Default)]
+pub(crate) struct ClippedInk {
+    bounds: FxHashMap<Variant, Rect>,
+    glyphs_in_draw: usize,
+}
+
+impl ClippedInk {
+    pub(crate) fn note_run(&mut self, glyph_count: usize) {
+        self.glyphs_in_draw = self.glyphs_in_draw.saturating_add(glyph_count);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GlyphInkCache {
+    source: Option<(u64, FontScope, u64)>,
+    pub(crate) public: ClippedInk,
+    pub(crate) private: ClippedInk,
+}
+
+impl GlyphInkCache {
+    pub(crate) fn begin_frame(&mut self, draw: DrawListCacheKey, atlas_revision: u64) {
+        let source = (draw.id, draw.font_scope, atlas_revision);
+        let same_source = self.source.replace(source) == Some(source);
+        // Re-extraction can change the revision on every retry. Keep room for one
+        // measurement per glyph in each atlas, including on a large static draw.
+        for ink in [&mut self.public, &mut self.private] {
+            let limit = std::mem::take(&mut ink.glyphs_in_draw).max(RETAINED_CLIPPED_INK);
+            if !same_source || ink.bounds.len() > limit {
+                ink.bounds.clear();
+                ink.bounds.shrink_to(RETAINED_CLIPPED_INK);
+            }
+        }
+    }
 }
 
 impl Variant {
@@ -155,7 +193,7 @@ impl Drop for GlyphPins {
 
 pub(crate) struct GlyphAtlas {
     entries: FxHashMap<Variant, Tile>,
-    icons: FxHashMap<(IconId, u32), Tile>,
+    icons: FxHashMap<IconVariant, Tile>,
     icon_rasterizer: IconRasterizer,
     empty: FxHashSet<Variant>,
     pages: Vec<Option<Page>>,
@@ -279,15 +317,16 @@ impl GlyphAtlas {
     pub fn reclaim_unused_pages(&mut self) -> usize {
         self.release_retired_pages();
         let mut reclaimed = 0;
-        for slot in &mut self.pages {
-            if slot.as_ref().is_some_and(|page| !page.is_pinned()) {
-                *slot = None;
+        for index in 0..self.pages.len() {
+            if self.pages[index]
+                .as_ref()
+                .is_some_and(|page| !page.is_pinned())
+            {
+                self.remove_page(index);
                 reclaimed += 1;
             }
         }
-        if reclaimed > 0 {
-            self.forget_vacant_tiles();
-        }
+        self.trim_page_slots();
         reclaimed
     }
 
@@ -307,19 +346,15 @@ impl GlyphAtlas {
     fn trim_to_budget(&mut self) {
         self.release_retired_pages();
         let (mut pages, mut bytes) = self.usage();
-        let mut evicted = false;
         while pages > self.budget.max_pages || bytes > self.budget.max_bytes {
             let Some((index, page)) = self.oldest_unpinned_page() else {
                 break;
             };
             bytes -= page.byte_len();
             pages -= 1;
-            self.pages[index] = None;
-            evicted = true;
+            self.remove_page(index);
         }
-        if evicted {
-            self.forget_vacant_tiles();
-        }
+        self.trim_page_slots();
     }
 
     fn oldest_unpinned_page(&self) -> Option<(usize, &Page)> {
@@ -331,11 +366,28 @@ impl GlyphAtlas {
             .min_by_key(|(_, page)| page.used)
     }
 
-    fn forget_vacant_tiles(&mut self) {
-        self.entries
-            .retain(|_, tile| self.pages[tile.page as usize].is_some());
-        self.icons
-            .retain(|_, tile| self.pages[tile.page as usize].is_some());
+    fn remove_page(&mut self, index: usize) {
+        let kind = self.forget_page_tiles(index).kind as usize;
+        if let Some(active) = &mut self.append_pages
+            && active[kind] == Some(index)
+        {
+            active[kind] = None;
+        }
+        self.pages[index] = None;
+    }
+
+    fn forget_page_tiles(&mut self, index: usize) -> &mut Page {
+        let page = self.pages[index].as_mut().expect("resident glyph page");
+        for key in page.glyphs.drain(..) {
+            self.entries.remove(&key);
+        }
+        for key in page.icons.drain(..) {
+            self.icons.remove(&key);
+        }
+        page
+    }
+
+    fn trim_page_slots(&mut self) {
         while self.pages.last().is_some_and(Option::is_none) {
             self.pages.pop();
         }
@@ -354,68 +406,136 @@ impl GlyphAtlas {
         (font_scope, glyph, stroke_width): (FontScope, PositionedGlyph, f32),
         (raster, distance): (GlyphRaster, GlyphDistance),
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
-        pins: &mut Vec<GlyphPagePin>,
+        (pins, ink): (&mut Vec<GlyphPagePin>, &mut ClippedInk),
         mut visible: impl FnMut(Rect) -> bool,
     ) -> Result<Option<Tile>, RenderError> {
         let size_px_q4 = glyph.key.size_px_q4;
         if size_px_q4 == 0 {
             return Ok(None);
         }
-        let distance = distance.nominal_ppem(raster, size_px_q4);
-        let raster = distance.map_or(raster, |ppem| GlyphRaster {
+        let ppem = distance.nominal_ppem(raster, size_px_q4);
+        let nominal = ppem.map_or(raster, |ppem| GlyphRaster {
             zoom: ppem * 16.0 / f32::from(size_px_q4),
             snap: false,
             ..raster
         });
-        let Some(placement) = raster.placement(glyph, stroke_width) else {
+        let Some(mut placement) = nominal.placement(glyph, stroke_width) else {
             return Ok(None);
         };
-        let variant = Variant {
+        let mut variant = Variant {
             font_scope,
             raster: placement.variant,
-            distance: distance.is_some(),
+            distance: ppem.is_some(),
         };
-        let unhinted = variant.unhinted();
-        let cached = self.entries.get(&variant).or_else(|| {
-            self.entries
-                .get(&unhinted)
-                .filter(|tile| tile.hint_independent)
-        });
-        if let Some(tile) = cached.copied() {
-            let tile = tile.placed(placement);
-            return Ok(visible(tile.bounds).then(|| {
-                self.pin(tile, pins);
-                tile
-            }));
+        if let Some(tile) = self.cached_tile(variant) {
+            return Ok(self.visible_tile(tile, placement, pins, visible));
         }
-        if self.empty.contains(&variant) {
+        let projected = ppem
+            .and_then(|_| raster.placement(glyph, stroke_width))
+            .map(|projected| {
+                (
+                    projected,
+                    Variant {
+                        raster: projected.variant,
+                        distance: false,
+                        ..variant
+                    },
+                )
+            });
+        if let Some((projected, projected_variant)) = projected
+            && let Some(tile) = self.cached_tile(projected_variant)
+            && tile.mask.kind() == GlyphMaskKind::ColorBitmap
+        {
+            return Ok(self.visible_tile(tile, projected, pins, visible));
+        }
+        if self.skip_raster(variant, placement, ink, &mut visible) {
             return Ok(None);
         }
-        let mut visible = |bounds| visible(placement.bounds(bounds));
         let key = variant.raster.glyph;
         let Some(source) = fonts(key.font_id) else {
             // With no face to query, keep a generous margin around a potentially visible pen.
             let margin =
                 f32::from(key.size_px_q4) / 4.0 + f32::from(variant.raster.stroke_q4) / 32.0 + 2.0;
-            return if visible(Rect::new(-margin, -margin, 2.0 * margin, 2.0 * margin)) {
+            return if visible(placement.bounds(Rect::new(
+                -margin,
+                -margin,
+                2.0 * margin,
+                2.0 * margin,
+            ))) {
                 Err(RenderError::MissingFont(key.font_id))
             } else {
                 Ok(None)
             };
         };
+        if let Some((projected, projected_variant)) = projected
+            && projected.variant.stroke_q4 == 0
+            && GlyphRasterizer::has_color_source(source, projected.variant.glyph)
+        {
+            variant = projected_variant;
+            placement = projected;
+            if self.skip_raster(variant, placement, ink, &mut visible) {
+                return Ok(None);
+            }
+        }
+        let mut visible = |bounds| visible(placement.bounds(bounds));
         let pen_clipped = !visible(Rect::new(0.0, 0.0, 1.0, 1.0));
-        let tile = self.rasterize(device, variant, source, pen_clipped, visible);
+        let tile = self.rasterize(device, variant, source, pen_clipped, ink, visible);
         let Some(tile) = self.defer_when_full(tile)? else {
             return Ok(None);
         };
         self.pin(tile, pins);
         let key = if tile.hint_independent {
-            unhinted
+            variant.unhinted()
         } else {
             variant
         };
-        self.entries.insert(key, tile);
+        if self.entries.insert(key, tile).is_none() {
+            self.pages[tile.page as usize]
+                .as_mut()
+                .expect("resident glyph page")
+                .glyphs
+                .push(key);
+        }
         Ok(Some(tile.placed(placement)))
+    }
+
+    fn cached_tile(&self, variant: Variant) -> Option<Tile> {
+        self.entries
+            .get(&variant)
+            .or_else(|| {
+                self.entries
+                    .get(&variant.unhinted())
+                    .filter(|tile| tile.hint_independent)
+            })
+            .copied()
+    }
+
+    fn visible_tile(
+        &mut self,
+        tile: Tile,
+        placement: GlyphPlacement,
+        pins: &mut Vec<GlyphPagePin>,
+        visible: impl FnOnce(Rect) -> bool,
+    ) -> Option<Tile> {
+        let tile = tile.placed(placement);
+        visible(tile.bounds).then(|| {
+            self.pin(tile, pins);
+            tile
+        })
+    }
+
+    fn skip_raster(
+        &self,
+        variant: Variant,
+        placement: GlyphPlacement,
+        ink: &ClippedInk,
+        visible: &mut impl FnMut(Rect) -> bool,
+    ) -> bool {
+        self.empty.contains(&variant)
+            || ink
+                .bounds
+                .get(&variant)
+                .is_some_and(|&ink| !visible(placement.bounds(ink)))
     }
 
     fn defer_when_full<T>(
@@ -450,6 +570,7 @@ impl GlyphAtlas {
         variant: Variant,
         source: FontSource<'_>,
         pen_clipped: bool,
+        ink: &mut ClippedInk,
         mut visible: impl FnMut(Rect) -> bool,
     ) -> Result<Option<Tile>, RenderError> {
         let extent = PAGE_SIZE.min(device.limits().max_texture_dimension_2d);
@@ -482,6 +603,8 @@ impl GlyphAtlas {
         };
         let mut bounds = bitmap.bounds;
         if !visible(bounds) {
+            // Reuse the measured ink at new pen positions without decoding a clipped bitmap again.
+            ink.bounds.insert(variant, bounds);
             return Ok(None);
         }
         if bitmap.hint_independent
@@ -602,7 +725,6 @@ impl GlyphAtlas {
         self.release_retired_pages();
         let (mut pages, mut bytes) = self.usage();
         let min_extent = size.width.max(size.height) as u32;
-        let mut evicted = false;
         let extent = loop {
             let remaining = self.budget.max_bytes.saturating_sub(bytes);
             let extent = extent.min(extent_for_bytes(remaining, kind, device));
@@ -621,30 +743,21 @@ impl GlyphAtlas {
                 && page.extent >= min_extent
             {
                 // Repack the cold page in place. No prepared or recorded draw can sample it.
-                if evicted {
-                    self.forget_vacant_tiles();
-                }
-                self.entries.retain(|_, tile| tile.page as usize != index);
-                self.icons.retain(|_, tile| tile.page as usize != index);
-                let page = self.pages[index].as_mut().expect("recyclable glyph page");
+                let page = self.forget_page_tiles(index);
                 page.reset();
+                let allocation = page.allocate(size);
                 self.evictions += 1;
                 if let Some(pages) = &mut self.append_pages {
                     pages[kind as usize] = Some(index);
                 }
-                return page
-                    .allocate(size)
-                    .map(|(layer, allocation)| (index, layer, allocation));
+                return allocation.map(|(layer, allocation)| (index, layer, allocation));
             }
             bytes -= page.byte_len();
             pages -= 1;
-            self.pages[index] = None;
+            self.remove_page(index);
             self.evictions += 1;
-            evicted = true;
         };
-        if evicted {
-            self.forget_vacant_tiles();
-        }
+        self.trim_page_slots();
         let extent = extent?;
         let layout = if kind == PageKind::Distance {
             &self.sdf_layout
@@ -693,8 +806,44 @@ fn extent_for_bytes(bytes: u64, kind: PageKind, device: &wgpu::Device) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fret_render::GlyphKey;
+    use fret_render::{DrawList, GlyphKey};
     use swash::{FontRef, scale::Source};
+
+    #[test]
+    fn reextracted_draw_retains_ink_within_each_atlas_working_set() {
+        let mut list = DrawList::new();
+        let key = list.cache_key();
+        let mut cache = GlyphInkCache::default();
+        cache.begin_frame(key, 0);
+        let count = RETAINED_CLIPPED_INK + 1;
+        cache.public.note_run(count);
+        cache.private.note_run(1);
+        for glyph_id in 0..count as u16 {
+            let variant = Variant {
+                font_scope: key.font_scope,
+                raster: GlyphVariant {
+                    glyph: GlyphKey {
+                        glyph_id,
+                        size_px_q4: 48 * 16,
+                        ..Default::default()
+                    },
+                    stroke_q4: 0,
+                    subpixel_x: 0,
+                    hint_mode: false,
+                },
+                distance: false,
+            };
+            let bounds = Rect::new(0.0, 0.0, 9.0, 9.0);
+            cache.public.bounds.insert(variant, bounds);
+            cache.private.bounds.insert(variant, bounds);
+        }
+
+        list.clear();
+        assert_ne!(key.revision, list.cache_key().revision);
+        cache.begin_frame(list.cache_key(), 0);
+        assert_eq!(cache.public.bounds.len(), count);
+        assert!(cache.private.bounds.is_empty());
+    }
 
     #[test]
     fn stroked_glyph_uses_a_wider_monochrome_mask_with_a_hollow_center() {

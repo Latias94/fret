@@ -6,10 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use fret_cpu::{CpuPixelFormat, CpuTarget, CpuUiRenderer};
 use fret_render::{
-    AlphaMode, BlendMode, ClipShape, Color, ColorTransfer, Corners, DamageRegion, DrawCmd,
-    DrawList, FontScope, FontSource, GlyphKey, GlyphModulation, PositionedGlyph, Rect,
-    SurfaceMapping, TextureId, UiSurface, UvRect, font_resolver, next_font_namespace,
+    AlphaMode, BlendMode, BorderStyle, ClipPolygon, ClipShape, Color, ColorMatrix, ColorTransfer,
+    Corners, DamageRegion, DrawCmd, DrawList, FontScope, FontSource, GlyphKey, GlyphModulation,
+    PositionedGlyph, QuadDecoration, QuadPaint, Rect, SurfaceMapping, TextureId, UiSurface, UvRect,
+    font_resolver, next_font_namespace,
 };
 use fret_wgpu::{
     BackdropSource, ExternalTextureDesc, FrameStats, GpuAdmissionResource, PassTargetKey,
@@ -257,6 +259,146 @@ fn no_upload(stats: FrameStats) {
         (stats.instance_upload_bytes, stats.atlas_upload_bytes),
         (0, 0)
     );
+}
+
+fn cpu_rgba(list: &DrawList, [width, height]: [u32; 2], scale_factor: f32) -> Vec<u8> {
+    let mut rgba = vec![0; (width * height * 4) as usize];
+    CpuUiRenderer::new()
+        .render(
+            list,
+            CpuTarget {
+                pixels: &mut rgba,
+                width,
+                height,
+                stride: (width * 4) as usize,
+                format: CpuPixelFormat::Rgba8Srgb,
+                scale_factor,
+            },
+            DamageRegion::FULL,
+            &font_resolver(|_| None),
+        )
+        .unwrap();
+    rgba
+}
+
+#[test]
+fn dst_in_alpha_bias_is_weighted_by_antialiased_clip_coverage() {
+    let mut gpu = Gpu::new();
+    let mut state = gpu.renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let rect = Rect::new(0.0, 0.0, 64.0, 64.0);
+    quad(&mut list, rect, Color::WHITE);
+    let mut matrix = ColorMatrix::IDENTITY;
+    matrix.rows[3][4] = 0.5;
+    let matrix = list.push_color_matrix(matrix);
+    list.push_clip_polygon(ClipPolygon::new(&[[0.0, 0.0], [64.0, 0.0], [0.0, 64.0]]).unwrap());
+    list.push(DrawCmd::PushLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::DstIn,
+        bounds: rect,
+        color_matrix: Some(matrix),
+    });
+    list.extend_commands([DrawCmd::PopLayer, DrawCmd::PopClip]);
+
+    let cpu = cpu_rgba(&list, SIZE, 1.0);
+    let samples = [([20, 20], 128), ([31, 32], 191), ([44, 44], 255)];
+    let index = |[x, y]: [u32; 2]| (y * SIZE[0] + x) as usize;
+    for (point, alpha) in samples {
+        assert!(cpu[4 * index(point) + 3].abs_diff(alpha) <= 1);
+    }
+    gpu.renderer
+        .prepare(&mut state, &gpu.queue, &list, TARGET, surface(SIZE))
+        .unwrap();
+    let output = color_target(&gpu, SIZE, SDR);
+    let mut encoder = gpu.encoder();
+    gpu.renderer
+        .prepare_layers(&mut state, &mut encoder, SIZE, CLEAR)
+        .unwrap();
+    gpu.record(
+        &mut encoder,
+        &state,
+        &output,
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        None,
+    );
+    if let Some(pixels) = gpu.submit::<[u8; 4]>(encoder, &output).1 {
+        for (point, _) in samples {
+            let i = index(point);
+            assert!(
+                pixels[i][3].abs_diff(cpu[4 * i + 3]) <= 1,
+                "{point:?}: {:?}",
+                pixels[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn scaled_dashed_borders_use_the_same_local_pixel_period_as_cpu() {
+    const DPR: f32 = 1.25;
+    let mut gpu = Gpu::new();
+    let mut state = gpu.renderer.create_pass_state();
+    let size = [256, 96];
+    let surface = UiSurface::Offscreen {
+        width: size[0] as f32 / DPR,
+        height: size[1] as f32 / DPR,
+        scale_factor: DPR,
+    };
+    let output = color_target(&gpu, size, SDR);
+    for (scale_y, expected_peaks) in [(2.0, 31), (1.0, 16)] {
+        let mut list = DrawList::new();
+        let decoration = list.push_decoration(&QuadDecoration {
+            border_style: BorderStyle::Dashed,
+            ..Default::default()
+        });
+        list.push_transform(
+            glam::Mat4::from_scale(glam::vec3(2.0, scale_y, 1.0)).to_cols_array_2d(),
+        );
+        list.push_quad(
+            Rect::new(8.0, 8.0, 80.0, 20.0),
+            Color::TRANSPARENT,
+            fret_render::BorderWidths::all(0.5),
+            1.0,
+            QuadPaint {
+                border_color: Color::WHITE,
+                decoration: Some(decoration),
+                ..Default::default()
+            },
+        );
+        list.push(DrawCmd::PopTransform);
+        let cpu = cpu_rgba(&list, size, DPR);
+        let top = (8.0 * scale_y * DPR) as u32;
+        let samples = (24..216).map(|x| (top * size[0] + x) as usize);
+        let count = |row: &[u8]| {
+            row.windows(2)
+                .filter(|step| step[0] < 32 && step[1] >= 32)
+                .count()
+        };
+        let cpu_row: Vec<_> = samples.clone().map(|i| cpu[i * 4 + 3]).collect();
+        assert_eq!(count(&cpu_row), expected_peaks, "scale_y={scale_y}");
+
+        gpu.renderer
+            .prepare(&mut state, &gpu.queue, &list, TARGET, surface)
+            .unwrap();
+        let mut encoder = gpu.encoder();
+        gpu.record(
+            &mut encoder,
+            &state,
+            &output,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            None,
+        );
+        if let Some(pixels) = gpu.submit::<[u8; 4]>(encoder, &output).1 {
+            let gpu_row: Vec<_> = samples.map(|i| pixels[i][3]).collect();
+            assert_eq!(count(&gpu_row), expected_peaks, "scale_y={scale_y}");
+            for (cpu, gpu) in cpu_row.into_iter().zip(gpu_row) {
+                assert!(
+                    cpu.abs_diff(gpu) <= 4,
+                    "scale_y={scale_y}, CPU={cpu}, GPU={gpu}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -858,6 +1000,143 @@ fn rare_cjk_scroll_defers_new_rasters_without_evicting_host_glyphs() {
 }
 
 #[test]
+fn static_text_finishes_after_a_clipped_cold_bitmap_uses_the_first_raster() {
+    let mut gpu = Gpu::new();
+    gpu.renderer
+        .set_max_new_glyphs_per_frame(NonZeroU32::new(1).unwrap());
+    let mut state = gpu.renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let emoji = swash::FontRef::from_index(EMOJI, 0)
+        .unwrap()
+        .charmap()
+        .map('😀');
+    let ahem = font_test_data::AHEM;
+    let chars = swash::FontRef::from_index(ahem, 0).unwrap().charmap();
+    let fonts = font_resolver(|id| match id {
+        0 => Some(font(EMOJI)),
+        1 => Some(font(ahem)),
+        _ => None,
+    });
+    let cold_bitmap = glyph(0, emoji, 32, [200.0, 48.0]);
+    list.push_glyph_run(&[cold_bitmap], Color::WHITE);
+    list.push_glyph_run(
+        &[
+            glyph(1, chars.map('A'), 24, [8.0, 48.0]),
+            glyph(1, chars.map('B'), 24, [48.0, 48.0]),
+        ],
+        Color::WHITE,
+    );
+
+    for (glyphs, deferred) in [(0, true), (1, true), (2, false)] {
+        let stats = gpu
+            .renderer
+            .prepare_with_resolver(&mut state, &gpu.queue, &list, TARGET, surface(SIZE), &fonts)
+            .unwrap();
+        assert_eq!(
+            (stats.atlas_rasterizations, stats.glyph_instances),
+            (1, glyphs)
+        );
+        assert_eq!(stats.deferred_glyph_rasters != 0, deferred);
+        assert_eq!(state.has_deferred_glyphs(), deferred);
+        if deferred {
+            // A dock may recompose the same paint into a new revision on every redraw.
+            let _ = list.commands_mut();
+        }
+    }
+    let output = color_target(&gpu, SIZE, SDR);
+    let mut encoder = gpu.encoder();
+    gpu.record(
+        &mut encoder,
+        &state,
+        &output,
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        None,
+    );
+    if let Some(pixels) = gpu.submit::<[u8; 4]>(encoder, &output).1 {
+        for x in [20, 60] {
+            assert_eq!(pixels[40 * SIZE[0] as usize + x], [255; 4]);
+        }
+    }
+    let stats = gpu
+        .renderer
+        .prepare_with_resolver(&mut state, &gpu.queue, &list, TARGET, surface(SIZE), &fonts)
+        .unwrap();
+    assert_eq!(
+        (stats.glyph_instances, stats.deferred_glyph_rasters),
+        (2, 0)
+    );
+    no_upload(stats);
+
+    list.glyphs_mut()[0].x = 88.0;
+    let stats = gpu
+        .renderer
+        .prepare_with_resolver(&mut state, &gpu.queue, &list, TARGET, surface(SIZE), &fonts)
+        .unwrap();
+    assert_eq!((stats.glyph_instances, stats.atlas_rasterizations), (3, 1));
+    assert!(!state.has_deferred_glyphs());
+}
+
+#[test]
+fn rotation_keeps_color_glyphs_at_their_projected_raster_density() {
+    let mut gpu = Gpu::new();
+    let mut state = gpu.renderer.create_pass_state();
+    let output = color_target(&gpu, SIZE, SDR);
+    let emoji = swash::FontRef::from_index(EMOJI, 0)
+        .unwrap()
+        .charmap()
+        .map('😀');
+    // The COLR v0 base glyph has eight palette layers.
+    for (face, glyph_id) in [(font_test_data::COLRV0V1, 168), (EMOJI, emoji)] {
+        let glyph = glyph(0, glyph_id, 128, [4.0, 86.0]);
+        let fonts = font_resolver(|_| Some(font(face)));
+        let mut upright = DrawList::new();
+        upright.push_glyph_run(&[glyph], Color::WHITE);
+        let upright = gpu
+            .renderer
+            .prepare_with_resolver(
+                &mut state,
+                &gpu.queue,
+                &upright,
+                TARGET,
+                surface(SIZE),
+                &fonts,
+            )
+            .unwrap();
+        assert_eq!(upright.glyph_instances, 1);
+        assert!(upright.atlas_upload_bytes > 8192);
+
+        let mut list = DrawList::new();
+        let pivot = glam::Mat4::from_translation(glam::vec3(glyph.x, glyph.y, 0.0));
+        list.push_transform(
+            (pivot * glam::Mat4::from_rotation_z(-0.3) * pivot.inverse()).to_cols_array_2d(),
+        );
+        list.push_glyph_run(&[glyph], Color::WHITE);
+        list.push(DrawCmd::PopTransform);
+        let rotated = gpu
+            .renderer
+            .prepare_with_resolver(&mut state, &gpu.queue, &list, TARGET, surface(SIZE), &fonts)
+            .unwrap();
+        assert_eq!(rotated.glyph_instances, 1);
+        assert_eq!(rotated.atlas_upload_bytes, upright.atlas_upload_bytes);
+        let mut encoder = gpu.encoder();
+        gpu.record(
+            &mut encoder,
+            &state,
+            &output,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            None,
+        );
+        if let Some(pixels) = gpu.submit::<[u8; 4]>(encoder, &output).1 {
+            assert!(
+                pixels
+                    .iter()
+                    .any(|[r, g, b, a]| { *a > 128 && r.abs_diff(*g).max(g.abs_diff(*b)) > 32 })
+            );
+        }
+    }
+}
+
+#[test]
 fn sandbox_rejects_excessive_fill_and_filter_work_before_encoding() {
     let mut gpu = Gpu::new();
     let mut limits = SandboxRenderQuota::default();
@@ -995,4 +1274,61 @@ fn batched_per_glyph_modulation_renders_distinct_colors_in_one_draw_cmd() {
         );
         assert_eq!(hidden, [0, 0, 0, 0], "hidden={hidden:?}");
     }
+}
+
+#[test]
+fn transparent_text_never_resolves_its_font_when_other_text_is_modulated() {
+    let mut gpu = Gpu::new();
+    let mut state = gpu.renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let data = font_test_data::AHEM;
+    let id = swash::FontRef::from_index(data, 0)
+        .unwrap()
+        .charmap()
+        .map('A');
+    let missing_lookups = std::cell::Cell::new(0);
+    let fonts = font_resolver(|id| {
+        if id == 0 {
+            Some(font(data))
+        } else {
+            missing_lookups.set(missing_lookups.get() + 1);
+            None
+        }
+    });
+    list.push_glyph_run(&[glyph(1, id, 24, [8.0, 48.0])], Color::TRANSPARENT);
+    let unmodulated = gpu.renderer.prepare_with_resolver(
+        &mut state,
+        &gpu.queue,
+        &list,
+        TARGET,
+        surface(SIZE),
+        &fonts,
+    );
+    let source =
+        list.append_modulated_glyphs_at(&[glyph(0, id, 24, [48.0, 48.0])], [0.0; 2], |_| {
+            (
+                [0.0; 2],
+                GlyphModulation {
+                    color_scale: [0.5, 1.0, 1.0, 1.0],
+                },
+            )
+        });
+    list.push(DrawCmd::GlyphRun {
+        source,
+        color: Color::WHITE,
+        offset: [0.0; 2],
+        stroke_width: 0.0,
+        tint_color_glyphs: false,
+    });
+    let modulated = gpu.renderer.prepare_with_resolver(
+        &mut state,
+        &gpu.queue,
+        &list,
+        TARGET,
+        surface(SIZE),
+        &fonts,
+    );
+    assert_eq!(unmodulated.unwrap().glyph_instances, 0);
+    assert_eq!(modulated.unwrap().glyph_instances, 1);
+    assert_eq!(missing_lookups.get(), 0);
 }

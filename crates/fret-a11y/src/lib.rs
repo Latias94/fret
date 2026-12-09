@@ -1,7 +1,7 @@
 //! Projects retained Fret semantics into AccessKit updates and routes semantic actions.
 
 pub use accesskit;
-pub use scheduler::{A11yFrame, A11yValueUpdate};
+pub use scheduler::{A11yFrame, A11yScrollFrame, A11yValueUpdate};
 pub use virtual_viewport::{VirtualItem, VirtualReveal, VirtualViewport};
 
 #[cfg(test)]
@@ -535,11 +535,18 @@ pub struct Accessibility {
     link_users: HashMap<NodeId, HashSet<NodeId>>,
     next_synthetic: u64,
     scheduler: A11yThrottleScheduler,
+    native_changes: Vec<(NodeId, A11yChange)>,
+    native_snapshot_pending: bool,
     virtual_windows: VirtualWindows,
     virtual_targets: HashMap<AccessId, RevealTarget>,
 }
 
 impl Accessibility {
+    /// Whether a consumer has requested this projection.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// Stages a collection window before the next projection. The provider is queried at most
     /// 500 times, for the visible band and up to 12 overscan items on either side.
     /// Submit committed keys and slots after reconciliation. Projection follows retained paths
@@ -618,15 +625,77 @@ impl Accessibility {
         root: NodeId,
         text: &mut TextLayoutCache,
         target: GraftTarget,
+        deliver: impl FnMut(&mut dyn FnMut() -> TreeUpdate),
+    ) {
+        self.update_native(tree, root, text, target, None, deliver);
+    }
+
+    /// Projects on demand with caller-sampled scroll timing. Call on the final settle even
+    /// when nothing else changed. Focus, topology, values, and live announcements keep their
+    /// ordinary native publication behavior.
+    pub fn update_if_active_with_scroll(
+        &mut self,
+        tree: &UiTree,
+        root: NodeId,
+        text: &mut TextLayoutCache,
+        target: GraftTarget,
+        frame: A11yScrollFrame,
+        deliver: impl FnMut(&mut dyn FnMut() -> TreeUpdate),
+    ) {
+        self.update_native(tree, root, text, target, Some(frame), deliver);
+    }
+
+    /// Time until the next deferred geometry update, relative to the last scroll tick.
+    pub fn next_scroll_update_after(&self) -> Option<std::time::Duration> {
+        self.scheduler.next_scroll_update_after()
+    }
+
+    fn update_native(
+        &mut self,
+        tree: &UiTree,
+        root: NodeId,
+        text: &mut TextLayoutCache,
+        target: GraftTarget,
+        scroll: Option<A11yScrollFrame>,
         mut deliver: impl FnMut(&mut dyn FnMut() -> TreeUpdate),
     ) {
+        if !self.active {
+            return;
+        }
+        let scroll_due = self.scheduler.scroll_due(scroll);
+        if !scroll_due
+            && self.presents(tree, root, target.tree_id)
+            && self.native_changes.is_empty()
+            && !self.native_snapshot_pending
+            && let Some(cursor) = self
+                .cursor
+                .as_mut()
+                .filter(|cursor| cursor.has_pending(tree))
+        {
+            // Consume geometry into the scheduler without offering an empty update. Keep
+            // every other change until the adapter accepts a projection of the current tree.
+            match cursor.pull(tree) {
+                Ok(changes) => {
+                    for (id, change) in changes {
+                        if change == A11yChange::Transform
+                            && self.defer_scroll_geometry(tree, id, &[])
+                        {
+                            continue;
+                        }
+                        self.native_changes.push((id, change));
+                    }
+                }
+                Err(_) => self.native_snapshot_pending = true,
+            }
+        }
         if !self.needs_update(
             tree,
             root,
             target.tree_id,
             surface_projection(tree, root, target.scale),
-        ) && !self.scheduler.has_work(true, None, false)
+        ) && !self.scheduler.has_work(scroll_due, None, false)
         {
+            self.scheduler.advance(scroll, false);
             return;
         }
         let mut updates = Vec::new().into_iter();
@@ -642,7 +711,9 @@ impl Accessibility {
                 } else {
                     None
                 };
-            updates = self.update(tree, root, text, target).into_iter();
+            updates = self
+                .update_projection(tree, root, text, target, None, scroll)
+                .into_iter();
             let first = updates.next().unwrap_or_else(|| {
                 update(
                     target.tree_id,
@@ -657,6 +728,9 @@ impl Accessibility {
             sent = Some((first.tree_id, first.focus));
             first
         });
+        if sent.is_none() {
+            self.scheduler.advance(scroll, false);
+        }
         for next in updates {
             let (tree_id, focus) = (next.tree_id, next.focus);
             let mut pending = Some(next);
@@ -697,6 +771,8 @@ impl Accessibility {
                 || self.origin != origin
                 || self.requested_focus != FocusGuard::requested(tree, root)
                 || self.window_active != tree.window_has_focus(root)
+                || !self.native_changes.is_empty()
+                || self.native_snapshot_pending
                 || self.virtual_windows.has_dirty()
                 || self.published_announcements
                 || self
@@ -720,7 +796,20 @@ impl Accessibility {
         text: &mut TextLayoutCache,
         target: GraftTarget,
     ) -> Vec<TreeUpdate> {
-        self.update_projection(tree, root, text, target, None)
+        self.update_projection(tree, root, text, target, None, None)
+    }
+
+    /// Builds a batch with scroll timing for hosts that compose multiple native grafts.
+    #[must_use]
+    pub fn update_with_scroll(
+        &mut self,
+        tree: &UiTree,
+        root: NodeId,
+        text: &mut TextLayoutCache,
+        target: GraftTarget,
+        frame: A11yScrollFrame,
+    ) -> Vec<TreeUpdate> {
+        self.update_projection(tree, root, text, target, None, Some(frame))
     }
 
     /// Publishes a committed surface at caller-supplied time. Call on every accessibility tick,
@@ -735,7 +824,11 @@ impl Accessibility {
         target: GraftTarget,
         frame: A11yFrame<'_>,
     ) -> Vec<TreeUpdate> {
-        self.update_projection(tree, root, text, target, Some(frame))
+        let scroll = A11yScrollFrame {
+            dt: frame.dt,
+            scrolling: frame.scrolling,
+        };
+        self.update_projection(tree, root, text, target, Some(frame), Some(scroll))
     }
 
     fn update_projection(
@@ -745,6 +838,7 @@ impl Accessibility {
         text: &mut TextLayoutCache,
         target: GraftTarget,
         frame: Option<A11yFrame<'_>>,
+        scroll: Option<A11yScrollFrame>,
     ) -> Vec<TreeUpdate> {
         if !self.active {
             return Vec::new();
@@ -772,7 +866,7 @@ impl Accessibility {
         let requested_focus = FocusGuard::requested(tree, root);
         let window_active = tree.window_has_focus(root);
         let value_focus = requested_focus.filter(|_| window_active);
-        let scroll_due = self.scheduler.advance(frame)
+        let scroll_due = self.scheduler.advance(scroll, true)
             || self.requested_focus != requested_focus
             || self.window_active != window_active;
         let timed = frame.is_some();
@@ -804,8 +898,12 @@ impl Accessibility {
         );
         let had_announcements = self.published_announcements;
         self.published_announcements = !announcements.is_empty();
-        let snapshot = initial || changes.is_err();
-        let mut changes = changes.into_iter().flatten();
+        let snapshot_pending = std::mem::take(&mut self.native_snapshot_pending);
+        let snapshot = initial || changes.is_err() || snapshot_pending;
+        let mut native_changes = std::mem::take(&mut self.native_changes);
+        let mut changes = native_changes
+            .drain(..)
+            .chain(changes.into_iter().flatten());
         let mut semantics = tree.semantics_projection();
         let scope = ProjectionScope::new(tree, root, &mut semantics);
         let mut roots_changed = scope.roots != self.roots;
@@ -823,7 +921,6 @@ impl Accessibility {
                 windows.revoke_stale(tree, &scope);
             }
         }
-        let window_dirty = windows.take_dirty();
         if let Some(frame) = frame {
             for &(node, policy) in frame.values {
                 let flags = semantics.flags(node);
@@ -857,10 +954,12 @@ impl Accessibility {
             text,
             changes
                 .chain(window_changes)
-                .chain(window_dirty.into_iter().map(|id| (id, A11yChange::Full))),
+                .chain(windows.dirty().map(|id| (id, A11yChange::Full))),
             snapshot,
             &mut roots_changed,
         );
+        self.native_changes = native_changes;
+        windows.clear_dirty();
         self.virtual_windows = windows;
 
         let mapping_changed = initial || self.scale != scale || self.origin != origin;
@@ -954,6 +1053,30 @@ impl Accessibility {
         updates
     }
 
+    fn defer_scroll_geometry(
+        &mut self,
+        tree: &UiTree,
+        id: NodeId,
+        scroll_containers: &[NodeId],
+    ) -> bool {
+        let defer = self.nodes.get(&id).is_some_and(|old| {
+            !text_bounds_changed(tree, id, old)
+                && (self.scheduler.has_deferred_transform(id)
+                    || ancestors(tree, id).any(|parent| {
+                        scroll_containers.contains(&parent)
+                            || self.nodes.get(&parent).is_some_and(|old| {
+                                old.shell.scroll_x().zip(old.shell.scroll_y()).is_some_and(
+                                    |(x, y)| tree.scroll_offset(parent).map(f64::from) != [x, y],
+                                )
+                            })
+                    }))
+        });
+        if defer {
+            self.scheduler.defer_transform(id);
+        }
+        defer
+    }
+
     fn project(
         &mut self,
         mut pass: ProjectionPass<'_>,
@@ -977,25 +1100,13 @@ impl Accessibility {
                 .map(|id| (id, A11yChange::Transform)),
         ) {
             if change == A11yChange::Transform {
+                if !pass.scroll_due && self.defer_scroll_geometry(tree, id, pass.scroll_containers)
+                {
+                    continue;
+                }
                 if let Some(old) = self.nodes.get(&id) {
-                    let resized_text = tree.kind(id).and_then(|kind| kind.text_content()).is_some()
-                        && old.shell.bounds() != Some(bounds(local_rect(tree, id)));
-                    if resized_text {
+                    if text_bounds_changed(tree, id, old) {
                         work.rebuild([id]);
-                    } else if !pass.scroll_due
-                        && ancestors(tree, id).any(|parent| {
-                            pass.scroll_containers.contains(&parent)
-                                || self.nodes.get(&parent).is_some_and(|old| {
-                                    old.shell.scroll_x().zip(old.shell.scroll_y()).is_some_and(
-                                        |(x, y)| {
-                                            tree.scroll_offset(parent).map(f64::from) != [x, y]
-                                        },
-                                    )
-                                })
-                        })
-                    {
-                        self.scheduler.defer_transform(id);
-                        continue;
                     } else {
                         transforms.push(id);
                     }
@@ -1343,7 +1454,7 @@ impl Accessibility {
         window.describe(owner);
         let available = NodeEligibility::semantics_allow_interaction(flags);
         let mut published = PublishedWindow::default();
-        for item in window.items.iter().filter(|item| !item.revoked) {
+        for item in window.items().filter(|item| !item.revoked) {
             let (id, reveal, focusable) = if let Some(binding) = item.binding {
                 let child = binding.occupant.node;
                 let Some(flags) = pass.flags(child) else {
@@ -1741,6 +1852,11 @@ fn spatial(tree: &UiTree, id: NodeId, parent: Option<NodeId>) -> Spatial {
 fn content_transform(tree: &UiTree, id: NodeId) -> Affine {
     let [x, y] = tree.scroll_offset(id).map(f64::from);
     Affine::translate((-x, -y))
+}
+
+fn text_bounds_changed(tree: &UiTree, id: NodeId, old: &PublishedNode) -> bool {
+    tree.kind(id).and_then(|kind| kind.text_content()).is_some()
+        && old.shell.bounds() != Some(bounds(local_rect(tree, id)))
 }
 
 fn project_scroll(tree: &UiTree, id: NodeId, node: &mut Node) -> bool {

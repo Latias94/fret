@@ -1,5 +1,6 @@
 use std::fmt;
 
+use skrifa::{GlyphId, MetadataProvider, color::ColorGlyphFormat};
 use swash::{
     FontRef,
     scale::{
@@ -9,7 +10,7 @@ use swash::{
     zeno::{Angle, Cap, Fill, Join, Mask, Origin, Stroke, Style, Transform, Vector},
 };
 
-use crate::{FontScope, FontSource, Rect};
+use crate::{FontScope, FontSource, GlyphKey, Rect};
 
 use super::{GlyphVariant, hinting::VerticalHinter};
 
@@ -43,6 +44,25 @@ impl fmt::Debug for GlyphRasterizer {
 }
 
 impl GlyphRasterizer {
+    /// Whether Swash has a color outline or bitmap strike for this glyph.
+    pub fn has_color_source(source: FontSource<'_>, glyph: GlyphKey) -> bool {
+        if FontRef::from_index(source.data, source.index as usize).is_some_and(|face| {
+            face.color_strikes()
+                .find_by_nearest_ppem(glyph.size_px_q4 / 16, glyph.glyph_id)
+                .is_some_and(|strike| strike.ppem() != 0)
+        }) {
+            return true;
+        }
+        // Swash paints the COLR v0 layers, including those in a v1 table.
+        skrifa::FontRef::from_index(source.data, source.index)
+            .ok()
+            .and_then(|face| {
+                face.color_glyphs()
+                    .get_with_format(GlyphId::from(glyph.glyph_id), ColorGlyphFormat::ColrV0)
+            })
+            .is_some()
+    }
+
     /// Starts a raster request. The font scope and local ID identify the face and its variation.
     pub fn scale<'a>(
         &'a mut self,

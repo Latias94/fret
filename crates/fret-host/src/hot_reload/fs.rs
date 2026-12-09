@@ -138,9 +138,23 @@ impl RetryTimer {
 }
 
 #[derive(Debug)]
-struct Snapshot {
+struct Location {
     path: PathBuf,
     root: PathBuf,
+}
+
+impl Location {
+    fn new(root: PathBuf, uri: &AssetUri) -> Self {
+        Self {
+            path: root.join(uri.rel_path()),
+            root,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Snapshot {
+    location: Option<Location>,
     watch_paths: Vec<PathBuf>,
     rev: u64,
     status: AssetStatus,
@@ -148,28 +162,31 @@ struct Snapshot {
 
 impl Snapshot {
     fn read(&mut self) -> io::Result<AssetBytes> {
-        let resolved = self.path.canonicalize().and_then(|path| {
-            if !path.starts_with(&self.root) {
+        self.watch_paths.clear();
+        let Some(Location { root, path }) = &self.location else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let resolved = path.canonicalize().and_then(|canonical| {
+            if !canonical.starts_with(root) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "asset resolves outside its asset directory",
                 ));
             }
-            Ok(path)
+            Ok(canonical)
         });
-        self.watch_paths.clear();
-        self.watch_paths.push(watch_key(&self.path));
+        self.watch_paths.push(watch_key(path));
         match &resolved {
-            Ok(path) if path != &self.path => {
-                self.watch_paths.push(watch_key(path));
-                track_links(&self.root, &self.path, &mut self.watch_paths);
+            Ok(canonical) if canonical != path => {
+                self.watch_paths.push(watch_key(canonical));
+                track_links(root, path, &mut self.watch_paths);
             }
             Err(_) => {
-                track_links(&self.root, &self.path, &mut self.watch_paths);
+                track_links(root, path, &mut self.watch_paths);
             }
             _ => {}
         }
-        read_checked(&self.path, &resolved?, &self.root)
+        read_checked(path, &resolved?, root)
     }
 
     fn update(&mut self, next: AssetStatus) -> bool {
@@ -488,11 +505,21 @@ fn refresh_snapshot(
     (asset.update(status), None)
 }
 
+/// Filesystem lookup for package URIs without an explicit mount.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnmappedPackagePolicy {
+    /// Treat unmapped packages as absent from this provider.
+    #[default]
+    Reject,
+    /// Look under the workspace root for packages in scopes with no registered mounts.
+    WorkspaceFallback,
+}
+
 /// Synchronously serves assets from recursively watched directories.
 ///
-/// Package URIs default to `@org/pkg` directories under the root. An explicit package mount
-/// has its own root. Polling publishes a revision only when a cached asset's bytes or status
-/// change. Retriable reads preserve the last good snapshot until they succeed or exhaust retries.
+/// Package URIs use explicit mounts by default. Polling publishes a revision only when a cached
+/// asset's bytes or status change. Retriable reads preserve the last good snapshot until they
+/// succeed or exhaust retries.
 /// Fetching an evicted URI starts a newer revision so pinned source snapshots remain distinct.
 /// Each file is limited to 64 MiB. Linux uses `/proc/self/fd` to verify the opened file path.
 #[derive(Debug)]
@@ -501,6 +528,7 @@ pub struct FsAssetProvider {
     root: PathBuf,
     package_roots: PackageRoots,
     packages: HashMap<String, PathBuf>,
+    unmapped_packages: UnmappedPackagePolicy,
     events: Receiver<notify::Result<Event>>,
     wake: Arc<Wake>,
     timer: RetryTimer,
@@ -527,12 +555,22 @@ impl FsAssetProvider {
         root: impl AsRef<Path>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, FsAssetError> {
+        Self::with_wakeup_and_package_policy(root, UnmappedPackagePolicy::Reject, wake)
+    }
+
+    /// Opens a watched workspace with an explicit policy for unmapped packages.
+    pub fn with_wakeup_and_package_policy(
+        root: impl AsRef<Path>,
+        unmapped_packages: UnmappedPackagePolicy,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, FsAssetError> {
         let root = root.as_ref();
         #[cfg(target_os = "macos")]
         {
             let wake = Arc::new(Wake::new(wake));
             match Self::with_watch_config::<RecommendedWatcher>(
                 root,
+                unmapped_packages,
                 Arc::clone(&wake),
                 Config::default(),
             ) {
@@ -542,25 +580,41 @@ impl FsAssetProvider {
                     let config = Config::default()
                         .with_poll_interval(Duration::from_millis(500))
                         .with_compare_contents(true);
-                    Self::with_watch_config::<notify::PollWatcher>(root, wake, config)
+                    Self::with_watch_config::<notify::PollWatcher>(
+                        root,
+                        unmapped_packages,
+                        wake,
+                        config,
+                    )
                 }
                 result => result,
             }
         }
         #[cfg(not(target_os = "macos"))]
-        Self::with_watcher::<RecommendedWatcher>(root, wake)
+        Self::with_watch_config::<RecommendedWatcher>(
+            root,
+            unmapped_packages,
+            Arc::new(Wake::new(wake)),
+            Config::default(),
+        )
     }
 
-    #[cfg(any(not(target_os = "macos"), test))]
+    #[cfg(test)]
     fn with_watcher<W: AssetWatcher + 'static>(
         root: &Path,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, FsAssetError> {
-        Self::with_watch_config::<W>(root, Arc::new(Wake::new(wake)), Config::default())
+        Self::with_watch_config::<W>(
+            root,
+            UnmappedPackagePolicy::Reject,
+            Arc::new(Wake::new(wake)),
+            Config::default(),
+        )
     }
 
     fn with_watch_config<W: AssetWatcher + 'static>(
         root: &Path,
+        unmapped_packages: UnmappedPackagePolicy,
         wake: Arc<Wake>,
         config: Config,
     ) -> Result<Self, FsAssetError> {
@@ -585,6 +639,7 @@ impl FsAssetProvider {
             root,
             package_roots: PackageRoots::new(),
             packages: HashMap::new(),
+            unmapped_packages,
             events,
             wake,
             timer,
@@ -626,8 +681,7 @@ impl FsAssetProvider {
         let now = Instant::now();
         for (uri, asset) in &mut self.assets {
             if uri.package_id() == Some(package) {
-                asset.root.clone_from(&root);
-                asset.path = root.join(uri.rel_path());
+                asset.location = Some(Location::new(root.clone(), uri));
                 self.retries.remove(uri);
                 let result = asset.read();
                 let (changed, retry) = refresh_snapshot(asset, result, None, now, cfg!(windows));
@@ -726,7 +780,7 @@ impl FsAssetProvider {
                     },
                     |retry| retry.deadline <= now,
                 );
-                if !affected {
+                if !affected || asset.location.is_none() {
                     continue;
                 }
                 let result = read(asset);
@@ -764,16 +818,17 @@ impl AssetProvider for FsAssetProvider {
             return asset.status.clone();
         }
         let root = match uri.package_id() {
-            Some(package) => self
-                .packages
-                .get(package)
-                .cloned()
-                .unwrap_or_else(|| self.root.join(package)),
-            None => self.root.clone(),
+            Some(package) => match self.packages.get(package) {
+                Some(root) => Some(root.clone()),
+                None if self.unmapped_packages == UnmappedPackagePolicy::WorkspaceFallback => {
+                    Some(self.root.join(package))
+                }
+                None => None,
+            },
+            None => Some(self.root.clone()),
         };
         let mut asset = Snapshot {
-            path: root.join(uri.rel_path()),
-            root,
+            location: root.map(|root| Location::new(root, &uri)),
             watch_paths: Vec::new(),
             rev: self.revision_watermark,
             status: AssetStatus::Pending,

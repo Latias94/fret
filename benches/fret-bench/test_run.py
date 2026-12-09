@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -19,27 +20,56 @@ class ReleaseBenchmarks(unittest.TestCase):
     def validate(self, **options):
         run.validate_workloads("fret", self.results, 128, **options)
 
-    def replay(self, data, *options):
+    def invoke_replay(self, data, *options):
         argv = ["run.py", "--replay", "samples.json", *options]
+        errors = io.StringIO()
         with patch.object(Path, "read_text", return_value=json.dumps(data)), \
-                patch("sys.argv", argv), patch.object(run, "write_reports") as write:
+                patch("sys.argv", argv), patch.object(run, "write_reports") as write, \
+                contextlib.redirect_stderr(errors):
             try:
                 run.main()
-            except SystemExit:
-                write.assert_not_called()
-                raise
-            return write.call_args.args[1]
+            except SystemExit as error:
+                status = error.code
+            else:
+                status = 0
+        return status, errors.getvalue(), write.call_args.args[1] if write.called else None
+
+    def replay(self, data, *options):
+        status, errors, written = self.invoke_replay(data, *options)
+        self.assertEqual(status, 0, errors)
+        self.assertIsNotNone(written)
+        return written
 
     def assert_replay_rejected(self, data, message, *options):
-        errors = io.StringIO()
-        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as error:
-            self.replay(data, *options)
-        self.assertEqual(error.exception.code, 2)
-        self.assertIn(message, errors.getvalue())
+        status, errors, written = self.invoke_replay(data, *options)
+        self.assertEqual(status, 2, errors)
+        self.assertIn(message, errors)
+        self.assertIsNone(written)
+
+    def assert_budget_failed(self, data, *messages, allow_skips=False):
+        options = ("--allow-skips",) if allow_skips else ()
+        status, errors, written = self.invoke_replay(data, "--check-budgets", *options)
+        self.assertEqual(status, 1, errors)
+        for message in messages:
+            self.assertIn(message, errors)
+        self.assertEqual(written["frameworks"], data["frameworks"])
+        return written
 
     def archive(self, framework="fret", *, samples=128, warmup=16):
         return {"environment": {"samples": samples, "warmup": warmup},
                 "frameworks": {framework: {"workloads": self.results}}}
+
+    def wave6_archive(self, framework, *results, samples=None):
+        return {
+            "receipt_version": 2,
+            "environment": dict(samples=samples, warmup=16, captured_utc="test", machine="test",
+                                cpu="test", platform="test", os_build="test", rustc="test",
+                                host="test", base_head="test"),
+            "versions": {framework: "0.2.0"},
+            "frameworks": {framework: dict(cases=[result["id"] for result in results],
+                                           workloads=list(results), stripped_bytes=1,
+                                           sha256="test", build=None)},
+        }
 
     def test_accepts_complete_samples(self):
         self.validate()
@@ -96,44 +126,66 @@ class ReleaseBenchmarks(unittest.TestCase):
         data["environment"]["allow_skips"] = True
         self.assert_replay_rejected(data, "fret B4")
         self.assertIs(self.replay(data, "--allow-skips")["environment"]["allow_skips"], True)
+        self.assert_budget_failed(data, "fret B4 is missing required GPU metrics", allow_skips=True)
 
-    def test_enforces_b1_draw_cap(self):
-        for draws in (0, 3):
-            with self.subTest(draws=draws):
-                self.results[0]["gpu_max"]["draw_calls"] = draws
-                with self.assertRaisesRegex(ValueError, "B1.*draw"):
-                    self.validate()
+    def test_collects_over_budget_b1(self):
+        result = self.results[0]
+        result["max_allocations"] = 1
+        result["gpu_max"].update(draw_calls=3, instance_upload_bytes=736_145, uploaded_bytes=736_145)
+        report = dict(framework="Fret", build_revision=0, workloads=[result])
+        args = SimpleNamespace(samples=128, warmup=16, gui_backend="wgpu", scratch=Path("scratch"),
+                               allow_skips=False)
+        with patch.object(run.subprocess, "Popen") as popen, contextlib.redirect_stderr(io.StringIO()):
+            process = popen.return_value.__enter__.return_value
+            process.stdout = io.StringIO(json.dumps(report))
+            process.wait.return_value = 0
+            collected, = run.workloads(Path("fret"), "fret", ("B1",), args)
+        del collected["process_window_utc"]
+        self.assertEqual(collected, result)
 
-    def test_enforces_b1_upload_budget_with_legacy_fallback(self):
+    def test_reports_b1_budget_failures_only_in_check_mode(self):
+        data = self.archive()
+        self.replay(data, "--check-budgets")
+        self.results[0]["max_allocations"] = 1
+        self.results[0]["gpu_max"].update(draw_calls=3, instance_upload_bytes=736_145, uploaded_bytes=736_145)
+        self.assertEqual(self.replay(data), data)
+        self.assert_budget_failed(data, "fret B1 exceeded max_allocations (1 > 0)",
+                                  "fret B1 exceeded draw_calls (3 > 2)",
+                                  "fret B1 exceeded instance_upload_bytes (736145 > 736144)")
+
+    def test_checks_b1_upload_budget_with_legacy_fallback(self):
         gpu = self.results[0]["gpu_max"]
         del gpu["instance_upload_bytes"]
-        with self.assertRaisesRegex(ValueError, "B1.*instance_upload_bytes"):
-            self.validate()
-        self.validate(replay=True)
-        gpu["uploaded_bytes"] = 1_000_000_000
-        with self.assertRaisesRegex(ValueError, "B1.*736144"):
-            self.validate(replay=True)
+        data = self.archive()
+        self.replay(data, "--check-budgets")
+        gpu["uploaded_bytes"] = 736_145
+        self.assertEqual(self.replay(data), data)
+        self.assert_budget_failed(data, "fret B1 exceeded uploaded_bytes (736145 > 736144)")
         gpu["instance_upload_bytes"] = 736_144
-        self.validate()
-        for value in (736_145, None):
-            with self.subTest(instance_upload_bytes=value):
-                gpu["instance_upload_bytes"] = value
-                with self.assertRaisesRegex(ValueError, "B1.*instance_upload_bytes"):
-                    self.validate()
+        self.replay(data, "--check-budgets")
+        gpu["instance_upload_bytes"] = None
+        self.assert_budget_failed(data, "fret B1 is missing instance_upload_bytes")
 
-    def test_enforces_b1_and_b3_allocation_caps(self):
-        for index in (0, 2):
-            with self.subTest(case=run.WORKLOADS[index]):
-                self.results[index]["max_allocations"] = 1
-                with self.assertRaisesRegex(ValueError, f"{run.WORKLOADS[index]}.*0 allocations"):
-                    self.validate()
-                self.results[index]["max_allocations"] = 0
+    def test_b1_replay_can_write_reports_when_both_upload_counters_are_missing(self):
+        result = dict(id="B1", samples=128, p999_ms=1.0, scope="measured", window_seconds=1.0,
+                      median_ms=1.0, p95_ms=1.0, p99_ms=1.0, max_ms=1.0, median_allocated_bytes=0,
+                      median_allocations=0, max_allocations=0, rss_bytes=None, gpu_max={"draw_calls": 2})
+        data = self.wave6_archive("fret", result, samples=128)
+        written = self.assert_budget_failed(data, "fret B1 is missing instance_upload_bytes")
+        self.assertIn("2 / —", run.markdown(written))
+
+    def test_checks_b3_allocation_cap_in_replay(self):
+        self.results[2]["max_allocations"] = 1
+        data = self.archive()
+        self.assertEqual(self.replay(data), data)
+        self.assert_budget_failed(data, "fret B3 exceeded max_allocations (1 > 0)")
 
     def test_cli_requires_opt_in_before_writing_reports_with_skips(self):
         self.results[0] = dict(id="B1", reason="wgpu adapter unavailable", scope="skipped")
         data = self.archive()
         self.assert_replay_rejected(data, "wgpu adapter unavailable")
         self.assertIs(self.replay(data, "--allow-skips")["environment"]["allow_skips"], True)
+        self.assert_budget_failed(data, "fret B1 skipped (wgpu adapter unavailable)", allow_skips=True)
 
     def test_replay_requires_every_requested_framework(self):
         data = self.archive("slint")
@@ -164,6 +216,52 @@ class ReleaseBenchmarks(unittest.TestCase):
         self.assertEqual(run.case_samples("HudTelemetry", None), 14_400)
         self.assertEqual(run.case_samples("HudTelemetry", 16), 16)
         self.assertEqual(run.case_samples("A11yIdleOn", None), 1024)
+
+    def test_checks_hud_budgets_and_preserves_audited_failures(self):
+        telemetry = dict(id="HudTelemetry", samples=14_400, p999_ms=1.4535, max_allocated_bytes=0)
+        reload = dict(id="HudReload5000", samples=1_024, p999_ms=4.0,
+                      details=dict(publication_p99_ms=0.5, publication_max_ms=0.5))
+        data = self.wave6_archive("fret-hud-bench", telemetry, reload)
+        self.replay(data, "--check-budgets")
+
+        telemetry["max_allocated_bytes"] = 46_039
+        reload["p999_ms"] = 16.7175
+        reload["details"].update(publication_p99_ms=18.7885, publication_max_ms=18.7885)
+        self.assertEqual(self.replay(data), data)
+        self.assert_budget_failed(data, "HudTelemetry exceeded max_allocated_bytes (46039 > 0)",
+                                  "HudReload5000 exceeded p999_ms",
+                                  "HudReload5000 exceeded publication_p99_ms (18.7885 > 0.5)",
+                                  "HudReload5000 exceeded publication_max_ms (18.7885 > 0.5)")
+
+    def test_checks_hud_scene_heap_budget(self):
+        scene = dict(id="HudScene10k", samples=1_024, p999_ms=4.0, gpu_max={"draw_calls": 1},
+                     details=dict(render_target={"adapter": "test"}, tree_heap_bytes=8_600_000))
+        data = self.wave6_archive("fret-hud-bench", scene)
+        self.replay(data, "--check-budgets")
+        scene["details"].update(tree_heap_bytes=8_600_001, tree_heap_budget_bytes=9_000_000)
+        self.assert_budget_failed(data, "HudScene10k exceeded tree_heap_bytes (8600001 > 8600000)")
+
+    def test_hud_budget_check_reports_skips_and_missing_metrics(self):
+        telemetry = dict(id="HudTelemetry", samples=14_400, p999_ms=1.0, scope="measured",
+                         window_seconds=60.0, median_ms=1.0, p95_ms=1.0, p99_ms=1.0, max_ms=1.0,
+                         median_allocated_bytes=0, median_allocations=0, max_allocations=0,
+                         rss_bytes=None, gpu_max=None)
+        scene = dict(id="HudScene10k", reason="wgpu adapter unavailable", scope="skipped")
+        data = self.wave6_archive("fret-hud-bench", telemetry, scene)
+        self.assertIn("0 / —", run.markdown(self.replay(data, "--allow-skips")))
+        written = self.assert_budget_failed(data, "HudTelemetry is missing max_allocated_bytes",
+                                           "HudScene10k skipped (wgpu adapter unavailable)", allow_skips=True)
+        self.assertIn("0 / —", run.markdown(written))
+
+    def test_hud_budget_check_rejects_invalid_and_missing_publication_metrics(self):
+        reload = dict(id="HudReload5000", samples=1_024, p999_ms=4.0,
+                      details=dict(publication_p99_ms=False))
+        data = self.wave6_archive("fret-hud-bench", reload)
+        self.assert_budget_failed(data, "HudReload5000 has invalid publication_p99_ms (False)",
+                                  "HudReload5000 is missing publication_max_ms")
+
+    def test_budget_check_needs_an_applicable_workload(self):
+        self.assert_budget_failed(self.archive("slint"), "The receipt has no workloads with budget checks")
 
     def test_offscreen_receipt_requires_adapter_and_draw_metrics(self):
         result = {"id": "GuiStartup", "samples": 1, "gpu_max": {"draw_calls": 1}}

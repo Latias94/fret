@@ -56,7 +56,7 @@ fn atomic_replacement_refreshes_only_the_reported_asset() {
     let changes = assets.poll_with(
         Instant::now,
         |asset| {
-            reads.push(asset.path.clone());
+            reads.push(asset.location.as_ref().unwrap().path.clone());
             asset.read()
         },
         false,
@@ -489,9 +489,13 @@ fn package_mounts_remap_cached_uris_and_watch_external_roots() {
         fs::create_dir(path).unwrap();
     }
     let (send, wake) = mpsc::channel();
-    let mut assets = FsAssetProvider::with_wakeup(&root, move || {
-        let _ = send.send(());
-    })
+    let mut assets = FsAssetProvider::with_wakeup_and_package_policy(
+        &root,
+        UnmappedPackagePolicy::WorkspaceFallback,
+        move || {
+            let _ = send.send(());
+        },
+    )
     .unwrap();
     let uri = "@pkg/main/fragment.fret";
     assert!(matches!(assets.fetch(uri), AssetStatus::NotFound));
@@ -523,6 +527,46 @@ fn package_mounts_remap_cached_uris_and_watch_external_roots() {
 }
 
 #[test]
+fn unmapped_packages_are_absent_unless_workspace_fallback_is_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let package = "@dev/widgets";
+    let uri = "@dev/widgets/part.fret";
+    let sibling = "@dev/other/part.fret";
+    for (path, contents) in [(uri, b"workspace".as_slice()), (sibling, b"sibling")] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let mounted = root.join("mapped");
+    fs::create_dir(&mounted).unwrap();
+    fs::write(mounted.join("part.fret"), b"mounted").unwrap();
+
+    let (mut mapped_only, _) = injected(root);
+    assert!(matches!(mapped_only.fetch(uri), AssetStatus::NotFound));
+    let blocked = mapped_only.package_roots().resolve(uri).unwrap();
+    let rev = mapped_only.revision(uri).unwrap();
+    assert!(mapped_only.assets[&blocked].watch_paths.is_empty());
+    mapped_only.mount_package(package, &mounted).unwrap();
+    assert_eq!(mapped_only.poll_changes().changed, [blocked]);
+    assert!(ready(&mut mapped_only, uri, b"mounted") > rev);
+    assert!(matches!(mapped_only.fetch(sibling), AssetStatus::Error(_)));
+
+    let mut dev = FsAssetProvider::with_wakeup_and_package_policy(
+        root,
+        UnmappedPackagePolicy::WorkspaceFallback,
+        || {},
+    )
+    .unwrap();
+    let rev = ready(&mut dev, uri, b"workspace");
+    ready(&mut dev, sibling, b"sibling");
+    dev.mount_package(package, &mounted).unwrap();
+    assert!(ready(&mut dev, uri, b"mounted") > rev);
+    assert!(matches!(dev.fetch(sibling), AssetStatus::Error(_)));
+    assert_eq!(dev.revision(sibling), None);
+}
+
+#[test]
 fn scoped_mount_refreshes_a_cached_package_uri() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("assets");
@@ -532,8 +576,14 @@ fn scoped_mount_refreshes_a_cached_package_uri() {
     fs::create_dir(&mounted).unwrap();
     fs::write(original.join("source.fret"), b"original").unwrap();
     fs::write(mounted.join("source.fret"), b"mounted").unwrap();
-    let (mut assets, _) = injected(&root);
     let name = "@org/pkg/source.fret";
+    let mut assets = FsAssetProvider::with_watch_config::<notify::NullWatcher>(
+        &root,
+        UnmappedPackagePolicy::WorkspaceFallback,
+        Arc::new(Wake::new(|| {})),
+        Config::default(),
+    )
+    .unwrap();
     let original_uri = assets.package_roots().resolve(name).unwrap();
     let previous = ready(&mut assets, name, b"original");
 

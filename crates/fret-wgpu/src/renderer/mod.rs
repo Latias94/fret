@@ -27,7 +27,7 @@ use fret_render::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
-use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphPins};
+use crate::atlas::{ClippedInk, GlyphAtlas, GlyphAtlasBudget, GlyphInkCache, GlyphPins};
 use crate::batch::{BatchKey, Batcher, Bounds, Pipeline};
 
 use admission::SandboxPass;
@@ -321,7 +321,7 @@ struct Geometry {
     sandbox_flux: Option<u64>,
     sandbox_scale: f32,
     sandbox_samples: u32,
-    sandbox_world_bounds: Option<Bounds>,
+    world_bounds: Option<Bounds>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -386,6 +386,7 @@ pub struct UiPassState {
     revisions: ResourceRevisions,
     pipeline_pins: [Option<Arc<()>>; 2],
     glyph_pins: Arc<GlyphPins>,
+    glyph_ink: GlyphInkCache,
     sandbox: Option<Box<SandboxPass>>,
     backdrop: Option<Box<BackdropState>>,
     layers: Option<Box<LayerState>>,
@@ -415,6 +416,7 @@ impl UiPassState {
         self.pipeline_pins = [None, None];
         self.glyph_pins.retire();
         self.glyph_pins = Arc::default();
+        self.glyph_ink = GlyphInkCache::default();
         if let Some(sandbox) = &mut self.sandbox {
             sandbox.public.clear();
             if let Some(private) = &mut sandbox.private {
@@ -441,6 +443,13 @@ impl UiPassState {
 
     pub fn last_stats(&self) -> FrameStats {
         self.last_stats
+    }
+
+    /// Whether another prepare is needed to finish glyph work for the current frame.
+    pub fn has_deferred_glyphs(&self) -> bool {
+        self.prepared
+            .as_ref()
+            .is_some_and(|frame| frame.deferred_glyphs)
     }
 
     /// Sets the multiplier for linear RGB on `Rgba16Float`, `Rgba32Float`, and `Rgb10a2Unorm`.
@@ -568,6 +577,7 @@ impl WgpuUiRenderer {
             revisions: ResourceRevisions::default(),
             pipeline_pins: [None, None],
             glyph_pins: Arc::default(),
+            glyph_ink: GlyphInkCache::default(),
             sandbox: None,
             backdrop: None,
             layers: None,
@@ -633,6 +643,7 @@ impl WgpuUiRenderer {
         atlas.begin_frame();
         let saved = std::mem::replace(&mut atlas.max_new_glyphs, u32::MAX);
         let mut pins = Vec::new();
+        let mut ink = ClippedInk::default();
         let result = glyphs.into_iter().try_for_each(|glyph| {
             atlas
                 .tile(
@@ -640,7 +651,7 @@ impl WgpuUiRenderer {
                     (scope, glyph, 0.0),
                     (raster, distance),
                     &|id| fonts.resolve_font(id),
-                    &mut pins,
+                    (&mut pins, &mut ink),
                     |_| true,
                 )
                 .map(|_| ())

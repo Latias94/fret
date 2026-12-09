@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     ops::Range,
 };
 
@@ -65,7 +65,6 @@ impl Binding {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct WindowItem {
     pub(super) index: usize,
-    pub(super) key: Box<str>,
     pub(super) id: AccessId,
     pub(super) binding: Option<Binding>,
     pub(super) pinned: bool,
@@ -109,7 +108,8 @@ pub(super) struct Window {
     owner: Binding,
     opening: Option<u64>,
     pub(super) total_count: usize,
-    pub(super) items: Vec<WindowItem>,
+    items: Vec<WindowItem>,
+    keys: HashMap<Box<str>, usize>,
     slots: HashMap<NodeId, usize>,
     fixed_nodes: Vec<NodeId>,
     branches: HashMap<NodeId, Vec<NodeId>>,
@@ -117,12 +117,29 @@ pub(super) struct Window {
 }
 
 impl Window {
-    fn new(
+    fn new(owner: Binding) -> Self {
+        Self {
+            owner,
+            opening: None,
+            total_count: 0,
+            items: Vec::new(),
+            keys: HashMap::new(),
+            slots: HashMap::new(),
+            fixed_nodes: Vec::new(),
+            branches: HashMap::new(),
+            parents: HashMap::new(),
+        }
+    }
+
+    fn stage(
+        &mut self,
         tree: &UiTree,
+        owner: Binding,
         input: VirtualViewport<'_>,
         mut item_at: impl FnMut(usize) -> Option<VirtualItem>,
         previous: Option<&Self>,
-    ) -> Option<Self> {
+        branch_scratch: &mut Vec<Vec<NodeId>>,
+    ) {
         let VirtualViewport {
             container,
             total_count,
@@ -130,15 +147,15 @@ impl Window {
             fixed_nodes,
             a11y_focused_item,
         } = input;
-        let owner = Binding::new(tree, container)?;
-        let opening = opening(tree, container);
-        let prior: HashMap<_, _> = previous
-            .filter(|old| old.owner == owner && old.opening == opening)
-            .into_iter()
-            .flat_map(|window| &window.items)
-            .filter(|item| !item.revoked)
-            .map(|item| (item.key.as_ref(), item))
-            .collect();
+        self.owner = owner;
+        self.opening = opening(tree, container);
+        self.total_count = total_count;
+        self.items.clear();
+        self.keys.clear();
+        self.slots.clear();
+        self.fixed_nodes.clear();
+        self.fixed_nodes.extend_from_slice(fixed_nodes);
+        let previous = previous.filter(|old| old.owner == owner && old.opening == self.opening);
         let public = is_public(tree, container);
         let pin = a11y_focused_item.filter(|(index, _)| public && *index < total_count);
         let budget = MAX_ITEMS - usize::from(pin.is_some());
@@ -155,45 +172,49 @@ impl Window {
         } else {
             start..end
         };
-        let mut items = Vec::with_capacity(band.len() + usize::from(pin.is_some()));
         // Give the focus pin precedence if the provider supplies it twice.
         let pin_index = pin.as_ref().map(|(index, _)| *index);
         let window = band
             .filter(|&index| Some(index) != pin_index)
             .filter_map(|index| Some((index, item_at(index)?, false)));
-        let mut keys = HashSet::new();
-        let mut used_slots = HashSet::new();
         for (index, item, pinned) in pin
             .into_iter()
             .map(|(i, item)| (i, item, true))
             .chain(window)
         {
-            if keys.contains(&item.key) {
+            let Entry::Vacant(key) = self.keys.entry(item.key) else {
                 continue;
-            }
-            let binding = match item.node {
-                Some(node)
-                    if node != container
-                        && within(tree, node, container)
-                        && is_public(tree, node)
-                        && used_slots.insert(node) =>
-                {
-                    Binding::new(tree, node)
-                }
-                Some(_) => continue,
-                None => None,
             };
-            let id = prior
-                .get(item.key.as_ref())
+            let binding = if let Some(node) = item.node {
+                if node == container || !within(tree, node, container) || !is_public(tree, node) {
+                    continue;
+                }
+                let Entry::Vacant(slot) = self.slots.entry(node) else {
+                    continue;
+                };
+                let Some(binding) = Binding::new(tree, node) else {
+                    continue;
+                };
+                slot.insert(self.items.len());
+                Some(binding)
+            } else {
+                None
+            };
+            let id = previous
+                .and_then(|old| {
+                    old.keys
+                        .get(key.key().as_ref())
+                        .map(|&index| &old.items[index])
+                })
+                .filter(|previous| !previous.revoked)
                 .filter(|previous| match (previous.binding, binding) {
                     (Some(old), Some(new)) if old.occupant.node == new.occupant.node => old == new,
                     _ => true,
                 })
                 .map_or_else(next_exposure, |previous| previous.id);
-            keys.insert(item.key.clone());
-            items.push(WindowItem {
+            key.insert(self.items.len());
+            self.items.push(WindowItem {
                 index,
-                key: item.key,
                 id,
                 binding,
                 pinned,
@@ -201,24 +222,11 @@ impl Window {
                 revoked: false,
             });
         }
-        items.sort_unstable_by_key(|item| item.index);
-        let slots = items
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| Some((item.binding?.occupant.node, index)))
-            .collect();
-        let mut window = Self {
-            owner,
-            opening,
-            total_count,
-            items,
-            slots,
-            fixed_nodes: fixed_nodes.to_vec(),
-            branches: HashMap::new(),
-            parents: HashMap::new(),
-        };
-        window.rebuild_branches(tree);
-        Some(window)
+        self.rebuild_branches(tree, branch_scratch);
+    }
+
+    pub(super) fn items(&self) -> impl Iterator<Item = &WindowItem> {
+        ordered_items(&self.items)
     }
 
     pub(super) fn slot(&self, node: NodeId) -> Option<&WindowItem> {
@@ -243,14 +251,17 @@ impl Window {
         self.children(parent).is_none() || self.parents.get(&child) == Some(&parent)
     }
 
-    fn rebuild_branches(&mut self, tree: &UiTree) {
-        self.branches.clear();
+    fn rebuild_branches(&mut self, tree: &UiTree, scratch: &mut Vec<Vec<NodeId>>) {
+        for children in self.branches.values_mut() {
+            children.clear();
+        }
         self.parents.clear();
         let container = self.owner.occupant.node;
-        self.branches.entry(container).or_default();
+        self.branches
+            .entry(container)
+            .or_insert_with(|| scratch.pop().unwrap_or_default());
         let admitted = self.fixed_nodes.iter().copied().chain(
-            self.items
-                .iter()
+            ordered_items(&self.items)
                 .filter_map(|item| (!item.revoked).then_some(item.binding?.occupant.node)),
         );
         for node in admitted.filter(|&node| within(tree, node, container)) {
@@ -261,14 +272,42 @@ impl Window {
                 if self.parents.insert(child, parent).is_some() {
                     break;
                 }
-                self.branches.entry(parent).or_default().push(child);
+                self.branches
+                    .entry(parent)
+                    .or_insert_with(|| scratch.pop().unwrap_or_default())
+                    .push(child);
             }
         }
+        self.branches.retain(|&node, children| {
+            if node == container || !children.is_empty() {
+                true
+            } else {
+                scratch.push(std::mem::take(children));
+                false
+            }
+        });
     }
 
     fn mark_dirty(&self, dirty: &mut HashSet<NodeId>) {
         dirty.extend(self.branches.keys().copied());
         dirty.extend(self.slots.keys().copied());
+    }
+
+    fn mark_changes(&self, previous: &Self, dirty: &mut HashSet<NodeId>) {
+        if self.owner != previous.owner || self.opening != previous.opening {
+            previous.mark_dirty(dirty);
+            self.mark_dirty(dirty);
+            return;
+        }
+        dirty.insert(self.owner.occupant.node);
+        for (current, old) in [(self, previous), (previous, self)] {
+            dirty.extend(current.branches.iter().filter_map(|(&parent, children)| {
+                (old.branches.get(&parent) != Some(children)).then_some(parent)
+            }));
+            dirty.extend(current.slots.keys().copied().filter(|&node| {
+                self.total_count != previous.total_count || current.slot(node) != old.slot(node)
+            }));
+        }
     }
 
     fn is_current(&self, tree: &UiTree) -> bool {
@@ -288,6 +327,17 @@ impl Window {
             node.set_size_of_set(count);
         }
     }
+}
+
+fn ordered_items(items: &[WindowItem]) -> impl Iterator<Item = &WindowItem> {
+    // Admission places the pin first and visits the remainder in index order.
+    let (pin, band) = items
+        .split_first()
+        .filter(|(item, _)| item.pinned)
+        .map_or((None, items), |(pin, band)| (Some(pin), band));
+    let index = pin.map_or(0, |pin| band.partition_point(|item| item.index < pin.index));
+    let (before, after) = band.split_at(index);
+    before.iter().chain(pin).chain(after)
 }
 
 fn within(tree: &UiTree, node: NodeId, container: NodeId) -> bool {
@@ -314,6 +364,8 @@ pub(super) struct RevealTarget {
 pub(super) struct VirtualWindows {
     windows: HashMap<NodeId, Window>,
     dirty: HashSet<NodeId>,
+    scratch: Option<Window>,
+    branch_scratch: Vec<Vec<NodeId>>,
 }
 
 impl VirtualWindows {
@@ -324,16 +376,27 @@ impl VirtualWindows {
         item_at: impl FnMut(usize) -> Option<VirtualItem>,
     ) {
         let container = input.container;
-        let old = self.windows.get(&container);
-        let next = Window::new(tree, input, item_at, old);
-        if old == next.as_ref() {
+        let Some(owner) = Binding::new(tree, container) else {
+            self.clear(container);
             return;
+        };
+        let old = self.windows.get(&container);
+        let mut next = self.scratch.take().unwrap_or_else(|| Window::new(owner));
+        next.stage(tree, owner, input, item_at, old, &mut self.branch_scratch);
+        let mut scratch = if old == Some(&next) {
+            Some(next)
+        } else {
+            if let Some(old) = old {
+                next.mark_changes(old, &mut self.dirty);
+            } else {
+                next.mark_dirty(&mut self.dirty);
+            }
+            self.windows.insert(container, next)
+        };
+        if let Some(window) = &mut scratch {
+            window.keys.clear();
         }
-        self.clear(container);
-        if let Some(next) = next {
-            next.mark_dirty(&mut self.dirty);
-            self.windows.insert(container, next);
-        }
+        self.scratch = scratch;
     }
 
     pub(super) fn clear(&mut self, container: NodeId) {
@@ -401,7 +464,7 @@ impl VirtualWindows {
             }
             if changed {
                 window.mark_dirty(&mut self.dirty);
-                window.rebuild_branches(tree);
+                window.rebuild_branches(tree, &mut self.branch_scratch);
                 window.mark_dirty(&mut self.dirty);
             }
             true
@@ -414,8 +477,12 @@ impl VirtualWindows {
         (!item.revoked).then_some((window, item))
     }
 
-    pub(super) fn take_dirty(&mut self) -> HashSet<NodeId> {
-        std::mem::take(&mut self.dirty)
+    pub(super) fn dirty(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.dirty.iter().copied()
+    }
+
+    pub(super) fn clear_dirty(&mut self) {
+        self.dirty.clear();
     }
 
     pub(super) fn has_dirty(&self) -> bool {
@@ -480,10 +547,11 @@ impl VirtualWindows {
         if !tree.can_interact_in(owner, container, Interaction::Activate) {
             return None;
         }
-        let item = window
-            .items
+        let (key, item) = window
+            .keys
             .iter()
-            .find(|item| !item.revoked && item.id == target.item)?;
+            .map(|(key, &index)| (key, &window.items[index]))
+            .find(|(_, item)| !item.revoked && item.id == target.item)?;
         if item.binding != target.binding || item.binding.is_some() && !item.overscan {
             return None;
         }
@@ -498,6 +566,6 @@ impl VirtualWindows {
                 return None;
             }
         }
-        Some(&item.key)
+        Some(key)
     }
 }

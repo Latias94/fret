@@ -18,11 +18,9 @@ use fret_render::MaterialId;
 use fret_render::{Color, DamageRegion, Rect};
 #[cfg(feature = "golden")]
 use fret_wgpu::{
-    FrameStats, MaterialDesc, PassTargetKey, RenderSlotCall, UiPassState, WgpuUiRenderer,
-    renderer::QUAD_SHADER_PRELUDE,
+    FrameStats, MaterialDesc, PassTargetKey, ReadbackError, RenderSlotCall, Rgba8Readback,
+    UiPassState, WgpuUiRenderer, renderer::QUAD_SHADER_PRELUDE,
 };
-#[cfg(feature = "golden")]
-use std::{sync::mpsc, time::Duration};
 use thiserror::Error;
 #[cfg(feature = "golden")]
 pub use wgpu;
@@ -94,10 +92,13 @@ pub enum GoldenError {
     Map(#[from] wgpu::BufferAsyncError),
     #[cfg(feature = "golden")]
     #[error(transparent)]
-    Callback(#[from] mpsc::RecvTimeoutError),
+    Callback(#[from] std::sync::mpsc::RecvTimeoutError),
     #[cfg(feature = "golden")]
     #[error(transparent)]
     ReadPixels(#[from] wgpu::MapRangeError),
+    #[cfg(feature = "golden")]
+    #[error(transparent)]
+    Readback(ReadbackError),
     #[error(transparent)]
     Cpu(#[from] CpuRenderError),
     #[error(transparent)]
@@ -136,6 +137,20 @@ pub enum GoldenError {
         pixels: usize,
         diagnostics: PathBuf,
     },
+}
+
+#[cfg(feature = "golden")]
+impl From<ReadbackError> for GoldenError {
+    fn from(error: ReadbackError) -> Self {
+        match error {
+            ReadbackError::Size(size) => Self::Size(size),
+            ReadbackError::Poll(error) => Self::Poll(error),
+            ReadbackError::Map(error) => Self::Map(error),
+            ReadbackError::Callback(error) => Self::Callback(error),
+            ReadbackError::ReadPixels(error) => Self::ReadPixels(error),
+            error => Self::Readback(error),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -614,28 +629,10 @@ impl GoldenRenderer {
         scale: f32,
     ) -> Result<Capture, GoldenError> {
         let [width, height] = size;
-        let limits = self.device.limits();
-        if size
-            .into_iter()
-            .any(|n| n == 0 || n > limits.max_texture_dimension_2d)
-        {
-            return Err(GoldenError::Size(size));
-        }
-        let row_bytes = width * 4;
-        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let stride = row_bytes.div_ceil(alignment) * alignment;
-        let buffer_size = u64::from(stride) * u64::from(height);
-        if buffer_size > limits.max_buffer_size {
-            return Err(GoldenError::Size(size));
-        }
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
+        let readback = Rgba8Readback::new(size, &self.device.limits())?;
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Fret draw-list golden target"),
-            size: extent,
+            size: readback.extent(),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -677,43 +674,7 @@ impl GoldenRenderer {
                 &mut fret_wgpu::UiRenderPass::new(&mut pass, [width, height]),
             )?;
         }
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Fret draw-list golden readback"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(stride),
-                    rows_per_image: None,
-                },
-            },
-            extent,
-        );
-        let submission = self.queue.submit([encoder.finish()]);
-        let (send, receive) = mpsc::sync_channel(1);
-        readback.map_async(wgpu::MapMode::Read, .., move |result| {
-            let _ = send.send(result);
-        });
-        let timeout = Duration::from_secs(10);
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(timeout),
-        })?;
-        receive.recv_timeout(timeout)??;
-        let mapped = readback.get_mapped_range(..)?;
-        let bytes = mapped
-            .chunks_exact(stride as usize)
-            .flat_map(|row| &row[..row_bytes as usize])
-            .copied()
-            .collect();
-        drop(mapped);
-        readback.unmap();
+        let bytes = readback.read(&self.device, &self.queue, encoder, &target)?;
         Ok(Capture {
             image: RgbaImage { size, bytes },
             stats,
@@ -794,13 +755,7 @@ impl GoldenRenderer {
         slots: impl FnMut(RenderSlotCall, &mut wgpu::RenderPass<'_>),
     ) -> Result<Capture, GoldenError> {
         let [width, height] = size;
-        let limits = self.device.limits();
-        if size
-            .into_iter()
-            .any(|n| n == 0 || n > limits.max_texture_dimension_2d)
-        {
-            return Err(GoldenError::Size(size));
-        }
+        let readback = Rgba8Readback::new(size, &self.device.limits())?;
         let (logical, expected) = capture_viewport(tester)?;
         if size != expected {
             return Err(GoldenError::SizeMismatch {
@@ -808,21 +763,9 @@ impl GoldenRenderer {
                 actual: size,
             });
         }
-        let row_bytes = width * 4;
-        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let stride = row_bytes.div_ceil(alignment) * alignment;
-        let buffer_size = u64::from(stride) * u64::from(height);
-        if buffer_size > limits.max_buffer_size {
-            return Err(GoldenError::Size(size));
-        }
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Fret golden target"),
-            size: extent,
+            size: readback.extent(),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -865,43 +808,7 @@ impl GoldenRenderer {
                 slots,
             )?;
         }
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Fret golden readback"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(stride),
-                    rows_per_image: None,
-                },
-            },
-            extent,
-        );
-        let submission = self.queue.submit([encoder.finish()]);
-        let (send, receive) = mpsc::sync_channel(1);
-        readback.map_async(wgpu::MapMode::Read, .., move |result| {
-            let _ = send.send(result);
-        });
-        let timeout = Duration::from_secs(10);
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(timeout),
-        })?;
-        receive.recv_timeout(timeout)??;
-        let mapped = readback.get_mapped_range(..)?;
-        let bytes = mapped
-            .chunks_exact(stride as usize)
-            .flat_map(|row| &row[..row_bytes as usize])
-            .copied()
-            .collect();
-        drop(mapped);
-        readback.unmap();
+        let bytes = readback.read(&self.device, &self.queue, encoder, &target)?;
         Ok(Capture {
             image: RgbaImage { size, bytes },
             stats,

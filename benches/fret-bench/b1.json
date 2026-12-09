@@ -1,0 +1,10 @@
+{
+  "grid_side": 100,
+  "tile_size_px": 12,
+  "label_stride": 5,
+  "budget": {
+    "max_allocations": 0,
+    "draw_calls": 2,
+    "instance_upload_bytes": 736144
+  }
+}

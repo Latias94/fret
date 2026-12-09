@@ -318,6 +318,9 @@ impl WgpuUiRenderer {
             state.observe_retained_capacity(&self.device);
             return Ok(state.last_stats);
         }
+        state
+            .glyph_ink
+            .begin_frame(signature.draw_list, atlas_revision);
         let mut pass = PreparedPass {
             queue: queue.clone(),
             signature,
@@ -431,7 +434,7 @@ impl WgpuUiRenderer {
                 (&mut pass, state.layers.as_deref()),
                 &mut state.revisions,
                 &resolve,
-                Some((pins, state.sandbox.as_deref_mut())),
+                Some((pins, state.sandbox.as_deref_mut(), &mut state.glyph_ink)),
             ),
         }
         .inspect_err(|_| {
@@ -685,7 +688,7 @@ impl WgpuUiRenderer {
         let glyphs = state
             .sandbox
             .as_deref_mut()
-            .map(|sandbox| (pins, Some(sandbox)));
+            .map(|sandbox| (pins, Some(sandbox), &mut state.glyph_ink));
         let checked = self
             .collect(
                 &mut geometry,

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use etagere::{Allocation, BucketedAtlasAllocator, Size, size2};
 use swash::scale::image::Image;
 
-use super::PADDING;
+use super::{IconVariant, PADDING, Variant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageKind {
@@ -27,6 +27,8 @@ impl PageKind {
 
 pub(super) struct Page {
     allocators: Vec<BucketedAtlasAllocator>,
+    pub(super) glyphs: Vec<Variant>,
+    pub(super) icons: Vec<IconVariant>,
     pub binding: wgpu::BindGroup,
     pub extent: u32,
     pub kind: PageKind,
@@ -93,6 +95,8 @@ impl Page {
             allocators: (0..layers)
                 .map(|_| BucketedAtlasAllocator::new(size2(extent as i32, extent as i32)))
                 .collect(),
+            glyphs: Vec::new(),
+            icons: Vec::new(),
             texture,
             binding,
             extent,

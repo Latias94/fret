@@ -2926,12 +2926,40 @@ impl<A: HostApp> Driver<A> {
                 .get_text_limited(super::super::clipboard::TEXT_INPUT_LIMIT)
                 .ok(),
         });
-        response.consumed |= intercepted;
         if response.suppressed {
+            response.consumed |= intercepted;
             ui.tree
                 .flush_diagnostics(ui.next_native_frame_epoch(), FrameStage::InputArbitration);
             return response;
         }
+        if window.a11y.is_active()
+            || id == HostWindowId::PRIMARY
+                && host.dock.as_ref().is_some_and(|dock| dock.a11y.active)
+        {
+            if let Some(mut scroll) = stamp.scroll(&event) {
+                if matches!(
+                    ui.tree.scroll_session_state(ui.root, scroll.sample.source),
+                    Some(ScrollSessionState::RetiredTail)
+                ) && !matches!(scroll.sample.phase, ScrollPhase::Ended)
+                {
+                    scroll.state = Some(ScrollSessionState::RetiredTail);
+                }
+                if response.consumed
+                    || matches!(
+                        scroll.sample.phase,
+                        ScrollPhase::Ended | ScrollPhase::Cancelled
+                    )
+                {
+                    ui.accessibility_scroll.observe(scroll, now);
+                }
+            } else if origin == InputOrigin::Real
+                && let InputEvent::PointerDown { id: pointer, .. }
+                | InputEvent::PointerMove { id: pointer, .. } = event
+            {
+                ui.observe_accessibility_pointer(stamp.device().unwrap_or_default(), pointer);
+            }
+        }
+        response.consumed |= intercepted;
         if let Some(editor) = response.primary_paste
             && let Ok(text) = host
                 .clipboard

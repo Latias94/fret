@@ -27,6 +27,7 @@ mod pointer;
 mod presenter;
 mod window_seam;
 
+pub(super) use accessibility::{AccessibilityScroll, sample_accessibility_scroll};
 pub use continuous_grab::{ContinuousGrab, ContinuousGrabMode};
 use ime::ImeCache;
 pub(super) use ime::ImeSessionStamp;
@@ -68,6 +69,7 @@ records! {
         safe_area: fret_core::layout::Edges<f32>, root_font_size: f32,
         pub(super) revealed: bool, pub(super) occluded: bool,
         pub(super) a11y: Accessibility, pub(super) modifiers: NativeModifiers,
+        a11y_sampled_at: Option<Instant>,
         pub(super) semantic_flush: bool,
         pub(super) texture_revision: u64,
         #[cfg(feature = "backend-cpu")]
@@ -120,6 +122,7 @@ impl NativeWindow {
                 #[cfg(feature = "backend-cpu")]
                 cpu: None,
                 a11y: Accessibility::default(),
+                a11y_sampled_at: None,
                 semantic_flush: false, texture_revision: 0,
                 #[cfg(feature = "backend-cpu")]
                 sim_frame_at: None,
@@ -166,6 +169,7 @@ impl NativeWindow {
         }
         self.invalidate_ime_session();
         self.a11y.reset();
+        self.a11y_sampled_at = None;
         if self.dock_mapping.is_none() {
             self.touches.clear();
             self.files = FileDrag::default();
@@ -186,14 +190,26 @@ impl NativeWindow {
             .clear_window_if_active(|update| self.accesskit.update_if_active(update));
     }
 
+    pub(super) fn set_accessibility_active(&mut self, active: bool) {
+        self.a11y.set_active(active);
+        self.a11y_sampled_at = None;
+    }
+
     pub(super) fn publish_accessibility(
         &mut self,
         ui: Option<&mut HostedSurface>,
         text: &mut fret_core::text::TextLayoutCache,
-    ) {
-        publish_accessibility(&mut self.a11y, ui, self.coordinates, text, |update| {
-            self.accesskit.update_if_active(update);
-        });
+        now: Instant,
+    ) -> Option<Instant> {
+        publish_accessibility(
+            &mut self.a11y,
+            ui,
+            self.coordinates,
+            text,
+            &mut self.a11y_sampled_at,
+            now,
+            |update| self.accesskit.update_if_active(update),
+        )
     }
 
     pub(super) fn active_surface<'a>(
@@ -485,17 +501,29 @@ pub(super) fn publish_accessibility(
     ui: Option<&mut HostedSurface>,
     coordinates: SurfaceCoordinates,
     text: &mut fret_core::text::TextLayoutCache,
+    sampled_at: &mut Option<Instant>,
+    now: Instant,
     deliver: impl FnMut(&mut dyn FnMut() -> accesskit::TreeUpdate),
-) {
+) -> Option<Instant> {
     let Some(ui) = ui else {
+        *sampled_at = None;
         bridge.clear_window_if_active(deliver);
-        return;
+        return None;
     };
+    if !bridge.is_active() {
+        return None;
+    }
     let target = GraftTarget {
         tree_id: ui.tree_id,
         scale: coordinates.scale(),
     };
-    bridge.update_if_active(&ui.tree, ui.root, text, target, deliver);
+    let frame = sample_accessibility_scroll(ui, sampled_at, now);
+    bridge.update_if_active_with_scroll(&ui.tree, ui.root, text, target, frame, deliver);
+    // A due update is left pending if the adapter declined its factory. Retry at its next event.
+    bridge
+        .next_scroll_update_after()
+        .filter(|dt| !dt.is_zero())
+        .map(|dt| now + dt)
 }
 
 pub(super) type Windows = HashMap<HostWindowId, NativeWindow>;

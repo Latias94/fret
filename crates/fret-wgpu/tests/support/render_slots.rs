@@ -8,8 +8,8 @@ use fret_wgpu::{RenderError, RenderSlotCall, UiRenderPass, WgpuUiRenderer};
 use wgpu::util::DeviceExt;
 
 use super::{
-    GREEN, RED, SIDE, SURFACE, TARGET, at, headless_gpu, pipeline, projection, read_pixels,
-    record_pixels, spawn_bounded_child,
+    BLUE, GREEN, RED, SIDE, SURFACE, TARGET, at, headless_gpu, pipeline, projection, quad,
+    read_pixels, record_pixels, spawn_bounded_child,
 };
 
 #[test]
@@ -270,12 +270,49 @@ fn render_slot_inside_an_isolated_tree_layer_is_rejected_at_prepare() {
 }
 
 #[test]
-fn world_space_render_slot_rotated_into_yz_plane_is_not_culled_before_camera_projection() {
-    let (adapter, device, queue) = headless_gpu();
+fn world_space_primitives_rotated_into_yz_plane_survive_camera_projection() {
+    use fret_render::{DrawCmd, TextureId, UvRect};
+    use fret_wgpu::{AlphaMode, ColorTransfer, ExternalTextureDesc, TextureSamplerDesc};
+
+    let adapter =
+        pollster::block_on(wgpu::Instance::default().request_adapter(&Default::default()))
+            .unwrap_or_else(|_| {
+                let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                desc.backends = wgpu::Backends::NOOP;
+                desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+                pollster::block_on(wgpu::Instance::new(desc).request_adapter(&Default::default()))
+                    .unwrap()
+            });
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let bounds = Rect::new(30.0, 10.0, 20.0, 20.0);
+    let texture = super::texture(
+        &device,
+        1,
+        1,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    queue.write_texture(
+        texture.as_image_copy(),
+        &[255; 4],
+        Default::default(),
+        texture.size(),
+    );
+    let id = TextureId(1);
+    renderer
+        .register_external_texture(
+            id,
+            ExternalTextureDesc::new(
+                texture.create_view(&Default::default()),
+                ColorTransfer::Linear,
+                AlphaMode::Premultiplied,
+                TextureSamplerDesc::LINEAR,
+            ),
+        )
+        .unwrap();
     // Rotate 90 degrees around Y about x = 40 so the slot lies in the x = 40 YZ plane.
     // X axis -> (0, 0, -1), Y axis -> (0, 1, 0), Z axis -> (1, 0, 0), mapping (40, y, 0) -> (40, y, 0).
     let rotate_y_90 = [
@@ -285,8 +322,23 @@ fn world_space_render_slot_rotated_into_yz_plane_is_not_culled_before_camera_pro
         [40.0, 0.0, 40.0, 1.0],
     ];
     list.push_transform(rotate_y_90);
-    list.push(fret_render::DrawCmd::RenderSlot { id: 9, bounds });
-    list.push(fret_render::DrawCmd::PopTransform);
+    list.push(DrawCmd::RenderSlot { id: 9, bounds });
+    list.push(quad(Rect::new(30.0, 40.0, 20.0, 20.0), RED));
+    list.push(DrawCmd::Sprite {
+        bounds: Rect::new(30.0, 68.0, 20.0, 20.0),
+        texture: id,
+        uv: UvRect::FULL,
+        tint: GREEN,
+        paint: None,
+    });
+    list.push(DrawCmd::ExternalTexture {
+        bounds: Rect::new(30.0, 96.0, 20.0, 20.0),
+        texture: id,
+        uv: UvRect::FULL,
+        tint: BLUE,
+        paint: None,
+    });
+    list.push(DrawCmd::PopTransform);
 
     let world = fret_render::UiSurface::WorldSpace3D {
         width: SIDE as f32,
@@ -300,20 +352,28 @@ fn world_space_render_slot_rotated_into_yz_plane_is_not_culled_before_camera_pro
         ],
         raster_scale: 1.0,
     };
-    renderer
+    let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, world)
         .unwrap();
+    assert_eq!(
+        (
+            stats.quad_instances,
+            stats.sprite_instances,
+            stats.external_textures
+        ),
+        (1, 1, 1)
+    );
 
     // Orthographic camera looking along X: maps world Z -> NDC X and world Y -> NDC Y.
     let view_proj = [
         [0.0, 0.0, 0.0, 0.0],
-        [0.0, -2.0 / SIDE as f32, 0.0, 0.0],
+        [0.0, 2.0 / SIDE as f32, 0.0, 0.0],
         [2.0 / SIDE as f32, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.5, 1.0],
+        [0.0, 0.0, 0.5, 1.0],
     ];
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut calls = Vec::new();
-    let _readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+    let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         let mut ui = UiRenderPass::new(pass, [SIDE; 2]);
         renderer
             .render_with_projection_and_slots(&state, &mut ui, view_proj, |slot, _| {
@@ -324,9 +384,13 @@ fn world_space_render_slot_rotated_into_yz_plane_is_not_culled_before_camera_pro
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].id, 9);
     assert_eq!(calls[0].bounds, bounds);
-    assert!(
-        calls[0].scissor_px[2] > 0 && calls[0].scissor_px[3] > 0,
-        "expected visible scissor, got {:?}",
-        calls[0].scissor_px
-    );
+    assert_eq!(calls[0].scissor_px, [54, 10, 20, 20]);
+    let submission = queue.submit([encoder.finish()]);
+    if adapter.get_info().backend != wgpu::Backend::Noop {
+        let pixels = read_pixels(&device, submission, &readback);
+        assert_eq!(at(&pixels, 64, 50), [255, 0, 0, 255]);
+        assert_eq!(at(&pixels, 64, 78), [0, 255, 0, 255]);
+        assert_eq!(at(&pixels, 64, 106), [0, 0, 255, 255]);
+        assert_eq!(at(&pixels, 80, 106), [0; 4]);
+    }
 }

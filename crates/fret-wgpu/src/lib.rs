@@ -5,6 +5,7 @@
 
 pub mod atlas;
 pub mod batch;
+mod readback;
 pub mod renderer;
 mod sprite;
 #[cfg(feature = "vello")]
@@ -12,6 +13,7 @@ pub mod vello_layer;
 
 pub use batch::BatchBreak;
 pub use fret_render::{AlphaMode, BatchBreakCounts, BatchBreakReason, ColorTransfer};
+pub use readback::{ReadbackError, Rgba8Readback};
 pub use renderer::{
     BackdropCapabilities, BackdropSource, ExternalTextureDesc, FrameStats, GammaParams,
     GpuAdmissionLimits, GpuAdmissionResource, LayerPrepass, MaterialDesc, PassTargetKey,

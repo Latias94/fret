@@ -302,6 +302,12 @@ fn redraw_after_frame(
         || ui.store.has_pending_layout_feedback(&ui.tree, ui.root)
 }
 
+#[cfg(feature = "backend-wgpu")]
+fn recorded_frame(pass: &fret_wgpu::UiPassState, continuous: &mut bool) -> FrameStats {
+    *continuous |= pass.has_deferred_glyphs();
+    pass.last_stats()
+}
+
 #[cfg(feature = "backend-cpu")]
 fn schedule_cpu_sim(window: &mut NativeWindow, continuous: bool) {
     // A retained software frame can have no pixel damage, so it cannot rely on
@@ -357,20 +363,20 @@ fn flush_window_semantics(
     surfaces: &mut Surfaces,
     app: &mut impl HostApp,
     text: &mut TextLayoutCache,
-) -> bool {
+    now: Instant,
+) -> Option<Instant> {
     let active = window.active_surface(surfaces);
     let (ui, redraw) = match flush_active_semantics(active, &mut window.semantic_flush, app, text) {
         Ok(update) => update,
         Err(error) => {
             app.on_error(id, &error.to_string());
-            return false;
+            return None;
         }
     };
     if redraw {
         window.request_redraw();
     }
-    window.publish_accessibility(ui, text);
-    true
+    window.publish_accessibility(ui, text, now)
 }
 
 pub(super) fn finish_presentation<H>(
@@ -724,8 +730,8 @@ impl<A: HostApp> Driver<A> {
         #[cfg(not(feature = "devtools"))]
         let inspector_trace = false;
         let app_trace = self.app.wants_batch_trace(surface);
-        ui.frame_stats = if inspector_trace || app_trace {
-            let (stats, mut trace) = renderer.prepare_with_trace(
+        if inspector_trace || app_trace {
+            let (_, mut trace) = renderer.prepare_with_trace(
                 &mut graphics.pass,
                 &gpu.queue,
                 &ui.list,
@@ -745,7 +751,6 @@ impl<A: HostApp> Driver<A> {
             }
             #[cfg(not(feature = "devtools"))]
             self.app.batch_trace(surface, &mut trace);
-            stats
         } else {
             renderer.prepare_with_resolver(
                 &mut graphics.pass,
@@ -754,8 +759,8 @@ impl<A: HostApp> Driver<A> {
                 target,
                 screen,
                 &host.text,
-            )?
-        };
+            )?;
+        }
         let mut continuous =
             host.driver
                 .continues(surface, false, self.app.sim_clock_active(surface));
@@ -773,6 +778,7 @@ impl<A: HostApp> Driver<A> {
                 |surface| continuous |= host.driver.continues(surface, true, false),
             ),
         )?;
+        let stats = recorded_frame(&graphics.pass, &mut continuous);
         let _submission = gpu.submissions.submit(&gpu.queue, encoder.finish());
         // A rejected command buffer can still return a submission index.
         if !validate_submission(&gpu.errors, || {
@@ -794,7 +800,7 @@ impl<A: HostApp> Driver<A> {
         gpu.queue.present(frame);
         window.texture_revision = host.rendering.uploads.revision();
         host.driver.note_presented(Instant::now(), id, surface);
-        let stats = ui.frame_stats;
+        ui.frame_stats = stats;
         if suboptimal {
             window.refresh_surface(gpu);
         }
@@ -1061,7 +1067,7 @@ impl<A: HostApp> Driver<A> {
             let renderer = &mut gpu.renderer;
             let graphics = window.gpu.as_mut().expect("acquired window surface");
             let target = PassTargetKey::new(graphics.config.format);
-            let stats = renderer.prepare_with_resolver(
+            renderer.prepare_with_resolver(
                 &mut graphics.pass,
                 &gpu.queue,
                 &dock.list,
@@ -1083,6 +1089,7 @@ impl<A: HostApp> Driver<A> {
                     |surface| continuous |= host.driver.continues(surface, true, false),
                 ),
             )?;
+            let stats = recorded_frame(&graphics.pass, &mut continuous);
             let _submission = gpu.submissions.submit(&gpu.queue, encoder.finish());
             if !validate_submission(&gpu.errors, || {
                 validation
@@ -1171,7 +1178,7 @@ impl<A: HostApp> Driver<A> {
             }
         }
         self.publish_document_change(previous_document);
-        self.publish_dock_accessibility();
+        self.publish_dock_accessibility(Instant::now());
         if let Some(surface) = self.session.windows[&id].active {
             self.finish_window_frame(event_loop, id, surface, siblings, stats);
         } else {
@@ -1243,11 +1250,13 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    pub(super) fn publish_dock_accessibility(&mut self) {
+    fn publish_dock_accessibility(&mut self, now: Instant) {
         let host = &mut self.session;
-        let (Some(dock), Some(window)) =
-            (&mut host.dock, host.windows.get_mut(&HostWindowId::PRIMARY))
-        else {
+        let Some(dock) = &mut host.dock else {
+            return;
+        };
+        dock.a11y.next_scroll_update = None;
+        let Some(window) = live_window(&mut host.windows, HostWindowId::PRIMARY) else {
             return;
         };
         if !dock.a11y.active
@@ -1268,8 +1277,8 @@ impl<A: HostApp> Driver<A> {
             &panes,
             window.active.filter(|_| window.has_focus()),
             window.input_mapping(),
-            &mut host.surfaces,
-            &mut host.text,
+            (&mut host.surfaces, &mut host.text),
+            now,
             |update| window.accesskit.update_if_active(|| update),
         );
     }
@@ -1337,7 +1346,7 @@ impl<A: HostApp> Driver<A> {
             let ui = window
                 .active_surface(&mut self.session.surfaces)
                 .map(|(_, ui)| ui);
-            window.publish_accessibility(ui, &mut self.session.text);
+            window.publish_accessibility(ui, &mut self.session.text, Instant::now());
         }
         self.sync_popups(event_loop, id);
         #[cfg(any(feature = "backend-cpu", feature = "backend-wgpu"))]
@@ -1489,16 +1498,31 @@ impl<A: HostApp> Driver<A> {
                 .then_some(id)
             })
             .collect();
+        let now = Instant::now();
+        if self
+            .session
+            .dock
+            .as_ref()
+            .is_some_and(|dock| dock.a11y.next_scroll_update.is_some())
+        {
+            self.publish_dock_accessibility(now);
+        }
         let host = &mut self.session;
+        let mut a11y_deadline = host
+            .dock
+            .as_ref()
+            .and_then(|dock| dock.a11y.next_scroll_update);
         for (&id, window) in &mut host.windows {
             if !(window.retiring || id == HostWindowId::PRIMARY && host.dock.is_some()) {
-                flush_window_semantics(
+                let next = flush_window_semantics(
                     id,
                     window,
                     &mut host.surfaces,
                     &mut self.app,
                     &mut host.text,
+                    now,
                 );
+                a11y_deadline = a11y_deadline.into_iter().chain(next).min();
             }
             let ui = window
                 .active
@@ -1569,6 +1593,7 @@ impl<A: HostApp> Driver<A> {
             .chain(gpu_retry)
             .chain(dock_scroll)
             .chain(dock_timer)
+            .chain(a11y_deadline)
             .chain(self.session.shutdown_deadline)
             .min();
         let modal = self.session.modal_input_lock();

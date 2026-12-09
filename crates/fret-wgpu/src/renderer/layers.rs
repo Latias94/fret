@@ -563,7 +563,6 @@ impl Geometry {
                     let instance = layer.instance;
                     let clip = layer
                         .composite_clip
-                        .filter(|_| !is_mask)
                         .map_or(0, |chain| self.materialize_clip(chain));
                     self.instances.set_layer_filter(instance, matrix, clip);
                 }

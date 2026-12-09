@@ -151,6 +151,7 @@ fn dash_coverage(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, widths: vec4<f
                        right_start + clamp(pos.y - radii.y, 0.0, right_length), p.x >= 0.0);
     }
     let width = max(max(widths.x, widths.y), max(widths.z, widths.w));
+    // WGSL round uses the same nearest-even tie rule as the CPU rasterizer.
     let count = max(round(perimeter / max(6.0 * pixel, 4.0 * width)), 1.0);
     let period = max(perimeter / count, 0.00001);
     let phase = abs(fract(along / period + 0.5) - 0.5);
@@ -392,7 +393,7 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
             fill = gradient_fill(base + 2u, kind, stop_count, (packed >> 12u) & 3u, p, size);
         }
         if dashed && coverage > inner_coverage {
-            let pixel = 1.0 / max(fret_globals.scale_factor, 0.00001);
+            let pixel = max(length(pixel_to_local[0]), length(pixel_to_local[1]));
             dash = dash_coverage(p, size, radii, widths, pixel, aa);
         }
         if has_ring && !fret_outside_clip(input, fret_viewport_clip()) {

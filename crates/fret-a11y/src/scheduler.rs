@@ -53,6 +53,15 @@ pub struct A11yFrame<'a> {
     pub values: &'a [(NodeId, A11yValueUpdate)],
 }
 
+/// Scroll timing for a native adapter's on-demand projection.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct A11yScrollFrame {
+    /// Elapsed time since the last tick for this consumer and surface.
+    pub dt: Duration,
+    /// Report true during scroll motion and false on its final settle.
+    pub scrolling: bool,
+}
+
 #[derive(Debug)]
 struct ValueState {
     identity: ExposureIdentity,
@@ -90,25 +99,41 @@ pub(super) struct A11yThrottleScheduler {
 }
 
 impl A11yThrottleScheduler {
-    pub(super) fn advance(&mut self, frame: Option<A11yFrame<'_>>) -> bool {
-        let Some(frame) = frame else {
-            self.next_scroll = None;
-            return true;
-        };
-        let before = self.now;
-        self.now = self.now.saturating_add(frame.dt);
-        if !frame.scrolling {
-            self.next_scroll = None;
-            return true;
-        }
-        let due = self
-            .next_scroll
-            .get_or_insert(before.saturating_add(SCROLL_INTERVAL));
-        if self.now < *due {
-            return false;
-        }
-        *due = self.now.saturating_add(SCROLL_INTERVAL);
-        true
+    fn scroll_clock(&self, frame: Option<A11yScrollFrame>) -> (Duration, Option<Duration>) {
+        frame.map_or((self.now, None), |frame| {
+            let now = self.now.saturating_add(frame.dt);
+            let next = frame.scrolling.then(|| {
+                self.next_scroll
+                    .unwrap_or_else(|| self.now.saturating_add(SCROLL_INTERVAL))
+            });
+            (now, next)
+        })
+    }
+
+    pub(super) fn scroll_due(&self, frame: Option<A11yScrollFrame>) -> bool {
+        let (now, next) = self.scroll_clock(frame);
+        next.is_none_or(|deadline| now >= deadline)
+    }
+
+    pub(super) fn advance(&mut self, frame: Option<A11yScrollFrame>, accepted: bool) -> bool {
+        let (now, next) = self.scroll_clock(frame);
+        self.now = now;
+        let due = next.is_none_or(|deadline| now >= deadline);
+        self.next_scroll = next.map(|deadline| {
+            if due && accepted {
+                now.saturating_add(SCROLL_INTERVAL)
+            } else {
+                deadline
+            }
+        });
+        due
+    }
+
+    pub(super) fn next_scroll_update_after(&self) -> Option<Duration> {
+        (!self.scroll.is_empty()).then(|| {
+            self.next_scroll
+                .map_or(Duration::ZERO, |next| next.saturating_sub(self.now))
+        })
     }
 
     pub(super) fn value_intent(
@@ -137,6 +162,10 @@ impl A11yThrottleScheduler {
 
     pub(super) fn defer_transform(&mut self, id: NodeId) {
         self.scroll.insert(id);
+    }
+
+    pub(super) fn has_deferred_transform(&self, id: NodeId) -> bool {
+        self.scroll.contains(&id)
     }
 
     pub(super) fn published(&mut self, id: NodeId) {
