@@ -366,6 +366,122 @@ fn numeric_range_checks_literal_bounds_and_steps() {
 }
 
 #[test]
+fn numeric_range_checks_static_multi_thumb_spacing_without_guessing_dynamic_values() {
+    let source = r#"template Main {
+    slider {
+        min: 0
+        max: 5
+        step: 2
+        min-steps-between-values: 3
+        box @part(track)
+        box @part(thumb)
+        box @part(thumb)
+    }
+}"#;
+    let code = "W121_IMPOSSIBLE_THUMB_SPACING";
+    let hits = warnings(source, code);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].related_spans.len(), 3);
+    for (old, new, expected) in [
+        ("max: 5", "max: 6", 0),
+        ("max: 5", "max: 10", 0),
+        (
+            "min-steps-between-values: 3",
+            "min-steps-between-values: 2.9",
+            0,
+        ),
+    ] {
+        count(&source.replace(old, new), code, expected);
+    }
+    let three_thumbs = source.replace("max: 5", "max: 10").replace(
+        "box @part(track)",
+        "box @part(track)\n        box @part(thumb)",
+    );
+    count(&three_thumbs, code, 1);
+    count(&three_thumbs.replace("max: 10", "max: 12"), code, 0);
+    for field in ["min: 0", "max: 5", "step: 2", "min-steps-between-values: 3"] {
+        let (prop, _) = field.split_once(':').unwrap();
+        count(
+            &format!(
+                "extern bound: Number\n{}",
+                source.replace(field, &format!("{prop}: bound"))
+            ),
+            code,
+            0,
+        );
+    }
+    count(
+        &format!(
+            "extern range: Bool\n{}",
+            source.replacen("box @part(thumb)", "if (range) { box @part(thumb) }", 1)
+        ),
+        code,
+        0,
+    );
+}
+
+#[test]
+fn current_indicator_conflicts_are_reported_only_for_coexisting_interactive_rules() {
+    for (prior, later, expected) in [
+        (r#"[data-current="true"]"#, ":active", 1),
+        ("[aria-current]", ":active", 1),
+        (r#"[data-current="true"]"#, ":disabled", 1),
+        (r#"[data-current="true"]:not(:disabled)"#, ":disabled", 0),
+        (
+            r#"[data-current="true"]"#,
+            r#":active:not([data-current="true"])"#,
+            0,
+        ),
+        (":focus-visible", ":active", 1),
+        (":focus-visible", ":active:focus-visible", 0),
+    ] {
+        count(
+            &format!(
+                r#"style (.option{prior}) {{ border-color: #111111 }}
+style (.option{later}) {{ border-color: #222222 }}
+template Main {{ button {{ class: "option" }} }}"#
+            ),
+            "W150",
+            expected,
+        );
+    }
+    count(
+        r#"style (.field[aria-invalid="true"]) { border-color: #aa0000 }
+style (.field:focus-visible) { border-color: #0055cc }
+template Main { text_input { class: "field" } }"#,
+        "W150",
+        0,
+    );
+}
+
+#[test]
+fn cascade_lint_detects_nested_palette_state_clobber_and_honors_guards() {
+    let source = r#"style (.option) {
+    [data-active="true"] { inset-shadow-color: #111111; inset-shadow-spread: 2px }
+    :active { inset-shadow-color: #222222; inset-shadow-spread: 1px }
+}
+template Main { command_palette {
+    text_input @part(input)
+    col @part(content) { box @part(option) { class: "option"; item-key: "one" } }
+} }"#;
+    let hits = warnings(source, "W150");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    for property in ["inset-shadow-color", "inset-shadow-spread"] {
+        assert!(hits[0].message.contains(property));
+    }
+    assert_eq!(hits[0].related_spans.len(), 1);
+    count(
+        &source.replace(
+            ":active {",
+            r#":active:not(:disabled, [data-active="true"]) {"#,
+        ),
+        "W150",
+        0,
+    );
+    count(&source.replace("\n}\ntemplate", "\n    :active[data-active=\"true\"] { inset-shadow-color: #111111; inset-shadow-spread: 2px }\n}\ntemplate"), "W150", 0);
+}
+
+#[test]
 fn numeric_stepper_uses_the_same_range_rule() {
     use fret_data::{
         patch::CustomTagSpec,
@@ -1033,6 +1149,77 @@ template Main { box { class: "item" } }"#,
         "W136",
         0,
     );
+}
+
+#[test]
+fn w136_resolves_closed_domains_at_unique_projection_targets() {
+    let source = r#"
+style (.thumb[data-state="checked"]) { bg: #111111 }
+style (.thumb[data-state="on"]) { bg: #222222 }
+style (.option[data-member-edge="center"]) { bg: #111111 }
+style (.option[data-member-edge="middle"]) { bg: #222222 }
+template Main {
+    col {
+        switch {
+            button @part(trigger)
+            box @part(thumb) { class: "thumb" }
+        }
+        drag_number {
+            text_input @part(input) {
+                style ([data-state="open"]) { bg: #111111 }
+                style ([data-state="editing"]) { bg: #222222 }
+                style ([data-scrubbing="false"]) { bg: #333333 }
+                style ([data-scrubbing="true"]) { bg: #444444 }
+            }
+        }
+        select {
+            button @part(trigger)
+            col @part(content) {
+                box @part(option) { class: "option"; item-key: "one" }
+            }
+        }
+    }
+}"#;
+    let diagnostics = warnings(source, "W136");
+    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+    for invalid in [
+        "data-state=checked",
+        "data-state=open",
+        "data-member-edge=center",
+        "data-scrubbing=false",
+    ] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item.message.contains(invalid)),
+            "{invalid}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn w136_leaves_forwarded_authored_and_ambiguous_state_values_alone() {
+    let source = r#"
+@style-facts { data-side: String }
+style (.ambiguous[data-state="checked"]) { bg: #111111 }
+style (.forwarded[data-state="checked"]) { bg: #111111 }
+style (.authored[data-side="custom"]) { bg: #111111 }
+template Main {
+    col {
+        switch {
+            button @part(trigger)
+            box @part(thumb) { class: "ambiguous" }
+        }
+        box { class: "ambiguous" }
+        checkbox &source { button @part(trigger) }
+        switch {
+            button @part(trigger)
+            box @part(thumb) @visual-from(&source, data-state) { class: "forwarded" }
+        }
+        box @fact(data-side, "custom") { class: "authored" }
+    }
+}"#;
+    count(source, "W136", 0);
 }
 
 #[test]

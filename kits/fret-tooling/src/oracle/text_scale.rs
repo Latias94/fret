@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    iter::successors,
+};
 
 use fret_core::{
     NodeId, UiTree,
     layout::Length,
-    paint::{PaintCache, extract_public_draw_list, inspect_text_runs},
+    paint::{PaintCache, TextGlyphRun, extract_public_draw_list, inspect_text_runs},
     text::TextLayoutCache,
 };
 use fret_render::{
@@ -12,9 +15,13 @@ use fret_render::{
 };
 
 use super::{
-    CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict, presents_public_text,
-    public_key,
+    CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict,
+    descenders::DrawCursor,
+    interactive::{is_ancestor_of, surface_scroll_viewport},
+    presents_public_text, public_key,
 };
+
+const GLYPH_COVERAGE_RULE: &str = "text-scale-2x-glyph-coverage";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum PathSegment {
@@ -28,8 +35,19 @@ type NodePath = Vec<PathSegment>;
 struct TextSample {
     node: NodeId,
     key: Option<String>,
+    bounds: Option<Rect>,
     rem: bool,
     ppem: u16,
+    presented: bool,
+    editor: bool,
+    deferred_to_scroll: bool,
+    glyphs: GlyphCoverage,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct GlyphCoverage {
+    sampled: usize,
+    clipped: usize,
 }
 
 #[derive(Debug)]
@@ -52,7 +70,7 @@ impl TextScaleSample {
     ) -> Self {
         let mut nodes = BTreeMap::new();
         let dpi = tree.surface_mapping(root).map_or(dpi, |map| map.scale());
-        let presented = visible_glyph_sizes(tree, root, text, draw, dpi);
+        let (presented, glyphs) = sample_glyph_ink(tree, root, text, draw, dpi);
         let has_glyphs = !presented.is_empty()
             || (!draw.glyphs().is_empty() && {
                 let mut public_draw = DrawList::new();
@@ -69,7 +87,7 @@ impl TextScaleSample {
         let mut siblings = BTreeMap::<_, Vec<_>>::new();
         for node in tree.node_ids() {
             if tree.interaction_root(node) != root
-                || !tree.eligibility(node).is_painted()
+                || !tree.is_painted(node)
                 || tree.is_exiting_subtree(node)
                 || !presents_public_text(tree, node)
             {
@@ -110,17 +128,20 @@ impl TextScaleSample {
                 _ => 0.0,
             };
             let ppem = (size * dpi * 16.0).round() as u16;
-            if presented.contains(&(node, ppem)) {
-                nodes.insert(
-                    path.clone(),
-                    TextSample {
-                        node,
-                        key: public_key(tree, node).map(str::to_owned),
-                        rem,
-                        ppem,
-                    },
-                );
-            }
+            nodes.insert(
+                path.clone(),
+                TextSample {
+                    node,
+                    key: public_key(tree, node).map(str::to_owned),
+                    bounds: tree.visual_bounds(node),
+                    rem,
+                    ppem,
+                    presented: presented.contains(&(node, ppem)),
+                    editor: tree.text_edit(node).is_some(),
+                    deferred_to_scroll: rem && off_scrollport(tree, node),
+                    glyphs: glyphs.get(&node).copied().unwrap_or_default(),
+                },
+            );
             if let Some(parent) = tree.parent(node)
                 && !tree.layers().is_layer_root(node)
             {
@@ -157,56 +178,160 @@ impl TextScaleSample {
     }
 }
 
-fn visible_glyph_sizes(
+fn sample_glyph_ink(
     tree: &UiTree,
     root: NodeId,
     text: &mut TextLayoutCache,
     draw: &DrawList,
     dpi: f32,
-) -> HashSet<(NodeId, u16)> {
+) -> (HashSet<(NodeId, u16)>, HashMap<NodeId, GlyphCoverage>) {
     let mut sizes = HashSet::new();
+    let mut coverage = HashMap::<NodeId, GlyphCoverage>::new();
+    let mut cursor = DrawCursor::default();
+    let mut sampled_runs = HashSet::new();
     let mut rasterizer = GlyphRasterizer::default();
     let mut image = Default::default();
     inspect_text_runs(tree, root, text, draw, dpi, |node, run, fonts| {
+        let primary = cursor.advance(draw, &run);
         if !presents_public_text(tree, node) || tree.is_exiting_subtree(node) {
             return;
         }
-        let raster = run
+        let planar_raster = run
             .affine()
-            .and_then(|affine| GlyphRaster::screen(dpi, affine))
-            .unwrap_or(GlyphRaster {
-                scale: dpi,
-                zoom: 1.0,
-                offset: [0.0; 2],
-                snap: false,
-            });
-        for &glyph in run.glyphs {
+            .and_then(|affine| GlyphRaster::screen(dpi, affine));
+        let raster = planar_raster.unwrap_or(GlyphRaster {
+            scale: dpi,
+            zoom: 1.0,
+            offset: [0.0; 2],
+            snap: false,
+        });
+        let sample = primary
+            && planar_raster.is_some()
+            && tree.text_edit(node).is_none()
+            && matches!(tree.text_style(node).map(|style| style.font_size), Some(Length::Rem(size)) if size > 0.0)
+            && sampled_runs.insert(run.glyphs.as_ptr());
+        for (index, &glyph) in run.glyphs.iter().enumerate() {
             let size = (node, glyph.key.size_px_q4);
-            if sizes.contains(&size) {
+            if !sample && sizes.contains(&size) {
                 continue;
             }
             let mut glyph = glyph;
             glyph.x += run.offset[0];
             glyph.y += run.offset[1];
-            let bounds = raster
-                .placement(glyph, run.stroke_width)
-                .and_then(|placement| {
-                    let font = fonts.resolve_font(glyph.key.font_id)?;
-                    let mut scaled = rasterizer.scale(
-                        draw.font_scope(),
-                        font,
-                        placement.variant,
-                        MAX_MASK_EXTENT,
-                    )?;
-                    let bitmap = scaled.render_into(&mut image)?;
-                    Some(placement.bounds(bitmap.bounds))
-                });
-            if bounds.is_some_and(|bounds| run.reaches_clip(bounds)) {
+            let Some(placement) = raster.placement(glyph, run.stroke_width) else {
+                continue;
+            };
+            let Some(font) = fonts.resolve_font(glyph.key.font_id) else {
+                continue;
+            };
+            let Some(bitmap) = rasterizer
+                .scale(draw.font_scope(), font, placement.variant, MAX_MASK_EXTENT)
+                .and_then(|mut scaled| scaled.render_into(&mut image))
+            else {
+                continue;
+            };
+            let ink = placement.bounds(bitmap.bounds);
+            if run.reaches_clip(ink) {
                 sizes.insert(size);
+            }
+            if sample
+                && run
+                    .modulations
+                    .is_none_or(|modulations| modulations[index].color_scale[3] > 0.0)
+                && let Some(clipped) = glyph_ink_clipped(
+                    &run,
+                    ink,
+                    [
+                        image.placement.width as usize,
+                        image.placement.height as usize,
+                    ],
+                    &image.data,
+                )
+            {
+                let glyphs = coverage.entry(node).or_default();
+                glyphs.sampled += 1;
+                glyphs.clipped += usize::from(clipped);
             }
         }
     });
-    sizes
+    (sizes, coverage)
+}
+
+fn glyph_ink_clipped(
+    run: &TextGlyphRun<'_>,
+    ink: Rect,
+    [width, height]: [usize; 2],
+    mask: &[u8],
+) -> Option<bool> {
+    let pixels = width.checked_mul(height)?;
+    let channels = mask.len().checked_div(pixels)?;
+    if !matches!(channels, 1 | 4) || mask.len() != pixels * channels {
+        return None;
+    }
+    let pitch = [ink.width / width as f32, ink.height / height as f32];
+    let reaches = |column: usize, row: usize| {
+        let x = ink.x + (column as f32 + 0.5) * pitch[0];
+        let y = ink.y + (row as f32 + 0.5) * pitch[1];
+        run.reaches_clip(Rect::new(x - 0.01, y - 0.01, 0.02, 0.02))
+    };
+    let mut covered = false;
+    let inside = [
+        (0, 0),
+        (0, height - 1),
+        (width - 1, 0),
+        (width - 1, height - 1),
+    ]
+    .into_iter()
+    .all(|(column, row)| reaches(column, row));
+    for (index, pixel) in mask.chunks_exact(channels).enumerate() {
+        if pixel[channels - 1] < 16 {
+            continue;
+        }
+        covered = true;
+        if inside {
+            return Some(false);
+        }
+        if !reaches(index % width, index / width) {
+            return Some(true);
+        }
+    }
+    covered.then_some(false)
+}
+
+fn off_scrollport(tree: &UiTree, node: NodeId) -> bool {
+    let Some(bounds) = tree.visual_bounds(node) else {
+        return false;
+    };
+    successors(Some(node), |&ancestor| {
+        tree.parent(ancestor)
+            .filter(|_| !tree.layers().is_layer_root(ancestor))
+    })
+    .skip(1)
+    .any(|ancestor| {
+        let limit = tree.scroll_limit(ancestor);
+        limit.iter().any(|range| range.abs() > 0.5)
+            && surface_scroll_viewport(tree, ancestor).is_some_and(|clip| {
+                [
+                    [
+                        bounds.x,
+                        bounds.x + bounds.width,
+                        clip.x,
+                        clip.x + clip.width,
+                    ],
+                    [
+                        bounds.y,
+                        bounds.y + bounds.height,
+                        clip.y,
+                        clip.y + clip.height,
+                    ],
+                ]
+                .into_iter()
+                .zip(limit)
+                .any(|([start, end, near, far], range)| {
+                    range.abs() > 0.5 && (start < near - 0.5 || end > far + 0.5)
+                })
+            })
+    })
 }
 
 fn node_path(tree: &UiTree, root: NodeId, mut node: NodeId) -> Option<NodePath> {
@@ -231,7 +356,8 @@ fn node_path(tree: &UiTree, root: NodeId, mut node: NodeId) -> Option<NodePath> 
 }
 
 /// Compares independently presented 1× and 2× fixtures at the same viewport
-/// and DPI. The ordinary layout oracle checks the 2× surface for clipping.
+/// and DPI. Keeps the paired scale finding for size, overlap and layout checks,
+/// and reports a glyph-specific finding when coverage is the failing check.
 pub fn inspect_text_scale(
     baseline: &TextScaleSample,
     scaled: &TextScaleSample,
@@ -241,10 +367,15 @@ pub fn inspect_text_scale(
     let mut observed = Vec::new();
     let mut expected_sizes = 0;
     let mut missing = None;
-    for (path, before) in baseline.nodes.iter().filter(|(_, sample)| sample.rem) {
+    for (path, before) in baseline
+        .nodes
+        .iter()
+        .filter(|(_, sample)| sample.rem && sample.presented)
+    {
         expected_sizes += 1;
         let matched = scaled.nodes.get(path).filter(|after| {
-            after.ppem > before.ppem
+            after.presented
+                && after.ppem > before.ppem
                 && before
                     .ppem
                     .checked_mul(2)
@@ -260,6 +391,12 @@ pub fn inspect_text_scale(
         .overlaps
         .iter()
         .find(|(pair, _)| !baseline.overlaps.contains_key(pair));
+    if missing.is_none() && new_overlap.is_none() && layout_failures == 0 && expected_sizes > 0 {
+        let coverage = inspect_text_scale_glyph_coverage(baseline, scaled);
+        if coverage.verdict == Fail {
+            return coverage;
+        }
+    }
     let (verdict, message, limit) = if !baseline.has_glyphs && !scaled.has_glyphs {
         (
             NeedsReview,
@@ -317,6 +454,106 @@ pub fn inspect_text_scale(
     finding
 }
 
+/// Compares clipped raster ink in the supplied 1× and 2× frames, independently
+/// of wrapping and line positions. Scrollable text sampled outside its scrollport
+/// is checked separately after the caller reveals the item.
+pub fn inspect_text_scale_glyph_coverage(
+    baseline: &TextScaleSample,
+    scaled: &TextScaleSample,
+) -> OracleFinding {
+    let mut total = GlyphCoverage::default();
+    let mut baseline_clipped = 0;
+    for (path, before) in &baseline.nodes {
+        if !before.rem || before.editor || before.deferred_to_scroll || before.glyphs.sampled == 0 {
+            continue;
+        }
+        let Some(after) = scaled
+            .nodes
+            .get(path)
+            .filter(|after| !after.deferred_to_scroll)
+        else {
+            continue;
+        };
+        if after.glyphs.clipped > before.glyphs.clipped {
+            return glyph_coverage_finding(after.glyphs, Some(before.glyphs.clipped), Some(after));
+        }
+        total.sampled += after.glyphs.sampled;
+        total.clipped += after.glyphs.clipped;
+        baseline_clipped += before.glyphs.clipped;
+    }
+    glyph_coverage_finding(total, Some(baseline_clipped), None)
+}
+
+/// Checks the last item's scalable glyphs in a settled 2× frame captured after
+/// tail navigation. Use the same tree and frame for the hit and focus checks.
+pub fn inspect_text_scale_overlay_tail_glyphs(
+    tree: &UiTree,
+    scaled: &TextScaleSample,
+    last_item: NodeId,
+) -> OracleFinding {
+    let mut total = GlyphCoverage::default();
+    for sample in scaled.nodes.values().filter(|sample| {
+        sample.rem
+            && !sample.editor
+            && (sample.node == last_item || is_ancestor_of(tree, last_item, sample.node))
+    }) {
+        if sample.glyphs.clipped > 0 {
+            return glyph_coverage_finding(sample.glyphs, None, Some(sample));
+        }
+        if sample.glyphs.sampled == 0 {
+            return glyph_coverage_finding(sample.glyphs, None, None)
+                .at(tree, sample.node)
+                .limited(CoverageLimit::SurfaceUnavailable);
+        }
+        total.sampled += sample.glyphs.sampled;
+    }
+    glyph_coverage_finding(total, None, None).at(tree, last_item)
+}
+
+fn glyph_coverage_finding(
+    glyphs: GlyphCoverage,
+    baseline_clipped: Option<usize>,
+    node: Option<&TextSample>,
+) -> OracleFinding {
+    let (verdict, message) = if node.is_some() {
+        (
+            OracleVerdict::Fail,
+            "Clipping loses retained glyph ink at 2× text scale",
+        )
+    } else if glyphs.sampled == 0 {
+        (
+            OracleVerdict::NeedsReview,
+            "The fixture has no comparable scalable glyph ink",
+        )
+    } else {
+        (
+            OracleVerdict::Pass,
+            "The sampled glyphs retain their ink coverage at 2× text scale",
+        )
+    };
+    let mut finding = OracleFinding::new(
+        GLYPH_COVERAGE_RULE,
+        verdict,
+        if verdict == OracleVerdict::NeedsReview {
+            OracleStatus::Measured
+        } else {
+            OracleStatus::Enforced
+        },
+        message,
+        Measurements::GlyphCoverage {
+            sampled_glyphs: glyphs.sampled,
+            clipped_glyphs: glyphs.clipped,
+            baseline_clipped_glyphs: baseline_clipped,
+        },
+    );
+    if let Some(sample) = node {
+        finding.node_id = Some(sample.node);
+        finding.node_key = sample.key.clone();
+        finding.visual_bounds = sample.bounds;
+    }
+    finding
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,8 +566,13 @@ mod tests {
                 TextSample {
                     node: NodeId::default(),
                     key: None,
+                    bounds: None,
                     rem: true,
                     ppem,
+                    presented: true,
+                    editor: false,
+                    deferred_to_scroll: false,
+                    glyphs: GlyphCoverage::default(),
                 },
             )]),
             has_glyphs: true,

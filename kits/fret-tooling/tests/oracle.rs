@@ -7,11 +7,16 @@ use fret_core::{
     paint::{PaintCache, extract_draw_list},
     text::TextLayoutCache,
 };
-use fret_render::{Color, DrawCmd, DrawList, QuadDecoration, Rect};
+use fret_render::{
+    BorderWidths, ClipShape, Color, Corners, DrawCmd, DrawList, QuadDecoration, QuadPaint, Rect,
+};
 use fret_tooling::oracle::{
     CoverageLimit, FocusBaseline, LayoutInput, LayoutIssueKind, LayoutPolicy, Measurements,
-    OracleFinding, OracleReport, OracleVerdict, TextScaleSample, WakeObservation, inspect_focus,
-    inspect_idle, inspect_layout, inspect_resting_border, inspect_text_scale, inspect_wake_pair,
+    ModalExitProbe, OracleFinding, OracleReport, OracleVerdict, TextScaleSample, ValidationCue,
+    ValidationFrame, WakeObservation, inspect_focus, inspect_idle, inspect_layout,
+    inspect_resting_border, inspect_stale_modal_backdrop, inspect_text_scale,
+    inspect_text_scale_glyph_coverage, inspect_text_scale_overlay_focus,
+    inspect_text_scale_overlay_tail_glyphs, inspect_validation_persistence, inspect_wake_pair,
 };
 
 #[test]
@@ -324,6 +329,212 @@ fn double_text_scale_fails_when_an_ancestor_scrolls_one_label_out_of_view() {
     }
 }
 
+#[test]
+fn scaled_overlay_glyph_coverage_measures_clipped_ink_in_a_reached_item() {
+    let capture = |font_size, clip_height| {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, sized(160.0, 100.0));
+        let overlay = tree
+            .spawn_child(root, NodeKind::Box, sized(150.0, 90.0))
+            .unwrap();
+        let row = tree
+            .spawn_child(
+                overlay,
+                NodeKind::Box,
+                sized(120.0, clip_height).with(|style| {
+                    style.overflow_y = Overflow::Clip;
+                }),
+            )
+            .unwrap();
+        let label = tree
+            .spawn_child(
+                row,
+                NodeKind::Text("Ag".into()),
+                sized(100.0, 44.0).with(|style| {
+                    style.flex_shrink = 0.0;
+                    style.text_color = Color::WHITE;
+                }),
+            )
+            .unwrap();
+        assert!(
+            tree.node_mut(label)
+                .unwrap()
+                .apply_property("font-size", &UiValue::Length(Length::Rem(0.75)))
+        );
+        tree.open_layer(root, Layer::new(overlay, LayerKind::Popover))
+            .unwrap();
+        let mut viewport = ViewportMetrics::new([160.0, 100.0]);
+        viewport.root_font_size = font_size;
+        let mut text = TextLayoutCache::new();
+        assert!(
+            text.register_font_bytes(include_bytes!(
+                "../../fret-test/tests/fixtures/FiraMono-subset.ttf"
+            )) > 0
+        );
+        tree.layout(
+            LayoutPass::new(viewport)
+                .with_text(&mut text, 1.0)
+                .for_root(root, RootSizing::Surface),
+        );
+        let mut draw = DrawList::new();
+        extract_draw_list(
+            &tree,
+            root,
+            &mut text,
+            &mut PaintCache::new(),
+            1.0,
+            &mut draw,
+        );
+        let sample = TextScaleSample::capture(&tree, root, &mut text, &draw, font_size, 1.0);
+        (sample, tree, row)
+    };
+    let (baseline, ..) = capture(16.0, 16.0);
+    let (healthy, healthy_tree, healthy_row) = capture(32.0, 40.0);
+    let (clipped, clipped_tree, clipped_row) = capture(32.0, 16.0);
+    assert_eq!(
+        inspect_text_scale_glyph_coverage(&baseline, &healthy).verdict,
+        OracleVerdict::Pass
+    );
+    let finding = inspect_text_scale(&baseline, &clipped, 0);
+    assert_eq!(finding.verdict, OracleVerdict::Fail, "{finding:?}");
+    assert_eq!(finding.rule_id, "text-scale-2x-glyph-coverage");
+    assert_eq!(
+        inspect_text_scale_overlay_tail_glyphs(&healthy_tree, &healthy, healthy_row).verdict,
+        OracleVerdict::Pass
+    );
+    let tail = inspect_text_scale_overlay_tail_glyphs(&clipped_tree, &clipped, clipped_row);
+    assert_eq!(tail.verdict, OracleVerdict::Fail, "{tail:?}");
+    assert!(matches!(
+        tail.measurements,
+        Measurements::GlyphCoverage {
+            sampled_glyphs: 2,
+            clipped_glyphs: 1..=2,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn modal_exit_detects_a_blocking_layer_and_passes_after_close_or_unmount() {
+    let (mut tree, root, _, opener) = focus_fixture();
+    let modal = tree
+        .spawn_child(root, NodeKind::Box, sized(80.0, 40.0))
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    let layout = |tree: &mut UiTree, text: &mut TextLayoutCache| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([220.0, 120.0])).with_text(text, 1.0));
+    };
+    let layer = Layer::new(modal, LayerKind::Modal).with(|layer| layer.anchor = Some(opener));
+    layout(&mut tree, &mut text);
+    assert!(tree.set_focus_in(root, opener));
+    let bounds = tree.visual_bounds(opener).unwrap();
+    let probe = ModalExitProbe {
+        seat: SeatId::PRIMARY,
+        target: opener,
+        point: [bounds.x + 8.0, bounds.y + 8.0],
+    };
+    tree.open_layer(root, layer).unwrap();
+    layout(&mut tree, &mut text);
+    let stale = inspect_stale_modal_backdrop(&tree, root, modal, probe);
+    assert_eq!(stale.verdict, OracleVerdict::Fail);
+    assert!(
+        matches!(stale.measurements, Measurements::Constraints { guards }
+        if guards.iter().any(|guard| guard == "modal_focus_scope_remains_active")
+        && guards.iter().any(|guard| guard == "backdrop_intercepts_pointer"))
+    );
+    assert!(tree.close_layer(modal));
+    layout(&mut tree, &mut text);
+    let closed = inspect_stale_modal_backdrop(&tree, root, modal, probe);
+    assert_eq!(closed.verdict, OracleVerdict::Pass, "{closed:?}");
+    tree.open_layer(root, layer).unwrap();
+    assert!(tree.remove_subtree(modal));
+    layout(&mut tree, &mut text);
+    let unmounted = inspect_stale_modal_backdrop(&tree, root, modal, probe);
+    assert_eq!(unmounted.verdict, OracleVerdict::Pass, "{unmounted:?}");
+}
+
+#[test]
+fn validation_frame_checks_error_ink_and_accessibility_through_blur() {
+    use fret_core::semantics::{SemanticsFlags, SemanticsNode, SemanticsProperties, SemanticsRole};
+    let mut tree = UiTree::new();
+    let surface = Rect::new(0.0, 0.0, 160.0, 100.0);
+    let root = tree.spawn(NodeKind::Box, sized(surface.width, surface.height));
+    let field = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            sized(90.0, 28.0).with(|style| style.focus_mode = FocusMode::All),
+        )
+        .unwrap();
+    let marker = tree
+        .spawn_child(root, NodeKind::Box, sized(16.0, 16.0))
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    paint.enable_damage_tracking();
+    let mut draw = DrawList::new();
+    let mut capture = |invalid, focused, shows_cue, relation: bool| {
+        let mut props = SemanticsProperties::default();
+        props.error_message = relation.then_some(marker);
+        let mut sem = SemanticsNode::default();
+        sem.role = SemanticsRole::TextInput;
+        sem.label = Some("Email".into());
+        sem.flags.set(SemanticsFlags::INVALID, invalid);
+        sem.properties = Some(std::sync::Arc::new(props));
+        tree.node_mut(field)
+            .unwrap()
+            .set_semantics(Some(sem))
+            .unwrap();
+        tree.node_mut(marker)
+            .unwrap()
+            .edit_style(|style| {
+                style.background = if shows_cue {
+                    Color::from_srgb8(200, 0, 0, 255)
+                } else {
+                    Color::TRANSPARENT
+                };
+            })
+            .unwrap();
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([160.0, 100.0])).with_text(&mut text, 1.0),
+        );
+        if focused {
+            assert!(tree.set_focus_in(root, field));
+        } else {
+            tree.clear_focus_for_seat(SeatId::PRIMARY);
+        }
+        extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut draw);
+        ValidationFrame::capture(
+            &tree,
+            root,
+            surface,
+            field,
+            ValidationCue::Marker(marker),
+            &draw,
+            &paint,
+        )
+    };
+    let valid = capture(false, false, false, false);
+    let focused = capture(true, true, true, true);
+    let blurred = capture(true, false, true, true);
+    let lost_visual = capture(true, false, false, true);
+    let lost_relation = capture(true, false, true, false);
+    let fixed = capture(false, false, false, false);
+    let pass =
+        inspect_validation_persistence(&tree, [valid, focused, blurred, fixed], Some(marker));
+    assert_eq!(pass.verdict, OracleVerdict::Pass, "{pass:?}");
+    for (blur, reason) in [
+        (lost_visual, "invalid_blurred_invalid_paint_mismatch"),
+        (lost_relation, "invalid_blurred_error_relation_mismatch"),
+    ] {
+        let failure = inspect_validation_persistence(&tree, [valid, focused, blur, fixed], None);
+        assert_eq!(failure.verdict, OracleVerdict::Fail, "{failure:?}");
+        assert!(
+            matches!(failure.measurements, Measurements::Constraints { guards } if guards == [reason])
+        );
+    }
+}
+
 fn focus_fixture() -> (UiTree, NodeId, NodeId, NodeId) {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, sized(100.0, 100.0));
@@ -416,6 +627,111 @@ fn focus_within_ring_crosses_ancestor_clip_but_stops_at_surface() {
     )
     .unwrap();
     assert_eq!(clipped.verdict, OracleVerdict::Fail, "{clipped:?}");
+}
+
+#[test]
+fn text_scale_overlay_focus_distinguishes_missing_complete_and_partial_rings() {
+    let (mut tree, root, _, editor) = focus_fixture();
+    tree.node_mut(root)
+        .unwrap()
+        .edit_style(|style| {
+            style.padding.left = Some(Length::Px(12.0));
+            style.padding.top = Length::Px(12.0);
+        })
+        .unwrap();
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([100.0, 100.0])).for_root(root, RootSizing::Surface),
+    );
+    let _ = tree.dispatch(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Tab, Default::default()),
+            repeat: false,
+        },
+        Default::default(),
+    );
+    assert_eq!(tree.focused(), Some(editor));
+    assert!(tree.focus_visible());
+
+    let surface = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let editor_bounds = tree.visual_bounds(editor).unwrap();
+    let paint = PaintCache::new();
+    let mut resting = DrawList::new();
+    resting.push_quad(
+        editor_bounds,
+        Color::from_srgb8(24, 24, 28, 255),
+        BorderWidths::default(),
+        1.0,
+        QuadPaint::default(),
+    );
+
+    let missing = inspect_text_scale_overlay_focus(
+        &tree,
+        root,
+        surface,
+        &resting,
+        &resting,
+        &paint,
+        Color::BLACK,
+    );
+    assert_eq!(missing.verdict, OracleVerdict::Fail, "{missing:?}");
+
+    let ring = |clip: Option<Rect>| {
+        let mut focused = DrawList::new();
+        if let Some(clip) = clip {
+            focused.push(DrawCmd::PushClip(ClipShape::rect(clip)));
+        }
+        let decoration = focused.push_decoration(&QuadDecoration {
+            ring_width: 2.0,
+            ring_offset: 1.0,
+            ring_color: Color::WHITE,
+            ..Default::default()
+        });
+        focused.push_quad(
+            editor_bounds,
+            Color::from_srgb8(24, 24, 28, 255),
+            BorderWidths::default(),
+            1.0,
+            QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::all(2.0),
+                decoration: Some(decoration),
+            },
+        );
+        if clip.is_some() {
+            focused.push(DrawCmd::PopClip);
+        }
+        focused
+    };
+
+    let complete_draw = ring(None);
+    let complete = inspect_text_scale_overlay_focus(
+        &tree,
+        root,
+        surface,
+        &resting,
+        &complete_draw,
+        &paint,
+        Color::BLACK,
+    );
+    assert_eq!(complete.verdict, OracleVerdict::Pass, "{complete:?}");
+
+    let partial_draw = ring(Some(Rect::new(
+        editor_bounds.x - 1.0,
+        editor_bounds.y - 1.0,
+        editor_bounds.width * 0.5 + 1.0,
+        editor_bounds.height + 2.0,
+    )));
+    let partial = inspect_text_scale_overlay_focus(
+        &tree,
+        root,
+        surface,
+        &resting,
+        &partial_draw,
+        &paint,
+        Color::BLACK,
+    );
+    assert_eq!(partial.verdict, OracleVerdict::Fail, "{partial:?}");
 }
 
 #[test]

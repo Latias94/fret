@@ -135,7 +135,7 @@ impl Breach {
 }
 
 #[derive(Default)]
-struct DrawCursor {
+pub(super) struct DrawCursor {
     command: usize,
     transform_depth: usize,
     clips: Vec<(usize, ClipShape)>,
@@ -144,7 +144,7 @@ struct DrawCursor {
 impl DrawCursor {
     // Core supplies the owner and glyph slice. Walk the same command stream to associate
     // the active clip scopes and distinguish the real glyph pass from its shadow.
-    fn advance(&mut self, draw: &DrawList, run: &TextGlyphRun<'_>) -> bool {
+    pub(super) fn advance(&mut self, draw: &DrawList, run: &TextGlyphRun<'_>) -> bool {
         for command in &draw.commands()[self.command..] {
             self.command += 1;
             match *command {

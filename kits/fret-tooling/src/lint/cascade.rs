@@ -5,7 +5,7 @@ use fret_syntax::{SyntaxKind as K, SyntaxNode, ast, decode_string_literal};
 
 use super::{
     descendants, literal_bool,
-    styles::{has_class, style_visible},
+    styles::{forwards_dynamic_style, forwards_props, has_class, style_visible},
     text,
 };
 use crate::semantic::index::{child, key, trimmed};
@@ -133,6 +133,24 @@ pub(super) struct Selector {
 }
 
 impl Selector {
+    fn could_target_projected_node(&self, node: &BlueprintNode) -> bool {
+        let could_match = |atom: &Atom| match atom {
+            Atom::Tag(_) | Atom::Handle(_) => atom.matches(node) != Match::Never,
+            Atom::Class(_) => {
+                atom.matches(node) != Match::Never
+                    || forwards_dynamic_style(node)
+                    || forwards_props(node)
+            }
+            _ => true,
+        };
+        self.endpoint.is_none()
+            && self.positive.iter().all(could_match)
+            && self
+                .any_of
+                .iter()
+                .all(|arms| arms.iter().any(|arm| arm.iter().all(could_match)))
+    }
+
     fn load(head: Option<&str>, style: &BlueprintNode) -> Option<Self> {
         let mut result = Self::default();
         if let Some(head) = head {
@@ -215,6 +233,36 @@ impl Selector {
         self.positive.iter().any(|atom| {
             matches!(atom, Atom::Attribute(key, Some(value)) if key == "data-state" && value == name)
         })
+    }
+
+    fn indicator_label(atom: &Atom) -> Option<&'static str> {
+        match atom {
+            Atom::Attribute(name, value)
+                if name == "data-active" && value.as_deref() == Some("true") =>
+            {
+                Some(r#"[data-active="true"]"#)
+            }
+            Atom::Attribute(name, value)
+                if name == "data-current" && value.as_deref() == Some("true") =>
+            {
+                Some(r#"[data-current="true"]"#)
+            }
+            Atom::Attribute(name, value)
+                if name == "aria-current" && value.as_deref() != Some("false") =>
+            {
+                Some("[aria-current]")
+            }
+            Atom::State(state) if state == "focus-visible" => Some(":focus-visible"),
+            _ => None,
+        }
+    }
+
+    fn indicator_atom(atom: &Atom) -> bool {
+        Self::indicator_label(atom).is_some()
+    }
+
+    fn interactive_atom(atom: &Atom) -> bool {
+        matches!(atom, Atom::State(state) if matches!(state.as_str(), "active" | "hover" | "drag-over" | "disabled" | "focus-visible"))
     }
 
     pub(super) fn presence_poses(&self) -> impl Iterator<Item = Self> + '_ {
@@ -490,6 +538,40 @@ impl<'a> Rule<'a> {
     }
 }
 
+/// Resolves a private direct selector to a single possible declaration. States and
+/// negation cannot prove identity, and forwarded parts require call-site analysis.
+pub(super) fn unique_projection_target<'a>(
+    style: &BlueprintNode,
+    owner: Option<&'a BlueprintNode>,
+    index: &StyleIndex<'a>,
+) -> Option<&'a BlueprintNode> {
+    if style.exported {
+        return None;
+    }
+    let rule = Rule::new(style);
+    if rule.selectors.is_empty()
+        || rule
+            .selectors
+            .iter()
+            .any(|selector| selector.endpoint.is_some())
+    {
+        return None;
+    }
+    let matches = |node: &&BlueprintNode| {
+        style_visible(style, node)
+            && rule
+                .selectors
+                .iter()
+                .any(|selector| selector.could_target_projected_node(node))
+    };
+    if let Some(owner) = owner {
+        return matches(&owner).then_some(owner);
+    }
+    let mut matching = index.nodes().filter(matches);
+    let target = matching.next()?;
+    matching.next().is_none().then_some(target)
+}
+
 fn rules(nodes: &[BlueprintNode]) -> Vec<Rule<'_>> {
     nodes
         .iter()
@@ -521,6 +603,12 @@ impl<'a> StyleIndex<'a> {
         std::iter::once(&self.shared)
             .chain(&self.themed)
             .flat_map(|rules| collisions(rules, None, &self.nodes))
+    }
+
+    pub(super) fn state_conflicts(&self) -> impl Iterator<Item = Collision<'a>> + '_ {
+        std::iter::once(&self.shared)
+            .chain(&self.themed)
+            .flat_map(|rules| state_conflicts(rules, None, &self.nodes))
     }
 
     pub(super) fn nodes(&self) -> impl Iterator<Item = &'a BlueprintNode> + '_ {
@@ -580,6 +668,10 @@ type Rank = (u8, u8, bool, usize);
 impl<'a> NodeStyles<'a, '_> {
     pub(super) fn collisions(&self) -> Vec<Collision<'a>> {
         collisions(&self.local, Some(self.node), &[])
+    }
+
+    pub(super) fn state_conflicts(&self) -> Vec<Collision<'a>> {
+        state_conflicts(&self.local, Some(self.node), &[])
     }
 
     pub(super) fn dead_local_selectors(&self) -> impl Iterator<Item = &'a BlueprintEntry> + '_ {
@@ -791,6 +883,146 @@ pub(super) struct Collision<'a> {
     pub(super) properties: Vec<&'static str>,
 }
 
+const INDICATORS: &[&str] = &[
+    "border-color",
+    "border-width",
+    "outline-color",
+    "outline-width",
+    "outline-offset",
+    "ring-color",
+    "ring-width",
+    "ring-offset",
+    "inset-shadow-color",
+    "inset-shadow-spread",
+];
+
+fn state_conflicts<'a>(
+    rules: &[Rule<'a>],
+    owner: Option<&BlueprintNode>,
+    nodes: &[&BlueprintNode],
+) -> Vec<Collision<'a>> {
+    let mut results = Vec::new();
+    for (order, later) in rules.iter().enumerate() {
+        let next_poses: Vec<_> = later
+            .selectors
+            .iter()
+            .filter(|selector| selector.refined)
+            .flat_map(|selector| selector.poses_for(Selector::interactive_atom))
+            .filter(|pose| pose.positive.iter().any(Selector::interactive_atom))
+            .collect();
+        if next_poses.is_empty() || !INDICATORS.iter().any(|name| later.property(name).is_some()) {
+            continue;
+        }
+        for earlier in rules[..order].iter().filter(|rule| {
+            rule.layer == later.layer
+                && (rule.node.span.file_id == later.node.span.file_id || rule.node.exported)
+        }) {
+            let mut properties = Vec::new();
+            let mut protected = None;
+            let changed: Vec<_> = INDICATORS
+                .iter()
+                .copied()
+                .filter(|name| {
+                    earlier
+                        .property(name)
+                        .zip(later.property(name))
+                        .is_some_and(|(old, new)| old.value != new.value)
+                })
+                .collect();
+            if changed.is_empty() {
+                continue;
+            }
+            for prior in earlier
+                .selectors
+                .iter()
+                .filter(|selector| selector.refined)
+                .flat_map(|selector| selector.poses_for(Selector::indicator_atom))
+            {
+                for next in &next_poses {
+                    let Some(state) = prior.positive.iter().find_map(|atom| {
+                        Selector::indicator_label(atom)
+                            .filter(|_| !next.requires(std::slice::from_ref(atom)))
+                    }) else {
+                        continue;
+                    };
+                    if !prior.same_target(next, owner.is_some()) {
+                        continue;
+                    }
+                    let Some(overlap) = prior.intersection(next) else {
+                        continue;
+                    };
+                    if owner.is_some_and(|node| node.tag != "use" && !overlap.could_match_on(node))
+                    {
+                        continue;
+                    }
+                    for &name in &changed {
+                        if properties.contains(&name)
+                            || fixed_on_targets(earlier, later, &overlap, owner, nodes, name)
+                            || later_resolves(rules, order, later, &overlap, name)
+                        {
+                            continue;
+                        }
+                        protected.get_or_insert(state);
+                        properties.push(name);
+                    }
+                }
+            }
+            if let Some(state) = protected {
+                results.push(Collision {
+                    earlier: earlier.node,
+                    later: later.node,
+                    state,
+                    properties,
+                });
+            }
+        }
+    }
+    results
+}
+
+fn fixed_on_targets(
+    earlier: &Rule<'_>,
+    later: &Rule<'_>,
+    overlap: &Selector,
+    owner: Option<&BlueprintNode>,
+    nodes: &[&BlueprintNode],
+    name: &str,
+) -> bool {
+    if let Some(node) = owner {
+        return node.tag != "use" && fixed_property(node, name).is_some();
+    }
+    if overlap.endpoint.is_some() {
+        return false;
+    }
+    let mut matching = nodes
+        .iter()
+        .copied()
+        .filter(|node| {
+            style_visible(earlier.node, node)
+                && style_visible(later.node, node)
+                && overlap.could_match_on(node)
+        })
+        .peekable();
+    matching.peek().is_some() && matching.all(|node| fixed_property(node, name).is_some())
+}
+
+fn later_resolves(
+    rules: &[Rule<'_>],
+    order: usize,
+    later: &Rule<'_>,
+    overlap: &Selector,
+    name: &str,
+) -> bool {
+    rules.iter().enumerate().any(|(index, rule)| {
+        (rule.layer > later.layer || (rule.layer == later.layer && index > order))
+            && (rule.node.span.file_id == later.node.span.file_id || rule.node.exported)
+            && rule.property(name).is_some()
+            && rule.selectors.iter().any(|selector| {
+                (rule.layer > later.layer || selector.refined) && overlap.implies(selector)
+            })
+    })
+}
+
 fn collisions<'a>(
     rules: &[Rule<'a>],
     owner: Option<&BlueprintNode>,
@@ -836,9 +1068,7 @@ fn collisions<'a>(
                         if (focus_ring
                             && !matches!(losing, r#"[data-active="true"]"# | ":focus-visible"))
                             || property_hits.contains(&display)
-                            || owner.is_some_and(|node| {
-                                node.tag != "use" && fixed_property(node, name).is_some()
-                            })
+                            || fixed_on_targets(earlier, later, &overlap, owner, nodes, name)
                             || !earlier
                                 .property(name)
                                 .zip(later.property(name))
@@ -846,33 +1076,7 @@ fn collisions<'a>(
                         {
                             continue;
                         }
-                        if owner.is_none() && overlap.endpoint.is_none() {
-                            let mut matching = nodes
-                                .iter()
-                                .copied()
-                                .filter(|node| {
-                                    style_visible(earlier.node, node)
-                                        && style_visible(later.node, node)
-                                        && overlap.matches(node) != Match::Never
-                                })
-                                .peekable();
-                            if matching.peek().is_some()
-                                && matching.all(|node| fixed_property(node, name).is_some())
-                            {
-                                continue;
-                            }
-                        }
-                        if rules.iter().enumerate().any(|(index, rule)| {
-                            (rule.layer > later.layer
-                                || (rule.layer == later.layer && index > order))
-                                && (rule.node.span.file_id == later.node.span.file_id
-                                    || rule.node.exported)
-                                && rule.property(name).is_some()
-                                && rule.selectors.iter().any(|selector| {
-                                    (rule.layer > later.layer || selector.refined)
-                                        && overlap.implies(selector)
-                                })
-                        }) {
+                        if later_resolves(rules, order, later, &overlap, name) {
                             continue;
                         }
                         state = Some(losing);
