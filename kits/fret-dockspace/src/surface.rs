@@ -409,11 +409,47 @@ impl SolvedSurface {
     }
 
     pub fn tab_at(&self, point: [f32; 2]) -> Option<PresentedTab> {
-        self.tabs
-            .iter()
-            .rev()
-            .copied()
-            .find(|tab| contains(tab.bounds, point))
+        let logical = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok()?;
+        for fl in self.layout.contained.iter().rev() {
+            if let Some(tab) = self.tree_tab_at(&fl.tree, point) {
+                return Some(tab);
+            }
+            if fl.clip_bounds.contains(logical) {
+                return None;
+            }
+        }
+        for dock in &self.layout.edge_docks {
+            if let Some(tree) = &dock.tree
+                && let Some(tab) = self.tree_tab_at(tree, point)
+            {
+                return Some(tab);
+            }
+        }
+        if let Some(main) = &self.layout.main {
+            return self.tree_tab_at(main, point);
+        }
+        None
+    }
+
+    fn tree_tab_at(&self, tree: &SolvedTree, point: [f32; 2]) -> Option<PresentedTab> {
+        for tabs in tree.tabs.iter().rev() {
+            let Some(strip) = self.strips.get(&tabs.node) else {
+                continue;
+            };
+            for item in strip.tabs.iter().rev() {
+                let bounds = rect(item.visible_bounds);
+                if bounds.width > 0.0 && bounds.height > 0.0 && contains(bounds, point) {
+                    return Some(PresentedTab {
+                        tabs_node: tabs.node,
+                        key: item.key,
+                        item: item.key.item(),
+                        bounds,
+                        selected: item.selected,
+                    });
+                }
+            }
+        }
+        None
     }
 
     pub fn background_floating_for(&self, item: ItemId) -> Option<FloatingId> {

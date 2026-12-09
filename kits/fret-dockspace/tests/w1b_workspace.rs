@@ -247,3 +247,114 @@ fn toggle_maximize_rejects_cross_surface_or_unknown_surface_without_affecting_ex
     );
     assert!(WorkspaceManager::is_maximized(&dock, surface_a, INSPECTOR));
 }
+
+#[test]
+fn tab_at_and_spring_load_respect_contained_floating_occlusion() {
+    use fret_dockspace::dockspace::{FloatingId, FloatingSpec};
+
+    let base_layout = DockLayout::new([DockSurface::new(
+        SURFACE,
+        DockRoot::new(
+            RootId::new(1),
+            DockNode::tabs([INSPECTOR, OUTLINER, VIEWPORT]),
+        ),
+    )])
+    .unwrap();
+    let base_dock = Dockspace::from_layout(base_layout, DockPolicy::default()).unwrap();
+    let mut chrome = DockChromeState::new();
+    let base_surface = solve(&base_dock, &mut chrome);
+    let outliner_tab = base_surface
+        .tabs()
+        .iter()
+        .find(|tab| tab.item == Some(OUTLINER))
+        .copied()
+        .expect("outliner tab header solved");
+    let viewport_tab = base_surface
+        .tabs()
+        .iter()
+        .find(|tab| tab.item == Some(VIEWPORT))
+        .copied()
+        .expect("viewport tab header solved");
+
+    // Place a contained floating window directly over the OUTLINER tab header, leaving VIEWPORT exposed.
+    let cover = LogicalRect::new(
+        f64::from(outliner_tab.bounds.x - 4.0).max(0.0),
+        0.0,
+        f64::from(outliner_tab.bounds.width + 8.0),
+        160.0,
+    )
+    .unwrap();
+    let occluded_layout = DockLayout::new([DockSurface::new(
+        SURFACE,
+        DockRoot::new(
+            RootId::new(1),
+            DockNode::tabs([INSPECTOR, OUTLINER, VIEWPORT]),
+        ),
+    )
+    .with_floating(FloatingSpec::new(
+        FloatingId::new(1),
+        DockRoot::new(RootId::new(2), DockNode::pane(TIMELINE)),
+        cover,
+    ))])
+    .unwrap();
+    let occluded_dock = Dockspace::from_layout(occluded_layout, DockPolicy::default()).unwrap();
+    let surface = solve(&occluded_dock, &mut chrome);
+
+    let occluded_point = [
+        outliner_tab.bounds.x + outliner_tab.bounds.width * 0.5,
+        outliner_tab.bounds.y + outliner_tab.bounds.height * 0.5,
+    ];
+    let exposed_point = [
+        viewport_tab.bounds.x + viewport_tab.bounds.width * 0.5,
+        viewport_tab.bounds.y + viewport_tab.bounds.height * 0.5,
+    ];
+
+    assert_eq!(
+        surface.tab_at(occluded_point),
+        None,
+        "floating frame must occlude background tab headers"
+    );
+    let mut spring = TabSpringLoad::new(Duration::from_millis(200));
+    assert_eq!(
+        spring.update(
+            &surface,
+            true,
+            Some(occluded_point),
+            Duration::from_millis(500)
+        ),
+        None
+    );
+    assert_eq!(
+        surface.tab_at(exposed_point).and_then(|tab| tab.item),
+        Some(VIEWPORT)
+    );
+    assert_eq!(
+        spring.update(
+            &surface,
+            true,
+            Some(exposed_point),
+            Duration::from_millis(200)
+        ),
+        Some(VIEWPORT)
+    );
+}
+
+#[test]
+fn toggle_maximize_unzooms_when_surface_is_root_zoomed() {
+    use fret_dockspace::dockspace::ZoomTarget;
+
+    let mut dock = make_studio_dock();
+    let mut workspace = WorkspaceManager::new();
+    let root_id = RootId::new(1);
+    dock.zoom(SURFACE, ZoomTarget::Root(root_id)).unwrap();
+    assert!(WorkspaceManager::is_maximized(&dock, SURFACE, VIEWPORT));
+
+    assert_eq!(
+        workspace
+            .toggle_maximize(&mut dock, SURFACE, VIEWPORT)
+            .unwrap(),
+        None
+    );
+    assert_eq!(dock.zoomed(SURFACE), None);
+    assert!(!WorkspaceManager::is_maximized(&dock, SURFACE, VIEWPORT));
+}

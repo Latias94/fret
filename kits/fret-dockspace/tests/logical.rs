@@ -299,3 +299,203 @@ fn tab_drag_shows_overlay_and_cancel_restores_layout() {
     assert!(settled.layout().overlay.is_none());
     assert!(settled.layout().contained.is_empty());
 }
+
+#[test]
+fn middle_click_closes_tab_respecting_close_policy_and_draining_effects() {
+    use fret_dockspace::dockspace::{CloseOutcome, ClosePolicy, DockEffect, ItemPolicyRule};
+
+    let mut policy = DockPolicy::default();
+    policy.item_rules.insert(
+        ItemId::new(2),
+        ItemPolicyRule {
+            close: Some(ClosePolicy::Disabled),
+            ..Default::default()
+        },
+    );
+    let surface = DockSurface::new(
+        SURFACE,
+        DockRoot::new(
+            RootId::new(1),
+            DockNode::tabs([ItemId::new(1), ItemId::new(2), ItemId::new(3)]),
+        ),
+    );
+    let mut dock = Dockspace::from_layout(DockLayout::new([surface]).unwrap(), policy).unwrap();
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let mut titles = TabTextNodes::new();
+    let mut text = TextLayoutCache::new();
+
+    // Middle-click a tab with ClosePolicy::Disabled -> Vetoed, tab stays open.
+    let solved = solve(&dock, &mut chrome, &mut titles, &mut text, 640.0);
+    let disabled_tab = solved
+        .tabs()
+        .iter()
+        .find(|t| t.item == Some(ItemId::new(2)))
+        .copied()
+        .unwrap();
+    let (route, outcome) = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            LogicalPoint::new(
+                f64::from(disabled_tab.bounds.x + disabled_tab.bounds.width * 0.5),
+                f64::from(disabled_tab.bounds.y + disabled_tab.bounds.height * 0.5),
+            )
+            .unwrap(),
+            PointerButton::Middle,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(route, PointerRoute::Dock);
+    assert_eq!(outcome.close_outcome, Some(CloseOutcome::Vetoed));
+    assert!(!outcome.repaint);
+    assert!(dock.item_location(ItemId::new(2)).is_some());
+
+    // Middle-click a closable active tab -> closes immediately and drains FocusItem/effects outbox.
+    let closable_tab = solved
+        .tabs()
+        .iter()
+        .find(|t| t.item == Some(ItemId::new(1)))
+        .copied()
+        .unwrap();
+    let (route, outcome) = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            LogicalPoint::new(
+                f64::from(closable_tab.bounds.x + closable_tab.bounds.width * 0.5),
+                f64::from(closable_tab.bounds.y + closable_tab.bounds.height * 0.5),
+            )
+            .unwrap(),
+            PointerButton::Middle,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(route, PointerRoute::Dock);
+    assert!(matches!(
+        outcome.close_outcome,
+        Some(CloseOutcome::Closed { .. })
+    ));
+    assert!(outcome.repaint);
+    assert!(dock.item_location(ItemId::new(1)).is_none());
+    let leftover: Vec<DockEffect> = dock.drain_effects();
+    assert!(
+        leftover.is_empty(),
+        "middle-click tab close must drain DockEffect outbox, found {leftover:?}"
+    );
+}
+
+#[test]
+fn secondary_click_on_popup_backdrop_dismisses_overflow_popup() {
+    let mut dock = make_dock([]);
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let mut titles = TabTextNodes::new();
+    let mut text = TextLayoutCache::new();
+    for id in 1..=8 {
+        titles.set_title(ItemId::new(id), format!("Long Tab Title {id}"));
+    }
+
+    let initial = solve(&dock, &mut chrome, &mut titles, &mut text, 320.0);
+    let menu_btn = initial
+        .strips()
+        .values()
+        .find_map(|s| s.overflow_menu)
+        .unwrap();
+    let _ = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &initial,
+            center(menu_btn),
+            PointerButton::Primary,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let with_popup = solve(&dock, &mut chrome, &mut titles, &mut text, 320.0);
+    assert!(with_popup.popup().is_some());
+
+    let outside = LogicalPoint::new(20.0, 260.0).unwrap();
+    let (route, outcome) = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &with_popup,
+            outside,
+            PointerButton::Secondary,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(route, PointerRoute::Blocked);
+    assert!(outcome.repaint);
+    assert!(!chrome.has_open_popup());
+}
+
+#[test]
+fn removed_floating_drag_failure_clears_active_button() {
+    use fret_dockspace::dockspace::CloseScope;
+
+    let fl_id = FloatingId::new(1);
+    let surface = DockSurface::new(SURFACE, DockRoot::new(RootId::new(1), DockNode::pane(MAIN)))
+        .with_floating(FloatingSpec::new(
+            fl_id,
+            DockRoot::new(RootId::new(2), DockNode::pane(FLOAT)),
+            LogicalRect::new(40.0, 50.0, 200.0, 140.0).unwrap(),
+        ));
+    let mut dock =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let mut titles = TabTextNodes::new();
+    let mut text = TextLayoutCache::new();
+
+    let solved = solve(&dock, &mut chrome, &mut titles, &mut text, 500.0);
+    let title_center = center(solved.layout().contained[0].title_bounds);
+    let (route, _) = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            title_center,
+            PointerButton::Primary,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(route, PointerRoute::Dock);
+    assert!(input.has_active_gesture(&dock));
+
+    // Close the floating pane before drag threshold is crossed so both begin_drag and
+    // begin_floating_move fail; active_button must be cleared cleanly.
+    let _ = dock.request_close(CloseScope::Item(FLOAT)).unwrap();
+    let moved = LogicalPoint::new(title_center.x() + 20.0, title_center.y() + 20.0).unwrap();
+    let _ = input
+        .pointer_move(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            moved,
+            DragModifiers::default(),
+            Duration::from_millis(50),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(!input.has_active_gesture(&dock));
+    let up = input
+        .pointer_up(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            moved,
+            PointerButton::Primary,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(!up.repaint);
+}

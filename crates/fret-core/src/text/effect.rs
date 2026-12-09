@@ -202,10 +202,15 @@ impl EffectSample {
             }
             TextEffect::Fade { speed, span_chars } if speed != 0.0 => {
                 let span = f64::from(span_chars);
-                let travel =
-                    (self.seconds * f64::from(speed.abs())).rem_euclid(count as f64 + span);
+                let period = count as f64 + span;
+                let elapsed = self.seconds * f64::from(speed.abs());
+                let travel = if elapsed.is_finite() && period.is_finite() && period > 0.0 {
+                    elapsed.rem_euclid(period)
+                } else {
+                    0.0
+                };
                 let distance = if speed < 0.0 {
-                    count - 1 - index
+                    count.saturating_sub(1).saturating_sub(index)
                 } else {
                     index
                 };
@@ -233,7 +238,7 @@ impl EffectSample {
         match self.effect {
             TextEffect::Fade { speed, .. } => {
                 let leading = if speed < 0.0 {
-                    range.end - 1
+                    range.end.saturating_sub(1)
                 } else {
                     range.start
                 };
@@ -251,7 +256,12 @@ impl EffectSample {
     }
 
     fn phase(self, index: usize, speed: f32, frequency: f32) -> f64 {
-        (self.seconds * f64::from(speed) + index as f64 * f64::from(frequency)).rem_euclid(1.0)
+        let raw = self.seconds * f64::from(speed) + index as f64 * f64::from(frequency);
+        if raw.is_finite() {
+            raw.rem_euclid(1.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -378,4 +388,68 @@ fn visible_ink(style: ResolvedTextStyle<'_>, color: Color) -> bool {
         || style
             .stroke
             .is_some_and(|stroke| stroke.color.a > 0.0 && stroke.width > 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UiValue;
+    use crate::text::TextStyle;
+
+    #[test]
+    fn text_effect_reverse_fade_and_extreme_time_stay_finite_without_underflow() {
+        let white = Color::from_srgb(1.0, 1.0, 1.0, 1.0);
+        let reverse_fade = EffectSample::new(
+            TextEffect::Fade {
+                speed: -8.0,
+                span_chars: 2.0,
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let (color, alpha) = reverse_fade.ink(5, 0, white);
+        assert!(color.a.is_finite() && alpha.is_finite());
+        let (color, alpha) = reverse_fade.run_ink(&(0..0), 0, white);
+        assert!(color.a.is_finite() && alpha.is_finite());
+
+        let rainbow = EffectSample::new(
+            TextEffect::Rainbow {
+                speed: f32::MAX,
+                frequency: 0.25,
+            },
+            Duration::MAX,
+        )
+        .unwrap();
+        let (color, alpha) = rainbow.ink(0, 4, white);
+        assert!(color.to_array().into_iter().all(f32::is_finite));
+        assert!(alpha.is_finite());
+
+        let wave = EffectSample::new(
+            TextEffect::Wave {
+                amplitude: 4.0,
+                frequency: 0.2,
+                speed: f32::MAX,
+            },
+            Duration::MAX,
+        )
+        .unwrap();
+        assert!(wave.offset(0).into_iter().all(f32::is_finite));
+    }
+
+    #[test]
+    fn visible_chars_and_max_lines_accept_u64_and_clear_on_null() {
+        let mut style = TextStyle::default();
+        assert!(style.apply_property("visible-chars", &UiValue::U64(12)));
+        assert_eq!(style.visible_chars, Some(12));
+        assert!(!style.apply_property("visible-chars", &UiValue::U64(u64::MAX)));
+        assert!(style.apply_property("visible-chars", &UiValue::Null));
+        assert_eq!(style.visible_chars, None);
+
+        assert!(style.apply_property("max-lines", &UiValue::U64(3)));
+        assert_eq!(style.max_lines.map(std::num::NonZeroU32::get), Some(3));
+        assert!(!style.apply_property("max-lines", &UiValue::U64(0)));
+        assert!(!style.apply_property("max-lines", &UiValue::U64(u64::MAX)));
+        assert!(style.apply_property("max-lines", &UiValue::Null));
+        assert_eq!(style.max_lines, None);
+    }
 }

@@ -91,6 +91,7 @@ pub(super) fn normalize_line_height(height: LineHeight) -> LineHeight {
 pub(super) fn max_lines(value: &UiValue) -> Option<Option<NonZeroU32>> {
     let count = match value {
         UiValue::I64(value) => u32::try_from(*value).ok()?,
+        UiValue::U64(value) => u32::try_from(*value).ok()?,
         UiValue::F64(value)
             if (1.0..=f64::from(u32::MAX)).contains(value) && value.fract() == 0.0 =>
         {
