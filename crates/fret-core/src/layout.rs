@@ -261,6 +261,33 @@ records! {
     pub struct InlineEdgePrecedence(u8);
 }
 
+impl ViewportMetrics {
+    pub(crate) fn sanitized(self) -> Self {
+        let non_neg = |value: f32| {
+            if value.is_finite() {
+                value.max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let root_font_size = if self.root_font_size.is_finite() && self.root_font_size > 0.0 {
+            self.root_font_size
+        } else {
+            DEFAULT_ROOT_FONT_SIZE
+        };
+        Self {
+            size: [non_neg(self.size[0]), non_neg(self.size[1])],
+            safe_area: Edges {
+                left: non_neg(self.safe_area.left),
+                right: non_neg(self.safe_area.right),
+                top: non_neg(self.safe_area.top),
+                bottom: non_neg(self.safe_area.bottom),
+            },
+            root_font_size,
+        }
+    }
+}
+
 impl Display {
     /// Default display mode for an authored node.
     pub const DEFAULT: Self = Self::Flex;
@@ -692,12 +719,18 @@ impl Length {
         ) && self.is_finite()
     }
 
-    fn to_taffy<T: From<LengthPercentage>>(self, context: LengthContext<'_>, automatic: T) -> T {
+    fn to_taffy_clamped<T: From<LengthPercentage>>(
+        self,
+        context: LengthContext<'_>,
+        automatic: T,
+        non_negative: bool,
+    ) -> T {
         use Direction::{Ltr, Rtl};
         use SafeEdge::*;
         if !self.is_finite() {
             return automatic;
         }
+        let clamp = |value: f32| if non_negative { value.max(0.0) } else { value };
         let LengthContext {
             viewport: view,
             direction,
@@ -708,8 +741,10 @@ impl Length {
         let (px, flags) = match self {
             Self::Auto | Self::MinContent | Self::MaxContent => return automatic,
             Self::Calc(id) => return context.calc(id).into(),
-            Self::Px(px) => return LengthPercentage::length(px).into(),
-            Self::Percent(percent) => return LengthPercentage::percent(percent / 100.0).into(),
+            Self::Px(px) => return LengthPercentage::length(clamp(px)).into(),
+            Self::Percent(percent) => {
+                return LengthPercentage::percent(clamp(percent / 100.0)).into();
+            }
             Self::Vw(part) => (width * (part / 100.0), UnitFlags::VIEWPORT),
             Self::Vh(part) => (height * (part / 100.0), UnitFlags::VIEWPORT),
             Self::Vmin(part) => (width.min(height) * (part / 100.0), UnitFlags::VIEWPORT),
@@ -727,17 +762,29 @@ impl Length {
         };
         units.set(units.get() | flags);
         if px.is_finite() {
-            LengthPercentage::length(px).into()
+            LengthPercentage::length(clamp(px)).into()
         } else {
             automatic
         }
+    }
+
+    fn to_taffy<T: From<LengthPercentage>>(self, context: LengthContext<'_>, automatic: T) -> T {
+        self.to_taffy_clamped(context, automatic, false)
+    }
+
+    fn to_taffy_non_negative<T: From<LengthPercentage>>(
+        self,
+        context: LengthContext<'_>,
+        automatic: T,
+    ) -> T {
+        self.to_taffy_clamped(context, automatic, true)
     }
 
     fn dimension(self, context: LengthContext<'_>) -> Dimension {
         match self {
             Self::MinContent => Dimension::min_content(),
             Self::MaxContent => Dimension::max_content(),
-            _ => self.to_taffy(context, Dimension::auto()),
+            _ => self.to_taffy_non_negative(context, Dimension::auto()),
         }
     }
 }
@@ -796,7 +843,7 @@ impl StyleColumns {
             units: &units,
             calcs: self.calc_lengths(id).map(|table| (id, table)),
         };
-        let percentage = |value: Length| value.to_taffy(context, length(0.0));
+        let percentage = |value: Length| value.to_taffy_non_negative(context, length(0.0));
         let length_auto = |value: Length| value.to_taffy(context, LengthPercentageAuto::auto());
         let size = Size {
             width: layout.width.dimension(context),
@@ -813,7 +860,7 @@ impl StyleColumns {
             Contain::NONE
         };
         let limits = |width, height| {
-            Size { width, height }.map(|value: Length| value.to_taffy(context, auto()))
+            Size { width, height }.map(|value: Length| value.to_taffy_non_negative(context, auto()))
         };
         let min_size = limits(layout.min_width, layout.min_height);
         let max_size = limits(layout.max_width, layout.max_height);
@@ -843,8 +890,16 @@ impl StyleColumns {
             },
             flex_direction: layout.flex_direction,
             flex_wrap: layout.flex_wrap,
-            flex_grow: layout.flex_grow,
-            flex_shrink: layout.flex_shrink,
+            flex_grow: if layout.flex_grow.is_finite() {
+                layout.flex_grow.max(0.0)
+            } else {
+                0.0
+            },
+            flex_shrink: if layout.flex_shrink.is_finite() {
+                layout.flex_shrink.max(0.0)
+            } else {
+                1.0
+            },
             flex_basis: self
                 .flex_basis(id)
                 .copied()
@@ -1010,7 +1065,13 @@ impl LeafSources<'_> {
                 })
             });
             first_line = line;
-            size.map(|extent| extent.max(0.0))
+            size.map(|extent| {
+                if extent.is_finite() {
+                    extent.max(0.0)
+                } else {
+                    0.0
+                }
+            })
         };
         let mut output = compute_leaf_layout(input, style, calc, intrinsic);
         if self.baselines
@@ -2059,6 +2120,7 @@ impl UiTree {
             mut measure,
             ..
         } = pass;
+        let metrics = metrics.sanitized();
         if let Some((root, sizing)) = root
             && self.set_root_sizing(root, sizing).is_err()
         {
@@ -2079,7 +2141,12 @@ impl UiTree {
             })
         };
         if let Some((cache, scale)) = text {
-            let scale = mapping.map_or(scale, SurfaceMapping::scale);
+            let raw_scale = mapping.map_or(scale, SurfaceMapping::scale);
+            let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+                raw_scale
+            } else {
+                1.0
+            };
             layout_with_text(self, metrics, &scope, cache, scale, measure);
         } else {
             self.set_layout_text_input(&scope, None);

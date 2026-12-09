@@ -634,6 +634,58 @@ fn negative_leaf_measurements_collapse_without_inverting_overflow() {
 }
 
 #[test]
+fn negative_and_non_finite_styles_and_viewport_collapse_without_panicking() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.display = Display::Flex;
+            style.width = Length::Px(-120.0);
+            style.height = Length::Px(f32::INFINITY);
+            style.min_width = Length::Px(f32::NAN);
+            style.max_height = Length::Px(-10.0);
+            style.padding = EdgeInsets::all(Length::Px(-24.0));
+            style.gap = Length::Px(-8.0);
+            style.overflow_x = Overflow::Scroll;
+            style.overflow_y = Overflow::Scroll;
+            style.flex_grow = f32::NAN;
+            style.flex_shrink = -3.0;
+        }),
+    );
+    let child = tree.spawn(
+        NodeKind::Text("Overflow probe".into()),
+        NodeStyle::default().with(|style| {
+            style.width = Length::Percent(-50.0);
+            style.padding = EdgeInsets::all(Length::Percent(-20.0));
+        }),
+    );
+    tree.append_child(root, child).unwrap();
+
+    for size in [[f32::NAN, f32::INFINITY], [-40.0, -10.0], [200.0, 120.0]] {
+        let mut metrics = ViewportMetrics::new(size);
+        metrics.root_font_size = f32::NAN;
+        tree.layout(
+            LayoutPass::new(metrics).with_measure(&mut |_, _, _, _, _| Size {
+                width: f32::INFINITY,
+                height: f32::NAN,
+            }),
+        );
+        for node in [root, child] {
+            let bounds = tree.bounds(node).unwrap();
+            assert!(
+                bounds.x.is_finite()
+                    && bounds.y.is_finite()
+                    && bounds.width.is_finite()
+                    && bounds.height.is_finite()
+                    && bounds.width >= 0.0
+                    && bounds.height >= 0.0,
+                "invalid bounds for {size:?}: {bounds:?}",
+            );
+        }
+    }
+}
+
+#[test]
 fn viewport_font_scale_can_dirty_paint_without_changing_bounds() {
     let mut tree = UiTree::new();
     let root = tree.spawn(

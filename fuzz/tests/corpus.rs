@@ -1,5 +1,8 @@
 use fret_data::{SandboxLimit, ValidationKind};
-use fret_fuzz::{MAX_INPUT_BYTES, asset_uri, blueprint, expression, patch_batch, stateful_ui};
+use fret_fuzz::{
+    MAX_FRETB_BYTES, MAX_INPUT_BYTES, asset_uri, blueprint, decode_fretb, expression, layout_bidi,
+    patch_batch, sample_fretb_v1, sample_fretb_v2, sample_fretsym, stateful_ui,
+};
 
 mod vertical;
 
@@ -354,5 +357,83 @@ fn pooled_tree_drag_retires_the_source_before_stale_pointer_delivery() {
 fn vertical_kit_corpus() {
     for seed in [b"\x00\x08", b"\x01\xff", b"\x02\x01"] {
         vertical::replay(seed);
+    }
+}
+
+#[test]
+fn decode_fretb_corpus_and_mutations() {
+    // Valid v2 and legacy v1 containers must decode and roundtrip cleanly.
+    let v2 = sample_fretb_v2();
+    let v1 = sample_fretb_v1();
+    let sym = sample_fretsym();
+    assert!(decode_fretb(v2).unwrap().is_ok());
+    assert!(decode_fretb(v1).unwrap().is_ok());
+    assert!(decode_fretb(sym).unwrap().is_err());
+
+    // Over-limit inputs are bounded without panicking.
+    let oversized = vec![0x46u8; MAX_FRETB_BYTES + 1];
+    assert!(decode_fretb(&oversized).is_none());
+
+    // Seed files (bad magic, truncated header, tampered payload) must cleanly reject.
+    for seed in [
+        include_bytes!("../corpus/decode_fretb/bad_magic.bin").as_slice(),
+        include_bytes!("../corpus/decode_fretb/truncated_header.bin").as_slice(),
+        include_bytes!("../corpus/decode_fretb/tampered_json.bin").as_slice(),
+    ] {
+        assert!(matches!(decode_fretb(seed), Some(Err(_))));
+    }
+
+    // Systematic bit-flip and truncation sweep across a real FRETB2 archive.
+    for cut in [
+        0usize,
+        1,
+        4,
+        8,
+        16,
+        32,
+        v2.len() / 2,
+        v2.len().saturating_sub(1),
+    ] {
+        assert!(matches!(decode_fretb(&v2[..cut]), Some(Err(_))));
+    }
+    let step = (v2.len() / 32).max(1);
+    for idx in (0..v2.len()).step_by(step) {
+        let mut flipped = v2.to_vec();
+        flipped[idx] ^= 0x55;
+        assert!(
+            matches!(decode_fretb(&flipped), Some(Err(_))),
+            "bit-flipped .fretb at byte {idx} must be rejected",
+        );
+    }
+}
+
+#[test]
+fn layout_bidi_corpus_and_prng_sweep() {
+    let over_limit = vec![0x2au8; MAX_INPUT_BYTES + 1];
+    assert!(layout_bidi(&over_limit).is_none());
+    assert!(layout_bidi(&[]).is_none());
+
+    for seed in [
+        include_bytes!("../corpus/layout_bidi/extreme_nan_inf.bin").as_slice(),
+        include_bytes!("../corpus/layout_bidi/rtl_bidi_ime.bin").as_slice(),
+        include_bytes!("../corpus/layout_bidi/deep_nested_scroll.bin").as_slice(),
+    ] {
+        let report = layout_bidi(seed).expect("seed must produce a layout report");
+        assert!(report.nodes >= 4);
+        assert!(report.layout_passes >= 2);
+    }
+
+    // 48 deterministic pseudo-random torture streams covering NaN/Inf/RTL/IME/ZWJ.
+    let mut state = 0x5eed_cafe_1234_5678u64;
+    for _ in 0..48 {
+        let mut buf = Vec::with_capacity(96);
+        for _ in 0..96 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            buf.push((state >> 56) as u8);
+        }
+        let report = layout_bidi(&buf).expect("prng buffer must run cleanly");
+        assert!(report.layout_passes >= 2);
     }
 }

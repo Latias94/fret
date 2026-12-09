@@ -73,3 +73,19 @@ required-features = ["fuzzing"]
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "decode_fretb"
+path = "fuzz_targets/decode_fretb.rs"
+required-features = ["fuzzing"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "layout_bidi"
+path = "fuzz_targets/layout_bidi.rs"
+required-features = ["fuzzing"]
+test = false
+doc = false
+bench = false
