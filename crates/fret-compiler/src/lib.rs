@@ -5,6 +5,7 @@
 
 pub mod blake3;
 pub mod diagnostics;
+pub mod fmt;
 pub mod manifest;
 
 pub use blake3::{
@@ -13,6 +14,10 @@ pub use blake3::{
 pub use diagnostics::{
     CompilerDiagnostic, LintGroup, LintLevel, LintRuleSpec, LintSetting, ROUTE_OMEGA_LINT_RULES,
     ResolvedLintConfig, Severity, find_lint_rule, is_hard_error_code,
+};
+pub use fmt::{
+    FormatError, FormatOptions, MAX_INDENT_WIDTH, TextEdit, format_edits,
+    format_edits_with_options, format_source, format_source_with_options,
 };
 pub use manifest::{
     CursorAssetSpec, DependencySpec, FontFamilySpec, I18nSpec, LOCKFILE_FILENAME,
