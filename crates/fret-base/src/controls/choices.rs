@@ -7,8 +7,8 @@ use fret_core::{
     behaviors::{FocusScope, Interaction, SelectionMode},
     input::{
         ArenaCandidateId, CandidateState, ControlKeys, CueTrigger, DragAxis, GamepadAxis,
-        GestureCollector, GestureId, GestureRegistration, GestureSpec, NavDirection, OwnerStamp,
-        SequencePhase,
+        GestureCollector, GestureId, GestureRegistration, GestureSpec, InputDeviceId, NavDirection,
+        OwnerStamp, SequencePhase,
     },
     semantics::{Orientation, SemanticsRole as Role},
 };
@@ -21,8 +21,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::{
-    BaseRuntime, collection::sync_selection_readback, input::RoutedInput, next_roving, orientation,
-    roving_keys, rtl, within,
+    BaseRuntime, PointerContact, collection::sync_selection_readback, input::RoutedInput,
+    next_roving, orientation, roving_keys, rtl, within,
 };
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
@@ -349,7 +349,7 @@ struct Hold {
 #[derive(Debug, Clone, Copy)]
 enum HoldInput {
     Pointer {
-        id: PointerId,
+        contact: PointerContact,
         gesture: GestureId,
         candidate: ArenaCandidateId,
         started_ns: u64,
@@ -470,6 +470,7 @@ impl Hold {
         self,
         event: &InputEvent,
         seat: SeatId,
+        device: InputDeviceId,
         binding: Option<HoldBinding>,
     ) -> bool {
         if seat != self.seat || self.decaying {
@@ -488,8 +489,8 @@ impl Hold {
                     button: PointerButton::Primary,
                     ..
                 },
-                HoldInput::Pointer { id: held, .. },
-            ) => *id == held,
+                HoldInput::Pointer { contact, .. },
+            ) => contact == (device, *id),
             _ => false,
         }
     }
@@ -499,6 +500,7 @@ impl Hold {
         tree: &UiTree,
         event: &InputEvent,
         seat: SeatId,
+        device: InputDeviceId,
         binding: Option<HoldBinding>,
     ) -> bool {
         if seat != self.seat {
@@ -519,10 +521,10 @@ impl Hold {
             }
             (
                 InputEvent::PointerLeave { id } | InputEvent::PointerCancel { id },
-                HoldInput::Pointer { id: held, .. },
-            ) if *id == held && !self.decaying => true,
-            (InputEvent::PointerMove { id, point, .. }, HoldInput::Pointer { id: held, .. })
-                if *id == held && !self.decaying =>
+                HoldInput::Pointer { contact, .. },
+            ) if contact == (device, *id) && !self.decaying => true,
+            (InputEvent::PointerMove { id, point, .. }, HoldInput::Pointer { contact, .. })
+                if contact == (device, *id) && !self.decaying =>
             {
                 tree.hit_test(self.surface, *point)
                     .is_none_or(|hit| !within(tree, hit, self.target))
@@ -1491,8 +1493,8 @@ impl BaseRuntime {
         } else {
             false
         };
-        let started = self.start_hold(tree, surface, event, seat, source, input.target);
-        let navigated = self.navigate_choices(tree, input.store, surface, event, source);
+        let started = self.start_hold(input, source);
+        let navigated = self.navigate_choices(input.tree, input.store, surface, event, source);
         let switched = self.finish_switch_drag(input);
         button_key || discrete_hold || started || navigated || switched || consumed_cancel
     }
@@ -1500,6 +1502,7 @@ impl BaseRuntime {
     pub(super) fn cleanup_choices(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let event = input.event;
         let seat = input.seat;
+        let device = input.pointer_device;
         let tree = &mut *input.tree;
         let surface = input.surface;
         let escape = matches!(event, InputEvent::Cancel { .. })
@@ -1546,7 +1549,7 @@ impl BaseRuntime {
                     && choices.decay_rate > 0.0
                     && let Some(hold) = hold
                     && hold.elapsed < hold.duration
-                    && hold.released_early_by(event, seat, choices.hold_binding)
+                    && hold.released_early_by(event, seat, device, choices.hold_binding)
                 {
                     consumed_cancel = true;
                     decaying.push(id);
@@ -1554,7 +1557,7 @@ impl BaseRuntime {
                 }
                 let explicit = !outside_mount
                     && hold.is_some_and(|hold| {
-                        hold.cancelled_by(tree, event, seat, choices.hold_binding)
+                        hold.cancelled_by(tree, event, seat, device, choices.hold_binding)
                     });
                 consumed_cancel |= explicit;
                 explicit || hold.is_some_and(|hold| !hold.live(tree, control))
@@ -1755,7 +1758,7 @@ impl BaseRuntime {
             return;
         };
         let surface = sequence.surface;
-        let seat = sequence.seat;
+        let seat = tree.pointer_device_seat(sequence.key.device);
         let pointer = sequence.key.pointer;
         if control.part(TRIGGER) != Some(target)
             || choices.loading
@@ -1824,7 +1827,7 @@ impl BaseRuntime {
                     binding_version: choices.press_binding.version,
                     focused,
                     input: HoldInput::Pointer {
-                        id: pointer,
+                        contact: (sequence.key.device, pointer),
                         gesture,
                         candidate,
                         started_ns: sequence.time_ns,
@@ -1910,15 +1913,11 @@ impl BaseRuntime {
         true
     }
 
-    fn start_hold(
-        &mut self,
-        tree: &mut UiTree,
-        surface: NodeId,
-        event: &InputEvent,
-        seat: SeatId,
-        source: ChangeSource,
-        routed: Option<NodeId>,
-    ) -> bool {
+    fn start_hold(&mut self, input: &mut RoutedInput<'_>, source: ChangeSource) -> bool {
+        let tree = &mut *input.tree;
+        let event = input.event;
+        let surface = input.surface;
+        let seat = input.seat;
         let (node, key) = match event {
             InputEvent::PointerDown {
                 id: pointer,
@@ -1926,7 +1925,7 @@ impl BaseRuntime {
                 ..
             }
             | InputEvent::PointerMove { id: pointer, .. } => {
-                let Some((id, _)) = routed.and_then(|node| self.target(tree, node)) else {
+                let Some((id, _)) = input.target.and_then(|node| self.target(tree, node)) else {
                     return false;
                 };
                 let Behavior::Choices(choices) = &self.controls[id].behavior else {
@@ -1934,7 +1933,8 @@ impl BaseRuntime {
                 };
                 let Some(mut hold) = choices.hold.filter(|hold| {
                     hold.seat == seat
-                        && matches!(hold.input, HoldInput::Pointer { id, .. } if id == *pointer)
+                        && matches!(hold.input, HoldInput::Pointer { contact, .. }
+                            if contact == (input.pointer_device, *pointer))
                 }) else {
                     return false;
                 };

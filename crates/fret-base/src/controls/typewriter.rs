@@ -415,7 +415,22 @@ impl Typewriter {
         true
     }
 
-    pub(crate) fn sync_timer(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) {
+    pub(crate) fn sync_timer(runtime: &mut BaseRuntime, tree: &mut UiTree, id: ControlId) {
+        if let Some(control) = runtime.controls.get_mut(id)
+            && let Behavior::Typewriter(tw) = &mut control.behavior
+            && tw.reduced_motion
+            && tw.total_chars > 0
+            && tw.is_complete()
+            && !tw.completed_emitted
+        {
+            tw.completed_emitted = true;
+            let root = control.root;
+            Self::emit_programmatic_complete(runtime, tree, id, root);
+        }
+        Self::sync_deadline(runtime, tree, id);
+    }
+
+    fn sync_deadline(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) {
         let (should_run, pending_reduced_flush) = match runtime.controls.get(id) {
             Some(control) => match &control.behavior {
                 Behavior::Typewriter(tw) => {
@@ -504,7 +519,6 @@ impl Typewriter {
             return;
         };
         let root = control.root;
-        let surface = tree.interaction_root(root);
         let reduced = tree.reduced_motion();
         let (changed, completed_now, still_active) = {
             let Behavior::Typewriter(tw) = &mut runtime.controls[id].behavior else {
@@ -552,34 +566,38 @@ impl Typewriter {
             runtime.timed.remove(&id);
         }
         if completed_now {
-            let _ = runtime.emit_control_action(
-                tree,
-                id,
-                EditOrigin {
-                    target: root,
-                    surface,
-                    seat: SeatId::PRIMARY,
-                    source: ChangeSource::Programmatic,
-                },
-                "complete",
-                None,
-            );
+            Self::emit_programmatic_complete(runtime, tree, id, root);
         }
         if changed || completed_now {
             runtime.project(tree, id);
         }
     }
 
-    /// Triggers initial deadline scheduling once a typewriter has mounted with text.
-    pub(crate) fn ensure_scheduled(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) {
-        Self::sync_timer(runtime, tree, id);
+    fn emit_programmatic_complete(
+        runtime: &BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        root: fret_core::NodeId,
+    ) {
+        let _ = runtime.emit_control_action(
+            tree,
+            id,
+            EditOrigin {
+                target: root,
+                surface: tree.interaction_root(root),
+                seat: SeatId::PRIMARY,
+                source: ChangeSource::Programmatic,
+            },
+            "complete",
+            None,
+        );
     }
 }
 
 impl BaseRuntime {
     /// Arms a mounted `typewriter` control's `OneShotDeadline` schedule immediately after mount/prop update.
     pub fn arm_typewriter(&mut self, tree: &UiTree, id: ControlId) {
-        Typewriter::ensure_scheduled(self, tree, id);
+        Typewriter::sync_deadline(self, tree, id);
     }
 
     /// Returns the number of characters currently revealed by a `typewriter` control.
