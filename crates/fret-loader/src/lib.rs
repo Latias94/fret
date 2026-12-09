@@ -1,6 +1,12 @@
 //! Zero-`unsafe`, zero-panic, zero-ambient-I/O verifier for Fret `.fretb` and `.fretpak` ABI v1 containers.
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 pub mod admission;
 pub mod container;

@@ -177,10 +177,12 @@ pub fn verify_type_table(
 
         match h.kind {
             NominalTypeKind::SecretWrap => {
+                let Some(&inner) = kids.first() else {
+                    return Err(LoadError::InvalidHeaderOrDigest);
+                };
                 if kids.len() != 1 || h.declared_taint != TAINT_OUTER_SECRET {
                     return Err(LoadError::InvalidHeaderOrDigest);
                 }
-                let inner = kids[0];
                 if inner == TY_NULL_LITERAL {
                     return Err(LoadError::InvalidHeaderOrDigest);
                 }
@@ -193,7 +195,9 @@ pub fn verify_type_table(
                     if inner_base >= self_id {
                         return Err(LoadError::InvalidHeaderOrDigest);
                     }
-                    let target = &headers[(inner_base - FIRST_NOMINAL_TYPE_ID) as usize];
+                    let target = headers
+                        .get((inner_base - FIRST_NOMINAL_TYPE_ID) as usize)
+                        .ok_or(LoadError::InvalidHeaderOrDigest)?;
                     // Statically forbids nested Secret<Secret<U>> and Secret<Secret<U>?> (E506)
                     if target.kind == NominalTypeKind::SecretWrap {
                         return Err(LoadError::InvalidHeaderOrDigest);
@@ -218,7 +222,9 @@ pub fn verify_type_table(
                         if c_base >= self_id {
                             return Err(LoadError::InvalidHeaderOrDigest);
                         }
-                        let target = &headers[(c_base - FIRST_NOMINAL_TYPE_ID) as usize];
+                        let target = headers
+                            .get((c_base - FIRST_NOMINAL_TYPE_ID) as usize)
+                            .ok_or(LoadError::InvalidHeaderOrDigest)?;
                         if target.declared_taint != TAINT_PUBLIC {
                             any_secret = true;
                         }
@@ -234,10 +240,12 @@ pub fn verify_type_table(
                 }
             }
             NominalTypeKind::List => {
+                let Some(&elem) = kids.first() else {
+                    return Err(LoadError::InvalidHeaderOrDigest);
+                };
                 if kids.len() != 1 || h.declared_taint > TAINT_CONTAINS_SECRET {
                     return Err(LoadError::InvalidHeaderOrDigest);
                 }
-                let elem = kids[0];
                 if elem == TY_NULL_LITERAL {
                     return Err(LoadError::InvalidHeaderOrDigest);
                 }
@@ -252,7 +260,10 @@ pub fn verify_type_table(
                     if idx >= total_nominal || elem_base == self_id {
                         return Err(LoadError::InvalidHeaderOrDigest);
                     }
-                    let t = headers[idx].declared_taint;
+                    let t = headers
+                        .get(idx)
+                        .ok_or(LoadError::InvalidHeaderOrDigest)?
+                        .declared_taint;
                     if t > TAINT_OUTER_SECRET {
                         return Err(LoadError::InvalidHeaderOrDigest);
                     }

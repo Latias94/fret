@@ -209,7 +209,10 @@ impl GradientTemplateDesc {
                 .ok_or(LoadError::InvalidHeaderOrDigest)?;
             if i < used {
                 // Gradient stops forbid nested gradients (allow_gradient = false) and dynamic inks.
-                stops_ink[i] = verify_and_relocate_rom_ink(
+                let ink_slot = stops_ink
+                    .get_mut(i)
+                    .ok_or(LoadError::InvalidHeaderOrDigest)?;
+                *ink_slot = verify_and_relocate_rom_ink(
                     InkSlotId(raw_ink),
                     false,
                     local_rgba_len,
@@ -222,7 +225,10 @@ impl GradientTemplateDesc {
                     return Err(LoadError::ModPolicyOrBoundsViolation);
                 }
                 prev_pos = pos;
-                stops_pos[i] = pos;
+                let pos_slot = stops_pos
+                    .get_mut(i)
+                    .ok_or(LoadError::InvalidHeaderOrDigest)?;
+                *pos_slot = pos;
             } else if raw_ink != 0 || raw_pos_bits != 0 {
                 return Err(LoadError::InvalidHeaderOrDigest);
             }

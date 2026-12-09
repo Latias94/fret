@@ -82,12 +82,15 @@ struct BranchFrame {
 
 #[inline]
 fn bit_is_set(mask: &[u64; 4], idx: usize) -> bool {
-    (mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+    mask.get(idx >> 6)
+        .is_some_and(|word| (*word & (1u64 << (idx & 63))) != 0)
 }
 
 #[inline]
 fn bit_set(mask: &mut [u64; 4], idx: usize) {
-    mask[idx >> 6] |= 1u64 << (idx & 63);
+    if let Some(word) = mask.get_mut(idx >> 6) {
+        *word |= 1u64 << (idx & 63);
+    }
 }
 
 /// Verifies the zero-orphan `0x0D FlatExprDag` header and directory and returns `(dag_count, ops_byte_offset)`.
@@ -207,9 +210,13 @@ pub fn verify_single_flat_expr_dag(
     let mut branch_sp: usize = 0;
 
     for idx in 0..count {
-        if branch_sp > 0 && idx == branch_stack[branch_sp - 1].then_end + 1 {
-            branch_stack[branch_sp - 1].then_result_live = live_mask;
-            live_mask = branch_stack[branch_sp - 1].saved_live;
+        if let Some(top) = branch_sp
+            .checked_sub(1)
+            .and_then(|top_idx| branch_stack.get_mut(top_idx))
+            && idx == top.then_end.saturating_add(1)
+        {
+            top.then_result_live = live_mask;
+            live_mask = top.saved_live;
         }
 
         let base = idx * 8;
@@ -260,12 +267,19 @@ pub fn verify_single_flat_expr_dag(
         let out_coarse_ty = (flags >> 3) & 0x0F;
         let out_nullable = (flags & 0x80) != 0;
 
-        let at_merge = branch_sp > 0 && idx == branch_stack[branch_sp - 1].merge_idx;
+        let at_merge = branch_sp
+            .checked_sub(1)
+            .and_then(|top_idx| branch_stack.get(top_idx))
+            .is_some_and(|frame| idx == frame.merge_idx);
         if at_merge != (opcode == OP_PHI_MERGE) {
             return Err(LoadError::InvalidExprDagTopology);
         }
         if opcode == OP_PHI_MERGE {
-            let frame = branch_stack[branch_sp - 1];
+            let frame = branch_sp
+                .checked_sub(1)
+                .and_then(|top_idx| branch_stack.get(top_idx))
+                .copied()
+                .ok_or(LoadError::InvalidExprDagTopology)?;
             if !a_is_reg || !b_is_reg || c_is_reg || arg_c != frame.branch_idx {
                 return Err(LoadError::InvalidExprDagTopology);
             }
@@ -277,8 +291,14 @@ pub fn verify_single_flat_expr_dag(
             {
                 return Err(LoadError::InvalidExprDagTopology);
             }
-            let merged_ty = merge_branch_types(reg_type_id[ta], reg_type_id[tb])
+            let ty_ta = *reg_type_id
+                .get(ta)
                 .ok_or(LoadError::InvalidExprDagTopology)?;
+            let ty_tb = *reg_type_id
+                .get(tb)
+                .ok_or(LoadError::InvalidExprDagTopology)?;
+            let merged_ty =
+                merge_branch_types(ty_ta, ty_tb).ok_or(LoadError::InvalidExprDagTopology)?;
             taint_of_type_id(merged_ty, &nominal_inherent_taint_of)
                 .ok_or(LoadError::InvalidExprDagTopology)?;
             if coarse_ty_of(merged_ty) != Some(out_coarse_ty)
@@ -288,7 +308,9 @@ pub fn verify_single_flat_expr_dag(
             }
             branch_sp -= 1;
             live_mask = frame.saved_live;
-            reg_type_id[idx] = merged_ty;
+            *reg_type_id
+                .get_mut(idx)
+                .ok_or(LoadError::InvalidExprDagTopology)? = merged_ty;
             bit_set(&mut live_mask, idx);
             continue;
         }
@@ -301,7 +323,9 @@ pub fn verify_single_flat_expr_dag(
             if u >= idx || !bit_is_set(&live_mask, u) {
                 return Err(LoadError::InvalidExprDagTopology);
             }
-            let ty = reg_type_id[u];
+            let ty = *reg_type_id
+                .get(u)
+                .ok_or(LoadError::InvalidExprDagTopology)?;
             let taint = taint_of_type_id(ty, &nominal_inherent_taint_of)
                 .ok_or(LoadError::InvalidExprDagTopology)?;
             Ok((Some(ty), taint))
@@ -334,8 +358,10 @@ pub fn verify_single_flat_expr_dag(
             if merge_idx >= count {
                 return Err(LoadError::InvalidExprDagTopology);
             }
-            if branch_sp > 0 {
-                let parent = branch_stack[branch_sp - 1];
+            if let Some(&parent) = branch_sp
+                .checked_sub(1)
+                .and_then(|top_idx| branch_stack.get(top_idx))
+            {
                 let parent_limit = if idx <= parent.then_end {
                     parent.then_end
                 } else {
@@ -345,7 +371,10 @@ pub fn verify_single_flat_expr_dag(
                     return Err(LoadError::InvalidExprDagTopology);
                 }
             }
-            branch_stack[branch_sp] = BranchFrame {
+            let slot = branch_stack
+                .get_mut(branch_sp)
+                .ok_or(LoadError::InvalidExprDagTopology)?;
+            *slot = BranchFrame {
                 branch_idx: idx as u16,
                 then_end,
                 merge_idx,
@@ -1041,15 +1070,23 @@ pub fn verify_single_flat_expr_dag(
         {
             return Err(LoadError::InvalidExprDagTopology);
         }
-        reg_type_id[idx] = computed_ty_id;
+        *reg_type_id
+            .get_mut(idx)
+            .ok_or(LoadError::InvalidExprDagTopology)? = computed_ty_id;
         bit_set(&mut live_mask, idx);
     }
 
-    let final_taint = taint_of_type_id(reg_type_id[count - 1], &nominal_inherent_taint_of)
+    let last_idx = count
+        .checked_sub(1)
+        .ok_or(LoadError::InvalidExprDagTopology)?;
+    let last_ty = *reg_type_id
+        .get(last_idx)
+        .ok_or(LoadError::InvalidExprDagTopology)?;
+    let final_taint = taint_of_type_id(last_ty, &nominal_inherent_taint_of)
         .ok_or(LoadError::InvalidExprDagTopology)?;
     if branch_sp != 0
-        || !bit_is_set(&live_mask, count - 1)
-        || reg_type_id[count - 1] != expected_result_ty_id
+        || !bit_is_set(&live_mask, last_idx)
+        || last_ty != expected_result_ty_id
         || final_taint != expected_result_taint
     {
         return Err(LoadError::InvalidExprDagTopology);
