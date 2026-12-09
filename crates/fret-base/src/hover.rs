@@ -1,0 +1,116 @@
+use fret_core::{NodeId, OccupantId, PointerId, SeatStamp, UiTree, input::InputDeviceId};
+use smallvec::SmallVec;
+
+type PointerContact = (InputDeviceId, PointerId);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HoverEntry<T> {
+    pub(crate) contact: PointerContact,
+    pub(crate) surface: OccupantId,
+    pub(crate) seat: SeatStamp,
+    pub(crate) metadata: T,
+}
+
+impl<T> HoverEntry<T> {
+    pub(crate) fn is_eligible_in(&self, tree: &UiTree) -> bool {
+        let (device, pointer) = self.contact;
+        self.surface.is_live_in(tree)
+            && tree.window_has_focus(self.surface.node)
+            && tree.pointer_device_seat(device) == self.seat.seat
+            && tree.is_seat_stamp_live(self.seat)
+            && tree.pointer_hover_eligible_for_device(device, pointer)
+    }
+
+    pub(crate) fn live_position(&self, tree: &UiTree) -> Option<[f32; 2]> {
+        let (device, pointer) = self.contact;
+        self.is_eligible_in(tree)
+            .then(|| tree.pointer_position_in_for_device(self.surface.node, device, pointer))?
+    }
+}
+
+/// Tracks one sample per physical contact, with inline space for two concurrent pointers.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct HoverTracker<T = ()> {
+    entries: SmallVec<[HoverEntry<T>; 2]>,
+}
+
+impl<T> HoverTracker<T> {
+    pub(crate) fn insert(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+        contact: PointerContact,
+        metadata: T,
+    ) -> bool {
+        let Some(surface) = tree.occupant_id(surface) else {
+            return self.remove(contact);
+        };
+        let entry = HoverEntry {
+            surface,
+            contact,
+            seat: tree.seat_stamp(tree.pointer_device_seat(contact.0)),
+            metadata,
+        };
+        if entry.live_position(tree).is_none() {
+            return self.remove(contact);
+        }
+        if let Some(previous) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.contact == contact)
+        {
+            let changed = previous.surface != entry.surface || previous.seat != entry.seat;
+            *previous = entry;
+            changed
+        } else {
+            self.entries.push(entry);
+            true
+        }
+    }
+
+    pub(crate) fn remove(&mut self, contact: PointerContact) -> bool {
+        self.retain(|entry| entry.contact != contact)
+    }
+
+    pub(crate) fn clear_surface(&mut self, surface: NodeId) -> bool {
+        self.retain(|entry| entry.surface.node != surface)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn retain_live(
+        &mut self,
+        tree: &UiTree,
+        mut accepts: impl FnMut(&HoverEntry<T>, [f32; 2]) -> bool,
+    ) -> bool {
+        self.retain(|entry| {
+            entry
+                .live_position(tree)
+                .is_some_and(|point| accepts(entry, point))
+        })
+    }
+
+    fn retain(&mut self, mut accepts: impl FnMut(&HoverEntry<T>) -> bool) -> bool {
+        let previous = self.entries.len();
+        self.entries.retain(|entry| accepts(entry));
+        self.entries.len() != previous
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn is_hovered(&self) -> bool {
+        !self.is_empty()
+    }
+
+    pub(crate) fn contains(&self, contact: PointerContact) -> bool {
+        self.iter().any(|entry| entry.contact == contact)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &HoverEntry<T>> {
+        self.entries.iter()
+    }
+}

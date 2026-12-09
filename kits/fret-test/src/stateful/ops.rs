@@ -74,6 +74,8 @@ pub enum UiOp {
     Tabs(u8),
     HoldButton(u8),
     VirtualAccessKit(u8),
+    Palette(u8),
+    TreeRowDrag(u8),
 }
 
 impl<'a> Arbitrary<'a> for UiOp {
@@ -88,6 +90,8 @@ impl<'a> Arbitrary<'a> for UiOp {
             0xf9 => return Ok(Tabs(byte(input)?)),
             0xfa => return Ok(HoldButton(byte(input)?)),
             0xfb => return Ok(VirtualAccessKit(byte(input)?)),
+            0xfc => return Ok(Palette(byte(input)?)),
+            0xfd => return Ok(TreeRowDrag(byte(input)?)),
             _ => {}
         }
         Ok(match opcode % OP_COUNT {

@@ -17,7 +17,8 @@ use super::{
     fixture::{self, FIXTURE, node, spawn_drag_handle},
     number::NumberEditor,
     overlay::Overlay,
-    virtual_a11y,
+    palette::Palette,
+    tree_drag, virtual_a11y,
 };
 use crate::{
     FretTester,
@@ -94,6 +95,7 @@ struct Oracle {
     list: VariableList,
     outline: VirtualTree,
     overlay: Option<Overlay>,
+    palette: Option<Palette>,
     drag_handle: NodeId,
     high_contrast: bool,
     rtl: bool,
@@ -115,6 +117,7 @@ impl Oracle {
             list,
             outline,
             overlay: None,
+            palette: None,
             drag_handle,
             high_contrast: false,
             rtl: false,
@@ -296,6 +299,11 @@ impl Oracle {
             Tabs(mode) => controls::tabs(mode, frames, &mut self.observed),
             HoldButton(mode) => controls::hold_button(mode, frames, &mut self.observed),
             VirtualAccessKit(mode) => virtual_a11y::replay(mode, frames, &mut self.observed),
+            Palette(mode) => self
+                .palette
+                .get_or_insert_with(super::palette::Palette::new)
+                .step(mode, frames, &mut self.observed),
+            TreeRowDrag(mode) => tree_drag::replay(mode, frames, &mut self.observed),
             WriteCaption(value) => {
                 let path = self.ui.store.path("caption");
                 let caption = [

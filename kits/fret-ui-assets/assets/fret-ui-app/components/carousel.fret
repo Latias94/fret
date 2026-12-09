@@ -94,11 +94,9 @@ export template Carousel {
                     class: "app-button-text app-button-variant-outline app-button-size-sm"
                 }
             }
-            text(f"{current_page:.0} / {page_count:.0}") {
+            text(f"{current_page:.0} / {page_count:.0}") @part(status) {
                 key: "pagination_page"
                 class: "app-carousel-reading"
-                role: "status"
-                aria-live: "polite"
             }
             button @part(next) {
                 class: "app-button app-button-variant-outline app-button-size-sm"

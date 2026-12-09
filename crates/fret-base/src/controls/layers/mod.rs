@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use fret_core::{
     ChangeReason, ChangeSource, EventKind, InputEvent, NodeId, OccupantId, PointerButton,
-    PointerId, PseudoState as P, SeatId, UiTree,
+    PointerId, PseudoState as P, SeatId, SeatStamp, UiTree,
     behaviors::{Interaction, LayerKind, Placement, PlacementAlign, PlacementSide, SpringState},
     semantics::{SemanticsFlags as Flags, SemanticsRole as Role},
 };
@@ -272,6 +272,7 @@ pub(crate) struct Layers {
     spring_target: Option<NodeId>,
     retired: bool,
     opening: Option<LayerOpening>,
+    opening_seat: Option<SeatStamp>,
     has_exit: bool,
     pending_close: Option<PendingClose>,
     exit_handlers: SmallVec<[(NodeId, u64); 2]>,
@@ -315,6 +316,7 @@ impl Layers {
             spring_target: None,
             retired: false,
             opening: None,
+            opening_seat: None,
             has_exit: false,
             pending_close: None,
             exit_handlers: SmallVec::new(),
@@ -350,7 +352,7 @@ impl Layers {
     }
 
     pub fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
-        self.placement.side = match prop("side").as_str() {
+        let side = match prop("side").as_str() {
             Some("top") => PlacementSide::Above,
             Some("left") => PlacementSide::Left,
             Some("right") => PlacementSide::Right,
@@ -358,6 +360,10 @@ impl Layers {
             _ if self.kind == ControlKind::Sheet => PlacementSide::Right,
             _ => PlacementSide::Below,
         };
+        if self.placement.side != side {
+            self.recovery = None;
+        }
+        self.placement.side = side;
         self.placement.align = match prop("align").as_str() {
             Some("center") => PlacementAlign::Center,
             Some("end") => PlacementAlign::End,
@@ -430,7 +436,8 @@ impl BaseRuntime {
             .swipe
             .is_some_and(|swipe| !swipe.has_capture(tree) && !swipe.scroll_capture(tree))
         {
-            let previous = layers.swipe.take();
+            let previous = layers.swipe;
+            cancel_swipe(tree, &mut layers.swipe);
             layers.recover_swipe(tree, previous);
         }
         if let Some(spring) = &mut layers.recovery {
@@ -447,16 +454,7 @@ impl BaseRuntime {
             let hover = &mut layers.hover;
             hover.sample(now);
             if let (Some(trigger), Some(content)) = (trigger, content) {
-                if !tree.window_has_focus(surface)
-                    || hover
-                        .pointer
-                        .is_some_and(|pointer| !tree.pointer_hover_eligible(pointer.contact.1))
-                    || !tree.can_interact_in(surface, trigger, Interaction::Pointer)
-                {
-                    hover.pointer = None;
-                    hover.follow_point = None;
-                }
-                hover.reconcile_pointer(tree, surface, trigger, content, !layers.interactive);
+                hover.reconcile_pointers(tree, surface, trigger, content, !layers.interactive);
                 hover.focus = hover_focus(
                     tree,
                     surface,

@@ -2627,7 +2627,7 @@ impl DataStore {
         expr: &Expr,
         staged: &StagedWrites,
         host_writes: &FxHashSet<PathId>,
-        max_bytes: usize,
+        (max_bytes, metrics): (usize, NodeMetrics),
         event_input: (MountToken, &UiTree, SeatId, NodeId),
     ) -> Result<UiValue, StagedEvalError> {
         let mut overlay = staged.0.clone();
@@ -2690,8 +2690,12 @@ impl DataStore {
                         .any(|dep| overlay.contains_key(&dep))
             }) {
                 let limit = max_bytes.min(computed.max_string_bytes);
-                let value =
-                    state.eval_overlay(&computed.expr, &overlay, &mut self.scratch, limit)?;
+                let value = state.eval_overlay(
+                    &computed.expr,
+                    &overlay,
+                    &mut self.scratch,
+                    (limit, NodeMetrics::default()),
+                )?;
                 if !value_is_finite(&value) {
                     return Err(StagedEvalError::NonFinite);
                 }
@@ -2705,7 +2709,7 @@ impl DataStore {
                 overlay.insert(path, value);
             }
         }
-        state.eval_overlay(expr, &overlay, &mut self.scratch, max_bytes)
+        state.eval_overlay(expr, &overlay, &mut self.scratch, (max_bytes, metrics))
     }
 
     /// Prepares an entire write through projections before any live value changes.
@@ -2736,26 +2740,51 @@ impl DataStore {
     pub(crate) fn changes_request_readback(
         &mut self,
         staged: &StagedWrites,
-        path: PathId,
+        node: NodeId,
+        property: &str,
         scope: (MountToken, &UiTree, SeatId, NodeId),
     ) -> bool {
-        if self.public_value(path).is_none() || staged.0.is_empty() {
+        if staged.0.is_empty() {
             return false;
         }
-        if staged.0.contains_key(&path) {
-            return true;
+        let (mount, tree, _, _) = scope;
+        let Some(subscriptions) = self.trees.get(&tree.id()) else {
+            return false;
+        };
+        let Some(links) = subscriptions.nodes.get(node) else {
+            return false;
+        };
+        let Some(binding) = links.bindings.iter().find_map(|&id| {
+            let binding = &subscriptions.subs.bindings[id];
+            (binding.owner == mount && binding.effect.is_none() && binding.prop == property)
+                .then_some(&binding.expr)
+        }) else {
+            return false;
+        };
+        if binding
+            .dependencies()
+            .any(|path| self.state.is_redacted(path))
+        {
+            return false;
         }
-        let readback = Expr::Direct(path);
+        let limit = links.max_string_bytes.unwrap_or(usize::MAX);
+        let (direct, compiled);
+        let readback = match binding {
+            BindingExpr::Direct(path) => {
+                direct = Expr::Direct(*path);
+                &direct
+            }
+            BindingExpr::Expr(expr) => {
+                compiled = Arc::clone(expr);
+                &compiled
+            }
+        };
         let hosts = FxHashSet::default();
-        let before = self.evaluate_staged(
-            &readback,
-            &StagedWrites::default(),
-            &hosts,
-            usize::MAX,
-            scope,
-        );
-        let after = self.evaluate_staged(&readback, staged, &hosts, usize::MAX, scope);
-        matches!((before, after), (Ok(before), Ok(after)) if before != after)
+        let inputs = (limit, self.layout_sample(tree.id(), node));
+        let before =
+            self.evaluate_staged(readback, &StagedWrites::default(), &hosts, inputs, scope);
+        let after = self.evaluate_staged(readback, staged, &hosts, inputs, scope);
+        matches!((before, after), (Ok(before), Ok(after)) if !values_equal(&before, &after))
     }
 
     fn stage_value(
@@ -2807,17 +2836,24 @@ impl DataStore {
     }
 
     pub(crate) fn publish_staged_writes(&mut self, staged: StagedWrites) -> bool {
-        let mut changed = false;
-        for (path, value) in staged.0 {
-            let index = self
-                .state
-                .interner
-                .index(path)
-                .expect("validated event path");
-            let cause = self.source_write_attribution(path, None);
-            changed |= self.publish_source(path, index, value, cause);
-        }
-        changed
+        self.publish_staged_write_revisions(staged).is_some()
+    }
+
+    pub(crate) fn publish_staged_write_revisions(&mut self, staged: StagedWrites) -> Option<u64> {
+        staged
+            .0
+            .into_iter()
+            .filter_map(|(path, value)| {
+                let index = self
+                    .state
+                    .interner
+                    .index(path)
+                    .expect("validated event path");
+                let cause = self.source_write_attribution(path, None);
+                self.publish_source(path, index, value, cause)
+                    .then(|| self.state.paths[index].revision)
+            })
+            .max()
     }
 
     /// Projects a field of a uniquely keyed list row into an interned path. `index` describes
@@ -5659,14 +5695,14 @@ impl StoreState {
         expr: &Expr,
         overlay: &FxHashMap<PathId, UiValue>,
         scratch: &mut EvalScratch,
-        max_bytes: usize,
+        (max_bytes, metrics): (usize, NodeMetrics),
     ) -> Result<UiValue, StagedEvalError> {
-        expr.evaluate_limited(
+        expr.evaluate_with_metrics(
             self.value_slots().with_staged(overlay),
             self.localizer.as_deref(),
             scratch,
             None,
-            max_bytes,
+            (max_bytes, metrics),
         )
         .map_err(|error| match error {
             EvalError::StringLimit => StagedEvalError::StringLimit(max_bytes),

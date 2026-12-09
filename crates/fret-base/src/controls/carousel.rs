@@ -1,13 +1,10 @@
-use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use std::time::Duration;
 
 use fret_core::{
     ChangeReason, ChangeSource, FocusMode, InputEvent, KeyCode, NavDirection, NodeId, OccupantId,
     PointerButton, PseudoState as P, SeatId, UiTree, WakeReason,
     behaviors::Interaction,
-    input::{GestureId, PointerCapture, PointerLockCursor},
+    input::{ArenaCandidateId, CandidateState, DragAxis, arena::AxisDragOptions},
     semantics::{AriaCurrent, LiveRegion, Orientation, SemanticsRole as Role},
 };
 use fret_data::{
@@ -19,21 +16,23 @@ use crate::{
     BaseRuntime, ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec,
     ControlPortSpec, ControlProjector, ControlSpec, ControlState, EditKey, EditOrigin,
     PartCardinality as Count, PartId, PortKind,
-    controls::Behavior,
+    controls::{Behavior, pointer_lease::PointerLease},
     projector::{Projection, activatable, activation},
     registry::{project, schema_parts, value_ports},
-    runtime::{PointerContact, RoutedInput, duration_prop, orientation, roving_keys, rtl, within},
+    runtime::{RoutedInput, duration_prop, orientation, roving_keys, rtl, within},
 };
 
 const SLIDE: PartId = PartId("slide");
 const PREVIOUS: PartId = PartId("previous");
 const NEXT: PartId = PartId("next");
 const DOT: PartId = PartId("dot");
-const PARTS: [ControlPartSpec; 4] = [
+const STATUS: PartId = PartId("status");
+const PARTS: [ControlPartSpec; 5] = [
     ControlPartSpec::new(SLIDE.0, Count::ZeroOrMore),
     ControlPartSpec::new(PREVIOUS.0, Count::ZeroOrOne),
     ControlPartSpec::new(NEXT.0, Count::ZeroOrOne),
     ControlPartSpec::new(DOT.0, Count::ZeroOrMore),
+    ControlPartSpec::new(STATUS.0, Count::ZeroOrOne),
 ];
 const PAGE: ControlPortSpec = ControlPortSpec {
     name: "page",
@@ -57,6 +56,7 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
         PropSpec::new("slides-per-page", PropType::Scalar),
         PropSpec::new("autoplay", PropType::Scalar),
         PropSpec::new("swipe-threshold", PropType::Scalar),
+        PropSpec::new("swipe", PropType::Bool),
     ],
     projections: &[
         project(None, Role::Group, P::empty(), ROOT_ATTRS),
@@ -64,6 +64,7 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
         project(Some(PREVIOUS), Role::Button, P::DISABLED, BUTTON_ATTRS),
         project(Some(NEXT), Role::Button, P::DISABLED, BUTTON_ATTRS),
         project(Some(DOT), Role::Button, P::DISABLED, BUTTON_ATTRS),
+        project(Some(STATUS), Role::Status, P::empty(), &[]),
     ],
     visual_outputs: ROOT_ATTRS,
     ..ControlSpec::leaf("carousel", ControlKind::Carousel)
@@ -79,38 +80,35 @@ enum Move {
 
 #[derive(Clone, Copy, Debug)]
 struct Swipe {
-    contact: PointerContact,
-    surface: NodeId,
-    seat: SeatId,
-    gesture: GestureId,
+    lease: PointerLease,
+    candidate: ArenaCandidateId,
     pressed: OccupantId,
+    slide: OccupantId,
+    page: usize,
+    orientation: Orientation,
     origin: [f32; 2],
-    claim: Option<fret_core::TransactionId>,
 }
 
 impl Swipe {
-    fn is_live(self, tree: &UiTree, root: NodeId) -> bool {
-        self.pressed.is_live_in(tree)
-            && tree.interaction_root(root) == self.surface
-            && tree.pointer_device_seat(self.contact.0) == self.seat
-            && tree.window_has_focus(self.surface)
-            && tree.can_interact_for_seat(self.surface, self.seat, root, Interaction::Edit)
+    fn has_capture(self, tree: &UiTree) -> bool {
+        let owner = if self.lease.capture_token.is_some() {
+            self.lease.owner
+        } else {
+            self.pressed
+        };
+        self.lease.has_capture_at(tree, owner)
+            && matches!(
+                self.lease.candidate_state(tree, self.candidate),
+                Some(CandidateState::Pending | CandidateState::Claimed)
+            )
     }
 
-    fn has_capture(self, tree: &UiTree, root: NodeId) -> bool {
-        let (device, pointer) = self.contact;
-        tree.pointer_capture_for_device(device, pointer)
-            .is_some_and(|capture| capture.target == self.claim.map_or(self.pressed.node, |_| root))
-            && if let Some(claim) = self.claim {
-                tree.controller_capture_token_for_device(device, pointer) == Some(claim)
-            } else {
-                tree.pointer_gesture_for_device(
-                    self.surface,
-                    device,
-                    pointer,
-                    PointerButton::Primary,
-                ) == Some(self.gesture)
-            }
+    fn retire(self, tree: &mut UiTree) {
+        if self.lease.capture_token.is_some() {
+            self.lease.release(tree);
+        } else {
+            self.lease.cancel_candidate(tree, self.candidate);
+        }
     }
 }
 
@@ -122,8 +120,16 @@ pub(crate) struct Carousel {
     autoplay: Duration,
     threshold: f32,
     deadline: Option<Duration>,
+    swipe_enabled: bool,
     swipe: Option<Swipe>,
-    last_page: AtomicUsize,
+    last_page: Option<PageTransition>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageTransition {
+    accepted: usize,
+    visible: usize,
+    manual: bool,
 }
 
 impl Default for Carousel {
@@ -135,13 +141,18 @@ impl Default for Carousel {
             autoplay: Duration::ZERO,
             threshold: 36.0,
             deadline: None,
+            swipe_enabled: true,
             swipe: None,
-            last_page: AtomicUsize::new(usize::MAX),
+            last_page: None,
         }
     }
 }
 
 impl Carousel {
+    fn live_status(&self) -> bool {
+        self.autoplay.is_zero() && self.last_page.is_none_or(|page| page.manual)
+    }
+
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         self.orientation = orientation(&prop("orientation"), Orientation::Horizontal);
         self.per_page = positive(&prop("slides-per-page"));
@@ -154,6 +165,7 @@ impl Carousel {
             self.deadline = None;
             self.autoplay = autoplay;
         }
+        self.swipe_enabled = prop("swipe").as_bool().unwrap_or(true);
         self.threshold = prop("swipe-threshold")
             .as_f64()
             .filter(|value| value.is_finite() && *value > 0.0)
@@ -319,6 +331,16 @@ impl Carousel {
                     projection.active = current;
                     projection.semantics.actions = activatable(enabled && !current);
                 }
+                STATUS if self.live_status() => {
+                    projection.semantics.live = Some(LiveRegion::Polite)
+                }
+                STATUS => {
+                    // A text role also avoids the implicit live region of an ARIA status.
+                    const SILENT_STATUS: crate::ProjectionSpec =
+                        project(Some(STATUS), Role::Text, P::empty(), &[]);
+                    projector.project_rules(tree, node, &[SILENT_STATUS], Some(STATUS), projection);
+                    continue;
+                }
                 _ => continue,
             }
             projector.project(tree, &SPEC, node, Some(part), projection);
@@ -338,14 +360,6 @@ impl Carousel {
             for seat in disabled_nav_seats {
                 let _ = tree.set_focus_for_seat(surface, seat, target);
             }
-        }
-        let old_page = self.last_page.swap(page, Ordering::Relaxed);
-        if old_page != usize::MAX && old_page != page && page > 0 && !rotating {
-            tree.announce(
-                tree.interaction_root(control.root),
-                format!("Page {page} of {pages}"),
-                LiveRegion::Polite,
-            );
         }
     }
 
@@ -433,217 +447,315 @@ impl Carousel {
         id: ControlId,
         input: &mut RoutedInput<'_>,
     ) -> bool {
-        let control = &mut runtime.controls[id];
+        let control = &runtime.controls[id];
         let root = control.root;
-        let viewport = input.target.and_then(|target| {
-            control
-                .parts
-                .iter()
-                .find(|part| part.owner.part == SLIDE && within(input.tree, target, part.node))
-                .map(|part| part.node)
-        });
-        let writable = control.writable();
-        let Behavior::Carousel(carousel) = &mut control.behavior else {
+        let Behavior::Carousel(carousel) = &control.behavior else {
             return false;
         };
-        let horizontal = carousel.orientation == Orientation::Horizontal;
-        let mut consumed = false;
-        let movement = if let Some(key) = input.key()
-            && writable
-            && input
-                .tree
-                .can_interact_for_seat(input.surface, input.seat, root, Interaction::Edit)
-            && input.tree.input_control_key().is_some()
-            && !input.composing
-            && !input.cleanup_only
-        {
-            carousel
-                .key(input.tree, root, key)
-                .map(|movement| (movement, ChangeReason::StepKey))
-        } else if writable {
-            let (swipe, handled) = carousel.route_swipe(input, root, viewport, horizontal);
-            consumed |= handled;
-            swipe.map(|distance| {
-                let next = (distance < 0.0) ^ (horizontal && rtl(input.tree, root));
-                (
-                    if next { Move::Next } else { Move::Previous },
-                    ChangeReason::Drag,
-                )
+        let key_move = input
+            .key()
+            .filter(|_| {
+                control.writable()
+                    && input.tree.can_interact_for_seat(
+                        input.surface,
+                        input.seat,
+                        root,
+                        Interaction::Edit,
+                    )
+                    && input.tree.input_control_key().is_some()
+                    && !input.composing
+                    && !input.cleanup_only
             })
-        } else {
-            carousel.cancel_swipe(input.tree, root);
-            None
-        };
-        if carousel.swipe.is_some() {
-            runtime.autoplay_carousels.insert(id);
-        }
-        if let Some((movement, reason)) = movement {
-            let origin = EditOrigin {
-                target: root,
-                surface: input.surface,
-                seat: input.seat,
-                source: input.source(),
+            .and_then(|key| carousel.key(input.tree, root, key));
+        let (movement, reason, consumed) = if let Some(movement) = key_move {
+            (Some(movement), ChangeReason::StepKey, false)
+        } else if let Some(swipe) = carousel.swipe {
+            let live = carousel.swipe_is_current(input.tree, control, swipe);
+            let Behavior::Carousel(carousel) = &mut runtime.controls[id].behavior else {
+                return false;
             };
+            let (movement, consumed) = carousel.route_swipe(input, swipe, live);
+            (movement, ChangeReason::Drag, consumed)
+        } else {
+            if let Some(swipe) = Self::begin_swipe(runtime, input, id)
+                && let Behavior::Carousel(carousel) = &mut runtime.controls[id].behavior
+            {
+                carousel.swipe = Some(swipe);
+                runtime.autoplay_carousels.insert(id);
+            }
+            return false;
+        };
+        if let Some(movement) = movement {
             Self::commit(
                 runtime,
                 input.tree,
                 input.store,
                 id,
-                origin,
+                EditOrigin {
+                    target: root,
+                    surface: input.surface,
+                    seat: input.seat,
+                    source: input.source(),
+                },
                 movement,
                 reason,
             );
-            consumed = true;
+            return true;
         }
         consumed
+    }
+
+    fn begin_swipe(
+        runtime: &BaseRuntime,
+        input: &mut RoutedInput<'_>,
+        id: ControlId,
+    ) -> Option<Swipe> {
+        let InputEvent::PointerDown {
+            point,
+            button: PointerButton::Primary,
+            ..
+        } = *input.event
+        else {
+            return None;
+        };
+        let control = &runtime.controls[id];
+        let Behavior::Carousel(carousel) = &control.behavior else {
+            return None;
+        };
+        if !carousel.swipe_enabled
+            || !control.writable()
+            || control.waiting_for_receipt()
+            || input.cleanup_only
+            || !input.physical_pointer
+            || !point.into_iter().all(f32::is_finite)
+        {
+            return None;
+        }
+        let target = input.target?;
+        let tree = &*input.tree;
+        let root = control.root;
+        let page = carousel.page(control);
+        let slide = control
+            .parts
+            .iter()
+            .filter(|part| part.owner.part == SLIDE)
+            .enumerate()
+            .find(|(index, part)| {
+                index / carousel.per_page + 1 == page && within(tree, target, part.node)
+            })?
+            .1
+            .node;
+        if tree.swipe_press_reserved(target, root)
+            || !tree.can_interact_for_seat(input.surface, input.seat, target, Interaction::Pointer)
+        {
+            return None;
+        }
+        let lease = PointerLease::new(input.tree, input.pointer_route(), root)?;
+        let pressed = tree.occupant_id(target)?;
+        let slide = tree.occupant_id(slide)?;
+        if !lease.has_capture_at(tree, pressed) {
+            return None;
+        }
+        let next = carousel.destination(control, Move::Next).is_some();
+        let previous = carousel.destination(control, Move::Previous).is_some();
+        if !next && !previous {
+            return None;
+        }
+        let horizontal = carousel.orientation == Orientation::Horizontal;
+        let (negative, positive) = if horizontal && rtl(tree, root) {
+            (previous, next)
+        } else {
+            (next, previous)
+        };
+        let candidate = lease.register_axis_drag(
+            runtime,
+            input.tree,
+            id,
+            if horizontal {
+                DragAxis::Horizontal
+            } else {
+                DragAxis::Vertical
+            },
+            AxisDragOptions {
+                negative,
+                positive,
+                claim_on_release: false,
+                scroll_handoff: false,
+            },
+        )?;
+        Some(Swipe {
+            lease,
+            candidate,
+            pressed,
+            slide,
+            page,
+            orientation: carousel.orientation,
+            origin: point,
+        })
+    }
+
+    fn swipe_is_current(&self, tree: &UiTree, control: &ControlState, swipe: Swipe) -> bool {
+        self.swipe_enabled
+            && control.writable()
+            && !control.waiting_for_receipt()
+            && self.orientation == swipe.orientation
+            && self.page(control) == swipe.page
+            && swipe.lease.is_live(tree)
+            && swipe.pressed.is_live_in(tree)
+            && swipe.slide.is_live_in(tree)
+            && within(tree, swipe.pressed.node, swipe.slide.node)
+            && tree.can_interact_for_seat(
+                swipe.lease.surface,
+                swipe.lease.seat(),
+                swipe.pressed.node,
+                Interaction::Pointer,
+            )
+            && control
+                .parts
+                .iter()
+                .filter(|part| part.owner.part == SLIDE)
+                .position(|part| part.node == swipe.slide.node)
+                .is_some_and(|index| index / self.per_page + 1 == swipe.page)
     }
 
     fn route_swipe(
         &mut self,
         input: &mut RoutedInput<'_>,
-        root: NodeId,
-        viewport: Option<NodeId>,
-        horizontal: bool,
-    ) -> (Option<f32>, bool) {
-        let tree = &mut *input.tree;
-        let device = input.pointer_device;
-        let axis = usize::from(!horizontal);
-        if let Some(swipe) = self.swipe {
-            let owns_event = swipe.surface == input.surface && swipe.seat == input.seat;
-            let live = swipe.is_live(tree, root);
-            if owns_event
-                && let InputEvent::PointerUp {
-                    id,
-                    point,
-                    button: PointerButton::Primary,
-                } = *input.event
-                && swipe.contact == (device, id)
-            {
-                self.swipe = None;
-                let delta = point[axis] - swipe.origin[axis];
-                let held = live
-                    && !input.cleanup_only
-                    && swipe.claim.is_some()
-                    && input.capture_token_before == swipe.claim
-                    && input
-                        .capture_before
-                        .is_some_and(|capture| capture.target == root);
-                return (
-                    (held && delta.is_finite() && delta.abs() >= self.threshold).then_some(delta),
-                    held,
-                );
-            }
-            if !live || !swipe.has_capture(tree, root) {
-                self.cancel_swipe(tree, root);
-            } else if owns_event
-                && let InputEvent::PointerMove { id, point, .. } = *input.event
-                && swipe.contact == (device, id)
-            {
-                if swipe.claim.is_some() {
-                    return (None, true);
-                }
-                let along = (point[axis] - swipe.origin[axis]).abs();
-                let across = (point[1 - axis] - swipe.origin[1 - axis]).abs();
-                let slop = tree.gesture_slop(id);
-                if across > slop && across > along {
-                    self.swipe = None;
-                } else if along > slop
-                    && along >= across
-                    && tree.capture_controller_edit_pointer_for_device(
-                        device,
-                        PointerCapture {
-                            id,
-                            target: root,
-                            button: PointerButton::Primary,
-                            pointer_lock: false,
-                            cancel_on_escape: true,
-                        },
-                        PointerLockCursor::Visible,
-                    )
-                {
-                    let claim = tree.controller_capture_token_for_device(device, id);
-                    self.swipe = Some(Swipe { claim, ..swipe });
-                    return (None, true);
-                }
-            }
+        mut swipe: Swipe,
+        live: bool,
+    ) -> (Option<Move>, bool) {
+        let lease = swipe.lease;
+        let matching = lease.matches_input(input.pointer_route());
+        if !live || lease.matches_cancel(input.pointer_route()) {
+            self.cancel_swipe(input.tree);
+            return (None, false);
         }
-        if self.swipe.is_none()
-            && !input.cleanup_only
-            && viewport.is_some()
-            && let InputEvent::PointerDown {
-                id,
+        if matching
+            && let InputEvent::PointerUp {
                 point,
                 button: PointerButton::Primary,
+                ..
             } = *input.event
-            && point.into_iter().all(f32::is_finite)
-            && let Some(target) = input
-                .target
-                .filter(|target| !tree.swipe_press_reserved(*target, root))
-            && let Some(pressed) = tree.occupant_id(target)
-            && let Some(gesture) =
-                tree.pointer_gesture_for_device(input.surface, device, id, PointerButton::Primary)
         {
-            self.swipe = Some(Swipe {
-                contact: (device, id),
-                surface: input.surface,
-                seat: input.seat,
-                gesture,
-                pressed,
-                origin: point,
-                claim: None,
-            });
+            self.swipe = None;
+            let root = lease.owner.node;
+            let held = lease.capture_token.is_some()
+                && lease.accepts_release(input.pointer_route(), input.capture_before, root)
+                && lease.ended_as_winner(input.tree, swipe.candidate);
+            let horizontal = self.orientation == Orientation::Horizontal;
+            let axis = usize::from(!horizontal);
+            let delta = input
+                .tree
+                .layout_point(root, swipe.origin)
+                .zip(input.tree.layout_point(root, point))
+                .map(|(from, to)| to[axis] - from[axis]);
+            let movement = delta
+                .filter(|delta| held && delta.is_finite() && delta.abs() >= self.threshold)
+                .map(|delta| {
+                    if (delta < 0.0) ^ (horizontal && rtl(input.tree, root)) {
+                        Move::Next
+                    } else {
+                        Move::Previous
+                    }
+                });
+            return (movement, held);
+        }
+        if !swipe.has_capture(input.tree) {
+            self.cancel_swipe(input.tree);
+            return (None, false);
+        }
+        if !input.cleanup_only
+            && matching
+            && matches!(input.event, InputEvent::PointerMove { .. })
+            && lease.candidate_state(input.tree, swipe.candidate) == Some(CandidateState::Claimed)
+        {
+            if lease.capture_token.is_some() || swipe.lease.claim(input.tree, Some(swipe.candidate))
+            {
+                self.swipe = Some(swipe);
+                return (None, true);
+            }
+            self.cancel_swipe(input.tree);
         }
         (None, false)
     }
 
-    fn cancel_swipe(&mut self, tree: &mut UiTree, root: NodeId) {
-        if let Some(swipe) = self.swipe.take()
-            && let Some(claim) = swipe.claim
-        {
-            let (device, pointer) = swipe.contact;
-            if tree.controller_capture_token_for_device(device, pointer) == Some(claim) {
-                let _ = tree.release_pointer_capture_for_device(device, pointer, root);
-            }
+    fn cancel_swipe(&mut self, tree: &mut UiTree) {
+        if let Some(swipe) = self.swipe.take() {
+            swipe.retire(tree);
         }
     }
 
     pub(super) fn cancel_swipes_for_seat(runtime: &mut BaseRuntime, input: &mut RoutedInput<'_>) {
-        let InputEvent::Cancel { seat, .. } = *input.event else {
+        if !matches!(input.event, InputEvent::Cancel { .. }) {
             return;
-        };
+        }
         for &id in &runtime.autoplay_carousels {
             let control = &mut runtime.controls[id];
             if let Behavior::Carousel(carousel) = &mut control.behavior
                 && carousel
                     .swipe
-                    .is_some_and(|swipe| (swipe.surface, swipe.seat) == (input.surface, seat))
+                    .is_some_and(|swipe| swipe.lease.matches_cancel(input.pointer_route()))
             {
-                carousel.cancel_swipe(input.tree, control.root);
+                carousel.cancel_swipe(input.tree);
             }
         }
     }
 
-    pub(super) fn sync_timer(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) -> bool {
+    pub(super) fn sync_timer(runtime: &mut BaseRuntime, tree: &mut UiTree, id: ControlId) -> bool {
         let control = &runtime.controls[id];
         let root = control.root;
         let surface = tree.interaction_root(root);
         let Behavior::Carousel(carousel) = &control.behavior else {
             return false;
         };
+        let stale_swipe = carousel.swipe.is_some_and(|swipe| {
+            !carousel.swipe_is_current(tree, control, swipe) || !swipe.has_capture(tree)
+        });
+        let pages = carousel.pages(control);
+        let accepted = positive(control.accepted_value());
+        let page = accepted.min(pages);
+        let manual = matches!(
+            control.value_state.reason,
+            ChangeReason::StepKey | ChangeReason::Drag | ChangeReason::TriggerToggle
+        );
+        let has_status = control.part(STATUS).is_some();
         let running = !carousel.autoplay.is_zero()
             && !tree.reduced_motion()
-            && carousel.swipe.is_none()
+            && (carousel.swipe.is_none() || stale_swipe)
             && !control.waiting_for_receipt()
             && tree.window_has_focus(surface)
             && !tree
                 .pseudo_state(root)
                 .intersects(P::HOVERED | P::FOCUS_WITHIN)
-            && tree.can_interact_in(surface, root, Interaction::Edit)
+            && tree.can_interact_for_seat(surface, SeatId::PRIMARY, root, Interaction::Edit)
             && carousel.destination(control, Move::Next).is_some();
         let now = runtime.timed.now(tree);
         let Behavior::Carousel(carousel) = &mut runtime.controls[id].behavior else {
             return false;
         };
+        if stale_swipe {
+            carousel.cancel_swipe(tree);
+        }
+        let previous = carousel.last_page;
+        let changed = previous.is_some_and(|old| old.visible != page);
+        let manually_changed =
+            changed && manual && previous.is_some_and(|old| old.accepted != accepted);
+        carousel.last_page = Some(PageTransition {
+            accepted,
+            visible: page,
+            manual: if changed {
+                manually_changed
+            } else {
+                previous.is_none_or(|old| old.manual)
+            },
+        });
+        if manually_changed && page > 0 && !(has_status && carousel.live_status()) {
+            tree.announce(
+                surface,
+                format!("Page {page} of {pages}"),
+                LiveRegion::Polite,
+            );
+        }
         let before = carousel.deadline.is_some();
         if running {
             let deadline = *carousel
@@ -665,20 +777,12 @@ impl Carousel {
     pub(super) fn refresh_timers(runtime: &mut BaseRuntime, tree: &mut UiTree) {
         let ids: smallvec::SmallVec<[_; 4]> = runtime.autoplay_carousels.iter().copied().collect();
         for id in ids {
-            let control = &mut runtime.controls[id];
-            if let Behavior::Carousel(carousel) = &mut control.behavior {
-                let root = control.root;
-                if carousel.swipe.is_some_and(|swipe| {
-                    !swipe.is_live(tree, root) || !swipe.has_capture(tree, root)
-                }) {
-                    carousel.cancel_swipe(tree, root);
-                }
-                if !carousel.autoplay() {
-                    runtime.autoplay_carousels.remove(&id);
-                }
-            }
             if Self::sync_timer(runtime, tree, id) {
                 runtime.project(tree, id);
+            }
+            if matches!(&runtime.controls[id].behavior, Behavior::Carousel(carousel) if !carousel.autoplay())
+            {
+                runtime.autoplay_carousels.remove(&id);
             }
         }
     }

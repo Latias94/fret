@@ -295,10 +295,12 @@ impl BaseRuntime {
             return self.invoke_context_menu(
                 input.tree,
                 input.store,
-                input.surface,
-                seat,
-                source,
-                target,
+                EditOrigin {
+                    surface: input.surface,
+                    seat,
+                    source,
+                    target,
+                },
                 point,
             );
         }
