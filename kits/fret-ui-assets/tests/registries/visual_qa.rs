@@ -1215,7 +1215,7 @@ fn visual_qa_rtl_presentation_and_mirroring() {
         assert!(thumb_ink.width >= 10.0 && thumb_ink.x + thumb_ink.width <= center(track)[0] + 0.5);
         pixels::assert_color(
             pixels::at(&image, center(thumb)),
-            pixels::srgb(token(&app, "$text.on-accent")),
+            pixels::srgb(token(&app, "$text.on-selection")),
         );
         let ground = pixels::at(&image, [trigger_bounds.x + 4.0, center(trigger_bounds)[1]]);
         let arrow_ink = pixels::ink(&image, arrow, ground).expect("Select chevron ink");

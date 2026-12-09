@@ -3,7 +3,9 @@
 import "@fret-ui/icons/index.fret" as icons
 import "badge.fret"
 import "button.fret"
+import "kbd.fret"
 import "overlay_motion.fret"
+import "progress.fret"
 @style-facts {
     tone: StatusTone
     presentation: String
@@ -14,9 +16,14 @@ style (.app-status-tint[tone=Success]) { bg: $(status.success-tint) }
 style (.app-status-tint[tone=Warning]) { bg: $(status.warning-tint) }
 style (.app-status-tint[tone=Danger]) { bg: $(status.danger-tint) }
 style (.app-status-tint[tone=Info]) { bg: $(status.info-tint) }
+style (.app-status-border[tone=Success]) { border-color: $(status.success-border) }
+style (.app-status-border[tone=Warning]) { border-color: $(status.warning-border) }
+style (.app-status-border[tone=Danger]) { border-color: $(status.danger-border) }
+style (.app-status-border[tone=Info]) { border-color: $(status.info-border) }
 style (.app-status-ink[tone=Success]) { color: $(status.success-ink) }
 style (.app-status-ink[tone=Warning]) { color: $(status.warning-ink) }
 style (.app-status-ink[tone=Danger]) { color: $(status.danger-ink) }
+style (.app-status-ink[tone=Neutral]) { color: $(text.primary) }
 
 export style (.app-toast-panel.app-overlay-surface) {
     flex-direction: "row"
@@ -120,13 +127,40 @@ style (.app-toast-card.app-overlay-surface[data-state="peek"][data-stack-depth="
     inset-end: $(space.sm)
     z-index: 1
 }
-style (.app-toast-card[data-tone="neutral"]) { bg: $(surface.overlay) }
-style (.app-toast-card[data-tone="info"]) { bg: $(status.info-tint) }
-style (.app-toast-card[data-tone="success"]) { bg: $(status.success-tint) }
-style (.app-toast-card[data-tone="warning"]) { bg: $(status.warning-tint) }
+style (.app-toast-card[data-tone="neutral"]) { bg: $(surface.overlay); border-color: $(border.default) }
+style (.app-toast-card[data-tone="info"]) { bg: $(status.info-tint); border-color: $(status.info-border) }
+style (.app-toast-card[data-tone="success"]) { bg: $(status.success-tint); border-color: $(status.success-border) }
+style (.app-toast-card[data-tone="warning"]) { bg: $(status.warning-tint); border-color: $(status.warning-border) }
 style (.app-toast-card[data-tone="danger"], .app-toast-card[data-urgent="true"]) {
     bg: $(status.danger-tint)
     border-color: $(status.danger-ink)
+}
+style (.app-undo-toast-actions) {
+    flex-shrink: 0
+    align-items: "center"
+    gap: $(space.xs)
+}
+style (.app-undo-toast-track) {
+    position: "absolute"
+    inset-start: $(radius.md)
+    inset-end: $(radius.md)
+    inset-bottom: 1px
+    height: 2px
+    radius: $(radius.pill)
+    clip-children: true
+    bg: alpha($(border.default), 0.35)
+    pointer-filter: "ignore-tree"
+}
+style (.app-undo-toast-fill) {
+    width: 100%
+    height: 100%
+    bg: $(accent.selection)
+    radius: $(radius.pill)
+    origin-x: 0
+    @transition(scale-x, 120.0ms, "linear")
+}
+style (.app-undo-toast-fill:rtl) {
+    origin-x: 1
 }
 style (.app-toast-card-message) {
     min-width: 0px
@@ -216,6 +250,7 @@ export template Toast {
     param title: String = "Notification"
     param message: String = ""
     param tone: StatusTone = Info
+    param loading: Bool = false
     param dismiss_label: String = "Dismiss notification"
     param show_dismiss: Bool = false
     event dismiss()
@@ -230,7 +265,7 @@ export template Toast {
                 presentation == "floating"
             ) {
                 key: "toast_panel"
-                class: "app-overlay-surface app-toast-panel app-status-tint"
+                class: "app-overlay-surface app-toast-panel app-status-tint app-status-border"
                 width: presentation == "floating" ? min(320, $(env.vw) - 2 * $(space.lg)) : "100%"
                 role: match (tone) { Danger => "alert", _ => "status" }
                 aria-live: match (tone) { Danger => "assertive", _ => "polite" }
@@ -242,7 +277,11 @@ export template Toast {
                 box &toast_indicator @part(indicator) {
                     class: "app-toast-indicator"
                     pointer-filter: "ignore-tree"
-                    StatusIcon(tone: tone)
+                    if (loading) {
+                        Spinner(size: 16, label: title)
+                    } else {
+                        StatusIcon(tone: tone)
+                    }
                 }
                 box &toast_content @part(content) {
                     class: "app-toast-content"
@@ -279,6 +318,79 @@ export template Toast {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Non-blocking Undo-over-Confirm feedback surface for reversible actions.
+export template UndoToast {
+    param open: Bool = true
+    param presentation: String = "embedded"
+    param placement: String = "above-end"
+    param title: String = "Item archived"
+    param message: String = ""
+    param tone: StatusTone = Neutral
+    param undo_label: String = "Undo"
+    param shortcut: String? = "Ctrl+Z"
+    param dismiss_label: String = "Dismiss notification"
+    param show_dismiss: Bool = true
+    param remaining: Number? = null
+    event undo()
+    event dismiss()
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    Toast(
+        open: open,
+        presentation: presentation,
+        placement: placement,
+        title: title,
+        message: message,
+        tone: tone,
+        dismiss_label: dismiss_label,
+        show_dismiss: false,
+    ) ...root {
+        on dismiss => emit self::dismiss()
+        slot actions {
+            row &undo_toast_actions {
+                class: "app-undo-toast-actions"
+                Button &undo_toast_action(
+                    label: undo_label,
+                    variant: Outline,
+                    size: Xs,
+                ) {
+                    on activate => emit self::undo()
+                    slot suffix {
+                        if (shortcut != null && shortcut != "") {
+                            Kbd(label: shortcut ?? "")
+                        }
+                    }
+                }
+                if (show_dismiss) {
+                    button &undo_toast_dismiss @part(close) @fact(button-variant, Ghost) {
+                        key: "undo_toast_dismiss"
+                        class: "app-button app-button-text app-toast-dismiss app-button-variant-ghost app-button-size-xs"
+                        aria-label: dismiss_label
+                        on click => emit self::dismiss()
+                        icons::Icon &undo_toast_close_icon(
+                            path: $(icons::icon.close),
+                            size: 14,
+                            color: $(text.secondary),
+                        ) {
+                            root {
+                                pointer-filter: "ignore-tree"
+                            }
+                        }
+                    }
+                }
+            }
+            if (remaining != null) {
+                box &undo_toast_track {
+                    class: "app-undo-toast-track"
+                    box &undo_toast_fill {
+                        class: "app-undo-toast-fill"
+                        scale-x: clamp(remaining ?? 1, 0, 1)
                     }
                 }
             }

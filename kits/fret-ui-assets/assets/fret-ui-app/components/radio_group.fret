@@ -81,15 +81,17 @@ style (.app-radio-marker) {
     @transition(border-color, 80.0ms, "ease-out")
 }
 style (.app-radio-marker[data-state="checked"]) {
-    border-color: $(accent.primary)
+    bg: $(accent.selection)
+    border-color: $(accent.selection)
 }
 style (.app-radio-marker:disabled) {
+    bg: $(surface.elevated)
     border-color: $(border.default)
 }
 style (.app-radio-dot) {
-    width: 8px
-    height: 8px
-    bg: $(accent.primary)
+    width: 6px
+    height: 6px
+    bg: $(text.on-selection)
     radius: $(radius.pill)
     opacity: 0
 }

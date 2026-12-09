@@ -16,7 +16,19 @@ style (.app-badge) {
     align-self: "start"
     gap: $(space.xs)
     bg: $(surface.elevated)
+    border-width: 1
+    border-color: $(border.subtle)
     radius: $(radius.sm)
+}
+style (.app-badge.pill) {
+    radius: $(radius.pill)
+}
+style (.app-badge-dot) {
+    width: 6px
+    height: 6px
+    flex-shrink: 0
+    radius: $(radius.pill)
+    pointer-filter: "ignore-tree"
 }
 style (.app-badge-label) {
     min-width: 0px
@@ -37,6 +49,18 @@ export style (.app-status-tint[tone=Warning]) {
 }
 export style (.app-status-tint[tone=Danger]) {
     bg: $(status.danger-tint)
+}
+export style (.app-status-border[tone=Info]) {
+    border-color: $(status.info-border)
+}
+export style (.app-status-border[tone=Success]) {
+    border-color: $(status.success-border)
+}
+export style (.app-status-border[tone=Warning]) {
+    border-color: $(status.warning-border)
+}
+export style (.app-status-border[tone=Danger]) {
+    border-color: $(status.danger-border)
 }
 export style (.app-status-ink) {
     color: $(status.info-ink)
@@ -77,12 +101,26 @@ export template StatusIcon {
 export template Badge {
     param label: String = "Ready"
     param tone: StatusTone = Info
+    param dot: Bool = false
+    param pill: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    row &badge export @part(root) @fact(tone, tone) ...root {
-        class: "app-badge app-status-tint"
+    row &badge export @part(root) @fact(tone, tone) @class(pill, pill) ...root {
+        class: "app-badge app-status-tint app-status-border"
         pointer-filter: "ignore-tree"
         slot prefix {
-            if (match (tone) { Info | Success | Warning | Danger => true, _ => false }) {
+            if (dot) {
+                box &badge_dot {
+                    class: "app-badge-dot"
+                    bg: match (tone) {
+                        Info => $(status.info-ink),
+                        Success => $(status.success-ink),
+                        Warning => $(status.warning-ink),
+                        Danger => $(status.danger-ink),
+                        Neutral => $(text.muted),
+                        Custom(color) => color,
+                    }
+                }
+            } else if (match (tone) { Info | Success | Warning | Danger => true, _ => false }) {
                 StatusIcon(tone: tone, size: 12) export @part(icon = icon)
             }
         }

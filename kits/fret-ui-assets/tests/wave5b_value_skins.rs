@@ -336,7 +336,7 @@ fn invalid_destructive_button_adds_a_contrasting_focus_border_inside_the_danger_
         let mut ui = mount(
             palette,
             "",
-            r#"Button(label: "Delete", variant: Destructive, aria_invalid: true)"#,
+            r#"Button(label: "Delete", variant: DestructiveSolid, aria_invalid: true)"#,
             DataStore::new(),
         );
         let button = keyed(&ui, "button");
