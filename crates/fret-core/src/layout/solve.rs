@@ -562,7 +562,7 @@ fn style_fingerprint(style: &Style) -> u64 {
     }
     (
         style.display as u8,
-        style.direction as u8,
+        Direction::from_taffy(style.direction) as u8,
         style.position as u8,
         style.overflow.x as u8,
         style.overflow.y as u8,
@@ -1283,7 +1283,10 @@ impl LayoutPartialTree for Solve<'_> {
         }
     }
 
-    fn compute_child_layout(&mut self, id: TaffyId, input: LayoutInput) -> LayoutOutput {
+    fn compute_child_layout(&mut self, id: TaffyId, mut input: LayoutInput) -> LayoutOutput {
+        input.known_dimensions = input
+            .known_dimensions
+            .map(|dim| dim.filter(|value| value.is_finite()));
         if input.run_mode == RunMode::PerformHiddenLayout {
             self.natural_boxes.remove(node_id(id));
             return compute_hidden_layout(self, id);

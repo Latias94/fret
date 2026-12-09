@@ -15,6 +15,7 @@ mod lifecycle;
 #[path = "behaviors/motion/api.rs"]
 mod motion_api;
 pub mod observe;
+pub mod omega;
 pub mod paint;
 mod removals;
 mod resource;
@@ -62,6 +63,7 @@ pub use input::{
     AlphaHitMask, AlphaMaskHitFilter, ExternalDropHandoff, ExternalDropOutcome, OverlayHostScope,
     PointerVerdict,
 };
+pub use layout::Direction;
 pub use layout::scroll::{OverscanPrewarmBudget, project_fling_snap_target};
 pub use motion_api::{ClockDomain, MotionSampleLease, ValueSmoother};
 pub use removals::{RemovalCursor, RemovalLagged};

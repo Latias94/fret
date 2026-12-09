@@ -14,12 +14,7 @@ use taffy::prelude::{Style, auto, length};
 use taffy::style::{CalcHandle, Contain, Dimension, LengthPercentage, LengthPercentageAuto};
 use taffy::{MaybeResolve, compute_leaf_layout, compute_root_layout};
 
-pub use taffy::geometry::{Rect as Edges, Size};
-pub use taffy::prelude::{
-    AlignItems, AlignSelf, AvailableSpace, FlexDirection, FlexWrap, JustifyContent,
-};
-pub use taffy::style::Direction;
-
+use crate::omega::finite_non_negative;
 use crate::semantics::{A11yChanges, SemanticsNode, SemanticsRole};
 use crate::text::{
     FirstLine, ResolvedTextStyle, TextEditState, TextLayoutCache, TextPresentation, TextStyle,
@@ -39,11 +34,47 @@ use crate::{
     spatial::TransformSpace,
     tree::LayerProjection,
 };
+pub use taffy::geometry::{Rect as Edges, Size};
+pub use taffy::prelude::{
+    AlignItems, AlignSelf, AvailableSpace, FlexDirection, FlexWrap, JustifyContent,
+};
 
 pub use calc::{CalcId, CalcLengths};
 pub use grid::{GridMax, GridMin, GridTrack, RepetitionCount, TrackSize};
 pub use taffy::geometry::Line;
 pub use taffy::style::{AlignContent, GridAutoFlow, GridPlacement, JustifyItems, JustifySelf};
+
+/// Inline base writing direction (`Ltr` or `Rtl`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Direction {
+    /// Left-to-right inline progression.
+    #[default]
+    Ltr = 0,
+    /// Right-to-left inline progression.
+    Rtl = 1,
+}
+
+impl Direction {
+    /// Returns whether inline progression starts at the right edge.
+    pub const fn is_rtl(self) -> bool {
+        matches!(self, Self::Rtl)
+    }
+
+    pub(crate) const fn to_taffy(self) -> taffy::style::Direction {
+        match self {
+            Self::Ltr => taffy::style::Direction::Ltr,
+            Self::Rtl => taffy::style::Direction::Rtl,
+        }
+    }
+
+    pub(crate) const fn from_taffy(direction: taffy::style::Direction) -> Self {
+        match direction {
+            taffy::style::Direction::Ltr => Self::Ltr,
+            taffy::style::Direction::Rtl => Self::Rtl,
+        }
+    }
+}
 
 /// The point where an anchored popup's arrow meets its border box.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -263,25 +294,18 @@ records! {
 
 impl ViewportMetrics {
     pub(crate) fn sanitized(self) -> Self {
-        let non_neg = |value: f32| {
-            if value.is_finite() {
-                value.max(0.0)
-            } else {
-                0.0
-            }
-        };
         let root_font_size = if self.root_font_size.is_finite() && self.root_font_size > 0.0 {
             self.root_font_size
         } else {
             DEFAULT_ROOT_FONT_SIZE
         };
         Self {
-            size: [non_neg(self.size[0]), non_neg(self.size[1])],
+            size: self.size.map(finite_non_negative),
             safe_area: Edges {
-                left: non_neg(self.safe_area.left),
-                right: non_neg(self.safe_area.right),
-                top: non_neg(self.safe_area.top),
-                bottom: non_neg(self.safe_area.bottom),
+                left: finite_non_negative(self.safe_area.left),
+                right: finite_non_negative(self.safe_area.right),
+                top: finite_non_negative(self.safe_area.top),
+                bottom: finite_non_negative(self.safe_area.bottom),
             },
             root_font_size,
         }
@@ -830,7 +854,7 @@ impl StyleColumns {
         if flags.display == Display::Contents {
             return (
                 Style {
-                    direction,
+                    direction: direction.to_taffy(),
                     ..Style::DEFAULT
                 },
                 UnitFlags::empty(),
@@ -875,7 +899,7 @@ impl StyleColumns {
         let [left, right, top, bottom] = self.layout_border(id, direction).sanitized().0;
         let mut style = Style {
             size,
-            direction,
+            direction: direction.to_taffy(),
             min_size,
             max_size,
             aspect_ratio: self
@@ -1041,7 +1065,11 @@ impl LeafSources<'_> {
             let key = (id, bits, [space.width, space.height].map(space_key));
             let (size, line) = *measures.entry(key).or_insert_with(|| {
                 let authored = TextStyle::defaulted(self.styles.get(id));
-                let style = authored.resolve(style.direction, self.locale, self.font_size);
+                let style = authored.resolve(
+                    Direction::from_taffy(style.direction),
+                    self.locale,
+                    self.font_size,
+                );
                 let presentation = if is_text {
                     TextPresentation::resolve(
                         id,
