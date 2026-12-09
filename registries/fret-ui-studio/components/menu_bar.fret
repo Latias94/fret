@@ -3,7 +3,7 @@
 import "context_menu.fret"
 layer components {
     style (.studio-menu-bar) {
-        height: $(density.chrome)
+        min-height: $(density.chrome)
         align-items: "center"
         flex-shrink: 0
         gap: $(space.xs)
@@ -66,6 +66,7 @@ export template MenuBar {
                 items: menu.items,
                 menu_group: group,
                 check_request: check_request,
+                close_on_select: menu.close_on_select,
             ) {
                 on select(key) => emit self::select(key)
                 slot trigger {

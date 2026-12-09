@@ -32,6 +32,18 @@ style (.app-carousel-controls) {
     align-items: "center"
     flex-wrap: "wrap"
 }
+style (.app-carousel-autoplay) {
+    value: "Pause slide rotation"
+    aria-label: "Pause slide rotation"
+    [data-autoplay="paused"]:not(.rotation-off) {
+        value: "Start slide rotation"
+        aria-label: "Start slide rotation"
+    }
+    .rotation-off {
+        value: "Rotation off"
+        aria-label: "Slide rotation unavailable"
+    }
+}
 style (.app-carousel-dot) {
     min-width: $(control.height-xs)
     min-height: $(control.height-xs)
@@ -57,6 +69,8 @@ export template Carousel {
     param wrap: Bool = false
     param slides_per_page: Int = 1
     param autoplay: Number = 0
+    /// Keep the rotation control visible when autoplay is disabled.
+    param show_autoplay_toggle: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     computed per_page: Int = max(1, slides_per_page)
     computed page_count: Number = -floor(-len(slides) / per_page)
@@ -70,6 +84,16 @@ export template Carousel {
         wrap: wrap
         slides-per-page: per_page
         autoplay: autoplay
+        if (autoplay > 0 || show_autoplay_toggle) {
+            button &carousel_autoplay_toggle @part(autoplay-toggle) export @part(autoplay-toggle) @class(rotation-off, autoplay <= 0) {
+                key: "carousel_autoplay_toggle"
+                class: "app-button app-button-text app-button-variant-outline app-button-size-sm app-carousel-autoplay"
+                align-self: "start"
+                height: auto
+                min-height: $(control.height-sm)
+                padding-y: $(space.xs)
+            }
+        }
         box {
             class: "app-carousel-slides"
             flex-direction: vertical ? "column" : "row"

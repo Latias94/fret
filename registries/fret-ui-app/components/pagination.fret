@@ -15,6 +15,44 @@ style (.app-pagination-reading) {
     text-box-trim: "cap-alphabetic"
     wrap: false
 }
+style (.app-pagination-pages) {
+    min-width: 0px
+    max-width: 100%
+    flex-wrap: "wrap"
+    align-items: "center"
+    gap: $(space.xs)
+}
+style (.app-pagination-number, .app-pagination-ellipsis) {
+    min-width: $(control.height-xs)
+    min-height: $(control.height-xs)
+    flex-shrink: 0
+    padding-x: $(space.xs)
+    padding-y: $(space.xs) / 2
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-variant-numeric: "tabular"
+    text-align: "center"
+    vertical-align: "center"
+    wrap: false
+}
+style (.app-pagination-number) {
+    radius: $(radius.xs)
+    cursor: "pointer"
+    .current { bg: $(accent.subtle); color: $(text.primary); font-weight: 700; cursor: "auto" }
+    :hover:not(.current, :disabled) { bg: $(surface.hover) }
+    :active:not(.current, :disabled) { bg: $(surface.pressed) }
+    :focus-visible { ring-width: 2; ring-color: $(border.focus) }
+    :disabled { color: $(text.disabled); cursor: "auto" }
+}
+
+// Negative entries give each noninteractive ellipsis a stable key across window changes.
+fn page_window(current: Int, last: Int) -> List<Int> =
+    last <= 7 ? [1, 2, 3, 4, 5, 6, 7] :
+    current <= 4 ? [1, 2, 3, 4, 5, -2, last] :
+    current >= last - 3 ? [1, -1, last - 4, last - 3, last - 2, last - 1, last] :
+    [1, -1, current - 1, current, current + 1, -2, last]
+
 // Bind page to a writable, one-based page number. An empty collection displays 0 / 0.
 export template Pagination {
     param inout! page: Int
@@ -24,13 +62,11 @@ export template Pagination {
     param previous_label: String = "Previous"
     param next_label: String = "Next"
     param disabled: Bool = false
+    /// Show the adjacent pages and both endpoints alongside the previous and next buttons.
+    param show_pages: Bool = true
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    computed last_page: Int = max(0, floor(page_count))
-    computed current_page: Int = normalized_page ??(last_page > 0 ? clamp(
-        round(page ?? 1),
-        1,
-        last_page,
-    ) : 0)
+    computed last_page: Int = max(0, floor(page_count ?? 0))
+    computed current_page: Int = last_page > 0 ? clamp(normalized_page ?? round(page ?? 1), 1, last_page) : 0
     row &pagination export @part(root) ...root {
         class: "app-pagination"
         role: "navigation"
@@ -70,6 +106,36 @@ export template Pagination {
                     set page = current_page + 1
                 } else {
                     emit write_intent(page, current_page + 1)
+                }
+            }
+        }
+        if (show_pages && last_page > 1) {
+            row {
+                class: "app-pagination-pages"
+                for destination in (page_window(current_page, last_page)) key (destination) @bounded(max: 7) {
+                    if (destination < 0) {
+                        text("…") {
+                            key: "pagination_ellipsis"
+                            class: "app-pagination-ellipsis"
+                            pointer-filter: "ignore-tree"
+                        }
+                    } else if (destination <= last_page) {
+                        button &pagination_number @class(current, destination == current_page) {
+                            class: "app-pagination-number"
+                            value: f"{destination:.0}"
+                            aria-label: f"Page {destination:.0}"
+                            aria-current: destination == current_page ? "page" : "false"
+                            on click => {
+                                if (destination != current_page) {
+                                    if (local_route(page)) {
+                                        set page = destination
+                                    } else {
+                                        emit write_intent(page, destination)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

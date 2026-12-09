@@ -20,7 +20,7 @@ layer components {
     style (.studio-asset-picker-search) {
         width: 0px
         flex-grow: 1
-        height: $(density.input)
+        min-height: max($(density.input) * 1px, $(font.size-sm) * 1.6 + 2px)
         padding-start: $(space.sm)
         padding-end: $(space.sm)
         bg: $(surface.input)
@@ -40,7 +40,7 @@ layer components {
     }
     style (.studio-asset-picker-clear) {
         width: 24px
-        height: $(density.row)
+        min-height: max($(density.row) * 1px, $(font.size-sm) * 1.6)
         flex-shrink: 0
         align-items: "center"
         justify-content: "center"
