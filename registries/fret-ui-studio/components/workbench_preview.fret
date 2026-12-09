@@ -218,6 +218,7 @@ export template PreviewInspector {
             text &asset_picker_feedback {
                 class: "studio-reference-error"
                 value: feedback
+                selectable: true
             }
         }
     }

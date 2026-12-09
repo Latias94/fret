@@ -378,6 +378,7 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
                     | "W142_ARIA_HIDDEN_BLOCKS_PAINT"
                     | "W143_FIXED_LINE_HEIGHT_WITH_SCALABLE_FONT"
                     | "W144_FULL_WIDTH_CHILD_IN_HORIZONTAL_BOX"
+                    | "W145_SELECTABLE_IN_STYLE_RULE"
             ) || item.message.starts_with("unused file-private style ")
         })
         .map(|item| item.compact())

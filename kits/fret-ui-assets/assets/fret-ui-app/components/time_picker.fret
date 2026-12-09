@@ -33,7 +33,6 @@ style (.app-time-picker-label) {
     font-size: $(font.size-sm)
     font-weight: 500
     overflow-wrap: "anywhere"
-    selectable: false
 }
 export(package) style (.app-time-picker-frame) {
     flex-wrap: "wrap"
@@ -59,7 +58,6 @@ export(package) style (.app-time-segment) {
     radius: $(radius.xs)
     text-align: "center"
     vertical-align: "center"
-    selectable: false
     wrap: false
     cursor: "pointer"
     @transition(bg, 80ms, "ease-out")
@@ -79,7 +77,6 @@ export(package) style (.app-time-separator) {
     color: $(text.muted)
     font-family: $(font.ui)
     font-size: $(font.size-md)
-    selectable: false
     pointer-filter: "ignore-tree"
 }
 style (.app-time-slots) {
@@ -111,7 +108,6 @@ style (.app-time-slot) {
     font-size: $(font.size-sm)
     font-variant-numeric: "tabular"
     radius: $(radius.xs)
-    selectable: false
     cursor: "pointer"
     @transition(bg, 80ms, "ease-out")
     :hover:not(:selected, [data-active="true"], :disabled) { bg: $(surface.hover) }

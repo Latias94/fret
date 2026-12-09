@@ -106,7 +106,6 @@ style (.app-radio-caption) {
     font-size: $(font.size-md)
     line-height: "1.428571x"
     overflow-wrap: "anywhere"
-    selectable: false
     pointer-filter: "ignore-tree"
 }
 style (.app-radio-caption:disabled) {

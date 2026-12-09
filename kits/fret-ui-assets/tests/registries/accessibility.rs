@@ -550,3 +550,103 @@ fn text_area_commits_on_blur_and_shows_an_outer_ring_for_pointer_and_keyboard_fo
     assert_eq!(ring_width(&ui, frame), 3.0);
     assert_eq!(ring_width(&ui, editor), 0.0);
 }
+
+#[test]
+fn date_field_and_date_time_picker_error_text_is_selectable() {
+    let source = r#"
+        @fret(1)
+
+        import "@fret-ui/app/components/date_field.fret"
+        import "@fret-ui/app/components/date_time_picker.fret"
+        import "@fret-ui/app/themes/light.fret"
+        template Main {
+            col {
+                DateField(
+                    label: "Release date",
+                    view: {
+                        value: "2026-04-15",
+                        separator: "-",
+                        segments: [
+                            { key: "year", text: "2026", value: 2026, min: 1900, max: 2100, step: 1, active: true },
+                            { key: "month", text: "04", value: 4, min: 1, max: 12, step: 1, active: false },
+                            { key: "day", text: "15", value: 15, min: 1, max: 31, step: 1, active: false },
+                        ],
+                        invalid: true,
+                        error: "Release date is out of range",
+                    },
+                )
+                DateTimePicker(
+                    label: "Publish window",
+                    view: {
+                        value: "2026-04-15T09:30",
+                        draft: null,
+                        date: {
+                            value: "2026-04-15",
+                            separator: "-",
+                            segments: [
+                                { key: "year", text: "2026", value: 2026, min: 1900, max: 2100, step: 1, active: true },
+                                { key: "month", text: "04", value: 4, min: 1, max: 12, step: 1, active: false },
+                                { key: "day", text: "15", value: 15, min: 1, max: 31, step: 1, active: false },
+                            ],
+                            invalid: false,
+                            error: null,
+                        },
+                        time: {
+                            value: "09:30",
+                            text: "09:30",
+                            segments: [
+                                { key: "hour", text: "09", value: 9, min: 0, max: 23, step: 1, active: false },
+                                { key: "minute", text: "30", value: 30, min: 0, max: 59, step: 1, active: false },
+                            ],
+                            slots: [],
+                        },
+                        calendar: { month: "2026-04", label: "April 2026", weekdays: [], rows: [] },
+                        invalid: true,
+                        error: "Publish window must be in the future",
+                    },
+                )
+            }
+        }
+    "#;
+    let mut ui = mount_registry_fixture(
+        "app",
+        "Main",
+        source.to_owned(),
+        (480.0, 420.0),
+        DataStore::new(),
+    );
+    settle(&mut ui);
+    let text_node = |expected: &str| {
+        let matches: Vec<NodeId> = ui
+            .snapshot()
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                matches!(
+                    ui.tree.kind(node.id),
+                    Some(fret_core::NodeKind::Text(content)) if content.as_str() == expected
+                )
+                .then_some(node.id)
+            })
+            .collect();
+        let [id] = matches.as_slice() else {
+            panic!("expected one text node matching {expected:?}, got {matches:?}");
+        };
+        *id
+    };
+    let field_error = text_node("Release date is out of range");
+    let picker_error = text_node("Publish window must be in the future");
+    let field_label = text_node("Release date");
+    assert!(
+        ui.tree.is_text_selectable(field_error),
+        "DateField error text must be directly selectable"
+    );
+    assert!(
+        ui.tree.is_text_selectable(picker_error),
+        "DateTimePicker error text must be directly selectable"
+    );
+    assert!(
+        !ui.tree.is_text_selectable(field_label),
+        "DateField label should remain non-selectable"
+    );
+}

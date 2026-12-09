@@ -451,7 +451,7 @@ fn retained_pin_characters(draft: &str, selection: Range<usize>) -> usize {
 fn pin_byte_at_utf16(text: &str, index: usize) -> usize {
     let mut units = 0;
     for (byte, ch) in text.char_indices() {
-        if units == index {
+        if units >= index {
             return byte;
         }
         units += ch.len_utf16();
@@ -3008,5 +3008,36 @@ impl BaseRuntime {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod pin_utf16_tests {
+    use super::{pin_byte_at_utf16, retained_pin_characters};
+
+    #[test]
+    fn pin_byte_at_utf16_snaps_mid_surrogate_monotonically() {
+        let text = "😀a🦀";
+        let utf16_len = text.encode_utf16().count();
+        assert_eq!(utf16_len, 5);
+        assert_eq!(pin_byte_at_utf16(text, 0), 0);
+        // Mid-surrogate offset inside '😀' (UTF-16 units 0..2, bytes 0..4) snaps forward to 'a' (byte 4),
+        // never falling through to text.len() and inverting a range.
+        assert_eq!(pin_byte_at_utf16(text, 1), 4);
+        assert_eq!(pin_byte_at_utf16(text, 2), 4);
+        assert_eq!(pin_byte_at_utf16(text, 3), 5);
+        assert_eq!(pin_byte_at_utf16(text, 4), text.len());
+        assert_eq!(pin_byte_at_utf16(text, 5), text.len());
+        assert_eq!(pin_byte_at_utf16(text, 99), text.len());
+
+        for start_u16 in 0..=utf16_len + 1 {
+            for end_u16 in start_u16..=utf16_len + 1 {
+                let start = pin_byte_at_utf16(text, start_u16);
+                let end = pin_byte_at_utf16(text, end_u16);
+                assert!(start <= end && end <= text.len());
+                assert!(text.is_char_boundary(start) && text.is_char_boundary(end));
+                assert!(retained_pin_characters(text, start..end) <= text.chars().count());
+            }
+        }
     }
 }

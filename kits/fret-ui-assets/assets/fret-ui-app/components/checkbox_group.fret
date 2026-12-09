@@ -82,7 +82,6 @@ style (.app-checkbox-group-label) {
     padding-y: $(space.xs) - $(space.hairline)
     line-height: "1.538462x"
     overflow-wrap: "anywhere"
-    selectable: false
 }
 style (.app-checkbox-group-label:checked) {
     color: $(text.on-accent)

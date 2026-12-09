@@ -630,6 +630,37 @@ impl<'a> SkinLint<'a> {
         }
     }
 
+    /// W145: `selectable` is a direct `text` node property, not a `NodeStyle` property.
+    /// Authoring `selectable: true` or `selectable: false` inside a `style (...)` rule is silently
+    /// ignored at runtime and leaves diagnostic/error text unselectable.
+    pub(super) fn selectable_in_style_rule(&mut self) {
+        for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
+            for child in &style.children {
+                if child.tag != "selectable" {
+                    continue;
+                }
+                let is_true = literal_bool(child.arg(0), true);
+                let (message, fix) = if is_true {
+                    (
+                        "`selectable: true` inside a `style` rule has no effect; text selection is a direct `text` node property, not a style property",
+                        "move `selectable: true` directly onto the target `text` node",
+                    )
+                } else {
+                    (
+                        "`selectable` inside a `style` rule is ignored because text selection is a direct `text` node property, not a style property",
+                        "remove `selectable` from this `style` rule (`text` nodes default to non-selectable)",
+                    )
+                };
+                self.warn_once(self.warning(
+                    child.span,
+                    "W145_SELECTABLE_IN_STYLE_RULE",
+                    message,
+                    fix,
+                ));
+            }
+        }
+    }
+
     pub(super) fn enum_selector_variants(&mut self, types: &TypeGraph) {
         for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
             let file_id = style.span.file_id;

@@ -34,6 +34,7 @@ export template DateTimePicker {
             text(view.error ?? "") {
                 class: "app-date-field-error"
                 aria-live: "polite"
+                selectable: true
             }
         }
         col {

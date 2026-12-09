@@ -38,7 +38,7 @@ impl GraphController {
         if let Some(KeyboardEdit::Connect(_)) = self.keyboard {
             return match key {
                 KeyCode::Tab => self.cycle_wire_target(modifiers.shift, validator, sink),
-                KeyCode::Enter => {
+                KeyCode::Enter | KeyCode::NumpadEnter => {
                     let Some(KeyboardEdit::Connect(gesture)) = self.keyboard.take() else {
                         return Ok(false);
                     };
@@ -61,7 +61,7 @@ impl GraphController {
             KeyCode::Character(label) if matches!(label.as_str(), "[" | "]") => {
                 Ok(self.cycle_source_port(label == "["))
             }
-            KeyCode::Enter => self.start_keyboard_wire(sink),
+            KeyCode::Enter | KeyCode::NumpadEnter => self.start_keyboard_wire(sink),
             _ => Ok(false),
         }
     }

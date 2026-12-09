@@ -32,7 +32,6 @@ export(package) style (.app-date-field-error) {
     font-family: $(font.ui)
     font-size: $(font.size-sm)
     overflow-wrap: "anywhere"
-    selectable: true
 }
 
 export template DateField {
@@ -48,6 +47,7 @@ export template DateField {
             text(view.error ?? "") {
                 class: "app-date-field-error"
                 aria-live: "polite"
+                selectable: true
             }
         }
     }
