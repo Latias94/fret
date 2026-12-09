@@ -2004,6 +2004,9 @@ impl UiTree {
         seat: SeatId,
         pen: Option<&Arc<PenInput>>,
     ) -> bool {
+        if !event.allowed_during_exit() && self.is_exiting_snapshot(source) {
+            return false;
+        }
         let cleared = *event == EventKind::Click
             && seat == SeatId::PRIMARY
             && self.clear_linked_text(source, source_kind);

@@ -14,15 +14,15 @@ use taffy::prelude::{Style, auto, length};
 use taffy::style::{CalcHandle, Contain, Dimension, LengthPercentage, LengthPercentageAuto};
 use taffy::{MaybeResolve, compute_leaf_layout, compute_root_layout};
 
-use crate::omega::finite_non_negative;
+use crate::omega::{OmegaNodeFlags, SplitScopeConfig, finite_non_negative};
 use crate::semantics::{A11yChanges, SemanticsNode, SemanticsRole};
 use crate::text::{
-    FirstLine, ResolvedTextStyle, TextEditState, TextLayoutCache, TextPresentation, TextStyle,
-    TextVerticalAlign,
+    FirstLine, ResolvedTextStyle, TextContent, TextEditState, TextLayoutCache, TextPresentation,
+    TextStyle, TextVerticalAlign,
 };
 use crate::tree::{
-    DirtyFlags, KindColumn, NodeId, NodeKind, NodeLinks, UiTree, accessors, records,
-    release_column, style::StyleColumns,
+    DirtyFlags, KindColumn, NodeId, NodeKind, NodeLinks, UiTree, accessors,
+    omega_theme::OmegaTheme, records, release_column, style::StyleColumns,
 };
 use crate::{
     OccupantId, SurfaceMapping,
@@ -133,6 +133,8 @@ use solve::{
     Children, LayoutCaches, LayoutFlags, LayoutNode, LayoutNodes, PostState, ResolvedStyles,
     RevealBox, Solve, StyleLease, cap_sizes, children_of, gutters, has_enclosing_solve, taffy_id,
 };
+mod split;
+use split::SplitState;
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -521,15 +523,27 @@ impl UiTree {
         let metrics = metrics.normalized();
         let mut scratch = LayoutState::default();
         for node in self.node_ids() {
-            let parent = (!self.layers.separates_layout(node))
-                .then(|| self.parent(node))
-                .flatten();
-            scratch.spawn(node, parent);
-            if self.styles.flags[node].auto_scroll_axes().contains(&true) {
-                scratch.nodes[node].measured.scrollbar_size =
-                    self.layout.nodes[node].measured.scrollbar_size;
+            scratch.spawn(node, self.layout.parent(node));
+            let live = &self.layout.nodes[node];
+            if live.flags.contains(LayoutFlags::EXITING) {
+                let entry = &mut scratch.nodes[node];
+                entry.measured = live.measured;
+                if let Some(bounds) = self.local_bounds(node) {
+                    entry.measured.location = Point {
+                        x: bounds.x,
+                        y: bounds.y,
+                    };
+                }
+                entry.contents = live.contents;
+                entry.direction = live.direction;
+                entry.flags.insert(LayoutFlags::EXITING);
+                scratch.roots.remove(&node);
+            } else {
+                if self.styles.flags[node].auto_scroll_axes().contains(&true) {
+                    scratch.nodes[node].measured.scrollbar_size = live.measured.scrollbar_size;
+                }
+                scratch.invalidate(node, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
             }
-            scratch.invalidate(node, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
         }
         for parent in self.node_ids() {
             scratch.reorder_children(
@@ -542,11 +556,14 @@ impl UiTree {
             );
         }
         scratch.root_sizing = self.layout.root_sizing.clone();
+        self.layout
+            .split
+            .copy_config(&mut scratch.split, &scratch.nodes);
         let scope = LayoutScope::for_layout(&scratch, &self.layers, root);
         let (mut styles, cold) = scratch.styles.checkout();
         scratch.sync(
             &self.styles,
-            &self.text_styles,
+            |id| text_relative_units(id, &self.text_styles, &self.omega_theme, &self.links),
             metrics,
             &scope,
             (SurfaceLayout::default(), self.root_direction),
@@ -581,7 +598,7 @@ impl UiTree {
             let root = layer.root;
             let Some((target, rule)) = layer
                 .position()
-                .filter(|_| scope.includes(&scratch.nodes, root))
+                .filter(|_| !scratch.is_exiting(root) && scope.includes(&scratch.nodes, root))
             else {
                 continue;
             };
@@ -718,6 +735,7 @@ bitflags! {
         const SAFE_AREA = 2;
         const ROOT_FONT = 4;
         const TEXT_REM = 8;
+        const TEXT_VIEWPORT = 16;
     }
 }
 
@@ -1023,6 +1041,7 @@ type LeafMeasurements = FxHashMap<MeasureKey, LeafMeasurement>;
 struct LeafMeasureInput<'a> {
     id: NodeId,
     kind: &'a NodeKind,
+    text: Option<TextContent<'a>>,
     style: ResolvedTextStyle<'a>,
     known: Size<Option<f32>>,
     available: Size<AvailableSpace>,
@@ -1034,11 +1053,12 @@ struct LeafSources<'a> {
     kinds: &'a KindColumn,
     links: &'a SlotMap<NodeId, NodeLinks>,
     styles: &'a SparseSecondaryMap<NodeId, TextStyle>,
+    theme: &'a OmegaTheme,
     alignment: &'a SparseSecondaryMap<NodeId, TextVerticalAlign>,
     edits: &'a SparseSecondaryMap<NodeId, TextEditState>,
     semantics: &'a SparseSecondaryMap<NodeId, SemanticsNode>,
     locale: Option<&'a smol_str::SmolStr>,
-    font_size: f32,
+    viewport: ViewportMetrics,
     baselines: bool,
 }
 
@@ -1053,7 +1073,8 @@ impl LeafSources<'_> {
         measure: &mut impl FnMut(LeafMeasureInput<'_>) -> LeafMeasurement,
     ) -> taffy::LayoutOutput {
         let kind = &self.kinds[id];
-        let is_text = kind.text_content().is_some();
+        let text = self.kinds.text_content(id);
+        let is_text = text.is_some();
         let (edit, semantic) = if is_text {
             (self.edits.get(id), self.semantics.get(id))
         } else {
@@ -1068,8 +1089,16 @@ impl LeafSources<'_> {
                 let style = authored.resolve(
                     Direction::from_taffy(style.direction),
                     self.locale,
-                    self.font_size,
+                    self.viewport.root_font_size,
                 );
+                let style = if is_text {
+                    let style = self
+                        .theme
+                        .resolve_text_style(id, self.links, self.viewport, style);
+                    self.kinds.resolve_text_leaf(id, style)
+                } else {
+                    style
+                };
                 let presentation = if is_text {
                     TextPresentation::resolve(
                         id,
@@ -1085,6 +1114,7 @@ impl LeafSources<'_> {
                 measure(LeafMeasureInput {
                     id,
                     kind,
+                    text,
                     style,
                     known,
                     available: space,
@@ -1136,6 +1166,7 @@ pub(crate) struct LayoutState {
     flattened: Children,
     caches: LayoutCaches,
     styles: StyleLease,
+    split: SplitState,
     baseline_nodes: usize,
     roots: FxHashSet<NodeId>,
     pending: FxHashMap<NodeId, PendingLayout>,
@@ -1249,6 +1280,7 @@ impl LayoutState {
     ) {
         self.caches.release_heap_columns(record);
         self.styles.release_heap_columns(record);
+        self.split.release_heap_columns(record);
         release_column(record, "layout.nodes", self.nodes);
         release_column(record, "layout.children", self.children);
         release_column(record, "layout.flattened", self.flattened);
@@ -1286,7 +1318,7 @@ impl LayoutState {
         pub(crate) fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ = self.roots.iter().copied();
         pub(crate) fn direction(&self, node: NodeId) -> Direction = self.nodes[node].direction.unwrap_or(self.root_direction);
         pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags) -> () = {
-            if flags.contains(DirtyFlags::LAYOUT) {
+            if flags.contains(DirtyFlags::LAYOUT) && !self.is_exiting(id) {
                 let pending = self.pending.entry(id).or_default();
                 pending.style |= flags.contains(DirtyFlags::STYLE);
                 pending.external |= !self.applying_feedback;
@@ -1302,6 +1334,49 @@ impl LayoutState {
                 if reversed.y { -layout.scroll_height() } else { layout.scroll_height() },
             ])
         };
+    }
+
+    fn is_exiting(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(id)
+            .is_some_and(|entry| entry.flags.contains(LayoutFlags::EXITING))
+    }
+
+    fn exclude_from_layout(&mut self, id: NodeId) -> Option<NodeId> {
+        let entry = self.nodes.get_mut(id)?;
+        if entry.flags.contains(LayoutFlags::EXITING) {
+            return None;
+        }
+        let before = self.split.contribution(id, entry);
+        entry.flags.insert(LayoutFlags::EXITING);
+        let parent = entry.parent;
+        self.split
+            .update_parents(&self.nodes, parent, before, Default::default());
+        self.roots.remove(&id);
+        self.pending.remove(&id);
+        self.relative.remove(&id);
+        if let Some(parent) = parent {
+            self.detach_child(parent, id);
+        }
+        parent.filter(|&parent| !self.is_exiting(parent))
+    }
+
+    fn restore_exiting(&mut self, id: NodeId) -> Option<NodeId> {
+        let entry = self.nodes.get_mut(id)?;
+        if !entry.flags.contains(LayoutFlags::EXITING) {
+            return None;
+        }
+        entry.flags.remove(LayoutFlags::EXITING);
+        let parent = entry.parent;
+        let contribution = self.split.contribution(id, entry);
+        if let Some(parent) = parent {
+            self.attach_child(parent, id);
+        } else {
+            self.roots.insert(id);
+        }
+        self.split
+            .update_parents(&self.nodes, parent, Default::default(), contribution);
+        Some(parent.unwrap_or(id))
     }
 
     fn root_of(&self, mut id: NodeId) -> NodeId {
@@ -1368,7 +1443,11 @@ impl LayoutState {
         if let Some(mut node) = self.nodes.remove(id) {
             if let Some(parent) = node.parent {
                 self.detach_child(parent, id);
+                let before = self.split.contribution(id, &node);
+                self.split
+                    .update_parents(&self.nodes, Some(parent), before, Default::default());
             }
+            self.split.remove(id);
             self.styles.remove(id, node.style);
             self.baseline_nodes -= usize::from(node.flags.contains(LayoutFlags::BASELINE));
             self.caches.remove(id, &mut node);
@@ -1391,12 +1470,24 @@ impl LayoutState {
     }
 
     pub(crate) fn reparent(&mut self, child: NodeId, parent: Option<NodeId>) {
-        let crosses_surface = !self.relative.is_empty()
+        let exiting = self.is_exiting(child);
+        let crosses_surface = !exiting
+            && !self.relative.is_empty()
             && self.root_of(child) != parent.map_or(child, |id| self.root_of(id));
         let old = std::mem::replace(&mut self.nodes[child].parent, parent);
+        if old != parent {
+            let contribution = self.split.contribution(child, &self.nodes[child]);
+            self.split
+                .update_parents(&self.nodes, old, contribution, Default::default());
+            self.split
+                .update_parents(&self.nodes, parent, Default::default(), contribution);
+        }
         self.caches.contained.remove(child);
         if let Some(old) = old {
             self.detach_child(old, child);
+        }
+        if exiting {
+            return;
         }
         if let Some(parent) = parent {
             self.retire_surface(child);
@@ -1421,7 +1512,11 @@ impl LayoutState {
         parent: NodeId,
         children: impl IntoIterator<Item = NodeId>,
     ) {
-        let mut children = children.into_iter().peekable();
+        let nodes = &self.nodes;
+        let mut children = children
+            .into_iter()
+            .filter(|&child| !nodes[child].flags.contains(LayoutFlags::EXITING))
+            .peekable();
         if children.peek().is_none() {
             self.children.remove(parent);
         } else {
@@ -1455,20 +1550,31 @@ impl LayoutState {
     fn sync_contents(&mut self, styles: &StyleColumns, scope: &LayoutScope) {
         let mut refresh = FxHashSet::default();
         for (&id, work) in &self.pending {
-            if !scope.includes(&self.nodes, id) {
+            if self.is_exiting(id) || !scope.includes(&self.nodes, id) {
                 continue;
             }
-            let contents = styles.flags[id].display == Display::Contents;
+            let display = styles.flags[id].display;
+            let contents = display == Display::Contents;
             let entry = &mut self.nodes[id];
             let previous = entry.contents;
-            if work.style && contents != previous {
+            let hidden = display == Display::None;
+            if work.style
+                && (contents != previous || hidden != entry.flags.contains(LayoutFlags::HIDDEN))
+            {
+                let before = self.split.contribution(id, entry);
                 entry.contents = contents;
-                if contents {
-                    entry.measured = taffy::Layout::new();
-                    self.reveal_natural_boxes.remove(id);
-                } else {
-                    refresh.insert(id);
+                entry.flags.set(LayoutFlags::HIDDEN, hidden);
+                if contents != previous {
+                    if contents {
+                        entry.measured = taffy::Layout::new();
+                        self.reveal_natural_boxes.remove(id);
+                    } else {
+                        refresh.insert(id);
+                    }
                 }
+                let parent = entry.parent;
+                let next = self.split.contribution(id, entry);
+                self.split.update_parents(&self.nodes, parent, before, next);
             }
             if contents || previous {
                 let mut parent = id;
@@ -1505,7 +1611,7 @@ impl LayoutState {
     fn sync(
         &mut self,
         styles: &StyleColumns,
-        text_styles: &SparseSecondaryMap<NodeId, TextStyle>,
+        text_units: impl Fn(NodeId) -> UnitFlags,
         viewport: ViewportMetrics,
         scope: &LayoutScope,
         (previous, root_direction): (SurfaceLayout, Direction),
@@ -1513,7 +1619,10 @@ impl LayoutState {
     ) -> bool {
         let mut changed_units = UnitFlags::all();
         if let Some(last) = previous.viewport {
-            changed_units.set(UnitFlags::VIEWPORT, last.size != viewport.size);
+            changed_units.set(
+                UnitFlags::VIEWPORT | UnitFlags::TEXT_VIEWPORT,
+                last.size != viewport.size,
+            );
             changed_units.set(UnitFlags::SAFE_AREA, last.safe_area != viewport.safe_area);
             let font_changed = last.root_font_size != viewport.root_font_size;
             changed_units.set(UnitFlags::ROOT_FONT | UnitFlags::TEXT_REM, font_changed);
@@ -1522,7 +1631,8 @@ impl LayoutState {
             for (&node, &units) in &self.relative {
                 let changed = units & changed_units;
                 if !changed.is_empty() && scope.includes(&self.nodes, node) {
-                    self.pending.entry(node).or_default().style |= changed != UnitFlags::TEXT_REM;
+                    self.pending.entry(node).or_default().style |=
+                        !(changed - (UnitFlags::TEXT_REM | UnitFlags::TEXT_VIEWPORT)).is_empty();
                 }
             }
         }
@@ -1534,7 +1644,9 @@ impl LayoutState {
                 .filter(|(_, entry)| entry.style != Default::default())
             {
                 entry.style = Default::default();
-                self.pending.entry(id).or_default().style = true;
+                if !entry.flags.contains(LayoutFlags::EXITING) {
+                    self.pending.entry(id).or_default().style = true;
+                }
             }
         }
         self.sync_contents(styles, scope);
@@ -1555,6 +1667,9 @@ impl LayoutState {
             );
         }
         while let Some(node) = stack.pop() {
+            if nodes[node].flags.contains(LayoutFlags::EXITING) {
+                continue;
+            }
             let previous = nodes[node].direction;
             let inherited = nodes[node].parent.and_then(|p| nodes[p].direction);
             let direction = styles.layout[node]
@@ -1607,6 +1722,7 @@ impl LayoutState {
                     entry.flags.contains(LayoutFlags::STYLE_EDITED),
                 );
                 entry.style = id;
+                resolved.sync_split_lead(node, id, self.split.is_lead(node), changed);
                 if had_style && changed {
                     entry.flags.insert(LayoutFlags::STYLE_EDITED);
                 }
@@ -1618,8 +1734,8 @@ impl LayoutState {
             } else {
                 self.relative.get(&node).copied().unwrap_or_default()
             };
-            let font = text_styles.get(node).map(|style| style.font_size);
-            units.set(UnitFlags::TEXT_REM, matches!(font, Some(Length::Rem(_))));
+            units.remove(UnitFlags::TEXT_REM | UnitFlags::TEXT_VIEWPORT);
+            units |= text_units(node);
             if units.is_empty() {
                 self.relative.remove(&node);
             } else {
@@ -1634,7 +1750,10 @@ impl LayoutState {
                 .filter(|&id| !styles.reveal_widths.contains_key(id)),
         );
         for id in reveal_nodes {
-            if nodes[id].contents || !scope.includes(nodes, id) {
+            if nodes[id].contents
+                || nodes[id].flags.contains(LayoutFlags::EXITING)
+                || !scope.includes(nodes, id)
+            {
                 continue;
             }
             let parent_axis =
@@ -1663,6 +1782,7 @@ impl LayoutState {
                 if !resize
                     && (next.is_none()
                         || self.caches.contained.contains_key(node)
+                            && !self.split.contains(node)
                             && (self.baseline_nodes == 0
                                 || resolved.style(entry.style).contain == Contain::LAYOUT)
                             && !pending.get(&node).is_some_and(|work| work.style)
@@ -1735,6 +1855,57 @@ impl LayoutState {
 }
 
 impl UiTree {
+    /// Sets or removes the split scope established by this node's content box.
+    pub fn set_split_scope(
+        &mut self,
+        id: NodeId,
+        config: Option<SplitScopeConfig>,
+    ) -> Result<(), crate::TreeError> {
+        self.kind(id).ok_or(crate::TreeError::MissingNode)?;
+        if self.layout.split.set_scope(id, config) {
+            self.mark_dirty(id, DirtyFlags::LAYOUT);
+        }
+        Ok(())
+    }
+
+    /// Selects whether this node takes its width from the nearest effective split scope.
+    pub fn set_split_lead(&mut self, id: NodeId, enabled: bool) -> Result<(), crate::TreeError> {
+        self.kind(id).ok_or(crate::TreeError::MissingNode)?;
+        if self.layout.split.set_lead(&self.layout.nodes, id, enabled) {
+            self.mark_dirty(id, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn layout_split_flags(&self, id: NodeId) -> OmegaNodeFlags {
+        self.layout
+            .nodes
+            .get(id)
+            .map_or_else(OmegaNodeFlags::empty, |entry| {
+                self.layout.split.flags(id, entry)
+            })
+    }
+
+    /// Freezes the layout mirror at the last published geometry for this exiting node.
+    /// Call during the lifecycle's parent-first snapshot traversal.
+    pub(crate) fn exclude_exiting_snapshot_from_layout(&mut self, id: NodeId) {
+        if let Some(parent) = self.layout.exclude_from_layout(id) {
+            self.mark_dirty(parent, DirtyFlags::LAYOUT);
+        }
+    }
+
+    pub(crate) fn restore_exiting_snapshot_to_layout(&mut self, id: NodeId) {
+        if let Some(parent) = self.layout.restore_exiting(id) {
+            if parent != id {
+                self.sync_layout_child_order(parent);
+            }
+            self.mark_dirty(id, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
+            if parent != id {
+                self.mark_dirty(parent, DirtyFlags::LAYOUT);
+            }
+        }
+    }
+
     fn presented_layout(&self, id: NodeId) -> &SurfaceLayout {
         let state = &self.layout;
         if state.surfaces.is_empty() {
@@ -1830,6 +2001,15 @@ impl UiTree {
             self.root_locale.as_ref(),
             font_size,
         );
+        let mut viewport = self
+            .layout_view(id)
+            .unwrap_or_else(|| ViewportMetrics::new([0.0; 2]));
+        viewport.root_font_size = font_size;
+        let style = self
+            .omega_theme
+            .resolve_text_style(id, &self.links, viewport, style);
+        let style = self.kinds.resolve_text_leaf(id, style);
+        let style = self.resolve_omega_text_paint(id, style);
         (bounds, style)
     }
 
@@ -2074,7 +2254,7 @@ impl UiTree {
         let layout = &self.layout;
         let root = pass.root.map(|(root, _)| root);
         let previous = if let Some((root, sizing)) = pass.root {
-            if self.kind(root).is_none() {
+            if self.kind(root).is_none() || layout.is_exiting(root) {
                 return false;
             }
             if layout.root_sizing.get(root) != Some(&sizing) {
@@ -2171,7 +2351,7 @@ impl UiTree {
         } = pass;
         let metrics = metrics.sanitized();
         if let Some((root, sizing)) = root
-            && self.set_root_sizing(root, sizing).is_err()
+            && (self.layout.is_exiting(root) || self.set_root_sizing(root, sizing).is_err())
         {
             return;
         }
@@ -2234,6 +2414,9 @@ impl UiTree {
             } else {
                 let mut nodes = smallvec::SmallVec::<[NodeId; 16]>::from_slice(&scope.roots);
                 while let Some(id) = nodes.pop() {
+                    if self.layout.is_exiting(id) {
+                        continue;
+                    }
                     if self.kinds[id].text_content().is_some() {
                         self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::A11Y);
                     }
@@ -2306,6 +2489,7 @@ fn text_leaf_measure<'a>(
     move |LeafMeasureInput {
               id,
               kind,
+              text: content,
               style,
               known,
               available,
@@ -2315,7 +2499,7 @@ fn text_leaf_measure<'a>(
         if let (Some(width), Some(height)) = (known.width, known.height) {
             return (Size { width, height }, None);
         }
-        let (measured, first_line) = if let Some(content) = kind.text_content() {
+        let (measured, first_line) = if let Some(content) = content {
             // Taffy derives this content width from the known border box and its insets.
             let ((width, height), first_line) = text.measure_leaf(
                 (tree_id, id),
@@ -2339,6 +2523,24 @@ fn text_leaf_measure<'a>(
     }
 }
 
+fn text_relative_units(
+    id: NodeId,
+    authored: &SparseSecondaryMap<NodeId, TextStyle>,
+    theme: &OmegaTheme,
+    links: &SlotMap<NodeId, NodeLinks>,
+) -> UnitFlags {
+    let [rem, viewport] = theme.text_relative_lengths(id, links);
+    let mut units = UnitFlags::empty();
+    units.set(
+        UnitFlags::TEXT_REM,
+        rem || authored
+            .get(id)
+            .is_some_and(|style| matches!(style.font_size, Length::Rem(_))),
+    );
+    units.set(UnitFlags::TEXT_VIEWPORT, viewport);
+    units
+}
+
 fn check_leaf_measurements(
     tree: &mut UiTree,
     scope: &LayoutScope,
@@ -2351,11 +2553,12 @@ fn check_leaf_measurements(
         kinds: &tree.kinds,
         links: &tree.links,
         styles: &tree.text_styles,
+        theme: &tree.omega_theme,
         alignment: &tree.text_alignments,
         edits: &tree.text_edits,
         semantics: &tree.semantics,
         locale: tree.root_locale.as_ref(),
-        font_size: metrics.root_font_size,
+        viewport: metrics,
         baselines: false,
     };
     for (&id, work) in &mut layout.pending {
@@ -2365,6 +2568,7 @@ fn check_leaf_measurements(
         let node = &layout.nodes[id];
         if !node.flags.contains(LayoutFlags::LEAF_PROBES)
             || node.contents
+            || layout.split.scope(id).is_some()
             || tree.styles.flags[id].display == Display::None
             || layout.children.contains_key(id)
             || tree.styles.reveal(id) != [None; 2]
@@ -2372,7 +2576,9 @@ fn check_leaf_measurements(
         {
             continue;
         }
-        let style = resolved.style(node.style);
+        let style = resolved
+            .split_lead_style(id)
+            .unwrap_or_else(|| resolved.style(node.style));
         let calc = |handle, basis| resolved.calc(&tree.styles.calcs, handle, basis);
         work.stable_measure = layout.caches.measures_as_before(node, |input| {
             leaves.layout(input, id, style, &calc, &mut layout.measures, measure)
@@ -2420,7 +2626,7 @@ fn layout_surface(
     let layout = &mut tree.layout;
     let resize = layout.sync(
         &tree.styles,
-        &tree.text_styles,
+        |id| text_relative_units(id, &tree.text_styles, &tree.omega_theme, &tree.links),
         metrics,
         scope,
         (previous, direction),
@@ -2513,7 +2719,7 @@ fn layout_surface(
     for index in 0..tree.layers.len() {
         let (_, layer) = tree.layers.entry(index);
         let root = layer.root;
-        if !scope.includes(&tree.layout.nodes, root) {
+        if tree.layout.is_exiting(root) || !scope.includes(&tree.layout.nodes, root) {
             continue;
         }
         let Some(fit) = tree.layer_fit(root) else {
@@ -2571,11 +2777,15 @@ fn solve_layout_root(
     let [width, height] = metrics.size;
     let viewport = Size { width, height };
     let (layout, a11y_changes) = scratch.unwrap_or((&mut tree.layout, &mut tree.a11y_changes));
+    if layout.is_exiting(root) {
+        return false;
+    }
     let LayoutState {
         nodes,
         children,
         flattened,
         caches,
+        split,
         changed,
         root_sizing,
         measures,
@@ -2594,11 +2804,12 @@ fn solve_layout_root(
         kinds: &tree.kinds,
         links: &tree.links,
         styles: &tree.text_styles,
+        theme: &tree.omega_theme,
         alignment: &tree.text_alignments,
         edits: &tree.text_edits,
         semantics: &tree.semantics,
         locale: tree.root_locale.as_ref(),
-        font_size: metrics.root_font_size,
+        viewport: metrics,
         baselines: *baseline_nodes != 0,
     };
     let mut leaf = |input, id, style: &Style, calc: &dyn Fn(CalcHandle, f32) -> f32| {
@@ -2634,6 +2845,9 @@ fn solve_layout_root(
         }
         (RootSizing::Surface, None) => (viewport.map(AvailableSpace::Definite), None),
     };
+    if parent.is_none() && resolved.set_split_width(root, nodes[root].style, None) {
+        caches.clear(root, &mut nodes[root]);
+    }
     if resolved.prepare_popup(
         root,
         nodes[root].style,
@@ -2649,13 +2863,14 @@ fn solve_layout_root(
     // The correction can reflow content across the threshold again. Publish that correction
     // without applying another visibility change during this solve.
     for probe in [true, false] {
-        let popup = resolved.popup_style(root).map(|style| (root, style));
         let mut solve = Solve {
             nodes,
             children,
             flattened,
             styles: resolved,
-            popup,
+            root,
+            split,
+            active_split_frame: None,
             kinds: &tree.kinds,
             flags: &tree.styles.flags,
             layout_calcs: &tree.styles.calcs,
@@ -2712,6 +2927,9 @@ fn publish_layout(tree: &mut UiTree, on_layout: &mut impl FnMut(NodeId, bool)) -
             continue;
         };
         entry.post = PostState::Clean;
+        if entry.flags.contains(LayoutFlags::EXITING) {
+            continue;
+        }
         let bounds = layout_rect(entry.measured);
         let editor = !entry.contents && tree.text_edits.get(id).is_some();
         bounds_changed |= tree.write_local_bounds(id, bounds);
@@ -2751,6 +2969,166 @@ mod tests {
         NodeStyle, Transform2d,
         behaviors::{Layer, LayerKind, Placement, PlacementSize},
     };
+
+    #[test]
+    fn split_scope_revisits_an_old_probe_after_the_lead_width_changes() {
+        use taffy::{LayoutInput, LayoutPartialTree, RequestedAxis, RunMode, SizingMode};
+
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let lead = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        tree.set_split_scope(
+            root,
+            Some(SplitScopeConfig {
+                ratio: 0.5,
+                min_split: 0.0,
+                max_split: f32::INFINITY,
+                min_field: 0.0,
+                leaf_min: 0.0,
+            }),
+        )
+        .unwrap();
+        tree.set_split_lead(lead, true).unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 40.0])));
+
+        let layout = &mut tree.layout;
+        let (mut resolved, cold) = layout.styles.checkout();
+        assert!(!cold);
+        let mut measure = |input, _, style: &Style, calc: &dyn Fn(CalcHandle, f32) -> f32| {
+            compute_leaf_layout(input, style, calc, |_, _| Size {
+                width: 3.0,
+                height: 8.0,
+            })
+        };
+        let mut solve = Solve {
+            nodes: &mut layout.nodes,
+            children: &layout.children,
+            flattened: &layout.flattened,
+            styles: &mut resolved,
+            root,
+            split: &mut layout.split,
+            active_split_frame: None,
+            kinds: &tree.kinds,
+            flags: &tree.styles.flags,
+            layout_calcs: &tree.styles.calcs,
+            natural_node: None,
+            natural_boxes: &mut layout.reveal_natural_boxes,
+            caches: &mut layout.caches,
+            changed: &mut layout.changed,
+            scroll_modes: &tree.styles.scroll_modes,
+            gutter_changes: None,
+            measure: &mut measure,
+            baselines: false,
+            a11y_changes: &mut tree.a11y_changes,
+        };
+        let probe_input = |width, run_mode| LayoutInput {
+            known_dimensions: Size {
+                width: Some(width),
+                height: None,
+            },
+            known_dimensions_are_definite: Size {
+                width: true,
+                height: true,
+            },
+            available_space: Size {
+                width: AvailableSpace::Definite(width),
+                height: AvailableSpace::MaxContent,
+            },
+            sizing_mode: SizingMode::InherentSize,
+            axis: RequestedAxis::Both,
+            run_mode,
+            ..LayoutInput::HIDDEN
+        };
+        for width in [
+            80.0, 160.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0, 160.0, 80.0,
+        ] {
+            let output = solve
+                .compute_child_layout(taffy_id(root), probe_input(width, RunMode::ComputeSize));
+            assert_eq!(output.size.width, width);
+            assert_eq!(
+                solve.styles.split_lead_style(lead).unwrap().size.width,
+                length(width / 2.0)
+            );
+        }
+        let allocations = allocation_counter::measure(|| {
+            solve.compute_child_layout(taffy_id(root), probe_input(80.0, RunMode::ComputeSize));
+        });
+        assert_eq!(allocations.count_total, 0);
+        solve.compute_child_layout(taffy_id(root), probe_input(80.0, RunMode::PerformLayout));
+        assert_eq!(solve.nodes[lead].measured.size.width, 40.0);
+        resolved.checkin();
+    }
+
+    #[test]
+    fn layout_exclusion_keeps_snapshot_geometry_and_removes_its_split_prefix() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(200.0);
+                style.height = Length::Px(40.0);
+            }),
+        );
+        let bridge = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.display = Display::Contents;
+                }),
+            )
+            .unwrap();
+        let snapshot = tree
+            .spawn_child(
+                bridge,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(40.0);
+                    style.height = Length::Px(20.0);
+                }),
+            )
+            .unwrap();
+        let lead = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let field = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        tree.set_split_scope(
+            root,
+            Some(SplitScopeConfig {
+                ratio: 0.5,
+                min_split: 0.0,
+                max_split: f32::INFINITY,
+                min_field: 0.0,
+                leaf_min: 0.0,
+            }),
+        )
+        .unwrap();
+        tree.set_split_lead(lead, true).unwrap();
+        let metrics = ViewportMetrics::new([200.0, 40.0]);
+        tree.layout(LayoutPass::new(metrics));
+        let frozen = tree.local_bounds(snapshot);
+        assert_eq!(tree.bounds(lead).unwrap().width, 60.0);
+
+        tree.exclude_exiting_snapshot_from_layout(bridge);
+        tree.exclude_exiting_snapshot_from_layout(snapshot);
+        tree.reorder_children(root, &[bridge, field, lead]).unwrap();
+        tree.style_mut(snapshot, |style| style.width = Length::Px(70.0))
+            .unwrap();
+        tree.layout(LayoutPass::new(metrics));
+        assert_eq!(tree.local_bounds(snapshot), frozen);
+        assert_eq!(tree.bounds(lead).unwrap().width, 100.0);
+        assert_eq!(tree.bounds(lead).unwrap().x, 0.0);
+
+        tree.restore_exiting_snapshot_to_layout(bridge);
+        tree.restore_exiting_snapshot_to_layout(snapshot);
+        tree.layout(LayoutPass::new(metrics));
+        assert_eq!(tree.bounds(snapshot).unwrap().width, 70.0);
+        assert_eq!(tree.bounds(lead).unwrap().width, 30.0);
+    }
 
     #[test]
     fn clean_layout_measures_anchor_width_before_the_live_layout_catches_up() {

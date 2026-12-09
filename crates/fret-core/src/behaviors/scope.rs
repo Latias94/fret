@@ -1096,6 +1096,7 @@ impl UiTree {
                     })
                 })
                 && !self.pseudo_state(root).contains(PseudoState::EXITING)
+                && !self.is_exiting_snapshot(root)
                 && self.interaction_mount_live(root)
                 && self.portal_is_live(root)
         })

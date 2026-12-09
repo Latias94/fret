@@ -54,7 +54,7 @@ use super::{
     whitespace::WhiteSpaceMap,
 };
 use crate::{
-    NodeId, NodeKind, RemovalCursor, SeatId, TreeId, UiTree,
+    NodeId, RemovalCursor, SeatId, TreeId, UiTree,
     layout::{AvailableSpace, DEFAULT_ROOT_FONT_SIZE, Length},
     tree::{accessors, records},
 };
@@ -155,6 +155,38 @@ struct ProbeLayout {
     layout: Box<TextLayout>,
     width: WidthKey,
     cap_trim: Option<CapTrim>,
+}
+
+fn display_map(
+    text: &str,
+    style: ResolvedTextStyle<'_>,
+    ranges: &[Range<usize>],
+    mut retained: Option<Arc<DisplayMap>>,
+) -> Option<Arc<DisplayMap>> {
+    let mut fresh = WhiteSpaceMap::default();
+    let (spaces, retained_isolates) = match retained.as_mut().and_then(Arc::get_mut) {
+        Some(DisplayMap::Collapsed { spaces, isolates }) => (spaces, Some(isolates)),
+        _ => (&mut fresh, None),
+    };
+    if !spaces.collapse(text, style.white_space) {
+        return BidiMap::for_text(text, style.direction, ranges)
+            .map(|map| Arc::new(DisplayMap::Isolates(map)));
+    }
+    let ranges = ranges
+        .iter()
+        .map(|range| spaces.display_byte(range.start)..spaces.display_byte(range.end))
+        .filter(|range| !range.is_empty())
+        .collect::<SmallVec<[_; 4]>>();
+    let isolates = BidiMap::for_text(spaces.text(), style.direction, &ranges);
+    if let Some(slot) = retained_isolates {
+        *slot = isolates;
+        retained
+    } else {
+        Some(Arc::new(DisplayMap::Collapsed {
+            spaces: fresh,
+            isolates,
+        }))
+    }
 }
 
 #[derive(Debug)]
@@ -845,6 +877,7 @@ impl TextShaper {
                 && presentation == TextPresentation::default()
                 && style.visible_chars.is_none()
                 && style.visible_ratio.is_none()
+                && style.text_modifier_range.is_none()
         });
         let presentation = presentation.shaping_key();
         let (style, scale) = style.normalized(scale);
@@ -863,11 +896,11 @@ impl TextShaper {
             return false;
         }
         let map = match presentation.mask {
-            Some(mask) => Some(DisplayMap::Mask(MaskMap::build(
+            Some(mask) => Some(Arc::new(DisplayMap::Mask(MaskMap::build(
                 text,
                 mask,
                 presentation.single_line,
-            ))),
+            )))),
             None => {
                 let ranges = isolates()
                     .filter(|s| s.source == full_text)
@@ -883,22 +916,9 @@ impl TextShaper {
                 } else {
                     ranges
                 };
-                if let Some(spaces) = WhiteSpaceMap::collapse(text, style.white_space) {
-                    let ranges: SmallVec<[Range<usize>; 4]> = ranges
-                        .iter()
-                        .map(|range| {
-                            spaces.display_byte(range.start)..spaces.display_byte(range.end)
-                        })
-                        .filter(|range| !range.is_empty())
-                        .collect();
-                    let isolates = BidiMap::for_text(spaces.text(), style.direction, &ranges);
-                    Some(DisplayMap::Collapsed { spaces, isolates })
-                } else {
-                    BidiMap::for_text(text, style.direction, ranges).map(DisplayMap::Isolates)
-                }
+                display_map(text, style, ranges, entry.map.take())
             }
-        }
-        .map(Arc::new);
+        };
         let rich = rich.filter(|_| !presentation.is_masked());
         let style_changed = entry.font_rev != Some(self.font_db_rev)
             || entry.scale() != scale
@@ -926,11 +946,18 @@ impl TextShaper {
         entry.probe = None;
         entry.canonical_width = None;
         entry.map = map;
-        entry.numeric = numeric_width
-            .filter(|_| entry.map.is_none())
-            .and_then(|width| {
-                self.prepare_numeric(key, text, style, scale, width, &mut entry.glyphs)
-            });
+        // Collapsed counters can reuse a proven single line using the display bytes.
+        let counter = match entry.map.as_deref() {
+            None if style.tabular_nums => Some(text),
+            Some(DisplayMap::Collapsed {
+                spaces,
+                isolates: None,
+            }) => Some(spaces.text()),
+            _ => None,
+        };
+        entry.numeric = numeric_width.zip(counter).and_then(|(width, text)| {
+            self.prepare_numeric(key, text, style, scale, width, &mut entry.glyphs)
+        });
         if let Some(line) = entry.numeric {
             // A numeric entry must not keep the previous content's shape attached to it.
             if entry.layout.text_len() != 0 {
@@ -1400,9 +1427,9 @@ impl TextLayoutCache {
         id: NodeId,
         ranges: &[Range<usize>],
     ) -> bool {
-        let source = match tree.kind(id) {
-            Some(NodeKind::Text(s)) => s,
-            Some(NodeKind::RichText(rich)) => &rich.text,
+        let source = match tree.text_content(id) {
+            Some(TextContent::Plain(text)) => text,
+            Some(TextContent::Rich(rich)) => rich.text.as_str(),
             _ => return false,
         };
         if ranges
@@ -1418,11 +1445,11 @@ impl TextLayoutCache {
             .get(&key.0)
             .and_then(|input| input.isolates.get(&id));
         if previous.map_or(ranges.is_empty(), |s| {
-            s.source == *source && s.ranges.as_ref() == ranges
+            s.source.as_str() == source && s.ranges.as_ref() == ranges
         }) {
             return false;
         }
-        let source = source.clone();
+        let source = SmolStr::new(source);
         if !self.trees.contains_key(&key.0) {
             self.bind_tree(tree, 1.0);
         }
@@ -1484,7 +1511,7 @@ impl TextLayoutCache {
         id: NodeId,
         for_inline_boxes: bool,
     ) -> Option<(&CachedTextLayout, Rect)> {
-        let content = tree.kind(id)?.text_content()?;
+        let content = tree.text_content(id)?;
         let key = (tree.id(), id);
         let scale = tree
             .text_raster_scale(id)
@@ -1661,19 +1688,13 @@ impl TextLayoutCache {
         id: NodeId,
     ) -> impl Iterator<Item = (u64, Rect)> + '_ {
         let preserve_text = tree.text_edit(id).is_some();
-        let reveal = tree
-            .kind(id)
-            .and_then(NodeKind::text_content)
-            .and_then(|content| {
-                after_shape_limit(
-                    tree.text_layout_inputs(id).1,
-                    tree.text_presentation(id),
-                    match content {
-                        TextContent::Plain(text) => text,
-                        TextContent::Rich(rich) => &rich.text,
-                    },
-                )
-            });
+        let reveal = tree.text_content(id).and_then(|content| {
+            after_shape_limit(
+                tree.text_layout_inputs(id).1,
+                tree.text_presentation(id),
+                content.as_str(),
+            )
+        });
         self.geometry(tree, id, true)
             .filter(|(entry, _)| entry.rich.is_some())
             .into_iter()
@@ -1828,7 +1849,7 @@ impl TextLayoutCache {
         pub(crate) fn may_paint(&self, tree: &UiTree, (id, outer): (NodeId, Rect), offset: [f32; 2], clip: Rect,
             (scale, root_font_size, snap): (f32, f32, Option<PixelSnap>),
         ) -> bool = {
-            let NodeKind::Text(value) = &tree.kinds[id] else { return true; };
+            let Some(TextContent::Plain(value)) = tree.text_content(id) else { return true; };
             let (bounds, style) = tree.text_layout_inputs_at(id, outer, root_font_size);
             let y = bounds.y + offset[1];
             let margin = 2.0 * style.font_size.max(DEFAULT_ROOT_FONT_SIZE)
@@ -2227,7 +2248,7 @@ impl TextLayoutCache {
                 tree.has_layout_children(id)
             });
         let align = tree.text_alignment(id, edit, semantic);
-        let fill = tree.styles.visual[id].text_color;
+        let fill = tree.node_foreground(id);
         let effect = tree.glyph_effect(style);
         let reveal = after_shape_limit(
             style,

@@ -121,34 +121,54 @@ fn append(bytes: &mut Vec<u8>, text: &str) -> fmt::Result {
 /// Text bytes retained by a leaf so identical values can reuse their shaped geometry.
 #[derive(Debug, Default)]
 pub struct CachedLeafText {
-    bytes: Vec<u8>,
+    text: Option<String>,
 }
 
 impl CachedLeafText {
     /// Preallocates the leaf's byte buffer, when memory is available.
     pub fn with_capacity(capacity: usize) -> Self {
-        let mut cache = Self::default();
-        let _ = cache.bytes.try_reserve_exact(capacity);
-        cache
+        let mut text = String::new();
+        let _ = text.try_reserve_exact(capacity);
+        Self { text: Some(text) }
     }
 
     /// Returns the current cached UTF-8 bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.as_str().as_bytes()
+    }
+
+    /// Borrows the retained text without copying or revalidating its UTF-8 bytes.
+    pub fn as_str(&self) -> &str {
+        self.text.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn retained(&self) -> Option<&str> {
+        self.text.as_deref()
     }
 
     /// Reuses the buffer to store new text. Returns `true` when the bytes changed.
     /// If capacity cannot grow, the existing text is retained.
     pub fn update_if_changed(&mut self, next: &str) -> bool {
-        if self.bytes == next.as_bytes() {
+        if self.as_str() == next {
             return false;
         }
-        let additional = next.len().saturating_sub(self.bytes.len());
-        if self.bytes.try_reserve(additional).is_err() {
+        self.store(next)
+    }
+
+    pub(crate) fn store(&mut self, next: &str) -> bool {
+        let mut new = String::new();
+        let text = self.text.as_mut().unwrap_or(&mut new);
+        if text
+            .try_reserve(next.len().saturating_sub(text.len()))
+            .is_err()
+        {
             return false;
         }
-        self.bytes.clear();
-        self.bytes.extend_from_slice(next.as_bytes());
+        text.clear();
+        text.push_str(next);
+        if self.text.is_none() {
+            self.text = Some(new);
+        }
         true
     }
 }

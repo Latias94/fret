@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
 use fret_render::{
-    Color, ColorMatrix, NineSliceStyle, Rect, SpriteRadialFill, TexturePaint, UvRect,
+    BgImagePaint, Color, ColorMatrix, GradientPayloadIndex, NineSliceStyle, Rect, SpriteRadialFill,
+    TexturePaint, UvRect,
 };
 
 use crate::batch::{Batch, Batcher, Pipeline};
@@ -23,10 +24,20 @@ pub(super) const SCROLL_OVERSCAN: f32 = 256.0;
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct QuadInstance {
     pub bounds: Rect,
+    // Solid RGBA, or an indexed gradient reference in the first word.
     pub fill: [f32; 4],
     pub effects: [f32; 4],
     // Clip, contour, decoration, and optional scroll group references.
     pub meta: Word,
+}
+
+impl QuadInstance {
+    pub(super) fn fill_word(fill: Color, gradient: Option<GradientPayloadIndex>) -> [f32; 4] {
+        gradient.map_or_else(
+            || fill.to_array(),
+            |index| [f32::from_bits(index.0), 0.0, 0.0, 0.0],
+        )
+    }
 }
 
 #[repr(C)]
@@ -67,6 +78,13 @@ impl ImageInstance {
             uv: [uv.u0, uv.v0, uv.u1, uv.v1],
             meta: [clip, flags, 0, 0],
         }
+    }
+
+    pub(super) fn with_bg_image(mut self, paint: BgImagePaint) -> Self {
+        self.meta[1] |= u32::from(paint.rtl) << 2;
+        self.meta[2] = paint.index.0;
+        self.meta[3] = unit_opacity(paint.opacity).to_bits();
+        self
     }
 
     pub(super) fn with_sprite_paint(
@@ -130,11 +148,13 @@ const _: () = {
 impl Pipeline {
     fn words(self) -> u32 {
         let bytes = match self {
-            Self::SimpleQuad | Self::Quad => size_of::<QuadInstance>(),
+            Self::SimpleQuad | Self::Quad | Self::GradientQuad => size_of::<QuadInstance>(),
             Self::Glyph(_) | Self::PrivateGlyph(_) => size_of::<GlyphInstance>(),
-            Self::Sprite(_) | Self::External(_) | Self::Backdrop(_) | Self::Layer(_) => {
-                size_of::<ImageInstance>()
-            }
+            Self::Sprite(_)
+            | Self::BgImage(_)
+            | Self::External(_)
+            | Self::Backdrop(_)
+            | Self::Layer(_) => size_of::<ImageInstance>(),
             Self::Custom(_) => size_of::<MaterialInstance>(),
             Self::RenderSlot(_) => 0,
         };

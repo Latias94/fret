@@ -203,7 +203,7 @@ impl UiPassState {
     }
 }
 
-fn storage_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Buffer {
+pub(super) fn storage_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,

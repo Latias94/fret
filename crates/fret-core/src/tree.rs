@@ -407,7 +407,15 @@ macro_rules! parse_enum {
 
 pub(crate) use parse_enum;
 
+mod mod_runtime;
 mod node;
+mod omega_exit;
+mod omega_paint;
+mod omega_text;
+pub(crate) mod omega_theme;
+pub use mod_runtime::{ModFrameDiagnostic, ModFrameUsage, ModRuntimeId};
+pub use omega_paint::ThemedBackground;
+pub use omega_theme::{ThemeLayoutProperty, ThemeMetricValue, ThemeScopeDiff};
 pub(crate) mod style;
 pub use node::NodeMut;
 use style::StyleColumns;
@@ -437,6 +445,8 @@ records! {
         #[error("node does not exist")] MissingNode,
         /// Reparenting would create a cycle.
         #[error("cannot reparent a node beneath itself or its descendant")] CycleDetected,
+        /// Reparenting would combine subtrees owned by different Mod mounts.
+        #[error("cannot reparent across Mod ownership")] ModOwnershipConflict,
         /// The proposed ordering does not contain exactly the current children.
         #[error("children must be a permutation of the existing child list")] InvalidChildOrder,
         /// A material parameter block exceeds the inline payload capacity.
@@ -533,6 +543,7 @@ fn slot_index(id: NodeId) -> usize {
 pub(crate) struct KindColumn {
     indices: DenseColumn<u32>,
     payloads: Vec<(NodeId, NodeKind)>,
+    omega_text: SparseSecondaryMap<NodeId, omega_text::OmegaTextLeaf>,
 }
 
 impl KindColumn {
@@ -559,6 +570,7 @@ impl KindColumn {
     }
 
     fn remove(&mut self, id: NodeId) {
+        self.omega_text.remove(id);
         if let Some(row) = self.row(id) {
             self.indices[id] = u32::MAX;
             self.payloads.swap_remove(row);
@@ -723,10 +735,15 @@ tree_columns! {
         pub(crate) control_semantic_feedback: SparseSecondaryMap<NodeId, crate::semantics::SemanticFeedback>,
         control_display: SparseSecondaryMap<NodeId, Display>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
+        omega_backgrounds: SparseSecondaryMap<NodeId, ThemedBackground>,
+        omega_frozen_backgrounds: SparseSecondaryMap<NodeId, omega_paint::FrozenBackground>,
     }
     sets { pub(crate) pseudo_dirty, pub(crate) state_attr_dirty, pub(crate) finished_editing, pub(crate) text_effect_nodes, anim_frame_requests, }
     fields {
         pub(crate) links: SlotMap<NodeId, NodeLinks>,
+        frame_scratch: crate::omega::FrameScratchBytes,
+        pub(crate) omega_theme: omega_theme::OmegaTheme,
+        exit_snapshots: omega_exit::ExitSnapshots,
         dirty: DenseColumn<(Dirty, u32)>,
         dirty_queue: Vec<NodeId>,
         pub(crate) state_attr_names: crate::state::StateAttrNames,
@@ -750,6 +767,8 @@ tree_columns! {
         pub(crate) a11y_changes: A11yChanges,
         pub(crate) occupants: OccupantTable,
         pub(crate) dirty_visuals: bool,
+        mod_runtime: mod_runtime::ModRuntime,
+        omega_paint: omega_paint::OmegaPaint,
     }
     groups {
         pub(crate) styles: StyleColumns,
@@ -780,7 +799,7 @@ impl UiTree {
         old: Option<&SemanticsNode>,
         new: Option<&SemanticsNode>,
     ) -> DirtyFlags {
-        if self.kind(id).and_then(NodeKind::text_content).is_none() {
+        if self.text_content(id).is_none() {
             return DirtyFlags::empty();
         }
         let edit = self.text_edit(id);
@@ -1069,6 +1088,7 @@ impl UiTree {
         self.styles.insert(id, style);
         self.spatial.insert(id);
         self.layout.spawn(id, parent);
+        self.refresh_typography_node(id);
         self.sync_sticky_node(id);
         self.update_focus_candidate(id);
         self.track_observation(|stats| stats.spawned += 1);
@@ -1128,6 +1148,7 @@ impl UiTree {
         {
             return Err(TreeError::CycleDetected);
         }
+        self.check_mod_reparent(child, parent)?;
         self.reparent(child, old, Some(parent));
         Ok(())
     }
@@ -1167,6 +1188,7 @@ impl UiTree {
         self.invalidate_affines();
         self.state_parent_changed(child, state_parent);
         self.children_changed(old.into_iter().chain(parent));
+        self.refresh_omega_theme_subtree(child);
         self.mark_dirty(child, Dirty::ALL);
         let masked = |id| self.text_presentation(id).is_masked();
         if !self.semantics.is_empty() && old.is_some_and(masked) != parent.is_some_and(masked) {
@@ -1221,6 +1243,8 @@ impl UiTree {
             self.remove_focus_node(curr);
             self.motion.remove(curr);
             self.invalidate_exit(curr);
+            self.forget_exit_presentation(curr);
+            self.remove_omega_theme_node(curr);
             self.stop_scroll_motion(curr);
             self.layout.remove(curr);
             self.spatial.remove(curr);
@@ -1251,23 +1275,29 @@ impl UiTree {
         let Some(bounds) = self.bounds(id) else {
             return;
         };
+        // Presentation can move independently of lexical ownership.
         self.layout.reparent(id, parent);
         self.spatial.write(id, self.relative_bounds(id, bounds));
         self.invalidate_affines();
         if let Some(owner) = self.parent(id) {
-            self.layout.reorder_children(
-                owner,
-                self.child_lists
-                    .get(owner)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&id| !self.layers.separates_layout(id)),
-            );
+            self.sync_layout_child_order(owner);
             self.children_changed([owner]);
         }
         self.mark_dirty(id, Dirty::ALL);
     }
+
+    pub(crate) fn sync_layout_child_order(&mut self, parent: NodeId) {
+        self.layout.reorder_children(
+            parent,
+            self.child_lists
+                .get(parent)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&id| !self.layers.separates_layout(id)),
+        );
+    }
+
     fn push_child(&mut self, parent: NodeId, child: NodeId) {
         self.child_lists
             .entry(parent)
@@ -1370,7 +1400,8 @@ impl UiTree {
         });
         let hides_axis =
             |axis| axis == Overflow::Hidden || (axis == Overflow::Visible && flags.clip_children());
-        if !matches!(kind, NodeKind::Text(old) if single_line(old))
+        if self.kinds.has_cached_text(id)
+            || !matches!(kind, NodeKind::Text(old) if single_line(old))
             || !single_line(&text)
             || !fixed(layout.width)
             || !fixed(layout.height)
@@ -1398,7 +1429,7 @@ impl UiTree {
     pub(crate) fn set_kind(&mut self, id: NodeId, kind: NodeKind) -> Result<(), TreeError> {
         self.refresh_text_occupant(id);
         if let NodeKind::Text(text) = &kind {
-            if self.kind(id) == Some(&kind) {
+            if !self.kinds.has_cached_text(id) && self.kind(id) == Some(&kind) {
                 if let Some(edit) = self.text_edits.get_mut(id) {
                     edit.sync_external_authoritative(text.clone());
                     self.sync_text_draft(id);
@@ -1424,7 +1455,7 @@ impl UiTree {
         edit: impl FnOnce(&mut NodeKind) -> Option<bool>,
     ) -> Result<Option<bool>, TreeError> {
         self.links.get(id).ok_or(TreeError::MissingNode)?;
-        let (was_text, was_sprite, was_viewport, changed) = self.kinds.edit(id, |kind| {
+        let (was_text, was_sprite, was_viewport, mut changed) = self.kinds.edit(id, |kind| {
             (
                 kind.text_content().is_some(),
                 matches!(kind, NodeKind::Sprite { .. }),
@@ -1432,6 +1463,9 @@ impl UiTree {
                 edit(kind),
             )
         });
+        if changed.is_some() && self.kinds.clear_cached_text(id) {
+            changed = Some(true);
+        }
         if changed == Some(true) {
             let kind = &self.kinds[id];
             let is_text = kind.text_content().is_some();
@@ -1468,6 +1502,9 @@ impl UiTree {
                         self.refresh_text_pseudo(id);
                     }
                 }
+            }
+            if was_text && !is_text {
+                self.kinds.omega_text.remove(id);
             }
             let mut flags = PAINT_A11Y;
             flags.set(Dirty::LAYOUT, was_text || is_text);

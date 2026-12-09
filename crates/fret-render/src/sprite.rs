@@ -2,9 +2,10 @@
 
 use std::f32::consts::TAU;
 
-use crate::{Rect, TextureFit, TexturePaint, UvRect};
+use crate::{GpuBgImagePayload, Rect, TextureFit, TexturePaint, UvRect, clamp_nine_slice_insets};
 
 const SLICE_EPSILON: f32 = 0.00001;
+const FIT_EDGE_EPSILON: f32 = 0.000001;
 
 /// How an axis of the middle slice fits its destination extent.
 #[repr(u8)]
@@ -204,6 +205,18 @@ fn slice_axis(
     } else {
         ([0.0; 2], [0.0; 2])
     };
+    slice_axis_with_insets(unit, dst_size, src_size, dst, src, scale, mode)
+}
+
+fn slice_axis_with_insets(
+    unit: f32,
+    dst_size: f32,
+    src_size: f32,
+    dst: [f32; 2],
+    src: [f32; 2],
+    scale: f32,
+    mode: AxisStretchMode,
+) -> (f32, bool) {
     let point = unit * dst_size;
     if point < dst[0] && dst[0] > 0.0 {
         return (point / dst[0] * src[0], false);
@@ -229,6 +242,93 @@ fn slice_axis(
     let inset = 0.5_f32.min(src_center * 0.5);
     let texel = ((phase - phase.floor()) * src_center).clamp(inset, src_center - inset);
     (src[0] + texel, true)
+}
+
+/// Maps a point in the background box to a themed image's UV. Image fit is centered.
+/// Repeated axes tile at natural texel size between the fitted borders.
+#[must_use]
+pub fn map_bg_image_local_to_uv(
+    point: [f32; 2],
+    bounds: Rect,
+    texture_size: [f32; 2],
+    payload: &GpuBgImagePayload,
+    rtl: bool,
+) -> Option<[f32; 2]> {
+    let mut size = [bounds.width, bounds.height];
+    let offset = [point[0] - bounds.x, point[1] - bounds.y];
+    if size
+        .into_iter()
+        .chain(texture_size)
+        .any(|value| !value.is_finite() || value <= 0.0)
+        || !offset
+            .into_iter()
+            .zip(size)
+            .all(|(value, extent)| (0.0..=extent).contains(&value))
+    {
+        return None;
+    }
+    let mut unit = std::array::from_fn(|axis| offset[axis] / size[axis]);
+    let fit = payload.modes_packed & 0xff;
+    if (1..=3).contains(&fit) {
+        let ratio_x = size[0] / texture_size[0];
+        let ratio_y = size[1] / texture_size[1];
+        let contain = ratio_x.min(ratio_y);
+        let scale = match fit {
+            1 => contain,
+            2 => ratio_x.max(ratio_y),
+            _ => contain.min(1.0),
+        };
+        let fitted = texture_size.map(|extent| extent * scale);
+        if fitted
+            .into_iter()
+            .any(|extent| !extent.is_finite() || extent <= 0.0)
+        {
+            return None;
+        }
+        unit = std::array::from_fn(|axis| 0.5 + (unit[axis] - 0.5) * size[axis] / fitted[axis]);
+        if fit != 2 {
+            // Match the shader's half-open coverage at fitted edges despite interpolation error.
+            for (axis, value) in unit.iter_mut().enumerate() {
+                let epsilon = (FIT_EDGE_EPSILON * size[axis] / fitted[axis]).min(0.25);
+                if !(-epsilon..1.0 - epsilon).contains(value) {
+                    return None;
+                }
+                *value = value.clamp(0.0, 1.0);
+            }
+        }
+        size = fitted;
+    }
+
+    let mut insets = payload.slice_insets;
+    if rtl {
+        insets.swap(2, 3);
+    }
+    let repeat = (payload.modes_packed >> 8) & 3;
+    if insets == [0.0; 4] && repeat == 0 {
+        return Some(unit);
+    }
+    let [top, bottom, left, right] = clamp_nine_slice_insets(insets, size[0], size[1]);
+    let dst = [[left, right], [top, bottom]];
+    let [top, bottom, left, right] =
+        clamp_nine_slice_insets(insets, texture_size[0], texture_size[1]);
+    let src = [[left, right], [top, bottom]];
+    Some(std::array::from_fn(|axis| {
+        let mode = if repeat & (1 << axis) != 0 {
+            AxisStretchMode::Tile
+        } else {
+            AxisStretchMode::Stretch
+        };
+        let (texel, _) = slice_axis_with_insets(
+            unit[axis],
+            size[axis],
+            texture_size[axis],
+            dst[axis],
+            src[axis],
+            1.0,
+            mode,
+        );
+        texel / texture_size[axis].max(SLICE_EPSILON)
+    }))
 }
 
 fn atlas_coord(coord: f32, lo: f32, hi: f32, size: f32) -> f32 {

@@ -4,6 +4,16 @@ const PROJECTED_AA_FLAG: u32 = 8u;
 const DASHED_FLAG: u32 = 1u;
 const PADDING_BOX_CLIP_FLAG: u32 = 2u;
 
+struct GradientPayload {
+    header: u32,
+    angle: f32,
+    center: vec2<f32>,
+    colors: array<vec4<f32>, 8>,
+    positions: array<f32, 8>,
+}
+
+@group(1) @binding(0) var<storage, read> gradients: array<GradientPayload>;
+
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
     let word = instance * 4u;
@@ -294,6 +304,62 @@ fn gradient_fill(base: u32, kind: u32, count: u32, space: u32,
     return vec4<f32>(oklab_to_linear(straight) * color.a, color.a);
 }
 
+fn premultiplied_oklab(color: vec4<f32>) -> vec4<f32> {
+    if color.a <= 0.0 { return vec4<f32>(0.0); }
+    let rgb = color.rgb / color.a;
+    let lms = vec3<f32>(
+        dot(rgb, vec3<f32>(0.4122214708, 0.5363325363, 0.0514459929)),
+        dot(rgb, vec3<f32>(0.2119034982, 0.6806995451, 0.1073969566)),
+        dot(rgb, vec3<f32>(0.0883024619, 0.2817188376, 0.6299787005)),
+    );
+    let root = pow(max(lms, vec3<f32>(0.0)), vec3<f32>(1.0 / 3.0));
+    let lab = vec3<f32>(
+        dot(root, vec3<f32>(0.2104542553, 0.7936177850, -0.0040720468)),
+        dot(root, vec3<f32>(1.9779984951, -2.4285922050, 0.4505937099)),
+        dot(root, vec3<f32>(0.0259040371, 0.7827717662, -0.8086757660)),
+    );
+    return vec4<f32>(lab * color.a, color.a);
+}
+
+fn indexed_gradient_fill(index: u32, p: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let header = gradients[index].header;
+    let kind = header & 255u;
+    let count = (header >> 8u) & 255u;
+    if kind > 2u || count < 2u || count > 8u { return vec4<f32>(0.0); }
+    let angle = gradients[index].angle;
+    let center = gradients[index].center;
+    var params = vec4<f32>(center, 0.5, 0.5);
+    if kind == 0u {
+        params = vec4<f32>(cos(angle), sin(angle), 0.0, 0.0);
+    } else if kind == 2u {
+        params.z = fract(angle * 0.15915494309189535);
+    }
+    let amount = gradient_position(params, kind + 1u, p, size);
+    var left = 0u;
+    var right = 0u;
+    var weight = 0.0;
+    var offset = gradients[index].positions[0u];
+    if amount >= offset {
+        for (var stop = 1u; stop < count; stop += 1u) {
+            let next = gradients[index].positions[stop];
+            right = stop;
+            if amount < next {
+                weight = (amount - offset) / (next - offset);
+                break;
+            }
+            left = stop;
+            offset = next;
+        }
+    }
+    let left_color = gradients[index].colors[left];
+    let right_color = gradients[index].colors[right];
+    if (header & (1u << 16u)) == 0u { return mix(left_color, right_color, weight); }
+    let color = mix(premultiplied_oklab(left_color), premultiplied_oklab(right_color), weight);
+    if color.a <= 0.0 { return vec4<f32>(0.0); }
+    let rgb = max(oklab_to_linear(color.rgb / color.a), vec3<f32>(0.0));
+    return vec4<f32>(rgb * color.a, color.a);
+}
+
 @fragment
 fn fs_simple(input: FretVertex) -> @location(0) vec4<f32> {
     let word = input.instance;
@@ -304,8 +370,17 @@ fn fs_simple(input: FretVertex) -> @location(0) vec4<f32> {
     return fret_dither_sdr(fret_target_color(fill * (clip * opacity)), input.position.xy);
 }
 
-@fragment
-fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+struct QuadFragment {
+    style: vec4<f32>,
+    refs: vec4<u32>,
+    size: vec2<f32>,
+    p: vec2<f32>,
+    pixel_to_local: mat2x2<f32>,
+    clip: f32,
+    simple_scroll: bool,
+}
+
+fn quad_fragment(input: FretVertex) -> QuadFragment {
     let word = input.instance;
     var bounds = fret_float_word(word);
     let style = fret_float_word(word + 2u);
@@ -316,18 +391,28 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
         bounds = scroll_bounds(word, offset);
         simple_scroll = refs.y == 0u && all(offset == vec4<f32>(0.0));
     }
-    let flags = bitcast<u32>(style.y);
     let size = bounds.zw;
-    let half_size = size * 0.5;
-    let p = input.point - bounds.xy - half_size;
+    let p = input.point - bounds.xy - size * 0.5;
     // Derivatives must run before the clip discard.
     // Taking them on the smooth coordinates keeps both sides of a thin quad from cancelling.
     let pixel_to_local = mat2x2<f32>(dpdx(p), dpdy(p));
     let clip = fret_clip_coverage(input, refs.x);
+    return QuadFragment(style, refs, size, p, pixel_to_local, clip, simple_scroll);
+}
+
+fn quad_color(input: FretVertex, quad: QuadFragment, initial_fill: vec4<f32>) -> vec4<f32> {
+    let style = quad.style;
+    let refs = quad.refs;
+    let flags = bitcast<u32>(style.y);
+    let size = quad.size;
+    let half_size = size * 0.5;
+    let p = quad.p;
+    let pixel_to_local = quad.pixel_to_local;
+    let clip = quad.clip;
     let has_ring = (flags & RING_FLAG) != 0u;
     if clip == 0.0 && !has_ring { discard; }
-    var fill = fret_premultiply(fret_float_word(word + 1u));
-    if simple_scroll {
+    var fill = initial_fill;
+    if quad.simple_scroll {
         return fret_dither_sdr(fret_target_color(fill * (clip * style.z)), input.position.xy);
     }
     var border = vec4<f32>(0.0);
@@ -446,4 +531,18 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     color += outer * max(1.0 - color.a - ring.a, 0.0);
     // Fade the entire quad after blending its premultiplied paint layers.
     return fret_dither_sdr(fret_target_color((ring + color * clip) * style.z), input.position.xy);
+}
+
+@fragment
+fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+    let fill = fret_premultiply(fret_float_word(input.instance + 1u));
+    return quad_color(input, quad_fragment(input), fill);
+}
+
+@fragment
+fn fs_gradient(input: FretVertex) -> @location(0) vec4<f32> {
+    let quad = quad_fragment(input);
+    let index = fret_instances[input.instance + 1u].x;
+    let fill = indexed_gradient_fill(index, quad.p, quad.size);
+    return quad_color(input, quad, fill);
 }

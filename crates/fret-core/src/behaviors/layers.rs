@@ -540,7 +540,8 @@ impl UiTree {
         pub fn surface_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
             let available = !self.has_presentation_flag(surface, F::HIDDEN | F::DISABLED);
             self.layers.paint_order_in(surface).filter(move |layer| {
-                available && self.open_layer_stays_in_overlay_host(surface, *layer)
+                available && (self.exit_snapshot_portal_space(layer.root).is_some()
+                    || self.open_layer_stays_in_overlay_host(surface, *layer))
             })
         };
         pub(crate) fn interactive_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
@@ -1984,6 +1985,7 @@ impl UiTree {
                     || self.layers.portals.contains_key(&entry.layer.root)
             })
             .filter(|entry| changed_subtree.is_some() || !self.layer_is_retiring(entry.layer.root))
+            .filter(|entry| self.exit_snapshot_portal_space(entry.layer.root).is_none())
             .filter_map(|entry| {
                 if !self.open_layer_stays_in_overlay_host(entry.surface, entry.layer)
                     || !self.portal_is_live(entry.layer.root)
@@ -2036,7 +2038,7 @@ impl UiTree {
     }
 
     fn layer_is_retiring(&self, root: NodeId) -> bool {
-        self.scope_tree.presentation_is_exiting(root)
+        self.scope_tree.presentation_is_exiting(root) || self.is_exiting_snapshot(root)
     }
 
     fn close_layer_set(
@@ -2048,7 +2050,12 @@ impl UiTree {
         let mut recoveries = LayerRecoveries::new();
         closing.sort_by_key(|&root| self.logical_layer_ancestors(root).count());
         for root in closing.into_iter().rev() {
-            if normal_exit.is_some() && normal_exit != Some(root) && self.layer_is_retiring(root) {
+            if normal_exit.is_some_and(|exit| {
+                exit != root
+                    && (self.scope_tree.presentation_is_exiting(root)
+                        || self.has_explicit_exit_snapshot(exit)
+                            && self.is_lexically_within(root, exit))
+            }) {
                 continue;
             }
             let Some(index) = self

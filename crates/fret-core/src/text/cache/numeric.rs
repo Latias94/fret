@@ -64,8 +64,7 @@ impl TextShaper {
         width: AvailableSpace,
         out: &mut Vec<PositionedGlyph>,
     ) -> Option<NumericLine> {
-        if !style.tabular_nums
-            || style.alignment != Alignment::Start
+        if style.alignment != Alignment::Start
             || style.direction == TextDirection::Rtl
             || style.letter_spacing != 0.0
             || style.word_spacing != 0.0
@@ -197,9 +196,10 @@ impl TextShaper {
         }
         if glyphs.next().is_some()
             || bytes.iter().any(|&byte| table[usize::from(byte)].id == 0)
-            || table[b'0' as usize..=b'9' as usize]
-                .iter()
-                .any(|glyph| glyph.advance != table[b'0' as usize].advance)
+            || (style.tabular_nums
+                && table[b'0' as usize..=b'9' as usize]
+                    .iter()
+                    .any(|glyph| glyph.advance != table[b'0' as usize].advance))
         {
             return None;
         }
@@ -243,17 +243,17 @@ fn repertoire(text: &str) -> Option<u128> {
         return None;
     }
     let mut seen = 0_u128;
-    let mut suffix = 0;
+    let mut letters = 0;
     let mut space = false;
     for byte in text.bytes() {
         match byte {
-            b'a'..=b'z' | b'A'..=b'Z' => suffix += 1,
-            b' ' if suffix == 0 && !space => (),
-            b'0'..=b'9' | b'.' | b'-' | b'+' | b':' | b'%' | b'/' if suffix == 0 => (),
+            b'a'..=b'z' | b'A'..=b'Z' => letters += 1,
+            b' ' if !space => (),
+            b'0'..=b'9' | b'.' | b'-' | b'+' | b':' | b'%' | b'/' => (),
             _ => return None,
         }
         seen |= 1 << byte;
         space = byte == b' ';
     }
-    (seen & DIGITS != 0 && suffix <= 4).then_some(seen | DIGITS)
+    (seen & DIGITS != 0 && letters <= 4).then_some(seen | DIGITS)
 }

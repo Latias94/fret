@@ -475,6 +475,8 @@ fn validate_sample_count(
 
 impl WgpuUiRenderer {
     /// Returns the baseline limits to request when creating a device for the renderer.
+    /// Indexed paint also needs three storage buffers per shader stage and, for background images,
+    /// three samplers per shader stage.
     pub fn required_limits() -> wgpu::Limits {
         wgpu::Limits {
             max_storage_buffers_per_shader_stage: 2,

@@ -16,6 +16,8 @@ use super::{
     BatchKey, BatchResources, Bounds, ClipState, FrameStats, Geometry, IDENTITY, Matrix,
     PassTargetKey, Pipeline, PrepareSignature, PreparedPass, RenderError, ResourceRevisions,
     UiPassState, WgpuUiRenderer,
+    geometry::{quad_gradient, quad_pipeline},
+    indexed_paint::{IndexedPaint, PaintUploads},
     instances::{
         QuadInstance, SCROLL_OVERSCAN, ScrollGroup, incremental_upload, split_scroll_pixels,
     },
@@ -45,6 +47,7 @@ pub struct InstanceUpload<'a> {
 #[must_use = "submit the upload encoder and acknowledge its submission"]
 pub struct StagingUploadToken<'a> {
     state: &'a mut UiPassState,
+    paint_uploads: PaintUploads,
 }
 
 impl StagingUploadToken<'_> {
@@ -55,6 +58,7 @@ impl StagingUploadToken<'_> {
 
     /// Acknowledges the caller's submission of the encoder containing the upload.
     pub fn submitted(self, _submission: &wgpu::SubmissionIndex) {
+        self.paint_uploads.submitted(&mut self.state.paint_buffers);
         if let Some(frame) = &mut self.state.prepared {
             frame.awaiting_staging_submission = false;
         }
@@ -124,7 +128,7 @@ impl WgpuUiRenderer {
         target: (PassTargetKey, UiSurface),
         fonts: &impl FontResolver,
     ) -> Result<FrameStats, RenderError> {
-        self.prepare_frame(
+        let (stats, paint_uploads) = self.prepare_frame(
             state,
             queue,
             source,
@@ -138,7 +142,9 @@ impl WgpuUiRenderer {
                 upload.slice(..).copy_from_slice(bytes);
                 Ok(())
             },
-        )
+        )?;
+        paint_uploads.submitted(&mut state.paint_buffers);
+        Ok(stats)
     }
 
     /// Prepares a frame and returns the draw boundaries in recording order.
@@ -196,7 +202,7 @@ impl WgpuUiRenderer {
         fonts: &impl FontResolver,
         upload: InstanceUpload<'_>,
     ) -> Result<StagingUploadToken<'state>, RenderError> {
-        let stats = self.prepare_frame(
+        let (stats, paint_uploads) = self.prepare_frame(
             state,
             upload.queue,
             source,
@@ -215,7 +221,10 @@ impl WgpuUiRenderer {
         if let Some(frame) = &mut state.prepared {
             frame.awaiting_staging_submission = stats.instance_upload_bytes != 0;
         }
-        Ok(StagingUploadToken { state })
+        Ok(StagingUploadToken {
+            state,
+            paint_uploads,
+        })
     }
 
     fn prepare_frame(
@@ -226,7 +235,7 @@ impl WgpuUiRenderer {
         (target, surface): (PassTargetKey, UiSurface),
         fonts: &impl FontResolver,
         mut upload: impl FnMut(&wgpu::Buffer, u64, &[u8]) -> Result<(), RenderError>,
-    ) -> Result<FrameStats, RenderError> {
+    ) -> Result<(FrameStats, PaintUploads), RenderError> {
         if !Arc::ptr_eq(&state.renderer_id, &self.id) {
             return Err(RenderError::ForeignPassState);
         }
@@ -239,8 +248,10 @@ impl WgpuUiRenderer {
             }
             self.atlas.revision()
         };
+        let paint_payloads = list.paint_payloads();
         let signature = PrepareSignature {
             draw_list: list.cache_key(),
+            paint_payloads: paint_payloads.map(fret_render::PaintPayloadBuffer::cache_key),
             logical_size: surface.logical_size(),
             scale: surface.scale_factor(),
             world_space: matches!(surface, UiSurface::WorldSpace3D { .. }),
@@ -320,7 +331,7 @@ impl WgpuUiRenderer {
             state.last_stats.reset_prepasses();
             state.frame_buffers.observe_reuse();
             state.observe_retained_capacity(&self.device);
-            return Ok(state.last_stats);
+            return Ok((state.last_stats, PaintUploads::default()));
         }
         state
             .glyph_ink
@@ -487,7 +498,9 @@ impl WgpuUiRenderer {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .update_geometry(&geometry.transforms, instances_resized || clips_resized);
-        let incremental = previous && incremental_upload(size);
+        // An indexed paint revision can change while its instance words stay identical.
+        let incremental =
+            previous && (signature.paint_payloads.is_some() || incremental_upload(size));
         geometry.instances.stage(
             &geometry.batcher,
             &mut buffers.uploads,
@@ -523,6 +536,7 @@ impl WgpuUiRenderer {
         let mut scene_layers = [false; 2];
         let mut scene_masks = [false; 2];
         let mut filtered_scene_coverage = false;
+        let mut indexed_paint = [false; 2];
         for (index, batch) in geometry.batcher.batches.iter().enumerate() {
             let batch_target = if let Some(scope) = batch.key.scope.checked_sub(1) {
                 if geometry.layers.draws[scope as usize].pixels.is_none() {
@@ -536,6 +550,10 @@ impl WgpuUiRenderer {
             };
             let resources = match batch.key.pipeline {
                 Pipeline::SimpleQuad | Pipeline::Quad => BatchResources::Quad,
+                Pipeline::GradientQuad => {
+                    indexed_paint[IndexedPaint::Gradient as usize] = true;
+                    BatchResources::Quad
+                }
                 Pipeline::Glyph(page) | Pipeline::PrivateGlyph(page) => {
                     let (public, private) = state
                         .sandbox
@@ -554,7 +572,7 @@ impl WgpuUiRenderer {
                         distance,
                     }
                 }
-                Pipeline::Sprite(id) | Pipeline::External(id) => {
+                Pipeline::Sprite(id) | Pipeline::BgImage(id) | Pipeline::External(id) => {
                     let id = TextureId(id);
                     state
                         .revisions
@@ -563,10 +581,13 @@ impl WgpuUiRenderer {
                         .expect("collected texture revision")
                         .binding
                         .get_or_insert_with(|| Arc::clone(&self.textures[&id]));
-                    if matches!(batch.key.pipeline, Pipeline::Sprite(_)) {
-                        BatchResources::Sprite(id)
-                    } else {
-                        BatchResources::External(id)
+                    match batch.key.pipeline {
+                        Pipeline::BgImage(_) => {
+                            indexed_paint[IndexedPaint::BgImage as usize] = true;
+                            BatchResources::Sprite(id)
+                        }
+                        Pipeline::Sprite(_) => BatchResources::Sprite(id),
+                        _ => BatchResources::External(id),
                     }
                 }
                 Pipeline::Backdrop(id) => {
@@ -659,12 +680,26 @@ impl WgpuUiRenderer {
             layers.resize(geometry.layers.count(), cacheable);
             layers.retire_replaced(&geometry.layers.draws);
         }
+        let paint_uploads = self
+            .stage_paint(
+                &mut state.paint_buffers,
+                indexed_paint,
+                paint_payloads,
+                &limits,
+                &mut upload,
+            )
+            .inspect_err(|_| {
+                pins.clear();
+                state.resources.clear();
+                state.revisions.textures.clear();
+            })?;
+        stats.instance_upload_bytes += paint_uploads.bytes;
         state.pipeline_pins = [Some(target), layer_target]
             .map(|key| key.map(|key| Arc::clone(self.pipeline_owners.entry(key).or_default())));
         state.prepared = Some(pass);
         state.last_stats = stats;
         state.observe_retained_capacity(&self.device);
-        Ok(stats)
+        Ok((stats, paint_uploads))
     }
 
     fn preflight_compositing<'a>(
@@ -946,6 +981,7 @@ impl Geometry {
                     paint,
                     opacity,
                 } => {
+                    let gradient = quad_gradient(list, paint)?;
                     let paint = paint
                         .map(|id| {
                             list.quad_paint(id)
@@ -1001,12 +1037,7 @@ impl Geometry {
                     } else {
                         visible
                     };
-                    let simple = quad_style::plain_quad_style(1.0)[1].to_bits();
-                    let pipeline = if style.effects[1].to_bits() & simple != 0 {
-                        Pipeline::SimpleQuad
-                    } else {
-                        Pipeline::Quad
-                    };
+                    let pipeline = quad_pipeline(style.effects, gradient);
                     let mut effects = style.effects;
                     let (bounds, group, clip) = if moving {
                         let edges = [
@@ -1037,7 +1068,7 @@ impl Geometry {
                         .push_with_visible_bounds(key, ordering, visible);
                     self.instances.push(&QuadInstance {
                         bounds,
-                        fill: fill.to_array(),
+                        fill: QuadInstance::fill_word(fill, gradient),
                         effects,
                         meta: [clip, contour, 0, group],
                     });

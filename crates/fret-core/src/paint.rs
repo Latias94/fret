@@ -302,7 +302,9 @@ impl PaintNode {
     #[inline]
     fn rect(self, tree: &UiTree, layout_origin: Option<[f32; 2]>) -> Option<Rect> {
         match layout_origin {
-            Some(origin) => Some(tree.local_bounds(self.id)?.translated(origin)),
+            Some(origin) => tree
+                .exit_snapshot_bounds(self.id)
+                .or_else(|| Some(tree.local_bounds(self.id)?.translated(origin))),
             None => tree.bounds(self.id),
         }
     }
@@ -764,18 +766,17 @@ fn extract_impl<const PUBLIC: bool>(
         {
             damage.mark(PaintKey::Scrim(id), out);
         }
-        if preview.is_none() && tree.portal_host(id).is_some() {
+        let frozen_portal = tree.exit_snapshot_portal_space(id);
+        if preview.is_none() && (frozen_portal.is_some() || tree.portal_host(id).is_some()) {
             if let Some(scroll) = &mut scroll_paint {
                 scroll.unsupported = true;
                 return;
             }
-            let Some((world, panel_clip)) =
-                tree.portal_space(id).filter(|_| tree.portal_is_live(id))
-            else {
-                index = end;
-                continue;
-            };
-            let Some(viewport) = tree.placement_viewport(root) else {
+            let Some(((world, panel_clip), viewport)) = frozen_portal.or_else(|| {
+                tree.portal_space(id)
+                    .filter(|_| tree.portal_is_live(id))
+                    .zip(tree.placement_viewport(root))
+            }) else {
                 index = end;
                 continue;
             };
@@ -864,6 +865,7 @@ fn extract_impl<const PUBLIC: bool>(
                 let visual = &styles.visual[id];
                 let kind = &tree.kinds[id];
                 if matches!(kind, NodeKind::Box | NodeKind::Text(_))
+                    && tree.themed_background(id) == Default::default()
                     && visual.border_color.a == 0.0
                     && visual.border_width == 0.0
                     && visual.corners == Default::default()
@@ -884,7 +886,7 @@ fn extract_impl<const PUBLIC: bool>(
                             opacity,
                         });
                     }
-                    if text_allowed && let Some(content) = kind.text_content() {
+                    if text_allowed && let Some(content) = tree.text_content(id) {
                         text_cache.paint(
                             tree,
                             root,
@@ -994,6 +996,7 @@ fn extract_impl<const PUBLIC: bool>(
         if let Some(state) = scroll_paint.as_deref_mut()
             && (isolated
                 || paints_backdrop(tree, id, style.backdrop_blur)
+                || tree.themed_background(id) != Default::default()
                 || style.decoration.is_some()
                 || path.is_some()
                 || translation.is_none()
@@ -1101,8 +1104,7 @@ fn extract_impl<const PUBLIC: bool>(
                         .clip_snap(root, Affine2d::translation(offset))
                         .is_some_and(|snap| visible(snap.rect(bounds)))
             });
-        let hidden_text =
-            text_allowed && !visible && drawable && tree.kinds[id].text_content().is_some();
+        let hidden_text = text_allowed && !visible && drawable && tree.text_content(id).is_some();
         let visible_stroke = if !visible
             && drawable
             && let NodeKind::Icon(icon) = &tree.kinds[id]
@@ -1520,6 +1522,119 @@ fn icon_paint_bounds(
     world.bounds(icon.paint_bounds(content, tree.space_snap(id, world)))
 }
 
+fn paint_node_background(
+    tree: &UiTree,
+    id: NodeId,
+    style: &PaintStyle<'_>,
+    bounds: Rect,
+    opacity: f32,
+    out: &mut DrawList,
+) {
+    let background = tree.themed_background(id);
+    let (gradient, image) = if background == Default::default() {
+        (None, None)
+    } else {
+        tree.resolve_themed_background(id, background, out)
+    };
+    let view = style.decoration.map(|data| {
+        let mut view = data.as_view();
+        if let Some(offset) = style.ring_offset {
+            view.ring_offset = offset;
+        }
+        if gradient.is_some() {
+            view.gradient = None;
+        }
+        view
+    });
+    let border = style.border.sanitized();
+    let fill = style.visual.background;
+    let corners = style.corners;
+    let push_fill = |out: &mut DrawList, paint| {
+        if let Some(gradient) = gradient {
+            out.push_gradient_quad(bounds, gradient, border, opacity, paint);
+        } else {
+            out.push_quad(bounds, fill, border, opacity, paint);
+        }
+    };
+    let Some(image) = image else {
+        if gradient.is_some() || paints_quad(style) {
+            let decoration = view.map(|view| out.push_decoration_view(view));
+            push_fill(
+                out,
+                QuadPaint {
+                    border_color: style.visual.border_color,
+                    corners,
+                    decoration,
+                },
+            );
+        }
+        return;
+    };
+
+    let mut outer = SmallVec::<[BoxShadow; fret_render::MAX_BOX_SHADOWS]>::new();
+    let mut inset = SmallVec::<[BoxShadow; fret_render::MAX_BOX_SHADOWS]>::new();
+    if let Some(view) = view {
+        for &shadow in view.shadows.iter().take(fret_render::MAX_BOX_SHADOWS) {
+            if shadow.inset {
+                inset.push(shadow);
+            } else {
+                outer.push(shadow);
+            }
+        }
+    }
+    if fill.a > 0.0
+        || gradient.is_some()
+        || !outer.is_empty()
+        || view.is_some_and(|view| view.gradient.is_some())
+    {
+        let decoration = view.map(|view| {
+            out.push_decoration_view(fret_render::QuadDecorationView {
+                ring_width: 0.0,
+                shadows: &outer,
+                ..view
+            })
+        });
+        push_fill(
+            out,
+            QuadPaint {
+                corners,
+                decoration,
+                ..Default::default()
+            },
+        );
+    }
+    out.push_bg_image(
+        bounds,
+        image,
+        corners,
+        opacity,
+        tree.layout.direction(id).is_rtl(),
+    );
+    if style.visual.border_color.a > 0.0
+        || !inset.is_empty()
+        || view.is_some_and(|view| view.ring_width > 0.0 && view.ring_color.a > 0.0)
+    {
+        let decoration = view.map(|view| {
+            out.push_decoration_view(fret_render::QuadDecorationView {
+                gradient: None,
+                shadows: &inset,
+                ..view
+            })
+        });
+        out.push_quad(
+            bounds,
+            Color::TRANSPARENT,
+            border,
+            opacity,
+            QuadPaint {
+                border_color: style.visual.border_color,
+                corners,
+                decoration,
+            },
+        );
+    }
+}
+
 #[inline]
 fn paint_node(
     tree: &UiTree,
@@ -1539,27 +1654,8 @@ fn paint_node(
             saturation: tree.backdrop_saturation(id),
         });
     }
-    if visible && paints_quad(style) {
-        let decoration = style.decoration.map(|data| {
-            if let Some(offset) = style.ring_offset {
-                let mut view = data.as_view();
-                view.ring_offset = offset;
-                out.push_decoration_view(view)
-            } else {
-                out.push_decoration(data)
-            }
-        });
-        out.push_quad(
-            bounds,
-            style.visual.background,
-            style.border.sanitized(),
-            opacity,
-            QuadPaint {
-                border_color: style.visual.border_color,
-                corners: style.corners,
-                decoration,
-            },
-        );
+    if visible {
+        paint_node_background(tree, id, style, bounds, opacity, out);
     }
     let tint = || style.visual.tint.modulate_alpha(opacity);
     let paint_fallback = |out: &mut DrawList| {
@@ -1582,7 +1678,7 @@ fn paint_node(
         }
     };
     let kind = &tree.kinds[id];
-    if text_allowed && let Some(content) = kind.text_content() {
+    if text_allowed && let Some(content) = tree.text_content(id) {
         text_cache.paint(
             tree,
             root,
@@ -1596,7 +1692,7 @@ fn paint_node(
     match *kind {
         NodeKind::Box | NodeKind::Text(_) | NodeKind::RichText(_) => {}
         NodeKind::Icon(ref icon) => {
-            let color = style.visual.text_color.modulate_alpha(opacity);
+            let color = tree.node_foreground(id).modulate_alpha(opacity);
             if !icon.paths().is_empty()
                 && color.a > 0.0
                 && let Some(content) = tree.content_bounds(id)

@@ -218,15 +218,16 @@ fn node_footprint(
     footprint
 }
 
-fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) -> [Footprint; 3] {
+fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) -> [Footprint; 4] {
     if !has_area(bounds) {
-        return [Footprint::default(); 3];
+        return [Footprint::default(); 4];
     }
     let style = super::PaintStyle::new(tree, id);
     let pixel_snap = tree.space_snap(id, world);
     let snap = |rect: Rect| pixel_snap.map_or(rect, |snap| snap.rect(rect));
     let project = |rect| world.bounds(rect).filter(|&rect| has_area(rect));
-    let quad = if paints_quad(&style) {
+    let themed = tree.themed_background(id);
+    let quad = if paints_quad(&style) || themed.gradient.is_some() {
         let (shadow, ring) = style.quad_outsets();
         let bounds = snap(bounds);
         Footprint {
@@ -250,14 +251,10 @@ fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) ->
         .and_then(|rect| project(snap(rect)))
     };
     let content = match &tree.kinds[id] {
-        NodeKind::Text(text)
-            if style.visual.text_color.a > 0.0
-                && (!text.is_empty() || tree.text_edit(id).is_some()) =>
-        {
-            project(bounds)
+        NodeKind::Text(_) | NodeKind::RichText(_) => {
+            text_footprint(tree, id, bounds).and_then(project)
         }
-        NodeKind::RichText(text) if !text.text.is_empty() => project(bounds),
-        NodeKind::Icon(icon) if !icon.paths().is_empty() && style.visual.text_color.a > 0.0 => {
+        NodeKind::Icon(icon) if !icon.paths().is_empty() && tree.node_foreground(id).a > 0.0 => {
             icon_paint_bounds(tree, id, icon, world)
         }
         NodeKind::Sprite { texture: id, .. } => texture(Some(*id), Some(bounds)),
@@ -277,7 +274,46 @@ fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) ->
         clipped: rect.filter(|&rect| has_area(rect)),
         escaped_ring: None,
     };
-    [quad, clipped(content), clipped(backdrop)]
+    let background_image = themed.image.and_then(|_| project(snap(bounds)));
+    [
+        quad,
+        clipped(content),
+        clipped(backdrop),
+        clipped(background_image),
+    ]
+}
+
+fn text_footprint(tree: &UiTree, id: NodeId, bounds: Rect) -> Option<Rect> {
+    let text = tree.text_content(id)?;
+    if text.as_str().is_empty() && tree.text_edit(id).is_none() {
+        return None;
+    }
+    let authored = tree.text_style(id);
+    let effects = tree.omega_text_effects(id);
+    let mut footprint = (tree.node_foreground(id).a > 0.0
+        || matches!(text, crate::text::TextContent::Rich(_)))
+    .then_some(bounds);
+    if let Some(stroke) = effects
+        .stroke
+        .or_else(|| authored.and_then(|style| style.stroke))
+        && stroke.color.a > 0.0
+        && stroke.width.is_finite()
+        && stroke.width > 0.0
+    {
+        footprint = union(
+            footprint,
+            Some(bounds.outset(Default::default(), stroke.width * 0.5)),
+        );
+    }
+    if let Some(shadow) = effects
+        .shadow
+        .or_else(|| authored.and_then(|style| style.shadow))
+        && shadow.color.a > 0.0
+        && shadow.offset.into_iter().all(f32::is_finite)
+    {
+        footprint = union(footprint, Some(bounds.translated(shadow.offset)));
+    }
+    footprint
 }
 
 fn visible_in(rect: Option<Rect>, clip: Option<Rect>) -> Option<Rect> {

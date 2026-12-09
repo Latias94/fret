@@ -191,14 +191,22 @@ impl UiTree {
 
     /// The untransformed border box in surface layout coordinates.
     pub fn bounds(&self, id: NodeId) -> Option<Rect> {
+        if let Some(bounds) = self.exit_snapshot_bounds(id) {
+            return Some(bounds);
+        }
         let local = self.local_bounds(id)?;
         let mut parents: SmallVec<[NodeId; 16]> = SmallVec::new();
         let mut parent = self.layout.parent(id);
+        let mut origin = [0.0; 2];
         while let Some(id) = parent {
+            if let Some(bounds) = self.exit_snapshot_bounds(id) {
+                origin = [bounds.x, bounds.y];
+                break;
+            }
             parents.push(id);
             parent = self.layout.parent(id);
         }
-        let origin = parents.iter().rev().fold([0.0; 2], |[x, y], &id| {
+        let origin = parents.iter().rev().fold(origin, |[x, y], &id| {
             let rect = self.spatial.bounds[id];
             [x + rect.x, y + rect.y]
         });

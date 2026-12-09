@@ -8,22 +8,26 @@ struct Edit {
     display_end: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct WhiteSpaceMap {
     text: String,
     edits: Vec<Edit>,
 }
 
 impl WhiteSpaceMap {
-    pub(super) fn collapse(text: &str, mode: WhiteSpace) -> Option<Self> {
+    pub(super) fn collapse(&mut self, text: &str, mode: WhiteSpace) -> bool {
+        let Self {
+            text: output,
+            edits,
+        } = self;
+        output.clear();
+        edits.clear();
         let collapses = match mode {
             WhiteSpace::Normal | WhiteSpace::NoWrap => |ch: char| ch.is_ascii_whitespace(),
             WhiteSpace::PreLine => |ch| matches!(ch, ' ' | '\t'),
-            WhiteSpace::Pre | WhiteSpace::PreWrap => return None,
+            WhiteSpace::Pre | WhiteSpace::PreWrap => return false,
         };
         let mut chars = text.char_indices().peekable();
-        let mut edits = Vec::new();
-        let mut output = String::new();
         let mut copied = 0;
         let mut after_break = true;
         while let Some((start, ch)) = chars.next() {
@@ -52,13 +56,10 @@ impl WhiteSpaceMap {
             }
         }
         if edits.is_empty() {
-            return None;
+            return false;
         }
         output.push_str(&text[copied..]);
-        Some(Self {
-            text: output,
-            edits,
-        })
+        true
     }
 
     pub(super) fn text(&self) -> &str {

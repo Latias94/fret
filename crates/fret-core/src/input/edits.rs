@@ -1025,7 +1025,9 @@ impl UiTree {
         input: AuthoredEventInput,
         metadata: AuthoredEventMetadata<'_>,
     ) -> bool {
-        if self.authored_handler(source, event) != Some(handler)
+        if (!event.allowed_during_exit()
+            && (self.is_exiting_snapshot(source) || self.is_exiting_snapshot(origin)))
+            || self.authored_handler(source, event) != Some(handler)
             || input.surface.tree != self.id()
             || !self.accepts_trigger_payload(origin, input.payload.as_ref())
         {
@@ -1240,6 +1242,15 @@ impl UiTree {
     pub(super) fn retire_authored_input(&mut self, node: NodeId) {
         self.input.handlers.nodes.remove(node);
         self.cancel_path_edits(node);
+    }
+}
+
+impl EventKind {
+    pub(super) fn allowed_during_exit(&self) -> bool {
+        matches!(
+            self,
+            Self::AnimationStart | Self::AnimationCancel | Self::AnimationEnd | Self::TransitionEnd
+        )
     }
 }
 

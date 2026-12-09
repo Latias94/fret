@@ -33,13 +33,20 @@ impl UiTree {
             return None;
         }
         if raw & SEMANTICS_GENERATION_BIT == 0 {
-            return self.occupants.node_for_semantics_id(raw);
+            return self
+                .occupants
+                .node_for_semantics_id(raw)
+                .filter(|&id| !self.is_exiting_snapshot(id));
         }
         // Recover either slotmap generation that shares these low 63 bits.
         [raw, raw | (1 << 63)]
             .into_iter()
             .map(|id| NodeId::from(KeyData::from_ffi(id)))
-            .find(|&id| self.kind(id).is_some() && self.semantics_id(id) == raw)
+            .find(|&id| {
+                self.kind(id).is_some()
+                    && self.semantics_id(id) == raw
+                    && !self.is_exiting_snapshot(id)
+            })
     }
 
     /// Revokes a retained subtree's external semantic IDs without replacing its occupants.

@@ -2,7 +2,10 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -159,10 +162,18 @@ fn finite_non_negative(value: f32) -> f32 {
 }
 
 impl GradientRomTemplate {
-    fn resolve(
+    /// Packs this template using straight linear RGBA from the lexical ink resolver.
+    pub fn resolve(
         &self,
         theme: PaintThemeContextId,
         mut resolve_ink: impl FnMut(PaintThemeContextId, PaintInkRef) -> [f32; 4],
+    ) -> Option<GpuGradientPayload> {
+        self.resolve_stops(|ink| resolve_ink(theme, ink))
+    }
+
+    fn resolve_stops(
+        &self,
+        mut resolve_ink: impl FnMut(PaintInkRef) -> [f32; 4],
     ) -> Option<GpuGradientPayload> {
         let count = usize::from(self.stop_count);
         if !(2..=MAX_GRADIENT_STOPS).contains(&count) {
@@ -186,7 +197,7 @@ impl GradientRomTemplate {
             .zip(&mut payload.stop_positions);
         let input = self.stops_ink.into_iter().zip(self.stops_pos);
         for ((color, position), (ink, offset)) in output.zip(input).take(count) {
-            *color = premultiply_linear_rgba(resolve_ink(theme, ink));
+            *color = premultiply_linear_rgba(resolve_ink(ink));
             previous = finite_non_negative(offset).min(1.0).max(previous);
             *position = previous;
         }
@@ -195,7 +206,8 @@ impl GradientRomTemplate {
 }
 
 impl BgImageRomTemplate {
-    fn resolve(&self, tint: [f32; 4]) -> GpuBgImagePayload {
+    /// Packs this template with a resolved straight linear tint.
+    pub fn resolve(&self, tint: [f32; 4]) -> GpuBgImagePayload {
         GpuBgImagePayload {
             asset_id: self.asset_id,
             modes_packed: u32::from_le_bytes([self.fit, self.repeat, self.sampling, self.flags]),
@@ -206,18 +218,54 @@ impl BgImageRomTemplate {
     }
 }
 
+static PAYLOAD_IDS: AtomicU64 = AtomicU64::new(0);
+
+/// Non-consuming content identity for renderer upload caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PaintPayloadCacheKey {
+    /// Identity of the owning buffer.
+    pub id: u64,
+    /// Content revisions of the gradient and background image storage, respectively.
+    pub revisions: [u64; 2],
+    /// Visible row counts in the same order as `revisions`.
+    pub lengths: [usize; 2],
+}
+
 /// Storage buffer backing store with stable slots for themed ROM paint.
 ///
 /// Static indices belong to one template and one lexical theme context for
 /// the lifetime of the buffer. Call [`Self::begin_frame`] before emitting
 /// dynamic gradients and [`Self::take_dirty`] after all paint has been emitted.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PaintPayloadBuffer {
-    themes: HashMap<PaintThemeContextId, ThemePaintCache>,
-    gradients: GradientPayloads,
-    bg_images: Vec<GpuBgImagePayload>,
-    last_reported_gradient_len: usize,
-    dirty: bool,
+    id: u64,
+    themes: HashMap<Option<PaintThemeContextId>, ThemePaintCache>,
+    gradients: PayloadRows<GpuGradientPayload>,
+    bg_images: PayloadRows<GpuBgImagePayload>,
+    last_reported: Option<PaintPayloadCacheKey>,
+}
+
+impl Default for PaintPayloadBuffer {
+    fn default() -> Self {
+        Self {
+            id: PAYLOAD_IDS.fetch_add(1, Ordering::Relaxed),
+            themes: HashMap::new(),
+            gradients: PayloadRows::default(),
+            bg_images: PayloadRows::default(),
+            last_reported: None,
+        }
+    }
+}
+
+impl Clone for PaintPayloadBuffer {
+    fn clone(&self) -> Self {
+        Self {
+            themes: self.themes.clone(),
+            gradients: self.gradients.clone(),
+            bg_images: self.bg_images.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 impl PaintPayloadBuffer {
@@ -227,15 +275,15 @@ impl PaintPayloadBuffer {
         Self::default()
     }
 
-    /// Ends the lifetime of the previous frame's dynamic indices.
+    /// Ends the lifetime of the previous frame's transient indices.
     ///
     /// Truncates the visible gradient rows to the static watermark, retaining
     /// the backing storage to reuse and compare rows during the next frame.
     /// Dynamic slots below the watermark become available for reuse when
     /// static and dynamic emission interleave.
     pub fn begin_frame(&mut self) {
-        self.gradients.len = self.gradients.static_end;
-        self.gradients.used_reusable_slots = 0;
+        self.gradients.begin_frame();
+        self.bg_images.begin_frame();
     }
 
     /// Borrows the active gradient records as bytes for upload.
@@ -244,18 +292,35 @@ impl PaintPayloadBuffer {
     /// unreferenced rows below the static watermark.
     #[must_use]
     pub fn gradient_ssbo_bytes(&self) -> &[u8] {
-        bytemuck::cast_slice(
-            self.gradients
-                .rows
-                .get(..self.gradients.len)
-                .unwrap_or_default(),
-        )
+        bytemuck::cast_slice(self.gradients.active())
     }
 
     /// Borrows the background image records as bytes for upload.
     #[must_use]
     pub fn bg_image_ssbo_bytes(&self) -> &[u8] {
-        bytemuck::cast_slice(&self.bg_images)
+        bytemuck::cast_slice(self.bg_images.active())
+    }
+
+    /// Looks up a visible gradient row for an indexed draw.
+    #[must_use]
+    pub fn gradient(&self, index: GradientPayloadIndex) -> Option<&GpuGradientPayload> {
+        self.gradients.active().get(index.0 as usize)
+    }
+
+    /// Looks up a visible background image row for an indexed draw.
+    #[must_use]
+    pub fn bg_image(&self, index: BgImagePayloadIndex) -> Option<&GpuBgImagePayload> {
+        self.bg_images.active().get(index.0 as usize)
+    }
+
+    /// Returns a key that survives replay of identical warmed frame data.
+    #[must_use]
+    pub fn cache_key(&self) -> PaintPayloadCacheKey {
+        PaintPayloadCacheKey {
+            id: self.id,
+            revisions: [self.gradients.revision, self.bg_images.revision],
+            lengths: [self.gradients.len, self.bg_images.len],
+        }
     }
 
     /// Resolves a gradient template in a lexical theme context.
@@ -270,18 +335,71 @@ impl PaintPayloadBuffer {
         template: &GradientRomTemplate,
         resolve_ink: impl FnMut(PaintThemeContextId, PaintInkRef) -> [f32; 4],
     ) -> Option<GradientPayloadIndex> {
-        let theme = theme_cache(&mut self.themes, theme_ctx)?;
+        self.resolve_gradient_at_revision(template_id, theme_ctx, template, 0, resolve_ink)
+    }
+
+    /// Resolves a gradient keyed by a caller's revision of the template and its themed inks.
+    pub fn resolve_gradient_at_revision(
+        &mut self,
+        template_id: PaintTemplateId,
+        theme_ctx: PaintThemeContextId,
+        template: &GradientRomTemplate,
+        revision: u64,
+        mut resolve_ink: impl FnMut(PaintThemeContextId, PaintInkRef) -> [f32; 4],
+    ) -> Option<GradientPayloadIndex> {
+        self.resolve_gradient_slot(
+            Some(theme_ctx),
+            TemplateKey::Gradient(template_id),
+            template,
+            revision,
+            |ink| resolve_ink(theme_ctx, ink),
+        )
+    }
+
+    /// Resolves each gradient stop against its own lexical theme context.
+    /// `None` selects base inks and unused entries are ignored.
+    /// The revision includes changes to the template and the effective ink tables.
+    pub fn resolve_gradient_with_contexts(
+        &mut self,
+        template_id: PaintTemplateId,
+        mut contexts: [Option<PaintThemeContextId>; MAX_GRADIENT_STOPS],
+        template: &GradientRomTemplate,
+        revision: u64,
+        mut resolve_ink: impl FnMut(Option<PaintThemeContextId>, PaintInkRef) -> [f32; 4],
+    ) -> Option<GradientPayloadIndex> {
+        let count = usize::from(template.stop_count);
+        if !(2..=MAX_GRADIENT_STOPS).contains(&count) {
+            return None;
+        }
+        contexts[count..].fill(None);
+        let mut stops = contexts.into_iter();
+        self.resolve_gradient_slot(
+            contexts[0],
+            TemplateKey::LexicalGradient(template_id, contexts),
+            template,
+            revision,
+            |ink| resolve_ink(stops.next().flatten(), ink),
+        )
+    }
+
+    fn resolve_gradient_slot(
+        &mut self,
+        context: Option<PaintThemeContextId>,
+        key: TemplateKey,
+        template: &GradientRomTemplate,
+        revision: u64,
+        resolve_ink: impl FnMut(PaintInkRef) -> [f32; 4],
+    ) -> Option<GradientPayloadIndex> {
+        let theme = theme_cache(&mut self.themes, context)?;
         theme
-            .resolve(TemplateKey::Gradient(template_id), |slot| {
-                let payload = template.resolve(theme_ctx, resolve_ink)?;
-                let index = if let Some(index) = slot {
-                    *self.gradients.rows.get_mut(index as usize)? = payload;
-                    index
+            .resolve(key, revision, |slot| {
+                let payload = template.resolve_stops(resolve_ink)?;
+                if let Some(index) = slot {
+                    self.gradients.write(index as usize, payload)?;
+                    Some(index)
                 } else {
-                    self.gradients.push_static(payload)?
-                };
-                self.dirty = true;
-                Some(index)
+                    self.gradients.push_static(payload)
+                }
             })
             .map(GradientPayloadIndex)
     }
@@ -296,47 +414,85 @@ impl PaintPayloadBuffer {
         template_id: PaintTemplateId,
         theme_ctx: PaintThemeContextId,
         template: &BgImageRomTemplate,
+        resolve_ink: impl FnMut(PaintThemeContextId, PaintInkRef) -> [f32; 4],
+    ) -> Option<BgImagePayloadIndex> {
+        self.resolve_bg_image_at_revision(template_id, theme_ctx, template, 0, resolve_ink)
+    }
+
+    /// Resolves a background image keyed by the caller's template and themed tint revision.
+    pub fn resolve_bg_image_at_revision(
+        &mut self,
+        template_id: PaintTemplateId,
+        theme_ctx: PaintThemeContextId,
+        template: &BgImageRomTemplate,
+        revision: u64,
         mut resolve_ink: impl FnMut(PaintThemeContextId, PaintInkRef) -> [f32; 4],
     ) -> Option<BgImagePayloadIndex> {
-        let theme = theme_cache(&mut self.themes, theme_ctx)?;
+        self.resolve_bg_image_with_context(
+            template_id,
+            Some(theme_ctx),
+            template,
+            revision,
+            |ink| resolve_ink(theme_ctx, ink),
+        )
+    }
+
+    /// Resolves the background image tint in its effective lexical context.
+    /// `None` selects base inks. The revision includes changes to the template and ink tables.
+    pub fn resolve_bg_image_with_context(
+        &mut self,
+        template_id: PaintTemplateId,
+        context: Option<PaintThemeContextId>,
+        template: &BgImageRomTemplate,
+        revision: u64,
+        resolve_ink: impl FnOnce(PaintInkRef) -> [f32; 4],
+    ) -> Option<BgImagePayloadIndex> {
+        let theme = theme_cache(&mut self.themes, context)?;
         theme
-            .resolve(TemplateKey::BgImage(template_id), |slot| {
-                let payload = template.resolve(resolve_ink(theme_ctx, template.tint));
-                let index = if let Some(index) = slot {
-                    *self.bg_images.get_mut(index as usize)? = payload;
-                    index
+            .resolve(TemplateKey::BgImage(template_id), revision, |slot| {
+                let payload = template.resolve(resolve_ink(template.tint));
+                if let Some(index) = slot {
+                    self.bg_images.write(index as usize, payload)?;
+                    Some(index)
                 } else {
-                    let index = u32::try_from(self.bg_images.len()).ok()?;
-                    self.bg_images.try_reserve(1).ok()?;
-                    self.bg_images.push(payload);
-                    index
-                };
-                self.dirty = true;
-                Some(index)
+                    self.bg_images.push_static(payload)
+                }
             })
             .map(BgImagePayloadIndex)
     }
 
     /// Marks this context's slots for refresh after its `PAINT` state changes.
     pub fn invalidate_theme(&mut self, theme_ctx: PaintThemeContextId) {
-        if let Some(theme) = self.themes.get_mut(&theme_ctx) {
-            theme.invalidate();
+        for (&context, theme) in &mut self.themes {
+            if context == Some(theme_ctx) {
+                theme.invalidate();
+            } else {
+                for (key, slot) in &mut theme.slots {
+                    if matches!(key, TemplateKey::LexicalGradient(_, contexts) if contexts.contains(&Some(theme_ctx)))
+                    {
+                        slot.generation = INVALID_GENERATION;
+                    }
+                }
+            }
         }
     }
 
     /// Marks the gradient template's slots for refresh in every cached theme.
     pub fn invalidate_template_gradient(&mut self, template_id: PaintTemplateId) {
-        self.invalidate_template(TemplateKey::Gradient(template_id));
+        for theme in self.themes.values_mut() {
+            for (key, slot) in &mut theme.slots {
+                if matches!(*key, TemplateKey::Gradient(id) | TemplateKey::LexicalGradient(id, _) if id == template_id)
+                {
+                    slot.generation = INVALID_GENERATION;
+                }
+            }
+        }
     }
 
     /// Marks the background image template's slots for refresh in every cached theme.
     pub fn invalidate_template_bg_image(&mut self, template_id: PaintTemplateId) {
-        self.invalidate_template(TemplateKey::BgImage(template_id));
-    }
-
-    fn invalidate_template(&mut self, key: TemplateKey) {
         for theme in self.themes.values_mut() {
-            if let Some(slot) = theme.slots.get_mut(&key) {
+            if let Some(slot) = theme.slots.get_mut(&TemplateKey::BgImage(template_id)) {
                 slot.generation = INVALID_GENERATION;
             }
         }
@@ -350,11 +506,19 @@ impl PaintPayloadBuffer {
         &mut self,
         payload: GpuGradientPayload,
     ) -> Option<GradientPayloadIndex> {
-        let (index, changed) = self.gradients.push_dynamic(payload)?;
-        if changed {
-            self.dirty = true;
-        }
-        Some(GradientPayloadIndex(index))
+        self.gradients
+            .push_dynamic(payload)
+            .map(GradientPayloadIndex)
+    }
+
+    /// Retains an already packed background image for the current frame.
+    pub fn push_dynamic_bg_image(
+        &mut self,
+        payload: GpuBgImagePayload,
+    ) -> Option<BgImagePayloadIndex> {
+        self.bg_images
+            .push_dynamic(payload)
+            .map(BgImagePayloadIndex)
     }
 
     /// Consumes the upload signal for the current storage buffer contents.
@@ -362,35 +526,41 @@ impl PaintPayloadBuffer {
     /// Replaying the same dynamic payload bytes after [`Self::begin_frame`]
     /// leaves the signal clear when the final length and static slots agree.
     pub fn take_dirty(&mut self) -> bool {
-        let previous_len =
-            std::mem::replace(&mut self.last_reported_gradient_len, self.gradients.len);
-        std::mem::take(&mut self.dirty) || previous_len != self.gradients.len
+        let key = self.cache_key();
+        self.last_reported
+            .replace(key)
+            .map_or(key.lengths != [0; 2], |last| last != key)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TemplateKey {
     Gradient(PaintTemplateId),
+    LexicalGradient(
+        PaintTemplateId,
+        [Option<PaintThemeContextId>; MAX_GRADIENT_STOPS],
+    ),
     BgImage(PaintTemplateId),
 }
 
 const INVALID_GENERATION: u32 = u32::MAX;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct CachedSlot {
     index: u32,
     generation: u32,
+    source_revision: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ThemePaintCache {
     slots: HashMap<TemplateKey, CachedSlot>,
     generation: u32,
 }
 
 fn theme_cache(
-    themes: &mut HashMap<PaintThemeContextId, ThemePaintCache>,
-    theme: PaintThemeContextId,
+    themes: &mut HashMap<Option<PaintThemeContextId>, ThemePaintCache>,
+    theme: Option<PaintThemeContextId>,
 ) -> Option<&mut ThemePaintCache> {
     if !themes.contains_key(&theme) {
         themes.try_reserve(1).ok()?;
@@ -402,12 +572,14 @@ impl ThemePaintCache {
     fn resolve(
         &mut self,
         key: TemplateKey,
+        source_revision: u64,
         write: impl FnOnce(Option<u32>) -> Option<u32>,
     ) -> Option<u32> {
         if let Some(slot) = self.slots.get_mut(&key) {
-            if slot.generation != self.generation {
+            if slot.generation != self.generation || slot.source_revision != source_revision {
                 write(Some(slot.index))?;
                 slot.generation = self.generation;
+                slot.source_revision = source_revision;
             }
             return Some(slot.index);
         }
@@ -419,6 +591,7 @@ impl ThemePaintCache {
             CachedSlot {
                 index,
                 generation: self.generation,
+                source_revision,
             },
         );
         Some(index)
@@ -436,9 +609,10 @@ impl ThemePaintCache {
     }
 }
 
-#[derive(Debug, Default)]
-struct GradientPayloads {
-    rows: Vec<GpuGradientPayload>,
+#[derive(Debug, Default, Clone)]
+struct PayloadRows<T> {
+    rows: Vec<T>,
+    revision: u64,
     /// Length of the visible prefix. Retained rows beyond it support byte comparisons.
     len: usize,
     /// End of the prefix containing every static slot.
@@ -448,8 +622,17 @@ struct GradientPayloads {
     used_reusable_slots: usize,
 }
 
-impl GradientPayloads {
-    fn push_static(&mut self, payload: GpuGradientPayload) -> Option<u32> {
+impl<T: Pod> PayloadRows<T> {
+    fn begin_frame(&mut self) {
+        self.len = self.static_end;
+        self.used_reusable_slots = 0;
+    }
+
+    fn active(&self) -> &[T] {
+        self.rows.get(..self.len).unwrap_or_default()
+    }
+
+    fn push_static(&mut self, payload: T) -> Option<u32> {
         if let Some(&index) = self.reusable_slots.get(self.used_reusable_slots) {
             self.write(index as usize, payload)?;
             self.reusable_slots.swap_remove(self.used_reusable_slots);
@@ -468,32 +651,32 @@ impl GradientPayloads {
         Some(index)
     }
 
-    fn push_dynamic(&mut self, payload: GpuGradientPayload) -> Option<(u32, bool)> {
+    fn push_dynamic(&mut self, payload: T) -> Option<u32> {
         if let Some(&index) = self.reusable_slots.get(self.used_reusable_slots) {
-            let changed = self.write(index as usize, payload)?;
+            self.write(index as usize, payload)?;
             self.used_reusable_slots += 1;
-            return Some((index, changed));
+            return Some(index);
         }
 
         let index = u32::try_from(self.len).ok()?;
-        let changed = self.write(self.len, payload)?;
+        self.write(self.len, payload)?;
         self.len += 1;
-        Some((index, changed))
+        Some(index)
     }
 
-    fn write(&mut self, index: usize, payload: GpuGradientPayload) -> Option<bool> {
+    fn write(&mut self, index: usize, payload: T) -> Option<()> {
         if index == self.rows.len() {
             self.rows.try_reserve(1).ok()?;
             self.rows.push(payload);
-            return Some(true);
-        }
-
-        let row = self.rows.get_mut(index)?;
-        let changed = bytemuck::bytes_of(row) != bytemuck::bytes_of(&payload);
-        if changed {
+        } else {
+            let row = self.rows.get_mut(index)?;
+            if bytemuck::bytes_of(row) == bytemuck::bytes_of(&payload) {
+                return Some(());
+            }
             *row = payload;
         }
-        Some(changed)
+        self.revision = self.revision.wrapping_add(1);
+        Some(())
     }
 }
 

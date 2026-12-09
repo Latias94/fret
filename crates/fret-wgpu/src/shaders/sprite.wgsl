@@ -1,12 +1,25 @@
 @group(1) @binding(0) var atlas: texture_2d<f32>;
 @group(1) @binding(1) var atlas_sampler: sampler;
 
+struct BgImagePayload {
+    asset_id: u32,
+    modes: u32,
+    reserved: vec2<u32>,
+    tint: vec4<f32>,
+    insets: vec4<f32>,
+}
+
+@group(2) @binding(0) var<storage, read> bg_images: array<BgImagePayload>;
+@group(2) @binding(1) var bg_image_linear: sampler;
+@group(2) @binding(2) var bg_image_nearest: sampler;
+
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
     return fret_primitive_vertex(vertex, instance * 4u);
 }
 
 const SLICE_EPSILON: f32 = 0.00001;
+const FIT_EDGE_EPSILON: f32 = 0.000001;
 const TAU: f32 = 6.283185307179586;
 
 struct SliceSample {
@@ -72,6 +85,39 @@ fn atlas_coord(coord: f32, lo: f32, hi: f32, atlas_size: f32) -> f32 {
     return coord;
 }
 
+struct FittedImage {
+    unit: vec2<f32>,
+    size: vec2<f32>,
+    outside: bool,
+}
+
+fn fit_image(unit: vec2<f32>, dst_size: vec2<f32>, image_size: vec2<f32>, fit: u32, edge_epsilon: f32) -> FittedImage {
+    var size = dst_size;
+    var t = unit;
+    var outside = false;
+    if fit >= 1u && fit <= 3u && all(image_size > vec2<f32>(0.0)) {
+        // Use the live view extent so a texture swap can reuse prepared instance data.
+        let ratio = size / image_size;
+        let contain = min(ratio.x, ratio.y);
+        var scale = select(contain, max(ratio.x, ratio.y), fit == 2u);
+        if fit == 3u { scale = min(contain, 1.0); }
+        let fitted = image_size * scale;
+        outside = !all(fitted > vec2<f32>(0.0));
+        if !outside {
+            t = 0.5 + (t - 0.5) * size / fitted;
+            size = fitted;
+            if fit != 2u {
+                // Interpolated units can fall on either side of an exact pixel-center edge.
+                let epsilon = min(edge_epsilon * dst_size / fitted, vec2<f32>(0.25));
+                outside = any(t < -epsilon) || any(t >= vec2<f32>(1.0) - epsilon);
+                // Letterbox fragments still supply neighbors for the texture gradients.
+                t = clamp(t, vec2<f32>(0.0), vec2<f32>(1.0));
+            }
+        }
+    }
+    return FittedImage(t, size, outside);
+}
+
 @fragment
 fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let word = input.instance;
@@ -79,26 +125,10 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let uv = fret_float_word(word + 2u);
     let atlas_size = vec2<f32>(textureDimensions(atlas));
     let image_size = abs(uv.zw - uv.xy) * atlas_size;
-    let fit = (refs.y >> 3u) & 3u;
-    var size = fret_float_word(word).zw;
-    var t = input.unit;
-    var outside = false;
-    if fit != 0u && all(image_size > vec2<f32>(0.0)) {
-        // Use the live view extent so a texture swap can reuse prepared instance data.
-        let ratio = size / image_size;
-        let scale = select(max(ratio.x, ratio.y), min(ratio.x, ratio.y), fit == 1u);
-        let fitted = image_size * scale;
-        outside = !all(fitted > vec2<f32>(0.0));
-        if !outside {
-            t = 0.5 + (t - 0.5) * size / fitted;
-            size = fitted;
-            if fit == 1u {
-                outside = any(t < vec2<f32>(0.0)) || any(t >= vec2<f32>(1.0));
-                // Letterbox fragments still supply neighbors for the texture gradients.
-                t = clamp(t, vec2<f32>(0.0), vec2<f32>(1.0));
-            }
-        }
-    }
+    let fitted = fit_image(input.unit, fret_float_word(word).zw, image_size, (refs.y >> 3u) & 3u, 0.0);
+    let size = fitted.size;
+    var t = fitted.unit;
+    var outside = fitted.outside;
     var inset_scale = bitcast<f32>(refs.w);
     if (refs.y & (1u << 10u)) != 0u {
         let fill = fret_float_word(fret_aux_record(refs.w));
@@ -127,4 +157,48 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let coverage = fret_clip_coverage(input, refs.x);
     if coverage == 0.0 || outside { discard; }
     return fret_sampled_color(texel, fret_float_word(word + 1u), refs.y) * coverage;
+}
+
+fn straight_bg_texel(texel: vec2<i32>, last: vec2<i32>, flags: u32) -> vec4<f32> {
+    let clamped = clamp(texel, vec2<i32>(0), last);
+    return fret_sampled_linear(textureLoad(atlas, clamped, 0), vec4<f32>(1.0), flags);
+}
+
+fn sample_straight_bg_image(coord: vec2<f32>, size: vec2<f32>, flags: u32) -> vec4<f32> {
+    let position = clamp(coord, vec2<f32>(0.0), vec2<f32>(1.0)) * size - 0.5;
+    let base = vec2<i32>(floor(position));
+    let last = vec2<i32>(size) - 1;
+    let weight = fract(position);
+    let top = mix(straight_bg_texel(base, last, flags),
+                  straight_bg_texel(base + vec2<i32>(1, 0), last, flags), weight.x);
+    let bottom = mix(straight_bg_texel(base + vec2<i32>(0, 1), last, flags),
+                     straight_bg_texel(base + vec2<i32>(1, 1), last, flags), weight.x);
+    return mix(top, bottom, weight.y);
+}
+
+@fragment
+fn fs_bg_image(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let refs = fret_instances[word + 3u];
+    let payload = bg_images[refs.z];
+    let image_size = vec2<f32>(textureDimensions(atlas));
+    let fitted = fit_image(input.unit, fret_float_word(word).zw, image_size, payload.modes & 255u, FIT_EDGE_EPSILON);
+    let coverage = fret_clip_coverage(input, refs.x);
+    if coverage == 0.0 || fitted.outside { discard; }
+    let rtl = (refs.y & 4u) != 0u;
+    let x_insets = select(payload.insets.zw, payload.insets.wz, rtl);
+    let repeat = payload.modes >> 8u;
+    let x = slice_axis(fitted.unit.x, fitted.size.x, image_size.x, x_insets, 1.0, repeat & 1u);
+    let y = slice_axis(fitted.unit.y, fitted.size.y, image_size.y, payload.insets.xy, 1.0, (repeat >> 1u) & 1u);
+    let coord = vec2<f32>(x.unit, y.unit);
+    // The payload selects base-level filtering with clamp addressing, as on the CPU.
+    var linear: vec4<f32>;
+    if ((payload.modes >> 16u) & 255u) == 1u {
+        linear = fret_sampled_linear(textureSampleLevel(atlas, bg_image_nearest, coord, 0.0), vec4<f32>(1.0), refs.y);
+    } else if (refs.y & 1u) == 0u {
+        linear = sample_straight_bg_image(coord, image_size, refs.y);
+    } else {
+        linear = fret_sampled_linear(textureSampleLevel(atlas, bg_image_linear, coord, 0.0), vec4<f32>(1.0), refs.y);
+    }
+    return fret_target_color(linear * payload.tint * (bitcast<f32>(refs.w) * coverage));
 }

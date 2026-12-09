@@ -80,8 +80,9 @@ pub use text::{
     RichTokenPaint, RichTokenVisual, TextModifierRange, TextModifierUnit, Utf16Range,
 };
 pub use tree::{
-    ClipPath, DirtyFlags, FocusMode, NodeId, NodeKind, NodeMut, NodeStyle, PointerFilter,
-    PseudoChange, PseudoState, Transform2d, TreeError, TreeId, UiTree,
+    ClipPath, DirtyFlags, FocusMode, ModFrameDiagnostic, ModFrameUsage, ModRuntimeId, NodeId,
+    NodeKind, NodeMut, NodeStyle, PointerFilter, PseudoChange, PseudoState, ThemedBackground,
+    Transform2d, TreeError, TreeId, UiTree,
 };
 pub use value::{PathId, UiValue};
 

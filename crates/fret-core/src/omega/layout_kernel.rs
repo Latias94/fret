@@ -676,12 +676,22 @@ pub struct ModRuntimeDiagnostic {
     pub limits: ModRuntimeUsage,
 }
 
+/// Blur radius and ceiling at the first frame quota breach.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModBlurBreach {
+    /// Reported live radius, in logical density-independent pixels.
+    pub radius_dp: f32,
+    /// Effective mount ceiling, capped at 64 dp.
+    pub limit_dp: f32,
+}
+
 /// Records quota breaches during layout and settles rollback only during frame preparation.
 #[derive(Debug)]
 pub struct ModRuntimeLedger {
     limits: ModRuntimeUsage,
     state: ModRuntimeState,
     overflow: ModRuntimeUsage,
+    blur_breach: Option<ModBlurBreach>,
 }
 
 impl ModRuntimeLedger {
@@ -691,6 +701,7 @@ impl ModRuntimeLedger {
             limits,
             state: ModRuntimeState::Active,
             overflow: ModRuntimeUsage::default(),
+            blur_breach: None,
         }
     }
 
@@ -701,11 +712,42 @@ impl ModRuntimeLedger {
 
     /// Records a live usage sample. The first breach latches quarantine with no tree mutation.
     pub fn record_usage(&mut self, usage: ModRuntimeUsage) -> ModRuntimeState {
-        if self.state == ModRuntimeState::Active && !usage.fits_within(self.limits) {
+        self.record(usage, None)
+    }
+
+    /// Also checks the maximum live Mod blur radius against the mount and ABI ceilings.
+    pub fn record_usage_with_blur(
+        &mut self,
+        usage: ModRuntimeUsage,
+        radius_dp: f32,
+        limit_dp: f32,
+    ) -> ModRuntimeState {
+        let limit_dp = finite_non_negative(limit_dp).min(64.0);
+        let blur = (!(0.0..=limit_dp).contains(&radius_dp)).then_some(ModBlurBreach {
+            radius_dp,
+            limit_dp,
+        });
+        self.record(usage, blur)
+    }
+
+    fn record(&mut self, usage: ModRuntimeUsage, blur: Option<ModBlurBreach>) -> ModRuntimeState {
+        if self.state == ModRuntimeState::Active
+            && (blur.is_some() || !usage.fits_within(self.limits))
+        {
             self.overflow = usage;
+            self.blur_breach = blur;
             self.state = ModRuntimeState::Quarantined;
         }
         self.state
+    }
+
+    /// Returns blur details when the sample that latched quarantine breached this ceiling.
+    pub const fn blur_breach(&self) -> Option<ModBlurBreach> {
+        self.blur_breach
+    }
+
+    pub(crate) fn mark_rolled_back(&mut self) {
+        self.state = ModRuntimeState::RolledBack;
     }
 
     /// At frame preparation, performs the caller's atomic rollback and emits its diagnostic once.

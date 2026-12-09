@@ -139,7 +139,9 @@ impl UiTree {
         NodeEligibility {
             presentation,
             pointer_filter: style.map_or(PointerFilter::IgnoreTree, |style| style.pointer_filter),
-            exiting: state.contains(PseudoState::EXITING) || self.control_inert(id),
+            exiting: state.contains(PseudoState::EXITING)
+                || self.is_exiting_snapshot(id)
+                || self.control_inert(id),
             focus_when_disabled: self.control_focus_when_disabled(id),
             boxless: style.is_some_and(|style| style.display == Display::Contents),
             tooltip: self.layers.is_layer_root(id)

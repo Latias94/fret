@@ -90,7 +90,8 @@ impl UiTree {
         let mut observers = std::mem::take(&mut self.layout.resize_observers);
         let mut changes = SmallVec::<[_; 8]>::new();
         for (id, previous) in &mut observers {
-            if scope.includes(&self.layout.nodes, id)
+            if !self.layout.is_exiting(id)
+                && scope.includes(&self.layout.nodes, id)
                 && let Some(bounds) = self.bounds(id)
                 && *previous != Some(bounds)
             {
@@ -104,6 +105,9 @@ impl UiTree {
     }
 
     pub(crate) fn sync_sticky_node(&mut self, id: NodeId) {
+        if self.layout.is_exiting(id) {
+            return;
+        }
         if self.styles.flags[id].display != Display::Contents
             && self.styles.layout[id].position == Position::Sticky
         {
@@ -135,16 +139,21 @@ impl UiTree {
         if !self.has_sticky_nodes() {
             return;
         }
-        let mut ordered =
-            SmallVec::<[_; 8]>::from_iter(self.layout.sticky_nodes.keys().map(|id| {
-                let mut depth = 0;
-                let mut next = self.layout.parent(id);
-                while let Some(parent) = next {
-                    depth += 1;
-                    next = self.layout.parent(parent);
-                }
-                (depth, id)
-            }));
+        let mut ordered = SmallVec::<[_; 8]>::from_iter(
+            self.layout
+                .sticky_nodes
+                .keys()
+                .filter(|&id| !self.layout.is_exiting(id))
+                .map(|id| {
+                    let mut depth = 0;
+                    let mut next = self.layout.parent(id);
+                    while let Some(parent) = next {
+                        depth += 1;
+                        next = self.layout.parent(parent);
+                    }
+                    (depth, id)
+                }),
+        );
         ordered.sort_unstable();
         for (_, id) in ordered {
             let next = self.compute_sticky_offset(id).unwrap_or_default();
@@ -271,7 +280,8 @@ impl UiTree {
         self.scroll_offsets
             .iter()
             .filter_map(|(scroller, &offset)| {
-                if self.styles.overflow_anchors.get(scroller) == Some(&OverflowAnchor::None)
+                if self.layout.is_exiting(scroller)
+                    || self.styles.overflow_anchors.get(scroller) == Some(&OverflowAnchor::None)
                     || !scope.includes(&self.layout.nodes, scroller)
                 {
                     return None;
