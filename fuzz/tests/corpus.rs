@@ -400,8 +400,34 @@ fn t1_stateful_expansion_seeds_replay_cleanly() {
 
 #[test]
 fn vertical_kit_corpus() {
-    for seed in [b"\x00\x08", b"\x01\xff", b"\x02\x01"] {
+    for seed in [
+        b"\x00\x08",
+        b"\x01\xff",
+        b"\x02\x01",
+        b"\x03\x01",
+        b"\x04\x04",
+        b"\x05\x02",
+        b"\x06\x01",
+    ] {
         vertical::replay(seed);
+    }
+}
+
+#[test]
+fn vertical_kit_prng_sweep_covers_all_seven_kits() {
+    let mut state = 0x7e27_1ca1_5eed_4242u64;
+    for kit in 0..7u8 {
+        let rounds = if kit <= 2 { 4 } else { 16 };
+        for _ in 0..rounds {
+            let mut buf = Vec::with_capacity(96);
+            for _ in 0..96 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                buf.push((state >> 56) as u8);
+            }
+            vertical::replay_stream(kit, &buf);
+        }
     }
 }
 

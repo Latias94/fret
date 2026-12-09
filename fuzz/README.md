@@ -17,8 +17,10 @@ bounded inputs (`MAX_INPUT_BYTES = 4096`, `MAX_FRETB_BYTES = 16384`):
 - `lsp_incremental` — UTF-16 incremental `fret_syntax::reparse_incremental` equivalence against cold `fret_syntax::parse`, UTF-16 `LineIndex` roundtrips, and `fret-tooling` completion/hover/format safety.
 
 Run the deterministic smoke tests with stable Rust. They replay the checked-in
-seeds and structured mutation/PRNG sweeps through the same entry points and assert
-the expected outcomes:
+seeds, structured mutation/PRNG sweeps, and all seven vertical kit fuzzers
+(`fret-game`, `fret-datetime`, `fret-table`, `fret-grid`, `fret-dockspace`,
+`fret-graph`, `fret-timeline`) through the same entry points and assert the
+expected outcomes:
 
 ```sh
 cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus

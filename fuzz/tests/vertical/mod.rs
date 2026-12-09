@@ -1,3 +1,8 @@
+mod dockspace_fuzz;
+mod graph_fuzz;
+mod grid_fuzz;
+mod timeline_fuzz;
+
 use std::time::Duration;
 
 use fret_core::{ActiveInputDevice, InputEvent, NodeKind, RoutingVerdict, SeatId, UiTree};
@@ -19,11 +24,46 @@ pub(super) fn replay(seed: &[u8; 2]) {
             usize::from(mode)
         }),
         [2, mode] => table(if mode & 1 == 0 { 10_000 } else { 100_000 }),
+        [3, mode] => grid_fuzz::fuzz_grid(&[mode, mode.wrapping_mul(3), mode.wrapping_add(7)]),
+        [4, mode] => dockspace_fuzz::fuzz_dockspace(&[
+            mode,
+            mode.wrapping_mul(5),
+            mode.wrapping_add(11),
+            mode ^ 0x5a,
+        ]),
+        [5, mode] => graph_fuzz::fuzz_graph(&[
+            mode,
+            mode.wrapping_mul(7),
+            mode.wrapping_add(13),
+            mode ^ 0xa5,
+        ]),
+        [6, mode] => timeline_fuzz::fuzz_timeline(&[
+            mode,
+            mode.wrapping_mul(11),
+            mode.wrapping_add(17),
+            mode ^ 0x3c,
+        ]),
         _ => panic!("unknown vertical corpus seed"),
     }
 }
 
-fn present(ui: &mut FretTester) {
+pub(super) fn replay_stream(kit: u8, stream: &[u8]) {
+    match kit % 7 {
+        0 => activatable_stack(SeatId(u32::from(stream.first().copied().unwrap_or(0) % 4))),
+        1 => calendar(usize::from(stream.first().copied().unwrap_or(1) % 16)),
+        2 => table(if stream.first().copied().unwrap_or(0) & 1 == 0 {
+            1_000
+        } else {
+            10_000
+        }),
+        3 => grid_fuzz::fuzz_grid(stream),
+        4 => dockspace_fuzz::fuzz_dockspace(stream),
+        5 => graph_fuzz::fuzz_graph(stream),
+        _ => timeline_fuzz::fuzz_timeline(stream),
+    }
+}
+
+pub(super) fn present(ui: &mut FretTester) {
     ui.pump(Duration::from_millis(16)).unwrap();
     ui.assert_surface_invariants();
     ui.assert_layout_equivalent();
