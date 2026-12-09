@@ -358,6 +358,7 @@ impl PreviewReport {
             probe.runtime.draw_list,
             probe.input.scale_factor(),
         );
+        let zero_ink = oracle::inspect_zero_ink(probe.runtime.tree, probe.input.root, public_draw);
         metrics.fs_simple_ratio = quads.ratio();
         metrics.glyph_descender_self_clip =
             (glyphs.sampled_glyphs > 0).then_some(if glyphs.findings.is_empty() {
@@ -365,7 +366,12 @@ impl PreviewReport {
             } else {
                 OracleVerdict::Fail
             });
-        for finding in quads.finding().into_iter().chain(glyphs.findings) {
+        for finding in quads
+            .finding()
+            .into_iter()
+            .chain(glyphs.findings)
+            .chain(zero_ink)
+        {
             self.record_oracle(finding);
         }
     }

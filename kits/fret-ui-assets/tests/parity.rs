@@ -1396,3 +1396,14 @@ fn site_demos_mount_under_default_sandbox_limits() {
         assert!(tree.kind(mounted.root()).is_some(), "{rel} root missing");
     }
 }
+
+#[test]
+fn stories_index_keeps_projection_headroom_below_limit() {
+    let mut assets = BuiltinAssetProvider::new();
+    let blueprint = load(&mut assets, "@fret-ui/stories/index.fret").unwrap();
+    let projections = blueprint.source_snapshots.len();
+    assert!(
+        projections <= 380,
+        "@fret-ui/stories/index.fret used {projections}/512 import projections; narrow barrel index.fret imports in stories to preserve catalog headroom"
+    );
+}

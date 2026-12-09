@@ -1,4 +1,7 @@
-use fret_render::{Affine2d, BackgroundClip, BorderStyle, DrawCmd, DrawList, PixelSnap, QuadPaint};
+use fret_core::{NodeId, UiTree, layout::Display};
+use fret_render::{
+    Affine2d, BackgroundClip, BorderStyle, DrawCmd, DrawList, GlyphRunSource, PixelSnap, QuadPaint,
+};
 
 use super::{Measurements, OracleFinding, OracleStatus, OracleVerdict};
 
@@ -27,7 +30,7 @@ impl RestingQuads {
             verdict,
             OracleStatus::Measured,
             format!(
-                "{} of {} emitted resting quads are eligible for fs_simple (target 98%)",
+                "{} of {} emitted resting quads are eligible for fs_simple (target 98% for flat chrome/grids; rounded or bordered controls intentionally use fs_main SDF)",
                 self.eligible, self.total,
             ),
             Measurements::QuadFastPath {
@@ -139,4 +142,260 @@ pub fn warmed_upload_finding(instance_bytes: u64, atlas_bytes: u64) -> OracleFin
             atlas_bytes,
         },
     )
+}
+
+/// `FRT-RT-013` (`zero-ink-surface`): flags a settled surface that laid out visible-sized
+/// descendants yet emitted zero paint primitives (for example because `aria-hidden: true`
+/// suppressed painting or every node resolved to transparent/unstyled paint).
+pub fn inspect_zero_ink(tree: &UiTree, root: NodeId, draw: &DrawList) -> Option<OracleFinding> {
+    let emitted_primitives = count_visible_primitives(draw);
+    if emitted_primitives > 0 {
+        return None;
+    }
+    let mut laid_out_nodes = 0usize;
+    let mut aria_hidden_nodes = 0usize;
+    let children = tree.children(root);
+    let mut stack = if children.is_empty() {
+        vec![root]
+    } else {
+        children.to_vec()
+    };
+    while let Some(id) = stack.pop() {
+        if (tree.layers().is_layer_root(id) && !tree.layers().contains(id))
+            || tree
+                .style(id)
+                .is_some_and(|style| style.display == Display::None)
+        {
+            continue;
+        }
+        if tree
+            .bounds(id)
+            .is_some_and(|bounds| bounds.width > 0.0 && bounds.height > 0.0)
+        {
+            laid_out_nodes += 1;
+            if !tree.is_painted(id) {
+                aria_hidden_nodes += 1;
+            }
+        }
+        stack.extend_from_slice(tree.children(id));
+    }
+    if laid_out_nodes == 0 {
+        return None;
+    }
+    let (verdict, status, message) = if aria_hidden_nodes > 0 {
+        (
+            OracleVerdict::Fail,
+            OracleStatus::Enforced,
+            format!(
+                "0 paint primitives emitted across {laid_out_nodes} laid-out nodes ({aria_hidden_nodes} hidden via aria-hidden/HIDDEN, which suppresses painting in Fret)"
+            ),
+        )
+    } else {
+        (
+            OracleVerdict::NeedsReview,
+            OracleStatus::Measured,
+            format!(
+                "0 paint primitives emitted across {laid_out_nodes} laid-out nodes (surface is completely transparent or unstyled)"
+            ),
+        )
+    };
+    Some(OracleFinding::new(
+        "FRT-RT-013",
+        verdict,
+        status,
+        message,
+        Measurements::PaintCoverage {
+            laid_out_nodes,
+            emitted_primitives,
+            aria_hidden_nodes,
+        },
+    ))
+}
+
+fn count_visible_primitives(draw: &DrawList) -> usize {
+    let mut count = 0usize;
+    for command in draw.commands() {
+        let visible = match *command {
+            DrawCmd::SdfQuad {
+                bounds,
+                fill,
+                border_width,
+                paint,
+                opacity,
+            } => {
+                bounds.width > 0.0
+                    && bounds.height > 0.0
+                    && opacity > 0.0
+                    && (fill.a > 0.0
+                        || border_width.0.into_iter().any(positive_length)
+                        || paint.is_some())
+            }
+            DrawCmd::Sprite { bounds, tint, .. }
+            | DrawCmd::ExternalTexture { bounds, tint, .. } => {
+                bounds.width > 0.0 && bounds.height > 0.0 && tint.a > 0.0
+            }
+            DrawCmd::GlyphRun { source, color, .. } => {
+                color.a > 0.0
+                    && match source {
+                        GlyphRunSource::Text { count, .. }
+                        | GlyphRunSource::PrivateText { count, .. } => count > 0,
+                        GlyphRunSource::Icon { bounds, .. } => {
+                            bounds.width > 0.0 && bounds.height > 0.0
+                        }
+                    }
+            }
+            DrawCmd::CustomMaterial {
+                bounds,
+                opacity,
+                vertex_count,
+                ..
+            } => bounds.width > 0.0 && bounds.height > 0.0 && opacity > 0.0 && vertex_count > 0,
+            DrawCmd::BackdropBlur {
+                bounds,
+                radius,
+                opacity,
+                ..
+            } => bounds.width > 0.0 && bounds.height > 0.0 && radius > 0.0 && opacity > 0.0,
+            DrawCmd::RenderSlot { bounds, .. } => bounds.width > 0.0 && bounds.height > 0.0,
+            DrawCmd::PushClip(_)
+            | DrawCmd::PopClip
+            | DrawCmd::PushTransform(_)
+            | DrawCmd::PopTransform
+            | DrawCmd::PushLayer { .. }
+            | DrawCmd::PopLayer => false,
+            _ => true,
+        };
+        if visible {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_base::{BaseRuntime, UiSurfaceRuntime};
+    use fret_core::{layout::ViewportMetrics, paint::PaintCache, text::TextLayoutCache};
+    use fret_data::{
+        DataStore,
+        frame::{SurfaceFrame, SurfaceFrameInput},
+        parse_blueprint,
+    };
+    use fret_render::Rect;
+
+    fn render_story(source: &str) -> (UiTree, NodeId, DrawList) {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut base = BaseRuntime::default();
+        let mut mount = base
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                "Story",
+                Default::default(),
+            )
+            .unwrap();
+        let root = mount.root();
+        let mut text = TextLayoutCache::new();
+        let mut paint = PaintCache::default();
+        let mut draw = DrawList::default();
+        let input = SurfaceFrameInput::new(root, ViewportMetrics::new([200.0, 100.0]), 1.0, 0.016);
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: &mut tree,
+                store: &mut store,
+                text: &mut text,
+                paint_cache: &mut paint,
+                draw_list: &mut draw,
+            },
+            &mut base,
+        )
+        .step(input, [&mut mount])
+        .unwrap();
+        (tree, root, draw)
+    }
+
+    #[test]
+    fn zero_ink_oracle_flags_aria_hidden_and_transparent_surfaces_while_passing_painted_ones() {
+        // 1. Painted surface -> None (healthy).
+        let (tree, root, draw) = render_story(
+            r#"@fret(1)
+            template Story {
+                box {
+                    width: 80px; height: 32px
+                    bg: #3366cc
+                }
+            }
+            "#,
+        );
+        assert!(inspect_zero_ink(&tree, root, &draw).is_none());
+
+        // 2. Single-root aria-hidden suppresses paint -> FRT-RT-013 Fail.
+        let (tree, root, draw) = render_story(
+            r#"@fret(1)
+            template Story {
+                box {
+                    width: 80px; height: 32px
+                    bg: #3366cc
+                    aria-hidden: true
+                }
+            }
+            "#,
+        );
+        let hidden = inspect_zero_ink(&tree, root, &draw).expect("hidden zero-ink finding");
+        assert_eq!(hidden.rule_id, "FRT-RT-013");
+        assert_eq!(hidden.verdict, OracleVerdict::Fail);
+        assert_eq!(
+            hidden.measurements,
+            Measurements::PaintCoverage {
+                laid_out_nodes: 1,
+                emitted_primitives: 0,
+                aria_hidden_nodes: 1,
+            }
+        );
+
+        // 3. Unstyled/transparent laid-out box -> FRT-RT-013 NeedsReview.
+        let (tree, root, mut draw) = render_story(
+            r#"@fret(1)
+            template Story {
+                box {
+                    width: 80px; height: 32px
+                }
+            }
+            "#,
+        );
+        let empty = inspect_zero_ink(&tree, root, &draw).expect("transparent zero-ink finding");
+        assert_eq!(empty.rule_id, "FRT-RT-013");
+        assert_eq!(empty.verdict, OracleVerdict::NeedsReview);
+        assert_eq!(
+            empty.measurements,
+            Measurements::PaintCoverage {
+                laid_out_nodes: 1,
+                emitted_primitives: 0,
+                aria_hidden_nodes: 0,
+            }
+        );
+
+        // 4. Genuine RenderSlot counts as visible paint -> None.
+        draw.push(DrawCmd::RenderSlot {
+            id: 1,
+            bounds: Rect::new(0.0, 0.0, 80.0, 32.0),
+        });
+        assert!(inspect_zero_ink(&tree, root, &draw).is_none());
+
+        // 5. Display::None is intentionally unlaid-out -> None.
+        let (tree, root, draw) = render_story(
+            r#"@fret(1)
+            template Story {
+                box {
+                    width: 80px; height: 32px
+                    display: "none"
+                }
+            }
+            "#,
+        );
+        assert!(inspect_zero_ink(&tree, root, &draw).is_none());
+    }
 }
