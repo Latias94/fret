@@ -1,0 +1,564 @@
+//! Typed frontend and the Route Ω information-flow checks.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod body;
+pub(crate) mod expr;
+pub(crate) mod i18n;
+mod pattern;
+pub(crate) mod resources;
+pub(crate) mod skin;
+pub(crate) mod structure;
+pub(crate) mod tokens;
+pub(crate) mod types;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fret_loader::*;
+use fret_syntax::{
+    SyntaxKind as K, SyntaxNode, SyntaxToken,
+    ast::{self, AstNode},
+};
+
+use crate::emit::{
+    dag::{Constant, Dag, Expr, ExprKind},
+    host_bus::HostBus,
+};
+use crate::{
+    CompilerDiagnostic, ManifestUsageReport, PackageFs, PackageRole, Severity, blake3_64,
+    linker::LinkedProgram,
+};
+use resources::Resources;
+use structure::Structure;
+use tokens::TokenTables;
+use types::{InferencePattern, Substitution, Ty, TypeError, Types};
+
+/// The Route Ω value taint. The discriminants are the ABI v1 taint bits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Taint {
+    /// A value containing no secrets.
+    #[default]
+    Public = TAINT_PUBLIC,
+    /// The outer structure is public and one or more values inside it are secret.
+    ContainsSecret = TAINT_CONTAINS_SECRET,
+    /// An opaque secret whose value and outer structure may both be sensitive.
+    OuterSecret = TAINT_OUTER_SECRET,
+}
+
+pub(crate) fn name(node: &ast::Name) -> String {
+    node.segments()
+        .map(|t| t.text().to_owned())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+pub(crate) fn key(node: &ast::SurfaceKey) -> String {
+    node.syntax().text().trim().to_owned()
+}
+
+fn string(token: SyntaxToken) -> Option<String> {
+    fret_syntax::decode_string_literal(token.text())
+}
+
+fn decl_name(node: &SyntaxNode) -> String {
+    ast::child::<ast::Name>(node)
+        .map(|n| name(&n))
+        .unwrap_or_default()
+}
+
+fn span(node: &SyntaxNode) -> Option<(u32, u32)> {
+    let range = node.range();
+    Some((range.start, range.end))
+}
+
+fn constant(ty: Ty, bits: u64) -> Expr {
+    Expr {
+        ty,
+        kind: ExprKind::Constant(Constant::Bits(bits)),
+    }
+}
+
+fn string_expr(value: String) -> Expr {
+    Expr {
+        ty: TY_STRING_ID,
+        kind: ExprKind::Constant(Constant::String(value)),
+    }
+}
+
+fn load(ty: Ty, opcode: u8, a: u16, b: u16) -> Expr {
+    Expr {
+        ty,
+        kind: ExprKind::Load { opcode, a, b },
+    }
+}
+
+fn binary(ty: Ty, opcode: u8, mode: u16, left: Expr, right: Expr) -> Expr {
+    Expr {
+        ty,
+        kind: ExprKind::Binary {
+            opcode,
+            mode,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+    }
+}
+
+fn unary(ty: Ty, opcode: u8, mode: u16, value: Expr) -> Expr {
+    Expr {
+        ty,
+        kind: ExprKind::Unary {
+            opcode,
+            mode,
+            value: Box::new(value),
+        },
+    }
+}
+
+fn branch(ty: Ty, condition: Expr, yes: Expr, no: Expr) -> Expr {
+    Expr {
+        ty,
+        kind: ExprKind::Branch {
+            condition: Box::new(condition),
+            yes: Box::new(yes),
+            no: Box::new(no),
+        },
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Local {
+    value: Expr,
+    channel: Option<u16>,
+    unbacked: bool,
+    writable: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Env {
+    locals: BTreeMap<String, Local>,
+    provided: BTreeSet<String>,
+    subst: Substitution,
+    parent_axes: body::Axes,
+    secret_host_root: Option<(u32, bool)>,
+    attached_component: Option<(u16, body::Axes)>,
+}
+
+impl Env {
+    fn bind(&mut self, n: String, value: Expr) {
+        if n != "_" {
+            self.provided.remove(&n);
+            self.locals.insert(
+                n,
+                Local {
+                    value,
+                    channel: None,
+                    unbacked: false,
+                    writable: false,
+                },
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Component,
+    Function,
+    Const,
+    Skin,
+    Keyframes,
+    Override,
+    Token,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Site {
+    module: usize,
+    owner: u16,
+    scope: Scope,
+    pseudo: bool,
+}
+
+impl Site {
+    fn in_scope(self, scope: Scope) -> Self {
+        Self { scope, ..self }
+    }
+    fn static_only(self) -> bool {
+        !matches!(self.scope, Scope::Component | Scope::Function)
+    }
+    fn host_allowed(self) -> bool {
+        self.scope == Scope::Component
+    }
+    fn with_pseudo(self) -> Self {
+        Self {
+            pseudo: true,
+            ..self
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Owner {
+    pub(crate) module: usize,
+    pub(crate) kind: DagOwnerKind,
+    pub(crate) name: String,
+    pub(crate) node: SyntaxNode,
+}
+
+#[derive(Debug)]
+pub(crate) struct ValueBinding {
+    pub(crate) owner: u16,
+    pub(crate) span: u32,
+    pub(crate) name: String,
+    pub(crate) dag: u32,
+    pub(crate) slot: Option<u16>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Survivor {
+    pub(crate) owner: u16,
+    pub(crate) stable_hash: u64,
+    pub(crate) type_hash: u64,
+    pub(crate) slot: u16,
+}
+
+#[derive(Debug)]
+pub(crate) struct Checked {
+    pub(crate) types: Types,
+    pub(crate) resources: Resources,
+    pub(crate) tokens: TokenTables,
+    pub(crate) owners: Vec<Owner>,
+    pub(crate) bindings: Vec<ValueBinding>,
+    pub(crate) component_calls: BTreeMap<(u16, u32), u16>,
+    pub(crate) skin_ids: BTreeMap<(usize, u32), u32>,
+    pub(crate) skin_luts: BTreeMap<u16, skin::SkinLut>,
+    pub(crate) skin_spreads: BTreeMap<(u16, u32), u32>,
+    pub(crate) survivors: Vec<Survivor>,
+    pub(crate) dags: Vec<Dag>,
+    pub(crate) secret_hosts: BTreeSet<(u16, u32)>,
+    pub(crate) bus: HostBus,
+    pub(crate) admission: StaticAdmissionSummary,
+    pub(crate) structure: Structure,
+}
+
+pub(crate) struct CheckOutput {
+    pub(crate) checked: Checked,
+    pub(crate) diagnostics: Vec<CompilerDiagnostic>,
+    pub(crate) usage: Vec<ManifestUsageReport>,
+}
+
+struct Checker<'a> {
+    program: &'a LinkedProgram,
+    fs: &'a dyn PackageFs,
+    profile: &'a MountProfile,
+    role: PackageRole,
+    active_modules: Vec<usize>,
+    checked: Checked,
+    usage: Vec<ManifestUsageReport>,
+    diagnostics: Vec<CompilerDiagnostic>,
+    globals: BTreeMap<(usize, u32), Expr>,
+    active_values: BTreeSet<(usize, u32)>,
+    components: BTreeMap<(usize, u32, Vec<Ty>), u16>,
+    secret_layout_requirements: BTreeMap<u16, (bool, bool)>,
+    events: BTreeMap<(u16, String), PortArguments>,
+    slots: BTreeMap<(u16, String), SlotSignature>,
+    component_depth: usize,
+    token_eval: Option<tokens::TokenEval>,
+    token_active: BTreeSet<(usize, u32, String)>,
+    next_param: u16,
+    next_state: u16,
+    next_context: u16,
+}
+
+type PortArguments = Vec<(Option<String>, Ty)>;
+
+struct SlotSignature {
+    fields: PortArguments,
+    axes: body::Axes,
+}
+
+pub(crate) fn check(
+    fs: &dyn PackageFs,
+    program: &LinkedProgram,
+    active_modules: Vec<usize>,
+    role: PackageRole,
+    profile: &MountProfile,
+) -> CheckOutput {
+    let mut diagnostics = Vec::new();
+    let structure = structure::check_structure(program, &mut diagnostics);
+    let skin_ids = active_modules
+        .iter()
+        .copied()
+        .filter_map(|module| Some((module, &program.modules.get(module)?.ast)))
+        .flat_map(|(module, ast)| {
+            ast.skins()
+                .map(move |skin| (module, skin.syntax().range().start))
+        })
+        .enumerate()
+        .filter_map(|(id, origin)| Some((origin, u32::try_from(id).ok()?)))
+        .collect();
+    let usage = program
+        .packages
+        .iter()
+        .map(|package| package.usage.clone())
+        .collect();
+    let mut checker = Checker {
+        program,
+        fs,
+        role,
+        profile,
+        active_modules,
+        usage,
+        diagnostics,
+        checked: Checked {
+            types: Types::default(),
+            resources: Resources::default(),
+            tokens: TokenTables::default(),
+            owners: Vec::new(),
+            bindings: Vec::new(),
+            component_calls: BTreeMap::new(),
+            skin_ids,
+            skin_luts: BTreeMap::new(),
+            skin_spreads: BTreeMap::new(),
+            survivors: Vec::new(),
+            dags: Vec::new(),
+            secret_hosts: BTreeSet::new(),
+            bus: HostBus::default(),
+            admission: StaticAdmissionSummary::default(),
+            structure,
+        },
+        globals: BTreeMap::new(),
+        active_values: BTreeSet::new(),
+        components: BTreeMap::new(),
+        secret_layout_requirements: BTreeMap::new(),
+        events: BTreeMap::new(),
+        slots: BTreeMap::new(),
+        component_depth: 0,
+        token_eval: None,
+        token_active: BTreeSet::new(),
+        next_param: 0,
+        next_state: 0,
+        next_context: 0,
+    };
+    checker.load_resources();
+    checker.collect_tokens();
+    checker.check_all();
+    checker.finish_resources();
+    CheckOutput {
+        checked: checker.checked,
+        diagnostics: checker.diagnostics,
+        usage: checker.usage,
+    }
+}
+
+impl Checker<'_> {
+    fn path(&self, module: usize) -> &str {
+        self.program
+            .modules
+            .get(module)
+            .map_or("", |m| m.path.as_str())
+    }
+
+    fn error(&mut self, site: Site, node: &SyntaxNode, code: &str, message: impl Into<String>) {
+        self.diagnostics.push(CompilerDiagnostic::error(
+            code,
+            self.path(site.module),
+            span(node),
+            message,
+        ));
+    }
+
+    fn lint(&mut self, site: Site, node: &SyntaxNode, rule: &str, message: impl Into<String>) {
+        if let Some(lints) = self
+            .program
+            .modules
+            .get(site.module)
+            .and_then(|m| self.program.packages.get(m.package))
+            .map(|p| &p.manifest.lints)
+        {
+            self.diagnostics.extend(CompilerDiagnostic::from_lint(
+                lints,
+                rule,
+                self.path(site.module),
+                span(node),
+                message,
+            ));
+        }
+    }
+
+    fn type_result<T>(
+        &mut self,
+        result: Result<T, TypeError>,
+        site: Site,
+        node: &SyntaxNode,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let message = match error {
+                    TypeError::Unknown => "unknown type or invalid number of type arguments",
+                    TypeError::NestedSecret => "a Secret cannot directly wrap another Secret",
+                    TypeError::Cycle => "type alias or generic specialization is recursive",
+                    TypeError::Capacity => "bundle local type capacity exceeded",
+                };
+                self.error(site, node, error.code(), message);
+                None
+            }
+        }
+    }
+
+    fn ty(&mut self, site: Site, ast: &ast::TypeExpr, env: &Env) -> Option<Ty> {
+        let result = self
+            .checked
+            .types
+            .resolve(self.program, site.module, ast, &env.subst);
+        let ty = self.type_result(result, site, ast.syntax())?;
+        if self.role == PackageRole::Mod && self.checked.types.taint(ty) != Taint::Public {
+            self.error(
+                site,
+                ast.syntax(),
+                "E507",
+                "secret-bearing types are forbidden in Mods",
+            );
+        }
+        if self.checked.types.secret_inner(ty).is_some_and(|inner| {
+            self.checked.types.get(inner).is_some_and(|nominal| {
+                nominal.kind == NominalTypeKind::Struct && nominal.members.len() > 1
+            })
+        }) {
+            self.lint(
+                site,
+                ast.syntax(),
+                "overbroad_secret_struct",
+                "declare Secret on individual fields when the other fields can stay public",
+            );
+        }
+        Some(ty)
+    }
+
+    fn explicit_type_arguments(
+        &mut self,
+        site: Site,
+        caller: &Env,
+        callee: &ast::Name,
+        parameters: &[String],
+    ) -> Option<Substitution> {
+        let Some(args) = callee
+            .turbofishes()
+            .next()
+            .and_then(|fish| fish.arguments())
+        else {
+            return Some(Substitution::new());
+        };
+        if args.types().count() != parameters.len() {
+            self.error(
+                site,
+                args.syntax(),
+                "E201",
+                "incorrect number of type arguments",
+            );
+            return None;
+        }
+        parameters
+            .iter()
+            .zip(args.types())
+            .map(|(name, arg)| self.ty(site, &arg, caller).map(|ty| (name.clone(), ty)))
+            .collect()
+    }
+
+    fn add_owner(&mut self, site: Site, syntax: &SyntaxNode, n: String) -> Option<Site> {
+        let owner = u16::try_from(self.checked.owners.len()).ok();
+        let Some(owner) = owner else {
+            self.error(site, syntax, "W603", "too many expression owners");
+            return None;
+        };
+        let kind = match (self.role, site.scope) {
+            (PackageRole::Mod, Scope::Override) => DagOwnerKind::ModOverride,
+            (PackageRole::Mod, _) => DagOwnerKind::ModSkin,
+            (_, Scope::Skin | Scope::Keyframes | Scope::Token) => DagOwnerKind::AppSkin,
+            _ => DagOwnerKind::AppComponent,
+        };
+        self.checked.owners.push(Owner {
+            module: site.module,
+            kind,
+            name: n,
+            node: syntax.clone(),
+        });
+        Some(Site { owner, ..site })
+    }
+
+    fn emit_value(
+        &mut self,
+        site: Site,
+        node: &SyntaxNode,
+        name: &str,
+        expr: Expr,
+        slot: Option<u16>,
+    ) {
+        let Some(owner) = self.checked.owners.get(usize::from(site.owner)) else {
+            return;
+        };
+        if self
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+        {
+            return;
+        }
+        let Ok(dag) = u32::try_from(self.checked.dags.len()) else {
+            self.error(site, node, "W603", "too many expression DAGs");
+            return;
+        };
+        self.checked.dags.push(Dag {
+            owner: owner.kind,
+            owner_id: site.owner,
+            root: expr,
+        });
+        self.checked.bindings.push(ValueBinding {
+            owner: site.owner,
+            span: node.range().start,
+            name: name.to_owned(),
+            dag,
+            slot,
+        });
+    }
+
+    fn alloc_slot(&mut self, site: Site, node: &SyntaxNode, opcode: u8) -> Option<u16> {
+        let counter = match opcode {
+            OP_LOAD_PARAM => &mut self.next_param,
+            OP_LOAD_CONTEXT => &mut self.next_context,
+            _ => &mut self.next_state,
+        };
+        let id = *counter;
+        if let Some(next) = id.checked_add(1) {
+            *counter = next;
+            Some(id)
+        } else {
+            self.error(site, node, "W603", "too many expression source slots");
+            None
+        }
+    }
+
+    fn public(
+        &mut self,
+        site: Site,
+        node: &SyntaxNode,
+        value: &Expr,
+        sink: &str,
+        deep: bool,
+    ) -> bool {
+        let taint = self.checked.types.taint(value.ty);
+        if taint == Taint::OuterSecret || (deep && taint == Taint::ContainsSecret) {
+            self.error(
+                site,
+                node,
+                "E501",
+                format!("a secret value cannot flow into {sink}"),
+            );
+            false
+        } else {
+            true
+        }
+    }
+}

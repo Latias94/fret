@@ -50,3 +50,134 @@ pub fn parse_module_source(
         .collect();
     (parsed, diags)
 }
+
+mod emit;
+mod linker;
+pub mod semver_check;
+mod typecheck;
+
+pub use semver_check::{AbiSnapshot, ExportedTokenAbi, diff_app_abi};
+pub use typecheck::Taint;
+
+/// Compilation and packaging policy supplied by the host.
+#[derive(Debug, Clone)]
+pub struct CompileOptions {
+    /// Loader limits the compiler uses to verify its emitted artifacts.
+    pub mount_profile: fret_loader::MountProfile,
+    /// Whether to assemble a flat `.fretpak` alongside a Mod's `.fretb`.
+    pub pack_mod: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            mount_profile: fret_loader::MountProfile::default(),
+            pack_mod: true,
+        }
+    }
+}
+
+/// Result of linking, checking, and (for Apps and Mods) encoding a package.
+#[derive(Debug, Default)]
+pub struct CompileOutput {
+    /// Source, manifest, lint, and binary diagnostics in deterministic order.
+    pub diagnostics: Vec<CompilerDiagnostic>,
+    /// Verified unsigned bundle when compilation succeeds for an App or Mod.
+    pub fretb: Option<Vec<u8>>,
+    /// Verified flat archive for a Mod when packing is enabled.
+    pub fretpak: Option<Vec<u8>>,
+    /// App ABI baseline for `fret semver-check`.
+    pub abi_snapshot: Option<AbiSnapshot>,
+    /// Usage inside the selected package, suitable for manifest linting.
+    pub usage: ManifestUsageReport,
+}
+
+/// Compiles `package_root/fret.toml` and its source closure using host-supplied reads.
+/// Libraries participate in static linking and can be checked independently.
+#[must_use]
+pub fn compile_package(
+    fs: &dyn PackageFs,
+    package_root: &str,
+    workspace: Option<&WorkspaceManifest>,
+    opts: &CompileOptions,
+) -> CompileOutput {
+    let linked = linker::link(fs, package_root, workspace);
+    let mut output = CompileOutput {
+        diagnostics: linked.diagnostics,
+        ..CompileOutput::default()
+    };
+    let Some(program) = linked.program else {
+        return output;
+    };
+    let Some(root) = program.packages.get(program.root) else {
+        return output;
+    };
+    output.usage = root.usage.clone();
+    let checked = typecheck::check(
+        fs,
+        &program,
+        program.emission_modules().to_vec(),
+        root.manifest.role,
+        &opts.mount_profile,
+    );
+    output.diagnostics.extend(checked.diagnostics);
+    if let Some(usage) = checked.usage.get(program.root) {
+        output.usage = usage.clone();
+    }
+    for (package, usage) in program.packages.iter().zip(&checked.usage) {
+        let path = manifest_path(&package.root);
+        if package.manifest.role != PackageRole::App || root.manifest.role != PackageRole::Mod {
+            output
+                .diagnostics
+                .extend(lint_manifest(&package.manifest, usage, &path));
+        }
+    }
+    if output
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+        || root.manifest.role == PackageRole::Library
+    {
+        return output;
+    }
+    match emit::encode(&program, checked.checked, &root.manifest, opts) {
+        Ok(artifacts) => {
+            if !artifacts.mod_near_quota.is_empty() {
+                output.diagnostics.extend(CompilerDiagnostic::from_lint(
+                    &root.manifest.lints,
+                    "mod_quota_near_default_profile",
+                    manifest_path(&root.root),
+                    None,
+                    format!(
+                        "Mod exceeds 80% of the default limits for {}",
+                        artifacts.mod_near_quota.join(", ")
+                    ),
+                ));
+            }
+            if output
+                .diagnostics
+                .iter()
+                .all(|d| d.severity != Severity::Error)
+            {
+                output.fretb = Some(artifacts.fretb);
+                output.fretpak = artifacts.fretpak;
+                output.abi_snapshot = artifacts.snapshot;
+            }
+        }
+        Err(error) => output.diagnostics.push(CompilerDiagnostic::error(
+            error.diagnostic_code(),
+            manifest_path(&root.root),
+            None,
+            format!("failed to encode ABI v1 bundle: {error}"),
+        )),
+    }
+    output
+}
+
+fn manifest_path(package: &str) -> String {
+    if package.is_empty() {
+        MANIFEST_FILENAME.to_owned()
+    } else {
+        format!("{package}/{MANIFEST_FILENAME}")
+    }
+}
