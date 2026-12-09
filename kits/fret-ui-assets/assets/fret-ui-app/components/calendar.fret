@@ -155,9 +155,9 @@ style (.app-calendar-day) {
         radius: 0
     }
     [data-in-range="true"] {
-        bg: $(status.info-tint)
-        color: $(status.info-ink)
-        border-color: $(status.info-ink)
+        bg: $(accent.selection-subtle)
+        color: $(text.primary)
+        border-color: alpha($(accent.selection), 0.28)
         border-start-width: 0
         border-end-width: 0
         radius: 0
@@ -173,6 +173,18 @@ style (.app-calendar-day:selected:not([data-in-range]), .app-calendar-day:is([da
     border-color: $(accent.primary)
     radius: $(radius.sm)
 }
+style (.app-calendar-day[data-range-start="true"]:not([data-range-end="true"])) {
+    radius-top-start: $(radius.sm)
+    radius-bottom-start: $(radius.sm)
+    radius-top-end: 0px
+    radius-bottom-end: 0px
+}
+style (.app-calendar-day[data-range-end="true"]:not([data-range-start="true"])) {
+    radius-top-start: 0px
+    radius-bottom-start: 0px
+    radius-top-end: $(radius.sm)
+    radius-bottom-end: $(radius.sm)
+}
 style (.app-calendar-day:hover:selected:not(:active, [data-in-range]), .app-calendar-day:hover:not(:active):is([data-range-start], [data-range-end])) {
     bg: $(accent.hover)
 }
@@ -183,7 +195,7 @@ style (.app-calendar-day:active:selected:not([data-in-range]), .app-calendar-day
 style (.app-calendar-day) {
     [data-today="true"] {
         border-bottom-width: 2
-        border-color: $(status.info-ink)
+        border-color: $(accent.selection)
         font-weight: 700
     }
     :disabled {
@@ -214,6 +226,25 @@ template CalendarChevron {
     }
 }
 
+export style (.app-calendar-presets) {
+    width: 100%
+    flex-wrap: "wrap"
+    align-items: "center"
+    gap: $(space.xs)
+    padding-bottom: $(space.xs)
+    border-bottom-width: 1
+    border-color: $(border.subtle)
+}
+export style (.app-calendar-footer) {
+    width: 100%
+    align-items: "center"
+    justify-content: "space-between"
+    gap: $(space.sm)
+    padding-top: $(space.xs)
+    border-top-width: 1
+    border-color: $(border.subtle)
+}
+
 /// A Gregorian month grid. Supply the view published by the host's CalendarState.
 export template Calendar {
     param view: CalendarView
@@ -227,8 +258,20 @@ export template Calendar {
 
     calendar &calendar @class(embedded, embedded) ...root {
         class: "app-calendar"
+        if (has_slot("presets")) {
+            row &calendar_presets @part(presets) {
+                class: "app-calendar-presets"
+                slot presets
+            }
+        }
         CalendarBody(view: view, previous_year_label: previous_year_label, previous_month_label: previous_month_label, next_month_label: next_month_label, next_year_label: next_year_label, drill_up_label: drill_up_label) {
             export @part(grid = grid, styles: [paint])
+        }
+        if (has_slot("footer")) {
+            row &calendar_footer @part(footer) {
+                class: "app-calendar-footer"
+                slot footer
+            }
         }
     }
 }

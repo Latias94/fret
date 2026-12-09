@@ -15,8 +15,9 @@ state toast_open: Bool = true
 state undo_open: Bool = true
 state selection: RowKey = "None"
 state commands: List<CommandItem> = [
-    { id: "save", label: "Save draft" },
-    { id: "export", label: "Export" },
+    { id: "check", label: "Check project diagnostics", detail: "cargo check", shortcut: "Ctrl+K" },
+    { id: "save", label: "Save draft", detail: "workspace.save", shortcut: "Ctrl+S" },
+    { id: "export", label: "Export", detail: "fret export", shortcut: "Ctrl+E" },
 ]
 
 export template Story {

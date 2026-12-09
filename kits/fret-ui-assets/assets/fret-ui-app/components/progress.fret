@@ -80,6 +80,53 @@ style (.app-meter-fill[data-quality="suboptimal"]) {
 style (.app-meter-fill[data-quality="least-optimal"]) {
     bg: $(status.danger-solid)
 }
+export style (.app-sparkbar) {
+    min-width: 0px
+    align-items: "center"
+    gap: $(space.sm)
+    pointer-filter: "ignore-tree"
+}
+export style (.app-sparkbar-track) {
+    height: 5px
+    flex-shrink: 0
+    bg: $(surface.elevated)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.pill)
+    clip-children: true
+}
+export style (.app-sparkbar-fill) {
+    width: 100%
+    height: 100%
+    bg: $(accent.primary)
+    radius: $(radius.pill)
+    origin-x: 0
+    @transition(scale-x, 120.0ms, "ease-out")
+}
+export style (.app-sparkbar-fill:rtl) {
+    origin-x: 1
+}
+export style (.app-sparkbar-value) {
+    color: $(text.secondary)
+    font-family: $(font.mono)
+    font-size: $(font.size-xs)
+    font-variant-numeric: "tabular"
+    wrap: false
+}
+export style (.app-capacity-ticks) {
+    width: 100%
+    gap: $(space.xs) / 2
+    align-items: "center"
+}
+export style (.app-capacity-tick) {
+    height: 10px
+    min-width: 3px
+    flex-grow: 1
+    bg: $(surface.elevated)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.xs) / 2
+}
 style (.app-spinner) {
     align-items: "center"
     gap: $(space.sm)
@@ -213,6 +260,86 @@ export template Meter {
             class: "app-progress-track"
             box &meter_fill @part(fill) {
                 class: "app-progress-fill app-meter-fill"
+            }
+        }
+    }
+}
+
+/// Compact inline metric bar for table cells and telemetry rows.
+export template SparkBar {
+    param value: Number
+    param max: Number = 100
+    param label: String = "Metric"
+    param tone: String = "neutral"
+    param bar_width: Int = 72
+    param show_value: Bool = true
+    param value_text: String? = null
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    row &sparkbar export @part(root) ...root {
+        key: "sparkbar"
+        class: "app-sparkbar"
+        role: "meter"
+        aria-label: f"{label}: {value_text ?? f"{clamp((max > 0 ? (value / max) * 100 : 0), 0, 100):.0}%"}"
+        aria-valuenow: value
+        box &sparkbar_track @part(track) {
+            class: "app-sparkbar-track"
+            width: bar_width * 1px
+            box &sparkbar_fill @part(fill) {
+                class: "app-sparkbar-fill"
+                bg: tone == "accent" ? $(accent.selection) : tone == "success" ? $(status.success-solid) : tone == "warning" ? $(status.warning-solid) : tone == "danger" ? $(status.danger-solid) : $(accent.primary)
+                scale-x: max > 0 ? clamp(value / max, 0, 1) : 0
+            }
+        }
+        if (show_value) {
+            text &sparkbar_value @part(value) {
+                class: "app-sparkbar-value"
+                value: value_text ?? f"{clamp((max > 0 ? (value / max) * 100 : 0), 0, 100):.0}%"
+            }
+        }
+    }
+}
+
+/// Discrete 20-segment LED capacity meter with threshold color transitions.
+export template CapacityMeter {
+    param value: Number
+    param max: Number = 100
+    param label: String = "Capacity"
+    param value_text: String? = null
+    param warn_at: Number = 0.7
+    param danger_at: Number = 0.9
+    param show_value: Bool = true
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &capacity_meter export @part(root) ...root {
+        key: "capacity_meter"
+        class: "app-progress"
+        role: "meter"
+        aria-label: f"{label}: {value_text ?? f"{clamp((max > 0 ? (value / max) * 100 : 0), 0, 100):.0}%"}"
+        aria-valuenow: value
+        if (label != "" || show_value) {
+            box &capacity_header {
+                class: "app-progress-header"
+                if (label != "") {
+                    text &capacity_label @part(label) {
+                        class: "app-progress-label"
+                        value: label
+                    }
+                }
+                if (show_value) {
+                    text &capacity_value @part(value) {
+                        class: "app-progress-reading"
+                        value: value_text ?? f"{clamp((max > 0 ? (value / max) * 100 : 0), 0, 100):.0}%"
+                    }
+                }
+            }
+        }
+        row &capacity_ticks @part(track) {
+            class: "app-capacity-ticks"
+            for tick in ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]) key (tick) @bounded(max: 20) {
+                box @part(tick) {
+                    class: "app-capacity-tick"
+                    bg: tick <= (max > 0 ? clamp(value / max, 0, 1) : 0) * 20 ? ((max > 0 ? clamp(value / max, 0, 1) : 0) >= danger_at ? $(status.danger-solid) : (max > 0 ? clamp(value / max, 0, 1) : 0) >= warn_at ? $(status.warning-solid) : $(status.success-solid)) : $(surface.elevated)
+                    border-color: tick <= (max > 0 ? clamp(value / max, 0, 1) : 0) * 20 ? ((max > 0 ? clamp(value / max, 0, 1) : 0) >= danger_at ? $(status.danger-solid) : (max > 0 ? clamp(value / max, 0, 1) : 0) >= warn_at ? $(status.warning-solid) : $(status.success-solid)) : $(border.subtle)
+                }
             }
         }
     }

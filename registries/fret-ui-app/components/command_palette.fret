@@ -9,6 +9,7 @@ export struct CommandItem {
     label: String
     disabled: Bool = false
     shortcut: String? = null
+    detail: String? = null
 }
 
 @style-facts { presentation: String }
@@ -85,6 +86,13 @@ export style (.app-command-result:is(:disabled, [data-disabled="true"])) {
     color: $(text.disabled)
     cursor: "auto"
 }
+export style (.app-command-result-main) {
+    min-width: 0px
+    flex-grow: 1
+    align-items: "center"
+    gap: $(space.sm)
+    pointer-filter: "ignore-tree"
+}
 export style (.app-command-result-label) {
     min-width: 0px
     color: $(text.primary)
@@ -94,15 +102,55 @@ export style (.app-command-result-label) {
     overflow-wrap: "anywhere"
     pointer-filter: "ignore-tree"
 }
+export style (.app-command-result-detail) {
+    min-width: 0px
+    color: $(text.muted)
+    font-family: $(font.mono)
+    font-features: "liga=0, calt=0"
+    font-size: $(font.size-xs)
+    text-direction: "ltr"
+    text-box-trim: "cap-alphabetic"
+    wrap: false
+    text-overflow: "ellipsis"
+    pointer-filter: "ignore-tree"
+}
 export style (.app-command-result-shortcut) {
     flex-shrink: 0
+    padding-start: $(space.xs)
+    padding-end: $(space.xs)
+    padding-top: $(space.xs) / 2
+    padding-bottom: $(space.xs) / 2
+    bg: $(surface.elevated)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.xs)
     text-direction: "ltr"
     color: $(text.secondary)
     font-family: $(font.mono)
     font-features: "liga=0, calt=0"
-    font-size: $(font.size-sm)
+    font-size: $(font.size-xs)
     text-box-trim: "cap-alphabetic"
     pointer-filter: "ignore-tree"
+}
+export style (.app-command-footer) {
+    width: 100%
+    flex-shrink: 0
+    padding-top: $(space.xs)
+    border-top-width: 1
+    border-color: $(border.subtle)
+    align-items: "center"
+    justify-content: "space-between"
+    gap: $(space.sm)
+}
+export style (.app-command-footer-hint) {
+    min-width: 0px
+    color: $(text.muted)
+    font-family: $(font.mono)
+    font-features: "liga=0, calt=0"
+    font-size: $(font.size-2xs)
+    text-box-trim: "cap-alphabetic"
+    wrap: false
+    text-overflow: "ellipsis"
 }
 export style (.app-command-result-label:is(:disabled, [data-disabled="true"])) {
     color: $(text.disabled)
@@ -138,6 +186,8 @@ export template CommandPalette {
     param empty_label: String = "No matching commands"
     param results_height: Int = 96
     param show_close: Bool = false
+    param show_footer_hints: Bool = true
+    param footer_hint: String = "Up/Down Navigate · Enter Run · Esc Close"
     event open()
     event dismiss()
     event select(RowKey)
@@ -236,9 +286,18 @@ export template CommandPalette {
                             aria-label: item.label
                             disabled: item.disabled == true
                             on click => emit self::select(item.id)
-                            text &command_palette_item_label @part(option-label) {
-                                class: "app-command-result-label"
-                                value: item.label
+                            row {
+                                class: "app-command-result-main"
+                                text &command_palette_item_label @part(option-label) {
+                                    class: "app-command-result-label"
+                                    value: item.label
+                                }
+                                if (item.detail != null && item.detail != "") {
+                                    text &command_palette_item_detail {
+                                        class: "app-command-result-detail"
+                                        value: item.detail
+                                    }
+                                }
                             }
                             if (item.shortcut != null && item.shortcut != "") {
                                 text &command_palette_item_shortcut {
@@ -261,9 +320,18 @@ export template CommandPalette {
                                 aria-label: item.label
                                 disabled: item.disabled == true
                                 on click => emit self::select(item.id)
-                                text &command_palette_item_label @part(option-label) {
-                                    class: "app-command-result-label"
-                                    value: item.label
+                                row {
+                                    class: "app-command-result-main"
+                                    text &command_palette_item_label @part(option-label) {
+                                        class: "app-command-result-label"
+                                        value: item.label
+                                    }
+                                    if (item.detail != null && item.detail != "") {
+                                        text &command_palette_item_detail {
+                                            class: "app-command-result-detail"
+                                            value: item.detail
+                                        }
+                                    }
                                 }
                                 if (item.shortcut != null && item.shortcut != "") {
                                     text &command_palette_item_shortcut {
@@ -284,7 +352,17 @@ export template CommandPalette {
                     }
                 }
             }
-            slot footer
+            slot footer {
+                if (show_footer_hints && footer_hint != "") {
+                    row &command_palette_footer {
+                        class: "app-command-footer"
+                        text &command_palette_footer_hint {
+                            class: "app-command-footer-hint"
+                            value: footer_hint
+                        }
+                    }
+                }
+            }
         }
     }
 }

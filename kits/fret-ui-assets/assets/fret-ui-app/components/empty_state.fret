@@ -1,6 +1,8 @@
 @fret(1)
 
 import "@fret-ui/icons/index.fret" as icons
+import "kbd.fret"
+
 style (.app-empty-state) {
     width: 100%
     align-items: "center"
@@ -13,12 +15,18 @@ style (.app-empty-state) {
     border-color: $(border.subtle)
     radius: $(radius.lg)
 }
+export style (.app-empty-state.compact) {
+    padding: $(space.md)
+    gap: $(space.xs)
+}
 style (.app-empty-state-icon) {
     width: 36px
     height: 36px
     align-items: "center"
     justify-content: "center"
     bg: $(surface.elevated)
+    border-width: 1
+    border-color: $(border.subtle)
     radius: $(radius.md)
     pointer-filter: "ignore-tree"
 }
@@ -39,6 +47,7 @@ style (.app-empty-state-description) {
 }
 style (.app-empty-state-actions) {
     gap: $(space.sm)
+    align-items: "center"
     justify-content: "center"
     flex-wrap: "wrap"
 }
@@ -46,8 +55,10 @@ export template EmptyState {
     param title: String = "No items yet"
     param description: String = ""
     param icon: String = $(icons::icon.folder-open)
+    param compact: Bool = false
+    param shortcut: String? = null
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    col &empty_state export @part(root) ...root {
+    col &empty_state export @part(root) @class(compact, compact) ...root {
         class: "app-empty-state"
         role: "status"
         labelled-by: "#empty_state_title"
@@ -72,9 +83,12 @@ export template EmptyState {
         }
         row &empty_state_actions @part(actions) {
             class: "app-empty-state-actions"
-            display: has_slot("actions") || has_slot("default") ? "flex" : "none"
+            display: has_slot("actions") || has_slot("default") || (shortcut != null && shortcut != "") ? "flex" : "none"
             slot actions {
                 slot default
+            }
+            if (shortcut != null && shortcut != "") {
+                Kbd(label: shortcut ?? "")
             }
         }
     }
@@ -83,8 +97,10 @@ export template Empty {
     param title: String = "No items yet"
     param description: String = ""
     param icon: String = $(icons::icon.folder-open)
+    param compact: Bool = false
+    param shortcut: String? = null
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    EmptyState(title: title, description: description, icon: icon) ...root {
+    EmptyState(title: title, description: description, icon: icon, compact: compact, shortcut: shortcut) ...root {
         slot actions {
             slot actions {
                 slot default
