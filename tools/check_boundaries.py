@@ -710,10 +710,49 @@ def self_test() -> int:
         if len(errors) != expected:
             print(f"out-of-line module {declaration}: expected {expected} findings, got {errors}", file=sys.stderr)
             failed = True
+    hygiene_errors: list[str] = []
+    check_base_seat_hygiene(
+        {
+            ROOT / "crates" / "fret-base" / "src" / "sample.rs": (
+                "fn prod(tree: &UiTree) { let _ = tree.can_interact_in(s, n, i); "
+                "let _ = tree.input_seat_generation(seat); }\n"
+                "#[cfg(test)] mod tests { fn ok(tree: &UiTree) { let _ = tree.can_interact_in(s, n, i); } }\n"
+            ),
+        },
+        hygiene_errors,
+    )
+    if len(hygiene_errors) != 2:
+        print(f"base seat hygiene self-test expected 2 findings, got {hygiene_errors}", file=sys.stderr)
+        failed = True
     if failed:
         return 1
-    print(f"Hostless runtime source self-test passed ({len(cases) + 2} cases).")
+    print(f"Hostless runtime source self-test passed ({len(cases) + 3} cases).")
     return 0
+
+
+def check_base_seat_hygiene(sources: dict[Path, str], errors: list[str]) -> None:
+    """Ratchet: fret-base production code must use explicit SeatId/SeatStamp APIs."""
+    forbidden = (
+        (
+            re.compile(r"\bcan_interact_in\s*\("),
+            "can_interact_in(...) defaults to SeatId::PRIMARY; use can_interact_for_seat(surface, seat, ...)",
+        ),
+        (
+            re.compile(r"\binput_seat_generation\s*\("),
+            "input_seat_generation(...) stores bare u64 generations; use SeatStamp via tree.seat_stamp(seat) / tree.is_seat_stamp_live(stamp)",
+        ),
+    )
+    for path in sorted(sources):
+        if path.name.endswith("_tests.rs"):
+            continue
+        source = sources[path]
+        # Strip inline #[cfg(test)] mod tests { ... } tails so unit tests can probe primary helpers if needed.
+        prod = source.split("#[cfg(test)]", 1)[0]
+        report_path = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else str(path)
+        for pattern, message in forbidden:
+            for match in pattern.finditer(prod):
+                line = prod.count("\n", 0, match.start()) + 1
+                errors.append(f"{report_path}:{line}: {message}")
 
 
 def main() -> int:
@@ -733,6 +772,8 @@ def main() -> int:
     check_cpu_host(cargo, errors)
     host = ROOT / "crates" / "fret-host" / "src"
     check_host_sources({path: path.read_text(encoding="utf-8") for path in host.rglob("*.rs")}, errors)
+    base = ROOT / "crates" / "fret-base" / "src"
+    check_base_seat_hygiene({path: path.read_text(encoding="utf-8") for path in base.rglob("*.rs")}, errors)
 
     # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0002 / ADR-0022)
     wgpu_root = ROOT / "crates" / "fret-wgpu"

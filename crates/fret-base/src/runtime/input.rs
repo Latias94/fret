@@ -162,7 +162,7 @@ fn input_source(tree: &UiTree, seat: SeatId, event: &InputEvent) -> ChangeSource
 #[derive(Debug, Default)]
 pub(super) struct SeatScopes {
     boundaries: rustc_hash::FxHashSet<NodeId>,
-    claims: rustc_hash::FxHashMap<SeatId, (fret_core::OccupantId, u64)>,
+    claims: rustc_hash::FxHashMap<SeatId, (fret_core::OccupantId, fret_core::SeatStamp)>,
 }
 
 impl BaseRuntime {
@@ -217,7 +217,7 @@ impl BaseRuntime {
                     let claim = scopes
                         .claims
                         .entry(seat)
-                        .or_insert((occupant, tree.input_seat_generation(seat)));
+                        .or_insert((occupant, tree.seat_stamp(seat)));
                     if (node != root, node) < (claim.0.node != root, claim.0.node) {
                         claim.0 = occupant;
                     }
@@ -232,8 +232,8 @@ impl BaseRuntime {
         }
         let mut candidates = rustc_hash::FxHashMap::<SeatId, fret_core::OccupantId>::default();
         for scopes in self.seat_scopes.values() {
-            for (&seat, &(occupant, generation)) in &scopes.claims {
-                if generation == tree.input_seat_generation(seat)
+            for (&seat, &(occupant, stamp)) in &scopes.claims {
+                if tree.is_seat_stamp_live(stamp)
                     && occupant.is_live_in(tree)
                     && tree.interaction_mount_live(occupant.node)
                 {
@@ -787,8 +787,9 @@ impl BaseRuntime {
             && !self.controls[id].waiting_for_receipt()
             && !tree.is_text_editing(node)
             && tree.window_has_focus(surface)
-            && tree.input_route_policy(surface, node) != InputRoutePolicy::EngineOnly
-            && tree.can_interact_in(surface, node, Interaction::Edit)
+            && tree.input_route_policy_for_seat(surface, snapshot.seat, node)
+                != InputRoutePolicy::EngineOnly
+            && tree.can_interact_for_seat(surface, snapshot.seat, node, Interaction::Edit)
         {
             tree.set_text_editing(node, true);
         }
@@ -2524,8 +2525,9 @@ impl BaseRuntime {
                     press.is_none_or(|press| {
                         self.captured_scrub(tree, pointer).is_none()
                             || !control.writable()
-                            || !tree.can_interact_in(
+                            || !tree.can_interact_for_seat(
                                 tree.interaction_root(press.target),
+                                tree.pointer_device_seat(press.device),
                                 press.target,
                                 Interaction::Edit,
                             )

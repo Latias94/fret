@@ -1488,19 +1488,25 @@ impl BaseRuntime {
             .schedule_toast_deck(tree, id, root, deck.next_deadline(), deck.has_exits());
     }
 
-    pub(super) fn rebase_toast_deadlines(&mut self, tree: &UiTree, old: Duration, now: Duration) {
-        let decks: SmallVec<[_; 4]> = self.timed.toast_decks().collect();
-        for id in decks {
-            let root = self.controls[id].root;
-            let Some(deck) = self.toast_deck_mut(id) else {
-                continue;
-            };
-            deck.rebase_deadlines(old, now);
-            let deadline = deck.next_deadline();
-            let exiting = deck.has_exits();
-            self.timed
-                .schedule_toast_deck(tree, id, root, deadline, exiting);
+    pub(super) fn rebase_toast_control(
+        &mut self,
+        tree: &UiTree,
+        id: ControlId,
+        old: Duration,
+        now: Duration,
+    ) {
+        if !self.timed.contains(&id) {
+            return;
         }
+        let root = self.controls[id].root;
+        let Some(deck) = self.toast_deck_mut(id) else {
+            return;
+        };
+        deck.rebase_deadlines(old, now);
+        let deadline = deck.next_deadline();
+        let exiting = deck.has_exits();
+        self.timed
+            .schedule_toast_deck(tree, id, root, deadline, exiting);
     }
 
     pub(super) fn pause_elapsed_toasts(&mut self, tree: &mut UiTree) {

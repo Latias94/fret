@@ -43,7 +43,6 @@ use fret_core::{
         AuthoredEventInput, ControlKeys, EditReceiptDependency, InputDeviceId, KeyCode,
         NavDirection,
     },
-    layout::{Direction, LayoutDirection},
     semantics::Orientation,
 };
 use fret_data::{
@@ -767,11 +766,13 @@ impl BaseRuntime {
             affected.extend(
                 std::iter::successors(tree.parent(node), |&node| tree.parent(node))
                     .filter_map(|node| self.part_owner(node))
-                    .filter(|owner| owner.part == registry::CONTENT && self.control_owned_by(owner.control, instance))
+                    .filter(|owner| {
+                        owner.part == registry::CONTENT
+                            && self.control_owned_by(owner.control, instance)
+                    })
                     .filter_map(|owner| {
                         let control = &self.controls[owner.control];
-                        matches!(&control.behavior, Behavior::Layers(layers) if layers.modal_exit_changed(tree, control))
-                            .then_some(owner.control)
+                        ancestry_prop_change_affects_content(tree, control).then_some(owner.control)
                     }),
             );
             if let Some(owner) = self
@@ -1560,15 +1561,29 @@ fn orientation(value: &UiValue, default: Orientation) -> Orientation {
     }
 }
 
+fn ancestry_prop_change_affects_content(tree: &UiTree, control: &ControlState) -> bool {
+    match &control.behavior {
+        Behavior::Toggle
+        | Behavior::Tabs(_)
+        | Behavior::DragNumber(_)
+        | Behavior::Choices(_)
+        | Behavior::Form(_)
+        | Behavior::Range(_)
+        | Behavior::Collection(_)
+        | Behavior::Disclosure(_)
+        | Behavior::Menus(_)
+        | Behavior::Feedback(_)
+        | Behavior::TreeView(_)
+        | Behavior::Carousel(_)
+        | Behavior::Typewriter(_)
+        | Behavior::SlotTransfer(_)
+        | Behavior::InputCapture(_) => false,
+        Behavior::Layers(layers) => layers.modal_exit_changed(tree, control),
+    }
+}
+
 fn rtl(tree: &UiTree, node: NodeId) -> bool {
-    std::iter::successors(Some(node), |&node| tree.parent(node))
-        .filter_map(|node| tree.style(node))
-        .find_map(|style| match style.direction {
-            LayoutDirection::Ltr => Some(false),
-            LayoutDirection::Rtl => Some(true),
-            LayoutDirection::Inherit => None,
-        })
-        .unwrap_or_else(|| tree.root_direction() == Direction::Rtl)
+    crate::logical_axis::is_rtl(tree, node)
 }
 
 fn roving_keys(orientation: Orientation) -> ControlKeys {

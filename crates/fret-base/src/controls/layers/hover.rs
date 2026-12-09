@@ -379,37 +379,35 @@ impl Layers {
 }
 
 impl BaseRuntime {
-    pub(in crate::runtime) fn rebase_layer_deadlines(
+    pub(in crate::runtime) fn rebase_layer_control(
         &mut self,
         tree: &UiTree,
+        id: ControlId,
         old: Duration,
         now: Duration,
     ) {
-        for &id in &self.anchored_overlays {
-            if !self.timed.contains(&id)
-                && let Some(control) = self.controls.get_mut(id)
-                && let Behavior::Layers(layers) = &mut control.behavior
-                && layers.hover_kind()
-            {
-                layers.rebase_deadlines(old, now);
-            }
+        let timed = self.timed.contains(&id);
+        let Some(control) = self.controls.get_mut(id) else {
+            return;
+        };
+        let draft_busy = hover_draft_busy(control);
+        let Behavior::Layers(layers) = &mut control.behavior else {
+            return;
+        };
+        if !layers.hover_kind() {
+            return;
         }
-        let active: SmallVec<[_; 4]> = self.timed.iter().copied().collect();
-        for id in active {
-            let control = &mut self.controls[id];
-            let draft_busy = hover_draft_busy(control);
-            if let Behavior::Layers(layers) = &mut control.behavior
-                && layers.hover_kind()
-            {
-                let cursor = layers.cursor_follow_point();
-                layers
-                    .hover
-                    .prune_stale_interest(tree, layers.surface(tree, control.root));
-                layers.rebase_deadlines(old, now);
-                layers.hover.reposition_cursor |= layers.cursor_needs_projection(tree, cursor);
-                layers.schedule_hover(&mut self.timed, tree, id, control.root, now, draft_busy);
-            }
+        if !timed {
+            layers.rebase_deadlines(old, now);
+            return;
         }
+        let cursor = layers.cursor_follow_point();
+        layers
+            .hover
+            .prune_stale_interest(tree, layers.surface(tree, control.root));
+        layers.rebase_deadlines(old, now);
+        layers.hover.reposition_cursor |= layers.cursor_needs_projection(tree, cursor);
+        layers.schedule_hover(&mut self.timed, tree, id, control.root, now, draft_busy);
     }
 
     pub(in crate::runtime) fn reconcile_pending_layer_hover(&mut self, tree: &mut UiTree) {

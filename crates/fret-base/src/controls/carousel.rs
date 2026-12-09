@@ -792,10 +792,6 @@ impl Carousel {
         !self.autoplay.is_zero() || self.swipe.is_some()
     }
 
-    pub(super) fn rebase(&mut self, old: Duration, now: Duration) {
-        self.rebase_deadlines(old, now);
-    }
-
     pub(super) fn rebase_deadlines(&mut self, old: Duration, now: Duration) {
         self.deadline = self
             .deadline

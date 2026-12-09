@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use fret_core::{
-    NodeId, OccupantId, PointerId, SeatId, SeatStamp, UiTree,
+    NodeId, OccupantId, PointerId, SeatStamp, UiTree,
     input::{InputDeviceId, SafeCorridor},
 };
 use smallvec::SmallVec;
@@ -10,13 +10,11 @@ type PointerContact = (InputDeviceId, PointerId);
 
 /// Safe-triangle corridor paired with its monotonic sample timestamp for unified hover grace.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct TimedCorridor {
     geometry: SafeCorridor,
     sampled_at: Duration,
 }
 
-#[allow(dead_code)]
 impl TimedCorridor {
     pub(crate) fn new(geometry: SafeCorridor, sampled_at: Duration) -> Self {
         Self {
@@ -82,7 +80,6 @@ pub(crate) struct HoverTracker<T = ()> {
     entries: SmallVec<[HoverEntry<T>; 2]>,
 }
 
-#[allow(dead_code)]
 impl<T> HoverTracker<T> {
     pub(crate) fn insert(
         &mut self,
@@ -150,22 +147,12 @@ impl<T> HoverTracker<T> {
         self.entries.iter().find(|entry| entry.contact == contact)
     }
 
-    pub(crate) fn get_mut(&mut self, contact: PointerContact) -> Option<&mut HoverEntry<T>> {
-        self.entries
-            .iter_mut()
-            .find(|entry| entry.contact == contact)
-    }
-
     pub(crate) fn remove(&mut self, contact: PointerContact) -> bool {
         self.retain(|entry| entry.contact != contact)
     }
 
     pub(crate) fn clear_surface(&mut self, surface: NodeId) -> bool {
         self.retain(|entry| entry.surface.node != surface)
-    }
-
-    pub(crate) fn clear_seat(&mut self, seat: SeatId) -> bool {
-        self.retain(|entry| entry.seat.seat != seat)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -178,18 +165,6 @@ impl<T> HoverTracker<T> {
         mut accepts: impl FnMut(&HoverEntry<T>, [f32; 2]) -> bool,
     ) -> bool {
         self.retain(|entry| {
-            entry
-                .live_position(tree)
-                .is_some_and(|point| accepts(entry, point))
-        })
-    }
-
-    pub(crate) fn retain_live_mut(
-        &mut self,
-        tree: &UiTree,
-        mut accepts: impl FnMut(&mut HoverEntry<T>, [f32; 2]) -> bool,
-    ) -> bool {
-        self.retain_mut(|entry| {
             entry
                 .live_position(tree)
                 .is_some_and(|point| accepts(entry, point))

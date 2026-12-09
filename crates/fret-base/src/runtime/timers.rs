@@ -239,14 +239,57 @@ impl BaseRuntime {
             self.sample_toast_timer_transitions(tree, old);
             self.timed.clock.now = time;
             self.timed.clock.injected = true;
-            self.rebase_toast_deadlines(tree, old, time);
-            self.rebase_layer_deadlines(tree, old, time);
-            self.rebase_menu_deadlines(tree, old, time);
-            for &id in &self.autoplay_carousels {
-                if let crate::controls::Behavior::Carousel(carousel) =
-                    &mut self.controls[id].behavior
-                {
-                    carousel.rebase(old, time);
+            self.rebase_all_control_deadlines(tree, old, time);
+        }
+    }
+
+    /// Exhaustively rebases every controller that holds absolute deadlines when transitioning
+    /// from elapsed time to an injected monotonic clock.
+    fn rebase_all_control_deadlines(&mut self, tree: &UiTree, old: Duration, now: Duration) {
+        let mut candidates = smallvec::SmallVec::<[ControlId; 8]>::new();
+        for id in self
+            .timed
+            .iter()
+            .copied()
+            .chain(self.anchored_overlays.iter().copied())
+            .chain(self.autoplay_carousels.iter().copied())
+        {
+            if !candidates.contains(&id) {
+                candidates.push(id);
+            }
+        }
+        for id in candidates {
+            let Some(control) = self.controls.get(id) else {
+                continue;
+            };
+            match &control.behavior {
+                crate::controls::Behavior::Toggle
+                | crate::controls::Behavior::Tabs(_)
+                | crate::controls::Behavior::DragNumber(_)
+                | crate::controls::Behavior::Choices(_)
+                | crate::controls::Behavior::Form(_)
+                | crate::controls::Behavior::Range(_)
+                | crate::controls::Behavior::Collection(_)
+                | crate::controls::Behavior::Disclosure(_)
+                | crate::controls::Behavior::TreeView(_)
+                | crate::controls::Behavior::Typewriter(_)
+                | crate::controls::Behavior::SlotTransfer(_)
+                | crate::controls::Behavior::InputCapture(_) => {}
+                crate::controls::Behavior::Feedback(_) => {
+                    self.rebase_toast_control(tree, id, old, now);
+                }
+                crate::controls::Behavior::Layers(_) => {
+                    self.rebase_layer_control(tree, id, old, now);
+                }
+                crate::controls::Behavior::Menus(_) => {
+                    self.rebase_menu_control(tree, id, old, now);
+                }
+                crate::controls::Behavior::Carousel(_) => {
+                    if let crate::controls::Behavior::Carousel(carousel) =
+                        &mut self.controls[id].behavior
+                    {
+                        carousel.rebase_deadlines(old, now);
+                    }
                 }
             }
         }

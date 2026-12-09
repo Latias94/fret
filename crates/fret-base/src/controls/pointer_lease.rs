@@ -45,7 +45,6 @@ pub(crate) struct PointerLease {
     plain_capture: bool,
 }
 
-#[allow(dead_code)]
 impl PointerLease {
     pub(crate) fn new(tree: &UiTree, input: PointerRoute<'_>, owner: NodeId) -> Option<Self> {
         Self::new_with_button(tree, input, owner, PointerButton::Primary)
@@ -94,10 +93,6 @@ impl PointerLease {
 
     pub(crate) fn seat(self) -> SeatId {
         self.seat_stamp.seat
-    }
-
-    pub(crate) fn seat_stamp(self) -> SeatStamp {
-        self.seat_stamp
     }
 
     pub(crate) fn device(self) -> InputDeviceId {
@@ -327,14 +322,12 @@ impl PointerLease {
 
 /// Seat-stamped keyboard activation lease for multi-seat Space/Hold controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct KeyPressLease {
     pub(crate) surface: NodeId,
     pub(crate) seat_stamp: SeatStamp,
     pub(crate) owner: OccupantId,
 }
 
-#[allow(dead_code)]
 impl KeyPressLease {
     pub(crate) fn new(
         tree: &UiTree,

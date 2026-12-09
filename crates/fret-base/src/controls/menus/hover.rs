@@ -309,36 +309,37 @@ impl BaseRuntime {
         }
     }
 
-    pub(in crate::runtime) fn rebase_menu_deadlines(
+    pub(in crate::runtime) fn rebase_menu_control(
         &mut self,
         tree: &UiTree,
+        id: ControlId,
         previous: Duration,
         now: Duration,
     ) {
-        let active: SmallVec<[_; 4]> = self.timed.iter().copied().collect();
-        for id in active {
-            let Some(control) = self.controls.get_mut(id) else {
-                continue;
-            };
-            let Behavior::Menus(menu) = &mut control.behavior else {
-                continue;
-            };
-            let mut changed = false;
-            if let Some(hover) = &mut menu.hover {
-                hover.deadline = now.saturating_add(hover.deadline.saturating_sub(previous));
-                changed = true;
-            }
-            if let Some(leave) = &mut menu.hover_leave {
-                leave.deadline = now.saturating_add(leave.deadline.saturating_sub(previous));
-                changed = true;
-            }
-            if let Some(hold) = &mut menu.context_hold {
-                hold.deadline = now.saturating_add(hold.deadline.saturating_sub(previous));
-                changed = true;
-            }
-            if changed {
-                self.sync_menu_deadline(tree, id);
-            }
+        if !self.timed.contains(&id) {
+            return;
+        }
+        let Some(control) = self.controls.get_mut(id) else {
+            return;
+        };
+        let Behavior::Menus(menu) = &mut control.behavior else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(hover) = &mut menu.hover {
+            hover.deadline = now.saturating_add(hover.deadline.saturating_sub(previous));
+            changed = true;
+        }
+        if let Some(leave) = &mut menu.hover_leave {
+            leave.deadline = now.saturating_add(leave.deadline.saturating_sub(previous));
+            changed = true;
+        }
+        if let Some(hold) = &mut menu.context_hold {
+            hold.deadline = now.saturating_add(hold.deadline.saturating_sub(previous));
+            changed = true;
+        }
+        if changed {
+            self.sync_menu_deadline(tree, id);
         }
     }
 

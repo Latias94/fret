@@ -13,7 +13,6 @@ pub(crate) struct PendingIntent<T, K = EditKey> {
     pub(crate) payload: T,
 }
 
-#[allow(dead_code)]
 impl<T, K> PendingIntent<T, K> {
     pub(crate) fn new(
         tree: &UiTree,
@@ -83,7 +82,6 @@ impl<T, K> Default for PendingIntentSlot<T, K> {
     }
 }
 
-#[allow(dead_code)]
 impl<T, K> PendingIntentSlot<T, K> {
     pub(crate) fn is_some(&self) -> bool {
         self.inner.is_some()
@@ -133,13 +131,5 @@ impl<T, K> PendingIntentSlot<T, K> {
 
     pub(crate) fn prune_stale(&mut self, tree: &UiTree) -> Option<PendingIntent<T, K>> {
         self.inner.take_if(|pending| !pending.is_live(tree))
-    }
-
-    pub(crate) fn clear_surface(&mut self, surface: NodeId) -> Option<PendingIntent<T, K>> {
-        self.inner.take_if(|pending| pending.is_on_surface(surface))
-    }
-
-    pub(crate) fn clear_seat(&mut self, seat: SeatId) -> Option<PendingIntent<T, K>> {
-        self.inner.take_if(|pending| pending.seat() == seat)
     }
 }
