@@ -13,7 +13,7 @@ use fret_core::{
 };
 
 #[test]
-fn legacy_set_path_json_defaults_to_programmatic_reason() {
+fn set_path_json_requires_an_explicit_change_reason() {
     let mut tree = UiTree::new();
     let source = tree.spawn(NodeKind::Box, NodeStyle::default());
     let action = UiAction::SetPath {
@@ -28,7 +28,11 @@ fn legacy_set_path_json_defaults_to_programmatic_reason() {
         source_kind: ChangeSource::Keyboard,
         reason: fret_core::ChangeReason::StepKey,
     };
-    let mut legacy = serde_json::to_value(action).unwrap();
+    let mut legacy = serde_json::to_value(&action).unwrap();
+    assert_eq!(
+        serde_json::from_value::<UiAction>(legacy.clone()).unwrap(),
+        action
+    );
     assert!(
         legacy["SetPath"]
             .as_object_mut()
@@ -36,13 +40,8 @@ fn legacy_set_path_json_defaults_to_programmatic_reason() {
             .remove("reason")
             .is_some()
     );
-    assert!(matches!(
-        serde_json::from_value::<UiAction>(legacy).unwrap(),
-        UiAction::SetPath {
-            reason: fret_core::ChangeReason::Programmatic,
-            ..
-        }
-    ));
+    let error = serde_json::from_value::<UiAction>(legacy).unwrap_err();
+    assert!(error.to_string().contains("missing field `reason`"));
 }
 use fret_data::{
     DataStore, MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind,

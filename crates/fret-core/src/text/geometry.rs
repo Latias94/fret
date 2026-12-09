@@ -138,6 +138,7 @@ impl UiTree {
         true
     }
 
+    /// Resolves line block alignment from the node's override and its editor or semantic role.
     pub fn text_vertical_align(&self, id: NodeId) -> TextVerticalAlign {
         self.text_alignment(id, self.text_edit(id), self.authored_semantics(id))
     }
@@ -349,7 +350,9 @@ pub(super) struct EditViewport {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 /// A UTF-8 text position and the visual side it belongs to at an ambiguous boundary.
 pub struct Caret {
+    /// UTF-8 byte offset in the source text.
     pub byte: usize,
+    /// Visual side of the offset at a wrap or bidirectional boundary.
     pub affinity: Affinity,
 }
 

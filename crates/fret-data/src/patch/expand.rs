@@ -683,7 +683,11 @@ impl CompiledModule {
     }
 
     fn validate_element(&self, node: &Node) -> Checked<()> {
-        node.validate_host_slot()?;
+        // Sandbox source admission rejects reachable host slots. The remaining host slots
+        // belong to unreachable imported templates and cannot create an attachment point.
+        if self.sandbox.is_none() {
+            node.validate_host_slot()?;
+        }
         node.text_selectable()?;
         node.text_edit_config()?;
         let custom_tag = self.custom_tag(&node.tag);

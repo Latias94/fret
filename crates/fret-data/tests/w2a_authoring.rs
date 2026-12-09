@@ -47,7 +47,7 @@ template Main {
     render_slot {
         id: 4294967295
     }
-    host_slot { id: "overlay"; key: "overlay"; }
+    host_slot &local_overlay { key: "overlay" }
     viewport &scene
     Depth() {
         root {
@@ -92,6 +92,8 @@ template Main {
     assert_eq!(tree.key(pass), Some("pass"));
     assert_eq!(tree.key(same_id), None);
     assert_eq!(tree.key(host), Some("overlay"));
+    assert_eq!(mounted.host_slot("overlay"), Some(host));
+    assert_eq!(mounted.host_slot("local_overlay"), None);
     assert!(matches!(
         tree.kind(scene),
         Some(NodeKind::Viewport {
@@ -464,4 +466,45 @@ template Main { render_slot &scene { key: "preview"; id: 7 } }
         tree.kind(slot),
         Some(NodeKind::RenderSlot { id: 7 })
     ));
+}
+
+#[test]
+fn host_slot_requires_a_literal_public_key() {
+    for properties in [
+        r#"id: "legacy""#,
+        r#"key: ""; id: "legacy""#,
+        "key: 17",
+        "key: name",
+        "key: name ?? \"fallback\"",
+        r#"key: "overlay"; key <=> name"#,
+    ] {
+        let source = format!(
+            "@fret(1)\nextern name: String = \"host.name\"\n\
+             template Main {{ host_slot &local {{ {properties} }} }}\n"
+        );
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let error = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(&source).unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("`host_slot` requires a non-empty literal `key`"),
+            "{error}"
+        );
+    }
+
+    let error = parse_blueprint(
+        "@fret(1)\ntemplate Main { host_slot { key: \"overlay\"; id: \"legacy\" } }",
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap_err();
+    assert!(error.to_string().contains("Remove `id`"), "{error}");
 }

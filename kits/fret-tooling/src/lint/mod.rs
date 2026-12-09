@@ -2,6 +2,7 @@ mod accessibility;
 mod bindings;
 mod cascade;
 mod controls;
+mod expressions;
 mod icons;
 mod imports;
 mod keyed;
@@ -150,9 +151,9 @@ fn skin_contracts<'a>(
     lint.selectable_in_style_rule();
     lint.node_only_prop_in_style_rule();
     lint.progress_fractional_value();
+    lint.expressions(types);
     if let Some(types) = types {
         lint.enum_selector_variants(types);
-        lint.unqualified_enum_reads(types);
     }
     for collision in index.collisions() {
         lint.state_override(collision);

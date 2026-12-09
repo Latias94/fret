@@ -30,8 +30,11 @@ type ScrollOffsets<'a> = &'a [(usize, [f32; 2])];
 /// Finish the belt before submitting the encoder and recall it after submission.
 #[derive(Debug)]
 pub struct InstanceUpload<'a> {
+    /// Queue used for atlas and other frame uploads.
     pub queue: &'a wgpu::Queue,
+    /// Encoder receiving the instance buffer copies.
     pub encoder: &'a mut wgpu::CommandEncoder,
+    /// Staging belt providing the memory for those copies.
     pub belt: &'a mut wgpu::util::StagingBelt,
 }
 
@@ -45,6 +48,7 @@ pub struct StagingUploadToken<'a> {
 }
 
 impl StagingUploadToken<'_> {
+    /// Returns preparation statistics for the staged frame.
     pub fn stats(&self) -> FrameStats {
         self.state.last_stats()
     }

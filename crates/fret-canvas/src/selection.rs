@@ -7,9 +7,12 @@ use fret_render::Rect;
 use super::geometry::{Bounds, Point, Wide, cross, finite, lerp, on_segment, project, sub, wide};
 use super::path::visit_cubic;
 
+/// Rule for accepting a rectangular item inside the selection shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionMatch {
+    /// The selection must enclose the entire item.
     Contains,
+    /// Any overlap or boundary contact qualifies.
     Intersects,
 }
 
@@ -21,6 +24,7 @@ pub struct SelectionRect {
 }
 
 impl SelectionRect {
+    /// Creates a selection from a finite rectangle with nonnegative extents.
     pub fn new(rect: Rect, mode: SelectionMatch) -> Option<Self> {
         Some(Self {
             bounds: Bounds::from_rect(rect)?,
@@ -28,6 +32,7 @@ impl SelectionRect {
         })
     }
 
+    /// Creates a selection from either drag direction between two finite points.
     pub fn from_corners(start: Point, end: Point, mode: SelectionMatch) -> Option<Self> {
         if !finite(start) || !finite(end) {
             return None;
@@ -38,6 +43,7 @@ impl SelectionRect {
         })
     }
 
+    /// Tests an item's rectangle against this selection's match rule.
     pub fn matches_rect(&self, rect: Rect) -> bool {
         Bounds::from_rect(rect).is_some_and(|target| match self.mode {
             SelectionMatch::Contains => {
@@ -47,10 +53,12 @@ impl SelectionRect {
         })
     }
 
+    /// Checks whether a polyline touches or enters the selection, including its closing edge.
     pub fn intersects_polyline(&self, points: &[Point], closed: bool) -> bool {
         polyline_intersects(points, closed, |edge| self.bounds.clip_line(edge).is_some())
     }
 
+    /// Checks for intersection using the cubic's chords at the given tolerance.
     pub fn intersects_cubic(&self, cubic: [Point; 4], tolerance: f32) -> bool {
         cubic_intersects(cubic, tolerance, |edge| {
             self.bounds.clip_line(edge).is_some()
@@ -67,6 +75,7 @@ pub struct SelectionLasso {
 }
 
 impl SelectionLasso {
+    /// Closes a lasso from at least three finite vertices after removing consecutive duplicates.
     pub fn new(points: impl IntoIterator<Item = Point>, mode: SelectionMatch) -> Option<Self> {
         let mut points: Vec<_> = points.into_iter().map(wide).collect();
         if !points.iter().flatten().all(|coord| coord.is_finite()) {
@@ -87,10 +96,12 @@ impl SelectionLasso {
         })
     }
 
+    /// Tests whether a point lies inside the lasso or on its boundary.
     pub fn contains_point(&self, point: Point) -> bool {
         finite(point) && self.contains(wide(point))
     }
 
+    /// Tests the rectangle against the lasso's even-odd region and match rule.
     pub fn matches_rect(&self, rect: Rect) -> bool {
         let Some(bounds) = Bounds::from_rect(rect).filter(|&rect| self.bounds.overlaps(rect))
         else {
@@ -131,10 +142,12 @@ impl SelectionLasso {
         }
     }
 
+    /// Tests for contact with the polyline, including the closing edge when requested.
     pub fn intersects_polyline(&self, points: &[Point], closed: bool) -> bool {
         polyline_intersects(points, closed, |edge| self.intersects_line(edge))
     }
 
+    /// Tests the cubic's flattened chords for contact with the lasso.
     pub fn intersects_cubic(&self, cubic: [Point; 4], tolerance: f32) -> bool {
         cubic_intersects(cubic, tolerance, |edge| self.intersects_line(edge))
     }

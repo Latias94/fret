@@ -50,6 +50,45 @@ pub fn parse_blueprint_document(source: &str, file_id: u32) -> Parsed<UiBlueprin
     Ok(blueprint)
 }
 
+/// Invalid identity metadata in a module's `@story` directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoryIdError {
+    /// The module supplied more than one story directive.
+    #[error("multiple module `@story` directives")]
+    Duplicate,
+    /// The directive requires one non-empty string literal.
+    #[error("`@story` requires one non-empty string literal")]
+    Invalid,
+}
+
+/// Extracts the module-level `@story` ID and the byte span of its string literal.
+///
+/// The span uses file ID zero. This metadata query leaves general syntax and lowering
+/// diagnostics to [`parse_blueprint`]. A module without a story directive returns `None`.
+pub fn parse_story_id(source: &str) -> Result<Option<(String, SourceSpan)>, StoryIdError> {
+    let parsed = fret_syntax::parse(source);
+    let root = parsed.root();
+    let mut stories = children(&root, K::StandaloneLeaf)
+        .filter(|node| directive_key(node).as_deref() == Some("story"));
+    let Some(directive) = stories.next() else {
+        return Ok(None);
+    };
+    if stories.next().is_some() {
+        return Err(StoryIdError::Duplicate);
+    }
+    let payload = child(&directive, K::DirectivePayload).ok_or(StoryIdError::Invalid)?;
+    let mut values = tokens(&payload);
+    let value = values.next().ok_or(StoryIdError::Invalid)?;
+    if values.next().is_some() || !matches!(value.kind(), K::String | K::Raw) {
+        return Err(StoryIdError::Invalid);
+    }
+    let id = fret_syntax::decode_string_literal(value.text())
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(StoryIdError::Invalid)?;
+    Ok(Some((id, span(0, value.range()))))
+}
+
 pub(crate) fn parse_document_with_limits(
     source: &str,
     file_id: u32,

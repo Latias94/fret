@@ -123,7 +123,7 @@ impl HostedSurface {
                 Ok(DevToolsAction::Forward) => return true,
                 Ok(DevToolsAction::Closed) => self.inspector.clear(),
                 Ok(DevToolsAction::HardResetState { mount }) => resets.push(mount),
-                Ok(DevToolsAction::Handled) => {}
+                Ok(_) => {}
                 Err(error) => {
                     if result.is_ok() {
                         result = Err(error);

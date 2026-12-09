@@ -1,12 +1,16 @@
 /// One damped harmonic oscillator. Velocity is expressed in units per second.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpringState {
+    /// Current sampled position.
     pub pos: f32,
+    /// Current signed velocity in position units per second.
     pub vel: f32,
+    /// Equilibrium position used on the next time step.
     pub target: f32,
 }
 
 impl SpringState {
+    /// Creates an oscillator with zero initial velocity and the supplied equilibrium.
     pub const fn new(pos: f32, target: f32) -> Self {
         Self {
             pos,

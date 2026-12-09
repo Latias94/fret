@@ -7,37 +7,74 @@ use smol_str::SmolStr;
 
 use crate::{ControlId, ControlState, controls::drag_number::Scrub};
 
+/// Identifies an edit across its preview, commit, and host receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EditKey {
+    /// Control that opened the edit.
     pub control: ControlId,
+    /// Generation of the control's binding when the edit began.
     pub generation: u32,
+    /// Input seat that owns the edit.
     pub seat: SeatId,
+    /// Transaction identifier assigned when the edit began.
     pub tx: u64,
 }
 
+/// Structured failure to accept a proposed value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteRejection {
+    /// Machine-readable reason for the rejection.
     pub code: SmolStr,
+    /// Human-readable message suitable for validation feedback.
     pub message: SmolStr,
 }
 
+/// Receipt returned by the writer for a submitted edit.
+///
+/// Deliver it with the original [`EditKey`] so the controller can reject stale
+/// receipts after a rebind, cancellation, or subsequent edit.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteOutcome<T = UiValue> {
-    Accepted { canonical: T, revision: u64 },
+    /// The writer accepted the change.
+    Accepted {
+        /// Committed value in the writer's domain, including any normalization.
+        canonical: T,
+        /// Revision assigned to the committed value.
+        revision: u64,
+    },
+    /// The writer declined the proposal and provides a reason.
     Rejected(WriteRejection),
-    Conflict { current: T, revision: u64 },
+    /// The edit conflicted with a newer value at the writer.
+    Conflict {
+        /// Current authoritative value at the writer.
+        current: T,
+        /// Revision of that authoritative value.
+        revision: u64,
+    },
 }
 
+/// Rejection or conflict retained for a control's feedback and recovery.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteIssue {
+    /// The writer declined the edit or the controller rejected the proposal.
     Rejected(WriteRejection),
-    Conflict { current: UiValue, revision: u64 },
+    /// An authoritative update conflicted with the edit.
+    Conflict {
+        /// Authoritative value observed when the conflict was recorded.
+        current: UiValue,
+        /// Revision of that value.
+        revision: u64,
+    },
 }
 
+/// Progress of a live value edit or its pending receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraftPhase {
+    /// The user can update or submit the draft.
     Editing,
+    /// Commit was submitted this frame and the preview may still be displayed.
     Settling,
+    /// The preview has retired while the transaction still awaits settlement.
     AwaitingReceipt,
 }
 

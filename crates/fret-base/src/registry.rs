@@ -5,7 +5,10 @@ use slotmap::new_key_type;
 pub(crate) use crate::spec::{action_port, project, schema_parts, value_ports};
 use crate::{ControlSpec, PartId};
 
-new_key_type! { pub struct ControlId; }
+new_key_type! {
+    /// Generational handle for a live controller. Look it up in the runtime that issued it.
+    pub struct ControlId;
+}
 
 pub(crate) const TRIGGER: PartId = PartId("trigger");
 pub(crate) const STRIP: PartId = PartId("strip");
@@ -24,7 +27,9 @@ pub(crate) const INDICATOR: PartId = PartId("indicator");
 
 macro_rules! catalog {
     ($($spec:path),+ $(,)?) => {
+        /// Runtime specifications for every built-in control tag.
         pub const CONTROL_SPECS: &[ControlSpec] = &[$($spec),+];
+        /// Built-in tag descriptors for compiling and mounting authored controls.
         pub const CONTROL_TAGS: &[CustomTagSpec] = &[$($spec.to_custom_tag_spec()),+];
     };
 }
@@ -86,25 +91,36 @@ catalog![
 
 const _: () = assert!(CONTROL_TAGS.len() == 47);
 
+/// Identifies a named part on a retained controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartOwner {
+    /// Controller the part is attached to.
     pub control: ControlId,
+    /// Authored role of the attachment within that controller.
     pub part: PartId,
 }
 
+/// A live attachment of an authored part to a tree node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartBinding {
+    /// Controller and part name that own the binding.
     pub owner: PartOwner,
+    /// Node currently filling the role.
     pub node: NodeId,
 }
 
+/// Changes to the controller part index during mount reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartDelta {
+    /// A part acquired a new binding.
     Added(PartBinding),
+    /// A part's binding was retired.
     Removed(PartBinding),
     /// A node changed roles, or a singleton role moved to a different node.
     Retargeted {
+        /// Binding before reconciliation.
         previous: PartBinding,
+        /// Binding after reconciliation.
         current: PartBinding,
     },
 }

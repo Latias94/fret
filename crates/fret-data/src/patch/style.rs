@@ -11,8 +11,8 @@ use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
 use fret_render::{TextureFit, UvRect};
 use rustc_hash::{FxHashMap, FxHashSet};
-use selector::{AttributeValue, IndexKey, class_bit, runtime_attr};
 pub use selector::{CascadeTier, Selector};
+use selector::{IndexKey, class_bit, runtime_attr};
 use slotmap::SparseSecondaryMap;
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
@@ -49,10 +49,10 @@ pub(in crate::patch) fn selector_variants(selector: &str) -> Option<Vec<(String,
             .attrs
             .into_iter()
             .map(|(name, value)| {
-                let value = value.and_then(|value| match value {
-                    AttributeValue::Value(value) => value.as_str().map(str::to_owned),
-                    AttributeValue::Label(label) => Some(label.to_string()),
-                });
+                let value = value
+                    .as_ref()
+                    .and_then(|value| value.label())
+                    .map(str::to_owned);
                 (name.to_string(), value)
             })
             .collect(),

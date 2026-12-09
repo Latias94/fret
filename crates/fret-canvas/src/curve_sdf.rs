@@ -32,8 +32,10 @@ pub struct SdfCurveInstance {
 const _: () = assert!(size_of::<SdfCurveInstance>() == 48);
 
 impl SdfCurveInstance {
+    /// Byte length of one inline curve material payload.
     pub const BYTE_SIZE: usize = 48;
 
+    /// Packs a stroke from surface-local controls and width. Inputs must be finite with positive width.
     pub fn new(points: [[f32; 2]; 4], width: f32, cap: StrokeLineCap, tint: Color) -> Option<Self> {
         if !width.is_finite()
             || width <= 0.0
@@ -102,6 +104,7 @@ impl SdfCurveInstance {
         Some(join)
     }
 
+    /// Serializes the instance in little-endian order for the quad shader.
     pub fn material_payload(self) -> [u8; Self::BYTE_SIZE] {
         let mut bytes = [0; Self::BYTE_SIZE];
         let words = self.points.into_iter().flatten().map(f32::to_bits).chain([
@@ -129,6 +132,7 @@ impl SdfCurveInstance {
             .rect()
     }
 
+    /// Appends a four-vertex material draw if the instance has representable surface bounds.
     pub fn emit(self, out: &mut DrawList, material: MaterialId, scale_factor: f32) -> bool {
         let Some(bounds) = self.bounds(scale_factor) else {
             return false;
@@ -185,6 +189,7 @@ impl SdfCurveInstance {
         best as f32
     }
 
+    /// Tests a surface-local point against the stroke with optional extra logical-pixel slop.
     pub fn hit_test(self, point: [f32; 2], scale_factor: f32, slop: f32) -> bool {
         point.into_iter().all(f32::is_finite)
             && self.signed_distance(point, scale_factor) <= slop.max(0.0)

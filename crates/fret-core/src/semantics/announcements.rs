@@ -16,7 +16,9 @@ const HISTORY_LIMIT: usize = 32;
 /// A public, transient message for assistive technology.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAnnouncement {
+    /// Public text to announce after semantic publication.
     pub text: SmolStr,
+    /// Priority hint for the native accessibility adapter.
     pub priority: LiveRegion,
 }
 

@@ -5,15 +5,21 @@ use fret_render::{ClipBox, Homography2d, Rect};
 use super::{Layer, LayerKind, PlacementTarget, authored_within};
 use crate::{NodeId, OccupantId, SeatId, TreeError, UiTree, UiValue, spatial::TransformSpace};
 
+/// Clipping boundary for a portal's presented content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortalClip {
+    /// Clips to the portal panel as well as the presenting surface.
     Panel,
+    /// Clips to the presenting surface, allowing content to extend beyond the panel.
     Surface,
 }
 
+/// Interaction extent of a modal opened through a portal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortalModal {
+    /// Confines modal blocking to the host panel.
     Local,
+    /// Extends modal blocking to the presenting surface.
     Surface,
 }
 
@@ -27,10 +33,12 @@ pub struct PortalHost {
 }
 
 impl PortalHost {
+    /// Returns the retained panel node that supplies the portal coordinate space.
     pub fn panel(self) -> NodeId {
         self.panel.node
     }
 
+    /// Checks that both occupants still present on the same surface in a live mount.
     pub fn is_live(self, tree: &UiTree) -> bool {
         self.surface.is_live_in(tree)
             && self.panel.is_live_in(tree)
@@ -63,6 +71,7 @@ struct DomainHitSnapshot {
 pub struct DomainHitRegistration(Arc<DomainHitSnapshot>);
 
 impl DomainHitRegistration {
+    /// Captures a receipt whose registration can still be revoked by dropping this handle.
     pub fn hit(&self) -> DomainHit {
         DomainHit(Arc::downgrade(&self.0))
     }
@@ -79,15 +88,19 @@ impl PartialEq for DomainHit {
 }
 
 impl DomainHit {
+    /// Returns the host's logical key and generation while the registration is held.
+    /// Check [`Self::is_live`] before routing through the receipt.
     pub fn target(&self) -> Option<(UiValue, u64)> {
         let hit = self.0.upgrade()?;
         Some((hit.key.clone(), hit.generation))
     }
 
+    /// Returns the captured panel-local rectangle in logical pixels while registered.
     pub fn panel_rect(&self) -> Option<Rect> {
         Some(self.0.upgrade()?.rect)
     }
 
+    /// Checks that the registration, portal host, canvas occupant, and relative transform are current.
     pub fn is_live(&self, tree: &UiTree) -> bool {
         self.0.upgrade().is_some_and(|hit| hit.is_live(tree))
     }
@@ -127,6 +140,8 @@ impl Presentation {
 }
 
 impl UiTree {
+    /// Captures a portal destination for a live panel on `surface` using explicit clipping
+    /// and modal policies. Returns `None` when either occupant or their presentation is unavailable.
     pub fn capture_portal_host(
         &self,
         surface: NodeId,

@@ -361,10 +361,15 @@ pub(crate) fn texture_binding(
 /// corresponding optional wgpu device feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureSamplerDesc {
+    /// Addressing outside the view along the U axis.
     pub address_mode_u: wgpu::AddressMode,
+    /// Addressing outside the view along the V axis.
     pub address_mode_v: wgpu::AddressMode,
+    /// Texel filter for magnification.
     pub mag_filter: wgpu::FilterMode,
+    /// Texel filter for minification.
     pub min_filter: wgpu::FilterMode,
+    /// Filter for sampling between mip levels.
     pub mipmap_filter: wgpu::MipmapFilterMode,
     /// Values above one require linear minification, magnification, and mip filtering.
     /// Requests are clamped to `1..=16` and fall back to one when unsupported.
@@ -473,8 +478,11 @@ mod sampler_tests {
 pub struct ExternalTextureDesc {
     source: TextureSource,
     view_format: Option<wgpu::TextureFormat>,
+    /// Transfer of RGB values returned by sampling the view.
     pub transfer: ColorTransfer,
+    /// Whether the sampled RGB is premultiplied by alpha.
     pub alpha: AlphaMode,
+    /// Addressing and filtering for the sampled view.
     pub sampler: TextureSamplerDesc,
     /// Optional lease on the caller's backing resource, for example a pooled render target.
     pub owner: Option<TextureLease>,
@@ -528,11 +536,13 @@ impl ExternalTextureDesc {
         }
     }
 
+    /// Attaches a lease on the caller's backing resource.
     pub fn with_owner(mut self, owner: TextureLease) -> Self {
         self.owner = Some(owner);
         self
     }
 
+    /// Edits the sampling options or owner before registration.
     pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
         edit(&mut self);
         self

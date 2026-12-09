@@ -8,15 +8,22 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// One of the authorable groups of forwarded root properties.
 pub enum StyleGroup {
+    /// Geometry and sizing properties.
     Layout,
+    /// Visual paint properties.
     Paint,
+    /// Text formatting properties.
     Typography,
+    /// Animation and transition properties.
     Motion,
+    /// Accessibility properties.
     A11y,
 }
 
 impl StyleGroup {
+    /// All recognized style groups in their declaration order.
     pub const ALL: [Self; 5] = [
         Self::Layout,
         Self::Paint,
@@ -25,12 +32,14 @@ impl StyleGroup {
         Self::A11y,
     ];
 
+    /// Resolves a style group by its canonical identifier.
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|group| name == group.id() || name == group.source_name())
     }
 
+    /// Returns the stable descriptor identifier of this style group.
     pub const fn id(self) -> &'static str {
         match self {
             Self::Layout => "layout",
@@ -41,6 +50,7 @@ impl StyleGroup {
         }
     }
 
+    /// Returns the group name used in authored source.
     pub const fn source_name(self) -> &'static str {
         match self {
             Self::Layout => "Layout",
@@ -51,6 +61,7 @@ impl StyleGroup {
         }
     }
 
+    /// Returns the property effects admitted by the group.
     pub const fn allowed_effects(self) -> &'static [PropertyEffect] {
         use PropertyEffect::*;
         match self {
@@ -62,6 +73,7 @@ impl StyleGroup {
         }
     }
 
+    /// Reports whether a property and its effects may be forwarded in this group.
     pub fn allows(self, name: &str, effects: &BTreeSet<PropertyEffect>) -> bool {
         let (schema_effects, groups) = property_effects("", name);
         let belongs = if schema_effects == [PropertyEffect::Control] {
@@ -92,6 +104,7 @@ pub(super) fn common_properties(tag: &str) -> impl Iterator<Item = PropSpec> + '
         !is_reserved_property(property.name)
             && canonical_property(tag, property.name) == property.name
             && !(tag == "rich_text" && property.name == "value")
+            && !(tag == "host_slot" && property.name == "id")
     })
 }
 
@@ -373,6 +386,7 @@ pub(crate) fn forward_property_mode(
     property_effects(tag, property.name).1.contains(&group)
 }
 
+/// Resolves the named value output in the effective schema for this tag.
 pub fn value_output(tag: &str, name: &str, registered: &[TagSpec]) -> Option<OutputDescriptor> {
     let spec = registered_tag(registered, tag).or_else(|| builtin_tag(tag))?;
     let descriptor = spec

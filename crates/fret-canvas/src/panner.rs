@@ -5,40 +5,56 @@ use fret_render::Rect;
 
 use super::geometry::{Wide, offset, rect_axis, sub};
 
+/// Maximum number of visible grid lines across both axes.
 pub const MAX_GRID_LINES: usize = 512;
 const MAJOR_EVERY: f64 = 5.0;
 const MINOR_PIXELS: f64 = 24.0;
 
+/// Coordinate that varies across parallel grid lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridAxis {
+    /// Vertical lines spaced along X.
     X,
+    /// Horizontal lines spaced along Y.
     Y,
 }
 
+/// A visible grid line with its label for axis rendering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridTick {
+    /// Coordinate axis of this line.
     pub axis: GridAxis,
+    /// Coordinate in the data space.
     pub data: f64,
+    /// Position along the corresponding screen axis in logical pixels.
     pub screen: f64,
     /// Major ticks have labels. Minor ticks have an empty label.
     pub label: String,
+    /// Whether to use the major-line style and label.
     pub major: bool,
 }
 
 /// Position and weight of a grid line, without a formatted label.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GridLine {
+    /// Coordinate axis of this line.
     pub axis: GridAxis,
+    /// Coordinate in the data space.
     pub data: f64,
+    /// Position along the corresponding screen axis in logical pixels.
     pub screen: f64,
+    /// Whether to use the major-line style.
     pub major: bool,
 }
 
+/// Visible grid and its spacing at the current zoom.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewGrid {
+    /// Spacing of adjacent lines in data units.
     pub minor_step: f64,
     /// Infinite when the major spacing exceeds the representable data range.
     pub major_step: f64,
+    /// Lines intersecting the pane, with formatted major values.
     pub ticks: Vec<GridTick>,
 }
 
@@ -63,6 +79,8 @@ pub struct ViewPanner {
 }
 
 impl ViewPanner {
+    /// Creates a pane centered on the data origin at a zoom near one.
+    /// The pane must have positive extent and zoom limits must be finite and ordered.
     pub fn new(pane: Rect, min_zoom: f64, max_zoom: f64) -> Option<Self> {
         if !valid_rect(pane)
             || pane.width == 0.0
@@ -86,14 +104,17 @@ impl ViewPanner {
         view.valid_center(view.center, view.zoom).then_some(view)
     }
 
+    /// Current factor from data units to logical pixels.
     pub fn zoom(&self) -> f64 {
         self.zoom
     }
 
+    /// Current data coordinate at the pane center.
     pub fn center(&self) -> [f64; 2] {
         self.center
     }
 
+    /// Changes the viewport while preserving zoom and center. Rejects changes during a pan.
     pub fn set_pane(&mut self, pane: Rect) -> bool {
         if self.capture.is_some() || !valid_rect(pane) || pane.width == 0.0 || pane.height == 0.0 {
             return false;
@@ -119,10 +140,12 @@ impl ViewPanner {
         true
     }
 
+    /// Sets the center and zoom subject to current pan bounds and zoom limits.
     pub fn set_view(&mut self, center: [f64; 2], zoom: f64) -> bool {
         self.capture.is_none() && zoom.is_finite() && zoom > 0.0 && self.apply_view(center, zoom)
     }
 
+    /// Converts a point in logical pixels to the viewport's data coordinates.
     pub fn screen_to_data(&self, point: [f64; 2]) -> [f64; 2] {
         let pane_center = rect_center(self.pane);
         std::array::from_fn(|axis| {
@@ -130,6 +153,7 @@ impl ViewPanner {
         })
     }
 
+    /// Converts data coordinates to logical pixels in the pane's screen space.
     pub fn data_to_screen(&self, point: [f64; 2]) -> [f64; 2] {
         let pane_center = rect_center(self.pane);
         std::array::from_fn(|axis| {
@@ -190,6 +214,7 @@ impl ViewPanner {
         true
     }
 
+    /// Pointer currently driving the pan gesture, if any.
     pub fn captured_pointer(&self) -> Option<PointerId> {
         self.capture.map(|capture| capture.pointer)
     }
@@ -210,6 +235,7 @@ impl ViewPanner {
         self.apply_view(center, self.zoom);
     }
 
+    /// Ends the pan if the given pointer and button own the capture.
     pub fn end_pan(&mut self, pointer: PointerId, button: PointerButton) -> bool {
         self.take_pan(pointer, button).is_some()
     }
@@ -360,6 +386,7 @@ impl ViewPanner {
             })
     }
 
+    /// Rounds each data coordinate to the nearest major or minor grid line.
     pub fn snap_to_grid(&self, point: [f64; 2], major: bool) -> [f64; 2] {
         let step = self.minor_step() * if major { MAJOR_EVERY } else { 1.0 };
         point.map(|value| {

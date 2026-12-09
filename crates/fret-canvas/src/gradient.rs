@@ -4,32 +4,44 @@ use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 
 use super::{CanvasGesture, EditTransaction, SnapshotEdit};
 
+/// Identifies a stop within one ramp even as the stop order changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GradientStopId(u64);
 
+/// Interpolation rule between successive gradient stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GradientInterpolation {
+    /// Interpolate in the linear RGB color space.
     #[default]
     LinearRgb,
+    /// Interpolate in perceptually uniform OKLab.
     Oklab,
+    /// Hold the previous color until the next stop.
     Step,
 }
 
+/// One color and its normalized position on the ramp.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GradientStop {
+    /// Stable identity for edits and tie-breaking at coincident positions.
     pub id: GradientStopId,
+    /// Position in the inclusive range from zero to one.
     pub offset: f32,
+    /// The stop's straight linear RGBA color.
     pub color: Color,
 }
 
+/// A capture of the ramp's stops and interpolation rule for replay or undo.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradientSnapshot {
     stops: Vec<GradientStop>,
     interpolation: GradientInterpolation,
 }
 
+/// Proposed gradient edit with its baseline and resulting ramp.
 pub type GradientTransaction = EditTransaction<GradientSnapshot>;
 
+/// An editable ramp with at least two stops and stable stop identities.
 #[derive(Debug)]
 pub struct GradientRamp {
     edit: SnapshotEdit<GradientSnapshot>,
@@ -37,6 +49,7 @@ pub struct GradientRamp {
 }
 
 impl GradientRamp {
+    /// Creates endpoint stops at zero and one. Colors must have finite channels.
     pub fn new(start: Color, end: Color) -> Option<Self> {
         Some(Self {
             edit: SnapshotEdit::new(GradientSnapshot {
@@ -63,14 +76,17 @@ impl GradientRamp {
         &self.edit.current.stops
     }
 
+    /// Interpolation used when sampling between stops.
     pub fn interpolation(&self) -> GradientInterpolation {
         self.edit.current.interpolation
     }
 
+    /// Sets the interpolation for all intervals on the ramp.
     pub fn set_interpolation(&mut self, interpolation: GradientInterpolation) {
         self.edit.current_mut().interpolation = interpolation;
     }
 
+    /// Inserts a stop with the ramp's current color at the clamped position.
     pub fn add_stop(&mut self, offset: f32) -> Option<GradientStopId> {
         if !offset.is_finite() {
             return None;
@@ -87,6 +103,7 @@ impl GradientRamp {
         Some(id)
     }
 
+    /// Removes the identified stop if at least two stops would remain.
     pub fn delete_stop(&mut self, id: GradientStopId) -> bool {
         if self.stops().len() <= 2 {
             return false;
@@ -98,6 +115,7 @@ impl GradientRamp {
         true
     }
 
+    /// Moves a stop to a clamped position and reorders the ramp by offset and ID.
     pub fn set_offset(&mut self, id: GradientStopId, offset: f32) -> bool {
         let Some(index) = self.index(id).filter(|_| offset.is_finite()) else {
             return false;
@@ -126,6 +144,7 @@ impl GradientRamp {
         self.set_offset(id, snapped)
     }
 
+    /// Replaces the color of a live stop. Rejects nonfinite channels and clamps alpha.
     pub fn set_color(&mut self, id: GradientStopId, color: Color) -> bool {
         let Some((index, color)) = self.index(id).zip(valid_color(color)) else {
             return false;
@@ -156,6 +175,7 @@ impl GradientRamp {
         interpolate(left.color, right.color, amount, mode)
     }
 
+    /// Copies the current ramp, including any live draft.
     pub fn snapshot(&self) -> GradientSnapshot {
         self.edit.current.clone()
     }
@@ -169,6 +189,7 @@ impl GradientRamp {
         self.edit.restore(snapshot);
     }
 
+    /// Captures the current ramp as the baseline if no gesture is already open.
     pub fn begin_gesture(&mut self) -> bool {
         self.edit.begin()
     }

@@ -29,8 +29,10 @@ use crate::{
 pub struct OccupantEpoch(NonZeroU64);
 
 impl OccupantEpoch {
+    /// Epoch implicitly assigned to a node's first occupant.
     pub const INITIAL: Self = Self(NonZeroU64::MIN);
 
+    /// Returns the nonzero serial issued by the tree.
     pub const fn get(self) -> u64 {
         self.0.get()
     }
@@ -45,8 +47,11 @@ impl OccupantEpoch {
 /// projections issue IDs for continuous logical exposure, which can span physical slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OccupantId {
+    /// Identity of the tree that issued the credential.
     pub tree: TreeId,
+    /// Retained slot and node generation carrying the occupant.
     pub node: NodeId,
+    /// Occupancy generation within the retained slot.
     pub epoch: OccupantEpoch,
 }
 
@@ -160,23 +165,31 @@ pub enum FrameStage {
 /// Caller-supplied clock sample shared by the presenting roots of one tree frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameClockSample {
+    /// Host frame serial shared by stage and surface calls for this tree.
     pub frame_epoch: u64,
+    /// Elapsed frame time in seconds for advancing retained motion.
     pub dt_seconds: f32,
+    /// Monotonic time in nanoseconds from the caller's clock domain.
     pub monotonic_ns: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Earliest scheduling work the host must service for retained state.
 pub enum WakeDemand {
     #[default]
+    /// No wake requested by the retained runtime.
     Parked,
+    /// Schedule another frame while continuous work remains active.
     ContinuousFrame,
     /// An absolute deadline in the same time domain as [`FrameClockSample::monotonic_ns`].
     OneShotDeadline {
+        /// Absolute nanosecond deadline in the host's monotonic clock domain.
         deadline_ns: u64,
     },
 }
 
 impl WakeDemand {
+    /// Returns the absolute deadline when this demand is a one-shot wake.
     pub fn deadline_ns(self) -> Option<u64> {
         match self {
             Self::OneShotDeadline { deadline_ns } => Some(deadline_ns),
@@ -201,64 +214,100 @@ impl WakeDemand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Effective scheduling request for one presenting surface.
 pub struct SurfaceWakeDemand {
+    /// Root whose retained work was evaluated.
     pub surface_root: NodeId,
+    /// Wake to apply to this surface's host scheduling.
     pub demand: WakeDemand,
 }
 
 /// The effective work contributed by one retained scheduler producer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EffectiveWakeSource {
+    /// Occupancy that owns the work, when scoped to a node.
     pub owner: Option<OccupantId>,
+    /// Category of the producer that requested the wake.
     pub reason: WakeReason,
+    /// Wake requested by this producer.
     pub demand: WakeDemand,
 }
 
 /// The leases and built-in producers used to decide a surface's wake demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SurfaceWakeSnapshot {
+    /// Host timestamp used to evaluate leases, in monotonic nanoseconds.
     pub monotonic_ns: u64,
+    /// Combined demand for the presenting root.
     pub wake: SurfaceWakeDemand,
+    /// Effective scheduler producers observed on this surface.
     pub sources: Vec<EffectiveWakeSource>,
+    /// Active retained leases contributing to the decision.
     pub leases: Vec<WakeLeaseSnapshot>,
 }
 
 /// Fixed-size decision records for stage-boundary observers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameDiagnosticRecord {
+    /// Records an input arbitration result on a particular surface.
     RoutingVerdict {
+        /// Presenting root that received the dispatch.
         surface_root: NodeId,
+        /// Seat resolved by the input route.
         seat: SeatId,
+        /// Handling or blocking decision returned by the route.
         verdict: RoutingVerdict,
     },
+    /// Records evaluation of a scroll axis at a candidate target.
     ScrollDecision {
+        /// Node whose scroll eligibility or ownership was evaluated.
         node: NodeId,
+        /// Physical scroll sequence supplying the delta.
         source: ScrollSourceId,
+        /// Axis index, with zero horizontal and one vertical.
         axis: u8,
+        /// Decision for that axis at this node.
         decision: ScrollDecision,
     },
+    /// Records the winning candidate for a physical gesture.
     GestureClaim {
+        /// Physical press credential for the gesture.
         key: PointerSequenceKey,
+        /// Arena generation that owns the sequence.
         gesture: GestureId,
+        /// Candidate selected to receive the gesture.
         candidate: ArenaCandidateId,
     },
+    /// Records replacement or retirement of a retained slot's occupant.
     OccupantRetired {
+        /// Node slot whose occupancy changed.
         node: NodeId,
+        /// Epoch that ceased to be current.
         old_epoch: OccupantEpoch,
+        /// Epoch published for the slot after retirement.
         new_epoch: OccupantEpoch,
     },
-    /// `batch_id` is the serial supplied by the publishing data owner.
+    /// Records the disposition of a staged data publication.
     PublicationBatch {
+        /// Serial assigned to the attempt by the data owner.
         batch_id: u64,
+        /// Whether the publication batch committed.
         committed: bool,
+        /// Count of mounts rejected by the publication attempt.
         rejected_mounts: usize,
     },
+    /// Records the combined scheduling demand for a surface.
     WakeDecision {
+        /// Root whose producers were evaluated.
         surface_root: NodeId,
+        /// Effective request to the host scheduler.
         demand: WakeDemand,
     },
 }
 
+/// Observer of ordered, bounded decision batches at frame stage boundaries.
 pub trait FrameDiagnosticSink: Send + Sync {
     /// Receives a sealed stage batch in decision order. The callback may reenter diagnostics.
     fn on_stage_boundary(
@@ -497,6 +546,7 @@ impl UiTree {
         })
     }
 
+    /// Computes the surface wake demand and stages the scheduling decision for diagnostics.
     pub fn record_surface_wake(
         &mut self,
         surface_root: NodeId,
@@ -518,6 +568,7 @@ impl UiTree {
         });
     }
 
+    /// Borrows the diagnostic sink when observation is enabled.
     pub fn diagnostic_sink(&self) -> Option<&Arc<dyn FrameDiagnosticSink>> {
         self.diagnostics.as_ref().map(|buffer| &buffer.sink)
     }
@@ -558,27 +609,49 @@ bitflags! {
     /// Interaction and appearance states of a retained node.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct PseudoState: u32 {
+        /// A pointer is hovering the node on an admitted route.
         const HOVERED       = 1 << 0;
+        /// A press or other activation is in progress.
         const ACTIVE        = 1 << 1;
+        /// The node holds focus.
         const FOCUSED       = 1 << 2;
+        /// The node holds focus and should show modality-sensitive focus feedback.
         const FOCUS_VISIBLE = 1 << 3;
+        /// The node is effectively disabled, including inherited disablement.
         const DISABLED      = 1 << 4;
+        /// The node lies on an accepted drag-over route.
         const DRAG_OVER     = 1 << 5;
+        /// A controller projects a checked value.
         const CHECKED       = 1 << 6;
+        /// The item belongs to the current selection.
         const SELECTED      = 1 << 7;
+        /// The node or a descendant holds focus.
         const FOCUS_WITHIN  = 1 << 8;
+        /// Validation marked the value or interaction invalid.
         const INVALID       = 1 << 9;
+        /// The node may be observed or selected but cannot be edited.
         const READ_ONLY     = 1 << 10;
+        /// The controller projects a mixed or indeterminate value.
         const INDETERMINATE = 1 << 11;
+        /// The controller or disclosure is open.
         const OPEN          = 1 << 12;
+        /// The node is retained for exit presentation after interaction retirement.
         const EXITING       = 1 << 13;
+        /// A seat has engaged the node's active interaction.
         const ENGAGED       = 1 << 14;
+        /// The node or a descendant has focus-visible state.
         const FOCUS_VISIBLE_WITHIN = 1 << 15;
+        /// Presence is at the starting edge of a transition.
         const STARTING      = 1 << 16;
+        /// Presence is at the ending edge of a transition.
         const ENDING        = 1 << 17;
+        /// A controller or editor projects an empty value.
         const EMPTY         = 1 << 18;
+        /// The editor is displaying its placeholder.
         const PLACEHOLDER_SHOWN = 1 << 19;
+        /// A controller or drag route projects active dragging.
         const DRAGGING      = 1 << 20;
+        /// A controller projects an active resize.
         const RESIZING      = 1 << 21;
     }
 }
@@ -588,7 +661,9 @@ use PseudoState as P;
 /// A retained selector state and the interaction that produced it.
 #[derive(Debug, Clone, Copy)]
 pub struct PseudoChange {
+    /// Effective pseudo-state bits after the watched change.
     pub state: PseudoState,
+    /// Device or application source and seat that produced the update.
     pub origin: (ChangeSource, SeatId),
 }
 
@@ -609,6 +684,7 @@ pub(crate) struct AttrValId(u32);
 pub struct AttrChannel(u32);
 
 impl AttrChannel {
+    /// Default attribute owner for callers using the unscoped attribute methods.
     pub const DEFAULT: Self = Self(0);
     pub(crate) const PLACEMENT: Self = Self(1);
     const VISUAL: Self = Self(2);
@@ -865,6 +941,7 @@ impl UiTree {
         self.retain_state_attr_channel(id, channel, &[])
     }
 
+    /// Removes this channel's attributes except the named keys, returning whether anything changed.
     pub fn retain_state_attr_channel(
         &mut self,
         id: NodeId,

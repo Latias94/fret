@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 //! Headless control attachment, value transactions, and state projection for Fret.
 
 mod controls;
@@ -67,3 +68,22 @@ pub use virtual_axis::{
     VirtualFocusRequest, VirtualPlan,
 };
 pub use write::{DraftPhase, EditKey, WriteIssue, WriteOutcome, WriteRejection};
+
+#[doc(hidden)]
+mod public_boundary_contracts {
+    //! Controller operations enter through [`crate::BaseRuntime`].
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_base::controls::Behavior;
+    //! ```
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_base::write::Draft;
+    //! ```
+    //!
+    //! ```compile_fail,E0616
+    //! fn mutate(control: &mut fret_base::ControlState) {
+    //!     control.root = Default::default();
+    //! }
+    //! ```
+}

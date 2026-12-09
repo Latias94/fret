@@ -4,6 +4,7 @@ mod add;
 mod ai;
 mod author;
 mod check;
+mod color;
 mod files;
 mod icons;
 mod init;
@@ -323,7 +324,7 @@ fn tokens_command(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             dtcg::fret_to_dtcg_with_provider(&mut *provider, &uri, theme.as_deref())
         }
     } else {
-        dtcg::dtcg_to_fret(&fs::read_to_string(&path)?, theme.as_deref())
+        dtcg::migrate_dtcg_to_fret(&fs::read_to_string(&path)?, theme.as_deref())
     }
     .map_err(|error| format!("{}: {error}", path.display()))?;
     write_output(output.as_deref(), &generation)?;

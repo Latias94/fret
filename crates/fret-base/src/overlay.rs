@@ -5,16 +5,20 @@ pub use fret_core::behaviors::{DismissAttempt, DismissReason};
 /// Tracks accepted open state separately from the lifetime of its current presentation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OverlayOpenState {
+    /// Accepted open value, which can remain true while presentation is unavailable.
     pub requested_open: bool,
+    /// Whether the current layer is presented.
     pub presented: bool,
 }
 
 impl OverlayOpenState {
+    /// Records the accepted open value. Closing also clears the presentation flag.
     pub fn set_requested_open(&mut self, open: bool) {
         self.requested_open = open;
         self.presented &= open;
     }
 
+    /// Marks presentation when both the accepted value and anchor allow it.
     pub fn set_presented(&mut self, anchor_available: bool) {
         self.presented = self.requested_open && anchor_available;
     }
@@ -33,6 +37,7 @@ impl OverlayOpenState {
         Ok(())
     }
 
+    /// Clears the presentation flag while preserving the accepted open value.
     pub fn retire(&mut self) {
         self.presented = false;
     }

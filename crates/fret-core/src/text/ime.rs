@@ -21,11 +21,14 @@ use crate::{
 /// A half-open range of UTF-16 code units. Splitting a surrogate pair is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Utf16Range {
+    /// Inclusive UTF-16 code-unit offset from the start of the document.
     pub start: usize,
+    /// Exclusive UTF-16 code-unit offset from the start of the document.
     pub end: usize,
 }
 
 impl Utf16Range {
+    /// Stores the endpoints. The consuming editor validates them against its current document.
     pub const fn new(start: usize, end: usize) -> Self {
         Self { start, end }
     }
@@ -72,28 +75,55 @@ pub(super) enum ImeCommitState {
 records! {
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     /// Host input method purpose for the focused editor.
-    pub enum ImePurpose { #[default] Normal, Password, Number, Decimal, Email, Url, Phone, Search }
+    pub enum ImePurpose {
+        /// General text input.
+        #[default]
+        Normal,
+        /// Secret input, requesting password-aware platform behavior.
+        Password,
+        /// Integer or digit-oriented input.
+        Number,
+        /// Numeric input that requires a decimal separator.
+        Decimal,
+        /// Email address input.
+        Email,
+        /// Web address input.
+        Url,
+        /// Telephone number input.
+        Phone,
+        /// Search query input.
+        Search,
+    }
     #[derive(Clone, PartialEq)]
     /// Host IME state with a candidate area in surface-local logical pixels.
     pub struct ImeQuery {
-        pub node: NodeId, pub purpose: ImePurpose, pub cursor_area: Rect,
+        /// Focused editor that owns the IME session.
+        pub node: NodeId,
+        /// Input purpose to advertise to the platform.
+        pub purpose: ImePurpose,
+        /// Clipped caret or marked-text rectangle for candidate placement.
+        pub cursor_area: Rect,
+        /// Active marked text, in UTF-16 code units of the current draft.
         pub marked_range_utf16: Option<Utf16Range>,
     }
 }
 
 macro_rules! keyboard_hint {
-    ($(#[$doc:meta])* $name:ident { $($variant:ident => $spelling:literal),+ $(,)? }) => {
+    ($(#[$doc:meta])* $name:ident { $($(#[$variant_doc:meta])* $variant:ident => $spelling:literal),+ $(,)? }) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum $name { $($variant),+ }
+        pub enum $name { $($(#[$variant_doc])* $variant),+ }
 
         impl $name {
+            /// Accepted spellings in authored input attributes.
             pub const AUTHORED_NAMES: &'static [&'static str] = &[$($spelling),+];
 
+            /// Looks up an exact authored spelling.
             pub fn named(name: &str) -> Option<Self> {
                 match name { $($spelling => Some(Self::$variant),)+ _ => None }
             }
 
+            /// Returns the authored spelling used by host adapters.
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $spelling),+ }
             }
@@ -104,15 +134,38 @@ macro_rules! keyboard_hint {
 keyboard_hint! {
     /// Preferred software keyboard layout for a text editor.
     InputMode {
-        Text => "text", Numeric => "numeric", Decimal => "decimal", Search => "search",
-        Email => "email", Url => "url", None => "none",
+        /// Requests a general-purpose text keyboard.
+        Text => "text",
+        /// Requests a digit-oriented keyboard.
+        Numeric => "numeric",
+        /// Requests a numeric keyboard with a decimal separator.
+        Decimal => "decimal",
+        /// Requests a keyboard suited to search queries.
+        Search => "search",
+        /// Requests a keyboard suited to email addresses.
+        Email => "email",
+        /// Requests a keyboard suited to URLs.
+        Url => "url",
+        /// Requests that the platform leave the software keyboard closed.
+        None => "none",
     }
 }
 
 keyboard_hint! {
     /// Preferred software keyboard action label for a text editor.
     EnterKeyHint {
-        Enter => "enter", Done => "done", Go => "go", Next => "next", Search => "search", Send => "send",
+        /// Labels the action key as Enter.
+        Enter => "enter",
+        /// Labels the action key as Done for completing input.
+        Done => "done",
+        /// Labels the action key as Go for navigation or submission.
+        Go => "go",
+        /// Labels the action key as Next for advancing to another field.
+        Next => "next",
+        /// Labels the action key as Search.
+        Search => "search",
+        /// Labels the action key as Send.
+        Send => "send",
     }
 }
 
@@ -482,14 +535,17 @@ impl UiTree {
             let rect = edit.range_bounds(&view.geometry, caret..caret).translated(view.origin);
             self.reveal_in_scroll_ancestors(root, node, rect)
         };
+        /// Returns the current selection as ordered UTF-16 endpoints, or a collapsed caret range.
         pub fn selected_range_utf16(&self, id: NodeId) -> Option<Utf16Range> = {
             let edit = self.text_edit(id)?;
             Some(edit.to_utf16(edit.selection()))
         };
+        /// Returns the active composition range of the current editor occupant in UTF-16 units.
         pub fn marked_range_utf16(&self, id: NodeId) -> Option<Utf16Range> = {
             let edit = self.current_text_edit(id)?;
             Some(edit.to_utf16(edit.marked_range()?))
         };
+        /// Borrows the requested draft slice if the UTF-16 endpoints are valid and the editor is unmasked.
         pub fn text_for_range_utf16(&self, id: NodeId, range: Utf16Range) -> Option<&str> = {
             if self.secret_text(id) { return None; }
             let edit = self.text_edit(id)?;
@@ -513,6 +569,8 @@ impl UiTree {
             let Some(revision) = self.text_edit(id).map(TextEditState::doc_revision) else { return false; };
             self.validate_and_apply_text_selection(id, revision, anchor, focus)
         };
+        /// Replaces a UTF-16 range in an active editor on the supplied surface. Keyboard
+        /// input over the IME-owned range commits composition. Other edits require grapheme boundaries.
         #[must_use]
         pub fn replace_text_in_range_utf16(&mut self, root: NodeId, id: NodeId, range: Utf16Range, text: &str, source: ChangeSource) -> bool = {
             let Some(edit) = self.active_text_edit(id) else { return false; };

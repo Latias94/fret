@@ -173,7 +173,7 @@ impl BrowserDom {
                 style.set_property("position", "fixed")?;
                 style.set_property("top", "0")?;
                 style.set_property("left", "0")?;
-                style.set_property("pointer-events", AriaNode::POINTER_EVENTS)?;
+                style.set_property("pointer-events", "none")?;
                 style.set_property("color", "transparent")?;
                 self.shadow()?.append_child(&element)?;
                 self.nodes.insert(

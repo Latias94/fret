@@ -3,15 +3,21 @@ use std::marker::PhantomData;
 /// Borrowed face and instance data used to rasterize a draw list's glyphs.
 #[derive(Debug, Clone, Copy)]
 pub struct FontSource<'a> {
+    /// Bytes of the font file or font collection.
     pub data: &'a [u8],
+    /// Zero-based face index within `data`.
     pub index: u32,
+    /// Variation coordinates in font axis order, normalized as signed 2.14 fixed point.
     pub normalized_coords: &'a [i16],
+    /// Whether to apply synthetic bold when rasterizing the face.
     pub embolden: bool,
+    /// Optional synthetic skew angle in degrees.
     pub skew_degrees: Option<f32>,
 }
 
 /// Resolves local font IDs from the same font database that produced the draw list.
 pub trait FontResolver {
+    /// Returns the face and instance for `id`, or `None` if the ID cannot be resolved.
     fn resolve_font(&self, id: u32) -> Option<FontSource<'_>>;
 }
 

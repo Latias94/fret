@@ -14,13 +14,17 @@ use strip::Strip;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StrokeVertex {
+    /// Vertex position in path-local coordinates.
     pub position: [f32; 2],
+    /// Linear color premultiplied by alpha and antialiasing coverage.
     pub color: [f32; 4],
 }
 
 impl StrokeVertex {
+    /// Number of bytes per packed vertex in the upload buffer.
     pub const BYTE_SIZE: usize = 24;
 
+    /// Serializes the position and color into the GPU upload format.
     pub fn to_bytes(self) -> [u8; Self::BYTE_SIZE] {
         let mut bytes = [0; Self::BYTE_SIZE];
         for (dest, value) in bytes
@@ -37,32 +41,47 @@ impl StrokeVertex {
 
 const _: () = assert!(size_of::<StrokeVertex>() == StrokeVertex::BYTE_SIZE);
 
+/// Source of color along the centerline of a tessellated stroke.
 #[derive(Debug, Clone, Copy)]
 pub enum StrokePaint<'ramp> {
+    /// The same straight linear RGBA tint throughout the stroke.
     Solid(Color),
     /// Blend in premultiplied linear RGBA along the cumulative centerline.
     Gradient {
+        /// Color at the beginning of the path.
         start: Color,
+        /// Color at the end of the path.
         end: Color,
     },
+    /// Samples a caller-supplied ramp at the normalized distance along the path.
     Ramp(&'ramp GradientRamp),
 }
 
+/// Repeating longitudinal dash pattern in path units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StrokeDash {
+    /// Length of each visible dash, which must be positive.
     pub dash_len: f32,
+    /// Length of each gap, which may be zero.
     pub gap_len: f32,
     /// Distance already traversed in the pattern at the start of the path.
     pub phase: f32,
 }
 
+/// Geometry and paint settings for [`StrokeMesh::append_path`].
 #[derive(Debug, Clone, Copy)]
 pub struct StrokeOptions<'ramp> {
+    /// Full stroke width in path units before the antialiasing fringe.
     pub width: f32,
+    /// Color source sampled along the path.
     pub paint: StrokePaint<'ramp>,
+    /// Shape to use at open endpoints and dash breaks.
     pub line_cap: StrokeLineCap,
+    /// Shape to use where consecutive segments meet.
     pub line_join: StrokeLineJoin,
+    /// Largest allowed miter reach expressed as a multiple of the half-width.
     pub miter_limit: f32,
+    /// Optional dash pattern. `None` draws a continuous stroke.
     pub dash: Option<StrokeDash>,
 }
 
@@ -83,8 +102,11 @@ impl Default for StrokeOptions<'_> {
 /// buffers and emit one draw within a common clip and transform. Crossings composite in path order.
 #[derive(Debug, Default)]
 pub struct StrokeMesh {
+    /// Packed vertices for the accumulated strokes in caller-local coordinates.
     pub vertices: Vec<StrokeVertex>,
+    /// Triangle-list indices into [`Self::vertices`].
     pub indices: Vec<u32>,
+    /// Conservative bounds of the current mesh including its antialiasing fringe.
     pub bounds: Option<Rect>,
     raw_bounds: Option<Bounds>,
     batch_start: usize,
@@ -96,7 +118,9 @@ pub struct StrokeMesh {
 /// One layer's index range and local bounds within a shared [`StrokeMesh`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrokeBatch {
+    /// Index interval within the containing mesh's index stream.
     pub indices: Range<u32>,
+    /// Conservative local bounds of the vertices used by this interval.
     pub bounds: Rect,
 }
 
@@ -142,6 +166,7 @@ struct Scratch {
 }
 
 impl StrokeMesh {
+    /// Creates an empty mesh and reusable tessellation scratch storage.
     pub fn new() -> Self {
         Self::default()
     }

@@ -52,77 +52,138 @@ pub(crate) const fn value_ports(value: ControlPortSpec) -> [ControlPortSpec; 2] 
     [value, action_port(name)]
 }
 
+/// Identifies the built-in behavior attached for a [`ControlSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ControlKind {
+    /// Dispatches an action on activation of the root or its trigger.
     Button,
+    /// Dispatches an action after a deliberate hold on its trigger.
     HoldButton,
+    /// Flips a pressed value on activation.
     Toggle,
+    /// Coordinates selection across a group of toggle items.
     ToggleGroup,
+    /// Controls a checked value and can represent an indeterminate state.
     Checkbox,
+    /// Coordinates multiple checked items by key.
     CheckboxGroup,
+    /// Controls an on/off setting.
     Switch,
+    /// Chooses one option in a named set.
     RadioGroup,
+    /// Connects an editor to labels, hints, and validation feedback.
     Field,
+    /// Groups related fields under a shared legend.
     Fieldset,
+    /// Coordinates submission, reset, and field validation.
     Form,
+    /// Selects an authored panel by its tab's key.
     Tabs,
+    /// Edits a number through scrubbing, stepping, or text input.
     DragNumber,
+    /// Changes numeric values by moving one or more thumbs along a track.
     Slider,
+    /// Adjusts the division between panes using an interactive separator.
     SplitPane,
+    /// Edits a scroll position using a track and thumb.
     ScrollBar,
+    /// Couples a scrollable viewport to authored scrollbar parts.
     ScrollArea,
+    /// Exposes an inline collection of selectable options.
     Listbox,
+    /// Opens an option list from a selection trigger.
     Select,
+    /// Edits a query and selects a value from a popup list.
     Combobox,
+    /// Suggests completions while the user edits text.
     Autocomplete,
+    /// Filters and invokes commands in the captured command context.
     CommandPalette,
+    /// Reveals or hides a content part from a trigger.
     Collapsible,
+    /// Coordinates disclosure across keyed trigger and content pairs.
     Accordion,
+    /// Presents a list of actions in a dismissible layer.
     Menu,
+    /// Coordinates focus and opening across a row of menus.
     MenuBar,
+    /// Opens a menu for the routed context at the invocation point.
     ContextMenu,
+    /// Invokes a selection action within a menu.
     MenuItem,
+    /// Toggles a checked value from a menu item.
     MenuItemCheckbox,
+    /// Selects a value in a menu's mutually exclusive group.
     MenuItemRadio,
+    /// Provides roving focus among related controls.
     Toolbar,
+    /// Selects a menu item by direction around an origin.
     RadialMenu,
+    /// Presents modal content with managed focus and dismissal.
     Dialog,
+    /// Presents a modal decision with an authored safe action.
     AlertDialog,
+    /// Presents a dialog layer at the edge of its viewport.
     Sheet,
+    /// Presents an edge layer with swipe dismissal support.
     Drawer,
+    /// Presents dismissible content anchored to a trigger.
     Popover,
+    /// Presents a description when the trigger receives focus or after a hover delay.
     Tooltip,
+    /// Presents anchored content with hover entry and leave delays.
     HoverCard,
+    /// Presents queued notifications within an authored capacity.
     ToastViewport,
+    /// Projects a scalar reading within a declared range.
     Meter,
+    /// Navigates and selects rows in a hierarchical collection.
     TreeView,
+    /// Coordinates a segmented text entry and reports completion.
     PinInput,
+    /// Navigates a collection of slides by selection or scrolling.
     Carousel,
+    /// Reveals text incrementally using the caller's clock.
     Typewriter,
+    /// Emits transfer requests between keyed slots.
     SlotTransfer,
+    /// Captures an input binding after an explicit activation.
     InputCapture,
 }
 
+/// Number of authored nodes allowed for a part within one control instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartCardinality {
+    /// An optional singleton.
     ZeroOrOne,
+    /// A required singleton.
     One,
+    /// A repeatable part with no minimum.
     ZeroOrMore,
+    /// A repeatable part with at least one occurrence.
     OneOrMore,
 }
 
+/// The authored placement and interaction contract for one named control part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlPartSpec {
+    /// Name used in the authored part declaration and by [`Self::id`].
     pub name: &'static str,
+    /// Bounds on how many nodes may fill this part.
     pub cardinality: PartCardinality,
+    /// Allowed location relative to the root or another part.
     pub placement: PartPlacement,
+    /// Property that enables the minimum cardinality requirement, if conditional.
     pub required_when: Option<&'static str>,
+    /// How the part participates in interaction ownership.
     pub role: PartRole,
+    /// Secondary interaction routes a part may claim.
     pub routes: &'static [&'static str],
 }
 
 impl ControlPartSpec {
+    /// Declares a descendant part with a primary role and no secondary routes.
     pub const fn new(name: &'static str, cardinality: PartCardinality) -> Self {
         Self {
             name,
@@ -134,21 +195,24 @@ impl ControlPartSpec {
         }
     }
 
+    /// Sets the part's interaction attachment role.
     pub const fn with_role(mut self, role: PartRole) -> Self {
         self.role = role;
         self
     }
 
+    /// Declares the names of the part's secondary interaction routes.
     pub const fn with_routes(mut self, routes: &'static [&'static str]) -> Self {
         self.routes = routes;
         self
     }
 
+    /// Returns the identifier used to look up this part in a mounted control.
     pub const fn id(self) -> PartId {
         PartId(self.name)
     }
 
-    pub const fn to_part_spec(self) -> PartSpec {
+    pub(crate) const fn to_part_spec(self) -> PartSpec {
         let mut part = PartSpec::at_least(
             self.name,
             match self.cardinality {
@@ -198,18 +262,33 @@ impl TagMetadata {
     };
 }
 
+/// Static contract for a built-in controller and its authored tag.
+///
+/// The built-in catalog is available through [`crate::CONTROL_SPECS`]. Custom
+/// controllers register a [`CustomTagSpec`] with their own parts and ports.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlSpec {
+    /// Name of the authored tag that attaches this controller.
     pub tag: &'static str,
+    /// Runtime behavior selected for this tag.
     pub kind: ControlKind,
+    /// Sandbox capability required to admit the tag.
     pub sandbox_tag: SandboxTags,
+    /// Authored roles and placement requirements for the controller's parts.
     pub parts: &'static [ControlPartSpec],
+    /// Interfaces for authored values, visibility, and action requests.
     pub ports: &'static [ControlPortSpec],
+    /// Semantic and visual outputs owned by the root or named parts.
     pub projections: &'static [ProjectionSpec],
+    /// Primary focus target, with `None` indicating the root.
     pub focus_owner: Option<PartId>,
+    /// Part whose current instance can be exposed as the active descendant.
     pub active_descendant_target: Option<PartId>,
+    /// Parts addressed by logical key across changes in mounted nodes.
     pub keyed_parts: &'static [PartId],
+    /// Control-wide or shared state attributes that skins may consume.
     pub visual_outputs: &'static [&'static str],
+    /// Whether a resident editor is retained while its surrounding UI is parked.
     pub parked_input_keepalive: bool,
     pub(crate) schema_parts: &'static [PartSpec],
     pub(crate) properties: &'static [PropSpec],
@@ -236,6 +315,7 @@ impl ControlSpec {
         }
     }
 
+    /// Returns the focus, identity, and visual declarations for authoring tools.
     pub const fn control_metadata(&self) -> ControlMetadata {
         ControlMetadata {
             focus_owner: self.focus_owner,
@@ -246,6 +326,7 @@ impl ControlSpec {
         }
     }
 
+    /// Builds the descriptor used by the compiler and mount validator.
     pub const fn to_custom_tag_spec(&self) -> CustomTagSpec {
         let tag = CustomTagSpec::new(self.tag, &[])
             .with_sandbox_tag(self.sandbox_tag)

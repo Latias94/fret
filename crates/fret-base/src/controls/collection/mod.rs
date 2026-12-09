@@ -347,12 +347,16 @@ pub(crate) const COMMAND_PALETTE: ControlSpec = ControlSpec {
 /// An option in a caller-supplied collection, addressed by a unique stable key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionItem<Key = SmolStr> {
+    /// Stable identity used for selection across changes in presentation order.
     pub key: Key,
+    /// Text shown for the option and used for matching.
     pub label: SmolStr,
+    /// Whether this option is unavailable for user selection.
     pub disabled: bool,
 }
 
 impl CollectionItem {
+    /// Creates an enabled option with a text key.
     pub fn new(key: impl Into<SmolStr>, label: impl Into<SmolStr>) -> Self {
         Self {
             key: key.into(),
@@ -361,6 +365,7 @@ impl CollectionItem {
         }
     }
 
+    /// Creates an enabled option in the typed key domain, including numeric identities.
     pub fn new_typed(key: impl Into<RowKey>, label: impl Into<SmolStr>) -> CollectionItem<RowKey> {
         CollectionItem {
             key: key.into(),
@@ -373,10 +378,15 @@ impl CollectionItem {
 /// A command result as evaluated against the palette's opening context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandMatch {
+    /// Registered action to invoke for this result.
     pub action: ActionId,
+    /// Display label from the command registration.
     pub label: SmolStr,
+    /// Whether the command can execute in the palette's captured context.
     pub availability: CommandAvailability,
+    /// Label of the effective shortcut for the context and platform, if bound.
     pub shortcut: Option<SmolStr>,
+    /// Match score and display-label highlight ranges for the current query.
     pub matched: FuzzyMatch,
 }
 

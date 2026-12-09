@@ -366,7 +366,9 @@ pub enum ColorEditKind {
 
 /// Return this same request when completing host pixel sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EyedropperRequest {
+    /// Identifies this request across sampling and cancellation events.
     pub id: TransactionId,
 }
 

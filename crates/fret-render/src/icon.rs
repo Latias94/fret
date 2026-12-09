@@ -17,18 +17,24 @@ pub struct IconId(u64);
 /// Shape at each end of an open stroked subpath.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StrokeLineCap {
+    /// Ends the stroke at the subpath endpoint.
     Butt,
+    /// Adds a semicircular cap of the stroke radius.
     #[default]
     Round,
+    /// Extends the stroke by half its width past the endpoint.
     Square,
 }
 
 /// Shape at the intersection of two stroked segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StrokeLineJoin {
+    /// Extends the stroke edges to their intersection, subject to the miter limit.
     Miter,
+    /// Rounds the outside of the corner.
     #[default]
     Round,
+    /// Connects the outside stroke edges with a straight bevel.
     Bevel,
 }
 
@@ -45,19 +51,27 @@ pub enum IconStyle {
     /// Fill using the even-odd rule.
     EvenOddFill,
     /// Stroke in view-box units, with caps and joins specified on the path.
-    Stroke { width: f32 },
+    Stroke {
+        /// Full stroke width in view-box units.
+        width: f32,
+    },
 }
 
 /// SVG `d` data and its paint style. Each path contributes to the same tinted mask.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IconPath {
+    /// SVG path commands from the `d` attribute.
     pub data: Cow<'static, str>,
+    /// Fill or stroke operation for these commands.
     pub style: IconStyle,
+    /// Cap shape at the ends of open stroked subpaths.
     pub line_cap: StrokeLineCap,
+    /// Join shape where stroked segments meet.
     pub line_join: StrokeLineJoin,
 }
 
 impl IconPath {
+    /// Creates a path with round caps and joins.
     pub fn new(data: impl Into<Cow<'static, str>>, style: IconStyle) -> Self {
         Self {
             data: data.into(),
@@ -67,6 +81,7 @@ impl IconPath {
         }
     }
 
+    /// Selects the cap and join for this path's stroke.
     #[must_use]
     pub fn with_stroke_style(mut self, line_cap: StrokeLineCap, line_join: StrokeLineJoin) -> Self {
         self.line_cap = line_cap;
@@ -143,8 +158,10 @@ impl PathPaint {
 }
 
 impl Icon {
+    /// The default SVG view box, spanning `24×24` units from the origin.
     pub const DEFAULT_VIEW_BOX: Rect = Rect::new(0.0, 0.0, 24.0, 24.0);
 
+    /// Creates a monochrome icon from paths in the default view box.
     pub fn new(paths: impl Into<Box<[IconPath]>>) -> Self {
         let paths = paths.into();
         let mut paint = PathPaint::default();
@@ -196,6 +213,7 @@ impl Icon {
         true
     }
 
+    /// Returns the source rectangle in SVG coordinate units.
     pub fn view_box(&self) -> Rect {
         self.data.view_box
     }
@@ -268,16 +286,19 @@ impl Icon {
         self.edit_paint(|paint| paint.stroke_width = (width > 0.0).then_some(width))
     }
 
+    /// Selects the icon-level fill rule and reports whether the painted paths changed.
     #[must_use]
     pub fn set_even_odd_fill(&mut self, even_odd: bool) -> bool {
         self.edit_paint(|paint| paint.even_odd_fill = even_odd)
     }
 
+    /// Selects the icon-level stroke cap and reports whether the painted paths changed.
     #[must_use]
     pub fn set_stroke_line_cap(&mut self, cap: StrokeLineCap) -> bool {
         self.edit_paint(|paint| paint.line_cap = cap)
     }
 
+    /// Selects the icon-level stroke join and reports whether the painted paths changed.
     #[must_use]
     pub fn set_stroke_line_join(&mut self, join: StrokeLineJoin) -> bool {
         self.edit_paint(|paint| paint.line_join = join)
@@ -335,10 +356,12 @@ impl Icon {
         })
     }
 
+    /// Returns the cache identity of the current mask geometry.
     pub fn id(&self) -> IconId {
         self.data.id
     }
 
+    /// Borrows the paths in their authored order.
     pub fn paths(&self) -> &[IconPath] {
         &self.data.paths
     }

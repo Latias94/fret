@@ -71,7 +71,9 @@ pub(super) fn validate_visual_subscribers(
 /// One property or motion track, with candidate declarations in ascending cascade order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CascadePropertyTrace {
+    /// Canonical property whose resolved declarations are reported.
     pub property: SmolStr,
+    /// Declarations considered for the property in the cascade.
     pub declarations: Vec<CascadeDeclarationTrace>,
     /// Index in `declarations`. Omitted when no declaration applies or a private or pending
     /// edge binding prevents identifying which declaration supplied the published value.
@@ -85,9 +87,11 @@ pub struct CascadeDeclarationTrace {
     pub property: SmolStr,
     /// Omitted for inline and transition values.
     pub selector: Option<SmolStr>,
+    /// Named cascade layer, when the declaration has one.
     pub layer: Option<SmolStr>,
     /// The highest matching tier for a style rule.
     pub tier: Option<CascadeTier>,
+    /// Location of the declaration when source information is available.
     pub source: Option<SourceSpan>,
     /// Whether the candidate matched the mounted node's last resolved selector state.
     pub matches: bool,

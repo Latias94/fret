@@ -12,48 +12,116 @@ data_records! {
     /// Reflection field kind used by editor inspectors without coupling to a specific ECS.
     #[non_exhaustive]
     [Clone, PartialEq] pub enum FieldKind {
+        /// A reflected boolean.
         Bool,
-        Int { min: Option<i64>, max: Option<i64> },
-        UInt { min: Option<u64>, max: Option<u64> },
-        Float { min: Option<f64>, max: Option<f64>, drag_speed: f32 },
-        Vec3 { drag_speed: f32 },
+        /// A signed integer with optional edit bounds.
+        Int {
+            /// Inclusive lower bound, if supplied.
+            min: Option<i64>,
+            /// Inclusive upper bound, if supplied.
+            max: Option<i64>
+        },
+        /// An unsigned integer with optional edit bounds.
+        UInt {
+            /// Inclusive lower bound, if supplied.
+            min: Option<u64>,
+            /// Inclusive upper bound, if supplied.
+            max: Option<u64>
+        },
+        /// A floating-point number with optional edit bounds.
+        Float {
+            /// Inclusive lower bound, if supplied.
+            min: Option<f64>,
+            /// Inclusive upper bound, if supplied.
+            max: Option<f64>,
+            /// Value delta per logical unit of dragging.
+            drag_speed: f32
+        },
+        /// A three-component floating-point vector.
+        Vec3 {
+            /// Value delta per logical unit of dragging a channel.
+            drag_speed: f32
+        },
         /// A linear RGBA color with an editable alpha channel.
         Color,
         /// A linear color whose alpha is preserved by the inspector.
         Rgb,
         /// A stable asset reference stored as a string. An empty filter accepts any asset type.
-        Asset { types: Vec<SmolStr> },
+        Asset {
+            /// Accepted asset types. An empty list admits all types.
+            types: Vec<SmolStr>
+        },
+        /// A reflected UTF-8 string.
         String,
+        /// A closed choice among named alternatives.
         Enum(Vec<SmolStr>),
-        Vec2 { drag_speed: f32 },
-        Vec4 { drag_speed: f32 },
+        /// A two-component floating-point vector.
+        Vec2 {
+            /// Value delta per logical unit of dragging a channel.
+            drag_speed: f32
+        },
+        /// A four-component floating-point vector.
+        Vec4 {
+            /// Value delta per logical unit of dragging a channel.
+            drag_speed: f32
+        },
+        /// A value that may be absent.
         Optional(Box<Self>),
+        /// A list with a homogeneous element schema.
         List(Box<Self>),
-        Map { key: Box<Self>, value: Box<Self> },
+        /// A map with a key schema and a value schema.
+        Map {
+            /// Schema of the native key.
+            key: Box<Self>,
+            /// Schema of each map value.
+            value: Box<Self>
+        },
+        /// A nested schema of named fields.
         Record(UiSchema),
     }
     /// Metadata for one reflected field in a [`UiSchema`].
     [Clone, PartialEq] pub struct FieldMeta {
+        /// Path used to address the field on the object.
         pub path: SmolStr,
+        /// Display label for the inspector.
         pub label: SmolStr,
+        /// Optional category for grouping related fields.
         pub category: Option<SmolStr>,
+        /// Value kind and editor constraints.
         pub kind: FieldKind,
+        /// Whether the object exposes this field as read-only.
         pub read_only: bool,
+        /// Optional display unit for the value.
         pub unit: Option<SmolStr>,
+        /// Optional decimal precision for presentation.
         pub precision: Option<u8>,
+        /// Optional increment for stepped editing.
         pub step: Option<f64>,
+        /// Optional help text shown with the field.
         pub tooltip: Option<SmolStr>,
     }
     /// Engine-agnostic reflection schema describing an inspectable struct or component.
-    [Clone, PartialEq] pub struct UiSchema { pub type_name: SmolStr, pub fields: Vec<FieldMeta> }
+    [Clone, PartialEq] pub struct UiSchema {
+        /// Display name of the reflected type.
+        pub type_name: SmolStr,
+        /// Fields in the adapter's display order.
+        pub fields: Vec<FieldMeta>
+    }
     /// A stable validation code and a human-readable message for a rejected reflected write.
-    [Clone, PartialEq, Eq] pub struct FieldRejection { pub code: SmolStr, pub message: SmolStr }
+    [Clone, PartialEq, Eq] pub struct FieldRejection {
+        /// Stable rejection code for programmatic handling.
+        pub code: SmolStr,
+        /// Human-readable description shown with the rejected draft.
+        pub message: SmolStr
+    }
 }
 
 /// One editable component of a reflected vector or color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelMeta {
+    /// Channel supplied to the vector or color accessor.
     pub channel: VectorChannel,
+    /// Display label of the component.
     pub label: &'static str,
 }
 
@@ -96,6 +164,7 @@ const COLOR_CHANNELS: [ChannelMeta; 4] = [
 ];
 
 impl FieldKind {
+    /// Returns the editable channels in display order.
     pub fn channels(&self) -> &'static [ChannelMeta] {
         match self {
             Self::Vec2 { .. } => &VECTOR_CHANNELS[..2],
@@ -107,6 +176,7 @@ impl FieldKind {
         }
     }
 
+    /// Reports whether the asset filter allows the supplied type name.
     pub fn accepts_asset_type(&self, asset_type: &str) -> bool {
         matches!(self, Self::Asset { types } if types.is_empty() || types.iter().any(|kind| kind == asset_type))
     }
@@ -198,10 +268,15 @@ pub struct KeyframeAddress(pub u64);
 /// A reflected write described without mutating its target.
 #[derive(Debug, Clone, Copy)]
 pub enum ReflectedWrite<'a> {
+    /// Replace the value at the field path.
     SetField(&'a UiValue),
+    /// Remove an optional field's payload.
     RemoveOptional,
+    /// Set a local override or restore inheritance with `None`.
     SetOverride(Option<&'a UiValue>),
+    /// Set a keyframe at the current location or delete it with `None`.
     SetKeyframe(Option<&'a UiValue>),
+    /// Set or delete a keyframe at a previously captured location.
     SetKeyframeAt(KeyframeAddress, Option<&'a UiValue>),
 }
 
@@ -357,12 +432,13 @@ fn map_tail(path: &str) -> Option<&str> {
 /// the same path as its payload. Implementations can expose aggregate `UiValue::List` and
 /// `UiValue::Object` snapshots for recording structural changes in undo history.
 pub trait UiReflect {
+    /// Returns the field schema for this object.
     fn schema(&self) -> Cow<'static, UiSchema>;
+    /// Reads the value at a reflected leaf or aggregate path.
     fn get_field(&self, path: &str) -> Option<UiValue>;
-    /// Applies a reflected value. Returning `false` leaves the field unchanged.
-    fn set_field(&mut self, path: &str, value: UiValue) -> bool;
 
-    /// Applies a reflected value and explains a rejection without changing the object.
+    /// Applies a reflected value or returns a structured rejection with the object unchanged.
+    /// Implement this method for new adapters. The default calls a legacy boolean setter.
     fn try_set_field(&mut self, path: &str, value: UiValue) -> Result<(), FieldRejection> {
         self.set_field(path, value)
             .then_some(())
@@ -370,6 +446,12 @@ pub trait UiReflect {
                 code: "field.rejected".into(),
                 message: format_smolstr!("Write rejected for {path}"),
             })
+    }
+
+    /// Legacy implementation hook for boolean setters. A `false` result preserves the object.
+    /// Call [`Self::try_set_field`] to write through either kind of adapter.
+    fn set_field(&mut self, _path: &str, _value: UiValue) -> bool {
+        false
     }
 
     /// Checks application-specific restrictions on a proposed write without changing the object.
@@ -450,10 +532,12 @@ pub trait UiReflect {
         self.get_field(path)?.as_list().map(<[UiValue]>::len)
     }
 
+    /// Appends a default list element and reports whether the operation succeeded.
     fn list_push_default(&mut self, _path: &str) -> bool {
         false
     }
 
+    /// Removes the indexed list element and reports whether the operation succeeded.
     fn list_remove(&mut self, _path: &str, _index: usize) -> bool {
         false
     }

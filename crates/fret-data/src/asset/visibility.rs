@@ -1,3 +1,4 @@
+#[cfg(feature = "source")]
 use std::collections::BTreeMap;
 
 mod tokens;
@@ -10,23 +11,32 @@ use super::{AssetDependency, AssetUri, ImportEdge};
 use crate::blueprint::{BlueprintNode, Parsed, SourceSpan, UiBlueprint, invalid};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// The scopes in which a source declaration can be imported.
 pub enum Visibility {
     #[default]
+    /// Visible only in the declaring module.
     Private,
+    /// Visible within the declaring package.
     Package,
+    /// Visible to importers of the module's public exports.
     Public,
 }
 
 /// One item in a selective import, with separate spelling and alias provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportItem {
+    /// Exported spelling selected by the import.
     pub name: SmolStr,
+    /// Name to introduce in the importing scope, when renamed.
     pub alias: Option<SmolStr>,
+    /// Source span of the selected spelling.
     pub span: SourceSpan,
+    /// Source span of the optional local alias.
     pub alias_span: SourceSpan,
 }
 
 impl ImportItem {
+    #[cfg(feature = "source")]
     pub(super) fn lowered(node: &BlueprintNode) -> Parsed<Self> {
         let name = node.require_arg(0)?;
         let alias = node.prop("as");
@@ -42,12 +52,19 @@ impl ImportItem {
 /// Namespace of a linked module declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SymbolKind {
+    /// A component template.
     Template,
+    /// A nominal type or type alias.
     Type,
+    /// A value or callable declaration.
     Value,
+    /// A lexical context declaration.
     Context,
+    /// A named theme.
     Theme,
+    /// A named animation track.
     Keyframes,
+    /// A design token.
     Token,
 }
 
@@ -64,6 +81,7 @@ impl SymbolKind {
         })
     }
 
+    #[cfg(feature = "source")]
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Template => "template",
@@ -88,9 +106,13 @@ pub(crate) struct Symbol {
 /// A local spelling and the declaration selected for it in a file projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisibleBinding<'a> {
+    /// Name visible to the importing module, including any alias.
     pub spelling: &'a str,
+    /// Kind of declaration this name refers to.
     pub kind: SymbolKind,
+    /// Spelling in the declaration's original module.
     pub declaration_name: &'a str,
+    /// Source span of the original declaration.
     pub declaration: SourceSpan,
 }
 
@@ -120,6 +142,7 @@ impl SheetAccess {
         }
     }
 
+    #[cfg(feature = "source")]
     fn merge(&mut self, other: Self) {
         self.public = self.public.max(other.public);
         self.package = self.package.max(other.package);
@@ -127,6 +150,7 @@ impl SheetAccess {
 }
 
 impl Visibility {
+    #[cfg(feature = "source")]
     fn allows(self, same_package: bool) -> bool {
         self == Self::Public || self == Self::Package && same_package
     }
@@ -180,16 +204,19 @@ impl ModuleScope {
             .is_some_and(|access| access.for_rule(visibility) != Visibility::Private)
     }
 
+    #[cfg(feature = "source")]
     pub(super) fn exported_sheet_owners(&self) -> impl Iterator<Item = u32> + '_ {
         self.exported_sheets.keys().copied()
     }
 
+    #[cfg(feature = "source")]
     pub(super) fn exports_rule(&self, owner: u32, visibility: Visibility) -> bool {
         self.exported_sheets
             .get(&owner)
             .is_some_and(|access| access.for_rule(visibility) != Visibility::Private)
     }
 
+    #[cfg(feature = "source")]
     pub(super) fn exported_themes(&self) -> impl Iterator<Item = SourceSpan> + '_ {
         self.exported.iter().filter_map(|binding| {
             (binding.symbol.kind == SymbolKind::Theme).then_some(binding.symbol.span)
@@ -204,6 +231,7 @@ impl ModuleScope {
         Some(scope)
     }
 
+    #[cfg(feature = "source")]
     fn bind(&mut self, source: &UiBlueprint, binding: &Binding, span: SourceSpan) -> Parsed<()> {
         let symbol = &binding.symbol;
         let name = &binding.spelling;
@@ -230,6 +258,7 @@ impl ModuleScope {
         Ok(())
     }
 
+    #[cfg(feature = "source")]
     fn publish(&mut self, mut binding: Binding, visibility: Visibility) {
         if visibility == Visibility::Private {
             return;
@@ -248,12 +277,14 @@ impl ModuleScope {
 }
 
 #[derive(Clone, Default)]
+#[cfg(feature = "source")]
 pub(super) struct ScopeDeclarations {
     bindings: Vec<Binding>,
     themes: Vec<(SourceSpan, Vec<Binding>)>,
     alias_spans: FxHashMap<SourceSpan, SourceSpan>,
 }
 
+#[cfg(feature = "source")]
 impl ScopeDeclarations {
     pub(super) fn collect(nodes: &[BlueprintNode], file: u32) -> Parsed<Self> {
         let mut declarations = Self::default();
@@ -314,6 +345,7 @@ impl ScopeDeclarations {
     }
 }
 
+#[cfg(feature = "source")]
 fn token_bindings(block: &BlueprintNode, file: u32) -> impl Iterator<Item = Binding> + '_ {
     block
         .children
@@ -323,6 +355,7 @@ fn token_bindings(block: &BlueprintNode, file: u32) -> impl Iterator<Item = Bind
 }
 
 impl Binding {
+    #[cfg(feature = "source")]
     fn declaration(kind: SymbolKind, name: &str, node: &BlueprintNode, file: u32) -> Self {
         let name = SmolStr::new(name);
         let visibility = node.visibility();
@@ -342,6 +375,7 @@ impl Binding {
     }
 }
 
+#[cfg(feature = "source")]
 pub(super) fn link_scopes(
     source: &UiBlueprint,
     mut declarations: Vec<ScopeDeclarations>,
@@ -424,6 +458,7 @@ pub(super) fn link_scopes(
     Ok(scopes)
 }
 
+#[cfg(feature = "source")]
 pub(super) fn retain_theme_styles(source: &UiBlueprint, theme: &mut BlueprintNode) {
     let approved = |node: &BlueprintNode| {
         node.tag != "style"
@@ -437,6 +472,7 @@ pub(super) fn retain_theme_styles(source: &UiBlueprint, theme: &mut BlueprintNod
 }
 
 impl ModuleScope {
+    #[cfg(feature = "source")]
     fn import(
         &mut self,
         source: &UiBlueprint,
@@ -592,6 +628,7 @@ impl ModuleScope {
         Ok(())
     }
 
+    #[cfg(feature = "source")]
     fn bind_alias(
         &mut self,
         source: &UiBlueprint,
@@ -623,10 +660,12 @@ impl ModuleScope {
     }
 }
 
+#[cfg(feature = "source")]
 fn prefixed(alias: Option<&str>, name: &str) -> SmolStr {
     alias.map_or_else(|| name.into(), |alias| format_smolstr!("{alias}::{name}"))
 }
 
+#[cfg(feature = "source")]
 fn prefixed_token(alias: Option<&str>, name: &str) -> SmolStr {
     alias.map_or_else(
         || name.into(),
@@ -661,6 +700,7 @@ impl UiBlueprint {
             .resolve_at(span, kind, name)
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn theme_sheet_visible(
         &self,
         theme: SourceSpan,
@@ -672,6 +712,7 @@ impl UiBlueprint {
             .is_some_and(|scope| scope.sheet_visible(owner, visibility))
     }
 
+    #[cfg(feature = "source")]
     fn theme_token_visible(&self, theme: SourceSpan, token: SourceSpan) -> bool {
         self.module_scope(theme.file_id)
             .and_then(|scope| scope.theme(theme))
@@ -755,6 +796,7 @@ pub(crate) struct ImportDag {
 }
 
 impl ImportDag {
+    #[cfg(feature = "source")]
     pub(super) fn build(files: &[AssetDependency]) -> Self {
         let mut ids: BTreeMap<_, _> = files.iter().map(|file| (&file.uri, 0)).collect();
         for (index, id) in ids.values_mut().enumerate() {
@@ -811,6 +853,7 @@ impl ImportDag {
             && !self.dependencies[right].contains(&left)
     }
 
+    #[cfg(feature = "source")]
     fn depends_on(&self, dependent: u32, dependency: u32) -> bool {
         let Some((&dependent, &dependency)) = self
             .modules

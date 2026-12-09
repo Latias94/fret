@@ -11,20 +11,27 @@ use crate::{UiValue, ValueKey};
 /// The provider lifetime and the immutable data/window revision within that lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VirtualRevision {
+    /// Provider lifetime owning this snapshot.
     pub generation: u64,
+    /// Data revision within the provider lifetime.
     pub revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// An axis of a windowed collection.
 pub enum VirtualAxis {
+    /// The logical row axis.
     Row,
+    /// The logical column axis.
     Column,
 }
 
 /// A retained reading position in one axis, expressed in logical pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VirtualReadingAnchor {
+    /// Stable identity of the anchor item.
     pub key: ValueKey,
+    /// Logical offset from the start of the item on this axis.
     pub within_item_offset: f32,
 }
 
@@ -32,8 +39,10 @@ pub struct VirtualReadingAnchor {
 /// at ingestion or mutation. Queries use that index and must serve the requested revision or fail.
 /// The mount verifies both directions for admitted occupants and explicit lookups.
 pub trait VirtualKeyOracle: std::fmt::Debug + Send + Sync {
+    /// Returns the generation and data revision served by the index oracle.
     fn revision(&self) -> VirtualRevision;
 
+    /// Returns the stable identity at the requested logical index and revision.
     fn key_at(
         &self,
         revision: VirtualRevision,
@@ -41,6 +50,7 @@ pub trait VirtualKeyOracle: std::fmt::Debug + Send + Sync {
         index: usize,
     ) -> Result<Option<ValueKey>, VirtualAdapterError>;
 
+    /// Resolves a stable identity to a logical index at the requested revision.
     fn index_of(
         &self,
         revision: VirtualRevision,
@@ -52,9 +62,13 @@ pub trait VirtualKeyOracle: std::fmt::Debug + Send + Sync {
 /// A constant extent or a default with sparse measurements, in logical pixels.
 #[derive(Debug, Clone)]
 pub enum VirtualAxisSize {
+    /// Uses the same logical size for every item.
     Fixed(f32),
+    /// Uses a default estimate with measured sizes for selected indices.
     Estimated {
+        /// Logical size used until an item is measured.
         estimate: f32,
+        /// Individual sizes indexed by logical position.
         measured: FxHashMap<usize, f32>,
     },
 }
@@ -63,10 +77,15 @@ pub enum VirtualAxisSize {
 /// order. The admitted window includes each required index once, even when bands overlap.
 #[derive(Debug, Clone)]
 pub struct VirtualAxisWindow {
+    /// Total number of items along this axis.
     pub count: usize,
+    /// Contiguous range intersecting the viewport.
     pub visible: Range<usize>,
+    /// Indices held at a sticky edge while scrolling.
     pub sticky: Vec<usize>,
+    /// Indices kept available outside the visible range.
     pub pinned: Vec<usize>,
+    /// Logical size model for the axis.
     pub sizes: VirtualAxisSize,
 }
 
@@ -98,6 +117,7 @@ impl VirtualAxisWindow {
         Ok(())
     }
 
+    /// Returns the measured or estimated size of a valid logical index.
     pub fn size_at(&self, index: usize) -> Option<f32> {
         (index < self.count).then(|| match &self.sizes {
             VirtualAxisSize::Fixed(size) => *size,
@@ -196,10 +216,15 @@ fn select_axis(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Region occupied by an item in a windowed grid.
 pub enum VirtualRegion {
+    /// Intersection of the row-header and column-header bands.
     Corner,
+    /// Header band for columns.
     ColumnHeader,
+    /// Header band for rows.
     RowHeader,
+    /// Scrollable data region.
     Body,
 }
 
@@ -213,6 +238,7 @@ impl VirtualRegion {
         }
     }
 
+    /// Returns the region name used by authored projections.
     pub fn name(self) -> &'static str {
         match self {
             Self::Corner => "Corner",
@@ -224,19 +250,33 @@ impl VirtualRegion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Stable identity of a row or a two-dimensional cell.
 pub enum VirtualItemKey {
+    /// A row identified by its application key.
     Row(ValueKey),
-    Cell { row: ValueKey, column: ValueKey },
+    /// A cell identified independently on both axes.
+    Cell {
+        /// Application key of the row.
+        row: ValueKey,
+        /// Application key of the column.
+        column: ValueKey,
+    },
 }
 
 /// The item binding for a two-dimensional window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualCell<T> {
+    /// Stable row identity.
     pub row_key: ValueKey,
+    /// Stable column identity.
     pub col_key: ValueKey,
+    /// Logical row index in the adapter.
     pub row_index: i64,
+    /// Logical column index in the adapter.
     pub col_index: i64,
+    /// Window region occupied by the cell.
     pub region: VirtualRegion,
+    /// Application data associated with the cell.
     pub value: T,
 }
 
@@ -244,9 +284,13 @@ pub struct VirtualCell<T> {
 /// any requested overscan. A row has no column coordinate.
 #[derive(Debug, Clone)]
 pub struct VirtualWindowItem {
+    /// Logical row index of the supplied item.
     pub row: usize,
+    /// Logical column index for a two-dimensional item.
     pub column: Option<usize>,
+    /// Runtime value of the supplied item.
     pub value: UiValue,
+    /// Writable field sources supplied by the adapter.
     pub fields: Vec<super::VirtualFieldSource>,
 }
 
@@ -358,6 +402,7 @@ impl<'a> VirtualAdmission<'a> {
 }
 
 impl VirtualWindowSnapshot {
+    /// Validates axis bounds, identities, and supplied items for a windowed snapshot.
     pub fn new(
         revision: VirtualRevision,
         oracle: Arc<dyn VirtualKeyOracle>,
@@ -511,10 +556,12 @@ impl VirtualWindowSnapshot {
             .transpose()
     }
 
+    /// Returns the generation and revision pinned by the window.
     pub fn revision(&self) -> VirtualRevision {
         self.revision
     }
 
+    /// Returns the requested axis if present in the snapshot.
     pub fn axis(&self, axis: VirtualAxis) -> Option<&VirtualAxisWindow> {
         match axis {
             VirtualAxis::Row => Some(&self.data.rows),
@@ -522,10 +569,12 @@ impl VirtualWindowSnapshot {
         }
     }
 
+    /// Returns a supplied row or cell by its logical indices.
     pub fn item(&self, row: usize, column: Option<usize>) -> Option<&VirtualWindowItem> {
         self.data.items.get(&(row, column))
     }
 
+    /// Finds the stable key at a logical index using the snapshot or its oracle.
     pub fn key_at(
         &self,
         axis: VirtualAxis,
@@ -548,6 +597,7 @@ impl VirtualWindowSnapshot {
         Ok(Some(key))
     }
 
+    /// Finds the logical index for a stable key using the snapshot or its oracle.
     pub fn index_of(
         &self,
         axis: VirtualAxis,

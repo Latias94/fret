@@ -18,7 +18,9 @@ use crate::{BaseRuntime, runtime::value_outputs::BasePublication};
 /// Runs a hostless retained surface frame with Base controls.
 #[derive(Debug)]
 pub struct UiSurfaceRuntime<'a> {
+    /// Borrowed tree, data store, and text and paint resources for this frame.
     pub frame: SurfaceFrame<'a>,
+    /// Controller runtime associated with the frame's tree and store.
     pub controls: &'a mut BaseRuntime,
     advanced: bool,
     metrics: Option<SurfaceFrameInput>,
@@ -28,6 +30,7 @@ pub struct UiSurfaceRuntime<'a> {
 }
 
 impl<'a> UiSurfaceRuntime<'a> {
+    /// Borrows the surface frame and its controllers for one frame of work.
     pub fn new(frame: SurfaceFrame<'a>, controls: &'a mut BaseRuntime) -> Self {
         Self {
             frame,
@@ -78,6 +81,9 @@ impl<'a> UiSurfaceRuntime<'a> {
         self.advanced = true;
     }
 
+    /// Advances controls, flushes the supplied mounts, then lays out and paints the surface.
+    ///
+    /// Custom intrinsic measurement uses [`Self::step_with_measure`].
     pub fn step<'mount>(
         self,
         input: SurfaceFrameInput,

@@ -24,34 +24,48 @@ pub enum OverlayHostScope {
 /// A world ray. The direction need not be normalized, provided scene hits use the same ray.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ray3 {
+    /// World-space point at ray parameter zero.
     pub origin: [f32; 3],
+    /// World-space change per unit of the ray parameter.
     pub dir: [f32; 3],
 }
 
 /// A centered panel with world-space basis vectors per model unit (including scale and shear).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldUiQuad {
+    /// World-space center of the panel.
     pub origin: [f32; 3],
+    /// World-space vector for one model unit to the panel's right.
     pub right: [f32; 3],
+    /// World-space vector for one model unit toward the panel's bottom.
     pub down: [f32; 3],
+    /// Logical width used for rendering and hit testing.
     pub width_px: f32,
+    /// Logical height used for rendering and hit testing.
     pub height_px: f32,
+    /// Number of logical pixels per model unit before applying the world transform.
     pub pixels_per_unit: f32,
 }
 
+/// Ray intersection expressed in the panel's logical input coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldUiHit {
+    /// Horizontal position from the panel's left edge in logical pixels.
     pub x: f32,
+    /// Vertical position from the panel's top edge in logical pixels.
     pub y: f32,
     /// Ray parameter `t`. With a unit ray direction this is a world-space distance.
     pub distance: f32,
+    /// Whether the ray approached from the panel's front after applying its transform.
     pub front_facing: bool,
 }
 
 /// The face culled by the caller's render pass. An unmirrored panel faces model +Z.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorldUiFace {
+    /// The front face defined by the transformed panel basis.
     Front,
+    /// The reverse face of the panel.
     Back,
 }
 
@@ -152,8 +166,11 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 /// A presented panel and its stable, caller-owned surface key.
 #[derive(Debug, Clone, Copy)]
 pub struct WorldUiPanel<S> {
+    /// Stable surface key used to route the hit back to the caller's panel.
     pub id: S,
+    /// Geometry corresponding to the presented panel.
     pub quad: WorldUiQuad,
+    /// Face to exclude from fresh picking, or `None` for two-sided hits.
     pub cull: Option<WorldUiFace>,
 }
 
@@ -190,10 +207,14 @@ impl<S> WorldUiPanel<S> {
     }
 }
 
+/// Host destination of an arbitrated world-pointer route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorldPointerTarget<S> {
+    /// Screen-space HUD routed ahead of world picks.
     Hud,
+    /// World-space UI panel identified by its host surface key.
     Panel(S),
+    /// Scene input handled by the host.
     Scene,
 }
 
@@ -393,9 +414,11 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         }
     }
 
+    /// Returns the physical pointer represented by this router.
     pub fn pointer(&self) -> PointerId {
         self.pointer
     }
+    /// Returns the motion owner of the first held button, or `None` with no pressed button.
     pub fn owner(&self) -> Option<WorldPointerTarget<S>> {
         self.buttons.first().map(|press| press.owner)
     }

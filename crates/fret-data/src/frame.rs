@@ -20,17 +20,23 @@ use crate::{
 /// Actions ready for host delivery after a successful atomic publication.
 #[derive(Debug)]
 pub struct PublishedBatch {
+    /// Identity of the published batch.
     pub id: PublishBatchId,
+    /// Action intents in publication order.
     pub actions: Vec<PublishedAction>,
+    /// Requests waiting for host confirmation.
     pub confirmations: Vec<ConfirmationRequest>,
+    /// Terminal edit outcomes published by settlement.
     pub settlements: Vec<EditSettlement>,
 }
 
 impl PublishedBatch {
+    /// Returns the stage assigned to a published batch.
     pub const fn stage(&self) -> PublicationStage {
         PublicationStage::PostPublishHostEffects
     }
 
+    /// Consumes the batch and yields only its actions in order.
     pub fn into_actions(self) -> impl Iterator<Item = UiAction> {
         self.actions.into_iter().map(|action| action.action)
     }
@@ -39,9 +45,13 @@ impl PublishedBatch {
 /// An edit carried by a controller's authored event, independent of its authored payload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthoredEdit {
+    /// Absolute or relative edit to apply.
     pub mode: EditMode,
+    /// Lifecycle phase of the proposed edit.
     pub phase: EditPhase,
+    /// Input or host reason for the proposal.
     pub reason: ChangeReason,
+    /// Transaction shared by the edit session.
     pub tx: TransactionId,
 }
 
@@ -64,37 +74,54 @@ pub struct ConfirmationRequest {
 }
 
 impl ConfirmationRequest {
+    /// Returns the authored event awaiting confirmation.
     pub fn event(&self) -> &AuthoredEvent {
         &self.event
     }
 
+    /// Returns the action IDs and names awaiting confirmation.
     pub fn actions(&self) -> &[(ActionId, SmolStr)] {
         &self.actions
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Terminal status of a published edit transaction.
 pub enum SettlementOutcome {
-    Applied { revision: u64 },
+    /// The authoritative writer accepted the edit.
+    Applied {
+        /// Revision of the accepted value.
+        revision: u64,
+    },
+    /// The writer rejected the proposal.
     Rejected,
+    /// A newer value replaced the edit's base revision.
     Superseded,
+    /// The edit's target no longer owns its live identity.
     Retired,
 }
 
 /// Terminal result for an edit settled by the local publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditSettlement {
+    /// Transaction whose edit was settled.
     pub tx: TransactionId,
+    /// Generation-sensitive identity of the edited occupant.
     pub occupant: OccupantId,
+    /// Result of settling the transaction.
     pub outcome: SettlementOutcome,
 }
 
 /// An action and the authored event edit that caused it, when present.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublishedAction {
+    /// Action queued for application dispatch.
     pub action: UiAction,
+    /// Original edit metadata for an authored action, when applicable.
     pub edit: Option<AuthoredEdit>,
+    /// Authority of the write route, if this action carries an edit.
     pub writer: Option<WriterAuthority>,
+    /// Live occupant identity associated with the proposal.
     pub occupant: Option<OccupantId>,
     pub(crate) stamp: Option<AuthoredActionStamp>,
     pub(crate) target: Option<OccupantId>,
@@ -103,6 +130,7 @@ pub struct PublishedAction {
 }
 
 impl PublishedAction {
+    /// Returns the edit phase stored in the action or its authored metadata.
     pub fn edit_phase(&self) -> Option<EditPhase> {
         self.edit
             .as_ref()
@@ -126,18 +154,24 @@ impl PublishedAction {
 /// Layout and time inputs for one surface frame.
 #[derive(Debug, Clone, Copy)]
 pub struct SurfaceFrameInput {
+    /// Root to lay out and extract.
     pub root: NodeId,
+    /// Logical viewport used by layout.
     pub viewport: ViewportMetrics,
     surface: UiSurface,
     mapping: Option<SurfaceMapping>,
     frame_epoch: Option<u64>,
     monotonic_ns: Option<u64>,
+    /// Elapsed time supplied by the host, in seconds.
     pub delta_seconds: f32,
+    /// Sizing strategy used by the surface root.
     pub root_sizing: RootSizing,
+    /// Whether to extract a fresh draw list even when paint is clean.
     pub force_extract: bool,
 }
 
 impl SurfaceFrameInput {
+    /// Creates frame input from logical metrics, scale, and elapsed seconds.
     pub fn new(root: NodeId, viewport: ViewportMetrics, scale: f32, delta_seconds: f32) -> Self {
         let [width, height] = viewport.size;
         Self {
@@ -175,6 +209,7 @@ impl SurfaceFrameInput {
         self
     }
 
+    /// Returns the injected frame clock, when present.
     pub fn clock(self) -> Option<fret_core::FrameClockSample> {
         Some(fret_core::FrameClockSample {
             frame_epoch: self.frame_epoch?,
@@ -202,18 +237,22 @@ impl SurfaceFrameInput {
         self
     }
 
+    /// Returns the host's frame epoch, when present.
     pub fn frame_epoch(self) -> Option<u64> {
         self.frame_epoch
     }
 
+    /// Returns the explicit logical-to-physical mapping, when supplied.
     pub fn mapping(self) -> Option<SurfaceMapping> {
         self.mapping
     }
 
+    /// Returns the surface geometry used for rendering.
     pub fn render_surface(self) -> UiSurface {
         self.surface
     }
 
+    /// Returns the physical scale used by rendering and layout.
     pub fn scale_factor(self) -> f32 {
         self.surface.scale_factor()
     }
@@ -301,18 +340,26 @@ impl SurfaceFrameLayout<'_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Update and extraction status for a completed surface frame.
 pub struct SurfaceFrameResult {
+    /// Whether the frame rebuilt its draw list.
     pub repainted: bool,
+    /// Whether active motion needs a later frame.
     pub motion_busy: bool,
 }
 
 /// Borrows the state shared by frames with or without a widget controller.
 #[derive(Debug)]
 pub struct SurfaceFrame<'a> {
+    /// Retained UI tree that owns the surface root.
     pub tree: &'a mut UiTree,
+    /// Data store containing the mounted bindings.
     pub store: &'a mut DataStore,
+    /// Text shaping and glyph layout cache.
     pub text: &'a mut TextLayoutCache,
+    /// Retained paint extraction cache.
     pub paint_cache: &'a mut PaintCache,
+    /// Destination for the extracted render commands.
     pub draw_list: &'a mut DrawList,
 }
 

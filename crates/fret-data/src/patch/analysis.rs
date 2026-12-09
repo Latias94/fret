@@ -24,11 +24,14 @@ use crate::{
 /// Diagnostics from project checks that do not need to run while mounting or reconciling UI.
 #[derive(Debug, Default)]
 pub struct StaticAnalysis {
+    /// Errors that prevent successful linking or mounting.
     pub errors: Vec<BlueprintError>,
+    /// Advisory diagnostics found during static analysis.
     pub warnings: Vec<BlueprintError>,
 }
 
 impl CompiledModule {
+    /// Analyzes the compiled blueprint without mounting a retained tree.
     pub fn analyze(&self) -> StaticAnalysis {
         self.analyze_with_tokens(std::iter::empty())
     }

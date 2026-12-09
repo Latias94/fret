@@ -3,6 +3,9 @@
 //!
 //! `fret-core` never owns a window, event loop, or GPU device.
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 pub mod behaviors;
 pub mod diagnostics;
 mod eligibility;
@@ -83,3 +86,35 @@ pub use value::{PathId, UiValue};
 /// Per-node extension state keyed by the full, generational [`NodeId`].
 /// Use one map per [`UiTree`] and prune it with that tree's [`RemovalCursor`].
 pub type NodeStateMap<T> = slotmap::SecondaryMap<NodeId, T>;
+
+#[doc(hidden)]
+mod public_boundary_contracts {
+    //! The tree and gesture API expose node identities and sequence observations.
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_core::tree::DenseColumn;
+    //! ```
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_core::input::arena::SequenceSlot;
+    //! ```
+    //!
+    //! ```compile_fail,E0624
+    //! let _ = fret_core::GestureArena::MAX_SEQUENCES;
+    //! ```
+    //!
+    //! ```compile_fail,E0616
+    //! let tree = fret_core::UiTree::new();
+    //! let _ = tree.kinds;
+    //! ```
+    //!
+    //! ```compile_fail,E0616
+    //! let style = fret_core::NodeStyle::default();
+    //! let _ = style.calcs;
+    //! ```
+    //!
+    //! ```compile_fail,E0616
+    //! let semantics = fret_core::semantics::SemanticsNode::default();
+    //! let _ = semantics.additional_labels;
+    //! ```
+}

@@ -3,6 +3,7 @@
 /// Each row consists of four channel weights followed by an additive bias.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorMatrix {
+    /// Output red, green, blue, and alpha rows, in that order.
     pub rows: [[f32; 5]; 4],
 }
 
@@ -13,6 +14,7 @@ impl Default for ColorMatrix {
 }
 
 impl ColorMatrix {
+    /// Leaves every channel unchanged.
     pub const IDENTITY: Self = Self {
         rows: [
             [1.0, 0.0, 0.0, 0.0, 0.0],
@@ -24,10 +26,12 @@ impl ColorMatrix {
 
     const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
+    /// Mixes RGB with its luminance. Zero is identity and one is fully grayscale.
     pub fn grayscale(amount: f32) -> Self {
         Self::saturate(1.0 - amount.clamp(0.0, 1.0))
     }
 
+    /// Scales RGB's deviation from luminance. One preserves the original saturation.
     pub fn saturate(amount: f32) -> Self {
         let amount = amount.max(0.0);
         let mut matrix = Self::IDENTITY;
@@ -39,15 +43,18 @@ impl ColorMatrix {
         matrix
     }
 
+    /// Multiplies RGB by a non-negative brightness factor.
     pub fn brightness(amount: f32) -> Self {
         Self::rgb_scale(amount.max(0.0), 0.0)
     }
 
+    /// Scales RGB around a midpoint of `0.5`, with one preserving the original contrast.
     pub fn contrast(amount: f32) -> Self {
         let amount = amount.max(0.0);
         Self::rgb_scale(amount, (1.0 - amount) * 0.5)
     }
 
+    /// Rotates hue in linear RGB by the given angle in radians.
     pub fn hue_rotate(radians: f32) -> Self {
         let (sin, cos) = radians.sin_cos();
         let [red, green, blue] = Self::LUMA;
@@ -79,6 +86,7 @@ impl ColorMatrix {
         }
     }
 
+    /// Mixes the original RGB with a sepia tone by an amount clamped to `0.0..=1.0`.
     pub fn sepia(amount: f32) -> Self {
         let amount = amount.clamp(0.0, 1.0);
         let mut matrix = Self::IDENTITY;

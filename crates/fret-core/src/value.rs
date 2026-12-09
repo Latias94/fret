@@ -20,23 +20,30 @@ use crate::layout::Length;
 pub struct PathId(pub u32);
 
 impl PathId {
+    /// Reserved path that invalidates locale-dependent data expressions.
     pub const LOCALE_REV: Self = Self(0);
 }
 
 /// A zero-based component of a `Vec2`, `Vec3`, or `Vec4` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VectorChannel {
+    /// First component, present in all supported vector widths.
     X,
+    /// Second component, present in all supported vector widths.
     Y,
+    /// Third component, available on three- and four-component vectors.
     Z,
+    /// Fourth component, available only on four-component vectors.
     W,
 }
 
 impl VectorChannel {
+    /// Returns the component's zero-based storage index.
     pub const fn index(self) -> usize {
         self as usize
     }
 
+    /// Converts an index in `0..4` to its component, independent of vector width.
     pub const fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::X),
@@ -47,6 +54,7 @@ impl VectorChannel {
         }
     }
 
+    /// Accepts the lowercase component names `x`, `y`, `z`, and `w`.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "x" => Some(Self::X),
@@ -89,20 +97,34 @@ impl VectorChannel {
 /// Value shared by action payloads, bindings, and the reflection bridge.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum UiValue {
+    /// Explicitly absent value, also used to reset authored properties to their defaults.
     #[default]
     Null,
+    /// Boolean value for flags and predicates.
     Bool(bool),
+    /// Signed 64-bit integer, preserving its exact value.
     I64(i64),
+    /// Double-precision scalar. Individual consumers can require a finite value.
     F64(f64),
+    /// Two single-precision components in `[x, y]` order.
     Vec2([f32; 2]),
+    /// Three single-precision components in `[x, y, z]` order.
     Vec3([f32; 3]),
+    /// Four single-precision components in `[x, y, z, w]` order.
     Vec4([f32; 4]),
+    /// Linear RGBA color as represented by the renderer.
     Color(Color),
+    /// Layout dimension retaining its authored unit or intrinsic sizing rule.
     Length(Length),
+    /// Shared UTF-8 text.
     Str(Arc<str>),
+    /// Handle to a texture managed by the host or renderer.
     Texture(TextureId),
+    /// Shared sequence in insertion order.
     List(Arc<[UiValue]>),
+    /// Shared string-keyed object iterated in sorted key order.
     Object(Arc<BTreeMap<SmolStr, UiValue>>),
+    /// Exact unsigned 64-bit integer. Serde carries its decimal digits under the `$u64` tag.
     #[serde(rename = "$u64")]
     U64(#[serde(with = "decimal_u64")] u64),
 }
@@ -218,6 +240,7 @@ impl UiValue {
         true
     }
 
+    /// Borrows the string without coercing other value kinds.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(value) => Some(value),
@@ -236,6 +259,8 @@ impl UiValue {
         value.is_finite().then_some(value)
     }
 
+    /// Interprets a value as an authored length. Finite numbers are logical pixels,
+    /// `Null` means `auto`, and the intrinsic keywords are accepted as strings.
     pub fn length(&self) -> Option<Length> {
         match self {
             Self::Length(value) => value.is_finite().then_some(*value),
@@ -252,8 +277,9 @@ impl UiValue {
 }
 
 macro_rules! value_accessors {
-    ($($get:ident : $ty:ty = $variant:ident),+ $(,)?) => {$ (
+    ($($(#[$doc:meta])* $get:ident : $ty:ty = $variant:ident),+ $(,)?) => {$ (
         impl UiValue {
+            $(#[$doc])*
             pub fn $get(&self) -> Option<$ty> {
                 match self { Self::$variant(value) => Some(*value), _ => None }
             }
@@ -266,9 +292,22 @@ macro_rules! value_accessors {
 }
 
 value_accessors! {
-    as_bool: bool = Bool, as_u64: u64 = U64, as_color: Color = Color,
-    as_vec2: [f32; 2] = Vec2, as_vec3: [f32; 3] = Vec3, as_vec4: [f32; 4] = Vec4,
-    as_texture: TextureId = Texture, as_length: Length = Length,
+    /// Reads a boolean with no numeric or string coercion.
+    as_bool: bool = Bool,
+    /// Reads an unsigned integer stored as `U64`.
+    as_u64: u64 = U64,
+    /// Reads an existing renderer color value.
+    as_color: Color = Color,
+    /// Copies the components of an exact two-component vector.
+    as_vec2: [f32; 2] = Vec2,
+    /// Copies the components of an exact three-component vector.
+    as_vec3: [f32; 3] = Vec3,
+    /// Copies the components of an exact four-component vector.
+    as_vec4: [f32; 4] = Vec4,
+    /// Reads the stored texture handle without resolving its resource.
+    as_texture: TextureId = Texture,
+    /// Reads a directly stored length. Use [`Self::length`] for authored length coercion.
+    as_length: Length = Length,
 }
 
 impl UiValue {
@@ -284,6 +323,7 @@ impl UiValue {
         }
     }
 
+    /// Reads a signed integer or converts an unsigned value within the signed range.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::I64(value) => Some(*value),
@@ -302,6 +342,7 @@ impl UiValue {
         }
     }
 
+    /// Borrows the elements of a list in their stored order.
     pub fn as_list(&self) -> Option<&[Self]> {
         match self {
             Self::List(values) => Some(values),
@@ -309,6 +350,7 @@ impl UiValue {
         }
     }
 
+    /// Borrows the fields of an object in a map ordered by field name.
     pub fn as_object(&self) -> Option<&BTreeMap<SmolStr, Self>> {
         match self {
             Self::Object(values) => Some(values),

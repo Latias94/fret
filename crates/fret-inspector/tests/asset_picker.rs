@@ -66,18 +66,12 @@ impl Cabinet {
         let mut runtime = BaseRuntime::default();
         let mut tags = CONTROL_TAGS.to_vec();
         tags.push(ASSET_PICKER_TAG);
-        let config = if use_defaults {
-            AssetPickerConfig {
-                suggestion_limit: 2,
-                ..Default::default()
-            }
-        } else {
-            AssetPickerConfig {
-                pick_action: "cabinet.choose".into(),
-                clear_action: "cabinet.unlink".into(),
-                suggestion_limit: 2,
-            }
-        };
+        let mut config = AssetPickerConfig::default();
+        config.suggestion_limit = 2;
+        if !use_defaults {
+            config.pick_action = "cabinet.choose".into();
+            config.clear_action = "cabinet.unlink".into();
+        }
         let source = if use_defaults {
             SKIN.replace("cabinet.choose", ASSET_PICK_ACTION)
                 .replace("cabinet.unlink", ASSET_CLEAR_ACTION)

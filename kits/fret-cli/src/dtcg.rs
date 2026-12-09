@@ -1,16 +1,15 @@
 //! Converts a design token document and a `.fret` token layer.
 //!
-//! Scalar tokens use Fret literals and aliases. Composite tokens use a quoted JSON
-//! payload with a `(dtcg-json)` annotation. The transport escapes `%`, `{`, and `}`
-//! so the blueprint parser sees a literal instead of a binding. Named `dtcg-*`
-//! properties carry group metadata, explicit types, and any original scalar data
-//! that the Fret representation would otherwise lose.
+//! Scalar tokens use Fret literals and aliases. Composite tokens use quoted JSON.
+//! The `dtcg-metadata` entry identifies composite payloads and carries group metadata,
+//! explicit types, and any original scalar data that Fret literals would otherwise lose.
 //! Wide-gamut colors use mountable sRGB literals and retain their original components
 //! and alpha in the round-trip metadata.
 
 mod fret;
 mod group;
 mod json;
+mod migration;
 mod modes;
 mod reference;
 mod value;
@@ -44,31 +43,61 @@ pub enum Error {
 /// Whole-token references remain live aliases. Component references use their
 /// resolved value in Fret and retain their pointer for DTCG export.
 /// A supplied theme selects one mode, or names the layer of a single-mode document.
+/// Color values use DTCG color objects. Use [`migrate_dtcg_to_fret`] for legacy exports.
 pub fn dtcg_to_fret(source: &str, theme: Option<&str>) -> Result<String, Error> {
+    import(source, theme, false)
+}
+
+/// Imports a legacy token export and upgrades typed hex colors to sRGB DTCG objects.
+///
+/// This is the migration entry point used by `fret tokens dtcg-to-fret`. Theme
+/// selection follows [`dtcg_to_fret`]. Color strings may use six or eight hex digits.
+pub fn migrate_dtcg_to_fret(source: &str, theme: Option<&str>) -> Result<String, Error> {
+    import(source, theme, true)
+}
+
+fn import(source: &str, theme: Option<&str>, migrate_legacy_colors: bool) -> Result<String, Error> {
     let raw = json::from_str(source).map_err(Error::Json)?;
-    let modes::Documents { base, modes } = modes::read(raw)?;
+    let modes::Documents {
+        mut base,
+        mut modes,
+    } = modes::read(raw)?;
     let mut output = String::from("@fret(1)\n\n");
     if let Some(theme) = theme {
         let selected = if modes.is_empty() {
-            &base
+            &mut base
         } else {
             modes
-                .get(theme)
+                .get_mut(theme)
                 .ok_or_else(|| invalid("", format!("unknown mode {theme:?}")))?
         };
-        import_layer(&mut output, selected, Some(theme), None)?;
+        import_layer(
+            &mut output,
+            selected,
+            Some(theme),
+            None,
+            migrate_legacy_colors,
+        )?;
     } else {
-        import_layer(&mut output, &base, None, None)?;
+        import_layer(&mut output, &mut base, None, None, migrate_legacy_colors)?;
+        let palette_names = ["light", "dark"].map(|name| (name, modes.contains_key(name)));
         let mut palettes = BTreeSet::new();
-        for (name, mode) in &modes {
-            let palette = ["light", "dark"].into_iter().find(|palette| {
-                name.eq_ignore_ascii_case(palette)
-                    && (!modes.contains_key(*palette) || name.as_str() == *palette)
-                    && palettes.insert(*palette)
+        for (name, mode) in &mut modes {
+            let palette = palette_names.into_iter().find_map(|(palette, exact)| {
+                (name.eq_ignore_ascii_case(palette)
+                    && (!exact || name == palette)
+                    && palettes.insert(palette))
+                .then_some(palette)
             });
             output.push('\n');
-            import_layer(&mut output, mode, Some(name), palette)
-                .map_err(|error| invalid(name, error.to_string()))?;
+            import_layer(
+                &mut output,
+                mode,
+                Some(name),
+                palette,
+                migrate_legacy_colors,
+            )
+            .map_err(|error| invalid(name, error.to_string()))?;
         }
     }
     parse_blueprint(&output)?;
@@ -77,13 +106,17 @@ pub fn dtcg_to_fret(source: &str, theme: Option<&str>) -> Result<String, Error> 
 
 fn import_layer(
     output: &mut String,
-    json: &Value,
+    json: &mut Value,
     theme: Option<&str>,
     palette: Option<&str>,
+    migrate_legacy_colors: bool,
 ) -> Result<(), Error> {
     let mut document = Document::default();
     document.read_group(group::expand(json)?.as_ref(), "")?;
     document.validate()?;
+    if migrate_legacy_colors {
+        migration::upgrade_colors(&mut document, json)?;
+    }
     let resolved = reference::compile(&document, json)?;
     fret::write_layer(output, &document, &resolved, theme, palette)
 }

@@ -9,8 +9,10 @@ const NEAR_W: f64 = 1.0e-4_f32 as f64;
 pub struct Homography2d(pub [[f32; 3]; 3]);
 
 impl Homography2d {
+    /// Identity projection of the local plane.
     pub const IDENTITY: Self = Self::from_affine(Affine2d::IDENTITY);
 
+    /// Embeds an affine transform with a constant homogeneous `w` of one.
     #[must_use]
     pub const fn from_affine(affine: Affine2d) -> Self {
         let [xx, xy, yx, yy, tx, ty] = affine.to_cols_array();

@@ -57,20 +57,29 @@ type SlotExports<'a> = BTreeMap<&'a str, Option<LinkedType>>;
 type SlotSignature<'a> = BTreeMap<&'a str, SlotExports<'a>>;
 
 #[derive(Debug, Clone, thiserror::Error)]
+/// Failure to encode, decode, or admit a compiled Fret asset.
+#[non_exhaustive]
 pub enum FretbError {
     #[error("invalid .fretb container")]
+    /// The asset container has an invalid structure or section table.
     Container,
     #[error("unsupported .fretb format or IR schema")]
+    /// The asset uses an incompatible schema revision.
     Schema,
     #[error(".fretb content digest mismatch")]
+    /// A section's digest does not match the bytes in the container.
     Digest,
     #[error(".fretb engine manifest or behavior registration mismatch")]
+    /// The asset's engine manifest is invalid or incompatible.
     Manifest,
     #[error("IR site or instruction is unsupported by this schema")]
+    /// A required format feature is unsupported.
     Unsupported,
     #[error("invalid executable IR: {0}")]
+    /// A declaration or value in the executable IR failed validation.
     Invalid(String),
     #[error(".fretb derived route, privacy, effect or budget table mismatch")]
+    /// The decoded tables disagree with the recomputed admission proof.
     Proof,
 }
 
@@ -84,6 +93,7 @@ pub struct FretbHost<'a> {
 }
 
 impl<'a> FretbHost<'a> {
+    /// Validates and pins the engine manifest against the supplied host registrations.
     pub fn new(
         manifest: &'a EngineSchemaManifest,
         tags: &'a [CustomTagSpec],
@@ -149,6 +159,7 @@ pub struct DebugMap {
 }
 
 impl DebugMap {
+    /// Returns the optional source location associated with an IR site.
     pub fn source_span(&self, site: u32) -> Option<SourceSpan> {
         self.locations.get(site as usize).copied()
     }
@@ -294,6 +305,7 @@ pub struct FretbTemplate<'a> {
 }
 
 impl<'a> FretbTemplate<'a> {
+    /// Returns the name of this indexed template.
     pub fn name(&self) -> &'a str {
         self.name
     }
@@ -1478,22 +1490,12 @@ impl Verifier<'_> {
             return self.linked_route_type(&base, access.channel).ok();
         }
         let ty = self.kind(entry, types)?;
-        let name = match ty.kind {
-            ValueKind::Null => "Null",
-            ValueKind::Bool => "Bool",
-            ValueKind::I64 => "Int",
-            ValueKind::U64 => "u64",
-            ValueKind::F64 => "Number",
-            ValueKind::Str => "String",
-            ValueKind::Length => "Length",
-            ValueKind::Color => "Color",
-            ValueKind::Vec2 => "Vec2",
-            ValueKind::Vec3 => "Vec3",
-            ValueKind::Vec4 => "Vec4",
-            ValueKind::Texture => "Texture",
-            ValueKind::List | ValueKind::Object => return None,
-        };
-        self.seed.type_tables.portable_builtin(name, ty.nullable)
+        if matches!(ty.kind, ValueKind::List | ValueKind::Object) {
+            return None;
+        }
+        self.seed
+            .type_tables
+            .portable_builtin(ty.kind.author_type_name(), ty.nullable)
     }
 
     fn linked_route_type(

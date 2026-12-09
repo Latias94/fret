@@ -44,6 +44,7 @@ impl VelloLayerFormat {
 /// Allocation and sampling options for a Vello layer.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VelloLayerOptions {
+    /// Color format and encoding used when exposing the layer for sampling.
     pub format: VelloLayerFormat,
     /// Use an internal `Depth24Plus` attachment to reduce Vello's overdraw.
     pub depth: bool,
@@ -64,12 +65,21 @@ impl VelloLayerOptions {
 pub enum VelloLayerError {
     /// The scene has a zero dimension or exceeds the device's 2D texture limit.
     #[error("invalid Vello layer size {width}x{height}, expected dimensions in 1..={limit}")]
-    InvalidSize { width: u16, height: u16, limit: u32 },
+    InvalidSize {
+        /// Requested scene width in pixels.
+        width: u16,
+        /// Requested scene height in pixels.
+        height: u16,
+        /// Maximum dimension supported by the device.
+        limit: u32,
+    },
     /// The batch has already failed and its encoder must be discarded.
     #[error("Vello prepass was aborted by a render error")]
     Aborted,
+    /// Vello failed to encode the scene.
     #[error(transparent)]
     Render(#[from] vello_gpu::RenderError),
+    /// Staging the rendered layer in Fret's texture registry failed.
     #[error(transparent)]
     Texture(#[from] RenderError),
 }

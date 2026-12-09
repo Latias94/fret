@@ -387,11 +387,13 @@ impl UiTree {
         self.pointer_hover_eligible_for_device(InputDeviceId::DEFAULT, id)
     }
 
+    /// Reports whether the pointer's modality matches the seat's active modality and supports hover.
     pub fn pointer_hover_eligible_for_device(&self, device: InputDeviceId, id: PointerId) -> bool {
         !matches!(id, PointerId::Touch(_))
             && self.active_input_device_for_seat(self.pointer_device_seat(device)) == id.device()
     }
 
+    /// Reports whether an eligible pointer with this ID has the target on its hover route.
     pub fn pointer_hovers(&self, id: PointerId, target: NodeId) -> bool {
         self.input.hovers.iter().any(|(pointer, path)| {
             pointer.id == id

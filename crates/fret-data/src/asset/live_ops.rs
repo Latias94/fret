@@ -15,12 +15,14 @@ use crate::schema::sha256;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveOpsEntry {
+    /// Asset addressed by this manifest entry.
     pub uri: AssetUri,
     /// A lowercase, 64-character SHA-256 digest of the exact asset bytes.
     pub sha256: String,
 }
 
 impl LiveOpsEntry {
+    /// Computes an entry from the exact asset bytes.
     pub fn from_bytes(uri: AssetUri, bytes: &[u8]) -> Self {
         Self {
             uri,
@@ -31,10 +33,13 @@ impl LiveOpsEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
+/// A manifest could not be normalized into unique, valid entries.
 pub enum LiveOpsManifestError {
     #[error("invalid SHA-256 digest for `{0}`")]
+    /// The entry contains an invalid SHA-256 digest.
     InvalidDigest(AssetUri),
     #[error("duplicate manifest asset `{0}`")]
+    /// The manifest repeats a normalized URI.
     DuplicateAsset(AssetUri),
 }
 
@@ -60,6 +65,7 @@ impl TryFrom<ManifestWire> for LiveOpsManifest {
 }
 
 impl LiveOpsManifest {
+    /// Builds a validated manifest with entries ordered by normalized URI.
     pub fn new(
         entries: impl IntoIterator<Item = LiveOpsEntry>,
     ) -> Result<Self, LiveOpsManifestError> {
@@ -85,6 +91,7 @@ impl LiveOpsManifest {
         })
     }
 
+    /// Returns the manifest entries in normalized URI order.
     pub fn entries(&self) -> &[LiveOpsEntry] {
         &self.entries
     }
@@ -132,6 +139,7 @@ impl ManifestPatchPlan {
             .map(|&index| &self.target.entries[index])
     }
 
+    /// Iterates over URIs absent from the destination manifest.
     pub fn removed(&self) -> impl ExactSizeIterator<Item = &AssetUri> {
         self.removed
             .iter()
@@ -141,24 +149,40 @@ impl ManifestPatchPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
+/// The provider could not apply the manifest update atomically.
 pub enum ManifestPatchError {
     #[error("patch base differs from the active manifest")]
+    /// The patch was generated from a different manifest revision.
     StaleBase,
     #[error("asset `{0}` does not resolve in the destination package roots")]
+    /// The destination URI does not resolve in the package roots.
     InvalidDestination(AssetUri),
     #[error("asset `{0}` is pending")]
+    /// A changed asset is still loading.
     Pending(AssetUri),
     #[error("asset `{0}` is missing")]
+    /// A changed asset is missing from the provider.
     NotFound(AssetUri),
     #[error("could not fetch `{uri}`: {message}")]
-    Read { uri: AssetUri, message: SmolStr },
-    #[error("SHA-256 mismatch for `{uri}`: expected {expected}, got {actual}")]
-    HashMismatch {
+    /// A changed asset could not be read.
+    Read {
+        /// URI of the affected asset.
         uri: AssetUri,
+        /// Provider error message.
+        message: SmolStr,
+    },
+    #[error("SHA-256 mismatch for `{uri}`: expected {expected}, got {actual}")]
+    /// The supplied asset bytes do not match the destination manifest.
+    HashMismatch {
+        /// URI of the affected asset.
+        uri: AssetUri,
+        /// Digest declared by the destination manifest.
         expected: String,
+        /// Digest computed from the supplied bytes.
         actual: String,
     },
     #[error("asset revisions exhausted")]
+    /// The provider cannot assign another revision.
     RevisionExhausted,
 }
 
@@ -171,6 +195,7 @@ pub struct LiveOpsAssetProvider {
 }
 
 impl LiveOpsAssetProvider {
+    /// Creates an empty provider with the supplied package roots.
     pub fn new(roots: PackageRoots) -> Self {
         Self {
             assets: MemoryAssetProvider::new(roots),
@@ -178,6 +203,7 @@ impl LiveOpsAssetProvider {
         }
     }
 
+    /// Returns the currently published manifest.
     pub fn manifest(&self) -> &LiveOpsManifest {
         &self.manifest
     }

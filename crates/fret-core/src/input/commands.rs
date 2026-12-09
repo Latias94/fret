@@ -21,20 +21,33 @@ use super::keymap::{HostBinding, KeyContextId};
 use super::{ActionId, ChangeSource, ContextTag, KeyChord, SeatId, SurfaceOrigin, UiAction};
 use crate::{NodeId, UiTree, UiValue, behaviors::FocusCause};
 
+/// Result of checking a command against the route and resolved invocation arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandAvailability {
+    /// The invocation is eligible to execute.
     Enabled,
-    Disabled { reason: Option<SmolStr> },
+    /// The command can be presented but its invocation is blocked.
+    Disabled {
+        /// Optional explanation for a host command surface to present.
+        reason: Option<SmolStr>,
+    },
+    /// The command is unavailable for presentation or invocation in this context.
     Hidden,
 }
 
+/// Undo metadata for the host that settles a command's action.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum UndoPolicy {
+    /// Skip recording an undo entry for this command.
     #[default]
     None,
+    /// Record a separate undo entry on successful settlement.
     Push,
+    /// Group consecutive compatible settlements within a time window.
     Grouped {
+        /// Host grouping key shared by commands that can coalesce.
         key: SmolStr,
+        /// Grouping window in milliseconds.
         window_ms: u32,
     },
 }
@@ -53,9 +66,13 @@ pub(super) enum InvocationArgs<'args> {
 /// A host command identified by the same action ID used in the UI action queue.
 #[derive(Clone)]
 pub struct CommandDescriptor {
+    /// Action queued on successful execution and used as the registry key.
     pub action: ActionId,
+    /// Display label for command surfaces.
     pub label: SmolStr,
+    /// Fallback arguments when neither the invocation nor the resolver supplies them.
     pub default_args: Option<UiValue>,
+    /// Undo metadata delivered to the action consumer.
     pub undo_policy: UndoPolicy,
     availability: Option<Arc<Availability>>,
     resolve_args: Option<Arc<Arguments>>,
@@ -73,6 +90,7 @@ impl fmt::Debug for CommandDescriptor {
 }
 
 impl CommandDescriptor {
+    /// Creates an enabled command with no argument resolver, default arguments, or undo entry.
     pub fn new(action: ActionId, label: impl Into<SmolStr>) -> Self {
         Self {
             action,
@@ -98,6 +116,7 @@ impl CommandDescriptor {
         })
     }
 
+    /// Supplies the availability check run after validating context and resolving arguments.
     pub fn with_availability(
         mut self,
         evaluate: impl Fn(&UiTree, &CommandContext, Option<&UiValue>) -> CommandAvailability
@@ -109,6 +128,7 @@ impl CommandDescriptor {
         self
     }
 
+    /// Sets the undo metadata carried with successful invocations.
     pub fn with_undo_policy(mut self, undo_policy: UndoPolicy) -> Self {
         self.undo_policy = undo_policy;
         self
@@ -193,6 +213,7 @@ impl CommandRegistry {
         self.context_validator = Some(Arc::new(validate));
     }
 
+    /// Registers a descriptor or replaces the descriptor for an existing action, retaining its remap.
     pub fn register(&mut self, descriptor: CommandDescriptor) {
         match self.commands.entry(descriptor.action.0) {
             Entry::Occupied(mut entry) => entry.get_mut().descriptor = descriptor,
@@ -211,16 +232,19 @@ impl CommandRegistry {
         }
     }
 
+    /// Removes the descriptor and remap. Bindings requiring this descriptor stop firing.
     pub fn remove(&mut self, action: ActionId) -> Option<CommandDescriptor> {
         self.commands
             .remove(&action.0)
             .map(|entry| entry.descriptor)
     }
 
+    /// Looks up the registered descriptor by its action ID.
     pub fn get(&self, action: ActionId) -> Option<&CommandDescriptor> {
         self.commands.get(&action.0).map(|entry| &entry.descriptor)
     }
 
+    /// Iterates descriptors in ascending action ID order.
     pub fn iter(&self) -> impl Iterator<Item = &CommandDescriptor> {
         self.commands.values().map(|entry| &entry.descriptor)
     }
@@ -241,10 +265,12 @@ impl CommandRegistry {
 }
 
 impl UiTree {
+    /// Borrows the command descriptors and shortcut overrides retained by this tree.
     pub fn commands(&self) -> &CommandRegistry {
         &self.input.keymap.commands
     }
 
+    /// Cancels pending key chords before granting mutable access to the registry.
     pub fn commands_mut(&mut self) -> &mut CommandRegistry {
         self.reset_key_chord();
         &mut self.input.keymap.commands
@@ -323,6 +349,7 @@ impl UiTree {
         (command.evaluate(self, context, args.as_deref()), args)
     }
 
+    /// Tests whether the command can run with the captured route and supplied arguments.
     pub fn command_enabled(
         &self,
         action: ActionId,

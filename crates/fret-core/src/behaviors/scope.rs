@@ -16,13 +16,21 @@ use crate::{
 pub struct ScopeId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Kind of logical boundary a node registers with the scope tree.
 pub enum ScopeKind {
+    /// Presenting root that establishes a surface route.
     Surface,
+    /// Mounted content boundary with its own lifecycle and scope ownership.
     Mount,
+    /// Native popup presentation with a captured logical opener.
     Portal,
+    /// Contained layer presentation on an existing surface.
     Overlay,
+    /// Boundary for focus traversal and containment.
     FocusScope,
+    /// Boundary that contributes a key or command context.
     KeyContext,
+    /// Active branch of a presentation stack with a seat-aware routing policy.
     ActiveStack,
 }
 
@@ -30,8 +38,11 @@ pub enum ScopeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InputRoutePolicy {
     #[default]
+    /// Keeps picked input within the UI route.
     UiOnly,
+    /// Allows UI handling first and forwards an unconsumed event to the engine.
     UiThenEngine,
+    /// Bypasses new UI handling while allowing required cleanup of existing interactions.
     EngineOnly,
 }
 
@@ -44,23 +55,30 @@ impl InputRoutePolicy {
 /// Spatial extent of a presentation's input boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScopeExtent {
+    /// Applies the boundary within a local panel.
     LocalPanel,
     #[default]
+    /// Applies the boundary across the presenting surface.
     SurfaceGlobal,
 }
 
 /// A non-modal presentation admitted into an otherwise containing focus scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FocusScopeBranch {
+    /// Containing focus scope that admitted the branch.
     pub scope: ScopeId,
+    /// Occupant of the admitted presentation root.
     pub branch: OccupantId,
+    /// Opening generation for which the admission remains valid.
     pub opening_generation: u64,
 }
 
 /// Independent routing rules of a registered scope boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScopePolicy {
+    /// Keeps sequential Tab traversal inside the scope.
     pub traps_tab: bool,
+    /// Axes on which directional focus traversal stops at the boundary.
     pub dir_nav: NavTrap,
     /// Contains pointer routing within the boundary.
     pub pointer: bool,
@@ -70,21 +88,29 @@ pub struct ScopePolicy {
     pub dismiss: bool,
     /// Contains shortcut routing within the boundary.
     pub shortcut: bool,
+    /// Policy for passing input through to the host engine.
     pub input_route_policy: InputRoutePolicy,
 }
 
 /// The single owner or outcome chosen for a routed input event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RoutingVerdict {
+    /// The active input method owns this delivery.
     Ime,
+    /// An existing pointer or input capture owns the route.
     Capture,
+    /// A keymap prefix is awaiting another chord stroke.
     ChordPrefix,
+    /// Key routing selected a command.
     Command,
     /// UI default handling is eligible. A `UiThenEngine` route can leave the event unconsumed.
     ControlDefault,
     #[default]
+    /// The host may continue routing to underlying engine input.
     PassToEngine,
+    /// The event retired existing UI state without starting a new interaction.
     CleanupOnly,
+    /// UI handled or blocked the event.
     ConsumedByUi,
 }
 
@@ -92,9 +118,13 @@ pub enum RoutingVerdict {
 /// the popup chain against its current presentation, opening, and live logical opener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PopupHopCredential {
+    /// The host currently presents this popup on its surface.
     pub presented: bool,
+    /// Tree that owns the popup and its retained opener.
     pub tree: TreeId,
+    /// Root through which the popup is presented.
     pub surface_root: NodeId,
+    /// Occupancy of the node that opened this presentation.
     pub logical_opener: OccupantId,
     /// Each presentation has its own generation, including when the same occupant reopens.
     pub opening_generation: u64,
@@ -109,18 +139,31 @@ pub struct ScopeTree {
 /// A read-only view of one registration. Use [`UiTree::nearest_scope`] for live lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScopeRecord {
+    /// Identity of this boundary registration.
     pub id: ScopeId,
+    /// Node that owns the registration.
     pub node: NodeId,
+    /// Occupancy epoch of `node` at registration time.
     pub occupant: OccupantEpoch,
+    /// Role of the registered boundary in input and focus routing.
     pub kind: ScopeKind,
+    /// Enclosing scope reached through logical ancestry, when present.
     pub logical_parent: Option<ScopeId>,
+    /// Live opener captured for an overlay or portal route, when present.
     pub logical_opener: Option<OccupantId>,
+    /// Associated presenting root, when one has been resolved.
     pub surface_root: Option<NodeId>,
+    /// Mounted content root that owns this scope, if applicable.
     pub mount_scope: Option<NodeId>,
+    /// Serial for the current presentation opening, or zero for an ordinary registration.
     pub opening_generation: u64,
+    /// Seat that opened this presentation, when recorded.
     pub opening_seat: Option<SeatId>,
+    /// Spatial reach of this boundary on its presenting surface.
     pub scope_extent: ScopeExtent,
+    /// Whether the boundary is currently active.
     pub active: bool,
+    /// Policy projected for this registration.
     pub policy: ScopePolicy,
     modal_panel: Option<NodeId>,
     surface_registration: Option<ScopeId>,
@@ -170,14 +213,17 @@ impl ScopeKind {
 }
 
 impl ScopeTree {
+    /// Counts the stored boundary registrations.
     pub fn len(&self) -> usize {
         self.columns.as_ref().map_or(0, |columns| columns.ids.len())
     }
 
+    /// Reports whether any scope boundaries are registered.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Finds a stored registration by owning node and boundary kind.
     pub fn scope_for(&self, node: NodeId, kind: ScopeKind) -> Option<ScopeId> {
         self.registrations(node)
             .iter()
@@ -436,6 +482,7 @@ impl ScopeTree {
         self.columns.as_ref()?.seat_defaults.get(&seat).copied()
     }
 
+    /// Borrows the presentation branches admitted into a containing focus scope.
     pub fn focus_scope_branches(&self, scope: ScopeId) -> &[FocusScopeBranch] {
         self.columns
             .as_ref()
@@ -443,6 +490,7 @@ impl ScopeTree {
             .map_or(&[], |branches| branches.as_slice())
     }
 
+    /// Looks up the stored overlay or portal registration for a presentation root.
     pub fn presentation_scope(&self, root: NodeId) -> Option<ScopeRecord> {
         self.presentation(root)
     }
@@ -491,6 +539,7 @@ impl UiTree {
         true
     }
 
+    /// Returns the default UI scope assigned to this seat while its occupant remains live.
     pub fn seat_default_scope(&self, seat: SeatId) -> Option<NodeId> {
         let occupant = self.scope_tree.seat_default_scope(seat)?;
         (occupant.is_live_in(self)
@@ -768,6 +817,7 @@ impl UiTree {
             .is_none_or(|modal| self.scope_contains(modal.root, node))
     }
 
+    /// Resolves the UI versus engine policy for a target on the given surface.
     pub fn input_route_policy(&self, surface: NodeId, target: NodeId) -> InputRoutePolicy {
         self.input_route_policy_for_seat(surface, SeatId::PRIMARY, target)
     }
@@ -993,6 +1043,7 @@ impl UiTree {
         self.scope_tree.presentation(root)?.logical_opener
     }
 
+    /// Returns the captured logical opener of a live presentation, when it has one.
     pub fn layer_logical_opener(&self, root: NodeId) -> Option<OccupantId> {
         self.stored_layer_opener(root)
             .filter(|opener| opener.is_live_in(self))
@@ -1050,6 +1101,7 @@ impl UiTree {
         })
     }
 
+    /// Returns the opening generation of a live presented layer.
     pub fn layer_open_generation(&self, root: NodeId) -> Option<u64> {
         self.layer_presentation_is_live(root)
             .then(|| {

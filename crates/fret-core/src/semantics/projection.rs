@@ -20,6 +20,7 @@ pub struct SemanticsProjection<'a> {
 }
 
 impl UiTree {
+    /// Borrows the host-neutral projection used for incremental accessibility publication.
     pub fn semantics_projection(&self) -> SemanticsProjection<'_> {
         SemanticsProjection {
             tree: self,

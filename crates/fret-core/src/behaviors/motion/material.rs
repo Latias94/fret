@@ -20,10 +20,12 @@ pub struct MaterialParam {
 }
 
 impl MaterialParam {
+    /// Selects a scalar field at a four-byte-aligned offset within the payload.
     pub const fn float(offset: u8) -> Option<Self> {
         Self::new(offset, 1)
     }
 
+    /// Selects a four-component field at a 16-byte-aligned offset within the payload.
     pub const fn vec4(offset: u8) -> Option<Self> {
         Self::new(offset, 4)
     }
@@ -37,10 +39,12 @@ impl MaterialParam {
         }
     }
 
+    /// Returns the start of the field as a byte offset from the payload base.
     pub const fn byte_offset(self) -> u8 {
         self.offset
     }
 
+    /// Parses `material-param.float.N` or `material-param.vec4.N` with an aligned decimal byte offset.
     pub fn from_name(name: &str) -> Option<Self> {
         let (kind, offset) = name.strip_prefix("material-param.")?.split_once('.')?;
         if (offset.len() > 1 && offset.starts_with('0'))
@@ -56,6 +60,7 @@ impl MaterialParam {
         }
     }
 
+    /// Tests whether the value can be encoded as finite components, including a null reset.
     pub fn accepts(self, value: &UiValue) -> bool {
         self.sample(value).is_some()
     }

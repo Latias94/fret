@@ -125,9 +125,11 @@ records! {
     #[derive(Clone)]
     /// Font face and instance selected by Parley for a [`GlyphKey`].
     pub struct GlyphFont {
+        /// Font data and face index for the rasterizer.
         pub face: FontData,
         /// OpenType normalized variation coordinates in signed F2DOT14 representation.
         pub normalized_coords: Vec<i16>,
+        /// Synthetic emboldening and slant requested by font selection.
         pub synthesis: Synthesis,
         /// Typographic cap height in ems for the selected face and variation instance.
         pub cap_height_ratio: f32,
@@ -1769,11 +1771,13 @@ impl TextLayoutCache {
     }
 
     accessors! {
+        /// Creates a text layout cache using the default entry budget.
         pub fn new() -> Self = Self::default();
         /// Process-unique namespace for the local font IDs issued by this cache.
         pub fn font_namespace(&self) -> u64 = self.font_namespace;
         /// Monotonic revision bumped whenever [`Self::font_collection_mut`] is accessed.
         pub fn font_db_rev(&self) -> u64 = self.shaper.font_db_rev;
+        /// Returns the font namespace and revision needed to interpret this cache's glyph keys.
         pub fn font_scope(&self) -> FontScope = FontScope { namespace: self.font_namespace, revision: self.shaper.font_db_rev };
         /// Resolves a font id issued by this cache for glyph rasterization.
         pub fn font(&self, font_id: u32) -> Option<&GlyphFont> = self.shaper.instances.get(font_id as usize);

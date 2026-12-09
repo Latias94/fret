@@ -13,11 +13,17 @@ use super::{InputEvent, InputResponse};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum GamepadAxis {
+    /// Left stick horizontal component. Positive values point right.
     LeftStickX,
+    /// Left stick vertical component. Positive values point down.
     LeftStickY,
+    /// Right stick horizontal component. Positive values point right.
     RightStickX,
+    /// Right stick vertical component. Positive values point down.
     RightStickY,
+    /// Left analog trigger in `[0, 1]`.
     L2,
+    /// Right analog trigger in `[0, 1]`.
     R2,
 }
 
@@ -45,9 +51,13 @@ impl GamepadAxis {
 /// Engage and release are measured after rescaling the deadzone-to-livezone range.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AxisSettings {
+    /// Radial input magnitude at or below which the stick responds as zero.
     pub deadzone: f32,
+    /// Radial input magnitude at or above which the response saturates at one.
     pub livezone: f32,
+    /// Rescaled magnitude at which directional navigation engages.
     pub engage_threshold: f32,
+    /// Rescaled magnitude below which directional navigation disengages.
     pub release_threshold: f32,
 }
 
@@ -81,8 +91,11 @@ impl AxisSettings {
 /// Repeat timing for an active stick or digital navigation hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GamepadRepeatSettings {
+    /// Time from the first navigation step to the start of repeat.
     pub initial_delay: Duration,
+    /// Repeat cadence before analog acceleration.
     pub repeat_interval: Duration,
+    /// Fastest repeat cadence permitted at full analog deflection.
     pub min_interval: Duration,
 }
 
@@ -225,6 +238,7 @@ impl UiTree {
         true
     }
 
+    /// Returns the seat's axis tuning, or the default tuning for an unconfigured seat.
     pub fn gamepad_axis_settings(&self, seat: SeatId) -> AxisSettings {
         self.input
             .gamepads

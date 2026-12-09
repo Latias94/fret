@@ -397,11 +397,14 @@ fn is_prelude(path: &str) -> bool {
 /// An injected shader module. Paths use `package::module` notation.
 #[derive(Debug, Clone, Copy)]
 pub struct ShaderModuleSource<'a> {
+    /// Qualified module name used by imports.
     pub path: &'a str,
+    /// Shader source with optional imports and feature guards.
     pub source: &'a str,
 }
 
 impl<'a> ShaderModuleSource<'a> {
+    /// Associates source text with its qualified module name.
     pub const fn new(path: &'a str, source: &'a str) -> Self {
         Self { path, source }
     }
@@ -414,34 +417,54 @@ pub struct ShaderFeatureFlags<'a> {
 }
 
 impl<'a> ShaderFeatureFlags<'a> {
+    /// Enables the given feature names when evaluating guards.
     pub const fn new(enabled: &'a [&'a str]) -> Self {
         Self { enabled }
     }
 }
 
+/// Failures while resolving shader imports or parsing composition directives.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ShaderComposeError {
+    /// A requested module was not supplied to the composer.
     MissingModule {
+        /// Qualified path of the missing module.
         module: String,
     },
+    /// Multiple sources declared the same module path.
     DuplicateModule {
+        /// Qualified path declared more than once.
         module: String,
     },
+    /// An import led back to a module already being resolved.
     ImportCycle {
+        /// Module paths in import order, ending with the repeated path.
         chain: Vec<String>,
     },
+    /// An imported symbol does not exist in the named module.
     MissingSymbol {
+        /// Qualified path of the module that was expected to declare the symbol.
         module: String,
+        /// Name of the requested declaration.
         symbol: String,
     },
+    /// Two emitted declarations would occupy the same WGSL name.
     DuplicateSymbol {
+        /// Name shared by the declarations.
         symbol: String,
+        /// Module path of the first declaration.
         first: String,
+        /// Module path of the conflicting declaration.
         second: String,
     },
+    /// A module contained unexpected syntax during composition.
     Syntax {
+        /// Qualified path of the module with the error.
         module: String,
+        /// Byte offset into the module source.
         offset: usize,
+        /// Description of the syntax expected there.
         expected: &'static str,
     },
 }
@@ -492,10 +515,12 @@ pub struct ShaderComposer<'a> {
 }
 
 impl<'a> ShaderComposer<'a> {
+    /// Creates a composer over the caller's module sources.
     pub const fn new(modules: &'a [ShaderModuleSource<'a>]) -> Self {
         Self { modules }
     }
 
+    /// Resolves imports and feature guards for `entry` and returns the resulting WGSL.
     pub fn compose(
         &self,
         entry: &str,

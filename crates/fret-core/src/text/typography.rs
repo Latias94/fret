@@ -31,11 +31,16 @@ impl TextOverflow {
 /// Controls soft wraps, hard breaks, and runs of whitespace.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WhiteSpace {
+    /// Collapses whitespace and allows soft wrapping.
     Normal,
+    /// Collapses whitespace and suppresses soft wrapping.
     NoWrap,
+    /// Preserves spaces and line breaks and suppresses soft wrapping.
     Pre,
+    /// Preserves spaces and line breaks while allowing soft wrapping.
     #[default]
     PreWrap,
+    /// Preserves line breaks, collapses other whitespace, and allows soft wrapping.
     PreLine,
 }
 

@@ -110,3 +110,18 @@ opt-level = 1
 
 [profile.dev.package.fret-cpu]
 opt-level = 1
+
+[profile.test.package.taffy]
+opt-level = 2
+
+[profile.test.package.parley]
+opt-level = 2
+
+[profile.test.package.swash]
+opt-level = 2
+
+[profile.test.package.skrifa]
+opt-level = 2
+
+[profile.test.package.read-fonts]
+opt-level = 2

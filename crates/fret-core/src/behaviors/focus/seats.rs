@@ -10,16 +10,23 @@ use super::{FocusCause, navigation::NavManifold};
 /// Input prompt family for a navigation seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ControllerGlyphFamily {
+    /// Keyboard and mouse prompts.
     #[default]
     Kbm,
+    /// Xbox-style controller prompts.
     Xbox,
+    /// PlayStation-style controller prompts.
     PlayStation,
+    /// Nintendo-style controller prompts.
     Nintendo,
+    /// Steam Deck controller prompts.
     SteamDeck,
+    /// Touch interaction prompts.
     Touch,
 }
 
 impl ControllerGlyphFamily {
+    /// Returns the lowercase identifier used in prompt metadata.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Kbm => "kbm",
@@ -135,6 +142,7 @@ impl UiTree {
         self.focus.seats.get_mut(seat).gamepad_glyphs = Some(family);
     }
 
+    /// Reports whether a focused gamepad control is engaged for this seat.
     pub fn gamepad_engaged_for_seat(&self, seat: SeatId) -> bool {
         self.focus
             .seats

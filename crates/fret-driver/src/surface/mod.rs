@@ -14,8 +14,6 @@ mod textures;
 pub use slots::CompositorFrame;
 #[cfg(feature = "backend-wgpu")]
 pub use slots::{CompositorLayerPlacement, RenderSlotContext, RenderSlots, render_slot_id};
-#[cfg(feature = "backend-wgpu")]
-pub use textures::GpuTextureCache;
 pub use textures::{TextureUploadError, TextureUploads};
 
 #[cfg(feature = "backend-cpu")]
@@ -230,8 +228,7 @@ impl SurfaceRuntime {
         let Some(gpu) = self.gpu.as_mut().filter(|gpu| !gpu.errors.is_lost()) else {
             return Ok(None);
         };
-        gpu.textures
-            .sync(&self.uploads, &gpu.device, &gpu.queue, &mut gpu.renderer)?;
+        gpu.sync_uploads(&self.uploads)?;
         if gpu.errors.is_lost() {
             return Ok(None);
         }

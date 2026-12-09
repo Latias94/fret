@@ -55,48 +55,230 @@ records! {
     }
     #[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
     #[non_exhaustive]
+    /// Host-neutral role used when publishing a node to accessibility clients.
     pub enum SemanticsRole {
-        #[default] Auto, Box, Text, TextInput, Button, Image, Viewport, Custom, ScrollView,
-        CheckBox, ListBox, Option, Tree, TreeItem, Tabs, Tab, TabPanel, SpinButton, Dialog,
-        ComboBox, MultilineTextInput, Switch, Slider, RadioButton, Table, Row, Cell, Alert, Status,
-        Menu, MenuItem, MenuItemCheckBox, Separator, Splitter, ScrollBar, RadioGroup, AlertDialog,
-        ProgressIndicator, ColumnHeader, Group, Form, MenuBar, MenuItemRadio, Toolbar, Tooltip, Meter,
-        Heading, Link, List, ListItem, Grid, GridCell, Navigation, Main, Region,
+        /// Infers the role from the node kind and its behavior.
+        #[default]
+        Auto,
+        /// Generic container without a specialized role.
+        Box,
+        /// Static text content.
+        Text,
+        /// Single-line text editor.
+        TextInput,
+        /// Control that invokes an action when activated.
+        Button,
+        /// Image or icon with an accessible text alternative when one is supplied.
+        Image,
+        /// View onto caller-rendered content.
+        Viewport,
+        /// Caller-defined primitive without a more specific standard role.
+        Custom,
+        /// Container with a scrollable viewport.
+        ScrollView,
+        /// Toggle with checked, unchecked, or mixed state.
+        CheckBox,
+        /// Collection from which options can be selected.
+        ListBox,
+        /// Selectable item of a list box.
+        Option,
+        /// Navigable hierarchy of items.
+        Tree,
+        /// Item in a tree, optionally with descendants.
+        TreeItem,
+        /// Container grouping the tabs of a tabbed view.
+        Tabs,
+        /// Selector associated with a tab panel.
+        Tab,
+        /// Content displayed for a selected tab.
+        TabPanel,
+        /// Numeric editor with discrete increment and decrement operations.
+        SpinButton,
+        /// Secondary window or panel with dialog semantics.
+        Dialog,
+        /// Field or selector that exposes a popup of choices.
+        ComboBox,
+        /// Text editor that accepts line breaks.
+        MultilineTextInput,
+        /// Binary on or off control.
+        Switch,
+        /// Adjustable value within a range.
+        Slider,
+        /// Mutually exclusive choice in a group.
+        RadioButton,
+        /// Tabular content organized into rows and cells.
+        Table,
+        /// Row within a table or grid.
+        Row,
+        /// Cell in a data table.
+        Cell,
+        /// Urgent status or error message.
+        Alert,
+        /// Advisory status message.
+        Status,
+        /// Collection of menu items.
+        Menu,
+        /// Command in a menu.
+        MenuItem,
+        /// Menu command whose state can be checked or unchecked.
+        MenuItemCheckBox,
+        /// Structural divider between adjacent items.
+        Separator,
+        /// Adjustable divider between adjacent panes.
+        Splitter,
+        /// Control that represents and adjusts the position of a scroll viewport.
+        ScrollBar,
+        /// Group of mutually exclusive choices.
+        RadioGroup,
+        /// Dialog presenting an urgent message or requiring a response.
+        AlertDialog,
+        /// Read-only indication of task completion.
+        ProgressIndicator,
+        /// Header identifying the contents or sort order of a table column.
+        ColumnHeader,
+        /// Logical grouping of related items.
+        Group,
+        /// Group of fields for collecting and submitting values.
+        Form,
+        /// Persistent strip of menu entry points.
+        MenuBar,
+        /// Mutually exclusive choice in a menu.
+        MenuItemRadio,
+        /// Group of frequently used controls or actions.
+        Toolbar,
+        /// Contextual description associated with another element.
+        Tooltip,
+        /// Read-only measurement within a known range.
+        Meter,
+        /// Title or section heading.
+        Heading,
+        /// Activatable reference to a destination.
+        Link,
+        /// Collection of list items.
+        List,
+        /// Item in a list.
+        ListItem,
+        /// Navigable table-like control.
+        Grid,
+        /// Cell in an interactive grid.
+        GridCell,
+        /// Landmark grouping navigation links or related controls.
+        Navigation,
+        /// Landmark identifying the primary content.
+        Main,
+        /// Landmark identifying a distinct section of content.
+        Region,
     }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-    pub enum LiveRegion { Polite, Assertive }
+    /// Priority hint for announcing changes in a live region.
+    pub enum LiveRegion {
+        /// Announce at the next suitable pause in speech.
+        Polite,
+        /// Announce urgently, potentially interrupting speech.
+        Assertive,
+    }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-    pub enum Orientation { Horizontal, Vertical }
+    /// Axis along which a control operates or arranges its items.
+    pub enum Orientation {
+        /// Operates along the horizontal axis.
+        Horizontal,
+        /// Operates along the vertical axis.
+        Vertical,
+    }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-    pub enum HasPopup { Menu, ListBox, Tree, Grid, Dialog }
+    /// Accessible role of the popup a control can open.
+    pub enum HasPopup {
+        /// Opens a menu of commands or choices.
+        Menu,
+        /// Opens a list box of options.
+        ListBox,
+        /// Opens a tree of hierarchical choices.
+        Tree,
+        /// Opens an interactive grid.
+        Grid,
+        /// Opens a dialog.
+        Dialog,
+    }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-    pub enum SortDirection { None, Ascending, Descending, Other }
+    /// Sort order announced for a table or grid header.
+    pub enum SortDirection {
+        /// No sort is applied to this header.
+        None,
+        /// Values are ordered from smallest to largest.
+        Ascending,
+        /// Values are ordered from largest to smallest.
+        Descending,
+        /// The ordering follows another rule.
+        Other,
+    }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-    pub enum AriaCurrent { False, True, Page, Step, Location, Date, Time }
+    /// Identifies the current item in a related set, independently of selection.
+    pub enum AriaCurrent {
+        /// Explicitly marks an item as non-current.
+        False,
+        /// Marks the item current without specifying a category.
+        True,
+        /// Current page in a set of pages.
+        Page,
+        /// Current step in a process.
+        Step,
+        /// Current location in an environment or navigation hierarchy.
+        Location,
+        /// Current date in a collection of dates.
+        Date,
+        /// Current time in a collection of times.
+        Time,
+    }
     #[derive(Clone, Default, Eq, PartialEq, Hash)]
     #[non_exhaustive]
+    /// Sparse accessible properties contributed by authors and controllers.
     pub struct SemanticsProperties {
         /// Human-readable alternative to a range control's numeric value.
         pub valuetext: Option<SmolStr>,
         /// The node containing the validation message for this control.
         pub error_message: Option<NodeId>,
+        /// Whether the user must supply a value to satisfy the form.
         pub required: Option<bool>,
+        /// Whether this element is undergoing updates.
         pub busy: Option<bool>,
+        /// Announced sort state for a header.
         pub sort_direction: Option<SortDirection>,
+        /// Shortcut description exposed to assistive technology.
         pub keyshortcuts: Option<SmolStr>,
+        /// Whether and in which sense this item is current in its set.
         pub current: Option<AriaCurrent>,
         /// Total columns of a table or grid, including unrealized columns.
         pub column_count: Option<usize>,
     }
     #[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
     /// A byte range in one source document.
-    pub struct SourceSpan { pub file_id: u32, pub start: usize, pub len: usize }
+    pub struct SourceSpan {
+        /// Document identifier assigned by the source owner.
+        pub file_id: u32,
+        /// Zero-based byte offset of the range.
+        pub start: usize,
+        /// Length of the range in bytes.
+        pub len: usize,
+    }
     #[derive(Clone, Copy, PartialEq)]
-    pub struct SemanticsNumeric { pub value: f64, pub min: f64, pub max: f64, pub step: f64 }
+    /// Current value and bounds of a numeric control's accessibility projection.
+    pub struct SemanticsNumeric {
+        /// Value reported by the control.
+        pub value: f64,
+        /// Inclusive lower bound used to resolve numeric requests.
+        pub min: f64,
+        /// Inclusive upper bound used to resolve numeric requests.
+        pub max: f64,
+        /// Positive step required for increment and decrement requests.
+        pub step: f64,
+    }
     #[derive(Clone, Copy, PartialEq)]
     /// A host-neutral request for an advertised action on a retained node.
     pub struct SemanticActionRequest {
-        pub target: NodeId, pub action: SemanticsActions,
+        /// Node on which the host will attempt the request.
+        pub target: NodeId,
+        /// Advertised action selected by the accessibility client.
+        pub action: SemanticsActions,
         /// The external identity of `target` when the request was validated.
         pub semantics_id: u64,
         /// Proposed absolute result of a numeric action, resolved at request time.
@@ -104,53 +286,108 @@ records! {
     }
     #[derive(Clone, Default, PartialEq)]
     #[non_exhaustive]
+    /// A node's host-neutral semantics as authored or after runtime projection.
+    /// Use [`UiTree::semantic_node`] for the effective state, including controller contributions.
     pub struct SemanticsNode {
-        pub role: SemanticsRole, pub label: Option<SmolStr>, pub value: Option<SmolStr>,
-        pub description: Option<SmolStr>, pub test_id: Option<SmolStr>, pub flags: SemanticsFlags,
-        pub actions: SemanticsActions, pub numeric: Option<SemanticsNumeric>, pub pressed: Option<bool>,
+        /// Role describing the node's purpose to assistive technology.
+        pub role: SemanticsRole,
+        /// Accessible name supplied directly on the node.
+        pub label: Option<SmolStr>,
+        /// Textual value exposed by the semantic projection, subject to privacy.
+        pub value: Option<SmolStr>,
+        /// Supplemental accessible description supplied directly on the node.
+        pub description: Option<SmolStr>,
+        /// Stable selector for automation and headless tests.
+        pub test_id: Option<SmolStr>,
+        /// State and exposure flags for the node.
+        pub flags: SemanticsFlags,
+        /// Capabilities advertised by the node's semantic projection.
+        pub actions: SemanticsActions,
+        /// Optional value and bounds for a range control.
+        pub numeric: Option<SemanticsNumeric>,
+        /// Current pressed state for a toggle button.
+        pub pressed: Option<bool>,
         /// First label target, also exposed for singular consumers.
         pub labelled_by: Option<NodeId>,
         /// First description target, also exposed for singular consumers.
         pub described_by: Option<NodeId>,
-        #[doc(hidden)]
-        pub additional_labels: SmallVec<[NodeId; 4]>,
-        #[doc(hidden)]
-        pub additional_descriptions: SmallVec<[NodeId; 4]>,
+        pub(crate) additional_labels: SmallVec<[NodeId; 4]>,
+        pub(crate) additional_descriptions: SmallVec<[NodeId; 4]>,
+        /// Optional authored source location for inspection.
         pub source_span: Option<SourceSpan>,
+        /// Announcement priority for changes to this region.
         pub live: Option<LiveRegion>,
+        /// Item presented as active while focus remains on this owner.
         pub active_descendant: Option<NodeId>,
         /// Zero-based hierarchy depth, independent of retained ancestry.
         pub level: Option<usize>,
         /// One-based position within the full collection, including unrealized items.
         pub position_in_set: Option<usize>,
+        /// Total size of the logical collection, including unrealized items.
         pub size_of_set: Option<usize>,
+        /// Hint text available when the editor has no value.
         pub placeholder: Option<SmolStr>,
+        /// Operating or arrangement axis, when relevant to the role.
         pub orientation: Option<Orientation>,
+        /// Semantics of the popup this node can open.
         pub has_popup: Option<HasPopup>,
+        /// Nodes whose presentation or value this control manages.
         pub controls: Vec<NodeId>,
-        pub owns: Vec<NodeId>, pub multiselectable: bool,
+        /// Semantic children whose retained parent can differ from this owner.
+        pub owns: Vec<NodeId>,
+        /// The collection supports selecting multiple items at once.
+        pub multiselectable: bool,
         /// Additional ARIA properties, allocated only when used.
         pub properties: Option<Arc<SemanticsProperties>>,
     }
     #[derive(Clone, Default, PartialEq)]
     /// Controller-owned fields layered over authored labels, descriptions and links.
     pub struct ControlSemantics {
-        pub role: SemanticsRole, pub actions: SemanticsActions,
-        pub owned: PseudoState, pub state: PseudoState,
-        pub numeric: Option<SemanticsNumeric>, pub orientation: Option<Orientation>, pub pressed: Option<bool>,
+        /// Role contributed by the controller.
+        pub role: SemanticsRole,
+        /// Actions for which the controller can receive semantic requests.
+        pub actions: SemanticsActions,
+        /// Pseudo-state bits for which the controller is authoritative.
+        pub owned: PseudoState,
+        /// Desired values of the pseudo-state bits listed in `owned`.
+        pub state: PseudoState,
+        /// Numeric value and range projected from the controller's current model.
+        pub numeric: Option<SemanticsNumeric>,
+        /// Controller-defined operating axis.
+        pub orientation: Option<Orientation>,
+        /// Current pressed state for a toggle button.
+        pub pressed: Option<bool>,
+        /// Retained targets managed by the controller.
         pub controls: Vec<NodeId>,
-        pub active_descendant: Option<NodeId>, pub has_popup: Option<HasPopup>,
-        pub level: Option<usize>, pub position_in_set: Option<usize>, pub size_of_set: Option<usize>,
-        pub labelled_by: Option<NodeId>, pub described_by: Option<NodeId>,
+        /// Current item exposed while the controller's owner retains focus.
+        pub active_descendant: Option<NodeId>,
+        /// Role of the popup made available by the controller.
+        pub has_popup: Option<HasPopup>,
+        /// Role-specific level, such as zero-based tree depth or one-based heading rank.
+        pub level: Option<usize>,
+        /// One-based position in the full logical collection.
+        pub position_in_set: Option<usize>,
+        /// Full collection size, including entries outside the realized window.
+        pub size_of_set: Option<usize>,
+        /// First label relationship contributed by the controller.
+        pub labelled_by: Option<NodeId>,
+        /// First description relationship contributed by the controller.
+        pub described_by: Option<NodeId>,
         /// Appends distinct label targets after the authored links.
         pub additional_labels: SmallVec<[NodeId; 4]>,
         /// Appends distinct description targets after the authored links.
         pub additional_descriptions: SmallVec<[NodeId; 4]>,
-        pub label: Option<SmolStr>, pub description: Option<SmolStr>,
+        /// Accessible name supplied by the controller.
+        pub label: Option<SmolStr>,
+        /// Supplemental accessible description supplied by the controller.
+        pub description: Option<SmolStr>,
+        /// Priority for announcing changes to the controller's live region.
         pub live: Option<LiveRegion>,
+        /// Advertises support for selecting more than one item.
         pub multiselectable: bool,
         /// Reports disabled semantics without removing a discoverable item from roving focus.
         pub aria_disabled: bool,
+        /// Retains focus eligibility for a disabled item while activation stays blocked.
         pub focus_when_disabled: bool,
         /// Keeps the subtree painted for an exit transition while retiring interaction.
         pub inert: bool,
@@ -177,44 +414,78 @@ impl SemanticActionRequest {
 }
 
 bitflags! {
+    /// Flags carried by a semantic node's effective state and exposure policy.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct SemanticsFlags: u16 {
+        /// The node may receive focus through an admitted route.
         const FOCUSABLE = 1 << 0;
+        /// Interaction is disabled.
         const DISABLED = 1 << 1;
+        /// The user can inspect the value but cannot edit it.
         const READ_ONLY = 1 << 2;
+        /// A binary or three-state control is checked.
         const CHECKED = 1 << 3;
+        /// A three-state control represents a mixed value.
         const MIXED = 1 << 4;
+        /// A disclosure or hierarchy item is expanded.
         const EXPANDED = 1 << 5;
+        /// Item is selected in its logical collection.
         const SELECTED = 1 << 6;
+        /// Scope presents a modal interaction boundary.
         const MODAL = 1 << 7;
+        /// The node is excluded from public semantic projection.
         const HIDDEN = 1 << 8;
+        /// Public projections redact the node's sensitive value.
         const SECRET = 1 << 9;
+        /// Public snapshots omit this node from agent inspection.
         const AGENT_HIDDEN = 1 << 10;
+        /// The operation is marked as requiring confirmation.
         const CONFIRM_REQUIRED = 1 << 11;
+        /// The presenter marks this node as inspection UI, excluded from public accessibility.
         const DEBUG_OVERLAY = 1 << 12;
+        /// The current value fails the control's validation.
         const INVALID = 1 << 13;
         /// An explicitly collapsed disclosure, even when it has no expand action.
         const COLLAPSED = 1 << 14;
     }
+    /// Capabilities that may be advertised by a semantic node and requested by a host.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct SemanticsActions: u32 {
+        /// Invoke the node's primary action.
         const ACTIVATE = 1 << 0;
+        /// Move accessibility focus to the node.
         const FOCUS = 1 << 1;
+        /// Replace editable text through the editor route.
         const EDIT_TEXT = 1 << 2;
+        /// Set a numeric control to a requested value.
         const SET_VALUE = 1 << 3;
+        /// Increase the current value by the control's step.
         const INCREMENT = 1 << 4;
+        /// Decrease the current value by the control's step.
         const DECREMENT = 1 << 5;
+        /// Open an expandable item or control.
         const EXPAND = 1 << 6;
+        /// Close an expanded item or control.
         const COLLAPSE = 1 << 7;
+        /// Reveal a target inside its scrolling ancestors.
         const SCROLL_INTO_VIEW = 1 << 8;
+        /// Move a scroll view to an explicit logical offset.
         const SET_SCROLL_OFFSET = 1 << 9;
+        /// Scroll toward the top of the scroll view.
         const SCROLL_UP = 1 << 10;
+        /// Scroll toward the bottom of the scroll view.
         const SCROLL_DOWN = 1 << 11;
+        /// Scroll toward the left edge.
         const SCROLL_LEFT = 1 << 12;
+        /// Scroll toward the right edge.
         const SCROLL_RIGHT = 1 << 13;
+        /// Open contextual actions for the target.
         const SHOW_CONTEXT_MENU = 1 << 14;
+        /// Clear the current focus.
         const BLUR = 1 << 15;
+        /// Present contextual help for the target.
         const SHOW_TOOLTIP = 1 << 16;
+        /// Dismiss contextual help for the target.
         const HIDE_TOOLTIP = 1 << 17;
     }
 }
@@ -234,11 +505,14 @@ const NAVIGATION_ACTIONS: A = A::SCROLL_INTO_VIEW
 /// Additional input for absolute or directional semantic scrolling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SemanticScroll {
+    /// Absolute x and y scroll offsets in logical pixels.
     Offset([f32; 2]),
+    /// Directional scroll by one item-sized increment instead of one viewport.
     Item,
 }
 
 impl SemanticsNumeric {
+    /// Checks that the values are finite and the minimum is no greater than the maximum.
     #[must_use]
     pub fn is_valid(self) -> bool {
         self.min <= self.max
@@ -351,6 +625,7 @@ impl SemanticsNode {
         }
     }
 
+    /// Applies a builder-style edit to the semantic node before publishing it.
     pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
         edit(&mut self);
         self
@@ -752,9 +1027,12 @@ impl UiTree {
     }
 
     accessors! {
+        /// Borrows the node's authored semantics before controller contributions are applied.
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
+        /// Reports whether the mounted controller declares the requested semantic capability.
         pub fn has_control_semantic_action(&self, id: NodeId, action: SemanticsActions) -> bool =
             self.control_semantics.get(id).is_some_and(|control| control.actions.contains(action));
+        /// Checks that a capability is currently advertised and admitted on the presenting root.
         pub fn semantic_action_allowed(&self, root: NodeId, id: NodeId, action: SemanticsActions) -> bool = {
             if action == A::SHOW_CONTEXT_MENU && self.has_control_semantic_action(id, action) {
                 return (self.can_interact_in(root, id, Interaction::Activate)
@@ -769,6 +1047,7 @@ impl UiTree {
             } else { Interaction::Focus };
             self.can_interact_in(root, id, intent) && self.semantic_node(id).is_some_and(|node| node.actions.contains(action))
         };
+        /// Activates an eligible node through its core click route.
         #[must_use]
         pub fn activate_semantic(&mut self, root: NodeId, id: NodeId) -> bool = {
             if !self.semantic_action_allowed(root, id, A::ACTIVATE) { return false; }
@@ -804,6 +1083,7 @@ impl UiTree {
             }
             if changed.contains(F::SECRET) { self.invalidate_text_presentation(id); }
         };
+        /// Resolves semantic state with inherited presentation and authored privacy flags.
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let mut flags = self.surface_ancestors(id).skip(1).fold(self.own_semantic_flags(id), |flags, parent| {
                 flags | self.eligibility(parent).semantic_flags().intersection(projection::PRESENTATION_FLAGS)
@@ -832,6 +1112,8 @@ impl UiTree {
             if modal { flags.insert(F::MODAL); }
             flags
         };
+        /// Sends an admitted numeric accessibility edit through the node's value binding.
+        /// Provide the absolute result for set, increment, and decrement actions.
         #[must_use]
         pub fn edit_semantic_value(&mut self, root: NodeId, id: NodeId, action: SemanticsActions, value: UiValue) -> bool = {
             if !matches!(action, A::SET_VALUE | A::INCREMENT | A::DECREMENT)

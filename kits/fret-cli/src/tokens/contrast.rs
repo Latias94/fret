@@ -1,7 +1,9 @@
 use fret_render::Color;
 use serde::Serialize;
 
-use super::color::{Oklch, hex};
+use crate::color::hex;
+
+use super::color::Oklch;
 
 #[derive(Serialize)]
 pub(super) struct Suggestion {

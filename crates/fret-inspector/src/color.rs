@@ -71,14 +71,20 @@ impl Exposure {
     }
 }
 
+/// A value the color picker cannot represent or parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ColorValueError {
+    /// The input color has invalid linear channels or alpha.
     #[error("color requires finite nonnegative RGB and alpha between 0 and 1")]
     InvalidColor,
+    /// A numeric edit is nonfinite or cannot be parsed.
     #[error("expected a finite numeric color value")]
     InvalidNumber,
+    /// A hex edit is outside the accepted sRGB notation.
     #[error("expected an sRGB hex color")]
     InvalidHex,
+    /// Scaling the base channels would produce an unrepresentable linear color.
     #[error("exposure exceeds the representable linear color range")]
     InvalidExposure,
 }

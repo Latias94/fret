@@ -68,9 +68,13 @@ pub enum ScrollMotion {
     Momentum,
 }
 
+/// The phase and delivery decision for a native trackpad sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TrackpadOutcome {
+    /// Scroll phase after the active gesture's momentum handoff.
     pub phase: ScrollPhase,
+    /// Whether the sample belongs to a retired gesture and should be discarded.
     pub swallow: bool,
 }
 

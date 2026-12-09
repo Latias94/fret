@@ -5,12 +5,17 @@ use smallvec::SmallVec;
 use super::{FontStyle, TextStyle};
 use crate::{UiValue, value::update};
 
+/// OpenType feature tags paired with their unsigned setting values.
 pub type FontFeatureSettings = SmallVec<[([u8; 4], u16); 2]>;
+/// OpenType variable font axis tags paired with their design-space coordinates.
 pub type FontVariationSettings = SmallVec<[([u8; 4], f32); 2]>;
 
+/// An offset copy of glyph ink painted underneath the text.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextShadow {
+    /// Horizontal and vertical displacement in logical pixels.
     pub offset: [f32; 2],
+    /// Ink of the offset glyphs.
     pub color: Color,
 }
 
@@ -23,10 +28,12 @@ impl Default for TextShadow {
     }
 }
 
+/// Outline drawn around the shaped glyphs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextStroke {
     /// Full outline thickness in logical pixels.
     pub width: f32,
+    /// Ink of the glyph outline.
     pub color: Color,
 }
 
@@ -40,18 +47,26 @@ impl Default for TextStroke {
 }
 
 bitflags! {
+    /// Lines that can be painted together as text decoration.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct TextDecorationLine: u8 {
+        /// Line below the text baseline.
         const UNDERLINE = 1 << 0;
+        /// Line through the body of the glyphs.
         const LINE_THROUGH = 1 << 1;
+        /// Line above the glyphs near the top of the ascenders.
         const OVERLINE = 1 << 2;
     }
 }
 
+/// Decoration lines and optional overrides for their paint and font metrics.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TextDecoration {
+    /// Set of lines to draw along the text.
     pub line: TextDecorationLine,
+    /// Decoration ink. `None` follows the foreground color.
     pub color: Option<Color>,
+    /// Line thickness in logical pixels. `None` uses the font metrics.
     pub thickness: Option<f32>,
     /// Distance from the baseline, below for underline and above for line-through.
     /// Overline follows the top of the line's ascenders.

@@ -165,9 +165,25 @@ pub(crate) enum ActionResult<'a> {
 type ActionResults<'a> = SmallVec<[ActionResult<'a>; 2]>;
 
 data_records! {
+    /// An expression with resolved paths and bytecode ready for evaluation.
     [Clone, PartialEq] pub enum CompiledExpr {
-        Direct(PathId), Format(ExprCode), StackOps(ExprCode),
-        Localize { key: SmolStr, attr: Option<SmolStr>, args: Box<LocalizeArgs>, fallback: Option<SmolStr> },
+        /// Reads a single interned path.
+        Direct(PathId),
+        /// Formats interpolated text from bytecode.
+        Format(ExprCode),
+        /// Evaluates a stack program.
+        StackOps(ExprCode),
+        /// Looks up and formats a localized message.
+        Localize {
+            /// Message identifier in the catalog.
+            key: SmolStr,
+            /// Optional message attribute.
+            attr: Option<SmolStr>,
+            /// Named arguments and localization options.
+            args: Box<LocalizeArgs>,
+            /// Fallback content if localization cannot resolve the message.
+            fallback: Option<SmolStr>
+        },
     }
     /// Buffers retained across evaluations by the data store.
     [Default] pub struct EvalScratch { text: String, localized: String, stack: SmallVec<[UiValue; 8]>, payloads: SmallVec<[UiValue; 4]>, }
@@ -187,12 +203,19 @@ pub struct LocalizeArgs {
 /// Static metadata for a translation lookup in a compiled expression.
 #[derive(Debug, Clone, Copy)]
 pub struct LocalizationCall<'a> {
+    /// Message identifier in the catalog.
     pub key: &'a str,
+    /// Optional message attribute.
     pub attr: Option<&'a str>,
+    /// Explicit catalog domain, when present.
     pub domain: Option<&'a str>,
+    /// Argument names in the authored order.
     pub names: &'a [SmolStr],
+    /// Whether the call supplies a grammatical context.
     pub has_context: bool,
+    /// Whether the call supplies a plural count.
     pub has_plural: bool,
+    /// Number of declared inline placeholders.
     pub inline_count: usize,
     /// Absolute UTF-8 byte offsets (start, exclusive end) for a call.
     pub range: Option<(u32, u32)>,
@@ -329,8 +352,11 @@ impl<A> Program<A> {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("expression at byte {offset}: {message}")]
+/// An error while compiling an expression fragment.
 pub struct ExprError {
+    /// Byte offset within the fragment.
     pub offset: usize,
+    /// Description of the invalid expression.
     pub message: &'static str,
 }
 
@@ -360,6 +386,7 @@ impl CompiledExpr {
 
 impl CompiledExpr {
     accessors! {
+        /// Creates an expression with a constant value and no dependencies.
         pub fn literal(value: UiValue) -> Self = Self::stack(smallvec![Literal(value)]);
         pub(crate) fn constant(&self) -> Option<&UiValue> = {
             let StackOps(code) = self else { return None };
@@ -432,6 +459,7 @@ impl CompiledExpr {
         ])
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn check_expanded_budget(&self, limit: usize) -> bool {
         self.op_count(&mut |_| 1) <= limit
     }
@@ -902,15 +930,12 @@ impl CompiledExpr {
                         })
                     } else {
                         op.result_kind(&kinds).map(|kind| {
-                            ExprType::new(
-                                kind,
-                                strict
-                                    && (matches!(op, Index)
-                                        || matches!(op, Channel(_) | Coerce(_))
-                                            && operands[0].is_some_and(|ty| {
-                                                ty.nullable || ty.kind == ValueKind::Null
-                                            })),
-                            )
+                            let nullable = matches!(op, Channel(_) | Coerce(_))
+                                && operands[0]
+                                    .is_some_and(|ty| ty.nullable || ty.kind == ValueKind::Null);
+                            #[cfg(feature = "source")]
+                            let nullable = nullable || matches!(op, Index);
+                            ExprType::new(kind, strict && nullable)
                         })
                     };
                     stack.truncate(start);
@@ -1236,35 +1261,52 @@ impl ScanCost {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// An expression failed within one of the evaluator's checked domains.
+#[non_exhaustive]
 pub enum EvalError {
     #[error("{0}")]
+    /// An arithmetic operation failed.
     Arithmetic(EvalFault),
     #[error("expression exceeded the string byte limit")]
+    /// Formatted output exceeded the string budget.
     StringLimit,
     #[error("unsigned operand cannot be represented exactly as binary64")]
+    /// An unsigned operand cannot be represented exactly for this operation.
     InexactUnsigned,
     #[error("invalid dynamic operand in expression")]
+    /// The operand kind or domain is invalid for the operation.
     InvalidOperand,
     #[error("expression exceeded the list scan limit")]
+    /// The list operation exhausted its scan budget.
     ListScanLimit,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// The result of evaluating an expression with its arithmetic status.
 pub enum EvalOutcome {
+    /// A non-null result.
     Value(UiValue),
+    /// A successful null result.
     Null,
+    /// An arithmetic operation failed.
     Fault(EvalFault),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// A failed arithmetic operation exposed to runtime diagnostics.
+#[non_exhaustive]
 pub enum EvalFault {
     #[error("division or remainder by zero")]
+    /// Division or remainder used a zero divisor.
     ZeroDivisor,
     #[error("integer arithmetic overflow")]
+    /// Checked integer arithmetic overflowed.
     IntegerOverflow,
     #[error("nonfinite arithmetic result")]
+    /// Floating-point arithmetic produced a non-finite value.
     NonFinite,
     #[error("inverted clamp bounds")]
+    /// The lower clamp bound exceeded the upper bound.
     InvertedClamp,
 }
 

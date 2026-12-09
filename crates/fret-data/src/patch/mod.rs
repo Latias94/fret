@@ -106,8 +106,11 @@ pub use submit::{SubmitGrant, SubmitReceipt, SubmitReceiptError};
 /// Ordered phases of frame publication across the affected mounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicationStage {
+    /// Stages and validates a batch of authored outputs.
     PhaseAStaging,
+    /// Commits the staged changes atomically.
     PhaseBAtomicPublish,
+    /// Routes host effects after the batch has been published.
     PostPublishHostEffects,
 }
 
@@ -178,16 +181,22 @@ impl EventRoute {
 /// Pins a submission to the issuing editor, draft, and destination path revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditorSubmitProvenance {
+    /// Live identity of the editor that produced the submit.
     pub editor: OccupantId,
+    /// Revision of the draft captured when issuing the receipt.
     pub draft_revision: u64,
+    /// Source path revision captured when issuing the receipt.
     pub path_revision: u64,
 }
 
 /// Independently sized container axes proved during admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerAxisProof {
+    /// Proof that the inline axis is locally independent.
     Inline,
+    /// Proof that the block axis is locally independent.
     Block,
+    /// Proof that both axes are locally independent.
     BothIndependent,
 }
 
@@ -238,36 +247,83 @@ data_records! {
 
 #[cfg(feature = "hot-reload")]
 data_records! {
+    /// Why reconciliation resets retained state or an active interaction.
     #[derive(Serialize)]
     #[serde(rename_all = "snake_case")]
     [Clone, Copy, PartialEq, Eq] pub enum ReloadResetReason {
-        ContainerShift, OwnerBoundaryReset, RouteChanged,
+        /// The retained node moved into a different container.
+        ContainerShift,
+        /// The owning component boundary changed.
+        OwnerBoundaryReset,
+        /// The event or write route changed.
+        RouteChanged,
     }
+    /// Reconciliation outcome for a node or a node-owned resource.
     #[derive(Serialize)]
     #[serde(rename_all = "snake_case")]
     [Clone, Copy, PartialEq, Eq] pub enum ReloadDecision {
-        Preserve, Reset(ReloadResetReason), Remove,
+        /// Keep the existing retained resource or session.
+        Preserve,
+        /// Replace the session because its continuity contract changed.
+        Reset(ReloadResetReason),
+        /// Retire the resource because its node no longer survives.
+        Remove,
     }
+    /// Reconciliation receipt for a node in the previous mount.
     [Clone, PartialEq, Eq, Serialize] pub struct ReloadSurvivor {
-        pub previous: NodeId, pub current: Option<NodeId>,
+        /// Node before reconciliation.
+        pub previous: NodeId,
+        /// Matching node after reconciliation, when one survives.
+        pub current: Option<NodeId>,
         #[serde(serialize_with = "crate::blueprint::SourceSpanWire::serialize")]
+        /// Source location of the previous node.
         pub site: Span,
         #[serde(serialize_with = "serialize_optional_reload_span")]
-        pub current_site: Option<Span>, pub evidence: ReloadEvidence,
-        pub decision: ReloadDecision, pub resources: ReloadResources,
+        /// Source location of the matching replacement.
+        pub current_site: Option<Span>,
+        /// Authored and structural evidence used to match the nodes.
+        pub evidence: ReloadEvidence,
+        /// Reconciliation decision for the node's retained identity.
+        pub decision: ReloadDecision,
+        /// Individual lifecycle decisions for the node's resources.
+        pub resources: ReloadResources,
     }
+    /// Authored identity and position considered during reconciliation.
     [Clone, PartialEq, Eq, Serialize] pub struct ReloadEvidence {
-        pub key: Option<SmolStr>, pub handle: Option<SmolStr>,
-        pub instance: Option<InstanceId>, pub ordinal: Option<usize>,
+        /// Authored reconciliation key, when available.
+        pub key: Option<SmolStr>,
+        /// Authored handle, when available.
+        pub handle: Option<SmolStr>,
+        /// Owning template instance, when known.
+        pub instance: Option<InstanceId>,
+        /// Original sibling position used by unkeyed reconciliation.
+        pub ordinal: Option<usize>,
     }
+    /// Reconciliation decisions for resources previously owned by a node.
     [Clone, Copy, PartialEq, Eq, Serialize] pub struct ReloadResources {
-        pub retained_state: ReloadDecision, pub editor: ReloadDecision,
-        pub ime: ReloadDecision, pub focus: ReloadDecision,
-        pub capture: ReloadDecision, pub host_children: ReloadDecision,
-        pub presence: ReloadDecision, pub event_route: ReloadDecision,
+        /// Whether the node retains its state.
+        pub retained_state: ReloadDecision,
+        /// Whether an editor session continues.
+        pub editor: ReloadDecision,
+        /// Whether active IME composition continues.
+        pub ime: ReloadDecision,
+        /// Whether focus is retained.
+        pub focus: ReloadDecision,
+        /// Whether pointer capture continues.
+        pub capture: ReloadDecision,
+        /// Whether host-owned children remain attached.
+        pub host_children: ReloadDecision,
+        /// Whether a presence transition continues.
+        pub presence: ReloadDecision,
+        /// Whether the authored event route remains valid.
+        pub event_route: ReloadDecision,
     }
+    /// Retained-node impact of a successful blueprint reload.
     [Default, Clone, PartialEq, Eq, Serialize] pub struct PatchImpactReport {
-        pub survivors: Vec<ReloadSurvivor>, pub entering: Vec<NodeId>,
+        /// Decisions for nodes considered during reconciliation.
+        pub survivors: Vec<ReloadSurvivor>,
+        /// Nodes entering the mount after reconciliation.
+        pub entering: Vec<NodeId>,
     }
 }
 
@@ -280,7 +336,11 @@ data_records! {
     /// Source-level properties and widget parts for an authored tag.
     #[non_exhaustive]
     [Clone, Copy] pub struct TagSpec {
-        pub tag: &'static str, pub props: &'static [CustomPropSpec],
+        /// Registered tag spelling.
+        pub tag: &'static str,
+        /// Properties supplied by the host extension.
+        pub props: &'static [CustomPropSpec],
+        /// Capability required by a sandboxed mount to use the tag.
         pub sandbox_tag: SandboxTags,
         properties: &'static [PropSpec], parts: Option<&'static [PartSpec]>,
         ports: &'static [ControlPortSpec], projections: &'static [ProjectionSpec],
@@ -301,10 +361,22 @@ data_records! {
         pub(crate) adapters: Option<fn() -> Vec<crate::schema::AdapterDescriptor>>,
     }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
-    [Clone, Copy, PartialEq, Eq] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
+    [Clone, Copy, PartialEq, Eq] pub struct CustomPropSpec {
+        /// Author-facing property name.
+        pub name: &'static str,
+        /// Runtime value kind accepted by the property.
+        pub kind: ValueKind,
+        /// Whether a declaration must supply the property.
+        pub required: bool,
+    }
     /// Coalesced changes since the last delta drain, in node ID order.
     [Default, PartialEq, Eq] pub struct MountDelta {
-        pub spawned: Vec<NodeId>, pub props_changed: Vec<NodeId>, pub removed: Vec<NodeId>,
+        /// Nodes entering the mounted tree.
+        pub spawned: Vec<NodeId>,
+        /// Surviving nodes whose active properties changed.
+        pub props_changed: Vec<NodeId>,
+        /// Nodes removed from the mounted tree.
+        pub removed: Vec<NodeId>,
         /// Reused nodes whose controller-owned interaction should be cancelled.
         pub sessions_reset: Vec<NodeId>,
         /// Reused nodes whose authored part name, tag, or active membership changed.
@@ -315,7 +387,12 @@ data_records! {
         pub dirty_parents: Vec<NodeId>,
     }
     /// A Rust child attached directly to a blueprint container without a host slot.
-    [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
+    [Clone, Copy, PartialEq, Eq] pub struct MountOwnership {
+        /// Node that owns the attachment point.
+        pub parent: NodeId,
+        /// Host-owned child attached outside the declared blueprint structure.
+        pub child: NodeId
+    }
     [] struct Desired {
         node: MountedNode, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
         conditional_children: bool, controller_children_mounted: Option<bool>,
@@ -353,6 +430,7 @@ data_records! {
         /// Records deltas for controllers that regularly call [`MountedBlueprint::take_delta`].
         /// Defaults to `false`. Effective properties and tree updates are available with either setting.
         pub track_changes: bool,
+        /// Environment scope used to resolve responsive and preference values.
         pub environment: EnvironmentScope,
         /// Seat used by unqualified input reads during presentation.
         pub presentation_seat: fret_core::SeatId,
@@ -408,6 +486,7 @@ impl SchemaCompatPolicy {
         self
     }
 
+    /// Supplies a fallback value for a missing compatible schema path.
     pub fn with_default(mut self, path: impl Into<SmolStr>, value: UiValue) -> Self {
         self.defaults
             .insert(path.into(), CompatDefault::Value(value));
@@ -425,28 +504,39 @@ impl SchemaCompatPolicy {
 /// Describes the fallback used by this mount for a removed or deprecated path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaCompatWarning {
+    /// Path missing from the currently admitted schema.
     pub path: SmolStr,
+    /// Source location of the read that requires a fallback.
     pub span: Span,
+    /// Behavior taken for the read.
     pub fallback: SchemaCompatFallback,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Fallback used when an optional compatibility read cannot resolve its original path.
 pub enum SchemaCompatFallback {
+    /// The read yields null.
     Null,
+    /// The read yields the explicitly configured value.
     Value,
+    /// The fallback expression encountered an arithmetic fault.
     Fault(crate::expr::EvalFault),
 }
 
-/// Opt-in specialization at mount admission. Existing `MountOptions` literals
-/// can also serve as constants in downstream code.
+/// Opt-in specialization of mount admission for a host schema and pinned values.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct MountAdmissionOptions {
+    /// Configuration used by the retained mount.
     pub mount: MountOptions,
+    /// Optional host-provided values fixed during mount admission.
     pub pinned_constants: Option<Arc<PinnedConstants>>,
+    /// Optional compatibility policy for schema reads.
     pub schema_compat: Option<Arc<SchemaCompatPolicy>>,
 }
 
 impl MountOptions {
+    /// Freezes the supplied host constants for this mount.
     pub fn with_pinned_constants(
         self,
         pins: impl Into<Arc<PinnedConstants>>,
@@ -458,6 +548,7 @@ impl MountOptions {
         }
     }
 
+    /// Supplies a policy for reads absent from the current schema.
     pub fn with_schema_compat(
         self,
         policy: impl Into<Arc<SchemaCompatPolicy>>,
@@ -471,11 +562,13 @@ impl MountOptions {
 }
 
 impl MountAdmissionOptions {
+    /// Replaces the constants considered during reload admission.
     pub fn with_pinned_constants(mut self, pins: impl Into<Arc<PinnedConstants>>) -> Self {
         self.pinned_constants = Some(pins.into());
         self
     }
 
+    /// Replaces the policy used to admit reads on reload.
     pub fn with_schema_compat(mut self, policy: impl Into<Arc<SchemaCompatPolicy>>) -> Self {
         self.schema_compat = Some(policy.into());
         self
@@ -502,7 +595,9 @@ pub(crate) enum AdmittedRead {
 
 #[derive(Debug)]
 pub(crate) struct MountSchemaAdmission {
+    #[cfg(feature = "source")]
     pins: Option<Arc<PinnedConstants>>,
+    #[cfg(feature = "source")]
     schema: Option<Arc<SchemaCompatPolicy>>,
     pub(crate) reads: BTreeMap<SmolStr, AdmittedRead>,
     warnings: Vec<SchemaCompatWarning>,
@@ -524,6 +619,7 @@ impl MountDelta {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum EnvironmentScope {
     #[default]
+    /// Samples the environment of the presenting surface.
     Surface,
     /// Publishes this environment before initializing the mount's state and bindings.
     Initial(SurfaceEnvironment),
@@ -535,6 +631,7 @@ pub enum EnvironmentScope {
 pub type CustomTagSpec = TagSpec;
 
 impl TagSpec {
+    /// Reports whether the environment scopes can share retained state during reload.
     pub fn is_compatible_with(&self, other: &Self) -> bool {
         fn same_factory<Output>(
             left: Option<fn() -> Output>,
@@ -573,6 +670,7 @@ impl TagSpec {
             && self.reset_contract == other.reset_contract
             && same_factory(self.adapters, other.adapters)
     }
+    /// Creates a tag with the supplied name and extension properties.
     pub const fn new(tag: &'static str, props: &'static [CustomPropSpec]) -> Self {
         Self {
             tag,
@@ -613,6 +711,7 @@ impl TagSpec {
         self
     }
 
+    /// Returns the authoring descriptor for this tag, when available.
     pub fn authoring_descriptor(&self) -> Option<crate::schema::TagDescriptor> {
         self.authoring.map(|describe| describe()).or_else(|| {
             let package = self.package?;
@@ -621,12 +720,14 @@ impl TagSpec {
         })
     }
 
+    /// Pins the package and revision of an externally registered controller contract.
     pub const fn with_projected_contract(mut self, package: &'static str, contract: u32) -> Self {
         self.package = Some(package);
         self.contract = Some(contract);
         self
     }
 
+    #[cfg(feature = "source")]
     pub(super) fn qualify(mut self, package: &'static str) -> Self {
         self.package = Some(package);
         self
@@ -643,6 +744,7 @@ impl TagSpec {
         self.tag == other.tag && self.package == other.package
     }
 
+    /// Sets the allowed commit policies for the controller's ports.
     pub const fn with_port_commit_policies(
         mut self,
         policies: &'static [(&'static str, &'static [crate::schema::CommitPolicy])],
@@ -660,6 +762,7 @@ impl TagSpec {
             .find_map(|(port, policies)| (*port == name).then_some(*policies))
     }
 
+    /// Registers events emitted by value changes.
     pub const fn with_value_events(
         mut self,
         events: &'static [(&'static str, &'static str)],
@@ -701,6 +804,7 @@ impl TagSpec {
         self
     }
 
+    /// Registers author-to-runtime property coercions.
     pub const fn with_property_coercions(
         mut self,
         coercions: &'static [crate::schema::PropertyCoercionSpec],
@@ -730,6 +834,7 @@ impl TagSpec {
             .or_else(|| self.property(name).map(|prop| prop.kind))
     }
 
+    /// Configures accepted kinds and constraints for writable ports.
     pub const fn with_port_domains(
         mut self,
         domains: &'static [crate::schema::PortDomainSpec],
@@ -754,11 +859,13 @@ impl TagSpec {
         })
     }
 
+    /// Registers properties that refer to checked template declarations.
     pub const fn with_template_ref_props(mut self, properties: &'static [&'static str]) -> Self {
         self.template_ref_props = properties;
         self
     }
 
+    /// Sets the controller's admitted virtual source policy.
     pub const fn with_virtual_source_policy(
         mut self,
         policy: crate::schema::VirtualSourcePolicy,
@@ -767,11 +874,13 @@ impl TagSpec {
         self
     }
 
+    /// Registers the transient state reset used when an occupant is recycled.
     pub const fn with_reset_contract(mut self, reset: crate::schema::ResetSpec) -> Self {
         self.reset_contract = Some(reset);
         self
     }
 
+    /// Registers windowed data interfaces accepted by the controller.
     pub const fn with_adapters(
         mut self,
         adapters: fn() -> Vec<crate::schema::AdapterDescriptor>,
@@ -792,6 +901,7 @@ impl TagSpec {
         self
     }
 
+    /// Supplies the controller's authoring metadata and capabilities.
     pub const fn with_control_metadata(
         mut self,
         ports: &'static [ControlPortSpec],
@@ -802,10 +912,12 @@ impl TagSpec {
         self
     }
 
+    /// Returns the declared controller ports.
     pub const fn ports(&self) -> &'static [ControlPortSpec] {
         self.ports
     }
 
+    /// Returns the property driving presence for the declared control, if any.
     pub fn presence_property(&self) -> Option<&'static str> {
         self.ports
             .iter()
@@ -813,6 +925,7 @@ impl TagSpec {
             .map(|port| port.name)
     }
 
+    /// Returns the control's declared visual and semantic projections.
     pub const fn projections(&self) -> &'static [ProjectionSpec] {
         self.projections
     }
@@ -823,6 +936,7 @@ impl TagSpec {
         self
     }
 
+    /// Returns the control's authoring metadata.
     pub const fn control_metadata(&self) -> ControlMetadata {
         self.control_metadata
     }
@@ -854,6 +968,7 @@ impl TagSpec {
         self.parts.is_some()
     }
 
+    /// Returns the declared parts for attachment validation.
     pub const fn parts(&self) -> &'static [PartSpec] {
         match self.parts {
             Some(parts) => parts,

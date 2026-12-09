@@ -18,10 +18,12 @@ enum Number {
 }
 
 impl DescriptorNumber {
+    /// Creates a descriptor number if the value is finite.
     pub fn new(value: f64) -> Option<Self> {
         value.is_finite().then_some(Self(Number::Float(value)))
     }
 
+    /// Returns the underlying finite number.
     pub fn get(self) -> f64 {
         match self.0 {
             Number::Signed(value) => value as f64,
@@ -75,15 +77,22 @@ impl Serialize for DescriptorNumber {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum WireValue {
+    /// A JSON null.
     Null,
+    /// A JSON boolean.
     Bool(bool),
+    /// A finite JSON number.
     Number(DescriptorNumber),
+    /// A JSON string.
     String(String),
+    /// An ordered JSON array.
     Array(Vec<Self>),
+    /// A JSON object with unique string keys.
     Object(BTreeMap<String, Self>),
 }
 
-pub(crate) fn canonical_u64(value: &str) -> Option<u64> {
+/// Parses the canonical decimal payload of a tagged `$u64` wire value.
+pub fn canonical_u64(value: &str) -> Option<u64> {
     if value.is_empty()
         || value.len() > 1 && value.starts_with('0')
         || !value.bytes().all(|byte| byte.is_ascii_digit())
@@ -481,9 +490,8 @@ impl ser::SerializeMap for Object {
     }
 
     fn end(mut self) -> Result<String, Error> {
-        self.fields.sort_unstable_by(|(left, _), (right, _)| {
-            left.encode_utf16().cmp(right.encode_utf16())
-        });
+        self.fields
+            .sort_unstable_by(|(left, _), (right, _)| compare_keys(left, right));
         let mut output = String::from("{");
         for (key, value) in self.fields {
             if output.len() > 1 {
@@ -536,7 +544,13 @@ impl ser::SerializeStructVariant for StructVariant {
     }
 }
 
-pub(crate) fn quote(value: &str, output: &mut String) {
+/// Compares JSON object keys by UTF-16 code units, as specified by RFC 8785.
+pub fn compare_keys(left: &str, right: &str) -> std::cmp::Ordering {
+    left.encode_utf16().cmp(right.encode_utf16())
+}
+
+/// Appends a quoted JSON string using the escaping rules of RFC 8785.
+pub fn quote(value: &str, output: &mut String) {
     output.push('"');
     for ch in value.chars() {
         match ch {

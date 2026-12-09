@@ -31,7 +31,9 @@ macro_rules! instructions {
      $($special:tt)+) => {
         #[derive(Debug, Clone, PartialEq)]
         pub(super) enum ExprOp {
-            Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
+            Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel),
+            #[cfg(feature = "source")]
+            Index,
             NodeRef(usize, Arc<str>), ScopedNodeRef(Arc<[UiValue; 3]>),
             LengthOr(bool), ClassList(usize), Coerce(ValueKind), PropertyCoerce(crate::schema::PropertyCoercion), FormatPrecision(u8),
             JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize), Try(usize),
@@ -41,6 +43,7 @@ macro_rules! instructions {
             RequireBool, IntrinsicCall(super::compiler::Intrinsic),
             $($($binary,)+)+ $($call,)+ $($unary,)+
         }
+        #[cfg(feature = "source")]
         pub(super) static BINARY: &[(&str, ExprOp, usize)] = &[$($(($token, ExprOp::$binary, $power),)+)+];
         impl ExprOp {
             pub(super) fn portable_name(&self) -> Option<&'static str> {
@@ -136,6 +139,7 @@ instructions!(
     },
     (Field(path), [object]) => project(object, path),
     (Channel(channel), [value]) => channel.project(value).unwrap_or(Null),
+    #[cfg(feature = "source")]
     (Index, [object, key]) => index(object, key).unwrap_or(Null),
     (Coerce(kind), [value]) => coerce(*kind, value),
     (PropertyCoerce(conversion), [value]) => conversion.convert(value).unwrap_or(Null),
@@ -219,6 +223,7 @@ impl ExprOp {
             (Neg | Abs | Floor | Ceil | Round | Min | Max | Clamp, _) => numeric_kind(operands),
             (Lerp, _) => numeric_kind(operands).map(|_| F64),
             (Channel(_), _) => Some(F64),
+            #[cfg(feature = "source")]
             (Index, [vector, _]) if vector_width(*vector).is_some() => Some(F64),
             (Field(field), [vector])
                 if vector_width(*vector).is_some() && VectorChannel::from_name(field).is_some() =>
@@ -297,6 +302,7 @@ fn project(mut value: &UiValue, path: &str) -> UiValue {
     value.clone()
 }
 
+#[cfg(feature = "source")]
 fn index(value: &UiValue, key: &UiValue) -> Option<UiValue> {
     if super::value_kind(value) == ValueKind::Length {
         return None;

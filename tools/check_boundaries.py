@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -22,6 +23,40 @@ from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# Match Cargo's terminal transport diagnostics, including causes from curl and Git.
+CARGO_NETWORK_ERROR = re.compile(
+    r"^[ \t]*(?:(?:fatal: unable to access '[^'\n]*'|error):[ \t]*)?(?:\[\d+\][ \t]*)?"
+    r"(?:"
+    r"(?:could not|couldn't) resolve (?:host(?: ?name)?|proxy)\b|"
+    r"(?:could not|couldn't|failed to) connect\b|failed to lookup address information\b|"
+    r"network is unreachable\b|connection (?:timed out|reset|refused)\b|"
+    r"timeout was reached\b|operation timed out\b|ssl connect error\b|"
+    r"(?:failed to get successful HTTP response from [^\n]*|failed to receive HTTP 200 response:)"
+    r"[ \t]*got (?:408|429|500|502|503|504)\b"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+class CargoQueries:
+    def __init__(self) -> None:
+        self.offline = os.environ.get("CARGO_NET_OFFLINE", "").lower() == "true"
+
+    def output(self, subcommand: str, *arguments: str) -> str:
+        command = ["cargo", subcommand, "--color", "never", *arguments]
+        if self.offline:
+            command.insert(2, "--offline")
+        result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+        if result.returncode and not self.offline and CARGO_NETWORK_ERROR.search(result.stderr):
+            self.offline = True
+            print("Cargo network request failed. Retrying boundary queries offline.", file=sys.stderr)
+            return self.output(subcommand, *arguments)
+        result.check_returncode()
+        return result.stdout
+
 
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-syntax": set(),
@@ -392,7 +427,7 @@ def check_patches(path: Path, manifest: dict, errors: list[str]) -> None:
         errors.append(f"{path.as_posix()}: {name} is forbidden in [patch.crates-io]")
 
 
-def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[str]) -> None:
+def check_workspace(cargo: CargoQueries, manifest: str, allowed: dict[str, set[str]], errors: list[str]) -> None:
     root_path = ROOT / manifest
     root = read_manifest(root_path)
     workspace = root["workspace"]
@@ -408,9 +443,9 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
 
     # Metadata declarations include inactive dependencies and use the actual package name.
     # All features expose additional optional packages whose own declarations must be checked.
-    meta = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--locked", "--all-features", "--format-version", "1", "--manifest-path", manifest,
-    ], cwd=ROOT, text=True))
+    meta = json.loads(cargo.output(
+        "metadata", "--locked", "--all-features", "--format-version", "1", "--manifest-path", manifest,
+    ))
     members = set(meta["workspace_members"])
     packages = {pkg["name"]: pkg for pkg in meta["packages"] if pkg["id"] in members}
     for pkg in meta["packages"]:
@@ -500,16 +535,16 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
         status = "OK" if len(errors) == error_count else "FAILED"
         print(f"  {name:16s}  [{status}]")
 
-    check_dependency_closures(manifest, set(packages), errors)
+    check_dependency_closures(cargo, manifest, set(packages), errors)
 
 
 def first_dependency_chain(
-    manifest: str, root: str, target: str, forbidden: set[str], families: set[str],
+    cargo: CargoQueries, manifest: str, root: str, target: str, forbidden: set[str], families: set[str],
 ) -> str | None:
-    output = subprocess.check_output([
-        "cargo", "tree", "--locked", "--manifest-path", manifest, "--package", root,
-        "--edges", "normal,build", "--target", target, "--color", "never", "--prefix", "depth", "--format", " {p}",
-    ], cwd=ROOT, text=True)
+    output = cargo.output(
+        "tree", "--locked", "--manifest-path", manifest, "--package", root,
+        "--edges", "normal,build", "--target", target, "--prefix", "depth", "--format", " {p}",
+    )
     chain: list[str] = []
     for line in output.splitlines():
         depth, name, _ = line.split(maxsplit=2)
@@ -520,7 +555,7 @@ def first_dependency_chain(
     return None
 
 
-def check_dependency_closures(manifest: str, packages: set[str], errors: list[str]) -> None:
+def check_dependency_closures(cargo: CargoQueries, manifest: str, packages: set[str], errors: list[str]) -> None:
     for label, roots, forbidden, families in (
         ("minimal embedding", MINIMAL_ROOTS, MINIMAL_FORBIDDEN, MINIMAL_FORBIDDEN_FAMILIES),
         ("datetime civil-only", {"fret-datetime"}, {"jiff-tzdb", "jiff-static", "jiff-tzdb-platform"}, set()),
@@ -532,11 +567,11 @@ def check_dependency_closures(manifest: str, packages: set[str], errors: list[st
             # The all-target tree is a fast precheck, since it can combine edges
             # from incompatible platforms. Concrete trees keep Cargo's host/target
             # distinction for build dependencies and proc macros.
-            if first_dependency_chain(manifest, root, "all", forbidden, families) is None:
+            if first_dependency_chain(cargo, manifest, root, "all", forbidden, families) is None:
                 continue
             targets = subprocess.check_output(["rustc", "--print", "target-list"], cwd=ROOT, text=True)
             for target in dict.fromkeys((*CI_TARGETS, *targets.split())):
-                chain = first_dependency_chain(manifest, root, target, forbidden, families)
+                chain = first_dependency_chain(cargo, manifest, root, target, forbidden, families)
                 if chain:
                     errors.append(f"{manifest}: forbidden {label} dependency chain for {target}: {chain}")
                     break
@@ -595,14 +630,16 @@ def check_host_sources(sources: dict[Path, str], errors: list[str]) -> None:
                 errors.append(f"fret-host/{relative}:{line}: {token}: {violation}")
 
 
-def check_cpu_resolution(label: str, manifest: str, root: str, lock_flags: list[str], errors: list[str]) -> None:
+def check_cpu_resolution(
+    cargo: CargoQueries, label: str, manifest: str, root: str, lock_flags: list[str], errors: list[str],
+) -> None:
     for target in CI_TARGETS:
         try:
-            meta = json.loads(subprocess.check_output([
-                "cargo", "metadata", *lock_flags, "--format-version", "1",
+            meta = json.loads(cargo.output(
+                "metadata", *lock_flags, "--format-version", "1",
                 "--no-default-features", "--features", "backend-cpu",
                 "--filter-platform", target, "--manifest-path", manifest,
-            ], cwd=ROOT, text=True))
+            ))
             chain = resolved_dependency_chain(meta, root, {"fret-wgpu"}, {"wgpu", "naga"})
             if chain:
                 errors.append(f"{label}: forbidden CPU-only dependency for {target}: {chain}")
@@ -610,11 +647,11 @@ def check_cpu_resolution(label: str, manifest: str, root: str, lock_flags: list[
             errors.append(f"{label}: could not check CPU-only dependency closure for {target}: {error}")
 
 
-def check_cpu_host(errors: list[str]) -> None:
+def check_cpu_host(cargo: CargoQueries, errors: list[str]) -> None:
     driver = "crates/fret-driver/Cargo.toml"
-    check_cpu_resolution(driver, driver, "fret-driver", ["--locked"], errors)
+    check_cpu_resolution(cargo, driver, driver, "fret-driver", ["--locked"], errors)
     host = "crates/fret-host/Cargo.toml"
-    check_cpu_resolution(host, host, "fret-host", ["--locked"], errors)
+    check_cpu_resolution(cargo, host, host, "fret-host", ["--locked"], errors)
 
     starter = "examples/settings-starter/Cargo.toml"
     source = ROOT / starter
@@ -631,7 +668,7 @@ def check_cpu_host(errors: list[str]) -> None:
             ), encoding="utf-8")
             shutil.copyfile(source.with_name("Cargo.lock"), scratch / "Cargo.lock")
             shutil.copytree(source.parent / "src", scratch / "src")
-            check_cpu_resolution(starter, str(manifest), "fret-settings-starter", [], errors)
+            check_cpu_resolution(cargo, starter, str(manifest), "fret-settings-starter", [], errors)
     except OSError as error:
         errors.append(f"{starter}: could not prepare CPU-only dependency check: {error}")
 
@@ -680,6 +717,7 @@ def self_test() -> int:
 
 
 def main() -> int:
+    cargo = CargoQueries()
     errors: list[str] = []
     print("Fret Layering & Boundary Report:")
     for manifest, allowed in (
@@ -688,11 +726,11 @@ def main() -> int:
         ("fuzz/Cargo.toml", {"fret-fuzz": {"fret-core", "fret-data", "fret-test"}}),
     ):
         try:
-            check_workspace(manifest, allowed, errors)
+            check_workspace(cargo, manifest, allowed, errors)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             errors.append(f"{manifest}: could not check workspace dependencies: {error}")
 
-    check_cpu_host(errors)
+    check_cpu_host(cargo, errors)
     host = ROOT / "crates" / "fret-host" / "src"
     check_host_sources({path: path.read_text(encoding="utf-8") for path in host.rglob("*.rs")}, errors)
 

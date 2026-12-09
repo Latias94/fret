@@ -179,11 +179,6 @@ impl Hud {
             .find(|&id| self.tree.key(id) == Some(key))
     }
 
-    #[cfg(test)]
-    pub fn cutin_active(&self) -> bool {
-        self.cutin_time.is_some()
-    }
-
     pub fn accessibility_action(
         &mut self,
         bridge: &fret_a11y::Accessibility,

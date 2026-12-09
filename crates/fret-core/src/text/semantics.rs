@@ -12,14 +12,23 @@ use crate::{NodeId, UiTree};
 /// A directional span of a laid-out line in logical text order.
 #[derive(Debug)]
 pub struct SemanticTextRun {
+    /// Half-open source byte range in logical reading order.
     pub bytes: Range<usize>,
+    /// Zero-based index of the laid-out line.
     pub line: usize,
+    /// Run rectangle in logical pixels relative to the node's layout box.
     pub bounds: Rect,
+    /// Resolved reading direction of this run.
     pub direction: TextDirection,
+    /// UTF-8 byte lengths in reading order, usually one entry per shaped cluster.
     pub lengths: Vec<u8>,
+    /// Indices into `lengths` at which Unicode words start.
     pub word_starts: Vec<u8>,
+    /// Logical-pixel offsets from the run's leading edge, corresponding to `lengths`.
     pub positions: Vec<f32>,
+    /// Logical-pixel widths corresponding to `lengths`.
     pub widths: Vec<f32>,
+    /// Whether this run ends its line at an explicit line break.
     pub hard_break: bool,
 }
 

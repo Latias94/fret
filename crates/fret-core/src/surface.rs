@@ -7,20 +7,28 @@ use crate::layout::Edges;
 /// Chooses the logical canvas and its uniform scale inside a physical attachment.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum UiScalePolicy {
+    /// Uses the host's DPI scale, then applies the requested zoom.
     #[default]
     NativeDpi,
     /// Fill the attachment. `match_height` interpolates between the width and height
     /// scale ratios in log space (`0` matches width, `1` matches height).
     MatchReference {
+        /// Reference design width and height in logical pixels.
         reference: [f32; 2],
+        /// Balance between the width and height scale ratios, clamped to `[0, 1]`.
         match_height: f32,
     },
     /// Present a fixed logical extent, centered with letterboxing when needed.
-    ContainAspect { reference: [f32; 2] },
+    ContainAspect {
+        /// Logical canvas width and height before zoom and mapping.
+        reference: [f32; 2],
+    },
 }
 
+/// Pixel quantization applied after a surface's scale and zoom are resolved.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UiScaleSnap {
+    /// Allows fractional physical pixels per logical pixel.
     #[default]
     Continuous,
     /// Quantize to whole physical pixels per logical pixel when the scale is at least one.

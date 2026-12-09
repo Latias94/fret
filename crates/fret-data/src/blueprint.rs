@@ -4,7 +4,8 @@ mod diagnostics;
 mod source;
 #[cfg(feature = "source")]
 pub use crate::lowering::{
-    parse_blueprint, parse_blueprint_document, parse_blueprint_with_file_id,
+    StoryIdError, parse_blueprint, parse_blueprint_document, parse_blueprint_with_file_id,
+    parse_story_id,
 };
 
 pub use diagnostics::{BlueprintError, Diagnostic};
@@ -14,8 +15,11 @@ pub use source::{SourceSnapshot, SourceStore};
 #[cfg(not(feature = "source"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseLimits {
+    /// Maximum size of a source file in bytes.
     pub max_bytes: u32,
+    /// Maximum source nesting depth.
     pub max_depth: usize,
+    /// Maximum diagnostics collected in a source parse.
     pub max_errors: usize,
 }
 
@@ -79,17 +83,38 @@ pub(crate) struct SourceSpanWire {
 }
 
 data_records! {
+    /// One property or positional argument in the lowered blueprint.
     [Clone, PartialEq, Serialize, Deserialize] pub struct BlueprintEntry {
-        pub name: Option<SmolStr>, pub value: PropExpr, pub annotation: Option<SmolStr>,
+        /// Property name, or `None` for a positional argument.
+        pub name: Option<SmolStr>,
+        /// Lowered value or binding of the entry.
+        pub value: PropExpr,
+        /// Lowered annotation attached to the entry, when present.
+        pub annotation: Option<SmolStr>,
+        /// Location of the entry in its source module.
         #[serde(with = "SourceSpanWire")] pub span: SourceSpan,
     }
+    /// A source declaration or element in the lowered blueprint tree.
     [Clone, Serialize, Deserialize] pub struct BlueprintNode {
-        pub tag: SmolStr, pub entries: Arc<[BlueprintEntry]>, pub children: Vec<BlueprintNode>,
+        /// Lowered node tag or declaration kind.
+        pub tag: SmolStr,
+        /// Properties and positional arguments in source order.
+        pub entries: Arc<[BlueprintEntry]>,
+        /// Child nodes in source order.
+        pub children: Vec<BlueprintNode>,
+        /// Location of the node in its source module.
         #[serde(with = "SourceSpanWire")] pub span: SourceSpan,
-        pub exported: bool, pub has_block: bool,
+        /// Whether the declaration is exported by its module.
+        pub exported: bool,
+        /// Whether the source supplied a block, including an empty block.
+        pub has_block: bool,
     }
+    /// Lowered declarations and their source provenance before mounting.
     [Clone, PartialEq, Default] pub struct UiBlueprint {
-        pub declarations: Vec<BlueprintNode>, pub dependencies: Vec<AssetDependency>,
+        /// Root declarations of the loaded module graph.
+        pub declarations: Vec<BlueprintNode>,
+        /// Resolved source dependencies in blueprint file order.
+        pub dependencies: Vec<AssetDependency>,
         /// Exact asset snapshots indexed by the file IDs of this load's source projections.
         pub source_snapshots: Vec<Arc<SourceSnapshot>>,
         /// Package boundaries used when resolving assets in this source.
@@ -102,8 +127,12 @@ data_records! {
         #[cfg(feature = "source")]
         pub(crate) load_config: crate::asset::LoadProvenance,
     }
+    /// A declared capability or dependency with its source provenance.
     [Clone, PartialEq, Eq] pub struct ManifestEntry {
-        pub name: SmolStr, pub span: SourceSpan,
+        /// Canonical name of the dependency or exposed symbol.
+        pub name: SmolStr,
+        /// Source location that introduced the name.
+        pub span: SourceSpan,
         /// A component access to `name`, the canonical base path.
         pub channel: Option<VectorChannel>,
         /// A declaration owned by a template instance.
@@ -111,14 +140,33 @@ data_records! {
         /// The declaring `state` node for an instance-local access, even when forwarded through a parameter or slot.
         pub local_declaration: Option<SourceSpan>,
     }
+    /// Static summary of a blueprint's external interactions and entry points.
     [Clone, PartialEq, Eq, Default] pub struct BlueprintManifest {
-        pub read_paths: Vec<ManifestEntry>, pub write_paths: Vec<ManifestEntry>, pub actions: Vec<ManifestEntry>,
-        pub templates: Vec<ManifestEntry>, pub assets: Vec<ManifestEntry>,
+        /// Host paths the module may read.
+        pub read_paths: Vec<ManifestEntry>,
+        /// Host paths the module may propose edits to.
+        pub write_paths: Vec<ManifestEntry>,
+        /// Application actions the module may emit.
+        pub actions: Vec<ManifestEntry>,
+        /// Templates available to mount.
+        pub templates: Vec<ManifestEntry>,
+        /// Asset references required by the module.
+        pub assets: Vec<ManifestEntry>,
         /// Host seat roles declared by reachable templates and retained sites.
         pub input_roles: Vec<ManifestEntry>,
     }
+    /// Lowered value or binding of an authored entry.
     [Clone, PartialEq, Serialize, Deserialize] pub enum PropExpr {
-        Literal(UiValue), WriteTarget(SmolStr), Token(SmolStr), Asset(AssetRef), Expression(SmolStr),
+        /// A fixed runtime value.
+        Literal(UiValue),
+        /// A writable path supplied by the author.
+        WriteTarget(SmolStr),
+        /// A token reference resolved in the source scope.
+        Token(SmolStr),
+        /// An asset reference resolved against the source module.
+        Asset(AssetRef),
+        /// An expression to be evaluated by the binding runtime.
+        Expression(SmolStr),
     }
 }
 
@@ -152,6 +200,7 @@ impl SpanCheck for SourceSpan {
 }
 impl BlueprintEntry {
     accessors! {
+        /// Returns the spelling of a fixed string or asset reference.
         pub fn as_str(&self) -> Option<&str> = match &self.value {
             Literal(V::Str(text)) => Some(text),
             Asset(uri) => Some(uri.as_str()),
@@ -235,14 +284,23 @@ impl BlueprintNode {
         } else {
             Visibility::Public
         };
+        /// Returns the last authored entry with this property name.
         pub fn prop(&self, name: &str) -> Option<&BlueprintEntry> =
             self.entries.iter().rfind(|entry| entry.name.as_deref() == Some(name));
+        /// Returns the positional argument at the supplied zero-based index.
         pub fn arg(&self, index: usize) -> Option<&BlueprintEntry> = self.args().nth(index);
         pub(crate) fn args(&self) -> impl Iterator<Item = &BlueprintEntry> =
             self.entries.iter().filter(|entry| entry.name.is_none());
         pub(crate) fn text(&self, name: &str) -> Option<&str> = self.prop(name)?.as_str();
-        pub(crate) fn authored_id(&self) -> Option<&str> = self.text("@handle").or_else(|| (self.tag != "render-slot").then(|| self.text("id")).flatten());
-        pub(crate) fn key(&self) -> Option<&str> = self.text("@site-key").or_else(|| self.text("key").filter(|_| self.tag != "for")).or_else(|| self.authored_id());
+        pub(crate) fn authored_id(&self) -> Option<&str> = match self.tag.as_str() {
+            "render-slot" | "host_slot" => self.text("@handle"),
+            _ => self.text("@handle").or_else(|| self.text("id")),
+        };
+        pub(crate) fn key(&self) -> Option<&str> = if self.tag == "host_slot" {
+            self.host_slot_key()
+        } else {
+            self.text("@site-key").or_else(|| self.text("key").filter(|_| self.tag != "for")).or_else(|| self.authored_id())
+        };
         pub(crate) fn require_arg(&self, index: usize) -> Parsed<&BlueprintEntry> = self.arg(index)
             .ok_or_else(|| invalid(self.span, format!("missing argument {}", index + 1)));
         pub(crate) fn name(&self) -> Parsed<&str> = match self.arg(0) {
@@ -260,8 +318,39 @@ impl BlueprintNode {
             let inputs = || Some((self.prop("in")?, self.text("item")?, self.text("key")?));
             need(inputs(), self.span, "`for` requires an item, key and source")
         };
-        pub(crate) fn validate_host_slot(&self) -> Parsed<()> = self.span.ensure(
-            self.tag != "host_slot" || self.text("key").or_else(|| self.text("id")).is_some_and(|id| !id.is_empty()), "`host_slot` requires a literal key");
+    }
+
+    /// Returns the public attachment key of a `host_slot` with a non-empty string literal key.
+    pub fn host_slot_key(&self) -> Option<&str> {
+        if self.tag == "host_slot"
+            && let PropExpr::Literal(UiValue::Str(key)) = &self.prop("key")?.value
+            && !key.is_empty()
+        {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn validate_host_slot(&self) -> Parsed<()> {
+        if self.tag != "host_slot" {
+            return Ok(());
+        }
+        let binding = self.prop("bind:key");
+        binding
+            .or_else(|| self.prop("key"))
+            .map_or(self.span, |entry| entry.span)
+            .ensure(
+                binding.is_none() && self.host_slot_key().is_some(),
+                "`host_slot` requires a non-empty literal `key`",
+            )?;
+        if let Some(id) = self.prop("id").or_else(|| self.prop("bind:id")) {
+            return fail(
+                id.span,
+                "`host_slot` uses `key` for attachment identity. Remove `id`",
+            );
+        }
+        Ok(())
     }
 }
 impl UiBlueprint {
@@ -272,6 +361,7 @@ impl UiBlueprint {
     }
 
     accessors! {
+        /// Iterates over top-level declarations of the given kind.
         pub fn declarations(&self, tag: &str) -> impl Iterator<Item = &BlueprintNode> =
             self.declarations.iter().filter(move |node| node.tag == tag);
         fn source(&self, file: u32) -> Option<&AssetDependency> =
@@ -279,6 +369,7 @@ impl UiBlueprint {
         /// Returns the exact revision for a span from this loaded blueprint.
         pub fn source_snapshot(&self, file_id: u32) -> Option<&SourceSnapshot> =
             self.source_snapshots.get(file_id as usize).map(Arc::as_ref);
+        /// Returns the import namespace of the indicated source projection.
         pub fn namespace(&self, file: u32) -> &str = self.source(file).map_or("", |dep| dep.namespace.as_str());
         pub(crate) fn asset_uri(&self, span: SourceSpan, reference: &AssetRef) -> Parsed<AssetUri> = self.source(span.file_id)
             .map_or_else(|| self.package_roots.resolve(reference.as_str()), |source| self.package_roots.resolve_ref(&source.uri, reference))

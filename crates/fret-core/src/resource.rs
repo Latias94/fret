@@ -16,6 +16,7 @@ pub struct MaterialPaintLease {
 }
 
 impl MaterialPaintLease {
+    /// Issues a grant for a material while the caller holds the registration token.
     pub fn new(id: MaterialId, registration: &Arc<()>) -> Self {
         Self {
             id,
@@ -24,6 +25,7 @@ impl MaterialPaintLease {
         }
     }
 
+    /// Reports whether this material ID matches and its registration is still alive.
     pub fn permits(&self, id: MaterialId) -> bool {
         self.id == id && self.registration.strong_count() != 0
     }
@@ -40,21 +42,27 @@ impl Eq for MaterialPaintLease {}
 /// The resolution status of a declared resource, independent of its fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceStatus {
+    /// Resource started resolving and has produced no usable handle yet.
     Loading,
+    /// Resource resolved to a usable handle.
     Ready,
+    /// Resource failed to resolve or returned an invalid handle.
     Error,
 }
 
 /// The caller's current result for a texture resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureResolution {
+    /// Resolution is pending. Painting can use the configured fallback.
     Loading,
     /// A texture handle already registered by the caller. Zero is an error.
     Ready(TextureId),
+    /// The resolver could not supply a texture. Painting can use the configured fallback.
     Error,
 }
 
 impl TextureResolution {
+    /// Returns the status, treating a zero handle as an error.
     pub const fn status(self) -> ResourceStatus {
         match self {
             Self::Loading => ResourceStatus::Loading,
@@ -69,11 +77,14 @@ impl TextureResolution {
 pub struct TextureResource {
     /// `None` leaves the primitive's ordinary texture binding in control.
     pub resolution: Option<TextureResolution>,
+    /// Texture tried when the primary handle is missing or unusable.
     pub fallback_texture: Option<TextureId>,
+    /// Color used when the primary and fallback texture handles are unavailable.
     pub fallback_color: Option<Color>,
 }
 
 impl TextureResource {
+    /// Returns the reported status of an explicit resolution.
     pub fn status(&self) -> Option<ResourceStatus> {
         self.resolution.map(TextureResolution::status)
     }
@@ -269,10 +280,12 @@ impl UiTree {
         Ok(self.set_texture_resource(id, resource)? || changed)
     }
 
+    /// Borrows the resource resolution and fallback registered on a node.
     pub fn texture_resource(&self, id: NodeId) -> Option<&TextureResource> {
         self.texture_resources.get(id)
     }
 
+    /// Returns the node's explicit resource status when one has been supplied.
     pub fn resource_status(&self, id: NodeId) -> Option<ResourceStatus> {
         self.texture_resource(id)?.status()
     }

@@ -2,7 +2,9 @@
 //!
 //! Repaint logical damage into caller-owned straight-alpha sRGB pixels. The
 //! renderer replays each damaged area from its clear color in linear light.
+
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod blur;
 mod geometry;
@@ -17,7 +19,6 @@ use std::fmt;
 
 use fret_render::{
     Color, ColorTransfer, DamageRegion, DrawList, FontResolver, MaterialId, Rect, TextureId,
-    damage::MAX_RECTS,
     glyph::{DEFAULT_GLYPH_DISPLAY_TRANSFER, GammaParams},
 };
 use rustc_hash::FxHashMap;
@@ -29,72 +30,104 @@ use geometry::PixelRect;
 use raster::{Band, Frame, Scratch};
 use scene::{Scene, Setup, backdrop_halo};
 
+/// Channel order of a straight-alpha, sRGB software target.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CpuPixelFormat {
+    /// Red, green, blue, and alpha bytes in that order.
     #[default]
     Rgba8Srgb,
+    /// Blue, green, red, and alpha bytes in that order.
     Bgra8Srgb,
 }
 
 /// The writable image, with straight alpha and any row padding owned by the caller.
 #[derive(Debug)]
 pub struct CpuTarget<'a> {
+    /// Writable pixel bytes in top-to-bottom row order.
     pub pixels: &'a mut [u8],
+    /// Width in physical pixels.
     pub width: u32,
+    /// Height in physical pixels.
     pub height: u32,
     /// Distance in bytes between the starts of consecutive rows.
     pub stride: usize,
+    /// Channel order of each four-byte pixel.
     pub format: CpuPixelFormat,
     /// Physical pixels per draw-list coordinate unit. Must be finite and positive.
     pub scale_factor: f32,
 }
 
+/// How the software renderer handles backdrop blur commands.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
 pub enum BackdropPolicy {
     /// Filters earlier draws in paint order with a separable box kernel in linear light.
     #[default]
     Blur,
     /// Composites a tint over the blur's clipped footprint and honors its opacity.
-    TintedFallback { tint: Color },
+    TintedFallback {
+        /// Straight linear tint color.
+        tint: Color,
+    },
 }
 
 /// CPU implementation of a material's per-pixel color. Samples may run on native worker
 /// threads and can be repeated for the same pixel when reconstructing a backdrop.
 pub trait CpuMaterialHook: Send + Sync {
+    /// Reports whether the hook can shade draws for this material ID.
     fn supports(&self, material: MaterialId) -> bool;
+
+    /// Returns a straight linear RGBA color for a covered pixel.
     fn sample(&self, sample: CpuMaterialSample<'_>) -> Color;
 }
 
+/// Per-pixel context passed to [`CpuMaterialHook::sample`].
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct CpuMaterialSample<'a> {
+    /// Material selected by the draw command.
     pub material: MaterialId,
+    /// Draw bounds in the command's local logical coordinate space.
     pub bounds: Rect,
     /// Sample center in the command's local logical coordinate space.
     pub point: [f32; 2],
+    /// Material bytes borrowed from the draw list.
     pub payload: &'a [u8],
+    /// Vertex count carried by the original draw command.
     pub vertex_count: u32,
 }
 
 /// Counts for one render call. An empty region produces zero counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CpuFrameStats {
     /// Unique destination pixels written. Backdrop reads and scratch writes are excluded.
     pub pixels_touched: usize,
     /// Draws intersecting the replay region, counted once even with multiple damage tiles.
     pub commands_drawn: usize,
+    /// Render slots skipped during software replay.
     pub unsupported_slots: usize,
+    /// Material draws skipped because the software backend could not shade them.
     pub unsupported_materials: usize,
+    /// Transform scopes skipped because they could not be replayed as 2D affine transforms.
     pub unsupported_transforms: usize,
+    /// Commands skipped because the software backend could not replay them.
     pub unsupported_commands: usize,
+    /// Texture draws skipped because their IDs had no registered pixels.
     pub missing_textures: usize,
+    /// Glyphs skipped because their masks could not be resolved.
     pub missing_glyphs: usize,
 }
 
+/// Failures validating a software target, texture, or draw list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CpuRenderError {
+    /// The target dimensions, scale, stride, or pixel buffer are invalid.
     InvalidTarget,
+    /// The texture dimensions or byte length are invalid.
     InvalidTexture,
+    /// Draw scopes are unbalanced or frame-local references are invalid.
     InvalidDrawList,
 }
 
@@ -162,6 +195,7 @@ impl Default for CpuUiRenderer {
 }
 
 impl CpuUiRenderer {
+    /// Creates a renderer with a transparent clear color and the default glyph cache.
     pub fn new() -> Self {
         Self::default()
     }
@@ -172,6 +206,7 @@ impl CpuUiRenderer {
         self.threads = threads.max(1);
     }
 
+    /// Selects a backdrop policy for future renders. Invalidate affected buffers after a change.
     pub fn set_backdrop_policy(&mut self, policy: BackdropPolicy) {
         self.backdrop = policy;
     }
@@ -188,6 +223,7 @@ impl CpuUiRenderer {
         }
     }
 
+    /// Installs a software material hook, or clears it with `None`.
     pub fn set_material_hook(&mut self, hook: Option<Box<dyn CpuMaterialHook>>) {
         self.material = hook;
     }
@@ -197,10 +233,12 @@ impl CpuUiRenderer {
         &mut self.glyphs
     }
 
+    /// Registers pixels for an ID and returns the previous texture, if any.
     pub fn register_texture(&mut self, id: TextureId, texture: CpuTexture) -> Option<CpuTexture> {
         self.textures.insert(id, texture)
     }
 
+    /// Removes and returns the texture registered for an ID, if present.
     pub fn unregister_texture(&mut self, id: TextureId) -> Option<CpuTexture> {
         self.textures.remove(&id)
     }
@@ -210,6 +248,10 @@ impl CpuUiRenderer {
     ///
     /// Only the outward-rounded union of damage is written. The caller retains the rest
     /// of the image and tracks buffer age when rotating through multiple targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CpuRenderError`] if the target or the draw list fails validation.
     pub fn render(
         &mut self,
         list: &DrawList,
@@ -219,7 +261,7 @@ impl CpuUiRenderer {
     ) -> Result<CpuFrameStats, CpuRenderError> {
         let extent = validate_target(&target)?;
         let scale = target.scale_factor;
-        let mut dirty = [PixelRect::default(); MAX_RECTS];
+        let mut dirty = [PixelRect::default(); DamageRegion::MAX_RECTS];
         let count = if damage.is_full() {
             dirty[0] = extent;
             usize::from(!extent.is_empty())

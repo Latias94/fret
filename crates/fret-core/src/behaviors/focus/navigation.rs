@@ -16,7 +16,9 @@ bitflags! {
     /// Axes on which automatic spatial navigation is contained by a node.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct NavTrap: u8 {
+        /// Contains leftward and rightward navigation within the scope.
         const HORIZONTAL = 1 << 0;
+        /// Contains upward and downward navigation within the scope.
         const VERTICAL = 1 << 1;
     }
 }
@@ -57,13 +59,18 @@ impl NavNeighbors {
 /// One outward directional step owned by the current seat, focus and opening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NavContinuation {
+    /// Generation of the owning overlay opening, when focus is inside one.
     pub opening_generation: Option<u64>,
+    /// Seat focus revision when the step was deferred.
     pub focus_revision: u64,
+    /// Generation-stamped focus target that initiated the step.
     pub occupant: OccupantId,
+    /// Direction to resume after layout.
     pub direction: NavDirection,
     boundary: OccupantId,
 }
 
+/// Geometry scoring for automatic directional focus navigation.
 #[derive(Debug)]
 pub struct SpatialNav;
 
@@ -559,6 +566,7 @@ impl UiTree {
         self.resume_nav_continuation(surface, seat)
     }
 
+    /// Returns a deferred directional step if its focus and scope are still current.
     pub fn nav_continuation(&self, surface: NodeId, seat: SeatId) -> Option<NavContinuation> {
         let pending = *self.focus.continuations.get(&(surface, seat))?;
         (self.stamp_nav_continuation(surface, seat, pending.boundary.node, pending.direction)
@@ -566,6 +574,7 @@ impl UiTree {
         .then_some(pending)
     }
 
+    /// Drops a pending step for this surface and seat. Returns whether one was queued.
     pub fn cancel_nav_continuation(&mut self, surface: NodeId, seat: SeatId) -> bool {
         self.focus.continuations.remove(&(surface, seat)).is_some()
     }

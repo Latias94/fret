@@ -5,13 +5,21 @@ use smol_str::SmolStr;
 use super::{SourceSnapshot, SourceSpan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// A source-located compiler or validation diagnostic.
 pub struct Diagnostic {
+    /// Byte range and blueprint file identifier.
     pub span: SourceSpan,
+    /// Physical source URI, when available.
     pub uri: Option<SmolStr>,
+    /// Line reported in the source file.
     pub line: usize,
+    /// Column reported in the source line.
     pub column: usize,
+    /// Excerpt associated with the diagnostic.
     pub snippet: SmolStr,
+    /// Human-readable description of the issue.
     pub message: String,
+    /// Suggested replacement or remediation, when available.
     pub suggestion: Option<SmolStr>,
     source: Arc<SourceSnapshot>,
 }
@@ -74,14 +82,19 @@ impl fmt::Display for Diagnostic {
 }
 
 #[derive(Debug)]
+/// A blueprint parse, link, validation, or mount failure.
 pub struct BlueprintError {
+    /// Primary source location of the error.
     pub span: SourceSpan,
+    /// Human-readable error summary.
     pub message: String,
+    /// Additional source-located diagnostics.
     pub diagnostics: Vec<Diagnostic>,
     pub(crate) control: Option<Box<crate::schema::ControlAttachError>>,
 }
 
 impl BlueprintError {
+    /// Creates an error with a primary location and message.
     pub fn new(span: SourceSpan, message: impl Into<String>) -> Self {
         Self {
             span,
@@ -91,6 +104,7 @@ impl BlueprintError {
         }
     }
 
+    /// Returns the structured controller attachment error, when present.
     pub fn control_attachment(&self) -> Option<crate::schema::ControlAttachError> {
         self.control.as_deref().copied()
     }

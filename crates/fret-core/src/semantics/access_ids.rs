@@ -27,6 +27,7 @@ impl UiTree {
         self.occupants.semantics_id(node)
     }
 
+    /// Resolves a current semantic identity to its retained node, if still available.
     pub fn node_for_semantics_id(&self, raw: u64) -> Option<NodeId> {
         if raw >> 63 != 0 {
             return None;

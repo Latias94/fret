@@ -1,5 +1,7 @@
 use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 
+use crate::color::hex;
+
 #[derive(Clone, Copy)]
 pub(super) struct Oklch {
     pub(super) lightness: f64,
@@ -84,14 +86,6 @@ fn srgb8(color: Color) -> [u8; 4] {
         })
     });
     [r, g, b, byte(a)]
-}
-
-pub(super) fn hex([r, g, b, a]: [u8; 4]) -> String {
-    if a == 255 {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-    }
 }
 
 pub(super) enum CssColor<'a> {

@@ -8,13 +8,18 @@ use super::Animation;
 /// A cue or action emitted when the playhead crosses a normalized keyframe offset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimationMarker {
+    /// Normalized offset in `0..=1` at which the marker is delivered.
     pub offset: f32,
+    /// Output queued when playback reaches this offset.
     pub event: MarkerEvent,
 }
 
+/// Host-facing output associated with an animation marker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MarkerEvent {
+    /// Queues a cue such as a sound or haptic effect.
     Cue(CueSpec),
+    /// Queues an action with the animation's node and input origin.
     Emit(ActionId),
 }
 

@@ -48,7 +48,9 @@ impl InspectorPackage {
     }
 }
 
+/// Failure to build, mount, or update the workbench inspector.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum InspectorError {
     #[error(transparent)]
     Blueprint(#[from] BlueprintError),

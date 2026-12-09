@@ -128,10 +128,13 @@ pub fn inspect_text_runs(
 /// The glyph slice and paint geometry of one text command in a full surface frame.
 #[derive(Debug)]
 pub struct TextGlyphRun<'a> {
+    /// Positioned glyphs in the frame's paint order.
     pub glyphs: &'a [PositionedGlyph],
     /// Paint scales in glyph order when the frame uses per-glyph modulation.
     pub modulations: Option<&'a [GlyphModulation]>,
+    /// Command translation in logical pixels before the active transform.
     pub offset: [f32; 2],
+    /// Stroke thickness in logical pixels, or zero for fill-only glyphs.
     pub stroke_width: f32,
     world: TransformSpace,
     effective_clip: Rect,
