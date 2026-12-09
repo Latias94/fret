@@ -378,7 +378,15 @@ const TOKENS: [&str; 36] = [
 ];
 const EXTRA_TOKENS: &[&str] = &[
     "accent.brand",
+    "accent.selection",
+    "accent.selection-active",
+    "accent.selection-hover",
+    "accent.selection-subtle",
     "alert.ink",
+    "axis.w.fill",
+    "axis.x.fill",
+    "axis.y.fill",
+    "axis.z.fill",
     "border.disabled",
     "control.disabled-fill-mix",
     "control.height",
@@ -415,18 +423,22 @@ const EXTRA_TOKENS: &[&str] = &[
     "shadow.solid",
     "space.hairline",
     "overlay.blur",
+    "status.danger-border",
     "status.danger-ink",
     "status.danger-on-solid",
     "status.danger-solid",
     "status.danger-tint",
+    "status.info-border",
     "status.info-tint",
     "status.info-ink",
     "status.info-on-solid",
     "status.info-solid",
+    "status.success-border",
     "status.success-tint",
     "status.success-ink",
     "status.success-on-solid",
     "status.success-solid",
+    "status.warning-border",
     "status.warning-tint",
     "status.warning-ink",
     "status.warning-on-solid",
@@ -434,7 +446,9 @@ const EXTRA_TOKENS: &[&str] = &[
     "surface.clip",
     "surface.hover",
     "surface.pressed",
+    "surface.selected-secondary",
     "text.caret",
+    "text.on-selection",
     "text.placeholder",
     "text.selection",
 ];
@@ -2289,6 +2303,49 @@ fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
                         &on_solid,
                         paint(&solid),
                         &solid,
+                        if high_contrast { 7.0 } else { 4.5 },
+                    );
+                }
+                for selection in [
+                    "$accent.selection",
+                    "$accent.selection-hover",
+                    "$accent.selection-active",
+                ] {
+                    check(
+                        "$text.on-selection",
+                        paint(selection),
+                        selection,
+                        if high_contrast { 7.0 } else { 4.5 },
+                    );
+                }
+                check(
+                    "$accent.selection",
+                    paint("$surface.raised"),
+                    "$surface.raised",
+                    3.0,
+                );
+                check(
+                    "$text.primary",
+                    paint("$accent.selection-subtle"),
+                    "$accent.selection-subtle",
+                    if high_contrast { 7.0 } else { 4.5 },
+                );
+            }
+            if registry == "studio" {
+                check(
+                    "$text.primary",
+                    paint("$surface.selected-secondary"),
+                    "$surface.selected-secondary",
+                    if high_contrast { 7.0 } else { 4.5 },
+                );
+                let input = paint("$surface.input");
+                for axis in ["x", "y", "z", "w"] {
+                    let token = format!("$axis.{axis}.fill");
+                    let blended = composite_over(paint(&token), input);
+                    check(
+                        "$text.primary",
+                        blended,
+                        &format!("{token} on $surface.input"),
                         if high_contrast { 7.0 } else { 4.5 },
                     );
                 }

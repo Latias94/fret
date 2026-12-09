@@ -23,6 +23,11 @@
     export accent.active: Color = #CCCCCC
     export accent.subtle: Color = #2C2C2C
     export accent.brand: Color = $(accent.primary)
+    export accent.selection: Color = #2563EB
+    export accent.selection-hover: Color = #2F6FEB
+    export accent.selection-active: Color = #1D4ED8
+    export accent.selection-subtle: Color = #1C2A40
+    export text.on-selection: Color = #FFFFFF
     // The mid-gray source keeps both decorative borders soft over the dark surface ladder.
     export border.subtle: Color = #A3A3A30E
     export border.default: Color = #A3A3A316
@@ -33,21 +38,25 @@
     export status.info-tint: Color = #1B293B
     export status.info-solid: Color = #8BBDFF
     export status.info-on-solid: Color = #0B1728
+    export status.info-border: Color = #8BBDFF44
     export status.success: Color = #74DBA3
     export status.success-ink: Color = $(status.success)
     export status.success-tint: Color = #1B3027
     export status.success-solid: Color = #64C891
     export status.success-on-solid: Color = #102017
+    export status.success-border: Color = #74DBA344
     export status.warning: Color = #F6CB70
     export status.warning-ink: Color = $(status.warning)
     export status.warning-tint: Color = #382C18
     export status.warning-solid: Color = #E5B854
     export status.warning-on-solid: Color = #201707
+    export status.warning-border: Color = #F6CB7044
     export status.danger: Color = #FF9393
     export status.danger-ink: Color = $(status.danger)
     export status.danger-tint: Color = #3A2425
     export status.danger-solid: Color = #F87171
     export status.danger-on-solid: Color = #260C0C
+    export status.danger-border: Color = #FF93934D
     // The full-coverage inner highlight stays within #2F2F2F on dark control fills.
     export rim.highlight: Color = #6060600A
     export shadow.overlay: Color = #00000080
