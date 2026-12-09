@@ -1,110 +1,111 @@
-# App, Studio and Game HUD recipes
+# Route Ω `@fret(1)` App, Studio, and Game HUD Recipes
 
-## App settings card
+All recipes below conform to the frozen Route Ω `@fret(1)` specification (`docs/fret-language-spec.md`) and pair with a `fret.toml` manifest.
 
-Save as `settings.fret` and mount `SettingsScreen`. A palette supplies semantic tokens and the caller can pass a `Size`. The toggle stays local until Save emits `settings.save` with its named fields. Register that action ID when embedding the screen.
+## 1. App Settings Card
 
 ```fret
 @fret(1)
-export theme evening {
-    @tokens {
-        export surface.card: Color = #252b36
-        export text.primary: Color = #f1f4fb
+
+export tokens SettingsTokens as st {
+    surface: {
+        card: Color = #252b36
+        action: Color = #304f87
+        action_hover: Color = #3a5a99
+    }
+    text: {
+        primary: Color = #f1f4fb
+    }
+    space: {
+        sm: Length = 8dp
+        md: Length = 16dp
+    }
+    radius: {
+        md: Length = 8dp
+    }
+}
+
+export theme evening for SettingsTokens {
+    surface: {
+        card: #1d222c
     }
 }
 
 action save(preset: String, include_history: Bool) = "settings.save"
 
-style (.settings-action) {
-    padding: 8px
-    bg: #304f87
-    :hover {
-        bg: #3a5a99
+skin ActionButtonSkin() -> Skin<Layout, Paint> {
+    pad_x: 12dp
+    pad_y: 8dp
+    radius: $st.radius.md
+    bg: $st.surface.action
+    when .hover && !.disabled {
+        bg: $st.surface.action_hover
     }
 }
 
-export template SettingsScreen {
-    param width: Size = auto
+export component SettingsScreen(w: Size = .fill) {
     state include_history: Bool = false
 
-    col @theme(apply: evening) {
-        width: width
-        padding: 16px
-        gap: 8px
-        bg: $(surface.card)
-        base_button {
-            aria-label: "Toggle export history"
+    col(w: w, pad: $st.space.md, gap: $st.space.sm, bg: $st.surface.card, radius: $st.radius.md)
+        @theme(apply: evening) {
+        row &toggle(
+            pad_x: 12dp,
+            pad_y: 8dp,
+            radius: $st.radius.md,
+            bg: $st.surface.action,
+            a11y_label: "Toggle export history",
+        ) {
             on press => set include_history = !include_history
-            text(include_history ? "History included" : "History excluded") {
-                color: $(text.primary)
-            }
+            text(include_history ? "History included" : "History excluded", color: $st.text.primary)
         }
-        base_button {
-            class: "settings-action"
-            aria-label: "Save settings"
+
+        row &save_btn(skin: ActionButtonSkin(), a11y_label: "Save settings") {
+            export part action_surface: Skin<Paint>
             on press => emit save(preset: "Desktop", include_history: include_history)
-            text("Save") {
-                export @part(caption)
-                color: $(text.primary)
+            text("Save", color: $st.text.primary) {
+                export part caption: Skin<Paint, Typography>
             }
         }
     }
 }
 ```
 
-## Studio workbench
-
-Save as `studio.fret` and mount `TransformWorkbench` with the embedded Studio package. Give the split pane a local writer and key inspector rows by stable IDs. The generic inspector receives caller-owned formatting through a typed slot.
+## 2. Studio Workbench (`split_scope` + `Secret<String>` Safe Field)
 
 ```fret
 @fret(1)
-import { SplitPanel } from "@fret-ui/studio/components/split_panel.fret"
 
-export(package) struct InspectorEntry<T> {
+export struct AxisEntry {
     id: RowKey
     label: String
-    value: T
+    value: Number
 }
 
-type Entries<T> = List<InspectorEntry<T>>
-
-const axes: Entries<Number> = [
-    { id: "x", label: "X", value: 0.25 },
-    { id: "y", label: "Y", value: 0.5 },
+const axes: List<AxisEntry> = [
+    { id: 1u64, label: "X", value: 0.25 },
+    { id: 2u64, label: "Y", value: 0.50 },
 ]
 
 fn format_axis(value: Number) -> String {
-    let percent = value * 100
+    let percent = value * 100.0
     f"{percent:.2}%"
 }
 
-template Inspector<T> {
-    param entries: Entries<T>
-    col {
-        gap: 4px
-        for entry in (entries) key (entry.id) {
-            row {
-                gap: 12px
-                text(entry.label)
-                slot reading(entry)
-            }
-        }
-    }
-}
+export component TransformWorkbench(secret_token: Secret<String>) {
+    state lead_ratio: Ratio = 0.35
 
-export template TransformWorkbench {
-    state split: Number = 0.4
-    SplitPanel(ratio <=> split, min_first: 120, min_second: 160) {
-        root {
-            height: 240px
+    row(w: 1fr, h: 1fr) @split_scope(axis: .x, ratio <=> lead_ratio, min_lead: 180dp, max_lead: 420dp) {
+        col &scene(w: 1fr, h: 1fr, pad: 12dp, gap: 6dp) {
+            text("Scene", font_weight: 600)
+            // Secret text must carry a proven Extrinsic width and fixed height or single-line truncation.
+            text(secret_token, w: 180dp, max_lines: 1, truncate: .ellipsis)
         }
-        slot first {
-            text("Scene")
-        }
-        slot second {
-            Inspector::<Number>(entries: axes) {
-                slot reading(entry) {
-                    text(format_axis(entry.value))
+
+        col &inspector(w: 1fr, h: 1fr, pad: 12dp, gap: 4dp) {
+            for entry in axes @key(entry.id) {
+                row(w: 1fr, gap: 12dp) {
+                    text(entry.label, w: 28dp)
+                    text(format_axis(entry.value), w: 1fr)
                 }
             }
         }
@@ -112,69 +113,57 @@ export template TransformWorkbench {
 }
 ```
 
-## Game HUD
-
-Save as `charge_hud.fret` and mount `ChargeHud`. The headless hold control owns the threshold. Each successful hold pulses the retained trigger and emits one no-payload `hud.charge` action. Register that ID when embedding the HUD.
+## 3. 120 Hz Game HUD (`choreo` + `keyframes` + `rich_text`)
 
 ```fret
 @fret(1)
+
 export enum ChargeState { Charging, Ready }
+
 action charge() = "hud.charge"
+
 keyframes ready_pulse {
-    from {
-        opacity: 0.65
-    }
-    to {
-        opacity: 1
-    }
+    0% { opacity: 0.65 }
+    100% { opacity: 1.0 }
 }
 
-export template ChargeHud {
-    state charge_state: ChargeState = Charging
-    state pulse_seq: Int = 0
-    grid {
-        columns: [minmax(120px, auto), 1fr]
-        gap: 12px
-        padding: 12px
-        bg: #181d2b
-        text(match (charge_state) { Charging => "Charging", Ready => "Ready" }) {
-            color: #b0f1ec
-        }
-        hold_button {
-            hold-duration: 650ms
-            box @part(trigger) {
-                @animation(
-                    frames: ready_pulse,
-                    track: "charge",
-                    duration: 180ms,
-                    curve: "linear",
-                    restart: pulse_seq
-                )
-                aria-label: "Charge shield"
-                on press => {
-                    set charge_state = ChargeState::Ready
-                    set pulse_seq = pulse_seq + 1
-                    emit charge()
-                }
-                rich_text(
-                    rich_spans([span("Hold ", color: #fff), span("to charge", color: #b0f1ec)]),
-                )
+export component ChargeHud() {
+    state charge_state: ChargeState = .Charging
+
+    choreo pulse(charge_state) {
+        from .Charging -> .Ready {
+            &trigger {
+                play ready_pulse duration: 180ms curve: .linear phase: .enter
             }
         }
     }
+
+    grid(cols: [140dp, 1fr], gap: 12dp, pad: 12dp, bg: #181d2b) {
+        text(
+            match charge_state {
+                .Charging => "Charging"
+                .Ready => "Ready"
+            },
+            color: #b0f1ec,
+        )
+
+        frame &trigger(pad_x: 12dp, pad_y: 8dp, a11y_label: "Charge shield") {
+            export part trigger_frame: Skin<Paint, Motion>
+            on press => {
+                set charge_state = .Ready
+                emit charge()
+            }
+            rich_text(rich([span("Hold ", color: #ffffff), span("to charge", color: #b0f1ec)]))
+        }
+    }
 }
 ```
 
-For device-specific prompts, register the glyph and accessible alt for the action in the host and add `input_prompt(charge)` to the span list. For localizable text, give the Fluent message a named `inline` slot for the prompt so translations can place it in reading order.
-
-## Verify a recipe
-
-Use the file and entry named above in all three commands. For example, verify the Studio workbench with:
+## Verify a Package
 
 ```sh
-fret fmt studio.fret --check
-fret check studio.fret --builtin --entry TransformWorkbench --deny-warnings
-fret preview studio.fret --builtin --entry TransformWorkbench --check --backend cpu --size 640x320 --format json --out studio.png
+fret fmt --check
+fret check --deny-warnings
+fret build
+fret preview --entry ChargeHud --check --backend cpu --size 640x320 --format json --out hud.png
 ```
-
-Inspect the preview report and PNG. In an interactive host, exercise Save's field payload, the splitter's writer and row identity, and the HUD's threshold, repeat activation and reduced-motion behavior.

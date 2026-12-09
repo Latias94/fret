@@ -1,83 +1,94 @@
 ---
 name: fret-authoring
-description: Author, format, and validate @fret(1) modules, component skins, typed bindings, and source patches against the project's pinned descriptors.
+description: Author, format, and validate Route Omega @fret(1) modules, fret.toml manifests, typed skins, tokens/themes, layouts, and Mod overrides.
 ---
 
-# Fret authoring
+# Fret authoring (Route Ω `@fret(1)`)
 
-1. Start the module with `@fret(1)` on its own logical line. Use `fret docs <tag>` for the effective properties, ports, events, parts and projections. Resolve imports with the project's lock and asset provider. `--builtin` supplies the embedded App, Studio and icon packages.
-2. Use the [syntax quick reference and specification map](references/ebnf-quickref.md) when declaring types, events, slots, motion or bindings. Start from the [App, Studio or Game HUD recipes](references/recipes.md) for complete modules. For a Figma reference, follow the [visual comparison workflow](references/figma-mcp-workflow.md).
-3. Format the module, check it with the host's package and descriptor inputs, and preview the supported states. Read the reported coverage and inspect the pixels and semantics for the states the change affects.
+1. Start every module with `@fret(1)` on line 1 and anchor packages with exact lowercase `fret.toml` (`role = "library" | "app" | "mod"`, paired with `fret.lock`). See the frozen `docs/fret-language-spec.md` and `docs/fret-pkg-abi-spec.md` specifications in the repository.
+2. Consult the [Route Ω syntax quick reference](references/ebnf-quickref.md) for the closed 22 reserved words, 6 layout primitives, single-slot `Size` algebra, 17 parenthesized `@` directives, two-level `Secret<T>` rules, and `fret.toml` `[lints]`. Start from the [App, Studio and Game HUD recipes](references/recipes.md) for complete idiomatic modules. For a Figma reference, follow the [visual comparison workflow](references/figma-mcp-workflow.md).
+3. Format modules with `fret fmt`, validate with `fret check` (honoring `fret.toml [lints]` / `[workspace.lints]`), check Mod ABI compatibility with `fret semver-check`, and visually verify pixels and semantics with `fret preview --check`.
 
-## Compose a skin
+## Compose a Route Ω component and skin
 
 ```fret
 @fret(1)
 
-enum Tone { Quiet, Strong }
-context caption_color: Color = #ecf2fb
+export enum Tone { Quiet, Strong }
 
-action save() = "settings.save"
-
-@style-facts {
-    tone: Tone
-}
-
-style (.save) {
-    bg: #303644
-    [tone=Strong] {
-        bg: #224f91
+export tokens UiTokens as ui {
+    surface: {
+        quiet: Color = #303644
+        strong: Color = #224f91
+        strong_hover: Color = #2d62b0
+    }
+    ink: {
+        on_accent: Color = #ecf2fb
+    }
+    space: {
+        md: Length = 12dp
+    }
+    radius: {
+        md: Length = 6dp
     }
 }
 
-template SaveButton {
-    param tone: Tone = Quiet
-    event activate()
-    forward root: Props<Layout, Paint, A11y>
+action save() = "settings.save"
 
-    base_button &control {
-        @fact(tone, tone)
+export skin SaveButtonSkin(tone: Tone) -> Skin<Layout, Paint> {
+    pad_x: $ui.space.md
+    h: 36dp
+    bg: tone == .Strong ? $ui.surface.strong : $ui.surface.quiet
+    radius: $ui.radius.md
+    when .hover && !.disabled {
+        bg: $ui.surface.strong_hover
+    }
+}
+
+export component SaveButton(
+    tone: Tone = .Quiet,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps Button {
+    event activate()
+
+    row &control(
+        skin: SaveButtonSkin(tone: tone),
+        align_x: .center,
+        align_y: .center,
+        a11y_label: "Save settings",
+    ) {
         ...root
-        class: "save"
-        aria-label: "Save settings"
+        export part surface: Skin<Paint>
         on press => emit self::activate()
-        text("Save settings") {
-            export @part(caption)
-            consume caption_color as ink
-            color: ink
+
+        text("Save settings", color: $ui.ink.on_accent) {
+            export part caption: Skin<Paint, Typography>
         }
     }
 }
 
-export template Settings {
-    col {
-        provide caption_color: #fff
-        SaveButton &save_button(tone: Strong) {
-            root {
-                width: auto
-            }
+export component Settings() {
+    col(w: 1fr, pad: 16dp, gap: 12dp) {
+        SaveButton &save_button(tone: .Strong) {
             on activate => emit save()
         }
     }
 }
 ```
 
-- Use PascalCase enum cases and snake_case event keys such as `open_change`. Use kebab-case for properties, parts, slots and classes. Name a handle before the actuals. Put node directives, `export @part(...)` and `...root` on the head or before the first child. `@part(trigger)` wires a private controller attachment. `export @part(caption)` grants a public style endpoint.
-- Use named template actuals and `root { ... }` for granted fixed overrides. Give each live branch one `...root` receiver. An omitted or modifier-only call body keeps fallback content. `Card() {}` supplies an empty default slot. Style predicates refine one node, and local `style` sheets scope to their module. Use `@class(key, condition)` for conditional membership.
-- Use `value: expr` to read, `<=>` for a verified writer and `<=>?` to forward a port's supplied mode and commit policy. `value <=>? outer ?? inner ?? local_state` walks the chain to the first supplied slot. A connected null retains its writer and may display a fallback. Put handler writes in `set` or `emit write_intent(...)` and drive acceptance-dependent UI from host receipts.
-- Declare nominal `context`, `keyframes` and `theme` symbols and reference them by bare name, including qualified imports. Use `export(package)` for helpers shared within one package and `import { A, b as c } from "module.fret"` for selected symbols. Use `///` for API docs and `@deprecated(note: "Use Caption")` on declarations being retired.
-- Use `Size` for a length or `auto` and `List<TrackSize>` for grid tracks. Key collection rows by `RowKey` and carry an opaque generic value in a typed envelope. Indexing yields nullable results. Use a pure `fn` or a `PureBlock` with one tail expression for derived values. Choose absent, positional or named-field payloads and use a handler `match` for typed variants.
-- Use `rich_spans` and `span` for structured text, or `t(..., inline: { ... })` for localized inline placements. Put `@animation(restart: seq, ...)` and `@focus { request: seq }` on retained nodes for discrete settled impulses. Use a bounded `Duration` expression in `delay`, including row-index offsets.
-- Note Fret semantics that differ from CSS/HTML: `aria-hidden: true` maps to `HIDDEN` and suppresses painting (never put static `aria-hidden: true` on visible decorative chrome; enforced by `W142` and `FRT-RT-013`), `text` nodes do not inherit `color` from parents (`W139`), `selectable` and editor options belong on nodes rather than inside `style (...)` (`W145`/`W146`), and scalable `rem` text should use `"<ratio>x"` multipliers for `line-height` (`W143`).
+- **Six unique layout topologies**: `row`, `col`, `flow`, `grid`, `stack`, and `frame` (`display: .auto | .none | .contents`). Never use CSS-like `layer`, `style (.class)`, `@style-facts`, `flex-direction`, or `$(token)` syntax.
+- **Single-slot `Size` algebra & logical edges**: Use `w`/`h` with `fit`, `fill`, `1fr`, `%`, `dp`/`px`/`rem`, `clamp(min, val, max)`, or `calc(...)` instead of competing `min-width`/`width`/`max-width`. Prefer logical `pad_start`/`pad_end`/`margin_start`/`margin_end` for native RTL support.
+- **Typed `tokens`, `theme for`, and pure-static `skin`**: Read tokens with `$alias.group.key` (never `$(...)`). Derive themes via `theme dark for UiTokens { ... }` and scope them lexically via `@theme(apply: dark)`. Author pure-static state styles inside `skin` with `when .hover && !.disabled` (canonical `PseudoState`).
+- **Components, `@wraps`, and `export part`**: Declare reusable UI with `component Name(...) wraps Controller` (not `template`). Grant caller overrides with `...root: Props<Layout, Paint, A11y>` and publish Mod-safe customization hooks with `export part name: Skin<Paint, Typography>` (strictly subset-checked via `E412`).
+- **Bindings & privacy**: Use `prop: expr` (read), `prop <=> writable` (required two-way), and `prop <=>? optional_link` (optional forwarding). Keep sensitive strings inside `Secret<String>` (never branch, size intrinsically, or pick colors/keys on `Secret` values -> `E501`; never nest `Secret<Secret<T>>` -> `E506`).
+- **Motion, overlays, and i18n**: Use `keyframes`, `choreo` (`phase: .enter | .exit`), `@portal(to: &root)` + `@anchor_to(...)`, `split_scope`, `@container`, `f"{value:.2}"` (`E210`), `rich_text(rich([span(...)]))`, and `t("key", args: { ... }, inline: { ... })`.
 
-## Validate and edit
-
-Save the example as `panel.fret` and use the same entry, fixtures and packages in each command.
+## Validate, format, and check ABI compatibility
 
 ```sh
-fret fmt panel.fret
-fret check panel.fret --entry Settings --builtin --deny-warnings
-fret preview panel.fret --entry Settings --builtin --check --backend cpu --format json --out panel.png
+fret fmt src/settings.fret
+fret check --deny-warnings
+fret build
+fret semver-check --baseline baseline.abi.json
+fret preview --entry Settings --check --backend cpu --format json --out panel.png
 ```
-
-Pass `--data` for host fixtures. Exercise host-owned interactions with the real controller and host. For a `PatchOp`, pin the physical declaration, baseline and expected old value or absence. Inspect the `fret mcp` `patch_sandbox` draft and its `preview_check` report. Rebuild stale candidates from current bytes and publish approved edits with explicit writable files.
