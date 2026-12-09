@@ -183,6 +183,7 @@ export template TimeSegments {
         row {
             class: "app-time-picker-frame"
             row {
+                direction: "ltr"
                 align-items: "center"
                 text(view.segments[0].text ?? "–") @part(hour) {
                     class: "app-time-segment"

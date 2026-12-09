@@ -641,7 +641,17 @@ impl Deck {
             }
         }
         self.slots = next;
-        if self.swipe.is_some_and(|swipe| !swipe.has_capture(tree)) {
+        let interactive_slots = if self.expanded {
+            self.slots.len()
+        } else {
+            self.slots.len().min(1)
+        };
+        if self.swipe.is_some_and(|swipe| {
+            !swipe.has_capture(tree)
+                || !self.slots[..interactive_slots]
+                    .iter()
+                    .any(|&(node, _)| node == swipe.owner())
+        }) {
             cancel_swipe(tree, &mut self.swipe);
         }
         self.suspended = self.should_suspend(tree, root);

@@ -948,9 +948,6 @@ pub(crate) fn clear_part_focus(tree: &mut UiTree, node: NodeId, part: crate::Par
     if matches!(part, TAB | PANEL | CLOSE) {
         tree.clear_logical_focus_item(node);
     }
-    if part == INDICATOR {
-        tree.set_paint_transform(node, None);
-    }
 }
 
 pub(crate) fn sync_panel_focus(tree: &mut UiTree, panel: NodeId) {

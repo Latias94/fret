@@ -217,8 +217,7 @@ impl TimePickerState {
         }
         match key {
             Arrow(Left | Right) => {
-                let forward = (*key == Arrow(Right)) != rtl;
-                self.move_segment(forward);
+                self.move_segment(*key == Arrow(Right), rtl);
                 PickerUpdate::handled()
             }
             Arrow(Up | Down) => self.step(*key == Arrow(Up)),
@@ -458,11 +457,19 @@ impl TimePickerState {
         (min..=max).contains(&time)
     }
 
-    fn move_segment(&mut self, forward: bool) {
+    fn move_segment(&mut self, move_right: bool, rtl: bool) {
         self.reset_digits();
-        let segments = self.segments();
+        let source = self.segments();
+        let mut ordered = [TimeSegment::Hour; 4];
+        let segments = &mut ordered[..source.len()];
+        segments.copy_from_slice(source);
+        // Numeric clock digits (HH:MM[:SS]) stay left-to-right even in RTL locales; only the
+        // meridiem flips to the leading edge (AM 09:30), so arrows follow that visual order.
+        if rtl && segments.last() == Some(&TimeSegment::Meridiem) {
+            segments.rotate_right(1);
+        }
         if let Some(index) = segments.iter().position(|&segment| segment == self.active)
-            && let Some(next) = index.checked_add_signed(if forward { 1 } else { -1 })
+            && let Some(next) = index.checked_add_signed(if move_right { 1 } else { -1 })
             && let Some(&segment) = segments.get(next)
         {
             self.active = segment;
