@@ -16,6 +16,22 @@ Fret delivers modern SaaS and pro-editor aesthetics inside its lean, manifest-go
 
 ---
 
+## 1.5 Nine UX & Interaction Design Principles (Enforceable Contracts)
+
+Every official component across `@fret-ui/app`, `@fret-ui/studio`, and `@fret-ui/game` translates nine user-experience pillars into concrete engine, skin, and lint/oracle contracts:
+
+1. **Self-Explanatory**: Show human labels alongside underlying commands/shortcuts (`CommandPalette`), numeric units (`m`, `°`, `EV`), and explicit disabled/read-only `reason` hints. Never rely on color alone — pair hue with shape, icon, or label.
+2. **Progressive Disclosure**: Keep resting rows scannable and single-line; reveal secondary details or actions on focus, selection, or hover (e.g., focused Game loadout items expanding stat lines, Studio inline `+1.50 EV` scrubbing with click-to-expand HDR picker).
+3. **Spatial Continuity**: Preserve one color and shape grammar across coupled panes (Studio XYZ axis colors and keyframe diamond states match across Inspector, Outliner, and Timeline; Game reticle distance matches Compass and Objective cards; overlays emerge from their anchor).
+4. **Keyboard-First & Commandable**: Keep `CommandPalette` (`Primary+K` / `Primary+Shift+P`) as a first-class execution surface, surface restrained shortcut hints (`Kbd` / dynamic gamepad-vs-keyboard legends), and enforce full WAI-ARIA APG keyboard contracts (`Home`/`End`, `PageUp`/`PageDown`, `Shift` range selection, layered `Escape`).
+5. **Optimistic Updates**: Backed by Fret's `EditPhase::Begin -> Live -> Commit` and `WriteOutcome::{Accepted, Rejected, Conflict}` receipts, reflect accepted intent immediately with non-blocking inline pending cues (subtle pulse or micro progress ring) and roll back cleanly with selectable inline recovery copy on host rejection.
+6. **Undo Over Confirm**: Reversible actions (archiving, removing recoverable items, batch edits, closing clean tabs) execute immediately and surface a non-blocking **Undo Toast** (`[Undo]` action + expiry progress cue) instead of modal confirmation dialogs. Reserve `ConfirmDialog` strictly for genuinely irreversible/destructive actions, paired with explicit impact preview and intentional friction (name confirmation or `HoldButton`).
+7. **Equal Craft for Edge States**: Treat `Empty` (actionable CTA), `Loading` (skeletons/inline progress), `Error`/`Rejected` (selectable diagnostic copy + recovery action), `Mixed` (multi-selection relative scrub + override bar), `Zero-Results`, `Disabled`, `Overflow`, RTL, 200% text scaling, and High Contrast as first-class design targets verified alongside resting states.
+8. **Context-Aware**: Adapt headers, actions, and legends dynamically to selection cardinality (`Selection Properties (3 Items)`), active data type, destructive danger grouping (separated at context menu bottoms), and last active input device (keyboard/mouse vs gamepad).
+9. **Intent-Driven**: Organize controls around user goals rather than raw storage schemas — date-range quick presets (`Today`, `Last 7 Days`, `This Month`, `Custom`), intent-grouped command actions, and dropzones combining drop affordance, format limits, and live file receipts.
+
+---
+
 ## 2. Orthogonal 5-Dimension UI State Architecture (`ADR-0012`)
 
 Independent `PseudoState` bits represent five dimensions on each retained node.
@@ -36,21 +52,24 @@ Independent `PseudoState` bits represent five dimensions on each retained node.
 
 ### 3.1 Color Tokens (`$(app::surface.base)`)
 
+`@fret-ui/app` uses a **dual-track accent policy**: `accent.primary` keeps primary CTA buttons crisp neutral obsidian/white, while `accent.selection` supplies a calm cobalt hue for active toggles, checkboxes, radios, range bands, and selected navigation items. Destructive actions default to low-glare tinted fills (`status.danger-tint` + `status.danger-border` + `status.danger-ink`), reserving high-contrast solid red (`status.danger-solid`) for irreversible final confirmations.
+
 | Token | Dark (`dark.fret`) | Light (`light.fret`) | High-Contrast (`high_contrast.fret`) |
 | --- | --- | --- | --- |
-| `surface.base` / `raised` | `#09090b` / `#111216` | `#f5f6f8` / `#ffffff` | `#000000` / `#0a0a0a` |
-| `surface.elevated` / `overlay` | `#1b1c22` / `#1f2027` | `#eef0f4` / `#ffffff` | `#141414` / `#000000` |
-| `surface.input` | `#0c0d10` | `#ffffff` | `#000000` |
-| `text.primary` / `secondary` | `#fafafa` / `#d4d4d8` | `#09090b` / `#4b5563` | `#ffffff` / `#f4f4f5` |
-| `text.muted` / `disabled` | `#a1a1aa` / `#8f8f99` | `#64748b` / `#6b7280` | `#d4d4d8` / `#8f8f99` |
-| `text.on-accent` | `#09090b` | `#fafafa` | `#000000` |
-| `accent.primary` / `hover` / `active` | `#fafafa` / `#e4e4e7` / `#d4d4d8` | `#18181b` / `#27272a` / `#09090b` | `#ffffff` / `#e5e5e5` / `#cccccc` |
-| `accent.subtle` / `brand` | `#27272a` / `#60a5fa` | `#e8effc` / `#2563eb` | `#262626` / `#7cc4ff` |
-| `border.subtle` / `default` / `strong` | `#ffffff12` / `#ffffff22` / `#ffffff44` | `#e4e7ec` / `#cfd5df` / `#64748b` | `#ffffff66` / `#ffffffb3` / `#ffffff` |
-| `border.focus` / `rim.highlight` | `#60a5fa` / `#ffffff10` | `#2563eb` / `#00000000` | `#ffdf5d` / `#00000000` |
-| `status.info` / `success` / `warning` / `danger` | `#60a5fa` / `#34d399` / `#fbbf24` / `#f87171` | `#1d4ed8` / `#166534` / `#92400e` / `#b91c1c` | `#7cc4ff` / `#6ee7b7` / `#fde047` / `#ff8080` |
-| `status.info-tint` / `shadow.overlay` | `#60a5fa0f` / `#00000099` | `#2563eb14` / `#09090b1f` | `#7cc4ff18` / `#000000cc` |
-| `font.ui` / `font.mono` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` |
+| `surface.base` / `raised` | `#121212` / `#181818` | `#FAFAFA` / `#FFFFFF` | `#000000` / `#0A0A0A` |
+| `surface.elevated` / `overlay` | `#202020` / `#222222` | `#F5F5F5` / `#FFFFFF` | `#141414` / `#000000` |
+| `surface.input` | `#151515` | `#FFFFFF` | `#000000` |
+| `text.primary` / `secondary` | `#F5F5F5` / `#C8C8C8` | `#1F1F1F` / `#4A4A4A` | `#FFFFFF` / `#F4F4F4` |
+| `text.muted` / `disabled` | `#9E9E9E` / `#8A8A8A` | `#5E5E5E` / `#6B6B6B` | `#D4D4D4` / `#AFAFAF` |
+| `text.on-accent` / `text.on-selection` | `#121212` / `#FFFFFF` | `#FFFFFF` / `#FFFFFF` | `#000000` / `#000000` |
+| `accent.primary` / `hover` / `active` | `#F5F5F5` / `#E0E0E0` / `#CCCCCC` | `#242424` / `#343434` / `#181818` | `#FFFFFF` / `#E5E5E5` / `#CCCCCC` |
+| `accent.selection` / `hover` / `active` | `#2563EB` / `#2F6FEB` / `#1D4ED8` | `#2563EB` / `#1D4ED8` / `#1E40AF` | `#7CC4FF` / `#A6D7FF` / `#5EB4FF` |
+| `accent.subtle` / `accent.selection-subtle` | `#2C2C2C` / `#1C2A40` | `#F0F0F0` / `#EFF6FF` | `#141414` / `#10243A` |
+| `border.subtle` / `default` / `strong` | `#A3A3A30E` / `#A3A3A316` / `#858585` | `#00000026` / `#00000038` / `#767676` | `#8C8C8C` / `#B3B3B3` / `#FFFFFF` |
+| `border.focus` / `rim.highlight` | `#B5B5B5` / `#6060600A` | `#555555` / `#00000000` | `#FFDF5D` / `#00000000` |
+| `status.info` / `success` / `warning` / `danger` | `#8BBDFF` / `#74DBA3` / `#F6CB70` / `#FF9393` | `#1D4ED8` / `#166534` / `#85410E` / `#B91C1C` | `#B6D8FF` / `#A7F4C8` / `#FFE38A` / `#FFB6B6` |
+| `status.*-tint` / `status.*-border` | `#1B293B`..`#3A2425` / `~28–30%` borders | `#EAF1FF`..`#FFF0EF` / `~25–27%` borders | `#10243A`..`#301616` / solid status ink |
+| `font.ui` / `font.mono` | `Inter Variable, ...` / `JetBrains Mono, ...` | `Inter Variable, ...` / `JetBrains Mono, ...` | `Inter Variable, ...` / `JetBrains Mono, ...` |
 
 > [!NOTE]
 > **Resting Chrome vs Contrast Affordance Separation (`ADR-0007`)**: Because `fret-wgpu` composites in linear light (`pipeline.rs`), modern Light and Dark themes separate quiet resting chrome (`border.subtle` / `border.default` — refined `#e4e7ec` / `#cfd5df` on Light, `#ffffff12` / `#ffffff22` on Dark, no light-mode bevels, whisper `5%` card shadows) from high-contrast interactive affordances (`border.strong` `#64748b` / `#ffffff44` on checkboxes, radios, switches, slider thumbs, and hover states, vivid `border.focus` rings, and strict `>= 3:1` / `>= 7:1` guarantees across High-Contrast themes), verified by GPU pixel readback.
@@ -84,7 +103,8 @@ change the accent palette through tokens.
 | `text.primary` / `secondary` / `muted` / `disabled` | `#e6eaf0` / `#a4adb9` / `#8c96a5` / `#8e98a7` | `#181b20` / `#525a66` / `#555f6e` / `#5e6877` | `#ffffff` / `#e9edf4` / `#d2dae7` / `#c8d3e2` | Neutral ink |
 | `text.on-accent` | `#101822` | `#ffffff` | `#000000` | Ink on accent fills |
 | `accent.primary` / `hover` / `active` / `subtle` | `#4c9aff` / `#78b8ff` / `#3e87e1` / `#253b59` | `#2563eb` / `#2d6aee` / `#1d4ed8` / `#dbeafe` | `#b4ddff` / `#d0edff` / `#a4d3ff` / `#23364b` | Accent, interaction and selection |
-| `axis.x` / `axis.y` / `axis.z` | `#ef7676` / `#6fd078` / `#63a8fa` | `#ac343e` / `#236b36` / `#165eae` | `#ffbcc9` / `#acf0aa` / `#afd9ff` | Axis caps paired with `X`, `Y` and `Z` |
+| `axis.x` / `axis.y` / `axis.z` / `axis.w` | `#EF7676` / `#6FD078` / `#60A7FA` / `#B18CF2` | `#EF7676` / `#6FD078` / `#60A7FA` / `#B18CF2` (ink: `#962A30`..`#633F9A`) | `#EF7676` / `#6FD078` / `#60A7FA` / `#B18CF2` (ink: `#FF9C9A`..`#CEB2FF`) | Axis stripes & low-alpha scrub fills (`axis.*.fill` capped at ~20–22% alpha for `>= 4.5:1` AA legibility) |
+| `surface.selected-secondary` | `#1D3740` | `#DCEAEF` | `#16333D` | Outliner secondary multi-selection tint (distinct from active cobalt `accent.primary`) |
 | `status.info` / `success` / `warning` / `danger` | `#87b5ec` / `#91c99a` / `#e4bf7b` / `#f08f95` | `#1d4ed8` / `#166534` / `#92400e` / `#b91c1c` | `#b4ddff` / `#abf2bd` / `#ffe092` / `#ffbdc3` | Status and log severity ink |
 | `status.info-tint` / `success-tint` / `warning-tint` / `danger-tint` | `#253b59` / `#91c99a16` / `#e4bf7b16` / `#f08f950e` | `#dbeafe` / `#16653420` / `#92400e20` / `#b91c1c20` | `#182b3d` / `#182820` / `#2d2516` / `#301c23` | Status and log severity fills |
 | `font.ui` / `font.mono` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | Native system sans and tabular mono |
@@ -99,6 +119,19 @@ change the accent palette through tokens.
     - **Dashed border** = *empty assignable reference slot (`Choose mesh...`)* or *tree drop insertion line*;
     - **Lock icon + copy button + reason text** = *read-only field*;
     - **Disabled reason text** = *inline hint on disabled fields & menu items (`Unsupported by selection`, `Source is read-only`)*.
+
+  - **Vector & Transform Density (`Vec3Row`, UE5 Starship / Godot 4 convention)**: Keep `Location`, `Rotation`, and `Scale` in **compact horizontal 3-column rows by default** (3 rows total rather than 9 stacked rows), using crisp `3px` axis color stripes, WCAG-safe low-opacity internal scrub fills (`$(axis.*.fill)`), an optional proportional-scale lock toggle, and a right-margin keyframe diamond; wrap to stacked rows only when inspector width squeezes below readable numeric width.
+
+---
+
+## 4.5 `@fret-ui/game` & `@fret-ui/hud` Tactical Readability & Gamepad Spec
+
+`@fret-ui/game` and `@fret-ui/hud` prioritize instant peripheral legibility over bright or noisy 3D scenes (snow, fire, foliage) and zero-friction gamepad/keyboard switching:
+
+1. **Bright-Scene Separation**: Pair high-opacity deep slate panels (`hud.panel: #0B1420F5`) with a `1px` cool rim (`hud.outline`) and outer dark halo (`hud.halo`) so tabular counters keep `> 10:1` contrast over blinding highlights.
+2. **Corner-Tick Focus Brackets & Progressive Disclosure**: Highlight focused loadout/menu items with a `2px` glowing accent bracket (`hud.accent: #ADE8D9`, `hud.focus-fill`) and expand secondary stat details **only on the focused item** while keeping unfocused siblings compact.
+3. **Vitals & Hotbar Feedback**: Support segmented shields with trailing warm-coral damage ghosts (`hud.damage-ghost: #F9846B`), radial/sweep cooldown indicators with tabular timers, and bottom-anchored glyph badges (`LB`, `RB`, `Y`, `A/B/X`) that switch live with the last input device.
+4. **Colorblind-Safe Dual-Channel Encoding & 10-Foot Floors**: Always pair OKLab faction/rarity hues with distinct geometric icons or text labels, and respect `hud.label-size` (`>= 0.875rem` scaled by `view.scale`) for TV and handheld viewing distances.
 
 ---
 

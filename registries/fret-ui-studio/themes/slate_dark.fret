@@ -14,6 +14,7 @@
     export surface.base: Color = $(surface.frame)
     export surface.raised: Color = $(surface.panel)
     export surface.elevated: Color = $(surface.section)
+    export surface.selected-secondary: Color = #1D3741
     export text.primary: Color = #ECECF0
     export text.secondary: Color = #B2B4BE
     export text.muted: Color = #9A9CA8
@@ -56,6 +57,10 @@
     export axis.y.ink: Color = #6ACA74
     export axis.z.ink: Color = #5DAAFD
     export axis.w.ink: Color = #BC99FE
+    export axis.x.fill: Color = #EF767638
+    export axis.y.fill: Color = #6FD07833
+    export axis.z.fill: Color = #60A7FA38
+    export axis.w.fill: Color = #B18CF238
     export override.bar: Color = #65D6D0
     export keyframe.none: Color = $(text.secondary)
     export keyframe.keyed: Color = #F2C077
