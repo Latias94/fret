@@ -71,7 +71,7 @@ impl WorkspaceManager {
             return Ok(None);
         }
         let target = ZoomTarget::Node(loc.node);
-        if dock.zoomed(surface) == Some(target) {
+        if Self::is_maximized(dock, surface, item) {
             dock.unzoom(surface)?;
             return Ok(None);
         }

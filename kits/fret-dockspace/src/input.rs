@@ -141,7 +141,17 @@ impl DockInputController {
                     },
                     outcome,
                 )),
-                SurfaceHit::PopupBackdrop => Ok((PointerRoute::Blocked, outcome)),
+                SurfaceHit::PopupBackdrop => {
+                    outcome.repaint |= chrome.close_popup();
+                    Ok((PointerRoute::Blocked, outcome))
+                }
+                SurfaceHit::TabStrip {
+                    hit: TabStripHit::TabBody(key) | TabStripHit::TabClose(key),
+                    ..
+                } if button == PointerButton::Middle => {
+                    close_tab_key(dock, chrome, key, &mut outcome)?;
+                    Ok((PointerRoute::Dock, outcome))
+                }
                 _ => Ok((PointerRoute::Dock, outcome)),
             };
         }
@@ -293,15 +303,7 @@ impl DockInputController {
                     Ok((PointerRoute::Dock, outcome))
                 }
                 TabStripHit::TabClose(key) => {
-                    chrome.close_popup();
-                    let scope = match key {
-                        TabKey::Item(item) => CloseScope::Item(item),
-                        TabKey::Layout(node) => CloseScope::Node(node),
-                    };
-                    let close_outcome = dock.request_close(scope)?;
-                    outcome.repaint |= !matches!(close_outcome, CloseOutcome::Vetoed);
-                    outcome.close_outcome = Some(close_outcome);
-                    outcome.take_effects(dock);
+                    close_tab_key(dock, chrome, key, &mut outcome)?;
                     Ok((PointerRoute::Dock, outcome))
                 }
                 TabStripHit::ScrollBackward => {
@@ -448,20 +450,21 @@ impl DockInputController {
                     grab_offset,
                     size,
                 } => {
-                    if dock.policy().allow_docking && !dock.policy().locked {
-                        if dock
-                            .begin_drag(
-                                DragSource::Floating(floating),
-                                sid,
-                                grab_offset,
-                                Some(size),
-                            )
-                            .is_err()
-                        {
-                            let _ = dock.begin_floating_move(sid, floating, origin);
-                        }
+                    let started = if dock.policy().allow_docking && !dock.policy().locked {
+                        dock.begin_drag(
+                            DragSource::Floating(floating),
+                            sid,
+                            grab_offset,
+                            Some(size),
+                        )
+                        .is_ok()
+                            || dock.begin_floating_move(sid, floating, origin).is_ok()
                     } else {
-                        let _ = dock.begin_floating_move(sid, floating, origin);
+                        dock.begin_floating_move(sid, floating, origin).is_ok()
+                    };
+                    if !started {
+                        self.active_button = None;
+                        return Ok(outcome);
                     }
                 }
             }
@@ -673,4 +676,22 @@ impl TabSpringLoad {
 /// Activates `item` inside `dock`, selecting every enclosing tab and opening collapsed edge docks.
 pub fn activate_tab(dock: &mut Dockspace, item: ItemId) -> Result<bool, DockError> {
     dock.activate_item(item)
+}
+
+fn close_tab_key(
+    dock: &mut Dockspace,
+    chrome: &mut DockChromeState,
+    key: TabKey,
+    outcome: &mut DockInputOutcome,
+) -> Result<(), DockError> {
+    outcome.repaint |= chrome.close_popup();
+    let scope = match key {
+        TabKey::Item(item) => CloseScope::Item(item),
+        TabKey::Layout(node) => CloseScope::Node(node),
+    };
+    let close_outcome = dock.request_close(scope)?;
+    outcome.repaint |= !matches!(close_outcome, CloseOutcome::Vetoed);
+    outcome.close_outcome = Some(close_outcome);
+    outcome.take_effects(dock);
+    Ok(())
 }

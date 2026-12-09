@@ -213,7 +213,7 @@ fn cost(
         "background"
             if property.visible_color() != Some(false)
                 && (owner.kind() != K::Node
-                    || matches!(tag, "box" | "row" | "col" | "grid" | "text"))
+                    || matches!(tag, "box" | "row" | "col" | "stack" | "grid" | "text"))
                 && !properties
                     .iter()
                     .any(|prop| quad_cost(prop).is_some() || compositing_or_transform(prop)) =>

@@ -15,6 +15,7 @@ pub enum VisibleCharsMode {
 pub(super) fn visible_chars(value: &UiValue) -> Option<Option<u32>> {
     Some(Some(match value {
         UiValue::I64(value) => u32::try_from(*value).ok()?,
+        UiValue::U64(value) => u32::try_from(*value).ok()?,
         UiValue::F64(value)
             if (0.0..=f64::from(u32::MAX)).contains(value) && value.fract() == 0.0 =>
         {
