@@ -1,15 +1,15 @@
 use fret_core::{
     PointerId,
-    input::{CueTrigger, Modifiers, PointerButton, PointerCapture},
+    input::{CueTrigger, Modifiers, PointerButton},
 };
 
-use crate::{runtime::PointerContact, virtual_axis::VirtualRange};
+use crate::{controls::pointer_lease::PointerLease, virtual_axis::VirtualRange};
 
 use super::*;
 
 #[derive(Debug)]
 pub(super) struct SelectPress {
-    contact: PointerContact,
+    lease: PointerLease,
     origin: [f32; 2],
     dragged: bool,
 }
@@ -43,7 +43,10 @@ impl Collection {
 }
 
 impl BaseRuntime {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Matches the runtime activation call"
+    )]
     pub(in crate::runtime) fn activate_collection(
         &mut self,
         tree: &mut UiTree,
@@ -59,11 +62,13 @@ impl BaseRuntime {
         let edit_key = self.activate_collection_inner(
             tree,
             store,
-            surface,
             id,
-            target,
-            seat,
-            source,
+            EditOrigin {
+                target,
+                surface,
+                seat,
+                source,
+            },
             semantic,
             &mut consumed_activate,
         );
@@ -74,19 +79,21 @@ impl BaseRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn activate_collection_inner(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        surface: NodeId,
         id: ControlId,
-        target: NodeId,
-        seat: SeatId,
-        source: ChangeSource,
+        origin: EditOrigin,
         semantic: bool,
         consumed_activate: &mut bool,
     ) -> Option<EditKey> {
+        let EditOrigin {
+            surface,
+            seat,
+            target,
+            source,
+        } = origin;
         let control = self.state(id)?;
         let collection = self.collection(id)?;
         if self
@@ -94,18 +101,7 @@ impl BaseRuntime {
             .is_some_and(|part| part.part == CHIP_REMOVE)
         {
             let key = collection.chip_removals.get(&target)?.to_value();
-            return self.remove_combobox_key(
-                tree,
-                store,
-                id,
-                EditOrigin {
-                    target,
-                    surface,
-                    seat,
-                    source,
-                },
-                &key,
-            );
+            return self.remove_combobox_key(tree, store, id, origin, &key);
         }
         let click = |tree: &mut UiTree| {
             tree.with_input_origin(surface, seat, |tree| {
@@ -153,7 +149,7 @@ impl BaseRuntime {
             && collection.kind == ControlKind::Autocomplete
             && !collection.explicit_highlight
         {
-            return self.submit_autocomplete_text(tree, store, surface, id, target, seat, source);
+            return self.submit_autocomplete_text(tree, store, id, origin);
         }
         let index = match collection.row_nodes.get(&target).copied() {
             Some(index) if collection.bound_node(tree, index) == Some(target) => index,
@@ -186,7 +182,7 @@ impl BaseRuntime {
             *consumed_activate = click(tree);
         }
         let edit =
-            self.choose_collection_item(tree, store, surface, seat, source, id, index, choice);
+            self.choose_collection_item(tree, store, (surface, seat, source), id, index, choice);
         if palette && direct_option && edit.is_some() {
             *consumed_activate = true;
         }
@@ -209,10 +205,13 @@ impl BaseRuntime {
         origin: [f32; 2],
     ) -> bool {
         let device = input.pointer_device;
-        if !input.physical_pointer
+        if input.cleanup_only
+            || !input.physical_pointer
             || input.composing
             || !origin.into_iter().all(f32::is_finite)
-            || !input.tree.pointer_hover_eligible(pointer)
+            || !input
+                .tree
+                .pointer_hover_eligible_for_device(device, pointer)
         {
             return false;
         }
@@ -233,22 +232,24 @@ impl BaseRuntime {
         else {
             return false;
         };
+        let route = input.pointer_route();
         let seat = input.seat;
         let source = input.source();
         if !input
             .tree
             .can_interact_for_seat(input.surface, seat, trigger, Interaction::Activate)
-            || !input.tree.capture_pointer_for_device(
-                device,
-                PointerCapture {
-                    id: pointer,
-                    target: trigger,
-                    button: PointerButton::Primary,
-                    pointer_lock: false,
-                    cancel_on_escape: true,
-                },
-            )
         {
+            return false;
+        }
+        let Some(mut lease) = PointerLease::new_pointer_with_button(
+            input.tree,
+            route,
+            trigger,
+            PointerButton::Primary,
+        ) else {
+            return false;
+        };
+        if !lease.claim_popup_press(input.tree) {
             return false;
         }
         self.resume_collection_hover(id);
@@ -262,25 +263,40 @@ impl BaseRuntime {
             source,
             false,
         );
-        if result.handled
-            && input
-                .tree
-                .transfer_pointer_capture_for_device(device, pointer, content)
-        {
-            self.collection_mut(id).expect("select exists").select_press = Some(SelectPress {
-                contact: (device, pointer),
+        if result.handled && lease.transfer_popup_press(input.tree, content, false) {
+            let collection = self.collection_mut(id).expect("select exists");
+            collection.clear_select_press(input.tree);
+            collection.select_press = Some(SelectPress {
+                lease,
                 origin,
                 dragged: false,
             });
         } else {
-            let _ = input
-                .tree
-                .release_pointer_capture_for_device(device, pointer, trigger);
+            lease.release(input.tree);
         }
         true
     }
 
     fn route_select_press(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let route = input.pointer_route();
+        if input.event.pointer_id().is_none() {
+            let cancelled: SmallVec<[_; 2]> = self
+                .anchored_overlays
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    self.collection(id)
+                        .and_then(|collection| collection.select_press.as_ref())
+                        .is_some_and(|press| press.lease.matches_cancel(route))
+                })
+                .collect();
+            for id in cancelled {
+                if let Some(collection) = self.collection_mut(id) {
+                    collection.clear_select_press(input.tree);
+                }
+            }
+            return false;
+        }
         if let InputEvent::PointerDown {
             id,
             point,
@@ -299,22 +315,32 @@ impl BaseRuntime {
         let Some(collection) = self.collection_mut(id) else {
             return false;
         };
+        let Some(press) = &mut collection.select_press else {
+            return false;
+        };
+        let lease = press.lease;
         if collection.content != Some(capture.target)
-            || !collection
-                .select_press
-                .as_ref()
-                .is_some_and(|press| Some(press.contact) == input.pointer_contact())
+            || lease.owner.node != capture.target
+            || !lease.matches_input(route)
         {
             return false;
         }
+        if lease.matches_cancel(route) || !lease.is_pointer_live(input.tree) {
+            collection.clear_select_press(input.tree);
+            return true;
+        }
         let (point, release) = match *input.event {
             InputEvent::PointerMove { point, .. }
-                if input.physical_pointer && input.target == Some(capture.target) =>
+                if !input.cleanup_only
+                    && input.physical_pointer
+                    && input.target == Some(capture.target) =>
             {
-                if let Some(press) = &mut collection.select_press {
-                    press.dragged |=
-                        (point[0] - press.origin[0]).hypot(point[1] - press.origin[1]) >= 5.0;
+                if !lease.has_capture(input.tree) {
+                    collection.clear_select_press(input.tree);
+                    return false;
                 }
+                press.dragged |=
+                    (point[0] - press.origin[0]).hypot(point[1] - press.origin[1]) >= 5.0;
                 (point, false)
             }
             InputEvent::PointerUp {
@@ -325,14 +351,10 @@ impl BaseRuntime {
                 let press = collection.select_press.take().expect("active select press");
                 let moved = press.dragged
                     || (point[0] - press.origin[0]).hypot(point[1] - press.origin[1]) >= 5.0;
-                if input.target != Some(capture.target) || !moved {
+                if !lease.accepts_release(route, Some(capture), capture.target) || !moved {
                     return true;
                 }
                 (point, true)
-            }
-            InputEvent::PointerCancel { .. } => {
-                collection.clear_select_press(input.tree);
-                return true;
             }
             _ => return false,
         };
@@ -433,12 +455,6 @@ impl BaseRuntime {
             let Some((id, _)) = self.target(input.tree, focus) else {
                 continue;
             };
-            if matches!(input.event, InputEvent::WindowFocus(false))
-                && input.tree.interaction_root(focus) == input.surface
-                && let Some(collection) = self.collection_mut(id)
-            {
-                collection.clear_select_press(input.tree);
-            }
             let Some(collection) = self.collection(id) else {
                 continue;
             };
@@ -768,11 +784,13 @@ impl BaseRuntime {
                     .submit_autocomplete_text(
                         input.tree,
                         input.store,
-                        input.surface,
                         id,
-                        target,
-                        seat,
-                        source,
+                        EditOrigin {
+                            target,
+                            surface: input.surface,
+                            seat,
+                            source,
+                        },
                     )
                     .is_some();
             }
@@ -781,9 +799,7 @@ impl BaseRuntime {
                     .choose_collection_item(
                         input.tree,
                         input.store,
-                        input.surface,
-                        seat,
-                        source,
+                        (input.surface, seat, source),
                         id,
                         index,
                         OptionChoice::Toggle,
@@ -890,9 +906,7 @@ impl BaseRuntime {
                         self.choose_collection_item(
                             input.tree,
                             input.store,
-                            input.surface,
-                            seat,
-                            source,
+                            (input.surface, seat, source),
                             id,
                             index,
                             OptionChoice::Extend {
@@ -1060,11 +1074,28 @@ impl BaseRuntime {
     }
 }
 
+impl BaseRuntime {
+    pub(in crate::runtime) fn reconcile_select_presses(&mut self, tree: &mut UiTree) {
+        for &id in &self.anchored_overlays {
+            if let Behavior::Collection(collection) = &mut self.controls[id].behavior {
+                collection.reconcile_select_press(tree);
+            }
+        }
+    }
+}
+
 impl Collection {
+    pub(super) fn reconcile_select_press(&mut self, tree: &mut UiTree) {
+        if self.select_press.as_ref().is_some_and(|press| {
+            !press.lease.is_pointer_live(tree) || !press.lease.has_capture(tree)
+        }) {
+            self.clear_select_press(tree);
+        }
+    }
+
     pub(super) fn clear_select_press(&mut self, tree: &mut UiTree) {
-        if let (Some(press), Some(content)) = (self.select_press.take(), self.content) {
-            let (device, pointer) = press.contact;
-            let _ = tree.release_pointer_capture_for_device(device, pointer, content);
+        if let Some(press) = self.select_press.take() {
+            press.lease.release(tree);
         }
     }
 }

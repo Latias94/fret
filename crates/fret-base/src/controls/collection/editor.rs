@@ -104,31 +104,15 @@ impl Collection {
 }
 
 impl BaseRuntime {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_autocomplete_text(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        surface: NodeId,
         id: ControlId,
-        target: NodeId,
-        seat: SeatId,
-        source: ChangeSource,
+        origin: EditOrigin,
     ) -> Option<EditKey> {
         let value = UiValue::from(self.collection(id)?.inline_input_value.as_str());
-        self.submit_collection_value(
-            tree,
-            store,
-            id,
-            EditOrigin {
-                target,
-                surface,
-                seat,
-                source,
-            },
-            value,
-            None,
-        )
+        self.submit_collection_value(tree, store, id, origin, value, None)
     }
 
     pub(super) fn remove_combobox_key(

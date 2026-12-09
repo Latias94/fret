@@ -303,15 +303,12 @@ impl BaseRuntime {
         let held: SmallVec<[_; 1]> = self
             .menu_bar_presses
             .iter()
-            .filter_map(|(&(root, contact @ (device, pointer)), press)| {
+            .filter_map(|(&(root, contact), press)| {
                 (press.bar == owner.filter(|_| from_bar)
                     && press.menu == id
                     && press.panel.is_none()
                     && root == surface
-                    && tree.semantics_id(press.trigger) == press.identity
-                    && tree
-                        .pointer_capture_for_device(device, pointer)
-                        .is_some_and(|capture| capture.target == press.capture))
+                    && press.holds_capture(tree))
                 .then_some(contact)
             })
             .collect();
@@ -351,7 +348,9 @@ impl BaseRuntime {
             menu.hover_leave = None;
             menu.branch_hovers.clear();
             menu.corridor_hovers.clear();
-            menu.context_hold = None;
+            if let Some(hold) = menu.context_hold.take() {
+                hold.consume_capture(tree);
+            }
             self.timed.remove(&id);
         }
         if let Some(content) = content {
@@ -378,7 +377,9 @@ impl BaseRuntime {
                 menu.branch_hovers.clear();
                 menu.corridor_hovers.clear();
                 if menu.context_hold.is_none() || was_open {
-                    menu.context_hold = None;
+                    if let Some(hold) = menu.context_hold.take() {
+                        hold.consume_capture(tree);
+                    }
                     self.timed.remove(&id);
                 }
             } else if !was_open {
@@ -648,7 +649,7 @@ impl BaseRuntime {
             }
             if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
                 menu.closing = false;
-                menu.pending_open = None;
+                menu.pending_open.clear();
                 menu.opening = None;
                 menu.hover = None;
                 // The child may already have reconciled this close.
@@ -692,17 +693,19 @@ impl BaseRuntime {
             self.radials.remove(&session.contact);
             session.release(tree, root);
         }
-        self.menu_bar_presses
-            .retain(|&(_, (device, pointer)), press| {
-                if press.bar != Some(id)
-                    && press.menu != id
-                    && press.panel.is_none_or(|(owner, _)| owner != id)
-                {
-                    return true;
-                }
-                let _ = tree.release_pointer_capture_for_device(device, pointer, press.capture);
-                false
-            });
+        if let Some(hold) = menu.context_hold.take() {
+            hold.consume_capture(tree);
+        }
+        self.menu_bar_presses.retain(|_, press| {
+            if press.bar != Some(id)
+                && press.menu != id
+                && press.panel.is_none_or(|(owner, _)| owner != id)
+            {
+                return true;
+            }
+            press.lease.release(tree);
+            false
+        });
         self.radial_aims.retain(|_, active| {
             active.retain(|owner| *owner != id);
             !active.is_empty()
@@ -726,24 +729,25 @@ impl BaseRuntime {
     ) {
         let id = key.control;
         let pending = match &mut self.controls[id].behavior {
-            Behavior::Menus(menu) => menu.pending_open.take_if(|pending| pending.key == key).zip(
-                menu.opening
-                    .as_ref()
-                    .map(|opening| (opening.surface, opening.target)),
-            ),
+            Behavior::Menus(menu) => menu.pending_open.take_matching(&key),
             _ => None,
         };
-        if let Some((pending, (surface, target))) = pending {
-            if !self.menu_trigger_enabled(tree, id, target)
-                || pending.owner.is_some_and(|(owner, identity)| {
+        if let Some(pending) = pending {
+            let PendingMenuOpenPayload {
+                parent,
+                owner,
+                hover,
+            } = pending.payload;
+            if !pending.is_live(tree)
+                || !self.menu_trigger_enabled(tree, id, pending.target.node)
+                || owner.is_some_and(|(owner, identity)| {
                     let Some(group) = self.controls.get(owner) else { return true; };
                     tree.semantics_id(group.root) != identity
                         || self.enclosing_menu(tree, self.controls[id].root) != Some(owner)
                         || !matches!(&group.behavior, Behavior::Menus(menu) if menu.active_child == Some(id))
                 })
-                || pending.parent
-                .is_some_and(|parent| !self.valid_menu_parent(tree, surface, parent))
-                || pending.hover.is_some_and(|hover| {
+                || parent.is_some_and(|parent| !self.valid_menu_parent(tree, pending.surface.node, parent))
+                || hover.is_some_and(|hover| {
                     !self.valid_menu_hover(tree, hover)
                         || hover.parent.is_some_and(|parent| {
                             self.submenu_hover_target(tree, hover.surface, parent.id, hover.target) != Some(id)
@@ -849,12 +853,18 @@ impl BaseRuntime {
             return None;
         };
         if intent.open {
-            menu.pending_open = Some(PendingMenuOpen {
+            menu.pending_open.set(PendingIntent::new(
+                tree,
                 key,
-                parent,
-                owner,
-                hover: intent.hover,
-            });
+                intent.surface,
+                intent.target,
+                intent.seat,
+                PendingMenuOpenPayload {
+                    parent,
+                    owner,
+                    hover: intent.hover,
+                },
+            ));
             menu.opening = Some(MenuOpening {
                 surface: intent.surface,
                 seat: intent.seat,
@@ -1039,7 +1049,7 @@ fn invoker_direction(tree: &UiTree, control: &ControlState, menu: &Menus) -> Lay
                 .filter(|&anchor| tree.kind(anchor).is_some())
         })
         .unwrap_or(control.root);
-    if rtl(tree, source) {
+    if is_rtl(tree, source) {
         LayoutDirection::Rtl
     } else {
         LayoutDirection::Ltr
@@ -1089,8 +1099,7 @@ impl MenuInitialFocus {
 }
 
 #[derive(Debug)]
-pub(super) struct PendingMenuOpen {
-    pub(super) key: EditKey,
+pub(super) struct PendingMenuOpenPayload {
     parent: Option<MenuLayer>,
     owner: Option<(ControlId, u64)>,
     pub(super) hover: Option<MenuHover>,

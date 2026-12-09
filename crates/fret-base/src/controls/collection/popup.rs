@@ -4,20 +4,19 @@ use fret_core::{
 };
 use fret_data::{frame::SettlementOutcome, patch::EventRoute};
 
-use crate::{DismissAttempt, port::WriteRoute, runtime::layers::delegate_dismiss};
+use crate::{
+    DismissAttempt, pending_intent::PendingIntent, port::WriteRoute,
+    runtime::layers::delegate_dismiss,
+};
 
 use super::*;
 
 #[derive(Debug)]
 pub(super) struct CollectionOpenRequest {
-    pub(super) tx: TransactionId,
+    pub(super) origin: PendingIntent<Option<SelectOpenIntent>, TransactionId>,
     pub(super) open: bool,
     frame: u64,
     pub(super) root: OccupantId,
-    trigger: OccupantId,
-    pub(super) surface: OccupantId,
-    pub(super) seat: SeatId,
-    pub(super) intent: Option<SelectOpenIntent>,
     pub(super) focus_revision: u64,
     pub(super) applied: bool,
 }
@@ -25,10 +24,9 @@ pub(super) struct CollectionOpenRequest {
 impl CollectionOpenRequest {
     pub(super) fn is_live(&self, tree: &UiTree, trigger: NodeId) -> bool {
         self.root.is_live_in(tree)
-            && self.trigger.node == trigger
-            && self.trigger.is_live_in(tree)
-            && self.surface.is_live_in(tree)
-            && tree.interaction_root(trigger) == self.surface.node
+            && self.origin.target.node == trigger
+            && self.origin.is_live(tree)
+            && tree.interaction_root(trigger) == self.origin.surface.node
     }
 }
 
@@ -134,9 +132,10 @@ impl BaseRuntime {
 
     pub(in crate::runtime) fn retire_collection(&mut self, tree: &mut UiTree, id: ControlId) {
         self.anchored_overlays.remove(&id);
-        let Some(collection) = self.collection(id) else {
+        let Some(collection) = self.collection_mut(id) else {
             return;
         };
+        collection.clear_select_press(tree);
         let rows: SmallVec<[NodeId; 32]> = collection.rows.iter().map(|row| row.node).collect();
         let external = collection.external;
         if collection.popup()
@@ -598,8 +597,8 @@ impl BaseRuntime {
         if collection.open_request.as_ref().is_some_and(|request| {
             request.frame == frame
                 && request.open == open
-                && request.seat == seat
-                && request.surface.node == surface
+                && request.origin.seat() == seat
+                && request.origin.is_on_surface(surface)
                 && request.is_live(tree, trigger)
         }) {
             return true;
@@ -658,14 +657,16 @@ impl BaseRuntime {
         };
         if queued {
             collection.open_request = Some(CollectionOpenRequest {
-                tx,
+                origin: PendingIntent::from_occupants(
+                    tx,
+                    surface,
+                    trigger,
+                    tree.seat_stamp(seat),
+                    intent,
+                ),
                 open,
                 frame,
                 root,
-                trigger,
-                surface,
-                seat,
-                intent,
                 focus_revision: tree.focus_revision_for_seat(seat),
                 applied: false,
             });
@@ -694,12 +695,12 @@ impl BaseRuntime {
         let Some(request) = collection
             .open_request
             .as_mut()
-            .filter(|request| request.tx == tx && request.root == occupant)
+            .filter(|request| request.origin.matches_key(&tx) && request.root == occupant)
         else {
             return false;
         };
         if request.open
-            && request.is_live(tree, request.trigger.node)
+            && request.is_live(tree, request.origin.target.node)
             && matches!(outcome, SettlementOutcome::Applied { .. })
         {
             request.applied = true;

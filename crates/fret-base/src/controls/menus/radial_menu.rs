@@ -403,7 +403,6 @@ impl BaseRuntime {
     }
 
     /// Updates a radial menu from a caller-supplied stick direction and magnitude.
-    #[allow(clippy::too_many_arguments)]
     pub fn aim_radial_menu(
         &mut self,
         tree: &mut UiTree,

@@ -4,6 +4,7 @@ mod hover;
 mod input;
 mod menu;
 mod menu_bar;
+mod press_lease;
 mod projection;
 mod radial_menu;
 mod radio;
@@ -14,9 +15,7 @@ use fret_core::{
     ChangeReason, ChangeSource, EditPhase, FocusMode, InputEvent, NodeId, PseudoState as P, SeatId,
     UiTree,
     behaviors::{Interaction, LayerKind},
-    input::{
-        ControlKeys, EventKind, HitFilter, KeyCode, NavDirection, PointerButton, PointerCapture,
-    },
+    input::{ControlKeys, EventKind, HitFilter, KeyCode, NavDirection, PointerButton},
     semantics::{Orientation, SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R},
 };
 use fret_data::{
@@ -27,13 +26,15 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{BaseRuntime, RoutedInput, rtl};
+use super::{BaseRuntime, RoutedInput};
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlSpec, ControlState, EditKey, EditOrigin, EditProposal, OverlayOpenState,
     PartCardinality as Count, PartId, PortDelta, PortKind, PortMode, Typeahead,
     controls::{Behavior, drag_number::scalar},
     hover::HoverTracker,
+    logical_axis::is_rtl,
+    pending_intent::{PendingIntent, PendingIntentSlot},
     projector::{Projection, activation},
     registry::{CONTENT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
     runtime::PointerContact,
@@ -45,7 +46,7 @@ use dismissal::{MenuAfter, MenuClose, MenuCloseResult, MenuSelection, MenuTab};
 pub(super) use hover::MenuPointerFocusTable;
 use hover::{MenuCorridorHover, MenuHover, MenuLeave, menu_scope_eligible};
 use input::{MenuSearch, release_allows_target};
-use menu::{MenuInitialFocus, MenuIntent, MenuLayer, MenuOpening, PendingMenuOpen};
+use menu::{MenuInitialFocus, MenuIntent, MenuLayer, MenuOpening, PendingMenuOpenPayload};
 pub(super) use menu_bar::MenuBarPress;
 use menu_bar::{MenuSwitchScope, MenuTarget};
 use radial_menu::{RadialAim, RadialPointer, RadialTriggerPress};
@@ -256,7 +257,7 @@ pub(crate) struct Menus {
     parent: Option<ControlId>,
     children: SmallVec<[ControlId; 4]>,
     trigger: Option<NodeId>,
-    pending_open: Option<PendingMenuOpen>,
+    pending_open: PendingIntentSlot<PendingMenuOpenPayload>,
     context_anchor: Option<Option<NodeId>>,
     context_point: Option<[f32; 2]>,
     context_authored_focus: bool,
@@ -302,7 +303,7 @@ impl Menus {
             parent: None,
             children: SmallVec::new(),
             trigger: None,
-            pending_open: None,
+            pending_open: PendingIntentSlot::default(),
             context_anchor: None,
             context_point: None,
             context_authored_focus: false,

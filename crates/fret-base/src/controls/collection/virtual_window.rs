@@ -498,11 +498,11 @@ impl BaseRuntime {
             };
             window.push((key, index, values));
         }
-        let editor = tree.focused().filter(|&node| {
-            (tree.is_text_editing(node) || tree.marked_range_utf16(node).is_some())
-                && tree
-                    .focus_surface(SeatId::PRIMARY)
-                    .is_some_and(|surface| tree.can_interact_in(surface, node, Interaction::Edit))
+        let editors = tree.focused_seats().filter_map(|(seat, node)| {
+            let surface = tree.focus_surface(seat)?;
+            ((tree.is_text_editing(node) || tree.marked_range_utf16(node).is_some())
+                && tree.can_interact_for_seat(surface, seat, node, Interaction::Edit))
+            .then_some(node)
         });
         let edits = self.active_edits.iter().filter_map(|&id| {
             let control = self.controls.get(id)?;
@@ -519,8 +519,7 @@ impl BaseRuntime {
         let captures = tree
             .eligible_pointer_captures()
             .map(|capture| capture.target);
-        let targets: SmallVec<[_; 4]> = editor
-            .into_iter()
+        let targets: SmallVec<[_; 4]> = editors
             .chain(edits)
             .chain(captures)
             .filter(|&node| within(tree, node, content))
@@ -646,9 +645,7 @@ impl BaseRuntime {
                 self.choose_collection_item(
                     tree,
                     store,
-                    surface,
-                    seat,
-                    range.source,
+                    (surface, seat, range.source),
                     id,
                     index,
                     OptionChoice::Extend {

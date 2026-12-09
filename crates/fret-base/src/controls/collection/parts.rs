@@ -26,7 +26,7 @@ impl BaseRuntime {
         if let Some(request) = self
             .collection(id)
             .and_then(|collection| collection.open_request.as_ref())
-            && let Some(receipt) = store.edit_settlement_for(request.root, request.tx)
+            && let Some(receipt) = store.edit_settlement_for(request.root, request.origin.key)
         {
             self.settle_collection_open_request(
                 tree,
@@ -328,6 +328,7 @@ impl BaseRuntime {
             return;
         };
         let content = collection.parts.content;
+        collection.reconcile_select_press(tree);
         if collection.content != content {
             collection.clear_select_press(tree);
             collection.open_request = None;
@@ -467,20 +468,21 @@ impl BaseRuntime {
         if open_requested {
             let request = collection.open_request.as_ref().filter(|request| {
                 request.open
-                    && (request.intent.is_none()
-                        || tree.focus_revision_for_seat(request.seat) == request.focus_revision)
+                    && (request.origin.payload.is_none()
+                        || tree.focus_revision_for_seat(request.origin.seat())
+                            == request.focus_revision)
             });
             let (surface, seat) = request.map_or_else(
                 || (tree.interaction_root(control.root), SeatId::PRIMARY),
-                |request| (request.surface.node, request.seat),
+                |request| (request.origin.surface.node, request.origin.seat()),
             );
-            let transaction = request.map(|request| request.tx);
+            let transaction = request.map(|request| request.origin.key);
             if self.present_collection(tree, surface, id, seat, transaction.is_some()) {
                 let intent = self
                     .collection_mut(id)
                     .and_then(|collection| collection.open_request.take())
-                    .filter(|request| request.applied && Some(request.tx) == transaction)
-                    .and_then(|request| request.intent);
+                    .filter(|request| request.applied && Some(request.origin.key) == transaction)
+                    .and_then(|request| request.origin.payload);
                 if let Some(intent) = intent {
                     self.apply_select_open_intent(tree, surface, id, seat, intent);
                 }

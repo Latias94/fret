@@ -205,7 +205,9 @@ impl BaseRuntime {
                 menu.hover_leave = None;
                 menu.branch_hovers.clear();
                 menu.corridor_hovers.clear();
-                menu.context_hold = None;
+                if let Some(hold) = menu.context_hold.take() {
+                    hold.consume_capture(tree);
+                }
                 self.timed.remove(&step.id);
             }
         }
@@ -312,20 +314,16 @@ impl BaseRuntime {
                 contact,
             }) = &close.after
             {
-                if let (
-                    MenuSwitchScope::Bar(bar),
-                    Some(contact @ (device, pointer)),
-                    Some(previous),
-                ) = (target.scope, *contact, close.steps.last())
+                if let (MenuSwitchScope::Bar(bar), Some(contact), Some(previous)) =
+                    (target.scope, *contact, close.steps.last())
                 {
                     let gesture = (close.surface, contact);
                     if self.menu_bar_presses.get(&gesture).is_some_and(|press| {
                         press.bar == Some(bar)
                             && press.menu == previous.id
+                            && press.lease.seat() == close.seat
                             && press.armed
-                            && tree
-                                .pointer_capture_for_device(device, pointer)
-                                .is_some_and(|capture| capture.target == press.capture)
+                            && press.holds_capture(tree)
                     }) {
                         handoff = self
                             .menu_bar_presses
@@ -370,28 +368,21 @@ impl BaseRuntime {
                     target: Some(target),
                     ..
                 }) => {
-                    if let Some((contact @ (device, pointer), mut press)) = handoff
-                        && tree.semantics_id(target.trigger) == target.trigger_identity
-                        && let Some(owner) = self.part_owner(target.trigger)
-                        && self.menu_trigger_enabled(tree, owner.control, target.trigger)
-                        && tree.capture_pointer_for_device(
-                            device,
-                            PointerCapture {
-                                id: pointer,
-                                target: target.trigger,
-                                button: PointerButton::Primary,
-                                pointer_lock: false,
-                                cancel_on_escape: true,
-                            },
-                        )
-                    {
-                        press.menu = owner.control;
-                        press.trigger = target.trigger;
-                        press.identity = target.trigger_identity;
-                        press.capture = target.trigger;
-                        press.panel = None;
-                        self.menu_bar_presses
-                            .insert((close.surface, contact), press);
+                    if let Some((contact, mut press)) = handoff {
+                        if tree.semantics_id(target.trigger) == target.trigger_identity
+                            && let Some(owner) = self.part_owner(target.trigger)
+                            && self.menu_trigger_enabled(tree, owner.control, target.trigger)
+                            && press.lease.transfer_popup_press(tree, target.trigger, true)
+                        {
+                            press.menu = owner.control;
+                            press.trigger = target.trigger;
+                            press.identity = target.trigger_identity;
+                            press.panel = None;
+                            self.menu_bar_presses
+                                .insert((close.surface, contact), press);
+                        } else {
+                            press.lease.release(tree);
+                        }
                     }
                     self.perform_menu_switch(tree, store, target, true);
                 }
@@ -559,12 +550,7 @@ impl BaseRuntime {
         };
         menu.selected_close
             .take_if(|(pending, _, _)| *pending == key);
-        if menu
-            .pending_open
-            .as_ref()
-            .is_some_and(|pending| pending.key == key)
-        {
-            menu.pending_open = None;
+        if menu.pending_open.take_matching(&key).is_some() {
             menu.opening = None;
         }
         if menu

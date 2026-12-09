@@ -705,14 +705,11 @@ pub(in crate::runtime) fn same_selection(previous: &UiValue, next: &UiValue) -> 
 }
 
 impl BaseRuntime {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn choose_collection_item(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        surface: NodeId,
-        seat: SeatId,
-        source: ChangeSource,
+        (surface, seat, source): (NodeId, SeatId, ChangeSource),
         id: ControlId,
         index: usize,
         choice: OptionChoice,

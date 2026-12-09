@@ -1,4 +1,7 @@
-use crate::runtime::next_roving;
+use crate::{
+    logical_axis::{inline_step, is_inline_forward},
+    runtime::next_roving,
+};
 
 use super::*;
 
@@ -18,7 +21,10 @@ impl BaseRuntime {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Matches the runtime activation call"
+    )]
     pub(in crate::runtime) fn activate_menus(
         &mut self,
         tree: &mut UiTree,
@@ -215,19 +221,10 @@ impl BaseRuntime {
         {
             return handled;
         }
+        self.route_context_hold(input);
         if input.cleanup_only || input.composing {
-            if matches!(
-                input.event,
-                InputEvent::PointerUp { .. }
-                    | InputEvent::PointerLeave { .. }
-                    | InputEvent::PointerCancel { .. }
-                    | InputEvent::WindowFocus(false)
-            ) {
-                self.route_context_hold(input);
-            }
             return false;
         }
-        self.route_context_hold(input);
         if let InputEvent::KeyDown {
             stroke,
             repeat: false,
@@ -334,11 +331,14 @@ impl BaseRuntime {
             return false;
         };
         let bar = self.menu_bar_for(input.tree, id);
-        let horizontal = matches!(
-            key,
-            KeyCode::Arrow(NavDirection::Left | NavDirection::Right)
-        );
-        let forward = matches!(key, KeyCode::Arrow(NavDirection::Right)) != rtl(input.tree, target);
+        let right_to_left = is_rtl(input.tree, target);
+        let (horizontal, forward) = match key {
+            KeyCode::Arrow(direction) => (
+                inline_step(direction, right_to_left).is_some(),
+                is_inline_forward(direction, right_to_left),
+            ),
+            _ => (false, false),
+        };
         let submenu_trigger = on_trigger && parent.is_some() && parent != bar;
         let vertical = matches!(key, KeyCode::Arrow(NavDirection::Up | NavDirection::Down));
         if submenu_trigger && horizontal && forward || on_trigger && !submenu_trigger && vertical {

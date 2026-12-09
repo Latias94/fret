@@ -1,5 +1,7 @@
 use fret_core::behaviors::FocusScope;
 
+use crate::controls::pointer_lease::PointerLease;
+
 use super::*;
 
 impl BaseRuntime {
@@ -36,9 +38,7 @@ impl BaseRuntime {
         contact: PointerContact,
     ) -> Option<ControlId> {
         let press = self.menu_bar_presses.get(&(surface, contact))?;
-        press
-            .bar
-            .filter(|_| tree.semantics_id(press.trigger) == press.identity)
+        press.bar.filter(|_| press.holds_capture(tree))
     }
 
     pub(super) fn capture_menu_panel(
@@ -55,48 +55,48 @@ impl BaseRuntime {
         };
         let presentation = popup.presentation;
         let open = popup.open.presented;
-        self.menu_bar_presses
-            .retain(|&(root, contact @ (device, pointer)), press| {
-                if root != surface || press.bar != bar || bar.is_none() && press.menu != id {
-                    return true;
-                }
-                if tree.semantics_id(press.trigger) != press.identity {
+        self.menu_bar_presses.retain(|&(root, contact), press| {
+            if root != surface || press.bar != bar || bar.is_none() && press.menu != id {
+                return true;
+            }
+            if !press.is_current(tree) {
+                press.lease.release(tree);
+                return false;
+            }
+            if open && press.menu == id && press.panel.is_none() && held.contains(&contact) {
+                if !press.lease.transfer_popup_press(tree, content, true) {
+                    press.lease.release(tree);
                     return false;
                 }
-                let live = tree.pointer_capture_for_device(device, pointer);
-                if open && press.menu == id && press.panel.is_none() && held.contains(&contact) {
-                    let captured = if live.is_some_and(|capture| capture.target == press.capture) {
-                        tree.transfer_pointer_capture_for_device(device, pointer, content)
-                    } else {
-                        live.is_none()
-                            && tree.capture_pointer_for_device(
-                                device,
-                                PointerCapture {
-                                    id: pointer,
-                                    target: content,
-                                    button: PointerButton::Primary,
-                                    pointer_lock: false,
-                                    cancel_on_escape: true,
-                                },
-                            )
-                    };
-                    if !captured {
-                        let _ =
-                            tree.release_pointer_capture_for_device(device, pointer, press.capture);
-                        return false;
-                    }
-                    press.capture = content;
-                    press.panel = Some((id, presentation));
-                    return true;
-                }
-                live.is_some_and(|capture| capture.target == press.capture)
-            });
+                press.panel = Some((id, presentation));
+                return true;
+            }
+            press.lease.has_capture(tree)
+        });
+    }
+
+    pub(super) fn reconcile_menu_bar_presses(&mut self, tree: &mut UiTree) {
+        self.menu_bar_presses.retain(|_, press| {
+            if press.holds_capture(tree) {
+                return true;
+            }
+            press.lease.release(tree);
+            false
+        });
     }
 
     pub(super) fn route_menu_bar_press(&mut self, input: &mut RoutedInput<'_>) -> Option<bool> {
-        if matches!(input.event, InputEvent::WindowFocus(false)) {
-            self.menu_bar_presses
-                .retain(|&(surface, _), _| surface != input.surface);
+        if !matches!(input.event, InputEvent::PointerUp { .. }) {
+            self.menu_bar_presses.retain(|_, press| {
+                if !press.lease.matches_cancel(input.pointer_route())
+                    && press.holds_capture(input.tree)
+                {
+                    true
+                } else {
+                    press.lease.release(input.tree);
+                    false
+                }
+            });
         }
         let contact @ (device, pointer) = input.pointer_contact()?;
         let gesture = (input.surface, contact);
@@ -105,9 +105,10 @@ impl BaseRuntime {
                 button: PointerButton::Primary,
                 point,
                 ..
-            } if input
-                .tree
-                .pointer_hover_eligible_for_device(device, pointer) =>
+            } if !input.cleanup_only
+                && input
+                    .tree
+                    .pointer_hover_eligible_for_device(device, pointer) =>
             {
                 let (id, trigger) = self.target(input.tree, input.target?)?;
                 let bar = self.enclosing_menu(input.tree, self.controls[id].root);
@@ -132,17 +133,16 @@ impl BaseRuntime {
                         trigger,
                         Interaction::Activate,
                     )
-                    || !input.tree.capture_pointer_for_device(
-                        device,
-                        PointerCapture {
-                            id: pointer,
-                            target: trigger,
-                            button: PointerButton::Primary,
-                            pointer_lock: false,
-                            cancel_on_escape: true,
-                        },
-                    )
                 {
+                    return None;
+                }
+                let mut lease = PointerLease::new_pointer_with_button(
+                    input.tree,
+                    input.pointer_route(),
+                    trigger,
+                    PointerButton::Primary,
+                )?;
+                if !lease.claim_popup_press(input.tree) {
                     return None;
                 }
                 self.menu_bar_presses.insert(
@@ -152,7 +152,7 @@ impl BaseRuntime {
                         menu: id,
                         trigger,
                         identity: input.tree.semantics_id(trigger),
-                        capture: trigger,
+                        lease,
                         panel: None,
                         origin: point,
                         armed: false,
@@ -177,11 +177,12 @@ impl BaseRuntime {
             } => {
                 let press = self.menu_bar_presses.remove(&gesture)?;
                 let armed = press.armed || press.moved(point);
-                if input
-                    .capture_before
-                    .is_some_and(|capture| capture.target == press.capture)
-                    && input.target == Some(press.capture)
-                    && input.tree.semantics_id(press.trigger) == press.identity
+                if press.is_current(input.tree)
+                    && press.lease.accepts_release(
+                        input.pointer_route(),
+                        input.capture_before,
+                        press.lease.owner.node,
+                    )
                     && armed
                     && let Some((opened, generation)) = press.panel
                     && matches!(&self.controls[opened].behavior, Behavior::Menus(menu)
@@ -226,16 +227,6 @@ impl BaseRuntime {
                     );
                 }
                 Some(true)
-            }
-            InputEvent::PointerCancel { .. } | InputEvent::PointerLeave { .. } => {
-                if let Some(press) = self.menu_bar_presses.remove(&gesture) {
-                    let _ = input.tree.release_pointer_capture_for_device(
-                        device,
-                        pointer,
-                        press.capture,
-                    );
-                }
-                None
             }
             _ => None,
         }
@@ -385,13 +376,21 @@ pub(in crate::runtime) struct MenuBarPress {
     pub(super) menu: ControlId,
     pub(super) trigger: NodeId,
     pub(super) identity: u64,
-    pub(super) capture: NodeId,
+    pub(super) lease: PointerLease,
     pub(super) panel: Option<(ControlId, u64)>,
     origin: [f32; 2],
     pub(super) armed: bool,
 }
 
 impl MenuBarPress {
+    fn is_current(&self, tree: &UiTree) -> bool {
+        tree.semantics_id(self.trigger) == self.identity && self.lease.is_pointer_live(tree)
+    }
+
+    pub(super) fn holds_capture(&self, tree: &UiTree) -> bool {
+        self.is_current(tree) && self.lease.has_capture(tree)
+    }
+
     pub(super) fn moved(&self, point: [f32; 2]) -> bool {
         (point[0] - self.origin[0]).hypot(point[1] - self.origin[1]) >= 5.0
     }

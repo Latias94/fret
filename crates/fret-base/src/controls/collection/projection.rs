@@ -273,7 +273,6 @@ impl Collection {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn project_opener(
         &self,
         projector: &ControlProjector,
