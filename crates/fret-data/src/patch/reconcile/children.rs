@@ -313,6 +313,7 @@ impl MountedBlueprint {
         }
         let spawned = previous.is_none();
         let mut reset = false;
+        let mut container_shift = false;
         let mut occupant_retired = context.occupant_retired;
         let id = if let Some(index) = previous {
             let id = std::mem::take(&mut old[index]);
@@ -357,22 +358,26 @@ impl MountedBlueprint {
                     let owner_unproved = old.identity.ordinal.is_some()
                         && !item.children.is_empty()
                         && witnessed_container.is_none();
-                    let reason = if ancestor_reset
+                    let owner_boundary = ancestor_reset
                         || row_rebound
                         || old.tag != node.tag
                         || old.owner != node.owner
-                        || owner_unproved
+                        || owner_unproved;
+                    let route_changed =
+                        old.writes != node.writes || old.text_edit != node.text_edit || resumed;
+                    container_shift = !owner_boundary && !route_changed;
+                    #[cfg(feature = "hot-reload")]
                     {
-                        crate::patch::ReloadResetReason::OwnerBoundaryReset
-                    } else if old.writes != node.writes
-                        || old.text_edit != node.text_edit
-                        || resumed
-                    {
-                        crate::patch::ReloadResetReason::RouteChanged
-                    } else {
-                        crate::patch::ReloadResetReason::ContainerShift
-                    };
-                    resets.reasons.insert(id, reason);
+                        use crate::patch::ReloadResetReason;
+                        let reason = if owner_boundary {
+                            ReloadResetReason::OwnerBoundaryReset
+                        } else if route_changed {
+                            ReloadResetReason::RouteChanged
+                        } else {
+                            ReloadResetReason::ContainerShift
+                        };
+                        resets.reasons.insert(id, reason);
+                    }
                 }
                 let focused: SmallVec<[_; 1]> = tree
                     .focused_seats()
@@ -448,6 +453,8 @@ impl MountedBlueprint {
                 self.remove(tree, store, root);
             }
             resets.nodes.insert(id);
+            container_shift = false;
+            #[cfg(feature = "hot-reload")]
             if resets.reload {
                 resets
                     .reasons
@@ -490,6 +497,13 @@ impl MountedBlueprint {
         }
         let old = self.nodes.insert(id, node);
         let node = &mut self.nodes[id];
+        if old
+            .as_ref()
+            .is_none_or(|old| old.host_container != node.host_container)
+            && store.mount_changes_mut(self.token).track_changes
+        {
+            store.track_mount_node(self.token, id, node.host_container);
+        }
         if let Some(links) = &mut self.links {
             links.register(
                 tree,
@@ -528,6 +542,7 @@ impl MountedBlueprint {
         );
         if authored_route_changed {
             if resets.reload && old.is_some() {
+                #[cfg(feature = "hot-reload")]
                 resets.changed_routes.insert(id);
                 if let Some(drag) = self.drag_rules.get(&id) {
                     drag.renew_source(tree, id, Arc::downgrade(&self.lifetime));
@@ -655,9 +670,7 @@ impl MountedBlueprint {
             id,
             children,
             ReconcileContext {
-                ancestor_reset: reset
-                    && resets.reasons.get(&id)
-                        != Some(&crate::patch::ReloadResetReason::ContainerShift),
+                ancestor_reset: reset && !container_shift,
                 virtual_subtree,
                 occupant_retired,
             },
@@ -839,14 +852,35 @@ impl MountedBlueprint {
             }
         }
         let mut nodes: SmallVec<[NodeId; 16]> = smallvec![root];
+        let mut lost_mounts = SmallVec::<[_; 4]>::new();
         while let Some(id) = nodes.pop() {
             nodes.extend_from_slice(tree.children(id));
-            self.forget_node(tree, store, id);
+            if let Some(token) = store
+                .mount_at_root(tree.id(), id)
+                .filter(|&token| token != self.token)
+            {
+                lost_mounts.push((id, token));
+            }
+            self.forget_node_state(tree, store, id);
         }
         let _ = tree.remove_subtree(root);
+        for (root, token) in lost_mounts {
+            Self::retire_removed_child(tree, store, root, token);
+        }
     }
 
+    /// Forgets a node already removed by choreography.
     pub(super) fn forget_node(&mut self, tree: &mut UiTree, store: &mut DataStore, id: NodeId) {
+        self.forget_node_state(tree, store, id);
+        if let Some(token) = store
+            .mount_at_root(tree.id(), id)
+            .filter(|&token| token != self.token)
+        {
+            Self::retire_removed_child(tree, store, id, token);
+        }
+    }
+
+    fn forget_node_state(&mut self, tree: &mut UiTree, store: &mut DataStore, id: NodeId) {
         self.layers.remove(&id);
         self.retiring_layers.remove(&id);
         self.drag_rules.remove(&id);
@@ -867,8 +901,9 @@ impl MountedBlueprint {
             store
                 .mount_changes_mut(self.token)
                 .remove(id, node.host_container);
-            store.unsubscribe_node(tree.id(), id);
-            store.events.remove(&(tree.id(), id));
+            store.untrack_mount_node(self.token, id);
         }
+        store.unsubscribe_node(tree.id(), id);
+        store.events.remove(&(tree.id(), id));
     }
 }

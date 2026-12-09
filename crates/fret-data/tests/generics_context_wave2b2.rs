@@ -1697,8 +1697,12 @@ fn replace_portable_type(node: &mut serde_json::Value, ty: &str) {
         .iter_mut()
         .find(|entry| entry["name"] == "@type")
         .unwrap();
-    assert!(entry["value"]["Literal"]["Str"].is_string());
-    entry["value"]["Literal"] = serde_json::to_value(UiValue::from(ty)).unwrap();
+    assert!(entry["value"].get("Type").is_some());
+    entry["value"]["Type"] = if let Some(inner) = ty.strip_suffix('?') {
+        serde_json::json!({"Nullable": {"Name": inner}})
+    } else {
+        serde_json::json!({"Name": ty})
+    };
 }
 
 #[test]

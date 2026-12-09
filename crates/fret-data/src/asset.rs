@@ -1,5 +1,6 @@
 //! Logical asset names and synchronous provider polling for `.fret` imports.
 
+#[cfg(feature = "source")]
 mod loader;
 pub mod material;
 mod package;
@@ -7,7 +8,10 @@ mod provider;
 mod resource;
 mod visibility;
 
-pub use loader::AssetLoader;
+#[cfg(feature = "source")]
+pub(crate) use loader::LoadProvenance;
+#[cfg(feature = "source")]
+pub use loader::{AssetLoader, AssetLoaderConfig};
 pub use package::{PackageRootError, PackageRoots};
 pub use provider::{CompositeAssetProvider, MemoryAssetProvider};
 pub use resource::{ResourceStatus, TextureResolution};
@@ -15,21 +19,47 @@ pub(crate) use resource::{binding_path, binding_uri, texture_id, texture_resolut
 pub(crate) use visibility::{ImportDag, ModuleNames, ModuleScope, TokenLinks, visibility};
 pub use visibility::{ImportItem, SymbolKind, Visibility, VisibleBinding};
 
-use crate::SandboxPolicy;
-use crate::blueprint::{
-    BlueprintError, BlueprintNode, Diagnostic, SourceSnapshot, SourceSpan, SourceStore,
-    UiBlueprint, invalid, source_span,
-};
+use crate::blueprint::{BlueprintError, Diagnostic, SourceSpan, UiBlueprint, invalid};
 use crate::macros::{accessors, data_records};
+#[cfg(feature = "source")]
+use crate::{
+    SandboxPolicy,
+    blueprint::{BlueprintNode, SourceSnapshot, SourceStore, source_span},
+};
 use package::EMPTY_PACKAGE_ROOTS;
+#[cfg(feature = "source")]
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
-use std::{collections::hash_map::Entry, fmt, rc::Rc, sync::Arc};
+#[cfg(feature = "source")]
+use std::{collections::hash_map::Entry, rc::Rc};
+use std::{fmt, sync::Arc};
 use thiserror::Error;
 
+fn conflict(
+    blueprint: &UiBlueprint,
+    span: SourceSpan,
+    message: String,
+    previous: SourceSpan,
+    previous_message: String,
+) -> BlueprintError {
+    let mut error = blueprint.attach_error_source(invalid(span, message));
+    if let Some(source) = blueprint.source_snapshots.get(previous.file_id as usize) {
+        error.diagnostics.push(Diagnostic::new(
+            Arc::clone(source),
+            previous,
+            previous_message,
+            None,
+        ));
+    }
+    error
+}
+
+#[cfg(feature = "source")]
 const MAX_IMPORT_DEPTH: usize = 32;
+#[cfg(feature = "source")]
 const MAX_IMPORT_FILES: usize = 256;
+#[cfg(feature = "source")]
 const MAX_IMPORT_PROJECTIONS: usize = 512;
 
 data_records! {
@@ -58,6 +88,7 @@ data_records! {
         /// File ID of the exact target projection in this load.
         pub target: u32,
     }
+    #[cfg(feature = "source")]
     [] pub enum LoadOutcome {
         Ready(UiBlueprint),
         Pending {
@@ -377,6 +408,7 @@ pub fn poll_asset(provider: &mut dyn AssetProvider, uri: &AssetUri) -> AssetStat
 
 /// Loads a blueprint or reports pending URIs and the source projections read so far.
 /// Retry from the original URI when a pending asset or a recorded dependency changes.
+#[cfg(feature = "source")]
 pub fn load_blueprint(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
@@ -385,6 +417,7 @@ pub fn load_blueprint(
 }
 
 /// Loads from a provider and reuses live source snapshots for unchanged revisions.
+#[cfg(feature = "source")]
 pub fn load_blueprint_with_sources(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
@@ -394,6 +427,7 @@ pub fn load_blueprint_with_sources(
 }
 
 /// Loads an untrusted blueprint, authorizing the entry URI and each import before fetching.
+#[cfg(feature = "source")]
 pub fn load_blueprint_with_policy(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
@@ -403,6 +437,7 @@ pub fn load_blueprint_with_policy(
 }
 
 /// Loads an untrusted blueprint and reuses live snapshots of unchanged source revisions.
+#[cfg(feature = "source")]
 pub fn load_blueprint_with_sources_and_policy(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
@@ -414,12 +449,13 @@ pub fn load_blueprint_with_sources_and_policy(
         .load(uri)
 }
 
+#[cfg(feature = "source")]
 fn load(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
     sources: &mut SourceStore,
-    policy: Option<&SandboxPolicy>,
-    config: loader::Config<'_>,
+    policies: loader::SourcePolicies<'_>,
+    limits: fret_syntax::ParseLimits,
 ) -> Result<LoadOutcome, BlueprintError> {
     let uri = provider
         .package_roots()
@@ -427,8 +463,8 @@ fn load(
         .map_err(|error| invalid(SourceSpan::default(), format!("{uri}: {error}")))?;
     sources.prune();
     let mut load = Load {
-        policy,
-        config,
+        policies,
+        limits,
         ..Load::default()
     };
     load.visit(provider, sources, &uri, SmolStr::default(), None, None)
@@ -441,9 +477,7 @@ fn load(
             error
         })?;
     if load.pending.is_empty() {
-        let blueprint = load.finish(provider.package_roots())?;
-        loader::validate_scopes(&blueprint, config.custom_tags)?;
-        Ok(LoadOutcome::Ready(blueprint))
+        Ok(LoadOutcome::Ready(load.finish(provider.package_roots())?))
     } else {
         Ok(LoadOutcome::Pending {
             uris: load.pending,
@@ -452,10 +486,11 @@ fn load(
     }
 }
 
+#[cfg(feature = "source")]
 #[derive(Default)]
 struct Load<'policy> {
-    policy: Option<&'policy SandboxPolicy>,
-    config: loader::Config<'policy>,
+    policies: loader::SourcePolicies<'policy>,
+    limits: fret_syntax::ParseLimits,
     visiting: Vec<AssetUri>,
     snapshots: FxHashMap<AssetUri, Snapshot>,
     dependencies: Vec<AssetDependency>,
@@ -465,12 +500,14 @@ struct Load<'policy> {
     pending: Vec<AssetUri>,
 }
 
+#[cfg(feature = "source")]
 struct Snapshot {
     document: Option<Document>,
     projections: FxHashMap<(SmolStr, Option<SourceSpan>), Option<u32>>,
     heights: [usize; 2],
 }
 
+#[cfg(feature = "source")]
 struct Document {
     declarations: Vec<BlueprintNode>,
     imports: Rc<[Import]>,
@@ -479,6 +516,7 @@ struct Document {
     file_id: u32,
 }
 
+#[cfg(feature = "source")]
 struct Import {
     target: Result<AssetUri, InvalidAssetUri>,
     alias: Option<SmolStr>,
@@ -489,6 +527,7 @@ struct Import {
     theme: Option<SourceSpan>,
 }
 
+#[cfg(feature = "source")]
 struct ImportSite<'a> {
     base: &'a AssetUri,
     source: &'a Arc<SourceSnapshot>,
@@ -496,12 +535,14 @@ struct ImportSite<'a> {
     path: SourceSpan,
 }
 
+#[cfg(feature = "source")]
 #[derive(Clone, Copy)]
 struct ThemeImport {
     block: SourceSpan,
     directive: SourceSpan,
 }
 
+#[cfg(feature = "source")]
 impl Document {
     fn parse(
         package_roots: &PackageRoots,
@@ -561,11 +602,12 @@ impl Document {
     }
 }
 
+#[cfg(feature = "source")]
 impl ImportSite<'_> {
     fn resolution_error(
         &self,
         provider: &mut dyn AssetProvider,
-        policy: Option<&SandboxPolicy>,
+        policies: loader::SourcePolicies<'_>,
         describe: impl FnOnce(&str) -> String,
     ) -> BlueprintError {
         let authored = self
@@ -575,7 +617,7 @@ impl ImportSite<'_> {
             .and_then(|literal| std::str::from_utf8(literal).ok())
             .and_then(fret_syntax::decode_string_literal);
         let message = describe(authored.as_deref().unwrap_or("<import>"));
-        let suggestion = authored.and_then(|path| self.suggestion(provider, policy, &path));
+        let suggestion = authored.and_then(|path| self.suggestion(provider, policies, &path));
         let summary = suggestion.as_ref().map_or_else(
             || message.clone(),
             |path| format!("{message}. Did you mean {path}?"),
@@ -593,7 +635,7 @@ impl ImportSite<'_> {
     fn suggestion(
         &self,
         provider: &mut dyn AssetProvider,
-        policy: Option<&SandboxPolicy>,
+        policies: loader::SourcePolicies<'_>,
         authored: &str,
     ) -> Option<SmolStr> {
         let filename = authored.rfind('/').map_or(0, |slash| slash + 1)..authored.len();
@@ -622,9 +664,8 @@ impl ImportSite<'_> {
                 };
                 // Treat a suggestion as a separate, authorized probe. Only the
                 // authored import can add a dependency or leave the load pending.
-                if policy.is_some_and(|policy| {
-                    policy.check_asset(candidate.as_str(), self.path).is_err()
-                }) || !matches!(poll_asset(provider, &candidate), AssetStatus::Ready { .. })
+                if policies.check_asset(&candidate, self.path).is_err()
+                    || !matches!(poll_asset(provider, &candidate), AssetStatus::Ready { .. })
                 {
                     continue;
                 }
@@ -637,6 +678,7 @@ impl ImportSite<'_> {
     }
 }
 
+#[cfg(feature = "source")]
 impl Load<'_> {
     fn visit(
         &mut self,
@@ -686,9 +728,7 @@ impl Load<'_> {
                         format!("import file limit of {MAX_IMPORT_FILES} exceeded"),
                     ));
                 }
-                if let Some(policy) = self.policy {
-                    policy.check_asset(uri.as_str(), span)?;
-                }
+                self.policies.check_asset(uri, span)?;
                 let document = match poll_asset(provider, uri) {
                     AssetStatus::Ready { bytes, rev } => Some(Document::parse(
                         provider.package_roots(),
@@ -697,12 +737,12 @@ impl Load<'_> {
                         file_id,
                         bytes,
                         rev,
-                        self.config.limits,
+                        self.limits,
                     )?),
                     AssetStatus::Pending => None,
                     AssetStatus::NotFound => {
                         return Err(match site {
-                            Some(site) => site.resolution_error(provider, self.policy, |path| {
+                            Some(site) => site.resolution_error(provider, self.policies, |path| {
                                 format!("asset `{path}` not found")
                             }),
                             None => invalid(span, format!("asset `{uri}` not found")),
@@ -764,7 +804,7 @@ impl Load<'_> {
                 },
             };
             let target = import.target.as_ref().map_err(|error| {
-                site.resolution_error(provider, self.policy, |path| {
+                site.resolution_error(provider, self.policies, |path| {
                     format!("{uri}: import `{path}`: {error}")
                 })
             })?;
@@ -870,6 +910,7 @@ impl Load<'_> {
             source_snapshots: self.source_snapshots,
             package_roots: package_roots.clone(),
             localization: FxHashMap::default(),
+            load_config: LoadProvenance::default(),
             module_scopes: Arc::default(),
             import_dag: Arc::new(import_dag),
             token_links: Arc::default(),
@@ -889,6 +930,7 @@ impl Load<'_> {
     }
 }
 
+#[cfg(feature = "source")]
 fn theme_declaration(node: &BlueprintNode) -> bool {
     matches!(
         node.tag.as_str(),
@@ -896,6 +938,7 @@ fn theme_declaration(node: &BlueprintNode) -> bool {
     )
 }
 
+#[cfg(feature = "source")]
 fn splice_theme_imports(
     declarations: &mut [BlueprintNode],
     overlays: &mut FxHashMap<SourceSpan, Vec<BlueprintNode>>,
@@ -923,6 +966,7 @@ fn splice_theme_imports(
     }
 }
 
+#[cfg(feature = "source")]
 fn project_spans(nodes: &mut [BlueprintNode], file_id: u32) {
     for node in nodes {
         node.span.file_id = file_id;

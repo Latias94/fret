@@ -467,6 +467,109 @@ fn world_glyph_density_leaves_the_environment_unchanged() {
 }
 
 #[test]
+fn finish_reuses_custom_leaf_measurement_during_container_correction() {
+    use fret_core::{
+        NodeId,
+        layout::{AvailableSpace, Size},
+        paint::{PaintCache, PaintOverlay, PaintOverlayContext},
+        text::ResolvedTextStyle,
+    };
+    use fret_data::frame::SurfaceFrame;
+    use fret_render::{DrawList, Rect};
+
+    struct Overlay {
+        leaf: NodeId,
+        painted: Option<Rect>,
+    }
+
+    impl PaintOverlay for Overlay {
+        fn bounds(&self, node: NodeId, bounds: Rect) -> Option<Rect> {
+            (node == self.leaf).then_some(bounds)
+        }
+
+        fn paint(&mut self, _: &UiTree, context: PaintOverlayContext, _: &mut DrawList) {
+            assert!(self.painted.replace(context.bounds).is_none());
+        }
+    }
+
+    let fixture = |tracks| {
+        let program = parse_blueprint(&format!(
+            r#"@fret(1)
+            template Main {{
+                grid @container(axis: inline) {{
+                    width: 180px; min-width: 0px; flex-shrink: 0;
+                    grid-template-columns: {tracks};
+                    custom {{ key: "leaf"; width: 100%; }}
+                }}
+            }}"#,
+        ))
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mounted = program
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap();
+        let root = mounted.root();
+        let leaf = tree.find_by_key(root, "leaf").unwrap();
+        let input = SurfaceFrameInput::new(root, ViewportMetrics::new([200.0, 120.0]), 1.0, 0.0);
+        (tree, store, mounted, input, leaf)
+    };
+    let measure = |_,
+                   kind: &NodeKind,
+                   _: ResolvedTextStyle<'_>,
+                   known: Size<Option<f32>>,
+                   available: Size<AvailableSpace>| {
+        if !matches!(kind, NodeKind::Custom { .. }) {
+            return Size::ZERO;
+        }
+        let width = known.width.unwrap_or(match available.width {
+            AvailableSpace::Definite(width) => width,
+            _ => 180.0,
+        });
+        Size {
+            width,
+            height: if width < 100.0 { 48.0 } else { 24.0 },
+        }
+    };
+    let layout_once = |tracks| {
+        let (mut tree, _store, _mounted, input, leaf) = fixture(tracks);
+        input.layout_with_measure(&mut tree, &mut TextLayoutCache::new(), measure);
+        tree.bounds(leaf).unwrap()
+    };
+    let adaptive_tracks = r#"$(self.width) > 100px ? "90px 90px" : "180px""#;
+    let first = layout_once(adaptive_tracks);
+    let cold = layout_once(r#""90px 90px""#);
+    assert_eq!([first.width, first.height], [180.0, 24.0]);
+    assert_eq!([cold.width, cold.height], [90.0, 48.0]);
+
+    let (mut tree, mut store, _mounted, input, leaf) = fixture(adaptive_tracks);
+    let mut overlay = Overlay {
+        leaf,
+        painted: None,
+    };
+    let paint_overlay = &mut overlay;
+    let mut overlay_layout = None;
+    let result = SurfaceFrame {
+        tree: &mut tree,
+        store: &mut store,
+        text: &mut TextLayoutCache::new(),
+        paint_cache: &mut PaintCache::new(),
+        draw_list: &mut DrawList::new(),
+    }
+    .finish(input, |input, tree, text| {
+        input.layout_with_measure(tree, text, measure);
+        overlay_layout = tree.bounds(leaf);
+        Some(paint_overlay)
+    });
+    assert!(result.repainted);
+    assert_eq!(tree.bounds(leaf), Some(cold), "first layout was {first:?}");
+    assert_eq!(overlay_layout, Some(cold));
+    assert_eq!(overlay.painted, Some(cold));
+}
+
+#[test]
 fn steady_surface_frames_and_environment_publication_do_not_allocate() {
     use fret_core::{NodeKind, NodeStyle, paint::PaintCache};
     use fret_data::frame::SurfaceFrame;

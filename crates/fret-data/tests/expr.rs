@@ -149,7 +149,14 @@ fn subtracts_from_dotted_tokens_and_preserves_length_units() {
         ("$(space.lg) * 3", Measure(Length::Rem(4.5))),
         ("2 * $(space.lg)", Measure(Length::Rem(3.0))),
         ("-$(space.lg) / 3", Measure(Length::Rem(-0.5))),
-        ("$(space.lg) + $(font.size-md)", text("calc(1.5rem + 6px)")),
+        (
+            "$(space.lg) + $(font.size-md)",
+            fret_core::layout::CalcLengths::compose(
+                "+",
+                &[Measure(Length::Rem(1.5)), Measure(Length::Px(6.0))],
+            )
+            .unwrap(),
+        ),
         ("$(space.lg) - 4", Null),
     ] {
         assert_eq!(evaluate(&expression(source), &values), expected, "{source}");

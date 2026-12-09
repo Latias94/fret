@@ -1,17 +1,26 @@
 use fret_core::layout::{LayoutPass, ViewportMetrics};
 use fret_core::{NodeId, UiTree};
-use fret_data::{DataStore, blueprint::parse_blueprint, patch::mount_blueprint};
+use fret_data::{
+    DataStore,
+    blueprint::parse_blueprint,
+    patch::{CustomTagSpec, MountedBlueprint, mount_blueprint_with_tags},
+};
 use fret_render::Rect;
 
-fn mount(source: &str) -> (UiTree, DataStore, fret_data::patch::MountedBlueprint) {
+fn mount(source: &str) -> (UiTree, DataStore, MountedBlueprint) {
+    mount_with_tags(source, &[])
+}
+
+fn mount_with_tags(source: &str, tags: &[CustomTagSpec]) -> (UiTree, DataStore, MountedBlueprint) {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mounted = mount_blueprint(
+    let mounted = mount_blueprint_with_tags(
         &mut tree,
         &mut store,
         parse_blueprint(source).unwrap(),
         "Main",
         None,
+        tags,
     )
     .unwrap();
     (tree, store, mounted)
@@ -415,6 +424,148 @@ template Main {
         cold_narrow.2.len(),
         cold_wide.2.len()
     );
+}
+
+#[test]
+fn container_correction_matches_cold_layout_across_scroll_gutters_and_dpi() {
+    use std::ops::Range;
+
+    use fret_core::{
+        layout::{Overflow, RootSizing},
+        paint::PaintCache,
+        text::TextLayoutCache,
+    };
+    use fret_data::frame::{SurfaceFrame, SurfaceFrameInput};
+    use fret_render::DrawList;
+
+    const SOURCE: &str = r#"
+@fret(1)
+template Main {
+    col @container(axis: inline) {
+        key: "panel"; width: 100vw; min-width: 0px; flex-shrink: 0; height: PANEL_HEIGHT;
+        scroller {
+            key: "scroller"; width: 100%; height: 50%; flex-shrink: 0;
+            flex-direction: "column"; scroll-mode: "GUTTER";
+            text {
+                key: "caption"; width: 100%; height: 60px; min-width: 0px; flex-shrink: 0;
+                font-size: 14px; line-height: 14px;
+                value: "A caption wraps across the scroll viewport.";
+            }
+        }
+    }
+}
+"#;
+    // The caption fits at 120px. Give the fit samples more than 1px of spare
+    // scroller height so the auto gutter can disappear on the way back up.
+    const WIDTHS: [f32; 7] = [108.5, 118.5, 119.5, 119.75, 122.25, 123.5, 144.5];
+    const TAGS: [CustomTagSpec; 1] = [CustomTagSpec::new("scroller", &[])
+        .with_default_overflow(Overflow::Visible, Overflow::Auto)];
+
+    #[derive(Debug, PartialEq)]
+    struct LayoutSample {
+        panel: Rect,
+        scroller: Rect,
+        viewport: Rect,
+        scroll_limit: [f32; 2],
+        caption: Rect,
+        lines: Vec<(Range<usize>, Rect)>,
+    }
+
+    let text_cache = || {
+        let mut text = TextLayoutCache::new();
+        text.font_collection_mut().clear();
+        assert_eq!(
+            text.register_font_bytes(include_bytes!(
+                "../../../registries/fret-ui-app/fonts/InterVariable.ttf"
+            )),
+            1
+        );
+        text
+    };
+    let sample = |tree: &UiTree, text: &mut TextLayoutCache, root| {
+        let scroller = tree.find_by_key(root, "scroller").unwrap();
+        let caption = tree.find_by_key(root, "caption").unwrap();
+        LayoutSample {
+            panel: keyed(tree, root, "panel"),
+            scroller: tree.bounds(scroller).unwrap(),
+            viewport: tree.scroll_viewport_rect(scroller).unwrap(),
+            scroll_limit: tree.scroll_limit(scroller),
+            caption: tree.bounds(caption).unwrap(),
+            lines: text.semantic_lines(tree, caption).collect(),
+        }
+    };
+
+    for gutter in ["auto", "reserve"] {
+        let source = SOURCE.replace("GUTTER", gutter);
+        for scale in [1.0, 1.25, 1.5] {
+            let input = |root, width| {
+                SurfaceFrameInput::new(root, ViewportMetrics::new([width, 180.0]), scale, 0.0)
+            };
+            let cold = WIDTHS.map(|width| {
+                // The panel's proved width is 100vw in logical pixels. Author that height
+                // directly so the reference uses a fresh solve without layout feedback.
+                let (mut tree, _store, mounted) = mount_with_tags(
+                    &source.replace("PANEL_HEIGHT", &format!("{width}px")),
+                    &TAGS,
+                );
+                let mut text = text_cache();
+                let root = mounted.root();
+                input(root, width).layout(&mut tree, &mut text);
+                sample(&tree, &mut text, root)
+            });
+            let narrow = cold.first().unwrap();
+            let wide = cold.last().unwrap();
+            let overflowing = &cold[3];
+            let fitting = &cold[4];
+            assert!(overflowing.scroll_limit[1] > 0.0, "{gutter} at {scale}x");
+            assert_eq!(fitting.scroll_limit[1], 0.0, "{gutter} at {scale}x");
+            assert!(overflowing.viewport.width < overflowing.scroller.width);
+            assert_eq!(
+                fitting.viewport.width < fitting.scroller.width,
+                gutter == "reserve"
+            );
+            assert!(narrow.lines.len() > wide.lines.len() && wide.lines.len() > 1);
+
+            let (mut tree, mut store, mut mounted) =
+                mount_with_tags(&source.replace("PANEL_HEIGHT", "$(self.width)"), &TAGS);
+            let mut text = text_cache();
+            let mut paint_cache = PaintCache::new();
+            let mut draw_list = DrawList::new();
+            let root = mounted.root();
+            for index in (0..WIDTHS.len()).chain((0..WIDTHS.len() - 1).rev()) {
+                let width = WIDTHS[index];
+                let input = input(root, width);
+                SurfaceFrame {
+                    tree: &mut tree,
+                    store: &mut store,
+                    text: &mut text,
+                    paint_cache: &mut paint_cache,
+                    draw_list: &mut draw_list,
+                }
+                .step(input, [&mut mounted], |_| {})
+                .unwrap();
+                assert_eq!(
+                    sample(&tree, &mut text, root),
+                    cold[index],
+                    "{gutter} at {scale}x, {width}px"
+                );
+
+                let flush = mounted.flush(&mut tree, &mut store).unwrap();
+                assert_eq!(
+                    flush.bindings_evaluated, 0,
+                    "{gutter} at {scale}x, {width}px"
+                );
+                assert!(
+                    !tree.needs_layout(
+                        &LayoutPass::new(input.viewport)
+                            .for_root(root, RootSizing::Surface)
+                            .for_surface(input.render_surface())
+                            .with_text(&mut text, scale)
+                    )
+                );
+            }
+        }
+    }
 }
 
 #[test]

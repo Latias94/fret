@@ -4,10 +4,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::{SmolStr, format_smolstr};
 
 use super::{SymbolKind, Visibility};
-use crate::asset::{AssetUri, ImportEdge, loader};
+use crate::asset::{AssetUri, ImportEdge, conflict};
 use crate::blueprint::{
     BlueprintError, BlueprintNode, Parsed, PropExpr, SourceSpan, UiBlueprint, invalid,
 };
+#[cfg(feature = "source")]
 use crate::expr::{parse_body, query_path};
 use crate::value::is_system_token;
 
@@ -352,7 +353,7 @@ impl TokenLinks {
                     .iter()
                     .find(|previous| previous.file_id == span.file_id)
                 {
-                    return Err(loader::conflict(
+                    return Err(conflict(
                         source,
                         span,
                         "duplicate token override in this scope".into(),
@@ -370,7 +371,7 @@ impl TokenLinks {
                 winners.push(span);
             }
             if let [left, right, ..] = winners.as_slice() {
-                return Err(loader::conflict(
+                return Err(conflict(
                     source,
                     *right,
                     "ambiguous token overrides from incomparable modules".into(),
@@ -804,6 +805,7 @@ impl UiBlueprint {
             };
             match &entry.value {
                 PropExpr::Token(name) => check(name)?,
+                #[cfg(feature = "source")]
                 PropExpr::Expression(text) if text.contains("$(") => {
                     let block = entry.annotation.as_deref() == Some("@pure-block");
                     if let Ok((body, _)) = parse_body(text, block) {
@@ -949,7 +951,7 @@ impl UiBlueprint {
         {
             return None;
         }
-        Some(loader::conflict(
+        Some(conflict(
             self,
             companion_import_span(self, second)?,
             format!("ambiguous companion palette for token `{name}`"),

@@ -5,10 +5,20 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CompiledExpr, ExprCode, ExprOp, ExpressionScope, Ops, Program, ScanCost, UiValue,
+    CompiledExpr, ExprCode, ExprOp, ExpressionScope, Ops, PathId, Program, ScanCost, SelfMetric,
+    UiValue,
     compiler::{ColorSpace, Intrinsic, MatchTable, PortablePattern},
 };
 use crate::value::PathInterner;
+
+const METRIC_READS: [&str; 6] = [
+    "$self.width",
+    "$self.height",
+    "$self.content-width",
+    "$self.content-height",
+    "$self.available-width",
+    "$self.available-height",
+];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Expression {
@@ -68,8 +78,10 @@ pub(crate) enum Instruction {
 }
 
 impl Expression {
-    pub(crate) fn encode(expression: &CompiledExpr, symbols: &PathInterner) -> Option<Self> {
-        let name = |id| symbols.resolve(id).map(str::to_owned);
+    pub(crate) fn encode(
+        expression: &CompiledExpr,
+        name: &impl Fn(PathId) -> Option<String>,
+    ) -> Option<Self> {
         Some(match expression {
             CompiledExpr::Direct(path) => Self::Read(name(*path)?),
             CompiledExpr::StackOps(code) => Self::Stack(
@@ -79,9 +91,12 @@ impl Expression {
                     .map(|op| {
                         Some(match op {
                             ExprOp::Path(path) => Instruction::Read(name(*path)?),
+                            ExprOp::Metric(metric) => {
+                                Instruction::Read(METRIC_READS[*metric as usize].into())
+                            }
                             ExprOp::Literal(value) => Instruction::Literal(value.clone()),
                             ExprOp::Nested(expression) => {
-                                Instruction::Eval(Box::new(Self::encode(expression, symbols)?))
+                                Instruction::Eval(Box::new(Self::encode(expression, name)?))
                             }
                             ExprOp::IntrinsicCall(Intrinsic::Checked(op)) => {
                                 Instruction::Checked(op.portable_name()?.into())
@@ -148,7 +163,7 @@ impl Expression {
                                     .map(|(pattern, branch)| {
                                         Some((
                                             PortablePattern::encode(pattern),
-                                            Self::encode(branch, symbols)?,
+                                            Self::encode(branch, name)?,
                                         ))
                                     })
                                     .collect::<Option<_>>()?,
@@ -162,10 +177,10 @@ impl Expression {
                                         .bindings
                                         .iter()
                                         .map(|(keep, expr)| {
-                                            Some((*keep, Self::encode(expr, symbols)?))
+                                            Some((*keep, Self::encode(expr, name)?))
                                         })
                                         .collect::<Option<_>>()?,
-                                    tail: Self::encode(&scope.tail, symbols)?,
+                                    tail: Self::encode(&scope.tail, name)?,
                                 }))
                             }
                             ExprOp::Channel(channel) => Instruction::Channel(*channel),
@@ -190,10 +205,11 @@ impl Expression {
                     };
                     let expression = match operand {
                         ExprOp::Path(path) => Self::Read(name(*path)?),
+                        ExprOp::Metric(metric) => Self::Read(METRIC_READS[*metric as usize].into()),
                         ExprOp::Literal(value) => {
                             Self::Stack(vec![Instruction::Literal(value.clone())])
                         }
-                        ExprOp::Nested(expression) => Self::encode(expression, symbols)?,
+                        ExprOp::Nested(expression) => Self::encode(expression, name)?,
                         ExprOp::MatchPayload(index, _) => {
                             Self::Stack(vec![Instruction::Local(*index)])
                         }
@@ -237,14 +253,20 @@ impl Expression {
         }
         let max_string_bytes = limits.bytes;
         let read = |symbols: &mut PathInterner, name: &str| {
+            if let Some(metric) = SelfMetric::parse(name) {
+                return Some(ExprOp::Metric(metric));
+            }
             (name.len() <= 1024.min(max_string_bytes)
                 && crate::expr::resolve_path_access(name, |_| None).is_ok())
-            .then(|| symbols.intern(name))
+            .then(|| ExprOp::Path(symbols.intern(name)))
         };
         let instructions = match self {
             Self::Read(name) => {
                 *remaining = remaining.checked_sub(1)?;
-                return Some(CompiledExpr::Direct(read(symbols, name)?));
+                return Some(match read(symbols, name)? {
+                    ExprOp::Path(path) => CompiledExpr::Direct(path),
+                    metric => CompiledExpr::stack(smallvec::smallvec![metric]),
+                });
             }
             Self::Stack(instructions) => instructions,
             Self::Format(segments) => {
@@ -278,7 +300,7 @@ impl Expression {
         let mut ops = Ops::new();
         for instruction in instructions {
             let op = match instruction {
-                Instruction::Read(name) => ExprOp::Path(read(symbols, name)?),
+                Instruction::Read(name) => read(symbols, name)?,
                 Instruction::Literal(value) => {
                     admit_value(value, remaining, limits.items, limits.bytes, depth)?;
                     ExprOp::Literal(value.clone())
@@ -495,6 +517,11 @@ pub(crate) fn admit_value(
     if depth > 32 {
         return None;
     }
+    if fret_core::layout::CalcLengths::has_expression_tag(value) {
+        let ops = fret_core::layout::CalcLengths::expression_op_count(value)?;
+        *remaining = remaining.checked_sub(ops)?;
+        return Some(());
+    }
     match value {
         UiValue::List(items) if items.len() <= max_items => {
             *remaining = remaining.checked_sub(items.len())?;
@@ -544,7 +571,9 @@ fn verify_stack(ops: &[ExprOp]) -> Option<()> {
             Some(())
         };
         match op {
-            Path(_) | Literal(_) | Nested(_) | MatchPayload(..) => assign(index + 1, height + 1)?,
+            Path(_) | Metric(_) | Literal(_) | Nested(_) | MatchPayload(..) => {
+                assign(index + 1, height + 1)?
+            }
             Jump(target) => assign(*target, height)?,
             JumpIfFalse(target) => {
                 let height = height.checked_sub(1)?;
@@ -558,7 +587,7 @@ fn verify_stack(ops: &[ExprOp]) -> Option<()> {
             Try(target) => {
                 if !matches!(
                     ops.get(index + 1),
-                    Some(Path(_) | Literal(_) | Nested(_) | MatchPayload(..))
+                    Some(Path(_) | Metric(_) | Literal(_) | Nested(_) | MatchPayload(..))
                 ) {
                     return None;
                 }

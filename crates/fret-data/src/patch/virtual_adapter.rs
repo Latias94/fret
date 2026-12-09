@@ -231,29 +231,6 @@ impl VirtualAdapterSnapshot {
             },
         }
     }
-
-    pub(super) fn window(
-        &self,
-        capacity: usize,
-        overscan: usize,
-        span: Span,
-    ) -> Parsed<Range<usize>> {
-        let visible = self.visible();
-        let window = if visible.is_empty() {
-            visible
-        } else {
-            visible.start.saturating_sub(overscan)
-                ..visible.end.saturating_add(overscan).min(self.row_count())
-        };
-        span.ensure(window.len() <= capacity, "virtual window exceeds capacity")?;
-        for index in window.clone() {
-            span.ensure(
-                self.key_at(index).and_then(|key| self.lookup(key)) == Some(index),
-                "virtual key lookup disagrees with snapshot order",
-            )?;
-        }
-        Ok(window)
-    }
 }
 
 impl From<VirtualWindowSnapshot> for VirtualAdapterSnapshot {

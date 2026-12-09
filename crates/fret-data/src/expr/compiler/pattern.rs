@@ -1,11 +1,20 @@
+#[cfg(feature = "source")]
 use super::{
-    ExprType, K, Parsed, SyntaxNode, UiValue, ValueKind, canonical_name, error, ident,
-    pattern_matches, scalar, tokens,
+    super::Parsed,
+    source::{canonical_name, error, ident, scalar, tokens},
 };
-use crate::{lowering::types::TypeGraph, schema::TypeId, value::UiObject};
+use super::{ExprType, UiValue, ValueKind, pattern_matches};
+#[cfg(feature = "source")]
+use crate::lowering::types::TypeGraph;
+use crate::{schema::TypeId, value::UiObject};
 use fret_core::layout::Length;
+#[cfg(feature = "source")]
 use fret_syntax::TextRange;
+#[cfg(feature = "source")]
 use fret_syntax::ast::{AstNode, Case};
+#[cfg(feature = "source")]
+use fret_syntax::{SyntaxKind as K, SyntaxNode};
+#[cfg(feature = "source")]
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
@@ -230,10 +239,12 @@ impl TypedPattern {
     }
 
     /// Read the legacy single-scrutinee Pattern CST.
+    #[cfg(feature = "source")]
     pub fn parse(node: &SyntaxNode, domain: Option<&MatchDomain>) -> Parsed<Self> {
         Self::parse_with_integer_policy(node, domain, false)
     }
 
+    #[cfg(feature = "source")]
     pub(super) fn parse_with_integer_policy(
         node: &SyntaxNode,
         domain: Option<&MatchDomain>,
@@ -247,6 +258,7 @@ impl TypedPattern {
     }
 
     /// Check an arm's patterns against the scrutinee domains in evaluation order.
+    #[cfg(feature = "source")]
     pub fn parse_product(
         node: &SyntaxNode,
         domains: &[MatchDomain],
@@ -261,6 +273,7 @@ impl TypedPattern {
         )
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn parse_product_with_references(
         node: &SyntaxNode,
         domains: &[MatchDomain],
@@ -348,6 +361,7 @@ impl TypedPattern {
         Self::finish(node, branches, arity)
     }
 
+    #[cfg(feature = "source")]
     fn finish(node: &SyntaxNode, branches: Vec<Branch>, arity: usize) -> Parsed<Self> {
         let mut alternatives = Vec::with_capacity(branches.len());
         let mut captures = Vec::with_capacity(branches.len());
@@ -480,6 +494,7 @@ impl TypedPattern {
         )
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn validate_handler(
         patterns: &[Self],
         domains: &[MatchDomain],
@@ -724,6 +739,7 @@ enum PayloadStep {
     Field(SmolStr, SmolStr),
 }
 
+#[cfg(feature = "source")]
 #[derive(Clone)]
 struct Capture {
     binding: PatternBinding,
@@ -731,12 +747,14 @@ struct Capture {
     path: BindingPath,
 }
 
+#[cfg(feature = "source")]
 #[derive(Clone)]
 struct Branch {
     case: PatternCase,
     captures: Vec<Capture>,
 }
 
+#[cfg(feature = "source")]
 impl Branch {
     fn new(case: PatternCase) -> Self {
         Self {
@@ -797,6 +815,7 @@ impl Branch {
     }
 }
 
+#[cfg(feature = "source")]
 struct PatternParser<'a> {
     allow_unsuffixed_unsigned: bool,
     budget: Budget,
@@ -804,6 +823,7 @@ struct PatternParser<'a> {
     variant_reference: &'a mut dyn FnMut(TextRange, TypeId, &str),
 }
 
+#[cfg(feature = "source")]
 impl<'a> PatternParser<'a> {
     fn new(
         allow_unsuffixed_unsigned: bool,
@@ -1102,6 +1122,7 @@ impl<'a> PatternParser<'a> {
     }
 }
 
+#[cfg(feature = "source")]
 fn single_case(node: &SyntaxNode) -> Option<SyntaxNode> {
     if tokens(node).any(|token| token.kind() == K::Pipe) {
         return None;
@@ -1111,6 +1132,7 @@ fn single_case(node: &SyntaxNode) -> Option<SyntaxNode> {
     cases.next().is_none().then_some(case)
 }
 
+#[cfg(feature = "source")]
 fn bare_wildcard(node: &SyntaxNode) -> bool {
     single_case(node).is_some_and(|case| {
         let mut parts = tokens(&case);
@@ -1118,10 +1140,12 @@ fn bare_wildcard(node: &SyntaxNode) -> bool {
     })
 }
 
+#[cfg(feature = "source")]
 fn bindable(name: &str) -> bool {
     value_name(name) && !matches!(name, "true" | "false" | "null" | "auto" | "let" | "match")
 }
 
+#[cfg(feature = "source")]
 fn value_name(name: &str) -> bool {
     name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && name.split('_').all(|part| {
@@ -1657,7 +1681,7 @@ impl<'p, 'd> MatrixState<'p, 'd> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "source"))]
 mod tests {
     use super::*;
     use fret_syntax::parse_expr;

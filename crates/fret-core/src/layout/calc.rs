@@ -1,11 +1,17 @@
-use std::{cell::Cell, sync::Arc};
+use std::{cell::Cell, fmt, fmt::Write, sync::Arc};
 
 use slotmap::Key;
 use smallvec::SmallVec;
 use taffy::style::{CalcHandle, LengthPercentage};
 
 use super::{Direction, Length, UnitFlags, ViewportMetrics};
-use crate::NodeId;
+use crate::{NodeId, UiValue};
+
+const MAX_OPS: usize = 128;
+// Local IDs fit in the index portion of a Taffy handle. This tag is outside that range.
+// A tagged list's remaining cells encode a postfix sequence of lengths, scalars and opcodes.
+const EXPRESSION_TAG: u32 = u32::MAX;
+type Ops = SmallVec<[Op; 16]>;
 
 /// An expression index local to the [`crate::NodeStyle`] that created it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -53,19 +59,122 @@ pub(super) fn decode(handle: CalcHandle) -> Option<(u32, CalcId)> {
 }
 
 impl CalcLengths {
-    pub(crate) fn read(&mut self, value: &crate::UiValue) -> Option<Length> {
-        value.length().or_else(|| self.parse(value.as_str()?))
+    /// Identifies the reserved calc carrier, including malformed programs.
+    pub fn has_expression_tag(value: &UiValue) -> bool {
+        expression_cells(value).is_some()
+    }
+
+    /// Returns whether a value carries a well-formed, layout-independent length program.
+    pub fn is_expression(value: &UiValue) -> bool {
+        Self::expression_op_count(value).is_some()
+    }
+
+    /// Validates a length program and returns the instruction count for admission budgets.
+    pub fn expression_op_count(value: &UiValue) -> Option<usize> {
+        let ops = expression_ops(value)?;
+        let count = ops.len();
+        (inspect(ops)?.result == Dimension::Length).then_some(count)
+    }
+
+    /// Checks the expression syntax accepted by `NodeStyle::calc_length`.
+    pub fn is_valid_text(text: &str) -> bool {
+        parse_ops(text).is_some_and(|ops| inspect(ops.into_iter().map(Some)).is_some())
+    }
+
+    /// Composes finite lengths, scalars and existing calc operands into a bounded length program.
+    /// The operator is one of `+`, `-`, `*`, `/`, `negate`, `min`, `max` or `clamp`.
+    /// Clamp takes its lower bound, preferred value and upper bound in that order.
+    pub fn compose(operator: &str, operands: &[UiValue]) -> Option<UiValue> {
+        let operator = Operator::named(operator)?;
+        (operands.len() == operator.arity()).then_some(())?;
+        let mut ops = Ops::new();
+        let mut dimensions = SmallVec::<[Dimension; 3]>::new();
+        for operand in operands {
+            let start = ops.len();
+            match operand {
+                UiValue::List(_) => {
+                    let program = expression_ops(operand)?;
+                    (start + program.len() < MAX_OPS).then_some(())?;
+                    for op in program {
+                        ops.push(op?);
+                    }
+                }
+                UiValue::Str(text) if text.starts_with("calc(") && text.ends_with(')') => {
+                    let program = parse_ops(text)?;
+                    (start + program.len() < MAX_OPS).then_some(())?;
+                    ops.extend(program);
+                }
+                value => ops.push(Op::operand(value)?),
+            }
+            (ops.len() < MAX_OPS).then_some(())?;
+            let info = inspect(ops[start..].iter().copied().map(Some))?;
+            if info.result == Dimension::Scalar
+                && matches!(operand, UiValue::List(_) | UiValue::Str(_))
+            {
+                return None;
+            }
+            dimensions.push(info.result);
+        }
+        (operator.result(&dimensions)? == Dimension::Length).then_some(())?;
+        ops.push(Op::Operator(operator));
+        Some(UiValue::List(
+            std::iter::once(UiValue::Length(Length::Calc(CalcId(EXPRESSION_TAG))))
+                .chain(ops.into_iter().map(Op::encode))
+                .collect(),
+        ))
+    }
+
+    /// Formats a length program for an API that takes CSS-like layout text.
+    pub fn expression_text(value: &UiValue) -> Option<String> {
+        let (ops, _) = decode_expression(value)?;
+        let mut starts = [0; MAX_OPS];
+        for (index, op) in ops.iter().enumerate() {
+            let mut start = index;
+            for _ in 0..op.arity() {
+                start = starts[start - 1];
+            }
+            starts[index] = start;
+        }
+        let mut text = String::from("calc(");
+        write_node(&ops, &starts, ops.len() - 1, 0, &mut text).ok()?;
+        text.push(')');
+        Some(text)
+    }
+
+    pub(crate) fn read(&mut self, value: &UiValue) -> Option<Length> {
+        if let Some(length) = value.length() {
+            return match length {
+                Length::Calc(id) => self.get(id).map(|_| length),
+                _ => Some(length),
+            };
+        }
+        if let Some(text) = value.as_str() {
+            return self.parse(text);
+        }
+        let (ops, info) = decode_expression(value)?;
+        self.intern(ops, info)
     }
 
     pub(crate) fn parse(&mut self, text: &str) -> Option<Length> {
-        let expr = Expression::parse(text)?;
-        let index = if let Some(index) = self
-            .0
-            .iter()
-            .position(|entry| entry.as_deref() == Some(&expr))
-        {
-            index
-        } else if let Some(index) = self.0.iter().position(Option::is_none) {
+        let ops = parse_ops(text)?;
+        let info = inspect(ops.iter().copied().map(Some))?;
+        self.intern(ops, info)
+    }
+
+    fn intern(&mut self, ops: Ops, info: ProgramInfo) -> Option<Length> {
+        if let Some(index) = self.0.iter().position(|entry| {
+            entry
+                .as_deref()
+                .is_some_and(|expr| expr.ops.as_ref() == ops.as_slice())
+        }) {
+            return Some(Length::Calc(CalcId(index as u32)));
+        }
+        let expr = Expression {
+            ops: ops.into_vec().into_boxed_slice(),
+            units: info.units,
+            percent: info.percent,
+        };
+        let index = if let Some(index) = self.0.iter().position(Option::is_none) {
             self.0[index] = Some(Arc::new(expr));
             index
         } else {
@@ -116,15 +225,111 @@ struct Expression {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Op {
-    Value(Length),
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
-    Negate,
-    Min,
-    Max,
-    Clamp,
+    Length(Length),
+    Scalar(f32),
+    Operator(Operator),
+}
+
+impl Op {
+    fn operand(value: &UiValue) -> Option<Self> {
+        if let UiValue::Length(length) = value {
+            return Some(Self::Length(*length));
+        }
+        let number = match value {
+            UiValue::I64(value) => (*value) as f64,
+            value => value.as_f64()?,
+        } as f32;
+        number.is_finite().then_some(Self::Scalar(number))
+    }
+
+    fn decode(value: &UiValue) -> Option<Self> {
+        Some(match value {
+            UiValue::Length(length) => Self::Length(*length),
+            UiValue::F64(number) if f64::from(*number as f32) == *number => {
+                Self::Scalar(*number as f32)
+            }
+            UiValue::I64(code) => {
+                Self::Operator(Operator::TABLE.get(usize::try_from(*code).ok()?)?.1)
+            }
+            _ => return None,
+        })
+    }
+
+    fn encode(self) -> UiValue {
+        match self {
+            Self::Length(length) => UiValue::Length(length),
+            Self::Scalar(value) => UiValue::F64(f64::from(value)),
+            Self::Operator(operator) => UiValue::I64(operator as i64),
+        }
+    }
+
+    fn arity(self) -> usize {
+        match self {
+            Self::Operator(operator) => operator.arity(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(u8)]
+enum Operator {
+    Add = 0,
+    Subtract = 1,
+    Multiply = 2,
+    Divide = 3,
+    Negate = 4,
+    Min = 5,
+    Max = 6,
+    Clamp = 7,
+}
+
+impl Operator {
+    const TABLE: [(&str, Self); 8] = [
+        ("+", Self::Add),
+        ("-", Self::Subtract),
+        ("*", Self::Multiply),
+        ("/", Self::Divide),
+        ("negate", Self::Negate),
+        ("min", Self::Min),
+        ("max", Self::Max),
+        ("clamp", Self::Clamp),
+    ];
+
+    fn named(name: &str) -> Option<Self> {
+        Self::TABLE
+            .iter()
+            .find_map(|&(key, op)| (key == name).then_some(op))
+    }
+
+    fn arity(self) -> usize {
+        match self {
+            Self::Negate => 1,
+            Self::Clamp => 3,
+            _ => 2,
+        }
+    }
+
+    fn precedence(self) -> u8 {
+        match self {
+            Self::Add | Self::Subtract => 1,
+            Self::Multiply | Self::Divide => 2,
+            Self::Negate => 3,
+            _ => 4,
+        }
+    }
+
+    fn result(self, operands: &[Dimension]) -> Option<Dimension> {
+        use Dimension::Scalar;
+        use Operator::*;
+        Some(match (self, operands) {
+            (Negate, [value]) => *value,
+            (Add | Subtract | Min | Max, [left, right]) if left == right => *left,
+            (Multiply, [Scalar, value]) | (Multiply | Divide, [value, Scalar]) => *value,
+            (Clamp, [lower, value, upper]) if lower == value && value == upper => *value,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,32 +338,95 @@ enum Dimension {
     Length,
 }
 
-impl Expression {
-    fn parse(text: &str) -> Option<Self> {
-        let text = text.trim();
-        let function = ["calc(", "min(", "max(", "clamp("]
-            .iter()
-            .any(|prefix| text.starts_with(prefix));
-        let mut parser = Parser {
-            rest: text,
-            ops: Vec::new(),
-            units: UnitFlags::empty(),
-            percent: false,
-        };
-        parser.expression(0, 0)?;
-        (parser.rest.trim().is_empty() && (function || parser.ops.len() > 1)).then(|| Self {
-            ops: parser.ops.into_boxed_slice(),
-            units: parser.units,
-            percent: parser.percent,
-        })
-    }
+fn expression_cells(value: &UiValue) -> Option<&[UiValue]> {
+    let [
+        UiValue::Length(Length::Calc(CalcId(EXPRESSION_TAG))),
+        ops @ ..,
+    ] = value.as_list()?
+    else {
+        return None;
+    };
+    Some(ops)
+}
 
+fn expression_ops(value: &UiValue) -> Option<impl ExactSizeIterator<Item = Option<Op>> + '_> {
+    let ops = expression_cells(value)?;
+    (2..=MAX_OPS)
+        .contains(&ops.len())
+        .then(|| ops.iter().map(Op::decode))
+}
+
+fn decode_expression(value: &UiValue) -> Option<(Ops, ProgramInfo)> {
+    let ops = expression_ops(value)?.collect::<Option<Ops>>()?;
+    let info = inspect(ops.iter().copied().map(Some))?;
+    (info.result == Dimension::Length).then_some((ops, info))
+}
+
+struct ProgramInfo {
+    result: Dimension,
+    units: UnitFlags,
+    percent: bool,
+}
+
+fn inspect(ops: impl Iterator<Item = Option<Op>>) -> Option<ProgramInfo> {
+    let mut stack = [Dimension::Scalar; MAX_OPS];
+    let mut depth = 0_usize;
+    let mut units = UnitFlags::empty();
+    let mut percent = false;
+    for op in ops {
+        let result = match op? {
+            Op::Length(length) if length.is_finite() => {
+                match length {
+                    Length::Px(_) => {}
+                    Length::Percent(_) => percent = true,
+                    Length::Rem(_) => units |= UnitFlags::ROOT_FONT,
+                    Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => {
+                        units |= UnitFlags::VIEWPORT;
+                    }
+                    _ => return None,
+                }
+                Dimension::Length
+            }
+            Op::Scalar(value) if value.is_finite() => Dimension::Scalar,
+            Op::Operator(operator) => {
+                let start = depth.checked_sub(operator.arity())?;
+                let result = operator.result(&stack[start..depth])?;
+                depth = start;
+                result
+            }
+            _ => return None,
+        };
+        *stack.get_mut(depth)? = result;
+        depth += 1;
+    }
+    (depth == 1).then_some(ProgramInfo {
+        result: stack[0],
+        units,
+        percent,
+    })
+}
+
+fn parse_ops(text: &str) -> Option<Ops> {
+    let text = text.trim();
+    let function = ["calc(", "min(", "max(", "clamp("]
+        .iter()
+        .any(|prefix| text.starts_with(prefix));
+    let mut parser = Parser {
+        rest: text,
+        ops: Ops::new(),
+    };
+    parser.expression(0, 0)?;
+    (parser.rest.trim().is_empty() && (function || parser.ops.len() > 1)).then_some(parser.ops)
+}
+
+impl Expression {
     fn resolve(&self, viewport: ViewportMetrics, basis: f32) -> f32 {
+        use Operator::*;
         let [width, height] = viewport.size;
         let mut stack = SmallVec::<[f32; 16]>::new();
         for &op in &self.ops {
             let value = match op {
-                Op::Value(length) => match length {
+                Op::Length(length) => match length {
                     Length::Px(value) => value,
                     Length::Percent(part) => basis * (part / 100.0),
                     Length::Rem(part) => viewport.root_font_size * part,
@@ -168,8 +436,9 @@ impl Expression {
                     Length::Vmax(part) => width.max(height) * (part / 100.0),
                     _ => return 0.0,
                 },
-                Op::Negate => -stack.pop().expect("compiled operand"),
-                Op::Clamp => {
+                Op::Scalar(value) => value,
+                Op::Operator(Negate) => -stack.pop().expect("compiled operand"),
+                Op::Operator(Clamp) => {
                     let upper = stack.pop().expect("compiled upper bound");
                     let preferred = stack.pop().expect("compiled preferred value");
                     let lower = stack.pop().expect("compiled lower bound");
@@ -178,17 +447,17 @@ impl Expression {
                     }
                     preferred.clamp(lower, upper)
                 }
-                _ => {
+                Op::Operator(operator) => {
                     let right = stack.pop().expect("compiled right operand");
                     let left = stack.pop().expect("compiled left operand");
-                    match op {
-                        Op::Add => left + right,
-                        Op::Subtract => left - right,
-                        Op::Multiply => left * right,
-                        Op::Divide => left / right,
-                        Op::Min => left.min(right),
-                        Op::Max => left.max(right),
-                        _ => unreachable!(),
+                    match operator {
+                        Add => left + right,
+                        Subtract => left - right,
+                        Multiply => left * right,
+                        Divide => left / right,
+                        Min => left.min(right),
+                        Max => left.max(right),
+                        Negate | Clamp => unreachable!(),
                     }
                 }
             };
@@ -201,11 +470,70 @@ impl Expression {
     }
 }
 
+fn write_node(
+    ops: &[Op],
+    starts: &[usize],
+    index: usize,
+    precedence: u8,
+    text: &mut String,
+) -> fmt::Result {
+    use Operator::*;
+    let operator = match ops[index] {
+        Op::Length(length) => {
+            let (amount, unit) = match length {
+                Length::Px(amount) => (amount, "px"),
+                Length::Percent(amount) => (amount, "%"),
+                Length::Rem(amount) => (amount, "rem"),
+                Length::Vw(amount) => (amount, "vw"),
+                Length::Vh(amount) => (amount, "vh"),
+                Length::Vmin(amount) => (amount, "vmin"),
+                Length::Vmax(amount) => (amount, "vmax"),
+                _ => return Err(fmt::Error),
+            };
+            return write!(text, "{amount}{unit}");
+        }
+        Op::Scalar(value) => return write!(text, "{value}"),
+        Op::Operator(operator) => operator,
+    };
+    let power = operator.precedence();
+    let parens = power < precedence;
+    if parens {
+        text.push('(');
+    }
+    let name = Operator::TABLE[operator as usize].0;
+    let last = index - 1;
+    match operator {
+        Negate => {
+            text.push('-');
+            write_node(ops, starts, last, power, text)?;
+        }
+        Add | Subtract | Multiply | Divide => {
+            write_node(ops, starts, starts[last] - 1, power, text)?;
+            write!(text, " {name} ")?;
+            write_node(ops, starts, last, power + 1, text)?;
+        }
+        Min | Max | Clamp => {
+            write!(text, "{name}(")?;
+            let left = starts[last] - 1;
+            if operator == Clamp {
+                write_node(ops, starts, starts[left] - 1, 0, text)?;
+                text.push_str(", ");
+            }
+            write_node(ops, starts, left, 0, text)?;
+            text.push_str(", ");
+            write_node(ops, starts, last, 0, text)?;
+            text.push(')');
+        }
+    }
+    if parens {
+        text.push(')');
+    }
+    Ok(())
+}
+
 struct Parser<'a> {
     rest: &'a str,
-    ops: Vec<Op>,
-    units: UnitFlags,
-    percent: bool,
+    ops: Ops,
 }
 
 impl Parser<'_> {
@@ -219,85 +547,71 @@ impl Parser<'_> {
     }
 
     fn push(&mut self, op: Op) -> Option<()> {
-        (self.ops.len() < 128).then(|| self.ops.push(op))
+        (self.ops.len() < MAX_OPS).then(|| self.ops.push(op))
     }
 
-    fn expression(&mut self, depth: u8, precedence: u8) -> Option<Dimension> {
-        use Dimension::Scalar;
-        let mut left = self.primary(depth)?;
+    fn expression(&mut self, depth: u8, precedence: u8) -> Option<()> {
+        self.primary(depth)?;
         loop {
-            let (op, next) = match self.rest.trim_start().as_bytes().first() {
-                Some(b'+') => (Op::Add, 1),
-                Some(b'-') => (Op::Subtract, 1),
-                Some(b'*') => (Op::Multiply, 2),
-                Some(b'/') => (Op::Divide, 2),
-                _ => return Some(left),
+            let op = match self.rest.trim_start().as_bytes().first() {
+                Some(b'+') => Operator::Add,
+                Some(b'-') => Operator::Subtract,
+                Some(b'*') => Operator::Multiply,
+                Some(b'/') => Operator::Divide,
+                _ => return Some(()),
             };
+            let next = op.precedence();
             if next < precedence {
-                return Some(left);
+                return Some(());
             }
             self.rest = &self.rest.trim_start()[1..];
-            let right = self.expression(depth + 1, next + 1)?;
-            left = match (op, left, right) {
-                (Op::Add | Op::Subtract, left, right) if left == right => left,
-                (Op::Multiply, Scalar, operand) | (Op::Multiply | Op::Divide, operand, Scalar) => {
-                    operand
-                }
-                _ => return None,
-            };
-            self.push(op)?;
+            self.expression(depth + 1, next + 1)?;
+            self.push(Op::Operator(op))?;
         }
     }
 
-    fn primary(&mut self, depth: u8) -> Option<Dimension> {
+    fn primary(&mut self, depth: u8) -> Option<()> {
         (depth < 32).then_some(())?;
         if self.take("+") {
             return self.primary(depth + 1);
         }
         if self.take("-") {
-            let dimension = self.primary(depth + 1)?;
-            self.push(Op::Negate)?;
-            return Some(dimension);
+            self.primary(depth + 1)?;
+            return self.push(Op::Operator(Operator::Negate));
         }
         if self.take("calc(") || self.take("(") {
-            let dimension = self.expression(depth + 1, 0)?;
-            return self.take(")").then_some(dimension);
+            self.expression(depth + 1, 0)?;
+            return self.take(")").then_some(());
         }
-        for (prefix, op) in [("min(", Op::Min), ("max(", Op::Max), ("clamp(", Op::Clamp)] {
+        for (prefix, op) in [
+            ("min(", Operator::Min),
+            ("max(", Operator::Max),
+            ("clamp(", Operator::Clamp),
+        ] {
             if !self.take(prefix) {
                 continue;
             }
-            let dimension = self.expression(depth + 1, 0)?;
-            if matches!(op, Op::Clamp) {
+            self.expression(depth + 1, 0)?;
+            if op == Operator::Clamp {
                 for _ in 0..2 {
                     self.take(",").then_some(())?;
-                    (self.expression(depth + 1, 0)? == dimension).then_some(())?;
+                    self.expression(depth + 1, 0)?;
                 }
-                self.push(op)?;
+                self.push(Op::Operator(op))?;
             } else {
                 while self.take(",") {
-                    (self.expression(depth + 1, 0)? == dimension).then_some(())?;
-                    self.push(op)?;
+                    self.expression(depth + 1, 0)?;
+                    self.push(Op::Operator(op))?;
                 }
             }
-            return self.take(")").then_some(dimension);
+            return self.take(")").then_some(());
         }
         let (number, unit, rest) = number_unit(self.rest)?;
-        let length = numeric_length(number, unit)?;
-        match length {
-            Length::Percent(_) => self.percent = true,
-            Length::Rem(_) => self.units |= UnitFlags::ROOT_FONT,
-            Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => {
-                self.units |= UnitFlags::VIEWPORT
-            }
-            _ => {}
-        }
         self.rest = rest;
-        self.push(Op::Value(length))?;
-        Some(if unit.is_empty() {
-            Dimension::Scalar
+        self.push(if unit.is_empty() {
+            Op::Scalar(number)
         } else {
-            Dimension::Length
+            Op::Length(numeric_length(number, unit)?)
         })
     }
 }

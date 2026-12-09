@@ -157,7 +157,7 @@ impl ValueColumns {
             Location::Float(_) => ValueKind::F64,
             Location::Color(_) => ValueKind::Color,
             Location::Format(_) => ValueKind::Str,
-            Location::Value(slot) => self.values.get(slot).into(),
+            Location::Value(slot) => crate::expr::value_kind(self.values.get(slot)),
         }
     }
 

@@ -264,6 +264,42 @@ impl SurfaceFrameInput {
     }
 }
 
+/// Resolves a frame's layout and its container corrections before overlay paint.
+#[derive(Debug)]
+pub struct SurfaceFrameLayout<'a> {
+    /// Layout and time parameters for this frame.
+    pub input: SurfaceFrameInput,
+    store: &'a mut DataStore,
+    settled: &'a mut bool,
+}
+
+impl SurfaceFrameLayout<'_> {
+    /// Resolves the frame with the default leaf measurement.
+    pub fn layout(self, tree: &mut UiTree, text: &mut TextLayoutCache) {
+        self.layout_with_measure(tree, text, |_, _, _, _, _| Size::ZERO);
+    }
+
+    /// Uses the same non-text leaf measurement for the initial layout and every correction.
+    pub fn layout_with_measure(
+        self,
+        tree: &mut UiTree,
+        text: &mut TextLayoutCache,
+        mut measure: impl FnMut(
+            NodeId,
+            &NodeKind,
+            ResolvedTextStyle<'_>,
+            Size<Option<f32>>,
+            Size<AvailableSpace>,
+        ) -> Size<f32>,
+    ) {
+        self.input.layout_with_measure(tree, text, &mut measure);
+        settle_container_metrics(tree, self.store, text, self.input, |input, tree, text| {
+            input.layout_with_measure(tree, text, &mut measure);
+        });
+        *self.settled = true;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceFrameResult {
     pub repainted: bool,
@@ -329,38 +365,60 @@ impl SurfaceFrame<'_> {
     }
 
     /// Presents an admitted frame with caller layout and an optional frame-local overlay.
+    /// Resolve layout through [`SurfaceFrameLayout`] before returning the overlay.
+    /// Use [`Self::finish_with_context`] for a layout procedure that manages its own passes.
     /// In a split frame, admit redraw requests before publication.
     /// Mark paint dirty when the overlay changes and the draw list would otherwise be reused.
     pub fn finish<'overlay>(
         self,
         input: SurfaceFrameInput,
         layout: impl FnOnce(
-            SurfaceFrameInput,
+            SurfaceFrameLayout<'_>,
             &mut UiTree,
             &mut TextLayoutCache,
         ) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
-        self.finish_with_context(
-            input,
-            (Some(layout), None),
-            |(layout, overlay), input, tree, text| {
-                if let Some(layout) = layout.take() {
-                    *overlay = layout(input, tree, text);
-                } else {
-                    input.layout(tree, text);
-                }
-            },
-            |(_, overlay)| overlay,
-        )
+        self.finish_with_layout(input, |frame| {
+            let mut settled = false;
+            let overlay = layout(
+                SurfaceFrameLayout {
+                    input,
+                    store: frame.store,
+                    settled: &mut settled,
+                },
+                frame.tree,
+                frame.text,
+            );
+            if !settled {
+                // Callers can run the initial layout directly on the tree.
+                frame.settle_container_metrics(input, SurfaceFrameInput::layout);
+            }
+            overlay
+        })
     }
 
     /// Reuses caller measurement when an admitted container needs a layout correction.
+    /// Extracts the overlay from the shared context after layout and focus settle.
     pub fn finish_with_context<'overlay, T>(
-        mut self,
+        self,
         input: SurfaceFrameInput,
         mut context: T,
         mut layout: impl FnMut(&mut T, SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
         overlay: impl FnOnce(T) -> Option<&'overlay mut dyn PaintOverlay>,
+    ) -> SurfaceFrameResult {
+        self.finish_with_layout(input, |frame| {
+            layout(&mut context, input, frame.tree, frame.text);
+            frame.settle_container_metrics(input, |input, tree, text| {
+                layout(&mut context, input, tree, text);
+            });
+            overlay(context)
+        })
+    }
+
+    fn finish_with_layout<'overlay>(
+        mut self,
+        input: SurfaceFrameInput,
+        layout: impl FnOnce(&mut Self) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
         use fret_core::{FrameStage, WakeDemand};
 
@@ -369,11 +427,7 @@ impl SurfaceFrame<'_> {
         }
         self.store
             .advance_frame(self.tree, input.frame_epoch, input.delta_seconds);
-        layout(&mut context, input, self.tree, self.text);
-        self.settle_container_metrics(input, |input, tree, text| {
-            layout(&mut context, input, tree, text);
-        });
-        let overlay = overlay(context);
+        let overlay = layout(&mut self);
         self.store.sync_material_paint(self.tree);
         self.tree.reconcile_active_pointer_hover();
         let now = self.tree.frame_monotonic_ns();
@@ -434,8 +488,6 @@ impl SurfaceFrame<'_> {
         layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
     ) {
         settle_container_metrics(self.tree, self.store, self.text, input, layout);
-        self.store
-            .settle_focus_requests(self.tree, Some(input.root));
     }
 }
 
@@ -446,18 +498,18 @@ fn settle_container_metrics(
     input: SurfaceFrameInput,
     mut layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
 ) {
-    if !store.pending_layout_feedback(tree, input.root, true) {
-        return;
-    }
-    // Each binding consumes an individual metric at most once per independent layout revision.
-    // Restricted mounts have already reserved the paint demand of every possible declaration.
-    for _ in 0..store.layout_feedback_bound(tree) {
-        store.flush(tree);
-        layout(input, tree, text);
-        if !store.pending_layout_feedback(tree, input.root, true) {
-            break;
+    if store.pending_layout_feedback(tree, input.root, true) {
+        // Each binding consumes an individual metric at most once per independent layout revision.
+        // Restricted mounts have already reserved the paint demand of every possible declaration.
+        for _ in 0..store.layout_feedback_bound(tree) {
+            store.flush(tree);
+            layout(input, tree, text);
+            if !store.pending_layout_feedback(tree, input.root, true) {
+                break;
+            }
         }
     }
+    store.settle_focus_requests(tree, Some(input.root));
 }
 
 #[cfg(test)]

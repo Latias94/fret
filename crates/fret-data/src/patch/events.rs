@@ -1768,6 +1768,20 @@ impl Prepared {
                         .expression()
                         .map(|arg| evaluate(arg, span))
                         .transpose()?;
+                    let payload = if let Some(value) = payload.as_ref()
+                        && fret_core::layout::CalcLengths::has_expression_tag(value)
+                    {
+                        let text = fret_core::layout::CalcLengths::expression_text(value)
+                            .ok_or_else(|| invalid(span, "invalid action length calculation"))?;
+                        program.check_limit(
+                            crate::sandbox::SandboxLimit::StringBytes,
+                            text.len(),
+                            span,
+                        )?;
+                        Some(UiValue::from(text))
+                    } else {
+                        payload
+                    };
                     if let Some(ty) = payload_type {
                         span.ensure(
                             payload.as_ref().is_some_and(|payload| ty.accepts(payload)),

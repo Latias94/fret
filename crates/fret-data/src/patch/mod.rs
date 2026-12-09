@@ -35,17 +35,25 @@ pub use crate::handles::{LocalChannelPath, LocalPath, UntypedLocalPath};
 pub use crate::schema::canonical_property;
 pub(crate) use crate::schema::is_text_tag;
 pub use analysis::StaticAnalysis;
+#[cfg(feature = "source")]
 pub(crate) use expand::extract_manifest;
 pub use instances::InstanceId;
-pub use portable::{CompiledIr, DebugMap, FretbArchive, FretbError, FretbTemplate};
+pub use portable::{CompiledIr, DebugMap, FretbArchive, FretbError, FretbHost, FretbTemplate};
+pub(crate) use reconcile::MountChanges;
+#[cfg(feature = "hot-reload")]
+pub use reconcile::patch_blueprint;
 pub use reconcile::pool::{RowTemplateCandidate, RowTemplatePart};
+#[cfg(not(feature = "source"))]
+pub(crate) use reconcile::source_disabled::{mount_internal, patch_draft};
 pub use reconcile::{
     CascadeDeclarationTrace, CascadePropertyTrace, ControllerAnchor, ControllerCandidate,
     ControllerProjections, MountAdmission, MountPublication, MountedBlueprint,
-    ResidentMountCandidate, SubtreeBindings, mount_blueprint, mount_blueprint_with_tags,
-    patch_blueprint,
+    ResidentMountCandidate, SubtreeBindings,
 };
-pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
+#[cfg(feature = "source")]
+pub use reconcile::{mount_blueprint, mount_blueprint_with_tags};
+#[cfg(feature = "source")]
+pub(crate) use reconcile::{mount_internal, patch_draft};
 pub use row_pool::{
     GuardedRowAction, GuardedVirtualDrop, PreparedRowPoolMount, PreparedRowPoolReload,
     PreparedRowWindow, RowPoolTemplate, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
@@ -73,6 +81,7 @@ use fret_core::text::TextEditConfig;
 use fret_core::{NodeId, NodeKind, OccupantId, PseudoState, WriteBinding};
 use fret_core::{layout::Overflow, semantics::SemanticsNode};
 use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(feature = "hot-reload")]
 use serde::Serialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -184,6 +193,7 @@ pub enum ContainerAxisProof {
 
 type ThemeStack = SmallVec<[SmolStr; 4]>;
 
+#[cfg(feature = "hot-reload")]
 fn serialize_optional_reload_span<S: serde::Serializer>(
     span: &Option<Span>,
     serializer: S,
@@ -224,6 +234,41 @@ data_records! {
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
     [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Target, Value }
+}
+
+#[cfg(feature = "hot-reload")]
+data_records! {
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    [Clone, Copy, PartialEq, Eq] pub enum ReloadResetReason {
+        ContainerShift, OwnerBoundaryReset, RouteChanged,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    [Clone, Copy, PartialEq, Eq] pub enum ReloadDecision {
+        Preserve, Reset(ReloadResetReason), Remove,
+    }
+    [Clone, PartialEq, Eq, Serialize] pub struct ReloadSurvivor {
+        pub previous: NodeId, pub current: Option<NodeId>,
+        #[serde(serialize_with = "crate::blueprint::SourceSpanWire::serialize")]
+        pub site: Span,
+        #[serde(serialize_with = "serialize_optional_reload_span")]
+        pub current_site: Option<Span>, pub evidence: ReloadEvidence,
+        pub decision: ReloadDecision, pub resources: ReloadResources,
+    }
+    [Clone, PartialEq, Eq, Serialize] pub struct ReloadEvidence {
+        pub key: Option<SmolStr>, pub handle: Option<SmolStr>,
+        pub instance: Option<InstanceId>, pub ordinal: Option<usize>,
+    }
+    [Clone, Copy, PartialEq, Eq, Serialize] pub struct ReloadResources {
+        pub retained_state: ReloadDecision, pub editor: ReloadDecision,
+        pub ime: ReloadDecision, pub focus: ReloadDecision,
+        pub capture: ReloadDecision, pub host_children: ReloadDecision,
+        pub presence: ReloadDecision, pub event_route: ReloadDecision,
+    }
+    [Default, Clone, PartialEq, Eq, Serialize] pub struct PatchImpactReport {
+        pub survivors: Vec<ReloadSurvivor>, pub entering: Vec<NodeId>,
+    }
 }
 
 data_records! {
@@ -268,37 +313,6 @@ data_records! {
         pub reordered: Vec<NodeId>,
         /// Surviving parents whose authored child membership changed.
         pub dirty_parents: Vec<NodeId>,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "snake_case")]
-    [Clone, Copy, PartialEq, Eq] pub enum ReloadResetReason {
-        ContainerShift, OwnerBoundaryReset, RouteChanged,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "snake_case")]
-    [Clone, Copy, PartialEq, Eq] pub enum ReloadDecision {
-        Preserve, Reset(ReloadResetReason), Remove,
-    }
-    [Clone, PartialEq, Eq, Serialize] pub struct ReloadSurvivor {
-        pub previous: NodeId, pub current: Option<NodeId>,
-        #[serde(serialize_with = "crate::blueprint::SourceSpanWire::serialize")]
-        pub site: Span,
-        #[serde(serialize_with = "serialize_optional_reload_span")]
-        pub current_site: Option<Span>, pub evidence: ReloadEvidence,
-        pub decision: ReloadDecision, pub resources: ReloadResources,
-    }
-    [Clone, PartialEq, Eq, Serialize] pub struct ReloadEvidence {
-        pub key: Option<SmolStr>, pub handle: Option<SmolStr>,
-        pub instance: Option<InstanceId>, pub ordinal: Option<usize>,
-    }
-    [Clone, Copy, PartialEq, Eq, Serialize] pub struct ReloadResources {
-        pub retained_state: ReloadDecision, pub editor: ReloadDecision,
-        pub ime: ReloadDecision, pub focus: ReloadDecision,
-        pub capture: ReloadDecision, pub host_children: ReloadDecision,
-        pub presence: ReloadDecision, pub event_route: ReloadDecision,
-    }
-    [Default, Clone, PartialEq, Eq, Serialize] pub struct PatchImpactReport {
-        pub survivors: Vec<ReloadSurvivor>, pub entering: Vec<NodeId>,
     }
     /// A Rust child attached directly to a blueprint container without a host slot.
     [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
