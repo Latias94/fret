@@ -365,6 +365,7 @@ export template Scene {
     assert!(ui.tree.set_focus_in(root, outline));
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.state_attr(row, "data-active"), Some("true"));
+    assert_eq!(ui.tree.state_attr(row, "data-tree-focused"), Some("true"));
     let header = find(&ui, Finder::Key("header"));
     assert!(
         ui.tree
@@ -372,11 +373,8 @@ export template Scene {
             .is_some()
     );
     let focused_header = ui.tree.style(header).unwrap().border_color;
-
-    assert!(ui.tree.set_accessibility_focus(root, row));
-    ui.pump(Duration::ZERO).unwrap();
-    assert_eq!(ui.tree.focused(), Some(row));
     let focused = ui.tree.style(row).unwrap();
+
     let outside = find(&ui, Finder::Key("outside"));
     assert!(ui.tree.set_focus_in(root, outside));
     ui.pump(Duration::ZERO).unwrap();
@@ -384,8 +382,10 @@ export template Scene {
     assert_ne!(ui.tree.style(header).unwrap().border_color, focused_header);
     assert!(ui.tree.pseudo_state(row).contains(PseudoState::SELECTED));
     assert_eq!(ui.tree.state_attr(row, "data-active"), Some("true"));
+    assert_eq!(ui.tree.state_attr(row, "data-tree-focused"), None);
     let unfocused = ui.tree.style(row).unwrap();
     assert_ne!(focused.background, unfocused.background);
+    assert_ne!(focused.border_color, unfocused.border_color);
     assert_eq!(unfocused.decoration.map_or(0.0, |d| d.ring_width), 0.0);
     assert_gpu_and_cpu_parity(
         "dynamic_studio_unfocused_outliner",
