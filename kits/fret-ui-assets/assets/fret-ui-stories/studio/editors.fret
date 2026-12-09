@@ -83,8 +83,6 @@ export template Story {
                 x <=> scale_x,
                 y <=> scale_y,
                 z <=> scale_z,
-                min: 0,
-                max: 4,
                 step: 0.05,
                 proportional: scale_linked,
                 show_link: true,
