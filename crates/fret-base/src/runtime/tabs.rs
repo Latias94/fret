@@ -19,16 +19,19 @@ use fret_data::{
 };
 use smallvec::SmallVec;
 
-use super::{BaseRuntime, RoutedInput, rtl, within};
+use super::{BaseRuntime, RoutedInput, within};
 use crate::{
     ControlId, ControlState, DraftPhase, EditKey, EditOrigin, EditProposal, ReadPort, RowKey,
     ValuePort,
     controls::{
         Behavior,
+        pointer_lease::PointerLease,
         tabs::{
-            FallbackRequest, QueuedActivation, TabTopology, Tabs, nearby_tabs, sync_panel_focus,
+            FallbackRequest, QueuedActivation, TabActivation, TabTopology, Tabs, nearby_tabs,
+            sync_panel_focus,
         },
     },
+    logical_axis::{is_inline_forward, is_rtl},
     port::WriteRoute,
     registry::{CLOSE, INDICATOR, PANEL, STRIP, TAB, TRIGGER},
 };
@@ -45,7 +48,7 @@ pub(super) struct MiddleTabPress {
     pub(super) control: ControlId,
     pub(super) header: NodeId,
     pub(super) key: RowKey,
-    semantic_id: u64,
+    lease: PointerLease,
 }
 
 impl<'nodes, I> CollectionTopology<NodeId> for HeaderTopology<'nodes, I>
@@ -81,11 +84,12 @@ pub(super) fn navigate_headers<'nodes>(
     orientation: Orientation,
 ) -> Option<NodeId> {
     let key = match key {
-        KeyCode::Arrow(NavDirection::Left) if rtl(tree, current) => {
-            &KeyCode::Arrow(NavDirection::Right)
-        }
-        KeyCode::Arrow(NavDirection::Right) if rtl(tree, current) => {
-            &KeyCode::Arrow(NavDirection::Left)
+        KeyCode::Arrow(direction @ (NavDirection::Left | NavDirection::Right)) => {
+            if is_inline_forward(*direction, is_rtl(tree, current)) {
+                &KeyCode::Arrow(NavDirection::Right)
+            } else {
+                &KeyCode::Arrow(NavDirection::Left)
+            }
         }
         KeyCode::Arrow(_) | KeyCode::Home | KeyCode::End => key,
         _ => return None,
@@ -150,14 +154,16 @@ impl BaseRuntime {
         let previous = self.tab_close_presses.remove(&contact);
         let source = input.source();
         let seat = input.seat;
-        let tree = &mut *input.tree;
         if !down
-            && tree
+            && input
+                .tree
                 .take_middle_click_for_device(surface, device, pointer)
                 .is_none()
         {
             return false;
         }
+        let route = input.pointer_route();
+        let tree = &*input.tree;
         if input
             .capture_before
             .is_some_and(|capture| capture.button == PointerButton::Primary)
@@ -178,15 +184,22 @@ impl BaseRuntime {
         let Some(tab) = self.closable_tab(tree, surface, id, target, seat) else {
             return false;
         };
-        let semantic_id = tree.semantics_id(tab.header);
         if down {
+            let Some(lease) = PointerLease::new_pointer_with_button(
+                tree,
+                route,
+                tab.header,
+                PointerButton::Middle,
+            ) else {
+                return false;
+            };
             self.tab_close_presses.insert(
                 contact,
                 MiddleTabPress {
                     control: id,
                     header: tab.header,
                     key: tab.row_key.clone(),
-                    semantic_id,
+                    lease,
                 },
             );
             return false;
@@ -194,10 +207,11 @@ impl BaseRuntime {
         previous.is_some_and(|previous| {
             previous.control == id
                 && previous.header == tab.header
-                && previous.semantic_id == semantic_id
+                && previous.lease.matches_input(route)
+                && previous.lease.is_pointer_live(tree)
                 && previous.key == tab.row_key
         }) && self
-            .request_tab_close(tree, surface, id, target, seat, source)
+            .request_tab_close(input.tree, surface, id, target, seat, source)
             .is_some()
     }
 
@@ -504,17 +518,20 @@ impl BaseRuntime {
         }
         let tab = tabs.tabs.iter().find(|tab| tab.header == origin.target)?;
         if let Some(after) = pending {
-            let queued = QueuedActivation {
+            let queued = QueuedActivation::new(
+                tree,
                 after,
-                origin,
-                key: tab.row_key.clone(),
-                header: tree.occupant_id(tab.header)?,
-                surface: tree.occupant_id(origin.surface)?,
-                focus_revision: tree.focus_revision_for_seat(origin.seat),
-                seat_generation: tree.input_seat_generation(origin.seat),
-            };
+                origin.surface,
+                tab.header,
+                origin.seat,
+                TabActivation {
+                    source: origin.source,
+                    row_key: tab.row_key.clone(),
+                    focus_revision: tree.focus_revision_for_seat(origin.seat),
+                },
+            )?;
             tabs.queued_activations
-                .retain(|previous| previous.origin.seat != origin.seat);
+                .retain(|previous| previous.seat() != origin.seat && previous.is_live(tree));
             tabs.queued_activations.push(queued);
             return None;
         }
@@ -541,29 +558,29 @@ impl BaseRuntime {
                 SettlementOutcome::Applied { .. } | SettlementOutcome::Rejected
             ) {
             tabs.queued_activations.iter().rposition(|queued| {
-                queued.after == settled
-                    && queued.header.is_live_in(tree)
-                    && queued.surface.is_live_in(tree)
-                    && tree.input_seat_generation(queued.origin.seat) == queued.seat_generation
-                    && tree.focus_revision_for_seat(queued.origin.seat) == queued.focus_revision
-                    && tree.focused_for_seat(queued.origin.seat) == Some(queued.origin.target)
+                let seat = queued.seat();
+                let target = queued.target.node;
+                queued.matches_key(&settled)
+                    && queued.is_live(tree)
+                    && tree.focus_revision_for_seat(seat) == queued.payload.focus_revision
+                    && tree.focused_for_seat(seat) == Some(target)
                     && tree.can_interact_for_seat(
-                        queued.origin.surface,
-                        queued.origin.seat,
-                        queued.origin.target,
+                        queued.surface.node,
+                        seat,
+                        target,
                         Interaction::Edit,
                     )
                     && tabs
                         .tabs
                         .iter()
-                        .any(|tab| tab.header == queued.origin.target && tab.row_key == queued.key)
+                        .any(|tab| tab.header == target && tab.row_key == queued.payload.row_key)
             })
         } else {
             None
         };
         let activation = next.map(|index| tabs.queued_activations.remove(index));
         tabs.queued_activations
-            .retain(|queued| queued.after != settled);
+            .retain(|queued| !queued.matches_key(&settled));
         if let Some(queued) = activation {
             if outcome == SettlementOutcome::Rejected
                 && self.controls[settled.control].draft_phase() == Some(DraftPhase::Editing)
@@ -575,7 +592,12 @@ impl BaseRuntime {
                 tree,
                 store,
                 settled.control,
-                queued.origin,
+                EditOrigin {
+                    target: queued.target.node,
+                    surface: queued.surface.node,
+                    seat: queued.seat(),
+                    source: queued.payload.source,
+                },
                 ChangeReason::StepKey,
             );
         }

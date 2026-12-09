@@ -6,9 +6,8 @@ use fret_core::{
     ScrollWriteLease, SeatId, TransactionId, UiTree,
     behaviors::Interaction,
     input::{
-        ArenaCandidateId, CandidateState, ControlKeys, DragAxis, GestureCollector, GestureId,
-        GestureRegistration, GestureSpec, InputDeviceId, OwnerStamp, PointerCapture,
-        PointerLockCursor, SequencePhase,
+        ArenaCandidateId, CandidateState, ControlKeys, DragAxis, GestureCollector,
+        GestureRegistration, GestureSpec, OwnerStamp, PointerLockCursor, SequencePhase,
     },
     layout::{FlexDirection, Length, Position},
     semantics::{
@@ -26,12 +25,19 @@ use smallvec::SmallVec;
 
 use super::{
     BaseRuntime, ControlEvent, ControlInput, ControlState, PointerContact, RoutedInput,
-    authored_order, rtl,
+    authored_order,
 };
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
     EditKey, EditOrigin, EditProposal, PartCardinality as Count, PartId, PartPlacement, PortKind,
-    controls::{Behavior, drag_number::scalar},
+    controls::{
+        Behavior,
+        drag_number::scalar,
+        pointer_lease::{PointerLease, PointerRoute},
+    },
+    logical_axis::{
+        axis_step, drag_sign, horizontal_reversed, inline_step, is_rtl, track_reversed,
+    },
     projector::Projection,
     registry::{HANDLE, project, schema_parts, value_ports},
 };
@@ -649,7 +655,10 @@ enum Visibility {
 }
 
 impl ScrollOverlay {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Scroll overlay projection receives both tracked parts and their axis metrics"
+    )]
     fn project(
         &mut self,
         tree: &mut UiTree,
@@ -716,16 +725,12 @@ impl ScrollOverlay {
 
 #[derive(Clone, Copy, Debug)]
 struct Drag {
-    device: InputDeviceId,
-    pointer: PointerId,
-    seat: SeatId,
-    target: NodeId,
+    lease: PointerLease,
     original_target: NodeId,
     axis: Orientation,
     base: f64,
     grab: f64,
     point: [f32; 2],
-    gesture: GestureId,
     candidate: ArenaCandidateId,
     capture: RangeCapture,
     viewport: Option<(NodeId, u64)>,
@@ -734,21 +739,32 @@ struct Drag {
 }
 
 impl Drag {
-    fn contact(self) -> PointerContact {
-        (self.device, self.pointer)
+    fn target(self) -> NodeId {
+        self.lease.owner.node
     }
 
-    fn capture_target(self) -> NodeId {
+    fn capture_owner(self) -> OccupantId {
         match self.capture {
-            RangeCapture::Pending { target, .. } => target,
-            RangeCapture::Editing => self.target,
+            RangeCapture::Pending { pressed, .. } => pressed,
+            RangeCapture::Editing => self.lease.owner,
+        }
+    }
+
+    fn retire(self, tree: &mut UiTree) {
+        if self.lease.capture_token.is_some() {
+            self.lease.release(tree);
+        } else {
+            self.lease.cancel_candidate(tree, self.candidate);
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum RangeCapture {
-    Pending { target: NodeId, track_tap: bool },
+    Pending {
+        pressed: OccupantId,
+        track_tap: bool,
+    },
     Editing,
 }
 
@@ -759,8 +775,7 @@ struct Target {
 }
 
 struct RangePress {
-    hit: NodeId,
-    seat: SeatId,
+    hit: OccupantId,
     target: Target,
     track: NodeId,
     base: f64,
@@ -772,27 +787,17 @@ struct RangePress {
 }
 
 impl RangePress {
-    fn drag(
-        self,
-        (device, pointer): PointerContact,
-        point: [f32; 2],
-        gesture: GestureId,
-        candidate: ArenaCandidateId,
-    ) -> Drag {
+    fn drag(self, lease: PointerLease, point: [f32; 2], candidate: ArenaCandidateId) -> Drag {
         Drag {
-            device,
-            pointer,
-            seat: self.seat,
-            target: self.target.node,
+            lease,
             original_target: self.target.node,
             axis: self.target.axis,
             base: self.base,
             grab: self.grab,
             point,
-            gesture,
             candidate,
             capture: RangeCapture::Pending {
-                target: self.hit,
+                pressed: self.hit,
                 track_tap: self.track_tap,
             },
             viewport: self.viewport,
@@ -1017,7 +1022,7 @@ impl Range {
                         .node_mut(handle)
                         .and_then(|mut node| node.edit_style(|style| style.flex_shrink = 0.0));
                 }
-                split.backwards = self.axis == Orientation::Horizontal && rtl(tree, root);
+                split.backwards = horizontal_reversed(self.axis, is_rtl(tree, root));
                 let ratio = split.numeric(self.step, scalar(value).unwrap_or(0.5)).value;
                 let minima = split
                     .scaled_minima()
@@ -1251,7 +1256,7 @@ impl Range {
     }
 
     fn reversed(&self, tree: &UiTree, track: NodeId) -> bool {
-        self.axis == Orientation::Vertical || rtl(tree, track)
+        track_reversed(self.axis, is_rtl(tree, track))
     }
 
     fn projection(
@@ -1264,7 +1269,7 @@ impl Range {
             pseudo: control.projected_state(),
             active: self.drag.is_some_and(|drag| {
                 matches!(drag.capture, RangeCapture::Editing)
-                    && part.is_none_or(|part| part == drag.target)
+                    && part.is_none_or(|part| part == drag.target())
             }),
             ..Default::default()
         };
@@ -1272,7 +1277,10 @@ impl Range {
         projection
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Range parts project distinct numeric and scroll semantics"
+    )]
     fn project_part(
         &self,
         projector: &ControlProjector,
@@ -1531,7 +1539,7 @@ impl Range {
             .and_then(|part| area_track_bounds(tree, viewport, part, AXES[other]))
             .map_or(0.0, |rect| segment(rect, axis)[1]);
         let [start, length] = segment(bounds, axis);
-        let inset = if axis == Orientation::Horizontal && rtl(tree, viewport) {
+        let inset = if horizontal_reversed(axis, is_rtl(tree, viewport)) {
             corner
         } else {
             0.0
@@ -1617,7 +1625,7 @@ impl Range {
         point: [f32; 2],
     ) -> Option<(NodeId, UiValue)> {
         let target = Target {
-            node: drag.target,
+            node: drag.target(),
             axis: drag.axis,
         };
         let geometry = self.geometry(tree, control, target)?;
@@ -1629,7 +1637,9 @@ impl Range {
             } else {
                 fraction
             }),
-            Model::Split(split) => drag.base + if split.backwards { -fraction } else { fraction },
+            Model::Split(split) => {
+                drag.base + fraction * f64::from(drag_sign(target.axis, split.backwards))
+            }
             Model::Bar(bar) => bar.current.domain(self.step).at(fraction),
             Model::Area(axes) => axes[axis_index(target.axis)].domain(self.step).at(fraction),
         };
@@ -1682,23 +1692,17 @@ impl Range {
             (_, End) => return self.adjust(control, target, numeric.max),
             (Model::Slider(_), Arrow(Up)) => 1.0,
             (Model::Slider(_), Arrow(Down)) => -1.0,
-            (Model::Slider(_), Arrow(Right | Left)) => {
-                let reversed =
-                    target.axis == Orientation::Horizontal && rtl(tree, control.part(TRACK)?);
-                if matches!(key, Arrow(Right)) != reversed {
-                    1.0
-                } else {
-                    -1.0
-                }
-            }
+            (Model::Slider(_), Arrow(direction @ (Right | Left))) => f64::from(inline_step(
+                *direction,
+                horizontal_reversed(target.axis, is_rtl(tree, control.part(TRACK)?)),
+            )?),
             (Model::Slider(_), PageUp) => 1.0,
             (Model::Slider(_), PageDown) => -1.0,
             (Model::Split(split), Arrow(direction)) => {
-                let sign = axis_arrow(target.axis, *direction)?;
-                if split.backwards { -sign } else { sign }
+                f64::from(axis_step(target.axis, *direction, split.backwards)?)
             }
             (Model::Bar(_) | Model::Area(_), Arrow(direction)) => {
-                axis_arrow(target.axis, *direction)?
+                f64::from(axis_step(target.axis, *direction, false)?)
             }
             _ => return None,
         };
@@ -1736,16 +1740,6 @@ fn keys_for_axis(axis: Orientation) -> ControlKeys {
     match axis {
         Orientation::Horizontal => ControlKeys::HORIZONTAL,
         Orientation::Vertical => ControlKeys::VERTICAL,
-    }
-}
-
-fn axis_arrow(axis: Orientation, direction: NavDirection) -> Option<f64> {
-    match (axis, direction) {
-        (Orientation::Horizontal, NavDirection::Right)
-        | (Orientation::Vertical, NavDirection::Down) => Some(1.0),
-        (Orientation::Horizontal, NavDirection::Left)
-        | (Orientation::Vertical, NavDirection::Up) => Some(-1.0),
-        _ => None,
     }
 }
 
@@ -1900,7 +1894,7 @@ fn area_track_bounds(
         _ => measured,
     }
     .clamp(0.0, extent.max(0.0));
-    let side = if axis == Orientation::Vertical && rtl(tree, viewport_node) {
+    let side = if axis == Orientation::Vertical && is_rtl(tree, viewport_node) {
         start
     } else {
         start + extent - thickness
@@ -1996,11 +1990,14 @@ impl BaseRuntime {
         if let Some(control) = self.controls.get(id)
             && let Behavior::Range(range) = &control.behavior
             && let Some(drag) = range.drag
-            && (drag.viewport.is_some()
-                || range.target(control, drag.target).is_none_or(|target| {
-                    target.axis != drag.axis || range.track(control, target) != Some(drag.track)
-                }))
-            && self.captured_range_target(tree, drag.contact()).is_none()
+            && (!drag.lease.is_live(tree)
+                || (drag.viewport.is_some()
+                    || range.target(control, drag.target()).is_none_or(|target| {
+                        target.axis != drag.axis || range.track(control, target) != Some(drag.track)
+                    }))
+                    && self
+                        .captured_range_target(tree, drag.lease.contact)
+                        .is_none())
         {
             self.cancel_edit(tree, id, false, fret_core::ChangeReason::CaptureLost);
         }
@@ -2214,8 +2211,7 @@ impl BaseRuntime {
         Some((
             id,
             RangePress {
-                hit: raw_hit,
-                seat,
+                hit: tree.occupant_id(raw_hit)?,
                 target,
                 track: geometry.node,
                 base: numeric.value,
@@ -2248,10 +2244,7 @@ impl BaseRuntime {
         let Some((id, press)) = self.range_press(
             tree,
             store,
-            (
-                sequence.surface,
-                tree.pointer_device_seat(sequence.key.device),
-            ),
+            (sequence.surface, sequence.seat),
             collect.target(),
             pointer,
             sequence.down,
@@ -2263,8 +2256,26 @@ impl BaseRuntime {
         {
             return;
         }
+        let event = InputEvent::PointerDown {
+            id: pointer,
+            button: sequence.key.button,
+            point: sequence.down,
+        };
+        let route = PointerRoute {
+            surface: sequence.surface,
+            seat: sequence.seat,
+            device: sequence.key.device,
+            event: &event,
+            target: Some(press.hit.node),
+            capture_token_before: None,
+            gesture_before: None,
+            composing: false,
+            cleanup_only: false,
+        };
         let target = press.target.node;
-        let Some(occupant) = tree.occupant_epoch(target) else {
+        let Some(lease) = PointerLease::new(tree, route, target)
+            .filter(|lease| lease.has_capture_at(tree, press.hit))
+        else {
             return;
         };
         let depth = std::iter::successors(Some(target), |&node| tree.parent(node))
@@ -2274,7 +2285,7 @@ impl BaseRuntime {
         let Ok(candidate) = collect.register(GestureRegistration {
             owner: OwnerStamp {
                 node: target,
-                occupant,
+                occupant: lease.owner.epoch,
                 registration_gen: control.generation,
             },
             spec: press.spec,
@@ -2284,13 +2295,13 @@ impl BaseRuntime {
         }) else {
             return;
         };
-        self.store_range_drag(id, press.drag(contact, sequence.down, gesture, candidate));
+        self.store_range_drag(id, press.drag(lease, sequence.down, candidate));
     }
 
     fn store_range_drag(&mut self, id: ControlId, drag: Drag) {
         if let Behavior::Range(range) = &mut self.controls[id].behavior {
             range.drag = Some(drag);
-            self.range_drags.insert(drag.contact(), id);
+            self.range_drags.insert(drag.lease.contact, id);
         }
     }
 
@@ -2312,7 +2323,8 @@ impl BaseRuntime {
             return false;
         };
         let (id, mut drag) = if let Some(drag) = self.range_drag(contact) {
-            if drag.capture_target() != capture.target
+            if drag.capture_owner().node != capture.target
+                || !drag.lease.matches_input(input.pointer_route())
                 || self.captured_range_target(input.tree, contact).is_none()
             {
                 return false;
@@ -2347,12 +2359,13 @@ impl BaseRuntime {
                 }
                 _ => {}
             }
-            let Some(gesture) = input.tree.pointer_gesture_for_device(
-                input.surface,
-                device,
-                pointer,
-                PointerButton::Primary,
-            ) else {
+            let Some(lease) =
+                PointerLease::new(input.tree, input.pointer_route(), press.target.node)
+                    .filter(|lease| lease.has_capture_at(input.tree, press.hit))
+            else {
+                return false;
+            };
+            let Some(gesture) = lease.gesture else {
                 return false;
             };
             let Ok(candidate) = self.register_control_gesture(
@@ -2365,13 +2378,10 @@ impl BaseRuntime {
             ) else {
                 return false;
             };
-            (id, press.drag(contact, point, gesture, candidate))
+            (id, press.drag(lease, point, candidate))
         };
-        let immediate = input
-            .tree
-            .gesture_arena()
-            .candidate_state(drag.gesture, drag.candidate)
-            == Some(CandidateState::Claimed);
+        let immediate =
+            drag.lease.candidate_state(input.tree, drag.candidate) == Some(CandidateState::Claimed);
         if immediate && !self.claim_range_edit(input, id, &mut drag) {
             let _ = self.take_range_drag(input.tree, id);
             return false;
@@ -2383,12 +2393,12 @@ impl BaseRuntime {
         if drag.viewport.is_none() || pointer != PointerId::Mouse {
             let _ = input
                 .tree
-                .set_focus_for_seat(input.surface, drag.seat, drag.target);
+                .set_focus_for_seat(input.surface, drag.lease.seat(), drag.target());
         }
         if immediate
             && self
                 .target(input.tree, hit)
-                .is_some_and(|(_, node)| node != drag.target)
+                .is_some_and(|(_, node)| node != drag.target())
         {
             self.preview_range_drag(input, id, point, true);
         } else {
@@ -2403,16 +2413,11 @@ impl BaseRuntime {
         id: ControlId,
         drag: &mut Drag,
     ) -> bool {
-        let captured = input.tree.capture_gesture_edit_pointer(
-            drag.gesture,
-            drag.candidate,
-            PointerCapture {
-                id: drag.pointer,
-                button: PointerButton::Primary,
-                target: drag.target,
-                pointer_lock: false,
-                cancel_on_escape: true,
-            },
+        let captured = drag.lease.claim_with_options(
+            input.tree,
+            Some(drag.candidate),
+            false,
+            true,
             PointerLockCursor::Hidden,
         );
         if captured {
@@ -2424,11 +2429,11 @@ impl BaseRuntime {
                 );
                 drag.scroll_lease.is_some()
             } else {
-                if self.can_replace_rejected_draft(id, drag.seat) {
+                if self.can_replace_rejected_draft(id, drag.lease.seat()) {
                     if let Behavior::Range(range) = &mut self.controls[id].behavior {
                         range.drag = None;
                     }
-                    self.range_drags.remove(&drag.contact());
+                    self.range_drags.remove(&drag.lease.contact);
                     self.cancel_edit(input.tree, id, false, ChangeReason::Drag);
                 }
                 self.handle_with_reason(
@@ -2436,9 +2441,9 @@ impl BaseRuntime {
                     input.store,
                     input.surface,
                     ControlInput {
-                        target: drag.target,
-                        source: drag.pointer.source(),
-                        seat: drag.seat,
+                        target: drag.target(),
+                        source: drag.lease.pointer().source(),
+                        seat: drag.lease.seat(),
                         event: ControlEvent::Begin,
                     },
                     ChangeReason::Drag,
@@ -2450,9 +2455,7 @@ impl BaseRuntime {
                 return true;
             }
         }
-        input
-            .tree
-            .cancel_gesture_candidate(drag.gesture, drag.candidate);
+        drag.retire(input.tree);
         false
     }
 
@@ -2463,19 +2466,22 @@ impl BaseRuntime {
         point: [f32; 2],
     ) -> bool {
         let release = self.range_drag(contact).filter(|&drag| {
-            self.valid_range_drag(input.tree, self.range_drags[&contact], drag)
-                && input
-                    .tree
-                    .gesture_arena()
-                    .sequence(drag.gesture)
-                    .is_some_and(|sequence| {
-                        sequence.phase == SequencePhase::Ended && sequence.surface == input.surface
-                    })
-                && input.target == Some(drag.capture_target())
-                && input.capture_before.is_some_and(|capture| {
-                    capture.target == drag.capture_target()
-                        && capture.button == PointerButton::Primary
-                })
+            drag.lease.is_live(input.tree)
+                && drag.capture_owner().is_live_in(input.tree)
+                && self.valid_range_drag(input.tree, self.range_drags[&contact], drag)
+                && drag.lease.accepts_release(
+                    input.pointer_route(),
+                    input.capture_before,
+                    drag.capture_owner().node,
+                )
+                && match drag.capture {
+                    RangeCapture::Editing => drag.lease.ended_as_winner(input.tree, drag.candidate),
+                    RangeCapture::Pending { .. } => drag
+                        .lease
+                        .gesture
+                        .and_then(|gesture| input.tree.gesture_arena().sequence(gesture))
+                        .is_some_and(|sequence| sequence.phase == SequencePhase::Ended),
+                }
         });
         if let Some(drag) = release {
             match drag.capture {
@@ -2501,12 +2507,12 @@ impl BaseRuntime {
         drag: Drag,
         point: [f32; 2],
     ) -> bool {
-        let id = self.range_drags[&drag.contact()];
+        let id = self.range_drags[&drag.lease.contact];
         let _ = self.take_range_drag(input.tree, id);
-        if input
-            .tree
-            .gesture_arena()
-            .winner_registration(drag.gesture)
+        if drag
+            .lease
+            .gesture
+            .and_then(|gesture| input.tree.gesture_arena().winner_registration(gesture))
             .is_none_or(|winner| winner.spec != GestureSpec::Tap)
         {
             return false;
@@ -2519,22 +2525,23 @@ impl BaseRuntime {
             return false;
         };
         let target = Target {
-            node: drag.target,
+            node: drag.target(),
             axis: drag.axis,
         };
-        if next != drag.target
+        let seat = drag.lease.seat();
+        if next != drag.target()
             && !input
                 .tree
-                .can_interact_for_seat(input.surface, drag.seat, next, Interaction::Edit)
+                .can_interact_for_seat(input.surface, seat, next, Interaction::Edit)
         {
             return false;
         }
-        if self.can_replace_rejected_draft(id, drag.seat) {
+        if self.can_replace_rejected_draft(id, seat) {
             self.cancel_edit(input.tree, id, false, ChangeReason::Drag);
         }
         let _ = input
             .tree
-            .set_focus_for_seat(input.surface, drag.seat, drag.target);
+            .set_focus_for_seat(input.surface, seat, drag.target());
         self.commit_range(
             input.tree,
             input.store,
@@ -2542,8 +2549,8 @@ impl BaseRuntime {
             id,
             target,
             next,
-            drag.seat,
-            drag.pointer.source(),
+            seat,
+            drag.lease.pointer().source(),
             value,
             ChangeReason::Programmatic,
         )
@@ -2555,7 +2562,7 @@ impl BaseRuntime {
         let Behavior::Range(range) = &self.controls.get(id)?.behavior else {
             return None;
         };
-        range.drag.filter(|drag| drag.contact() == contact)
+        range.drag.filter(|drag| drag.lease.contact == contact)
     }
 
     pub(super) fn captured_range_target(
@@ -2563,24 +2570,15 @@ impl BaseRuntime {
         tree: &UiTree,
         contact: PointerContact,
     ) -> Option<NodeId> {
-        let (device, pointer) = contact;
         let drag = self.range_drag(contact)?;
-        let capture = tree.pointer_capture_for_device(device, pointer)?;
-        (capture.target == drag.capture_target()
-            && capture.button == PointerButton::Primary
-            && tree.pointer_gesture_for_device(
-                tree.interaction_root(drag.target),
-                device,
-                pointer,
-                capture.button,
-            ) == Some(drag.gesture)
+        (drag.lease.is_live(tree)
+            && drag.lease.has_capture_at(tree, drag.capture_owner())
             && matches!(
-                tree.gesture_arena()
-                    .candidate_state(drag.gesture, drag.candidate),
+                drag.lease.candidate_state(tree, drag.candidate),
                 Some(CandidateState::Pending | CandidateState::Claimed)
             )
             && self.valid_range_drag(tree, self.range_drags[&contact], drag))
-        .then_some(drag.target)
+        .then_some(drag.target())
     }
 
     fn valid_range_drag(&self, tree: &UiTree, id: ControlId, drag: Drag) -> bool {
@@ -2589,7 +2587,7 @@ impl BaseRuntime {
             return false;
         };
         !matches!(&range.model, Model::Slider(slider) if slider.domain.min == slider.domain.max)
-            && range.target(control, drag.target).is_some_and(|target| {
+            && range.target(control, drag.target()).is_some_and(|target| {
                 target.axis == drag.axis && range.track(control, target) == Some(drag.track)
             })
             && control
@@ -2610,15 +2608,15 @@ impl BaseRuntime {
         contact: PointerContact,
         point: [f32; 2],
     ) {
-        let Some(mut drag) = self.range_drag(contact).filter(|drag| drag.point != point) else {
+        let Some(mut drag) = self
+            .range_drag(contact)
+            .filter(|drag| drag.point != point && drag.lease.matches_input(input.pointer_route()))
+        else {
             return;
         };
         let id = self.range_drags[&contact];
         if matches!(drag.capture, RangeCapture::Pending { .. }) {
-            if input
-                .tree
-                .gesture_arena()
-                .candidate_state(drag.gesture, drag.candidate)
+            if drag.lease.candidate_state(input.tree, drag.candidate)
                 != Some(CandidateState::Claimed)
             {
                 return;
@@ -2630,7 +2628,7 @@ impl BaseRuntime {
             self.store_range_drag(id, drag);
             let _ = input
                 .tree
-                .set_focus_for_seat(input.surface, drag.seat, drag.target);
+                .set_focus_for_seat(input.surface, drag.lease.seat(), drag.target());
         }
         self.preview_range_drag(input, id, point, true);
     }
@@ -2649,34 +2647,32 @@ impl BaseRuntime {
         let Some(mut drag) = range.drag else { return };
         if !control.writable()
             || control.port.is_secret(input.store)
-            || !input.tree.can_interact_for_seat(
-                input.surface,
-                drag.seat,
-                drag.target,
-                Interaction::Edit,
-            )
+            || !drag.lease.is_live(input.tree)
         {
             return;
         }
         let Some((next, value)) = range.pointer_value(input.tree, control, drag, point) else {
             return;
         };
-        if next != drag.target {
+        if next != drag.target() {
+            let Some(owner) = input.tree.occupant_id(next) else {
+                return;
+            };
             let eligible = control
                 .draft
                 .as_ref()
                 .is_none_or(|draft| draft.matches_nodes(input.tree, control.root))
                 && input.tree.can_interact_for_seat(
                     input.surface,
-                    drag.seat,
+                    drag.lease.seat(),
                     next,
                     Interaction::Edit,
                 );
             if !eligible
                 || captured
                     && !input.tree.transfer_pointer_capture_for_device(
-                        drag.device,
-                        drag.pointer,
+                        drag.lease.device(),
+                        drag.lease.pointer(),
                         next,
                     )
             {
@@ -2686,7 +2682,13 @@ impl BaseRuntime {
                 draft.target = next;
                 draft.target_identity = input.tree.semantics_id(next);
             }
-            drag.target = next;
+            drag.lease.owner = owner;
+            if captured {
+                // Core rotates the capture token when a slider hands off to another thumb.
+                drag.lease.capture_token = input
+                    .tree
+                    .controller_capture_token_for_device(drag.lease.device(), drag.lease.pointer());
+            }
         }
         if let Behavior::Range(range) = &mut self.controls[id].behavior {
             drag.point = point;
@@ -2742,7 +2744,7 @@ impl BaseRuntime {
                         draft.key,
                         input.surface,
                         drag.original_target,
-                        drag.target,
+                        drag.target(),
                         value.clone(),
                     );
                 }
@@ -2761,8 +2763,8 @@ impl BaseRuntime {
             return None;
         };
         let drag = range.drag.take()?;
-        self.range_drags.remove(&drag.contact());
-        tree.cancel_gesture_candidate(drag.gesture, drag.candidate);
+        self.range_drags.remove(&drag.lease.contact);
+        drag.retire(tree);
         Some(drag)
     }
 
@@ -2809,7 +2811,10 @@ impl BaseRuntime {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Range commits may change the focus target while keeping the original axis"
+    )]
     fn commit_range(
         &mut self,
         tree: &mut UiTree,

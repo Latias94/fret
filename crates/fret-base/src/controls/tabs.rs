@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeReason, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId, NodeStyle,
-    OccupantId, PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
+    ChangeReason, ChangeSource, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId,
+    NodeStyle, OccupantId, PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta,
+    UiTree,
     behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow, SelectionMode, SpringState},
     input::ControlKeys,
     layout::{Display, Length, Position},
@@ -21,8 +22,9 @@ use smol_str::SmolStr;
 
 use crate::{
     ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlReadView, ControlSpec,
-    ControlState, EditKey, EditOrigin, EditProposal, EffectOp, PartBinding,
-    PartCardinality as Count, PortKind, RowKey, StepOutput, ValuePort,
+    ControlState, EditKey, EditProposal, EffectOp, PartBinding, PartCardinality as Count, PortKind,
+    RowKey, StepOutput, ValuePort,
+    pending_intent::PendingIntent,
     projector::{Projection, activatable, activation},
     registry::{
         CLOSE, INDICATOR, PANEL, STRIP, TAB, action_port, project, schema_parts, value_ports,
@@ -160,15 +162,13 @@ pub(crate) struct FallbackRequest {
     pub requested: Option<(UiValue, EditKey, OccupantId)>,
 }
 
+pub(crate) type QueuedActivation = PendingIntent<TabActivation>;
+
 #[derive(Debug)]
-pub(crate) struct QueuedActivation {
-    pub after: EditKey,
-    pub origin: EditOrigin,
-    pub key: RowKey,
-    pub header: OccupantId,
-    pub surface: OccupantId,
+pub(crate) struct TabActivation {
+    pub source: ChangeSource,
+    pub row_key: RowKey,
     pub focus_revision: u64,
-    pub seat_generation: u64,
 }
 
 #[derive(Debug)]

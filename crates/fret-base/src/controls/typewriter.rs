@@ -249,7 +249,12 @@ impl Typewriter {
         }
         if let Some(advance) = control.part(ADVANCE) {
             let surface = tree.interaction_root(control.root);
-            let interactive = tree.can_interact_in(surface, advance, Interaction::Activate);
+            let interactive = tree.can_interact_for_seat(
+                surface,
+                SeatId::PRIMARY,
+                advance,
+                Interaction::Activate,
+            );
             let mut adv_proj = Projection {
                 state: Some(state),
                 ..Projection::default()

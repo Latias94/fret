@@ -28,6 +28,7 @@ use crate::{
     ControlState, EditKey, EditOrigin, PartCardinality as Count, PartId, PortKind, ValuePort,
     WriteIssue, WriteRejection,
     controls::Behavior,
+    pending_intent::{PendingIntent, PendingIntentSlot},
     projector::{Projection, activatable, activation},
     registry::{INPUT, TRIGGER, action_port, project, schema_parts, value_ports},
 };
@@ -558,7 +559,7 @@ pub(crate) struct Field {
     text_port: Option<NodeId>,
     accepted_text: Option<SmolStr>,
     explicit_submit_editor: Option<NodeId>,
-    pending_submit: Option<PendingSubmit>,
+    pending_submit: PendingIntentSlot<PendingSubmit, SubmitWrite>,
     baseline: Option<Box<FieldValue>>,
     previous: Option<FieldValue>,
     containers: SmallVec<[ControlId; 2]>,
@@ -566,14 +567,10 @@ pub(crate) struct Field {
 
 #[derive(Debug)]
 struct PendingSubmit {
-    write: SubmitWrite,
     outcome: Option<SettlementOutcome>,
     form: ControlId,
-    origin: EditOrigin,
+    source: ChangeSource,
     editor: OccupantId,
-    trigger: OccupantId,
-    surface: OccupantId,
-    seat_generation: u64,
     route: (NodeId, EventRoute),
 }
 
@@ -1241,7 +1238,7 @@ impl BaseRuntime {
             && let FormBehavior::Field(field) = behavior.as_mut()
         {
             field.invalidate_validation();
-            field.pending_submit = None;
+            field.pending_submit.clear();
         }
     }
 
@@ -1281,10 +1278,10 @@ impl BaseRuntime {
         if std::mem::replace(&mut field.native_write, native_write) != native_write
             && field
                 .pending_submit
-                .as_ref()
-                .is_some_and(|pending| matches!(pending.write, SubmitWrite::NativeText(_)))
+                .get()
+                .is_some_and(|pending| matches!(pending.key, SubmitWrite::NativeText(_)))
         {
-            field.pending_submit = None;
+            field.pending_submit.clear();
         }
         field.explicit_submit_editor = editor.filter(|node| {
             mount.write_binding(*node, "value").is_some_and(|binding| {
@@ -2041,15 +2038,16 @@ impl BaseRuntime {
             field.baseline = None;
             field.submitted = false;
             field.edited = false;
-            field.pending_submit = None;
+            field.pending_submit.clear();
             field.input = input;
             field.binding_generation = binding_generation;
             field.invalidate_validation();
         }
         if previous.disabled != disabled {
             field.invalidate_validation();
-            field.pending_submit = None;
+            field.pending_submit.clear();
         }
+        field.pending_submit.prune_stale(tree);
         if let Some(value) = value {
             let changed = field
                 .previous
@@ -2059,10 +2057,10 @@ impl BaseRuntime {
                 && edited
                 && field
                     .pending_submit
-                    .as_ref()
-                    .is_some_and(|pending| matches!(pending.write, SubmitWrite::NativeText(_)))
+                    .get()
+                    .is_some_and(|pending| matches!(pending.key, SubmitWrite::NativeText(_)))
             {
-                field.pending_submit = None;
+                field.pending_submit.clear();
             }
             if field
                 .validated_value
@@ -2224,7 +2222,7 @@ impl BaseRuntime {
                 field.previous = None;
                 field.submitted = false;
                 field.edited = false;
-                field.pending_submit = None;
+                field.pending_submit.clear();
                 field.status.dirty = false;
                 field.status.touched = false;
                 field.invalidate_validation();
@@ -2235,7 +2233,10 @@ impl BaseRuntime {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Controller activation signature shared with the runtime input router"
+    )]
     pub(super) fn activate_form(
         &mut self,
         tree: &mut UiTree,
@@ -2502,15 +2503,16 @@ impl BaseRuntime {
         surface: NodeId,
         sample: &mut InputSample,
     ) -> Option<InputResponse> {
+        let seat = tree.seat_for_input(&sample.event, Default::default());
         let InputEvent::TextCommit(text) = &mut sample.event else {
             return None;
         };
-        let node = tree.focused()?;
+        let node = tree.focused_for_seat(seat)?;
         let pin = self.pin_input(self.pin_input_at(tree, node)?)?;
         if !tree.is_text_editing(node)
             || !tree.window_has_focus(surface)
-            || tree.input_route_policy(surface, node) == InputRoutePolicy::EngineOnly
-            || !tree.can_interact_in(surface, node, Interaction::Edit)
+            || tree.input_route_policy_for_seat(surface, seat, node) == InputRoutePolicy::EngineOnly
+            || !tree.can_interact_for_seat(surface, seat, node, Interaction::Edit)
         {
             return None;
         }
@@ -2534,6 +2536,7 @@ impl BaseRuntime {
             target: Some(node),
             consumed: true,
             ime_owned: true,
+            seat,
             verdict: InputRoutingVerdict::ControlDefault,
             ..Default::default()
         })
@@ -2982,6 +2985,9 @@ impl BaseRuntime {
         let Some(route) = self.control_action_route(form, target, SUBMIT) else {
             return false;
         };
+        if !tree.can_interact_for_seat(input.surface, seat, target, Interaction::Activate) {
+            return false;
+        }
         let origin = EditOrigin {
             target,
             surface: input.surface,
@@ -3050,20 +3056,22 @@ impl BaseRuntime {
             if let Behavior::Form(behavior) = &mut self.controls[id].behavior
                 && let FormBehavior::Field(field) = behavior.as_mut()
                 && let Some(editor) = tree.occupant_id(editor)
-                && let Some(trigger) = tree.occupant_id(target)
-                && let Some(surface) = tree.occupant_id(input.surface)
-            {
-                field.pending_submit = Some(PendingSubmit {
+                && let Some(pending) = PendingIntent::new(
+                    tree,
                     write,
-                    outcome: None,
-                    form,
-                    origin,
-                    editor,
-                    trigger,
-                    surface,
-                    seat_generation: tree.input_seat_generation(seat),
-                    route,
-                });
+                    input.surface,
+                    target,
+                    seat,
+                    PendingSubmit {
+                        outcome: None,
+                        form,
+                        source,
+                        editor,
+                        route,
+                    },
+                )
+            {
+                field.pending_submit.replace(pending);
             }
         } else {
             self.submit_form(tree, form, origin);
@@ -3082,22 +3090,30 @@ impl BaseRuntime {
         };
         let Some(pending) = field
             .pending_submit
-            .take_if(|pending| pending.outcome.is_some())
+            .take_if(|pending| pending.payload.outcome.is_some())
         else {
             return;
         };
-        if matches!(pending.outcome, Some(SettlementOutcome::Applied { .. }))
-            && !matches!(pending.write, SubmitWrite::Field(key) if generation != key.generation)
-            && field.editor_occupant == Some(pending.editor)
-            && pending.editor.is_live_in(tree)
-            && pending.trigger.is_live_in(tree)
-            && pending.surface.is_live_in(tree)
-            && tree.input_seat_generation(pending.origin.seat) == pending.seat_generation
-            && field.containers.contains(&pending.form)
-            && self.control_action_route(pending.form, pending.origin.target, SUBMIT)
-                == Some(pending.route)
+        let submit = &pending.payload;
+        if matches!(submit.outcome, Some(SettlementOutcome::Applied { .. }))
+            && !matches!(pending.key, SubmitWrite::Field(key) if generation != key.generation)
+            && field.editor_occupant == Some(submit.editor)
+            && submit.editor.is_live_in(tree)
+            && pending.is_live(tree)
+            && field.containers.contains(&submit.form)
+            && self.control_action_route(submit.form, pending.target.node, SUBMIT)
+                == Some(submit.route)
         {
-            self.submit_form(tree, pending.form, pending.origin);
+            self.submit_form(
+                tree,
+                submit.form,
+                EditOrigin {
+                    target: pending.target.node,
+                    surface: pending.surface.node,
+                    seat: pending.seat(),
+                    source: submit.source,
+                },
+            );
         }
     }
 
@@ -3105,10 +3121,10 @@ impl BaseRuntime {
         if let Some(control) = self.controls.get_mut(key.control)
             && let Behavior::Form(behavior) = &mut control.behavior
             && let FormBehavior::Field(field) = behavior.as_mut()
-            && let Some(pending) = &mut field.pending_submit
-            && pending.write == SubmitWrite::Field(key)
+            && let Some(pending) = field.pending_submit.get_mut()
+            && pending.matches_key(&SubmitWrite::Field(key))
         {
-            pending.outcome = Some(outcome);
+            pending.payload.outcome = Some(outcome);
         }
     }
 
@@ -3125,12 +3141,15 @@ impl BaseRuntime {
             return false;
         }
         for id in self.fields_at(tree, editor.node) {
-            if let Some((field, _)) = self.live_field(tree, id)
-                && let Some(pending) = &mut field.pending_submit
-                && pending.editor == editor
-                && pending.write == SubmitWrite::NativeText(tx)
+            let Some((field, _)) = self.live_field(tree, id) else {
+                continue;
+            };
+            field.pending_submit.prune_stale(tree);
+            if let Some(pending) = field.pending_submit.get_mut()
+                && pending.payload.editor == editor
+                && pending.matches_key(&SubmitWrite::NativeText(tx))
             {
-                pending.outcome = Some(outcome);
+                pending.payload.outcome = Some(outcome);
                 self.refresh_field(tree, id, false, false);
                 self.settle_field_submit(tree, id);
                 return true;

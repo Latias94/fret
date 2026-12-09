@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use fret_core::{
     ChangeReason, ChangeSource, EditPhase, EventKind, FocusMode, InputEvent, InputRoutePolicy,
-    KeyCode, KeyStroke, NodeId, PointerButton, PointerId, PseudoState as P, SeatId, SelectionCore,
-    SelectionDelta, UiTree,
+    KeyCode, KeyStroke, NodeId, OccupantId, PointerButton, PointerId, PseudoState as P, SeatId,
+    SeatStamp, SelectionCore, SelectionDelta, UiTree,
     behaviors::{FocusScope, Interaction, SelectionMode},
     input::{
         ArenaCandidateId, CandidateState, ControlKeys, CueTrigger, DragAxis, GamepadAxis,
@@ -22,13 +22,14 @@ use smallvec::SmallVec;
 
 use super::{
     BaseRuntime, PointerContact, collection::sync_selection_readback, input::RoutedInput,
-    next_roving, orientation, roving_keys, rtl, within,
+    next_roving, orientation, roving_keys, within,
 };
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlProjector, ControlSpec, ControlState, EditKey, EditOrigin, EditProposal,
     PartCardinality as Count, PortDelta, PortKind, RowKey, ValuePort,
-    controls::Behavior,
+    controls::{Behavior, pointer_lease::KeyPressLease},
+    logical_axis::{drag_sign, is_rtl},
     projector::{Projection, activatable, activation},
     registry::{INDICATOR, INPUT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
 };
@@ -333,7 +334,7 @@ struct PressBinding {
 struct Hold {
     surface: NodeId,
     target: NodeId,
-    seat: SeatId,
+    seat_stamp: SeatStamp,
     source: ChangeSource,
     generation: u32,
     identity: u64,
@@ -350,6 +351,7 @@ struct Hold {
 enum HoldInput {
     Pointer {
         contact: PointerContact,
+        pressed: OccupantId,
         gesture: GestureId,
         candidate: ArenaCandidateId,
         started_ns: u64,
@@ -361,38 +363,46 @@ enum HoldInput {
 }
 
 #[derive(Debug, Default)]
-pub(in crate::runtime) struct SpacePressTable(Option<SpacePress>);
+pub(in crate::runtime) struct SpacePressTable(SmallVec<[SpacePress; 2]>);
 
 #[derive(Debug)]
 struct SpacePress {
     control: ControlId,
-    surface: NodeId,
-    target: NodeId,
-    identity: u64,
+    lease: KeyPressLease,
     generation: u32,
     action: Option<(NodeId, fret_data::patch::EventRoute)>,
     binding_version: u64,
 }
 
 impl SpacePress {
+    fn is_for(&self, surface: NodeId, seat: SeatId) -> bool {
+        self.lease.surface == surface && self.lease.seat() == seat
+    }
+
     fn held(&self, tree: &UiTree, control: &ControlState) -> bool {
-        tree.control_space_pressed(self.target) && self.live(tree, control)
+        tree.control_space_pressed_for_seat(self.lease.seat(), self.lease.owner.node)
+            && self.live(tree, control)
     }
 
     fn live(&self, tree: &UiTree, control: &ControlState) -> bool {
         let Behavior::Choices(choices) = &control.behavior else {
             return false;
         };
+        let target = self.lease.owner.node;
         !choices.loading
             && self.generation == control.generation
             && self.binding_version == choices.press_binding.version
-            && self.identity == tree.semantics_id(self.target)
-            && button_trigger(control) == self.target
-            && press_target(control, self.target) == self.action
-            && tree.window_has_focus(self.surface)
-            && tree.input_route_policy(self.surface, self.target) != InputRoutePolicy::EngineOnly
-            && tree.focused() == Some(self.target)
-            && tree.can_interact_in(self.surface, self.target, Interaction::Edit)
+            && button_trigger(control) == target
+            && press_target(control, target) == self.action
+            && self.lease.is_live(tree)
+            && tree.input_route_policy_for_seat(self.lease.surface, self.lease.seat(), target)
+                != InputRoutePolicy::EngineOnly
+    }
+
+    fn cancel(&self, tree: &mut UiTree) {
+        if tree.is_seat_stamp_live(self.lease.seat_stamp) && self.lease.owner.is_live_in(tree) {
+            tree.cancel_control_space_press_for_seat(self.lease.seat(), self.lease.owner.node);
+        }
     }
 }
 
@@ -429,11 +439,49 @@ impl HoldKey {
 }
 
 impl Hold {
+    fn seat(self) -> SeatId {
+        self.seat_stamp.seat
+    }
+
+    fn can_resume(self, tree: &UiTree, surface: NodeId, seat: SeatId, target: NodeId) -> bool {
+        self.decaying
+            && self.surface == surface
+            && self.target == target
+            && self.seat_stamp == tree.seat_stamp(seat)
+    }
+
+    fn has_pointer_capture(self, tree: &UiTree) -> bool {
+        let HoldInput::Pointer {
+            contact: (device, pointer),
+            pressed,
+            gesture,
+            ..
+        } = self.input
+        else {
+            return false;
+        };
+        let button = PointerButton::Primary;
+        pressed.is_live_in(tree)
+            && tree.pointer_gesture_for_device(self.surface, device, pointer, button)
+                == Some(gesture)
+            && tree
+                .gesture_arena()
+                .sequence(gesture)
+                .is_some_and(|sequence| sequence.seat == self.seat())
+            && tree
+                .controller_capture_token_for_device(device, pointer)
+                .is_none()
+            && tree
+                .pointer_capture_for_device(device, pointer)
+                .is_some_and(|capture| capture.target == pressed.node && capture.button == button)
+    }
+
     fn live(self, tree: &UiTree, control: &ControlState) -> bool {
         let Behavior::Choices(choices) = &control.behavior else {
             return false;
         };
         !choices.loading
+            && tree.is_seat_stamp_live(self.seat_stamp)
             && self.generation == control.generation
             && self.binding_version == choices.press_binding.version
             && self.duration == choices.hold_duration
@@ -441,29 +489,26 @@ impl Hold {
             && control.part(TRIGGER) == Some(self.target)
             && press_target(control, self.target) == Some(self.action)
             && tree.window_has_focus(self.surface)
-            && tree.input_route_policy(self.surface, self.target) != InputRoutePolicy::EngineOnly
-            && tree.can_interact_for_seat(self.surface, self.seat, self.target, Interaction::Edit)
+            && tree.input_route_policy_for_seat(self.surface, self.seat(), self.target)
+                != InputRoutePolicy::EngineOnly
+            && tree.can_interact_for_seat(self.surface, self.seat(), self.target, Interaction::Edit)
             && (!self.focused
                 || self.decaying
-                || tree.focused_for_seat(self.seat) == Some(self.target))
+                || tree.focused_for_seat(self.seat()) == Some(self.target))
             && match self.input {
                 HoldInput::Pointer { .. } if self.decaying => true,
                 HoldInput::Pointer {
-                    gesture, candidate, ..
+                    contact,
+                    gesture,
+                    candidate,
+                    ..
                 } => {
-                    let arena = tree.gesture_arena();
-                    arena.sequence(gesture).is_some_and(|sequence| {
-                        arena.active_id(sequence.key) == Some(gesture)
-                            && tree
-                                .pointer_capture_for_device(
-                                    sequence.key.device,
-                                    sequence.key.pointer,
-                                )
-                                .is_some_and(|capture| within(tree, capture.target, self.target))
-                    }) && matches!(
-                        arena.candidate_state(gesture, candidate),
-                        Some(CandidateState::Pending | CandidateState::Claimed)
-                    )
+                    tree.pointer_device_seat(contact.0) == self.seat()
+                        && self.has_pointer_capture(tree)
+                        && matches!(
+                            tree.gesture_arena().candidate_state(gesture, candidate),
+                            Some(CandidateState::Pending | CandidateState::Claimed)
+                        )
                 }
                 HoldInput::Key(_) | HoldInput::GamepadTrigger(_) | HoldInput::Confirm => true,
             }
@@ -476,7 +521,7 @@ impl Hold {
         device: InputDeviceId,
         binding: Option<HoldBinding>,
     ) -> bool {
-        if seat != self.seat || self.decaying {
+        if seat != self.seat() || self.decaying {
             return false;
         }
         match (event, self.input) {
@@ -506,7 +551,7 @@ impl Hold {
         device: InputDeviceId,
         binding: Option<HoldBinding>,
     ) -> bool {
-        if seat != self.seat {
+        if seat != self.seat() {
             return false;
         }
         match (event, self.input) {
@@ -515,7 +560,7 @@ impl Hold {
             {
                 true
             }
-            (InputEvent::Cancel { seat, .. }, _) => *seat == self.seat,
+            (InputEvent::Cancel { seat, .. }, _) => *seat == self.seat(),
             (InputEvent::KeyUp { stroke }, HoldInput::Key(key)) => {
                 HoldKey::from_key_with_binding(&stroke.key, binding) == Some(key)
             }
@@ -851,7 +896,12 @@ impl Choices {
                 let mut available = 0;
                 let mut checked_available = 0;
                 for (node, key) in self.items(control) {
-                    let editable = tree.can_interact_in(surface, node, Interaction::Edit);
+                    let editable = tree.can_interact_for_seat(
+                        surface,
+                        SeatId::PRIMARY,
+                        node,
+                        Interaction::Edit,
+                    );
                     if editable {
                         members += 1;
                         checked += usize::from(selected.contains(key));
@@ -911,15 +961,17 @@ impl Choices {
             projection.semantics.actions = activatable(
                 !self.loading
                     && match self.kind {
-                        ControlKind::Button if standalone => tree.can_interact_in(
+                        ControlKind::Button if standalone => tree.can_interact_for_seat(
                             tree.interaction_root(trigger),
+                            SeatId::PRIMARY,
                             trigger,
                             Interaction::Edit,
                         ),
                         ControlKind::HoldButton | ControlKind::Button => {
                             press_target(control, trigger).is_some()
-                                && tree.can_interact_in(
+                                && tree.can_interact_for_seat(
                                     tree.interaction_root(trigger),
+                                    SeatId::PRIMARY,
                                     trigger,
                                     Interaction::Edit,
                                 )
@@ -1030,8 +1082,9 @@ impl Choices {
             projection.semantics.actions = activatable(
                 key.is_some()
                     && control.writable()
-                    && tree.can_interact_in(
+                    && tree.can_interact_for_seat(
                         tree.interaction_root(control.root),
+                        SeatId::PRIMARY,
                         node,
                         Interaction::Edit,
                     ),
@@ -1179,7 +1232,10 @@ fn emit_press(
 }
 
 impl BaseRuntime {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Controller activation signature shared with the runtime input router"
+    )]
     pub(super) fn activate_choices(
         &mut self,
         tree: &mut UiTree,
@@ -1331,26 +1387,23 @@ impl BaseRuntime {
         if choices.loading {
             let trigger = button_trigger(control);
             let presses: SmallVec<[_; 2]> = tree
-                .pointer_captures()
-                .filter_map(|(_, capture)| {
-                    (capture.button == PointerButton::Primary
-                        && within(tree, capture.target, trigger))
-                    .then_some(capture)
+                .pointer_captures_with_devices()
+                .filter(|(_, _, capture)| {
+                    capture.button == PointerButton::Primary
+                        && within(tree, capture.target, trigger)
                 })
                 .collect();
-            for capture in presses {
-                let _ = tree.release_pointer_capture(capture.id, capture.target);
+            for (device, _, capture) in presses {
+                let _ = tree.release_pointer_capture_for_device(device, capture.id, capture.target);
             }
         }
-        if self
-            .button_space
-            .0
-            .as_ref()
-            .is_some_and(|press| press.control == id && !press.held(tree, control))
-        {
-            self.retire_button_space(tree, id);
-            return;
-        }
+        self.button_space.0.retain(|press| {
+            let keep = press.control != id || press.held(tree, control);
+            if !keep {
+                press.cancel(tree);
+            }
+            keep
+        });
         if choices.hold.is_some_and(|hold| !hold.live(tree, control)) {
             self.end_hold(tree, id);
             return;
@@ -1406,14 +1459,16 @@ impl BaseRuntime {
     }
 
     pub(in crate::runtime) fn sync_choice_credentials(&mut self, tree: &mut UiTree) {
-        if let Some(press) = &self.button_space.0
-            && !self
+        self.button_space.0.retain(|press| {
+            let keep = self
                 .controls
                 .get(press.control)
-                .is_some_and(|control| press.held(tree, control))
-        {
-            self.retire_button_space(tree, press.control);
-        }
+                .is_some_and(|control| press.held(tree, control));
+            if !keep {
+                press.cancel(tree);
+            }
+            keep
+        });
         let cancelled: SmallVec<[_; 2]> = self
             .timed
             .iter()
@@ -1435,23 +1490,37 @@ impl BaseRuntime {
     }
 
     pub(super) fn retire_button_space(&mut self, tree: &mut UiTree, id: ControlId) {
-        if let Some(press) = self.button_space.0.take_if(|press| press.control == id) {
-            tree.cancel_control_space_press(press.target);
-        }
+        self.button_space.0.retain(|press| {
+            if press.control == id {
+                press.cancel(tree);
+                return false;
+            }
+            true
+        });
     }
 
-    /// Settles an intercepted key release without running the controller's activation route.
+    /// Settles an intercepted primary-seat key release without running its activation route.
     pub fn cancel_intercepted_key_release(
         &mut self,
         tree: &mut UiTree,
         surface: NodeId,
         stroke: &KeyStroke,
     ) {
-        if tree.cancel_control_space_on_key_up(surface, stroke)
-            && let Some(press) = &self.button_space.0
-            && press.surface == surface
-        {
-            self.retire_button_space(tree, press.control);
+        self.cancel_intercepted_key_release_for_seat(tree, surface, SeatId::PRIMARY, stroke);
+    }
+
+    /// Settles an intercepted key release for the given seat without running its activation route.
+    pub fn cancel_intercepted_key_release_for_seat(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        stroke: &KeyStroke,
+    ) {
+        if tree.cancel_control_space_on_key_up_for_seat(surface, seat, stroke) {
+            self.button_space
+                .0
+                .retain(|press| !press.is_for(surface, seat));
         }
     }
 
@@ -1498,7 +1567,7 @@ impl BaseRuntime {
             false
         };
         let started = self.start_hold(input, source);
-        let navigated = self.navigate_choices(input.tree, input.store, surface, event, source);
+        let navigated = self.navigate_choices(input, source);
         let switched = self.finish_switch_drag(input);
         button_key || discrete_hold || started || navigated || switched || consumed_cancel
     }
@@ -1512,26 +1581,34 @@ impl BaseRuntime {
         let escape = matches!(event, InputEvent::Cancel { .. })
             || matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
         let mut consumed_cancel = false;
-        if let Some(press) = &self.button_space.0
-            && press.surface == surface
-        {
-            let control = &self.controls[press.control];
+        self.button_space.0.retain(|press| {
+            if press.lease.surface != surface {
+                return true;
+            }
+            let Some(control) = self.controls.get(press.control) else {
+                press.cancel(tree);
+                return false;
+            };
+            let same_seat = press.lease.seat() == seat;
             let explicit = escape
-                && seat == SeatId::PRIMARY
+                && same_seat
                 && input
                     .before
                     .is_none_or(|focus| tree.same_interaction_mount(focus, control.root));
             let releasing = !input.cleanup_only
+                && same_seat
                 && matches!(event, InputEvent::KeyUp { .. })
-                && tree.input_control_key() == Some(press.target);
+                && tree.input_control_key() == Some(press.lease.owner.node);
             if explicit
-                || input.composing
+                || same_seat && input.composing
                 || !(press.held(tree, control) || releasing && press.live(tree, control))
             {
-                consumed_cancel = explicit;
-                self.retire_button_space(tree, press.control);
+                consumed_cancel |= explicit;
+                press.cancel(tree);
+                return false;
             }
-        }
+            true
+        });
         let mut decaying: SmallVec<[ControlId; 2]> = SmallVec::new();
         let cancelled: SmallVec<[_; 2]> = self
             .timed
@@ -1545,6 +1622,9 @@ impl BaseRuntime {
                     return false;
                 };
                 let hold = choices.hold.filter(|hold| hold.surface == surface);
+                if hold.is_some_and(|hold| !tree.is_seat_stamp_live(hold.seat_stamp)) {
+                    return true;
+                }
                 let outside_mount = escape
                     && input
                         .before
@@ -1585,6 +1665,7 @@ impl BaseRuntime {
     fn route_choice_space(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let tree = &mut *input.tree;
         let surface = input.surface;
+        let seat = input.seat;
         let (stroke, down, repeat) = match input.event {
             InputEvent::KeyDown { stroke, repeat } if stroke.key == KeyCode::Space => {
                 (stroke, true, *repeat)
@@ -1618,10 +1699,9 @@ impl BaseRuntime {
         if !button {
             if down {
                 if !repeat && control.writable() {
-                    tree.begin_control_space_press(surface, target, stroke);
+                    tree.begin_control_space_press_for_seat(surface, seat, target, stroke);
                 }
             } else if control.writable() {
-                let seat = SeatId::PRIMARY;
                 let source = ChangeSource::Keyboard;
                 let point = tree.bounds(target).map_or([0.0; 2], |rect| {
                     [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
@@ -1651,13 +1731,15 @@ impl BaseRuntime {
         if down {
             if !repeat
                 && !choices.loading
-                && tree.begin_control_space_press(surface, target, stroke)
+                && let Some(lease) = KeyPressLease::new(tree, surface, seat, target)
+                && tree.begin_control_space_press_for_seat(surface, seat, target, stroke)
             {
-                self.button_space.0 = Some(SpacePress {
+                self.button_space
+                    .0
+                    .retain(|press| !press.is_for(surface, seat));
+                self.button_space.0.push(SpacePress {
                     control: id,
-                    surface,
-                    target,
-                    identity: tree.semantics_id(target),
+                    lease,
                     generation: control.generation,
                     action: press_target(control, target),
                     binding_version: choices.press_binding.version,
@@ -1665,9 +1747,10 @@ impl BaseRuntime {
             }
             return true;
         }
-        let press = self.button_space.0.take_if(|press| press.control == id);
-        if press.is_some_and(|press| press.live(tree, control)) {
-            let seat = SeatId::PRIMARY;
+        if let Some(index) = self.button_space.0.iter().position(|press| {
+            press.control == id && press.lease.owner.node == target && press.is_for(surface, seat)
+        }) && self.button_space.0.remove(index).live(tree, control)
+        {
             let source = ChangeSource::Keyboard;
             let point = tree.bounds(target).map_or([0.0; 2], |rect| {
                 [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
@@ -1681,14 +1764,10 @@ impl BaseRuntime {
         true
     }
 
-    fn navigate_choices(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        surface: NodeId,
-        event: &InputEvent,
-        source: ChangeSource,
-    ) -> bool {
+    fn navigate_choices(&mut self, input: &mut RoutedInput<'_>, source: ChangeSource) -> bool {
+        let tree = &mut *input.tree;
+        let surface = input.surface;
+        let seat = input.seat;
         let Some(id) = tree
             .input_control_key()
             .and_then(|owner| self.control(owner))
@@ -1699,12 +1778,11 @@ impl BaseRuntime {
         let Behavior::Choices(choices) = &control.behavior else {
             return false;
         };
-        let key = match event {
+        let key = match input.event {
             InputEvent::KeyDown { stroke, .. } => &stroke.key,
             InputEvent::Navigate { direction, .. } => &KeyCode::Arrow(*direction),
             _ => return false,
         };
-        let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
         let radio = choices.kind == ControlKind::RadioGroup;
         let automatic = radio && !choices.manual;
         let orientation = match (radio, key) {
@@ -1730,7 +1808,7 @@ impl BaseRuntime {
         {
             self.commit_choice(
                 tree,
-                store,
+                input.store,
                 id,
                 EditOrigin {
                     target: next,
@@ -1798,17 +1876,21 @@ impl BaseRuntime {
                 });
             }
             ControlKind::HoldButton
-                if choices.hold.is_none_or(|hold| {
-                    hold.decaying && hold.seat == seat && hold.target == target
-                }) =>
+                if choices
+                    .hold
+                    .is_none_or(|hold| hold.can_resume(tree, surface, seat, target)) =>
             {
                 let Some(action) = press_target(control, target) else {
                     return;
                 };
+                let Some(pressed) = tree.occupant_id(collect.target()) else {
+                    return;
+                };
                 let resumed = choices
                     .hold
-                    .filter(|hold| hold.decaying && hold.seat == seat && hold.target == target)
+                    .filter(|hold| hold.can_resume(tree, surface, seat, target))
                     .map_or(Duration::ZERO, |hold| hold.elapsed);
+                let seat_stamp = tree.seat_stamp(seat);
                 let identity = tree.semantics_id(target);
                 let focused = tree.focused_for_seat(seat) == Some(target);
                 let duration = choices.hold_duration;
@@ -1823,7 +1905,7 @@ impl BaseRuntime {
                 let hold = Hold {
                     surface,
                     target,
-                    seat,
+                    seat_stamp,
                     source: pointer.source(),
                     generation: control.generation,
                     identity,
@@ -1832,6 +1914,7 @@ impl BaseRuntime {
                     focused,
                     input: HoldInput::Pointer {
                         contact: (sequence.key.device, pointer),
+                        pressed,
                         gesture,
                         candidate,
                         started_ns: sequence.time_ns,
@@ -1899,7 +1982,8 @@ impl BaseRuntime {
         else {
             return true;
         };
-        let checked = (end > start) != rtl(tree, target);
+        let checked =
+            (end - start) * drag_sign(Orientation::Horizontal, is_rtl(tree, target)) > 0.0;
         if start != end && checked != control.accepted.as_bool().unwrap_or(choices.last_switch) {
             self.handle_with_reason(
                 tree,
@@ -1936,14 +2020,14 @@ impl BaseRuntime {
                     return false;
                 };
                 let Some(mut hold) = choices.hold.filter(|hold| {
-                    hold.seat == seat
+                    hold.seat() == seat
                         && matches!(hold.input, HoldInput::Pointer { contact, .. }
                             if contact == (input.pointer_device, *pointer))
                 }) else {
                     return false;
                 };
                 if matches!(event, InputEvent::PointerDown { .. }) {
-                    hold.focused = tree.focused_for_seat(hold.seat) == Some(hold.target);
+                    hold.focused = tree.focused_for_seat(seat) == Some(hold.target);
                     self.begin_hold(tree, id, hold);
                 } else {
                     self.advance_pointer_hold(tree, id, hold, Duration::ZERO);
@@ -2006,7 +2090,7 @@ impl BaseRuntime {
         };
         let resumed_elapsed = choices
             .hold
-            .filter(|hold| hold.decaying && hold.seat == seat && hold.target == target)
+            .filter(|hold| hold.can_resume(tree, surface, seat, target))
             .map(|hold| hold.elapsed);
         if choices.kind != ControlKind::HoldButton
             || choices.loading
@@ -2024,7 +2108,7 @@ impl BaseRuntime {
         let hold = Hold {
             surface,
             target,
-            seat,
+            seat_stamp: tree.seat_stamp(seat),
             source,
             generation: control.generation,
             identity: tree.semantics_id(target),
@@ -2069,11 +2153,11 @@ impl BaseRuntime {
         }
         let mut resumed_elapsed = Duration::ZERO;
         if let Some(hold) = choices.hold {
-            if hold.decaying && hold.seat == seat && hold.target == target {
+            if hold.can_resume(tree, surface, seat, target) {
                 resumed_elapsed = hold.elapsed;
             } else if hold.live(tree, control) {
                 if !matches!(hold.input, HoldInput::Confirm)
-                    || hold.seat != seat
+                    || hold.seat() != seat
                     || hold.source != source
                     || hold.surface != surface
                     || hold.elapsed < hold.duration
@@ -2101,7 +2185,7 @@ impl BaseRuntime {
         let hold = Hold {
             surface,
             target,
-            seat,
+            seat_stamp: tree.seat_stamp(seat),
             source,
             generation: control.generation,
             identity: tree.semantics_id(target),
@@ -2132,31 +2216,30 @@ impl BaseRuntime {
     fn end_hold(&mut self, tree: &mut UiTree, id: ControlId) {
         self.timed.remove(&id);
         if let Behavior::Choices(choices) = &mut self.controls[id].behavior
-            && let Some(Hold {
-                input:
-                    HoldInput::Pointer {
-                        gesture, candidate, ..
-                    },
-                target,
-                ..
-            }) = choices.hold.take()
+            && let Some(
+                hold @ Hold {
+                    input:
+                        HoldInput::Pointer {
+                            contact: (device, pointer),
+                            pressed,
+                            gesture,
+                            candidate,
+                            ..
+                        },
+                    ..
+                },
+            ) = choices.hold.take()
         {
-            let arena = tree.gesture_arena();
-            if let Some(sequence) = arena.sequence(gesture)
-                && arena.active_id(sequence.key) == Some(gesture)
-                && (sequence.winner == Some(candidate)
-                    || sequence.winner.is_none()
-                        && !matches!(sequence.key.pointer, PointerId::Touch(_)))
-                && let Some(capture) =
-                    tree.pointer_capture_for_device(sequence.key.device, sequence.key.pointer)
-                && capture.button == sequence.key.button
-                && within(tree, capture.target, target)
+            if hold.has_pointer_capture(tree)
+                && tree
+                    .gesture_arena()
+                    .sequence(gesture)
+                    .is_some_and(|sequence| {
+                        sequence.winner == Some(candidate)
+                            || sequence.winner.is_none() && !matches!(pointer, PointerId::Touch(_))
+                    })
             {
-                let _ = tree.release_pointer_capture_for_device(
-                    sequence.key.device,
-                    sequence.key.pointer,
-                    capture.target,
-                );
+                let _ = tree.release_pointer_capture_for_device(device, pointer, pressed.node);
             }
             tree.cancel_gesture_candidate(gesture, candidate);
         }
@@ -2218,7 +2301,7 @@ impl BaseRuntime {
                     id,
                     hold.target,
                     hold.surface,
-                    hold.seat,
+                    hold.seat(),
                     hold.source,
                 );
             }
@@ -2281,7 +2364,7 @@ impl BaseRuntime {
                     id,
                     hold.target,
                     hold.surface,
-                    hold.seat,
+                    hold.seat(),
                     hold.source,
                 );
             }

@@ -24,9 +24,10 @@ use crate::{
     BaseRuntime, ControlId, ControlKind, ControlPartSpec, ControlProjector, ControlSpec,
     ControlState, EditOrigin, PartCardinality, PartId,
     controls::Behavior,
+    logical_axis::{inline_step, is_rtl},
     projector::Projection,
     registry::{action_port, project, schema_parts},
-    runtime::{PointerContact, RoutedInput, rtl},
+    runtime::{PointerContact, RoutedInput},
 };
 
 const SLOT: PartId = PartId("slot");
@@ -680,25 +681,13 @@ impl SlotTransfer {
         let Some(index) = current else {
             return false;
         };
-        let is_rtl = rtl(tree, runtime.controls[id].root);
-        let step: isize = match direction {
-            NavDirection::Down => 1,
-            NavDirection::Up => -1,
-            NavDirection::Right => {
-                if is_rtl {
-                    -1
-                } else {
-                    1
-                }
-            }
-            NavDirection::Left => {
-                if is_rtl {
-                    1
-                } else {
-                    -1
-                }
-            }
-            _ => return false,
+        let step = match direction {
+            NavDirection::Down => Some(1),
+            NavDirection::Up => Some(-1),
+            _ => inline_step(direction, is_rtl(tree, runtime.controls[id].root)),
+        };
+        let Some(step) = step.map(isize::from) else {
+            return false;
         };
         let len = slots.len() as isize;
         let mut cursor = index as isize;

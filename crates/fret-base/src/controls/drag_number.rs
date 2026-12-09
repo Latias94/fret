@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use fret_core::{
     ChangeReason, EditPhase, FocusMode, FocusOnPointer, NodeId, NodeKind, PointerId, PseudoState,
-    UiTree,
+    SeatId, UiTree,
+    behaviors::Interaction,
     input::{ArenaCandidateId, ControlKeys, GestureId, Modifiers, PointerButton, PointerCapture},
     layout::Length,
     semantics::{
@@ -736,13 +737,14 @@ impl DragNumber {
     }
 
     pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
-        let scrubbing = control
+        let live_draft = control
             .draft
             .as_ref()
-            .is_some_and(|draft| draft.scrub.is_some());
+            .filter(|draft| tree.is_seat_stamp_live(draft.seat_stamp));
+        let scrubbing = live_draft.is_some_and(|draft| draft.scrub.is_some());
         let state = if scrubbing {
             "scrubbing"
-        } else if control.draft.is_some() {
+        } else if live_draft.is_some() {
             "editing"
         } else {
             "idle"
@@ -823,13 +825,16 @@ impl DragNumber {
                     number_projection(pseudo, state, scrubbing),
                 );
             }
-            let editable = control.writable()
-                && tree.can_interact_in(
-                    tree.interaction_root(input),
-                    input,
-                    fret_core::behaviors::Interaction::Edit,
-                );
-            let keys = if editable && (control.draft.is_none() || self.can_step(control)) {
+            let surface = tree.interaction_root(input);
+            let can_edit =
+                |seat| tree.can_interact_for_seat(surface, seat, input, Interaction::Edit);
+            let editable = control.writable() && can_edit(SeatId::PRIMARY);
+            let accepts_keys = control.writable()
+                && (editable
+                    || tree.focused_seats().any(|(seat, focus)| {
+                        seat != SeatId::PRIMARY && focus == input && can_edit(seat)
+                    }));
+            let keys = if accepts_keys && (control.draft.is_none() || self.can_step(control)) {
                 let mut keys = ControlKeys::VERTICAL
                     | ControlKeys::ALT_UP
                     | ControlKeys::ALT_DOWN
