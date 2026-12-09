@@ -1,400 +1,452 @@
-use fret_syntax::*;
+mod support;
 
-#[test]
-fn misplaced_module_declarations_keep_the_following_template_items() {
-    for (keyword, item) in [
-        ("import", "import \"other.fret\" as other"),
-        ("theme", "theme night {\n    @theme(palette: \"dark\")\n}"),
-        ("extern", "extern count: Int"),
-        ("action", "action save()"),
-        ("export", "export template Private {}"),
-    ] {
-        let source = format!("@fret(1)\ntemplate Main {{\n{item}\nbox &kept {{}}\n}}\n");
-        let parsed = parse(&source);
-        assert_lossless(&parsed, &source);
-        let [diagnostic] = parsed.diagnostics() else {
-            panic!("{item}: {:?}", parsed.diagnostics());
-        };
-        assert_eq!(
-            diagnostic.message,
-            format!("top-level declaration '{keyword}' cannot appear inside a template body"),
-        );
-        assert!(
-            parsed
-                .root()
-                .descendants()
-                .any(|node| { node.kind() == SyntaxKind::Node && node.text() == "box &kept {}" })
-        );
-    }
+use fret_syntax::{
+    DiagnosticCode as D, SyntaxKind as K,
+    ast::{self, AstNode},
+    *,
+};
+use support::assert_lossless;
+
+fn assert_valid(parsed: &Parse, source: &str) {
+    assert_lossless(parsed, source);
+    assert!(parsed.is_ok(), "{source}: {:#?}", parsed.diagnostics());
 }
 
 #[test]
-fn module_and_style_let_keep_lexical_cst_boundaries() {
-    let source = "@fret(1)\nlet radius_base: Number = 4\nstyle (.button) {\nlet round = radius_base * 2; radius: round\n:hover { let round = radius_base; radius: round }\n}\n";
+fn header_and_revision_selection() {
+    for source in [
+        "@fret(1)",
+        "\u{feff}\t/* lead /* nested */ */\r\n@fret(1) // tail\r\n",
+        "@fret(1) /*\n*/ component T() {}",
+    ] {
+        let parsed = parse(source);
+        assert_valid(&parsed, source);
+        assert_eq!(parsed.revision(), Some("1"));
+        assert_eq!(parsed.root().kind(), K::Module);
+        assert_eq!(
+            parsed.root().children().next().unwrap().kind(),
+            K::FretHeader
+        );
+    }
+    for (source, expected) in [
+        ("", D::MissingHeader),
+        ("component T() {}", D::MissingHeader),
+        ("@story(\"t\")", D::MissingHeader),
+        ("@fret (1)", D::InvalidHeader),
+        ("@ fret(1)", D::InvalidHeader),
+        ("@fret( 1)", D::InvalidHeader),
+        ("@fret(01)", D::InvalidHeader),
+        ("@fret(-1)", D::InvalidHeader),
+        ("@fret(1.0)", D::InvalidHeader),
+        ("@fret(1_0)", D::InvalidHeader),
+        ("@fret\n(1)", D::InvalidHeader),
+        ("@fret(1) component T() {}", D::InvalidHeader),
+    ] {
+        let parsed = parse(source);
+        assert_lossless(&parsed, source);
+        assert_eq!(parsed.root().kind(), K::TokenTree);
+        assert_eq!(parsed.revision(), None);
+        assert_eq!(parsed.diagnostics()[0].code, expected, "{source:?}");
+        assert!(
+            !parsed
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == D::RepeatedHeader)
+        );
+    }
+    let source = "@fret(1)\n@fret(1)\ncomponent Good() {}";
     let parsed = parse(source);
     assert_lossless(&parsed, source);
-    assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
-    assert_eq!(
+    assert_eq!(parsed.root().kind(), K::Module);
+    assert_eq!(parsed.revision(), Some("1"));
+    let [diagnostic] = parsed.diagnostics() else {
+        panic!("{:?}", parsed.diagnostics())
+    };
+    assert_eq!(diagnostic.code, D::RepeatedHeader);
+    assert_eq!(diagnostic.range, TextRange::new(9, 14));
+    assert!(
         parsed
             .root()
-            .descendants()
-            .filter(|node| node.kind() == SyntaxKind::Let)
-            .count(),
-        3,
+            .children()
+            .any(|node| node.kind() == K::Component)
     );
 }
 
-fn assert_lossless(p: &Parse, src: &str) {
-    assert_eq!(p.root().text(), src);
-    assert_eq!(p.lossless_print(), src);
-    let mut reconstructed = String::new();
-    let mut stack = vec![SyntaxElement::Node(p.root())];
-    while let Some(element) = stack.pop() {
-        match element {
-            SyntaxElement::Node(node) => {
-                let children: Vec<_> = node.children_with_tokens().collect();
-                stack.extend(children.into_iter().rev());
-            }
-            SyntaxElement::Token(token) => {
-                assert_eq!(token.range().start as usize, reconstructed.len());
-                reconstructed.push_str(token.text());
+#[test]
+fn unsupported_revisions_keep_the_tolerant_tree() {
+    for revision in ["0", "2", "99999999999999999999"] {
+        let source = format!(
+            "\u{feff}@fret({revision})\r\nfuture [{{ data: 100sec }}, f\"{{a:.2}}\", @future(foo), $(legacy)]"
+        );
+        let parsed = parse(&source);
+        assert_lossless(&parsed, &source);
+        assert_eq!(parsed.revision(), Some(revision));
+        let root = parsed.root();
+        assert_eq!(root.kind(), K::TokenTree);
+        assert!(root.descendants().any(|n| n.kind() == K::TokenTreeGroup));
+        assert!(root.descendants().any(|n| n.kind() == K::FormatTree));
+        assert_eq!(root.green(), index_token_tree(&source).root().green());
+        let [d] = parsed.diagnostics() else {
+            panic!("{:?}", parsed.diagnostics())
+        };
+        assert_eq!(d.code, D::UnsupportedGrammarRevision);
+        assert_eq!(
+            &source[d.range.start as usize..d.range.end as usize],
+            revision
+        );
+    }
+    for source in [
+        "@fret(2)\n[({",
+        "@fret(2)\nf\"{x",
+        "@fret(2)\n]}",
+        "@fret(2)\n@fret(2)",
+    ] {
+        let parsed = parse(source);
+        assert!(!parsed.is_ok());
+        assert_lossless(&parsed, source);
+    }
+}
+
+#[test]
+fn byte_entry_rejects_the_first_invalid_byte() {
+    for (source, start) in [
+        (&b"@fret(1)\n\xffabc"[..], 9),
+        (&b"@fret(1)\n// \xf0\x9f"[..], 12),
+    ] {
+        let diagnostic = parse_bytes(source).unwrap_err();
+        assert_eq!(diagnostic.code, D::InvalidUtf8);
+        assert_eq!(diagnostic.range, TextRange::new(start, start + 1));
+    }
+    let source = "\u{feff}@fret(1)\n/* 🧪 */";
+    assert_valid(&parse_bytes(source.as_bytes()).unwrap(), source);
+}
+
+#[test]
+fn forbidden_controls_in_all_lexical_modes() {
+    for (code, chars) in [
+        (
+            D::BidiControlCharacter,
+            vec![
+                '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+                '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            ],
+        ),
+        (
+            D::ZeroWidthControlCharacter,
+            vec!['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}'],
+        ),
+        (
+            D::ControlCharacter,
+            vec![
+                '\0', '\u{000b}', '\u{001f}', '\u{007f}', '\u{0085}', '\u{009f}',
+            ],
+        ),
+        (D::BareCarriageReturn, vec!['\r']),
+    ] {
+        for ch in chars {
+            for (prefix, suffix) in [
+                ("", "x"),
+                ("// ", "tail\n"),
+                ("/// ", "tail\n"),
+                ("/* ", " */"),
+                ("const a: String = r#\"", "\"#"),
+                ("const a: String = \"", "\""),
+                ("const a: String = f\"", "\""),
+                ("const a: String = f\"{x ", "}\""),
+                ("const a: String = f\"{x:.2 /* ", " */}\""),
+            ] {
+                let source = format!("@fret(1)\n{prefix}{ch}{suffix}");
+                let p = parse(&source);
+                assert_lossless(&p, &source);
+                let start = ("@fret(1)\n".len() + prefix.len()) as u32;
+                assert!(
+                    p.diagnostics().iter().any(|d| d.code == code
+                        && d.range == TextRange::new(start, start + ch.len_utf8() as u32)),
+                    "{source:?}: {:?}",
+                    p.diagnostics()
+                );
             }
         }
     }
-    assert_eq!(reconstructed, src);
+    let source = r##"f"a\u{202e}\u{0}\u{feff} {r#"// /* */"#}""##;
+    assert_valid(&parse_expr(source), source);
 }
+
 #[test]
-fn missing_delimiters_preserve_siblings() {
-    for (body, expected) in [
-        ("width: a ? b\nheight: c", "height: c"),
-        (
-            "width: (max(12px,\nheight: 24px\ntext &label(\"Healthy\")",
-            "height: 24px",
-        ),
-        ("if { box {} }\nheight: c", "height: c"),
-        ("width: f\"oops\nheight: c", "height: c"),
+fn unterminated_comments_include_the_original_nested_span() {
+    let source = "@fret(1)\n/* outer /* nested */\n世界";
+    let p = parse(source);
+    let tokens = assert_lossless(&p, source);
+    let comment = tokens
+        .iter()
+        .find(|token| token.kind() == K::BlockComment)
+        .unwrap();
+    let [diagnostic] = p.diagnostics() else {
+        panic!("{:?}", p.diagnostics())
+    };
+    assert_eq!(diagnostic.code, D::UnterminatedComment);
+    assert_eq!(diagnostic.spec_code(), Some("E105"));
+    assert_eq!(diagnostic.range, comment.range());
+}
+
+#[test]
+fn missing_delimiters_preserve_following_siblings() {
+    for body in [
+        "text(max(12dp,\n",
+        "text(f\"unterminated\n",
+        "text(value ? missing\n",
+        "if { row {} }\n",
     ] {
-        let source = format!("@fret(1)\ntemplate Example {{\nbox {{\n{body}\n}}\n}}");
+        let source = format!("@fret(1)\ncomponent View() {{\n  {body}  text &kept(\"ok\")\n}}\n");
         let p = parse(&source);
-        assert!(!p.is_ok());
         assert_lossless(&p, &source);
+        assert!(!p.is_ok(), "{source}");
         assert!(
             p.root()
                 .descendants()
-                .any(|n| n.kind() == SyntaxKind::Property && n.text().trim() == expected),
-            "{body}: {:?}",
+                .filter_map(ast::Node::cast)
+                .any(|node| {
+                    node.reference()
+                        .is_some_and(|reference| reference.name().unwrap().text() == "kept")
+                }),
+            "{source}: {:?}",
             p.diagnostics()
         );
-        if body.contains("Healthy") {
-            assert!(p.root().descendants().any(|n| n.kind() == SyntaxKind::Node
-                && n.text().contains("&label")
-                && n.text().starts_with("text")));
+    }
+}
+
+#[test]
+fn missing_initializer_keeps_the_following_declaration() {
+    for separator in ["\n", "\r\n", " /* line\n break */ "] {
+        for (source, kind) in [
+            ("const kept: Int = 1", K::ConstDecl),
+            ("fn kept() -> Int = 1", K::FnDecl),
+            ("component Kept() {}", K::Component),
+            ("import \"kept.fret\"", K::Import),
+            ("@story(\"kept\")", K::Directive),
+            ("@mod override Kept {}", K::ModOverride),
+        ] {
+            let module = format!("@fret(1)\nconst broken: Int ={separator}{source}");
+            let p = parse(&module);
+            assert_lossless(&p, &module);
+            assert!(
+                p.diagnostics()
+                    .iter()
+                    .any(|d| d.code == D::MissingExpression),
+                "{module}: {:?}",
+                p.diagnostics()
+            );
+            let item = p.root().children().last().unwrap();
+            assert_eq!(item.kind(), kind, "{module}");
+            assert_eq!(item.text(), source);
         }
     }
-    let source = "@fret(1)\ntemplate Example { @future($(app::space.md), { a: 1 }) { box {} }\ntext &label(\"Healthy\") }";
+    for rhs in ["const", "fn(1)", "context::current", "type + 2"] {
+        let source = format!("@fret(1)\nconst value: Int =\n{rhs}\n");
+        assert_valid(&parse(&source), &source);
+    }
+}
+
+#[test]
+fn extra_pure_block_tail_keeps_following_component_member() {
+    let source =
+        "@fret(1)\ncomponent Demo() {\n  out size: Int { first\nsecond }\n  event valid()\n}\n";
     let p = parse(source);
-    assert!(p.is_ok(), "{:?}", p.diagnostics());
     assert_lossless(&p, source);
-    assert!(
-        p.root()
-            .descendants()
-            .any(|n| n.kind() == SyntaxKind::Node && n.text().starts_with("text &label"))
+    assert_eq!(p.diagnostics().len(), 1);
+    let component = p.root().children().find_map(ast::Component::cast).unwrap();
+    let items = component
+        .items()
+        .map(|node| node.syntax().kind())
+        .collect::<Vec<_>>();
+    assert_eq!(items, [K::Out, K::Event]);
+    let block = component
+        .syntax()
+        .descendants()
+        .find_map(ast::PureBlock::cast)
+        .unwrap();
+    assert_eq!(block.tail().unwrap().syntax().text(), "first");
+}
+
+#[test]
+fn misplaced_node_handle_recovers_the_body_and_following_node() {
+    let source = "@fret(1)\ncomponent Demo() {\n Button(label: \"Save\") &wrong @focus() { text(\"Save\") }\n Button &cancel(label: \"Cancel\")\n}";
+    let p = parse(source);
+    assert_lossless(&p, source);
+    let component = p.root().children().find_map(ast::Component::cast).unwrap();
+    let nodes = component
+        .items()
+        .filter_map(|node| ast::Node::cast(node.syntax().clone()))
+        .collect::<Vec<_>>();
+    assert!(nodes[0].reference().is_none());
+    assert_eq!(nodes[0].items().count(), 1);
+    assert_eq!(nodes[0].directives().count(), 1);
+    assert_eq!(nodes[1].reference().unwrap().syntax().text(), "&cancel");
+    let [d] = p.diagnostics() else {
+        panic!("{:?}", p.diagnostics())
+    };
+    assert_eq!(
+        &source[d.range.start as usize..d.range.end as usize],
+        "&wrong"
     );
 }
 
-#[test]
-fn trailing_node_handle_reports_placement_and_preserves_the_node_body() {
-    use ast::{AstNode, Node, Template};
-
-    for misplaced in ["&save_button", "&"] {
-        let source = format!(
-            "@fret(1)\ntemplate Main {{\n    Button(label: \"Save\") {misplaced} @key(\"save\") {{ text(\"Save\") }}\n    Button &cancel_button(label: \"Cancel\")\n}}\n"
-        );
-        let parsed = parse(&source);
-        assert_lossless(&parsed, &source);
-        let [diagnostic] = parsed.diagnostics() else {
-            panic!("{:?}", parsed.diagnostics());
-        };
-        assert_eq!(diagnostic.code, DiagnosticCode::UnexpectedToken);
-        assert_eq!(
-            diagnostic.message,
-            "node handle `&name` must appear before `(...)`, e.g. `Tag &name(...)`"
-        );
-        let start = source.find(misplaced).unwrap() as u32;
-        let range = TextRange::new(start, start + misplaced.len() as u32);
-        assert_eq!(diagnostic.range, range);
-        let template = parsed
-            .root()
-            .descendants()
-            .find_map(Template::cast)
-            .unwrap();
-        let nodes: Vec<_> = template
-            .items()
-            .filter_map(|item| Node::cast(item.syntax().clone()))
-            .collect();
-        assert_eq!(nodes.len(), 2);
-        assert!(nodes[0].reference().is_none());
-        assert!(
-            nodes[0]
-                .syntax()
-                .children()
-                .any(|node| node.kind() == SyntaxKind::ErrorNode && node.range() == range)
-        );
-        assert_eq!(nodes[0].directives().count(), 1);
-        assert!(nodes[0].items().any(|item| {
-            item.syntax().kind() == SyntaxKind::Node && item.syntax().text() == r#"text("Save")"#
-        }));
-        assert_eq!(
-            nodes[1].reference().unwrap().syntax().text(),
-            "&cancel_button"
-        );
-    }
+fn check_edit(original: &Parse, start: usize, end: usize, replacement: &str) -> Parse {
+    let mut expected = original.source().to_owned();
+    expected.replace_range(start..end, replacement);
+    let incremental = reparse_incremental(
+        original,
+        TextEdit {
+            range: TextRange::new(start as u32, end as u32),
+            replacement: replacement.to_owned(),
+        },
+    );
+    let cold = parse(&expected);
+    assert_lossless(&incremental, &expected);
+    assert_eq!(
+        incremental.revision(),
+        cold.revision(),
+        "{start}, {replacement:?}"
+    );
+    assert_eq!(
+        incremental.root().green(),
+        cold.root().green(),
+        "{start}, {replacement:?}: {expected}"
+    );
+    assert_eq!(
+        incremental.diagnostics(),
+        cold.diagnostics(),
+        "{start}, {replacement:?}: {expected}"
+    );
+    assert_eq!(
+        incremental.checkpoints(),
+        cold.checkpoints(),
+        "{start}, {replacement:?}: {expected}"
+    );
+    incremental
 }
 
 #[test]
-fn incremental_sweeps_match_cold() {
-    let source = "@fret(1)\r\n// title 😀\r\ntemplate Demo {\nbox &root {\n width: 2px\n /* outer /* inner */ comment */\n text(f\"你好 {a ? b : c:.2}\")\n text(r##\"raw\n{a}\"##)\n}\n}\nexport template Other { box {} }\n";
+fn incremental_sweeps_match_cold_trees_diagnostics_and_checkpoints() {
+    let source = r##"@fret(1) // 😀
+const eye: Color = #f0a
+skin Accent { pad: 20dp; color: $env.color }
+component View(data: List<Int>=[]) {
+    row &root
+    @focus(remember: true) {
+        text(f"你好 {a ? b : c:.2}")
+        text(r#"raw
+{a}"#)
+    }
+}
+@story("view")
+"##;
     let original = parse(source);
-    assert!(original.is_ok(), "{:?}", original.diagnostics());
-    for (i, ch) in source.char_indices() {
-        for (end, replacement) in [(i, "x"), (i + ch.len_utf8(), ""), (i + ch.len_utf8(), "}")] {
-            let edit = TextEdit {
-                range: TextRange::new(i as u32, end as u32),
-                replacement: replacement.into(),
-            };
-            let mut expected = source.to_owned();
-            expected.replace_range(i..end, replacement);
-            let incremental = reparse_incremental(&original, edit);
-            let cold = parse(&expected);
-            assert_lossless(&incremental, &expected);
-            assert_eq!(
-                incremental.root().green(),
-                cold.root().green(),
-                "{i} {replacement:?}: {expected}"
-            );
-            assert_eq!(
-                incremental.diagnostics(),
-                cold.diagnostics(),
-                "{i} {replacement:?}"
-            );
-            assert_eq!(
-                incremental.checkpoints(),
-                cold.checkpoints(),
-                "{i} {replacement:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn missing_initializer_keeps_the_following_node() {
-    use ast::{AstNode, Node};
-
-    for boundary in ["\n", "\r\n", " /* line\n break */ "] {
-        let source = format!(
-            "@fret(1)\ntemplate Card {{\n    state count: Int = 10{boundary}    box {{ opacity: count }}\n}}\n"
-        );
-        let original = parse(&source);
-        assert!(original.is_ok(), "{:?}", original.diagnostics());
-        let offset = source.find("10").unwrap() as u32;
-        let incremental = reparse_incremental(
-            &original,
-            TextEdit {
-                range: TextRange::new(offset, offset + 2),
-                replacement: String::new(),
-            },
-        );
-        let cold = parse(incremental.source());
-        assert_lossless(&incremental, &source.replacen("10", "", 1));
-        assert_eq!(incremental.root().green(), cold.root().green());
-        assert_eq!(incremental.diagnostics(), cold.diagnostics());
-        assert_eq!(incremental.diagnostics().len(), 1);
-        let node = incremental
-            .root()
-            .descendants()
-            .find_map(Node::cast)
-            .unwrap();
-        assert_eq!(node.syntax().text(), "box { opacity: count }");
-    }
-}
-
-#[test]
-fn missing_rhs_keeps_the_following_declaration() {
-    use SyntaxKind as K;
-
-    for boundary in ["\n", "\r\n", " /* line\n break */ "] {
-        for (declaration, kind) in [
-            ("const kept: Int = 2", K::ConstDecl),
-            ("fn kept() -> Int = 2", K::FnDecl),
-            ("type Kept = Int", K::TypeAlias),
-            ("context kept: Int", K::ContextDecl),
-            ("template Kept {}", K::Template),
-            ("struct Kept {}", K::Struct),
-            ("enum Kept { One }", K::Enum),
-            ("import \"kept.fret\"", K::Import),
-            ("export(package) const kept: Int = 2", K::ConstDecl),
-            ("extern kept: Int", K::Extern),
-            ("action kept()", K::Action),
-            ("state kept: Int = 2", K::State),
-            ("computed kept: Int = 2", K::Computed),
-            ("theme kept {}", K::Theme),
-            ("style (.kept) {}", K::SharedStyle),
-            ("layer base {}", K::LayerBlock),
-            ("keyframes kept {}", K::Keyframes),
-            ("keymap Kept {}", K::Keymap),
+    assert_valid(&original, source);
+    for (start, ch) in source.char_indices() {
+        for (end, replacement) in [
+            (start, "x"),
+            (start + ch.len_utf8(), ""),
+            (start + ch.len_utf8(), "}"),
         ] {
-            let source = format!("@fret(1)\nconst broken: Int ={boundary}{declaration}");
-            let parsed = parse(&source);
-            assert_lossless(&parsed, &source);
-            let [diagnostic] = parsed.diagnostics() else {
-                panic!("{source}: {:?}", parsed.diagnostics());
-            };
-            assert_eq!(
-                diagnostic.code,
-                DiagnosticCode::MissingExpression,
-                "{source}"
-            );
-            let kept = parsed.root().children().last().unwrap();
-            assert_eq!(kept.kind(), kind, "{source}");
-            assert_eq!(kept.text(), declaration);
+            check_edit(&original, start, end, replacement);
         }
     }
-
-    for rhs in ["const", "fn(1)", "context::current", "type + 2"] {
-        let parsed = parse(&format!("@fret(1)\nconst value: Int =\n{rhs}\n"));
-        assert!(parsed.is_ok(), "{rhs}: {:?}", parsed.diagnostics());
-    }
 }
 
 #[test]
-fn pure_block_extra_tail_keeps_the_following_template_member() {
-    use ast::{AstNode, Out, Param, Template};
-
-    for extra in ["\nsecond", "; match (value) { A => 1, _ => 2 }"] {
-        let source = format!(
-            "@fret(1)\ntemplate Main {{\n  out size: Int {{ first{extra} }}\n  param ok: Int\n}}\n"
-        );
-        let parsed = parse(&source);
-        assert_lossless(&parsed, &source);
-        assert_eq!(
-            parsed.diagnostics().len(),
-            1,
-            "{source}: {:?}",
-            parsed.diagnostics()
-        );
-        let template = parsed.root().children().find_map(Template::cast).unwrap();
-        let mut items = template.items();
-        let out = Out::cast(items.next().unwrap().syntax().clone()).unwrap();
-        let block = out.pure_block().unwrap();
-        assert_eq!(block.tail().unwrap().syntax().text(), "first");
-        assert!(ast::token(block.syntax(), SyntaxKind::RBrace).is_some());
-        let kept = Param::cast(items.next().unwrap().syntax().clone()).unwrap();
-        assert_eq!(kept.syntax().text().trim(), "param ok: Int");
-        assert!(items.next().is_none());
-    }
-}
-
-#[test]
-fn incremental_pure_block_switch_before_a_same_line_sibling_matches_cold() {
-    check_incremental_pure_block_switch(" ", false);
-    check_incremental_pure_block_switch("; ", true);
-}
-
-#[test]
-fn incremental_pure_block_switch_before_a_next_line_sibling_matches_cold() {
-    check_incremental_pure_block_switch("\n", true);
-    check_incremental_pure_block_switch(" /* line\n break */ ", true);
-}
-
-fn check_incremental_pure_block_switch(separator: &str, expression_valid: bool) {
-    for (head, sibling, end) in [
-        ("fn f() -> T", "const y: Int = 1", ""),
-        ("computed x: T", "const y: Int = 1", ""),
-        ("template Main {\n  computed x: T", "param y: Int", "\n}"),
-        ("template Main {\n  out x: T", "param y: Int", "\n}"),
+fn incremental_revision_and_contextual_tokens() {
+    let source = "\u{feff}@fret(1)\r\n// 😀\ncomponent C(rows: List<List<Int>>=[]) {\n  text(f\"{deep.0.10:.2 /* } */}\") as export part label: Skin<Paint>\n}\n";
+    let original = parse(source);
+    assert_valid(&original, source);
+    for (old, new) in [
+        ("1)", "2)"),
+        ("1)", "99999999999999999999)"),
+        ("1)", "01)"),
+        ("0.10", "0.01"),
+        ("List<Int>>=", "List<Int>> ="),
+        (".2", ".19"),
+        ("as export", "\nas export"),
+        ("😀", "世界"),
+        ("/* } */", "/* } \n */"),
     ] {
-        let block = format!("@fret(1)\n{head} {{ x }}{separator}{sibling}{end}");
-        let offset = block.find("{ x }").unwrap() as u32;
-        let before = parse(&block);
-        assert!(before.is_ok(), "{block}: {:?}", before.diagnostics());
-        let expr = block.replacen("{ x }", "= { x }", 1);
-        let after = reparse_incremental(
-            &before,
-            TextEdit {
-                range: TextRange::new(offset, offset),
-                replacement: "= ".into(),
-            },
+        let start = source.find(old).unwrap();
+        check_edit(&original, start, start + old.len(), new);
+    }
+}
+
+fn property(parsed: &Parse, name: &str) -> SyntaxNode {
+    parsed
+        .root()
+        .descendants()
+        .find(|node| node.kind() == K::Property && node.text().starts_with(name))
+        .unwrap()
+}
+
+#[test]
+fn incremental_reuses_unchanged_nested_properties() {
+    let source = "@fret(1)\nskin Box {\nwidth: 20px\nheight: 30px\n}\n";
+    let before = parse(source);
+    assert_valid(&before, source);
+    let start = source.find("20px").unwrap();
+    let after = check_edit(&before, start, start + 2, "400");
+    assert!(after.is_ok());
+    let old_height = property(&before, "height");
+    let new_height = property(&after, "height");
+    assert!(std::sync::Arc::ptr_eq(
+        old_height.green(),
+        new_height.green()
+    ));
+    assert_eq!(new_height.range().start, old_height.range().start + 1);
+}
+
+#[test]
+fn repeated_delimited_edits_reuse_unchanged_siblings() {
+    let source = "@fret(1)\nskin Box {\nwidth: (1)\nheight: 30px\n}\n";
+    let mut parsed = parse(source);
+    assert_valid(&parsed, source);
+    let start = source.find("width: (").unwrap() + "width: (".len();
+    let height = property(&parsed, "height");
+    for (iteration, replacement) in ["2", "1"].into_iter().cycle().take(150).enumerate() {
+        parsed = check_edit(&parsed, start, start + 1, replacement);
+        assert!(parsed.is_ok());
+        assert!(
+            std::sync::Arc::ptr_eq(height.green(), property(&parsed, "height").green()),
+            "height lost green-node reuse on edit {}",
+            iteration + 1
         );
+    }
+}
+
+#[test]
+fn incremental_pure_block_switch_respects_sibling_boundaries() {
+    for (separator, valid) in [
+        (" ", false),
+        ("; ", true),
+        ("\n", true),
+        (" /* line\n break */ ", true),
+    ] {
+        let source =
+            format!("@fret(1)\nfn value() -> Int {{ x: 1 }}{separator}const next: Int = 1");
+        // The original expression is a record enclosed in a PureBlock.
+        let source = source.replace("{ x: 1 }", "{ { x: 1 } }");
+        let before = parse(&source);
+        assert_valid(&before, &source);
+        let start = source.find("{ {").unwrap();
+        let end = start + "{ { x: 1 } }".len();
+        let after = check_edit(&before, start, end, "= { x: 1 }");
         assert_eq!(
             after.is_ok(),
-            expression_valid,
-            "{expr}: {:?}",
+            valid,
+            "{}: {:?}",
+            after.source(),
             after.diagnostics()
         );
-        let before = reparse_incremental(
-            &after,
-            TextEdit {
-                range: TextRange::new(offset, offset + 2),
-                replacement: String::new(),
-            },
-        );
-        for (edited, expected) in [(after, expr.as_str()), (before, block.as_str())] {
-            let cold = parse(expected);
-            assert_lossless(&edited, expected);
-            assert_eq!(edited.diagnostics(), cold.diagnostics(), "{expected}");
-            assert_eq!(edited.root().green(), cold.root().green(), "{expected}");
-            assert_eq!(edited.checkpoints(), cold.checkpoints(), "{expected}");
-        }
-    }
-}
-
-#[test]
-fn pre_freeze_incremental_edits_preserve_tree_diagnostics_and_checkpoints() {
-    let source = include_str!("fixtures/pre_freeze.fret").replace("\r\n", "\n");
-    let mut before = parse(&source);
-    assert!(before.is_ok(), "{:?}", before.diagnostics());
-    for (old, new, valid) in [
-        ("1_024", "1_0.2_5e-1_0", true),
-        ("1_0.2_5e-1_0", "1_0.2_5e-_0", false),
-        ("1_0.2_5e-_0", "1_024", true),
-        ("Picker::<T>", "Picker::<T>::<T>", false),
-        ("Picker::<T>::<T>", "Picker::<\r\nT,>", true),
-        ("(Idle, Owner)", "(Idle)", false),
-        ("(Idle)", "(Idle, Owner)", true),
-        ("...root", "Card()\n     ...root", false),
-        ("Card()\n     ...root", "...root", true),
-        (
-            "/* keep this\n    explanation */",
-            "/* moved\r\n    explanation */",
-            true,
-        ),
-        ("export(package)", "export(", false),
-    ] {
-        let start = before.source().find(old).unwrap();
-        let end = start + old.len();
-        let mut expected = before.source().to_owned();
-        expected.replace_range(start..end, new);
-        let after = reparse_incremental(
-            &before,
-            TextEdit {
-                range: TextRange::new(start as u32, end as u32),
-                replacement: new.into(),
-            },
-        );
-        let cold = parse(&expected);
-        assert_lossless(&after, &expected);
-        assert_eq!(after.is_ok(), valid, "{new:?}: {:?}", after.diagnostics());
-        assert_eq!(after.root().green(), cold.root().green(), "{new:?}");
-        assert_eq!(after.diagnostics(), cold.diagnostics(), "{new:?}");
-        assert_eq!(after.checkpoints(), cold.checkpoints(), "{new:?}");
-        before = after;
     }
 }
 
 #[test]
 fn doc_comments_attach_only_across_contiguous_doc_lines() {
-    use ast::{AstNode, EnumCase, ExportPart, Field, Param, Slot, Struct};
-
     let source = concat!(
         "@fret(1) /// header tail\n",
         "/// detached\n\n",
@@ -411,288 +463,54 @@ fn doc_comments_attach_only_across_contiguous_doc_lines() {
         "    One, /// comma tail\n",
         "    Two,\n",
         "}\n",
-        "template Main {\n",
-        "    /// separated by an ordinary comment\n",
+        "component Main(\n",
+        "    /// ignored by the comment below\n",
         "    // ordinary\n",
-        "    param label: String\n",
-        "    if (open) {}\n",
+        "    label: String,\n",
+        ") {\n",
+        "    if open {}\n",
         "    /// available after the preceding branch\n",
-        "    slot body\n",
+        "    slot rows\n",
         "    Card() {\n",
         "        /// exported label\n",
-        "        export @part(label)\n",
+        "        export part label = inner\n",
         "    }\n",
         "}\n",
     );
+    fn docs<T: AstNode>(node: T) -> Vec<String> {
+        node.doc_comments()
+            .into_iter()
+            .map(|doc| doc.text().to_owned())
+            .collect()
+    }
     for source in [source.to_owned(), source.replace('\n', "\r\n")] {
-        let parsed = parse(&source);
-        assert_lossless(&parsed, &source);
-        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
-        let root = parsed.root();
-        fn docs<T: AstNode>(node: T) -> Vec<String> {
-            node.doc_comments()
-                .into_iter()
-                .map(|doc| doc.text().to_owned())
-                .collect()
-        }
-        let record = root.descendants().find_map(Struct::cast).unwrap();
+        let p = parse(&source);
+        assert_valid(&p, &source);
+        let root = p.root();
+        let record = ast::child::<ast::Struct>(&root).unwrap();
         assert_eq!(
             docs(record.clone()),
             ["/// choose a value", "/// with a label"]
         );
-        let mut fields = root.descendants().filter_map(Field::cast);
+        let mut fields = record.fields();
         assert_eq!(docs(fields.next().unwrap()), ["/// shown to the user"]);
         assert!(docs(fields.next().unwrap()).is_empty());
-        let mut cases = root.descendants().filter_map(EnumCase::cast);
+        let enum_ = ast::child::<ast::Enum>(&root).unwrap();
+        let mut cases = enum_.cases();
         assert_eq!(docs(cases.next().unwrap()), ["/// first variant"]);
         assert!(docs(cases.next().unwrap()).is_empty());
-        assert!(docs(root.descendants().find_map(Param::cast).unwrap()).is_empty());
+        assert!(docs(root.descendants().find_map(ast::Param::cast).unwrap()).is_empty());
         assert_eq!(
-            docs(root.descendants().find_map(Slot::cast).unwrap()),
+            docs(root.descendants().find_map(ast::Slot::cast).unwrap()),
             ["/// available after the preceding branch"]
         );
         assert_eq!(
-            docs(root.descendants().find_map(ExportPart::cast).unwrap()),
+            docs(root.descendants().find_map(ast::ExportPart::cast).unwrap()),
             ["/// exported label"]
         );
     }
 }
-#[test]
-fn limits_and_truncated_sources() {
-    let limits = ParseLimits {
-        max_bytes: 512,
-        max_depth: 12,
-        max_errors: 4,
-    };
-    for src in [
-        "@fret(1)\n".to_owned() + &"<".repeat(400),
-        format!(
-            "@fret(1)\ntemplate Foo {{ width: {}x{} }}",
-            "(".repeat(100),
-            ")".repeat(100)
-        ),
-        "@fret(1)\n/* 未完 😀".into(),
-        "@fret(1)\ntemplate Foo { width: f\"{a ?".into(),
-        "@fret(1)\n\r😀".into(),
-    ] {
-        let p = parse_with_limits(&src, limits);
-        assert!(!p.is_ok());
-        assert!(p.diagnostics().len() <= limits.max_errors);
-        assert_lossless(&p, &src);
-    }
-    let deep = format!("{}x{}", "(".repeat(2000), ")".repeat(2000));
-    let p = parse_expr(&deep);
-    assert!(!p.is_ok());
-    assert_lossless(&p, &deep);
-}
 
-#[test]
-fn byte_budget_rejects_inputs_and_edits_without_a_new_snapshot() {
-    let limits = ParseLimits {
-        max_bytes: 32,
-        ..ParseLimits::default()
-    };
-    let rejected = parse_with_limits(&"x".repeat(33), limits);
-    assert_eq!(
-        rejected.diagnostics()[0].code,
-        DiagnosticCode::ByteLimitExceeded
-    );
-    assert_lossless(&rejected, "");
-
-    let source = "@fret(1)\ntemplate Good {}";
-    let before = parse_with_limits(source, limits);
-    let after = reparse_incremental(
-        &before,
-        TextEdit {
-            range: TextRange::new(0, 0),
-            replacement: "x".repeat(33),
-        },
-    );
-    assert_eq!(
-        after.diagnostics()[0].code,
-        DiagnosticCode::ByteLimitExceeded
-    );
-    assert_lossless(&after, source);
-    assert!(std::sync::Arc::ptr_eq(
-        before.root().green(),
-        after.root().green()
-    ));
-    assert_eq!(before.source().as_ptr(), after.source().as_ptr());
-}
-
-#[test]
-fn lexical_error_budget_preserves_healthy_prefix() {
-    let prefix = "@fret(1)\ntemplate Good {}\n";
-    let tail = "😀 \n".repeat(64);
-    let source = format!("{prefix}{tail}");
-    let parsed = parse_with_limits(
-        &source,
-        ParseLimits {
-            max_errors: 2,
-            ..ParseLimits::default()
-        },
-    );
-    assert_lossless(&parsed, &source);
-    let children: Vec<_> = parsed.root().children().collect();
-    assert_eq!(
-        children
-            .iter()
-            .filter(|node| node.kind() == SyntaxKind::ErrorNode)
-            .count(),
-        1
-    );
-    assert!(
-        children
-            .iter()
-            .any(|node| node.kind() == SyntaxKind::Template && node.text() == "template Good {}")
-    );
-    assert_eq!(children.last().unwrap().text(), tail);
-
-    let source = "@fret(1)\ntemplate Good {}\ntemplate Broken { hi ??? unread }\ntemplate Tail {}";
-    let parsed = parse_with_limits(
-        source,
-        ParseLimits {
-            max_errors: 1,
-            ..ParseLimits::default()
-        },
-    );
-    assert_lossless(&parsed, source);
-    let root = parsed.root();
-    let tail = root.children().last().unwrap();
-    assert_eq!(tail.kind(), SyntaxKind::ErrorNode);
-    assert_eq!(tail.text(), " ??? unread }\ntemplate Tail {}");
-}
-
-#[test]
-fn missing_generic_and_opaque_closers_preserve_outer_items() {
-    for (source, kind, text) in [
-        (
-            "@fret(1)\nextern size: List<\nstate ready: Bool = true",
-            SyntaxKind::State,
-            "state ready: Bool = true",
-        ),
-        (
-            "@fret(1)\nextern size: List<\nstate ready: Bool = a > b",
-            SyntaxKind::State,
-            "state ready: Bool = a > b",
-        ),
-        (
-            "@fret(1)\nextern size: List<\n  Map<Number>,\nstate ready: Bool = true",
-            SyntaxKind::State,
-            "state ready: Bool = true",
-        ),
-        (
-            "@fret(1)\n@future {\ntemplate Healthy {}",
-            SyntaxKind::Template,
-            "template Healthy {}",
-        ),
-    ] {
-        let parsed = parse(source);
-        assert_lossless(&parsed, source);
-        assert_eq!(parsed.diagnostics().len(), 1, "{:?}", parsed.diagnostics());
-        assert!(parsed.diagnostics()[0].inferred);
-        let root = parsed.root();
-        let healthy = root.children().last().unwrap();
-        assert_eq!(healthy.kind(), kind);
-        assert_eq!(healthy.text(), text);
-        assert!(root.children().nth(1).unwrap().children_with_tokens().any(|element| {
-            element.kind() == SyntaxKind::Missing || matches!(element, SyntaxElement::Node(node)
-                if node.descendants().any(|nested| ast::token(&nested, SyntaxKind::Missing).is_some_and(|token| token.range().is_empty())))
-        }));
-    }
-
-    for source in [
-        "@fret(1)\nextern size: List<\n Map<Number>,\n state,\n>\nstate ready: Bool = true",
-        "@fret(1)\n@future {\ntemplate Opaque {}\n}\ntemplate Healthy {}",
-    ] {
-        let parsed = parse(source);
-        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
-        assert_lossless(&parsed, source);
-        assert_eq!(parsed.root().children().count(), 3);
-    }
-}
-
-#[test]
-fn dense_sources_bound_lexer_storage_and_incremental_edits_match_cold() {
-    let limits = ParseLimits::default();
-    let prefix = "@fret(1)\ntemplate Good { width: a; }\n";
-    let restart_budget = 1 << 19;
-    let prefix_tokens = lexer::lex(prefix, limits).tokens.len() - 1;
-    let source = format!("{prefix}{}", "\n".repeat(restart_budget - prefix_tokens));
-    let before = parse_with_limits(&source, limits);
-    assert!(before.is_ok(), "{:?}", before.diagnostics());
-    let start = (prefix.find("a;").unwrap()) as u32;
-    let edit = TextEdit {
-        range: TextRange::new(start, start + 1),
-        replacement: "a + b".into(),
-    };
-    let after = reparse_incremental(&before, edit);
-    let cold = parse_with_limits(after.source(), limits);
-    assert_eq!(after.diagnostics(), cold.diagnostics());
-    assert_eq!(after.checkpoints(), cold.checkpoints());
-    assert_eq!(after.root().green(), cold.root().green());
-    assert_eq!(
-        cold.diagnostics()[0].code,
-        DiagnosticCode::TokenLimitExceeded
-    );
-    assert_eq!(
-        cold.root().children().last().unwrap().kind(),
-        SyntaxKind::ErrorNode
-    );
-
-    let token_budget = 1 << 20;
-    let source = format!("f\"{}\"", "{{".repeat(token_budget));
-    let lexed = lexer::lex(&source, limits);
-    assert_eq!(
-        lexed.diagnostics[0].code,
-        DiagnosticCode::TokenLimitExceeded
-    );
-    assert_eq!(lexed.truncation, Some((2 * token_budget) as u32));
-    assert_eq!(lexed.tokens.len(), token_budget + 2);
-
-    let limits = ParseLimits {
-        max_depth: 12,
-        ..limits
-    };
-    let source = format!("{prefix}{}", "(".repeat(4096));
-    let lexed = lexer::lex(&source, limits);
-    assert_eq!(
-        lexed.diagnostics[0].code,
-        DiagnosticCode::DepthLimitExceeded
-    );
-    assert_eq!(
-        lexed.truncation,
-        Some((prefix.len() + limits.max_depth) as u32)
-    );
-    let parsed = parse_with_limits(&source, limits);
-    assert_lossless(&parsed, &source);
-    assert_eq!(
-        parsed.root().children().last().unwrap().text(),
-        "(".repeat(4096 - limits.max_depth)
-    );
-}
-
-#[test]
-fn duplicate_slot_arguments_keep_spans_and_relay_argument_count() {
-    let source = "slot item(relay: true, relay: true)";
-    let parsed = parse_body_item(source);
-    assert_lossless(&parsed, source);
-    let args: Vec<_> = parsed
-        .root()
-        .descendants()
-        .filter(|node| node.kind() == SyntaxKind::SlotHeadArg)
-        .collect();
-    assert_eq!(args.len(), 2);
-    assert_eq!(args[0].text(), "relay: true");
-    assert_eq!(args[1].text(), "relay: true");
-    let duplicate = &parsed.diagnostics()[0];
-    assert_eq!(duplicate.message, "duplicate slot argument");
-    assert_eq!(
-        duplicate.range.start as usize,
-        source.rfind("relay").unwrap()
-    );
-    assert_eq!(parsed.diagnostics()[1].message, "relay requires leaf slot");
-}
 #[test]
 fn utf16_and_byte_coordinates() {
     let p = parse("@fret(1)\r\n// 中😀\n");
@@ -763,296 +581,274 @@ fn invalid_edit_diagnostics_anchor_to_valid_boundaries() {
 }
 
 #[test]
-fn format_precision_reports_bidi_in_typed_and_opaque_payloads() {
-    for (source, parse_fragment) in [
-        ("f\"{hp:.\u{202e}2}\"", parse_expr as fn(&str) -> Parse),
-        ("@future(f\"{hp:.\u{202e}2}\")", parse_body_item),
-    ] {
-        let parsed = parse_fragment(source);
-        assert_lossless(&parsed, source);
-        let offset = source.find('\u{202e}').unwrap() as u32;
-        assert!(parsed.diagnostics().iter().any(|diagnostic| {
-            diagnostic.code == DiagnosticCode::BidiControlCharacter
-                && diagnostic.range == TextRange::new(offset, offset + 3)
-        }));
-    }
-}
+fn byte_budget_rejects_inputs_and_edits_without_a_new_snapshot() {
+    let limits = ParseLimits {
+        max_bytes: 32,
+        ..ParseLimits::default()
+    };
+    let rejected = parse_with_limits(&"x".repeat(33), limits);
+    assert_eq!(
+        rejected.diagnostics()[0].code,
+        DiagnosticCode::ByteLimitExceeded
+    );
+    assert_lossless(&rejected, "");
 
-#[test]
-fn interpolation_fragments_use_format_tokens() {
-    for (source, expression) in [
-        ("hp:.2", SyntaxKind::NameExpr),
-        ("ok ? a : b:.2", SyntaxKind::TernaryExpr),
-        ("{ok ? a : b:.2}", SyntaxKind::TernaryExpr),
-    ] {
-        let parsed = parse_interpolation(source);
-        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
-        assert_lossless(&parsed, source);
-        let interpolation = parsed.root().children().next().unwrap();
-        assert_eq!(interpolation.kind(), SyntaxKind::Interpolation);
-        assert_eq!(interpolation.children().next().unwrap().kind(), expression);
-        assert_eq!(
-            ast::token(&interpolation, SyntaxKind::FmtColon)
-                .unwrap()
-                .text(),
-            ":"
-        );
-        assert_eq!(
-            ast::token(&interpolation, SyntaxKind::FmtPrecision)
-                .unwrap()
-                .text(),
-            ".2"
-        );
-    }
-}
-
-#[test]
-fn nullable_turbofish_preserves_interpolation_precision_tokens() {
-    use SyntaxKind as K;
-
-    for (expression, kind, question_count) in [
-        ("scale::<Int?>(1)", K::CallExpr, 1),
-        ("scale::<List<Int?>?>(1)", K::CallExpr, 2),
-        ("ok ? scale::<Int?>(1) : 0", K::TernaryExpr, 2),
-        (
-            "value < limit ? scale::/* type */<Int?>(1) : 0",
-            K::TernaryExpr,
-            2,
-        ),
-    ] {
-        let source = format!("@fret(1)\nconst label: String = f\"{{{expression}:.2}}\"\n");
-        let lexed = lexer::lex(&source, ParseLimits::default());
-        assert!(
-            lexed.diagnostics.is_empty(),
-            "{source}: {:?}",
-            lexed.diagnostics
-        );
-        assert_eq!(
-            lexed
-                .tokens
-                .iter()
-                .filter(|token| token.kind == K::Question)
-                .count(),
-            question_count
-        );
-        assert_eq!(
-            lexed
-                .tokens
-                .iter()
-                .filter(|token| token.kind == K::FmtColon)
-                .count(),
-            1,
-            "{source}"
-        );
-
-        let parsed = parse(&source);
-        assert_lossless(&parsed, &source);
-        assert!(parsed.is_ok(), "{source}: {:?}", parsed.diagnostics());
-        let interpolation = parsed
-            .root()
-            .descendants()
-            .find(|node| node.kind() == K::Interpolation)
-            .unwrap();
-        assert_eq!(interpolation.children().next().unwrap().kind(), kind);
-        assert_eq!(ast::token(&interpolation, K::FmtColon).unwrap().text(), ":");
-        assert_eq!(
-            ast::token(&interpolation, K::FmtPrecision).unwrap().text(),
-            ".2"
-        );
-    }
-}
-
-#[test]
-fn typed_directive_checks_owner_and_form() {
-    use DirectiveOwner::*;
-    for (source, owner, standalone, valid) in [
-        ("@forward(width, x)", Node, false, false),
-        ("@forward(width, x)", Module, false, false),
-        ("@forward(width, x)", Node, true, false),
-        ("@story(\"id(with braces {})\")", Module, true, true),
-        ("@story(\"id\")", Node, true, false),
-        ("@story(\"id\")", Module, false, false),
-        ("@a11y { role: \"button\"; }", Node, true, false),
-        ("@a11y { role: \"button\"; }", Module, true, false),
-        ("@a11y()", Node, true, false),
-        ("@a11y()", Node, false, false),
-        ("@when(true) { opacity: 1; }", Style, true, false),
-        ("@shortcut(\"Ctrl+S\", save)", Keymap, true, true),
-        ("@future(f\"{hp:.2}\") { any {} }", Module, true, true),
-    ] {
-        let parsed = parse_directive(source, owner, standalone);
-        assert_lossless(&parsed, source);
-        assert_eq!(
-            parsed.is_ok(),
-            valid,
-            "{source} {owner:?}: {:?}",
-            parsed.diagnostics()
-        );
-        if !valid {
-            assert!(
-                parsed
-                    .diagnostics()
-                    .iter()
-                    .any(|diagnostic| diagnostic.code == DiagnosticCode::InvalidDirective)
-            );
-        }
-    }
-}
-
-#[test]
-fn incremental_reuses_unchanged_nested_properties() {
-    fn property(p: &Parse, prefix: &str) -> SyntaxNode {
-        p.root()
-            .descendants()
-            .find(|n| n.kind() == SyntaxKind::Property && n.text().starts_with(prefix))
-            .unwrap()
-    }
-    let source = "@fret(1)\ntemplate Example {\nbox {\nwidth: 20px\nheight: 30px\n}\n}\n";
-    let before = parse(source);
-    let offset = source.find("20px").unwrap() as u32;
+    let source = "@fret(1)\ncomponent Good() {}";
+    let before = parse_with_limits(source, limits);
     let after = reparse_incremental(
         &before,
         TextEdit {
-            range: TextRange::new(offset, offset + 2),
-            replacement: "400".into(),
+            range: TextRange::new(0, 0),
+            replacement: "x".repeat(33),
         },
     );
-    assert!(after.is_ok());
-    assert_eq!(after.root().green(), parse(after.source()).root().green());
-    assert!(std::sync::Arc::ptr_eq(
-        property(&before, "height").green(),
-        property(&after, "height").green()
-    ));
     assert_eq!(
-        property(&after, "height").range().start,
-        property(&before, "height").range().start + 1
+        after.diagnostics()[0].code,
+        DiagnosticCode::ByteLimitExceeded
+    );
+    assert_lossless(&after, source);
+    assert!(std::sync::Arc::ptr_eq(
+        before.root().green(),
+        after.root().green()
+    ));
+    assert_eq!(before.source().as_ptr(), after.source().as_ptr());
+}
+
+#[test]
+fn lexical_error_budget_preserves_healthy_prefix() {
+    let prefix = "@fret(1)\ncomponent Good() {}\n";
+    let tail = "😀 \n".repeat(64);
+    let source = format!("{prefix}{tail}");
+    let parsed = parse_with_limits(
+        &source,
+        ParseLimits {
+            max_errors: 2,
+            ..ParseLimits::default()
+        },
+    );
+    assert_lossless(&parsed, &source);
+    let children: Vec<_> = parsed.root().children().collect();
+    assert_eq!(
+        children
+            .iter()
+            .filter(|node| node.kind() == SyntaxKind::ErrorNode)
+            .count(),
+        1
+    );
+    assert!(
+        children.iter().any(
+            |node| node.kind() == SyntaxKind::Component && node.text() == "component Good() {}"
+        )
+    );
+    assert_eq!(children.last().unwrap().text(), tail);
+
+    let source =
+        "@fret(1)\ncomponent Good() {}\ncomponent Broken() { hi ??? unread }\ncomponent Tail() {}";
+    let parsed = parse_with_limits(
+        source,
+        ParseLimits {
+            max_errors: 1,
+            ..ParseLimits::default()
+        },
+    );
+    assert_lossless(&parsed, source);
+    let root = parsed.root();
+    let tail = root.children().last().unwrap();
+    assert_eq!(tail.kind(), SyntaxKind::ErrorNode);
+    assert_eq!(tail.text(), " ??? unread }\ncomponent Tail() {}");
+}
+
+#[test]
+fn dense_sources_bound_lexer_storage_and_incremental_edits_match_cold() {
+    let limits = ParseLimits::default();
+    let prefix = "@fret(1)\nskin Good { width: a; }\n";
+    let restart_budget = 1 << 19;
+    let prefix_tokens = lexer::lex(prefix, limits).tokens.len() - 1;
+    let source = format!("{prefix}{}", "\n".repeat(restart_budget - prefix_tokens));
+    let before = parse_with_limits(&source, limits);
+    assert!(before.is_ok(), "{:?}", before.diagnostics());
+    let start = (prefix.find("a;").unwrap()) as u32;
+    let edit = TextEdit {
+        range: TextRange::new(start, start + 1),
+        replacement: "a + b".into(),
+    };
+    let after = reparse_incremental(&before, edit);
+    let cold = parse_with_limits(after.source(), limits);
+    assert_eq!(after.diagnostics(), cold.diagnostics());
+    assert_eq!(after.checkpoints(), cold.checkpoints());
+    assert_eq!(after.root().green(), cold.root().green());
+    assert_eq!(
+        cold.diagnostics()[0].code,
+        DiagnosticCode::TokenLimitExceeded
+    );
+    assert_eq!(
+        cold.root().children().last().unwrap().kind(),
+        SyntaxKind::ErrorNode
+    );
+
+    let token_budget = 1 << 20;
+    let source = format!("f\"{}\"", "{{".repeat(token_budget));
+    let lexed = lexer::lex(&source, limits);
+    assert_eq!(
+        lexed.diagnostics[0].code,
+        DiagnosticCode::TokenLimitExceeded
+    );
+    assert_eq!(lexed.truncation, Some((2 * token_budget) as u32));
+    assert_eq!(lexed.tokens.len(), token_budget + 2);
+
+    let limits = ParseLimits {
+        max_depth: 12,
+        ..limits
+    };
+    let source = format!("{prefix}{}", "(".repeat(4096));
+    let lexed = lexer::lex(&source, limits);
+    assert_eq!(
+        lexed.diagnostics[0].code,
+        DiagnosticCode::DepthLimitExceeded
+    );
+    assert_eq!(
+        lexed.truncation,
+        Some((prefix.len() + limits.max_depth) as u32)
+    );
+    let parsed = parse_with_limits(&source, limits);
+    assert_lossless(&parsed, &source);
+    assert_eq!(
+        parsed.root().children().last().unwrap().text(),
+        "(".repeat(4096 - limits.max_depth)
     );
 }
 
 #[test]
-fn adversarial_nested_blocks_and_expression_spines() {
-    let input = format!(
-        "@fret(1)\ntemplate Foo {{ {}box {{}}{} }}",
-        "@when(true) {".repeat(1000),
-        "}".repeat(1000)
-    );
-    let p = parse(&input);
-    assert!(!p.is_ok());
-    assert_lossless(&p, &input);
-    let input = format!(
-        "{}x{}{}",
-        "(x + ".repeat(100),
-        " + x".repeat(120),
-        ")".repeat(100)
-    );
-    let p = parse_expr(&input);
-    assert!(!p.is_ok());
-    assert_lossless(&p, &input);
+fn depth_and_error_budgets_leave_a_lossless_tree() {
+    let cases = [
+        format!(
+            "@fret(1)\ntype Nested = {}Int{}",
+            "List<".repeat(2000),
+            ">".repeat(2000)
+        ),
+        format!(
+            "@fret(1)\ncomponent C() {{ {}row{}\n}}",
+            "row { ".repeat(2000),
+            " }".repeat(2000)
+        ),
+        format!(
+            "@fret(1)\nconst broken: Int = {}1{}",
+            "(".repeat(2000),
+            ")".repeat(2000)
+        ),
+        format!("@fret(1)\nconst broken: Int = 1{}", " + 1".repeat(2000)),
+        format!("@fret(1)\nconst broken: Int = x{}", " ?? x".repeat(2000)),
+        format!(
+            "@fret(1)\nconst bad: String = {}x{}",
+            "f\"{".repeat(2000),
+            "}\"".repeat(2000)
+        ),
+        format!("@fret(1)\n{}x{}", "/*".repeat(2000), "*/".repeat(2000)),
+        "@fret(1)\ncomponent C() { on x => { emit reset({??? 𐐷\0\r\u{202e}".into(),
+    ];
+    for (max_depth, max_errors) in [(0, 1), (8, 2), (32, 4), (128, 128), (usize::MAX, 8)] {
+        let limits = ParseLimits {
+            max_depth,
+            max_errors,
+            ..ParseLimits::default()
+        };
+        for source in &cases {
+            let p = parse_with_limits(source, limits);
+            assert!(!p.is_ok());
+            assert!(p.diagnostics().len() <= max_errors);
+            assert_lossless(&p, source);
+        }
+    }
 }
 
 #[test]
 fn malformed_syntax_mutations_are_bounded_and_lossless() {
-    // Generated valid UTF-8, including characters invalid in Fret syntax.
     let symbols = [
         "a", "\r", "\n", "😀", "中", "\"", "\\", "{", "}", "[", "]", "(", ")", "?", ":", "-", "@",
-        "/", "*", "#", "f\"", "r#\"", "$(", "...", "1e-", "&", "\u{202e}",
+        "/", "*", "#", "f\"", "r#\"", "$", "...", "1_0px", "&", "\u{202e}", "?.", "<=>?", ">>=",
     ];
     let mut seed = 71u64;
+    let prefix = "@fret(1)\ncomponent Foo() {\n";
     for _ in 0..1500 {
-        let mut source = String::from("@fret(1)\ntemplate Foo {\n");
+        let mut source = prefix.to_owned();
         for _ in 0..64 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             source.push_str(symbols[(seed >> 32) as usize % symbols.len()]);
         }
-        let p = parse(&source);
-        assert_lossless(&p, &source);
-        assert!(p.diagnostics().len() <= ParseLimits::default().max_errors);
+        let limits = ParseLimits {
+            max_depth: 24,
+            max_errors: 8,
+            ..ParseLimits::default()
+        };
+        let parsed = parse_with_limits(&source, limits);
+        assert_lossless(&parsed, &source);
+        assert!(parsed.diagnostics().len() <= limits.max_errors);
         for parser in [
             parse_expr as fn(&str) -> Parse,
             parse_selector,
             parse_body_item,
+            parse_top_item,
+            parse_type,
+            parse_interpolation,
+            parse_token_path,
+            index_token_tree,
+            parse_directive_payload,
         ] {
-            let fragment = &source["@fret(1)\ntemplate Foo {\n".len()..];
+            let fragment = &source[prefix.len()..];
             assert_lossless(&parser(fragment), fragment);
         }
     }
 }
 
 #[test]
-fn fragment_directives_and_lexical_boundaries() {
-    let src = "@theme(palette: \"dark\")";
-    assert!(parse_directive(src, DirectiveOwner::Theme, false).is_ok());
-    assert!(!parse_directive(src, DirectiveOwner::Node, false).is_ok());
-    let source =
-        "/// 文档\r\n// line\n/* -- /* inner */ -- */ -1e-3px #abcg #123456789 f\"{a ? b : c:.2}\"";
-    let lexed = lexer::lex(source, ParseLimits::default());
-    let tokens: Vec<_> = lexed
-        .tokens
-        .iter()
-        .map(|t| {
-            (
-                t.kind,
-                &source[t.range.start as usize..t.range.end as usize],
-            )
-        })
-        .collect();
-    assert!(tokens.contains(&(SyntaxKind::DocComment, "/// 文档")));
-    assert!(tokens.contains(&(SyntaxKind::Newline, "\r\n")));
-    assert!(tokens.contains(&(SyntaxKind::BlockComment, "/* -- /* inner */ -- */")));
-    assert!(tokens.contains(&(SyntaxKind::Minus, "-")));
-    assert!(tokens.contains(&(SyntaxKind::NumCandidate, "1e-3px")));
-    assert!(tokens.contains(&(SyntaxKind::ErrorToken, "#abcg")));
-    assert!(tokens.contains(&(SyntaxKind::ErrorToken, "#123456789")));
-    assert!(tokens.contains(&(SyntaxKind::FmtColon, ":")));
-    assert!(tokens.contains(&(SyntaxKind::FmtPrecision, ".2")));
-    assert_eq!(
-        tokens.iter().map(|(_, text)| *text).collect::<String>(),
-        source
-    );
-    assert_eq!(std::mem::size_of::<SyntaxKind>(), 2);
-    assert_eq!(std::mem::size_of::<GreenToken>(), 8);
+fn truncated_sources_round_trip_at_every_character_boundary() {
+    let source = "@fret(1)\ncomponent C(x: Secret<List<String>>=null) {\n text(f\"{data?.name ?? r#\"你\"#} {value:.4}\")\n}\n";
+    assert_valid(&parse(source), source);
+    for (end, _) in source.char_indices() {
+        let prefix = &source[..end];
+        let parsed = parse(prefix);
+        assert_lossless(&parsed, prefix);
+    }
 }
 
 #[test]
-fn incremental_revision_and_contextual_tokens() {
-    let source = "\u{feff}@fret(1)\r\n// 😀\ntemplate T { param rows: List<List<Int>>=[]\n box { width: $(k-2.foo)\n text(f\"{x:.2 /* } */}\") export @part(caption) } }";
-    let original = parse(source);
-    assert!(original.is_ok(), "{:?}", original.diagnostics());
-    for (old, new) in [
-        ("1)", "2)"),
-        ("1)", "99999999999999999999999)"),
-        ("1)", "01)"),
-        ("2.foo", "1e-2"),
-        ("List<Int>>=", "List<Int>> ="),
-        (".2", ".19"),
-        ("export @", "\n export @"),
-        ("😀", "世界"),
-        ("/* } */", "/* } \n */"),
-    ] {
-        let start = source.find(old).unwrap();
-        let end = start + old.len();
-        let mut expected = source.to_owned();
-        expected.replace_range(start..end, new);
-        let incremental = reparse_incremental(
-            &original,
-            TextEdit {
-                range: TextRange::new(start as u32, end as u32),
-                replacement: new.into(),
-            },
-        );
-        let cold = parse(&expected);
-        assert_lossless(&incremental, &expected);
-        assert_eq!(incremental.revision(), cold.revision(), "{old} -> {new}");
-        assert_eq!(
-            incremental.root().green(),
-            cold.root().green(),
-            "{old} -> {new}"
-        );
-        assert_eq!(
-            incremental.diagnostics(),
-            cold.diagnostics(),
-            "{old} -> {new}"
-        );
-        assert_eq!(incremental.checkpoints(), cold.checkpoints());
+fn unmatched_token_tree_closers_progress_with_a_zero_depth_budget() {
+    let limits = ParseLimits {
+        max_depth: 0,
+        max_errors: usize::MAX,
+        ..ParseLimits::default()
+    };
+    let source = ")]}";
+    let parsed = index_token_tree_with_limits(source, limits);
+    assert_lossless(&parsed, source);
+    assert_eq!(
+        parsed
+            .diagnostics()
+            .iter()
+            .filter(|d| d.code == D::UnexpectedToken)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn missing_generic_closers_preserve_outer_items() {
+    for next in ["state ready: Bool = true", "state ready: Bool = a > b"] {
+        for prefix in ["List<\n", "List<\n Map<Number>,\n"] {
+            let source = format!("@fret(1)\nextern size: {prefix}{next}");
+            let p = parse(&source);
+            assert_lossless(&p, &source);
+            let [diagnostic] = p.diagnostics() else {
+                panic!("{:?}", p.diagnostics())
+            };
+            assert!(diagnostic.inferred);
+            let sibling = p.root().children().last().unwrap();
+            assert_eq!(sibling.kind(), K::State);
+            assert_eq!(sibling.text(), next);
+        }
     }
+    let source =
+        "@fret(1)\nextern size: List<\n Map<Number>,\n state,\n>\nstate ready: Bool = true";
+    let p = parse(source);
+    assert_valid(&p, source);
 }

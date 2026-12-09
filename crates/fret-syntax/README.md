@@ -1,24 +1,24 @@
 # fret-syntax
 
-The Fret lexer, lossless concrete syntax tree, fragment parsers, recovery diagnostics, and source coordinates. The frontend is hostless and has no dependencies.
+The dependency-free Route Ω frontend for `@fret(1)`. It provides lossless syntax trees, typed AST views, fragment parsers, diagnostics, and source coordinates.
 
 ```rust
-use fret_syntax::{parse, ast::{AstNode, Module}};
+use fret_syntax::{ast::{AstNode, Module}, parse};
 
-let source = "@fret(1)\ntemplate Example { box { width: 24px } }";
+let source = "@fret(1)\ncomponent Example() { box(w: 24px) }";
 let parsed = parse(source);
 assert!(parsed.is_ok());
-assert_eq!(parsed.root().text(), source);
+assert_eq!(parsed.lossless_print(), source);
 let module = Module::cast(parsed.root()).unwrap();
-assert_eq!(module.templates().count(), 1);
+assert_eq!(module.components().count(), 1);
 ```
 
-Green tokens contain only a kind and byte width. Immutable green nodes share their children through `Arc`. Red cursors calculate absolute byte ranges and resolve text against a single shared source snapshot. `ast` exposes typed views for declarations, expressions, selectors and directive payloads. `LineIndex` translates between zero-based byte and UTF-16 positions.
+The first non-trivia line selects the grammar. Missing, invalid, and unsupported revision headers produce a tolerant `TokenTree` and a diagnostic. `parse_bytes` reports the first invalid UTF-8 byte. Green tokens retain their kinds and byte widths, and red cursors resolve text and ranges against a shared source snapshot. `LineIndex` translates between zero-based byte and UTF-16 coordinates.
 
-Use `parse_expr`, `parse_selector`, `parse_type`, `parse_token_path`, `parse_interpolation`, and `parse_directive` for syntax fragments. `parse_interpolation` accepts `hp:.2` or `{hp:.2}`. `parse_directive` checks the supplied owner and standalone or attachment form for known directives. All entry points use the same lexer and parser. Syntax diagnostics are available even when the resulting tree contains damage.
+Use `parse_expr`, `parse_selector`, `parse_type`, `parse_token_path`, `parse_interpolation`, `parse_body_item`, and `parse_top_item` for fragments. `parse_interpolation` accepts `hp:.2` or `{hp:.2}`. `parse_directive` accepts an attachment context and checks the parenthesized directive's name and argument shape. AST views expose the parsed syntax to the semantic compiler, which resolves names, types, and static constraints.
 
-`ParseLimits` bounds source bytes, syntax depth, and diagnostics. Lexing caps tokens and restart points at 1,048,576 and 524,288 respectively, further bounded by the byte budget. The lexer reserves separate slots for the terminal checkpoint, EOF, and any unprocessed suffix. An input exceeding the byte budget returns an empty snapshot with a `ByteLimitExceeded` diagnostic. If lexing or parsing stops early within an accepted snapshot, a trailing error node preserves the unprocessed bytes.
+`ParseLimits` bounds source bytes, syntax depth, and diagnostics. The lexer caps tokens and restart points at 1,048,576 and 524,288, respectively, with smaller bounds for smaller byte budgets. An input exceeding the byte budget returns an empty snapshot with `ByteLimitExceeded`. Within the byte budget, recovery retains every byte and stores any unprocessed suffix in an error node.
 
-`reparse_incremental` restarts at normal-mode lexer checkpoints for eligible property and top-level edits. It reuses unchanged green subtrees and widens to the full entry point when the local parse is damaged or its boundaries cannot be established. The cold and incremental results have equivalent syntax and diagnostics.
+`reparse_incremental` restarts at normal-mode checkpoints for eligible property values and top-level items. It widens to the full entry point when the changed syntax is damaged or its boundaries are ambiguous. The cold and incremental results have equivalent syntax and diagnostics.
 
-The test-only frozen specification fixture supplies the nine component proofs and document hygiene checks. The conformance suite also checks the reference grammar's positive, negative and expression-shape cases, plus lossless recovery and incremental edit sweeps.
+The conformance tests read the three §6 production exemplars directly from the frozen language specification, check their typed structure, and verify byte-for-byte round trips. Additional matrices cover lexical boundaries, grammar choices, directive signatures, recovery, and incremental edits.

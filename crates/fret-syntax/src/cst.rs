@@ -103,30 +103,37 @@ impl SyntaxNode {
         self.parent.as_deref()
     }
     pub fn children_with_tokens(&self) -> impl Iterator<Item = SyntaxElement> + '_ {
+        self.clone().into_children_with_tokens()
+    }
+    fn into_children_with_tokens(self) -> impl Iterator<Item = SyntaxElement> {
         let mut offset = self.offset;
-        let parent = Arc::new(self.clone());
-        self.green
-            .children
-            .iter()
-            .enumerate()
-            .map(move |(index, child)| {
-                let result = match child {
-                    GreenElement::Node(green) => SyntaxElement::Node(Self {
-                        source: self.source.clone(),
-                        green: green.clone(),
-                        offset,
-                        parent: Some(parent.clone()),
-                        index_in_parent: index,
-                    }),
-                    GreenElement::Token(green) => SyntaxElement::Token(SyntaxToken {
-                        source: self.source.clone(),
-                        green: *green,
-                        offset,
-                        parent: parent.clone(),
-                    }),
-                };
-                offset += child.text_len();
-                result
+        let parent = Arc::new(self);
+        (0..parent.green.children.len()).map(move |index| {
+            let child = &parent.green.children[index];
+            let result = match child {
+                GreenElement::Node(green) => SyntaxElement::Node(Self {
+                    source: parent.source.clone(),
+                    green: green.clone(),
+                    offset,
+                    parent: Some(parent.clone()),
+                    index_in_parent: index,
+                }),
+                GreenElement::Token(green) => SyntaxElement::Token(SyntaxToken {
+                    source: parent.source.clone(),
+                    green: *green,
+                    offset,
+                    parent: parent.clone(),
+                }),
+            };
+            offset += child.text_len();
+            result
+        })
+    }
+    pub(crate) fn into_children(self) -> impl Iterator<Item = SyntaxNode> {
+        self.into_children_with_tokens()
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) => Some(node),
+                SyntaxElement::Token(_) => None,
             })
     }
     pub fn children(&self) -> impl Iterator<Item = SyntaxNode> + '_ {
