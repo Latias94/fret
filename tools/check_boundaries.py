@@ -60,6 +60,7 @@ class CargoQueries:
 
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-syntax": set(),
+    "fret-loader": set(),
     "fret-render": set(),
     "fret-core": {"fret-render"},
     "fret-cpu": {"fret-render"},
@@ -123,6 +124,7 @@ HOST_DEPS = {
 
 HOSTLESS_RUNTIME = {
     "fret-syntax",
+    "fret-loader",
     "fret-render", "fret-core", "fret-cpu", "fret-data", "fret-dockspace", "fret-base", "fret-canvas",
     "fret-inspector", "fret-devtools", "fret-datetime", "fret-fluent", "fret-game", "fret-graph",
     "fret-grid", "fret-table", "fret-timeline",
@@ -132,6 +134,7 @@ RUNTIME_SOURCE_CRATES = HOSTLESS_RUNTIME | {"fret-driver", "fret-wgpu"}
 DRIVER_FORBIDDEN_FAMILIES = {"winit", "accesskit"}
 
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
+    "fret-loader": {"wgpu", "winit", "accesskit", "taffy", "parley"} | PROC_MACRO_DEPS,
     "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley"} | PROC_MACRO_DEPS,
     "fret-core": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-cpu": {"wgpu", "winit", "accesskit", "taffy", "parley"} | PROC_MACRO_DEPS,
@@ -148,6 +151,7 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
 
 ALLOWED_EXTERNAL_DEPS = {
     "fret-syntax": set(),
+    "fret-loader": set(),
     "fret-a11y": {"accesskit"},
     "fret-base": {"bitflags", "rustc-hash", "slotmap", "smallvec", "smol_str", "unicode-segmentation"},
     "fret-bindgen": {"syn", "quote", "thiserror"},
@@ -164,7 +168,7 @@ ALLOWED_EXTERNAL_DEPS = {
 DOCKSPACE_OWNERS = {Path("crates/fret-host/Cargo.toml"), Path("kits/fret-dockspace/Cargo.toml")}
 BANNED_PACKAGES = {"chrono", "fret-dock"}
 MINIMAL_ROOTS = {
-    "fret-syntax", "fret-core", "fret-data", "fret-base", "fret-render", "fret-cpu",
+    "fret-syntax", "fret-loader", "fret-core", "fret-data", "fret-base", "fret-render", "fret-cpu",
     "fret-dockspace", "fret-datetime", "fret-game", "fret-graph", "fret-timeline",
 }
 CI_TARGETS = (
@@ -477,7 +481,7 @@ def check_workspace(cargo: CargoQueries, manifest: str, allowed: dict[str, set[s
         dependencies = {
             dep["name"]
             for dep in pkg["dependencies"]
-            if dep.get("kind") != "dev" or name in {"fret-driver", "fret-syntax"}
+            if dep.get("kind") != "dev" or name in {"fret-driver", "fret-syntax", "fret-loader"}
         }
         internal_deps = {dep for dep in dependencies if dep.startswith("fret-")}
         disallowed_internal = sorted(internal_deps - allowed.get(name, set()))

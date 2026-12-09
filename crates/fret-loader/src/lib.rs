@@ -1,0 +1,19 @@
+//! Zero-`unsafe`, zero-panic, zero-ambient-I/O verifier for Fret `.fretb` and `.fretpak` ABI v1 containers.
+#![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+
+pub mod admission;
+pub mod container;
+pub mod error;
+pub mod expr_dag;
+pub mod host_bus;
+pub mod ink_and_text;
+pub mod type_table;
+
+pub use admission::*;
+pub use container::*;
+pub use error::*;
+pub use expr_dag::*;
+pub use host_bus::*;
+pub use ink_and_text::*;
+pub use type_table::*;

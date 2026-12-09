@@ -10,6 +10,7 @@ members = [
     "crates/fret-driver",
     "crates/fret-host",
     "crates/fret-inspector",
+    "crates/fret-loader",
     "crates/fret-render",
     "crates/fret-syntax",
     "crates/fret-wgpu",

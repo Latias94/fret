@@ -1368,6 +1368,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-loader"
+version = "0.2.0"
+
+[[package]]
 name = "fret-render"
 version = "0.2.0"
 dependencies = [

@@ -1,0 +1,15 @@
+[package]
+name = "fret-loader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "Zero-unsafe, zero-panic hostless verifier for Fret .fretb and .fretpak binary ABI v1 containers"
+exclude = ["/tests/"]
+
+[lints]
+workspace = true
