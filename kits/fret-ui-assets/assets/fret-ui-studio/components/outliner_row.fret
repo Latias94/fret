@@ -22,10 +22,17 @@ style (.studio-outliner-row:hover) {
     bg: $(surface.hover)
 }
 style (.studio-outliner-row:selected) {
+    bg: $(surface.selected-secondary)
+    border-color: $(override.bar)
+}
+style (.studio-outliner-row:selected:hover) {
+    bg: mix($(surface.selected-secondary), $(surface.hover), 0.35)
+}
+style (.studio-outliner-row:selected[data-active="true"]) {
     bg: $(accent.subtle)
     border-color: $(accent.text)
 }
-style (.studio-outliner-row:selected:hover) {
+style (.studio-outliner-row:selected[data-active="true"]:hover) {
     bg: mix($(accent.subtle), $(surface.hover), 0.35)
 }
 style (.studio-outliner-row[data-active="true"]:not(:focus-visible)) {

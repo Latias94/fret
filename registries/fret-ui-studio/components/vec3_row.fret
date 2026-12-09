@@ -1,5 +1,6 @@
 @fret(1)
 
+import "@fret-ui/icons/index.fret" as icons
 import "property_row.fret"
 import "scrub_number.fret"
 layer components {
@@ -7,9 +8,16 @@ layer components {
         width: 100%
         min-width: 0px
     }
-    style (.studio-vec3-axes) {
+    style (.studio-vec3-control) {
         width: 100%
         min-width: 0px
+        align-items: "center"
+        gap: $(space.xs)
+    }
+    style (.studio-vec3-axes) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
         align-items: "center"
         flex-wrap: "wrap"
         gap: $(space.xs) / 2
@@ -41,6 +49,41 @@ layer components {
         ring-offset: 1
         ring-color: $(border.focus)
     }
+    export style (.studio-vec3-link) {
+        width: $(density.input)
+        height: $(density.input)
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
+        bg: $(surface.control)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
+        cursor: "pointer"
+        @transition(bg, 80.0ms, "ease-out")
+        @transition(border-color, 80.0ms, "ease-out")
+    }
+    export style (.studio-vec3-link:hover:not(:disabled)) {
+        bg: $(surface.hover)
+        border-color: $(border.strong)
+    }
+    export style (.studio-vec3-link:active:not(:disabled)) {
+        bg: $(surface.pressed)
+        @transition(bg, 0.0ms, "linear")
+    }
+    export style (.studio-vec3-link.linked) {
+        bg: $(accent.subtle)
+        border-color: $(accent.text)
+    }
+    export style (.studio-vec3-link:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
+    }
+    export style (.studio-vec3-link:disabled) {
+        cursor: "auto"
+        opacity: 0.5
+    }
 }
 export template Vec3Row {
     param label: String = "Position"
@@ -50,13 +93,18 @@ export template Vec3Row {
     param inout x: Number? = null
     param inout y: Number? = null
     param inout z: Number? = null
+    param min: Number? = null
+    param max: Number? = null
     param step: Number? = null
     param precision: Int = 2
+    param unit: String? = null
     param proportional: Bool = false
+    param show_link: Bool = false
     param wrap_around: Bool = false
     param drag_speed: Number = 0.01
     param overridden: Bool = false
     param keyframed: Bool = false
+    param keyframe_state: KeyframeState = keyframed ? KeyframeState::Keyed : KeyframeState::None
     param read_only: Bool = false
     param disabled: Bool = false
     param reason: String = ""
@@ -67,6 +115,7 @@ export template Vec3Row {
     event reset()
     event keyframe()
     event copy()
+    event toggle_proportional()
     forward root: Props<Layout, Paint, A11y>
     box &vec3_row @part(vector) ...root {
         class: "studio-vec3-row"
@@ -77,6 +126,7 @@ export template Vec3Row {
             reflow: true,
             overridden: overridden,
             keyframed: keyframed,
+            keyframe_state: keyframe_state,
             read_only: read_only,
             disabled: disabled,
             reason: reason,
@@ -89,35 +139,61 @@ export template Vec3Row {
             on keyframe => emit self::keyframe()
             on copy => emit self::copy()
             slot control(reason_ref) {
-                row &axes export @part(axes) {
-                    key: "axes"
-                    class: "studio-vec3-axes"
-                    ScrubNumber &scrub_x(
-                        target <=>? (x ?? value[0]), label: "X", axis: "x",
-                        indicator: $(axis.x.base), accessible_name: f"{label} X", reason_ref: reason_ref,
-                        compact: true, joined: true, step: step, precision: precision,
-                        drag_speed: drag_speed, scrub_group: "vector", proportional: proportional, wrap_around: wrap_around,
-                        read_only: read_only, disabled: disabled, feedback: false, grow: 1,
-                    ) {
-                        root { width: 50px }
+                row &vec3_control {
+                    class: "studio-vec3-control"
+                    row &axes export @part(axes) {
+                        key: "axes"
+                        class: "studio-vec3-axes"
+                        ScrubNumber &scrub_x(
+                            target <=>? (x ?? value[0]), label: "X", axis: "x",
+                            indicator: $(axis.x.base), accessible_name: f"{label} X", reason_ref: reason_ref,
+                            compact: true, joined: true, min: min, max: max, step: step, precision: precision, unit: unit,
+                            drag_speed: drag_speed, scrub_group: "vector", proportional: proportional, wrap_around: wrap_around,
+                            read_only: read_only, disabled: disabled, feedback: false, grow: 1,
+                        ) {
+                            root { width: 50px }
+                        }
+                        ScrubNumber &scrub_y(
+                            target <=>? (y ?? value[1]), label: "Y", axis: "y",
+                            indicator: $(axis.y.base), accessible_name: f"{label} Y", reason_ref: reason_ref,
+                            compact: true, joined: true, min: min, max: max, step: step, precision: precision, unit: unit,
+                            drag_speed: drag_speed, scrub_group: "vector", proportional: proportional, wrap_around: wrap_around,
+                            read_only: read_only, disabled: disabled, feedback: false, grow: 1,
+                        ) {
+                            root { width: 50px }
+                        }
+                        ScrubNumber &scrub_z(
+                            target <=>? (z ?? value[2]), label: "Z", axis: "z",
+                            indicator: $(axis.z.base), accessible_name: f"{label} Z", reason_ref: reason_ref,
+                            compact: true, joined: true, min: min, max: max, step: step, precision: precision, unit: unit,
+                            drag_speed: drag_speed, scrub_group: "vector", proportional: proportional, wrap_around: wrap_around,
+                            read_only: read_only, disabled: disabled, feedback: false, grow: 1,
+                        ) {
+                            root { width: 50px }
+                        }
                     }
-                    ScrubNumber &scrub_y(
-                        target <=>? (y ?? value[1]), label: "Y", axis: "y",
-                        indicator: $(axis.y.base), accessible_name: f"{label} Y", reason_ref: reason_ref,
-                        compact: true, joined: true, step: step, precision: precision,
-                        drag_speed: drag_speed, scrub_group: "vector", proportional: proportional, wrap_around: wrap_around,
-                        read_only: read_only, disabled: disabled, feedback: false, grow: 1,
-                    ) {
-                        root { width: 50px }
-                    }
-                    ScrubNumber &scrub_z(
-                        target <=>? (z ?? value[2]), label: "Z", axis: "z",
-                        indicator: $(axis.z.base), accessible_name: f"{label} Z", reason_ref: reason_ref,
-                        compact: true, joined: true, step: step, precision: precision,
-                        drag_speed: drag_speed, scrub_group: "vector", proportional: proportional, wrap_around: wrap_around,
-                        read_only: read_only, disabled: disabled, feedback: false, grow: 1,
-                    ) {
-                        root { width: 50px }
+                    if (show_link) {
+                        toggle &link_toggle {
+                            key: "link-toggle"
+                            value: proportional
+                            default-value: false
+                            disabled: disabled || read_only
+                            button &link @part(trigger) @class(linked, proportional) {
+                                key: "link"
+                                class: "studio-vec3-link"
+                                disabled: disabled || read_only
+                                aria-label: f"Lock proportional {label}"
+                                tooltip: proportional ? "Proportional lock enabled" : "Lock axis ratio"
+                                on click => emit self::toggle_proportional()
+                                icons::Icon(
+                                    path: proportional ? $(icons::icon.lock) : $(icons::icon.unlock),
+                                    size: 12,
+                                    color: proportional ? $(accent.text) : $(text.secondary),
+                                ) {
+                                    root { pointer-filter: "ignore-tree" }
+                                }
+                            }
+                        }
                     }
                 }
             }

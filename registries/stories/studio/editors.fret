@@ -9,6 +9,7 @@ import "@fret-ui/studio/components/data_table.fret"
 import "@fret-ui/studio/components/outliner_row.fret"
 import "@fret-ui/studio/components/property_row.fret"
 import "@fret-ui/studio/components/tree_outliner.fret"
+import "@fret-ui/studio/components/vec3_row.fret"
 import "@fret-ui/studio/components/workbench_color_picker.fret"
 import "@fret-ui/studio/components/workbench_inspector.fret"
 import "@fret-ui/studio/components/workbench_outliner.fret"
@@ -42,6 +43,10 @@ style (.studio-editors-trigger) {
 state picker_open: Bool = false
 state color_open: Bool = false
 state query: String = ""
+state scale_linked: Bool = true
+state scale_x: Number = 1.0
+state scale_y: Number = 1.0
+state scale_z: Number = 1.0
 
 export template Story {
     col {
@@ -72,6 +77,34 @@ export template Story {
             },
         )
         WorkbenchColorPicker(color: #789e42, label: "Tint", material: null, read_only: true)
+        PropertyGroup(label: "Transform") {
+            Vec3Row(
+                label: "Scale",
+                x <=> scale_x,
+                y <=> scale_y,
+                z <=> scale_z,
+                min: 0,
+                max: 4,
+                step: 0.05,
+                proportional: scale_linked,
+                show_link: true,
+                keyframe_state: Animated,
+                can_keyframe: true,
+            ) {
+                on toggle_proportional => set scale_linked = !scale_linked
+            }
+            PropertyRow(label: "Base Color", keyframe_state: Driven) {
+                slot control {
+                    ColorField(
+                        label: "Base Color",
+                        swatch: $(accent.primary),
+                        caption: "Warm ivory",
+                        hdr: true,
+                        exposure: "+1.50 EV",
+                    )
+                }
+            }
+        }
         PropertyGroup(label: "Material")
         PropertyInspector
         PreviewInspector
