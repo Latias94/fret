@@ -18,6 +18,7 @@ pub mod glyph;
 mod homography;
 mod icon;
 mod oklab;
+mod paint_payload;
 mod quad_shader;
 #[cfg(feature = "raster")]
 pub mod raster;
@@ -41,6 +42,11 @@ pub use font::{FontResolver, FontSource, font_resolver};
 pub use homography::Homography2d;
 pub use icon::{Icon, IconId, IconPath, IconStyle, StrokeLineCap, StrokeLineJoin};
 pub use oklab::{linear_srgb_to_oklab, oklab_to_linear_srgb};
+pub use paint_payload::{
+    BgImagePayloadIndex, BgImageRomTemplate, GpuBgImagePayload, GpuGradientPayload,
+    GradientPayloadIndex, GradientRomTemplate, PaintInkRef, PaintPayloadBuffer, PaintTemplateId,
+    PaintThemeContextId, clamp_nine_slice_insets, premultiply_linear_rgba,
+};
 pub use quad_shader::{
     FRAME_SHADER_PRELUDE, QUAD_SHADER_PRELUDE, ShaderComposeError, ShaderComposer,
     ShaderFeatureFlags, ShaderModuleSource,
