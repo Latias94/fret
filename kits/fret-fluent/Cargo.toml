@@ -8,6 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 description = "Fluent localization for Fret bindings with allocation-free common patterns."
 readme = "README.md"
+exclude = ["/tests/", "/tools/"]
 
 [lints]
 workspace = true

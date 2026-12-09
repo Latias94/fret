@@ -123,12 +123,13 @@ def check_kits(archive_dir: Path) -> None:
     path = archive_dir / f"{package['name']}-{package['version']}.crate"
     check_archive(path, expected, check_assets=True)
     print(f"Verified {path.name}")
-    licensed = {"fret-datetime", "fret-dockspace", "fret-game", "fret-graph", "fret-lsp", "fret-timeline", "fret-tooling"}
+    licensed = {"fret-datetime", "fret-dockspace", "fret-fluent", "fret-game", "fret-graph", "fret-lsp", "fret-timeline", "fret-tooling"}
     for name in (
         "fret-bindgen",
         "fret-cli",
         "fret-datetime",
         "fret-dockspace",
+        "fret-fluent",
         "fret-game",
         "fret-graph",
         "fret-grid",
