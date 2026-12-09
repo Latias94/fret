@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 
 use fret_data::{BlueprintNode, UiBlueprint, asset::AssetUri, schema::TypeGraph};
 
-use crate::{ActionHandle, Name, SymbolAnchor, paths::Handles};
+use crate::{ActionHandle, Name, SchemaHash, SymbolAnchor, paths::Handles};
 
 /// Linked host contracts and source pins for a generated module.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BindingManifest {
+    pub schema_hash: SchemaHash,
     pub engine_schema_digest: Option<String>,
     /// Visible source type names mapped to generated Rust declarations.
     pub types: BTreeMap<String, String>,

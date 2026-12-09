@@ -1,6 +1,7 @@
-use std::{fmt::Write, sync::Arc};
+use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 
 use fret_core::layout::{Length, SafeEdge};
+use rustc_hash::FxHashMap;
 
 use crate::{
     ActionId, ActionInterner, UiValue, ValueKind,
@@ -16,6 +17,7 @@ use crate::{
 };
 
 pub(crate) const MAX_WIRE_DEPTH: usize = 126;
+const MAX_JS_SAFE_INT: i64 = (1 << 53) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireCodec {
@@ -431,7 +433,7 @@ impl<'a> ValueSchema<'a> {
         let base = self.graph.nonnull(self.id);
         let id = match self.graph.get_type(base)? {
             Type::Map(item) => *item,
-            Type::PayloadFields(fields) => fields
+            Type::PayloadFields(fields) | Type::Record(fields) => fields
                 .iter()
                 .find_map(|(name, id)| (name == key).then_some(*id))?,
             Type::Nominal(_) => match self.graph.nominal_type(base)?.1 {
@@ -467,8 +469,181 @@ pub enum ActionWireError {
     InvalidEnvelope,
     #[error("unsupported or invalid action wire value")]
     InvalidValue,
+    #[error("action wire integer is outside JavaScript's safe signed integer range")]
+    UnsafeJsInteger,
     #[error("{0}")]
     Json(String),
+}
+
+impl CompiledModule {
+    /// Fingerprints the linked `extern` and `action` wire contracts for host bindings.
+    /// Includes nested types, write authority, privacy and codecs. Source spans,
+    /// declaration order, and presentation do not participate.
+    pub fn host_schema_hash(&self) -> u64 {
+        let declarations = ["extern", "action"]
+            .into_iter()
+            .flat_map(|tag| self.documents().declarations(tag))
+            .filter_map(|node| Some(((node.tag.as_str(), node.name().ok()?), node)))
+            .collect::<BTreeMap<_, _>>();
+        let mut schema = SchemaHash::tagged("fret-host-schema-v1");
+        let mut types = TypeHashes {
+            graph: self.type_graph(),
+            hashes: FxHashMap::default(),
+        };
+        for ((tag, name), node) in declarations {
+            schema.text(tag);
+            schema.text(name);
+            schema.text(node.text("@codec").unwrap_or_default());
+            if tag == "extern" {
+                schema.flag(node.flag("read-only"));
+                schema.flag(node.prop("@secret").is_some());
+            }
+            let id = types.graph.declaration_type(node.span);
+            types.add_type(&mut schema, id);
+            if tag == "extern" && id.is_none() {
+                schema.text(node.arg(1).and_then(|arg| arg.as_str()).unwrap_or_default());
+                schema.flag(node.prop("@nullable").is_some());
+            }
+        }
+        schema.0
+    }
+}
+
+// Stable FNV-1a over framed strings and fixed-width little-endian values.
+struct SchemaHash(u64);
+
+impl SchemaHash {
+    fn tagged(tag: &str) -> Self {
+        let mut hash = Self(0xcbf2_9ce4_8422_2325);
+        hash.text(tag);
+        hash
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn text(&mut self, value: &str) {
+        self.add(&(value.len() as u64).to_le_bytes());
+        self.add(value.as_bytes());
+    }
+
+    fn flag(&mut self, value: bool) {
+        self.add(&[u8::from(value)]);
+    }
+}
+
+struct TypeHashes<'a> {
+    graph: &'a TypeGraph,
+    hashes: FxHashMap<TypeId, u64>,
+}
+
+impl TypeHashes<'_> {
+    fn add_type(&mut self, hash: &mut SchemaHash, id: Option<TypeId>) {
+        hash.flag(id.is_some());
+        if let Some(id) = id {
+            hash.add(&self.hash(id).to_le_bytes());
+        }
+    }
+
+    fn hash(&mut self, id: TypeId) -> u64 {
+        if let Some(hash) = self.hashes.get(&id) {
+            return *hash;
+        }
+        let ty = self.graph.get_type(id).expect("linked type");
+        let hash = match ty {
+            Type::Value => SchemaHash::tagged("value"),
+            Type::RowKey => SchemaHash::tagged("row-key"),
+            Type::NodeRef => SchemaHash::tagged("node-ref"),
+            Type::Auto => SchemaHash::tagged("auto"),
+            Type::Size => SchemaHash::tagged("size"),
+            Type::TrackSize => SchemaHash::tagged("track-size"),
+            Type::Scalar(name, _) => {
+                let mut hash = SchemaHash::tagged("scalar");
+                hash.text(name);
+                hash
+            }
+            Type::List(inner)
+            | Type::Map(inner)
+            | Type::Nullable(inner)
+            | Type::Consensus(inner) => {
+                let tag = match ty {
+                    Type::List(_) => "list",
+                    Type::Map(_) => "map",
+                    Type::Nullable(_) => "nullable",
+                    _ => "consensus",
+                };
+                let mut hash = SchemaHash::tagged(tag);
+                self.add_type(&mut hash, Some(*inner));
+                hash
+            }
+            Type::Action(inner) => {
+                let mut hash = SchemaHash::tagged("action");
+                self.add_type(&mut hash, *inner);
+                hash
+            }
+            Type::Union(labels) => {
+                let mut hash = SchemaHash::tagged("union");
+                for label in labels {
+                    hash.text(label);
+                }
+                hash
+            }
+            Type::Record(fields) | Type::PayloadFields(fields) => {
+                let tag = if matches!(ty, Type::Record(_)) {
+                    "record"
+                } else {
+                    "fields"
+                };
+                let mut hash = SchemaHash::tagged(tag);
+                for (name, id) in fields {
+                    hash.text(name);
+                    self.add_type(&mut hash, Some(*id));
+                }
+                hash
+            }
+            Type::Nominal(_) => self.nominal(id),
+        };
+        self.hashes.insert(id, hash.0);
+        hash.0
+    }
+
+    fn nominal(&mut self, id: TypeId) -> SchemaHash {
+        let (name, members) = self.graph.nominal_type(id).expect("linked nominal type");
+        let mut hash = SchemaHash::tagged("nominal");
+        // Executable records can qualify a type or expand its generic arguments.
+        // The wire uses its authored symbol and linked members in either form.
+        let symbol = name.split_once('<').map_or(name, |(head, _)| head);
+        hash.text(symbol.rsplit("::").next().unwrap_or(symbol));
+        match members {
+            Members::Struct(fields) => {
+                hash.text("struct");
+                for (name, id, required) in fields {
+                    hash.text(name);
+                    self.add_type(&mut hash, Some(*id));
+                    hash.flag(*required);
+                }
+            }
+            Members::Enum(cases) => {
+                hash.text("enum");
+                for (name, id) in cases {
+                    hash.text(name);
+                    self.add_type(&mut hash, *id);
+                }
+            }
+            Members::Tagged(tag, cases) => {
+                hash.text("tagged");
+                hash.text(tag);
+                for (name, id) in cases {
+                    hash.text(name);
+                    self.add_type(&mut hash, Some(*id));
+                }
+            }
+        }
+        hash
+    }
 }
 
 impl ActionWireEnvelope {
@@ -539,7 +714,7 @@ impl ActionWireEnvelope {
 
     /// Decodes an envelope whose positional payload or named field values use `Value`.
     pub fn from_json(source: &str) -> Result<Self, ActionWireError> {
-        Self::decode_json(source, None)
+        Self::decode_json(source, None, false)
     }
 
     /// Decodes and validates an envelope using the module's declared host action signature.
@@ -549,10 +724,30 @@ impl ActionWireEnvelope {
         source: &str,
         module: &CompiledModule,
     ) -> Result<Self, ActionWireError> {
-        Self::decode_json(source, Some(module))
+        Self::decode_json(source, Some(module), false)
     }
 
-    fn decode_json(source: &str, module: Option<&CompiledModule>) -> Result<Self, ActionWireError> {
+    /// Decodes original JSON text for a JavaScript `Number` host. All bare integer
+    /// lexemes must be in `[-(2^53 - 1), 2^53 - 1]`, including inside dynamic values.
+    /// Decimal and exponent spellings represent floating-point numbers. Tagged `u64` is exact.
+    pub fn from_js_safe_json(source: &str) -> Result<Self, ActionWireError> {
+        Self::decode_json(source, None, true)
+    }
+
+    /// Applies the JavaScript integer guard and the module's linked action schema.
+    /// Pass the original JSON text before any JavaScript parsing or reserialization.
+    pub fn from_js_safe_json_with_schema(
+        source: &str,
+        module: &CompiledModule,
+    ) -> Result<Self, ActionWireError> {
+        Self::decode_json(source, Some(module), true)
+    }
+
+    fn decode_json(
+        source: &str,
+        module: Option<&CompiledModule>,
+        js_safe: bool,
+    ) -> Result<Self, ActionWireError> {
         let JsonValue::Object(mut fields) =
             parse_json(source).map_err(|error| ActionWireError::Json(error.to_string()))?
         else {
@@ -571,6 +766,9 @@ impl ActionWireEnvelope {
             .transpose()?;
         if schema.is_some_and(|schema| schema.payload_kind() != kind) {
             return Err(ActionWireError::InvalidValue);
+        }
+        if js_safe {
+            validate_js_integers(source)?;
         }
         let value = value
             .map(|value| decode_value(value, schema.and_then(ActionWireSchema::wire_type)))
@@ -591,17 +789,35 @@ impl ActionWireEnvelope {
 
     /// Encodes an envelope whose positional payload or named field values use `Value`.
     pub fn to_json(&self) -> Result<String, ActionWireError> {
-        self.encode_json(None)
+        self.encode_json(None, false)
     }
 
     /// Validates and encodes an envelope using the module's declared host action signature.
     /// Supply the wire representation for payloads with a registered codec.
     /// Named arguments require the [`ActionWirePayload::Fields`] variant.
     pub fn to_json_with_schema(&self, module: &CompiledModule) -> Result<String, ActionWireError> {
-        self.encode_json(Some(module))
+        self.encode_json(Some(module), false)
     }
 
-    fn encode_json(&self, module: Option<&CompiledModule>) -> Result<String, ActionWireError> {
+    /// Encodes dynamic payloads for `JSON.parse`, rejecting signed integers outside its safe range.
+    /// Unsigned integers retain their exact decimal string wrapper.
+    pub fn to_js_safe_json(&self) -> Result<String, ActionWireError> {
+        self.encode_json(None, true)
+    }
+
+    /// Applies both schema validation and the signed integer guard before sending JSON to JavaScript.
+    pub fn to_js_safe_json_with_schema(
+        &self,
+        module: &CompiledModule,
+    ) -> Result<String, ActionWireError> {
+        self.encode_json(Some(module), true)
+    }
+
+    fn encode_json(
+        &self,
+        module: Option<&CompiledModule>,
+        js_safe: bool,
+    ) -> Result<String, ActionWireError> {
         if self.action.is_empty() {
             return Err(ActionWireError::InvalidEnvelope);
         }
@@ -636,6 +852,7 @@ impl ActionWireEnvelope {
                     schema.and_then(ActionWireSchema::wire_type),
                     &mut output,
                     0,
+                    js_safe,
                 )?;
                 output.push('}');
             }
@@ -673,6 +890,47 @@ impl PayloadKind {
 fn valid_field_object(fields: &UiObject) -> bool {
     (1..=MAX_NAMED_PAYLOAD_FIELDS).contains(&fields.len())
         && fields.keys().all(|key| is_named_payload_field(key))
+}
+
+fn is_js_safe_int(value: i64) -> bool {
+    (-MAX_JS_SAFE_INT..=MAX_JS_SAFE_INT).contains(&value)
+}
+
+// The shared JSON parser has already validated the syntax. Check the original
+// lexeme here because a bare integer larger than i64 is represented as a float
+// in dynamic JSON values, just like an explicitly floating-point lexeme.
+fn validate_js_integers(source: &str) -> Result<(), ActionWireError> {
+    let mut bytes = source.bytes().enumerate().peekable();
+    while let Some((start, byte)) = bytes.next() {
+        match byte {
+            b'"' => {
+                while let Some((_, byte)) = bytes.next() {
+                    match byte {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                while bytes
+                    .next_if(|&(_, byte)| {
+                        matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                    })
+                    .is_some()
+                {}
+                let end = bytes.peek().map_or(source.len(), |(offset, _)| *offset);
+                let number = &source[start..end];
+                if !number.contains(['.', 'e', 'E']) && !number.parse().is_ok_and(is_js_safe_int) {
+                    return Err(ActionWireError::UnsafeJsInteger);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn decode_value(
@@ -767,6 +1025,7 @@ fn encode_value(
     schema: Option<ValueSchema<'_>>,
     output: &mut String,
     depth: usize,
+    js_safe: bool,
 ) -> Result<(), ActionWireError> {
     if depth >= MAX_WIRE_DEPTH {
         return Err(ActionWireError::InvalidValue);
@@ -774,7 +1033,12 @@ fn encode_value(
     match value {
         UiValue::Null => output.push_str("null"),
         UiValue::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-        UiValue::I64(value) => write!(output, "{value}").unwrap(),
+        UiValue::I64(value) => {
+            if js_safe && !is_js_safe_int(*value) {
+                return Err(ActionWireError::UnsafeJsInteger);
+            }
+            write!(output, "{value}").unwrap();
+        }
         UiValue::F64(value) if value.is_finite() => write!(output, "{value:e}").unwrap(),
         UiValue::U64(value) if depth + 1 < MAX_WIRE_DEPTH => {
             write!(output, "{{\"$u64\":\"{value}\"}}").unwrap();
@@ -796,7 +1060,7 @@ fn encode_value(
                 if index != 0 {
                     output.push(',');
                 }
-                encode_value(value, item, output, depth + 1)?;
+                encode_value(value, item, output, depth + 1, js_safe)?;
             }
             output.push(']');
         }
@@ -822,6 +1086,7 @@ fn encode_value(
                     schema.and_then(|schema| schema.field(key)),
                     output,
                     depth + 1,
+                    js_safe,
                 )?;
             }
             output.push('}');

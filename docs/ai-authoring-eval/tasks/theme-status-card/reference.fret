@@ -1,0 +1,39 @@
+@fret(1)
+
+extern readonly status: String = "service.status"
+
+@tokens {
+    surface.base: #202630
+    text.primary: #edf3ff
+}
+
+export theme dark @theme(palette: "dark") {
+    @tokens {
+        surface.base: #202630
+        text.primary: #edf3ff
+    }
+}
+
+export theme light @theme(palette: "light") {
+    @tokens {
+        surface.base: #f5f8fd
+        text.primary: #202630
+    }
+}
+
+export theme high_contrast @theme(contrast: true) {
+    @tokens {
+        surface.base: #000
+        text.primary: #fff
+    }
+}
+
+export template ServiceStatus {
+    col {
+        padding: 16px
+        gap: 8px
+        bg: $(surface.base)
+        text("Service status") { color: $(text.primary) }
+        text(status) { color: $(text.primary) }
+    }
+}

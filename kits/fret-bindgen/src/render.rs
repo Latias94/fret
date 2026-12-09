@@ -3,6 +3,7 @@ use std::fmt::Write;
 use fret_data::UiBlueprint;
 
 mod actions;
+mod view_model;
 
 use super::{
     ActionHandle, Name, Prepared, SymbolAnchor,
@@ -36,6 +37,12 @@ pub(super) fn code(
             "{DEAD_CODE}pub const ENGINE_SCHEMA_DIGEST: &str = {digest:?};\n"
         );
     }
+    let schema_hash = prepared.manifest.schema_hash;
+    let _ = writeln!(
+        body,
+        "\n{DEAD_CODE}pub const SCHEMA_HASH: SchemaHash = {schema_hash:#018x};"
+    );
+    body.push_str(SCHEMA_CONTRACT);
     let handles = &prepared.paths;
     let paths = &handles.paths;
     if paths.iter().any(|path| path.push_constants.is_some()) {
@@ -88,6 +95,7 @@ pub(super) fn code(
     }
     render_paths(&mut body, paths, &mut offsets);
     render_path_writer(&mut body, paths);
+    view_model::render(&mut body, paths);
     if !handles.locals.is_empty() {
         render_locals(&mut body, &handles.locals, &mut offsets);
     }
@@ -478,6 +486,26 @@ pub struct Bindings {
 
 #[allow(dead_code)]
 impl Bindings {
+    /// Verifies the linked host schema before interning any paths or actions.
+    pub fn bind(
+        module: &::fret_data::patch::CompiledModule,
+        store: &mut ::fret_data::DataStore,
+        namespace: &::fret_data::MountId,
+    ) -> ::core::result::Result<Self, SchemaMismatch> {
+        Self::verify_schema(module)?;
+        Ok(Self::intern(store, namespace))
+    }
+
+    pub fn verify_schema(module: &::fret_data::patch::CompiledModule) -> ::core::result::Result<(), SchemaMismatch> {
+        let actual = module.host_schema_hash();
+        if actual == SCHEMA_HASH {
+            Ok(())
+        } else {
+            Err(SchemaMismatch { expected: SCHEMA_HASH, actual })
+        }
+    }
+
+    /// Interns handles when the caller already verified the module's schema.
     pub fn intern(store: &mut ::fret_data::DataStore, namespace: &::fret_data::MountId) -> Self {
         Self {
             paths: Paths::intern(store, namespace),
@@ -507,6 +535,42 @@ impl Bindings {
             return Err(::fret_data::ActionWireError::UnknownAction);
         }
         Action::decode(name, payload.as_ref())?.into_envelope().map(::core::option::Option::Some)
+    }
+}
+"#;
+
+const SCHEMA_CONTRACT: &str = r#"
+/// Fingerprint of the linked extern and action contracts.
+#[allow(dead_code)]
+pub type SchemaHash = ::core::primitive::u64;
+
+#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
+pub struct SchemaMismatch {
+    pub expected: SchemaHash,
+    pub actual: SchemaHash,
+}
+
+impl ::core::fmt::Display for SchemaMismatch {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        ::core::write!(f, "Fret host schema mismatch: expected {:#018x}, linked {:#018x}", self.expected, self.actual)
+    }
+}
+
+impl ::core::error::Error for SchemaMismatch {}
+
+/// Borrows a visible half-open range of host rows. A columnar host can return a tuple of slices.
+#[allow(dead_code)]
+pub trait VirtualSliceOracle {
+    type Rows<'a> where Self: 'a;
+
+    fn visible_rows(&self, range: ::core::ops::Range<::core::primitive::usize>) -> ::core::option::Option<Self::Rows<'_>>;
+}
+
+impl<T> VirtualSliceOracle for [T] {
+    type Rows<'a> = &'a [T] where T: 'a;
+
+    fn visible_rows(&self, range: ::core::ops::Range<::core::primitive::usize>) -> ::core::option::Option<Self::Rows<'_>> {
+        self.get(range)
     }
 }
 "#;

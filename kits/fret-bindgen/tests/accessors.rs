@@ -9,6 +9,8 @@ use fret_data::{
     patch::{EnvironmentScope, MountOptions, patch_blueprint},
 };
 
+mod support;
+
 mod generated {
     include!("fixtures/accessors.rs");
 }
@@ -30,10 +32,7 @@ fn instance_and_vector_handles_are_generated_and_work_on_the_live_store() {
     for entry in [None, Some("Main")] {
         options.entry = entry.map(str::to_owned);
         let generated = generate(&blueprint, &options).unwrap();
-        assert_eq!(
-            generated.code,
-            include_str!("fixtures/accessors.rs").replace("\r\n", "\n")
-        );
+        support::assert_fixture("accessors.rs", &generated);
     }
 
     let mut tree = UiTree::new();

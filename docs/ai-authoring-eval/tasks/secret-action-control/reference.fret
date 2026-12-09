@@ -1,0 +1,12 @@
+@fret(1)
+
+extern readonly secret has_backup: Bool = "recovery.has_backup"
+action open_audit() = "recovery.open_audit"
+
+export template RecoveryAudit {
+    button("Open recovery audit") {
+        on click => {
+            if (has_backup) { emit open_audit() }
+        }
+    }
+}

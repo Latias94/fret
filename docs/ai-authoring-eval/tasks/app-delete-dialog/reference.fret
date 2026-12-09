@@ -1,0 +1,27 @@
+@fret(1)
+
+import { ConfirmDialog } from "@fret-ui/app/components/confirm_dialog.fret"
+import "@fret-ui/app/themes/dark.fret"
+
+extern readonly delete_open: Bool = "projects.delete_open"
+extern readonly delete_id: u64 = "projects.delete_id"
+action open_delete() = "projects.open_delete"
+action cancel_delete() = "projects.cancel_delete"
+action delete_project(u64) = "projects.delete"
+
+export template DeleteProjectDialog {
+    ConfirmDialog(
+        open: delete_open,
+        title: "Delete project?",
+        description: "The project and its saved settings will be removed.",
+        trigger_label: "Delete project",
+        confirm_label: "Delete project",
+        destructive: true,
+        request_open: true,
+        request_cancel: true,
+    ) {
+        on open => emit open_delete()
+        on cancel => emit cancel_delete()
+        on confirm => emit delete_project(delete_id)
+    }
+}

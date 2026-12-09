@@ -5,6 +5,7 @@ extern crate proc_macro;
 mod options;
 mod route;
 mod shape;
+mod view_model;
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
@@ -20,6 +21,15 @@ use shape::Shape;
 pub fn derive_ui_reflect(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as DeriveInput);
     expand(&input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Generates a typed host-to-store binder and authored extern declarations for a view model.
+#[proc_macro_derive(UiViewModel, attributes(view_model))]
+pub fn derive_ui_view_model(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as DeriveInput);
+    view_model::expand(&input)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }

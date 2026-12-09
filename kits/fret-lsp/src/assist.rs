@@ -15,6 +15,7 @@ use fret_tooling::{
 use tower_lsp_server::ls_types::CompletionItemKind as Item;
 
 use crate::{
+    actions::{Emission, Payload, Signature, field_key},
     index::Index,
     project::LinkedDocument,
     syntax::{
@@ -44,10 +45,23 @@ impl Candidate {
         }
     }
 
-    fn symbol(label: String, site: SymbolSite<'_>) -> Option<Self> {
+    fn symbol(
+        label: String,
+        site: SymbolSite<'_>,
+        index: &Index,
+        linked: Option<&LinkedDocument>,
+    ) -> Option<Self> {
         let node = site.syntax()?;
         let kind = completion_kind(CompletionKind::Symbol(site.symbol().kind));
-        Some(Self::new(label, kind, signature(&node)).with_metadata(&node))
+        let mut item = Self::new(label, kind, signature(&node)).with_metadata(&node);
+        if let Some(action) = Signature::read(site.index, &node) {
+            let docs = item.documentation.get_or_insert_with(String::new);
+            if !docs.is_empty() {
+                docs.push_str("\n\n");
+            }
+            docs.push_str(&action.wire_documentation(index, linked));
+        }
+        Some(item)
     }
 
     fn with_metadata(mut self, node: &SyntaxNode) -> Self {
@@ -116,7 +130,7 @@ impl Assist<'_> {
     fn choices(&self, byte: usize, kinds: impl Fn(SymbolKind) -> bool) -> Vec<Candidate> {
         self.symbols(byte, kinds)
             .into_iter()
-            .filter_map(|(label, site)| Candidate::symbol(label, site))
+            .filter_map(|(label, site)| Candidate::symbol(label, site, self.index, self.linked))
             .collect()
     }
 
@@ -303,7 +317,11 @@ impl Assist<'_> {
                 .map(|name| Candidate::new(name, Item::KEYWORD, "Directive"))
                 .into();
         }
-        self.choices(byte, |kind| kind != SymbolKind::SelectiveAlias)
+        self.symbols(byte, |kind| kind != SymbolKind::SelectiveAlias)
+            .into_iter()
+            .filter(|(label, _)| label.starts_with(prefix))
+            .filter_map(|(label, site)| Candidate::symbol(label, site, self.index, self.linked))
+            .collect()
     }
 
     pub(crate) fn completions(
@@ -322,8 +340,16 @@ impl Assist<'_> {
                 })
                 .into_iter()
                 .flat_map(|path| self.index.import_candidates(self.uri, bytes(path.range())))
-                .filter_map(|item| Candidate::symbol(item.spelling, item.declaration))
+                .filter_map(|item| {
+                    Candidate::symbol(item.spelling, item.declaration, self.index, self.linked)
+                })
                 .collect();
+            return Some((replace, choices));
+        }
+        if let Some(emit) = ctx(K::EmitOp)
+            && let Some(call) = Emission::read(emit)
+            && let Some(choices) = self.action_completions(emit, &call, byte, replace)
+        {
             return Some((replace, choices));
         }
         if ctx(K::TypeExpr).is_some() {
@@ -537,6 +563,73 @@ impl Assist<'_> {
         self.choices(byte, |kind| kind == SymbolKind::Token)
     }
 
+    fn action_completions(
+        &self,
+        emit: &SyntaxNode,
+        call: &Emission<'_>,
+        byte: usize,
+        replace: ByteSpan,
+    ) -> Option<Vec<Candidate>> {
+        let prefix = &self.document.source()[replace.start..byte];
+        if after_head(emit, byte, "emit") && !prefix.starts_with("self::") {
+            return Some(
+                self.symbols(byte, |kind| kind == SymbolKind::Action || kind.is_value())
+                    .into_iter()
+                    .filter(|(label, _)| label.starts_with(prefix))
+                    .filter_map(|(label, site)| {
+                        Candidate::symbol(label, site, self.index, self.linked)
+                    })
+                    .collect(),
+            );
+        }
+        let has_colon = call.argument_key_position(replace, byte)?;
+        let site = call.target_at(self.index, self.document)?;
+        let declaration = site.syntax()?;
+        let action = Signature::read(site.index, &declaration)?;
+        match &action.payload {
+            Payload::Absent => Some(Vec::new()),
+            Payload::Value(ty)
+                if "null".starts_with(prefix)
+                    && action.value_permits_null(self.index, self.linked, ty) =>
+            {
+                let mut candidates =
+                    self.choices(byte, |kind| kind.is_value() || kind == SymbolKind::Function);
+                let mut null = Candidate::new(
+                    "null",
+                    Item::VALUE,
+                    format!("Explicit null · {}", spelling(ty).0),
+                );
+                null.documentation = Some(action.wire_documentation(self.index, self.linked));
+                candidates.push(null);
+                Some(candidates)
+            }
+            Payload::Value(_) => None,
+            Payload::Fields(fields) => {
+                let supplied = call
+                    .supplied_keys()
+                    .filter(|key| bytes(key.range()) != replace)
+                    .collect::<Vec<_>>();
+                Some(
+                    fields
+                        .iter()
+                        .filter(|field| {
+                            field.name.starts_with(prefix)
+                                && !supplied.iter().any(|key| key.text() == field.name)
+                        })
+                        .map(|field| {
+                            let mut item =
+                                Candidate::new(&field.name, Item::FIELD, spelling(&field.ty).0);
+                            item.suffix = if has_colon { "" } else { ": " };
+                            item.documentation =
+                                Some(action.field_documentation(self.index, self.linked, field));
+                            item
+                        })
+                        .collect(),
+                )
+            }
+        }
+    }
+
     fn record_type(&self, record: &SyntaxNode, byte: usize) -> Option<Declaration<'_>> {
         let parent = record.parent()?;
         if let Some(ty) = child(parent, K::TypeExpr) {
@@ -573,6 +666,15 @@ impl Assist<'_> {
     pub(crate) fn hover(&self, byte: usize) -> Option<(ByteSpan, String)> {
         let node = context(self.document, byte);
         for site in ancestors(&node) {
+            if site.kind() == K::EmitOp
+                && let Some(call) = Emission::read(site)
+                && let span = spelling(&call.target).1
+                && hits(span, byte)
+                && let Some(target) = call.target_at(self.index, self.document)
+                && let Some(declaration) = target.syntax()
+            {
+                return Some((span, self.detail(target.index, &declaration)));
+            }
             if site.kind() == K::SurfaceKey
                 && let Some(parent) = site.parent()
             {
@@ -619,6 +721,25 @@ impl Assist<'_> {
                 {
                     return Some((span, self.detail(declaration.document, &field)));
                 }
+            }
+            if let Some(key) = field_key(site)
+                && let span = bytes(key.range())
+                && hits(span, byte)
+                && let Some(emit) = site.parent().filter(|node| node.kind() == K::EmitOp)
+                && let Some(call) = Emission::read(emit)
+                && let Some(target) = call.target_at(self.index, self.document)
+                && let Some(declaration) = target.syntax()
+                && let Some(action) = Signature::read(target.index, &declaration)
+                && let Payload::Fields(fields) = &action.payload
+                && let Some(field) = fields.iter().find(|field| field.name == key.text())
+            {
+                let detail = format!(
+                    "`{}: {}`\n\n{}",
+                    field.name,
+                    spelling(&field.ty).0,
+                    action.wire_documentation(self.index, self.linked),
+                );
+                return Some((span, detail));
             }
             if site.kind() == K::Name
                 && let Some(owner) = site.parent().filter(|node| node.kind() == K::Node)
@@ -724,6 +845,13 @@ impl Assist<'_> {
             && let Some(ty) = type_label(graph, id)
         {
             let _ = write!(detail, "\nResolved type: {ty}");
+        }
+        if let Some(action) = Signature::read(document, node) {
+            let _ = write!(
+                detail,
+                "\n\n{}",
+                action.wire_documentation(self.index, self.linked)
+            );
         }
         if let Some(deprecation) = deprecation(node) {
             let _ = write!(detail, "\n\n{}", deprecation.markdown());

@@ -1,0 +1,16 @@
+@fret(1)
+
+extern readonly secret code: String = "recovery.code"
+state has_code: Bool = false
+
+export template RecoveryStatus {
+    col {
+        text(has_code ? "Code present" : "No code")
+        button("Check recovery code") {
+            on click => {
+                let present = len(code) > 0
+                set has_code = present
+            }
+        }
+    }
+}

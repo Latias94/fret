@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
-description = "Derive Fret reflection schemas and field accessors for host models."
+description = "Derive typed Fret view model bindings and host reflection schemas."
 
 [lints]
 workspace = true
