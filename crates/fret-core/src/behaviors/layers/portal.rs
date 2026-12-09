@@ -345,6 +345,7 @@ impl UiTree {
                 .layer(root)
                 .is_some_and(|layer| layer.anchor.is_some());
             portal.is_live(self)
+                && self.omega_anchor_is_live(root)
                 && portal.host.admits(self, root)
                 && self.stored_layer_opener(root).is_none_or(|opener| {
                     opener.is_live_in(self)
@@ -370,6 +371,9 @@ impl UiTree {
     }
 
     pub(crate) fn portal_space(&self, root: NodeId) -> Option<(TransformSpace, Option<ClipBox>)> {
+        if self.has_anchored_omega_portal(root) && self.layer_placement(root).is_none() {
+            return None;
+        }
         let Some(host) = self.layers.portals.get(&root).map(|portal| portal.host) else {
             self.world_overlay_surface(root)?;
             return Some((TransformSpace::IDENTITY, None));

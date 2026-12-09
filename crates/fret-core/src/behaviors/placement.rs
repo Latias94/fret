@@ -370,6 +370,9 @@ impl UiTree {
 
     // Select the side using the initial size once, then constrain a single final solve.
     pub(crate) fn layer_fit(&self, root: NodeId) -> Option<LayerFit> {
+        if self.has_omega_portal(root) {
+            return None;
+        }
         let entry = self.layers.open_layer(root)?;
         let natural = entry.measured?;
         let point_rtl = self.layout.direction(root).is_rtl();
@@ -424,10 +427,22 @@ impl UiTree {
         let Some(entry) = self.layers.open_layer_mut(root) else {
             return false;
         };
-        let placed = fit.place([bounds.width, bounds.height]);
-        let previous = entry.placed.replace(placed);
         entry.constraints = Some(fit.constraints);
-        self.set_layer_projection(root, Some(placed.projection(bounds)));
+        let placed = fit.place([bounds.width, bounds.height]);
+        self.publish_overlay_placement(root, placed, placed.projection(bounds))
+    }
+
+    pub(crate) fn publish_overlay_placement(
+        &mut self,
+        root: NodeId,
+        placed: PlacedLayer,
+        projection: LayerProjection,
+    ) -> bool {
+        let Some(entry) = self.layers.open_layer_mut(root) else {
+            return false;
+        };
+        let previous = entry.placed.replace(placed);
+        self.set_layer_projection(root, Some(projection));
         if previous.map(|placed| (placed.side, placed.align)) != Some((placed.side, placed.align)) {
             for (key, value) in [
                 ("data-side", placed.side.name()),
@@ -440,6 +455,20 @@ impl UiTree {
             self.start_deferred_animation(root);
         }
         previous.map(|placed| placed.available_size) != Some(placed.available_size)
+    }
+
+    pub(crate) fn clear_overlay_placement(&mut self, root: NodeId) {
+        let previous = self
+            .layers
+            .open_layer_mut(root)
+            .and_then(|entry| entry.placed.take());
+        self.set_layer_projection(root, None);
+        if previous.is_some() {
+            self.publish_placement_metrics_change();
+            self.set_state_attr(root, AttrChannel::PLACEMENT, "data-side", None);
+            self.set_state_attr(root, AttrChannel::PLACEMENT, "data-align", None);
+            self.mark_dirty(root, DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y);
+        }
     }
 
     pub(crate) fn refresh_layer_placements(&mut self) {

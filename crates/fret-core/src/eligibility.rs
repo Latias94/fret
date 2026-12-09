@@ -128,7 +128,7 @@ impl UiTree {
             .authored_semantics(id)
             .map_or(Flags::empty(), |node| node.flags);
         let style = self.styles.flags.get(id);
-        if style.is_none_or(|style| style.display == Display::None || style.aria_hidden())
+        if style.is_none_or(|style| style.display() == Display::None || style.aria_hidden())
             || self.layers.is_closed(id)
         {
             presentation.insert(Flags::HIDDEN);
@@ -143,7 +143,7 @@ impl UiTree {
                 || self.is_exiting_snapshot(id)
                 || self.control_inert(id),
             focus_when_disabled: self.control_focus_when_disabled(id),
-            boxless: style.is_some_and(|style| style.display == Display::Contents),
+            boxless: style.is_some_and(|style| style.display() == Display::Contents),
             tooltip: self.layers.is_layer_root(id)
                 && self
                     .layers
