@@ -740,7 +740,7 @@ fn parse_placement(text: &str) -> Option<Placement> {
 #[cfg(test)]
 mod tests {
     use fret_core::{
-        AtlasRegion, NodeStyle, PseudoState, TextureResolution,
+        AtlasRegion, NodeStyle, TextureResolution,
         layout::{LayoutPass, ViewportMetrics},
         paint::{PaintCache, extract_draw_list},
         text::TextLayoutCache,
@@ -748,7 +748,10 @@ mod tests {
     use fret_render::{DrawCmd, DrawList, NineSliceInsets, Rect, TextureId, UvRect};
 
     use super::*;
-    use crate::{VirtualRowPool, asset::AssetUri, parse_blueprint, patch::mount_blueprint};
+    use crate::{
+        BlueprintEntry, BlueprintNode, PropExpr, UiBlueprint, VirtualRowPool,
+        asset::{AssetRef, AssetUri},
+    };
 
     const IDLE: &str = "asset://sprites/idle";
     const HOVER: &str = "asset://sprites/hover";
@@ -778,30 +781,24 @@ mod tests {
     };
 
     #[test]
-    fn changing_the_cascade_asset_withdraws_atlas_paint_on_the_same_page() {
-        let source = r#"@fret(1)
-style (sprite) { texture: "asset://sprites/idle" }
-style (sprite:hover) { texture: "asset://sprites/hover" }
-template Main { sprite { width: 32px; height: 24px } }"#;
+    fn changing_the_asset_withdraws_atlas_paint_on_the_same_page() {
         let mut tree = UiTree::new();
-        let mut store = DataStore::new();
-        for asset in [IDLE, HOVER] {
-            assert!(
-                store.set_texture_resolution(
-                    &AssetUri::new(asset).unwrap(),
-                    PAGE.resolution.unwrap()
-                )
-            );
-        }
-        let mut mounted = mount_blueprint(
-            &mut tree,
-            &mut store,
-            parse_blueprint(source).unwrap(),
-            "Main",
-            None,
-        )
-        .unwrap();
-        let id = tree.children(mounted.root())[0];
+        let style = NodeStyle::default().with(|style| {
+            style.width = Length::Px(32.0);
+            style.height = Length::Px(24.0);
+        });
+        let id = tree.spawn(
+            NodeKind::Sprite {
+                texture: TextureId(42),
+                uv: UvRect::FULL,
+                nine_slice: None,
+            },
+            style,
+        );
+        assert!(
+            tree.set_texture_asset_resource(id, Some(IDLE), PAGE)
+                .unwrap()
+        );
         let occupant = tree.occupant_id(id).unwrap();
         assert!(tree.set_atlas_region(id, Some(REGION)).unwrap());
         tree.layout(LayoutPass::new(ViewportMetrics::new([32.0, 24.0])));
@@ -828,8 +825,10 @@ template Main { sprite { width: 32px; height: 24px } }"#;
             REGION.nine_slice
         );
 
-        assert!(mounted.force_pseudo(&mut tree, &mut store, id, Some(PseudoState::HOVERED)));
-        assert_eq!(mounted.asset_uri(&store, id, "texture"), Some(HOVER));
+        assert!(
+            tree.set_texture_asset_resource(id, Some(HOVER), PAGE)
+                .unwrap()
+        );
         assert_eq!(tree.occupant_id(id), Some(occupant));
         assert_eq!(tree.texture_resource(id), Some(&PAGE));
         assert_eq!(tree.atlas_region(id), None);
@@ -846,13 +845,37 @@ template Main { sprite { width: 32px; height: 24px } }"#;
 
     #[test]
     fn a_recycled_sprite_needs_a_fresh_atlas_publication_for_the_same_asset() {
-        let module = parse_blueprint(
-            r#"@fret(1)
-template Row { sprite { texture: "asset://sprites/idle" } }"#,
-        )
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+        let node =
+            |tag: &str, name: Option<&str>, value, children: Vec<BlueprintNode>| BlueprintNode {
+                tag: tag.into(),
+                entries: [BlueprintEntry {
+                    name: name.map(Into::into),
+                    value,
+                    annotation: None,
+                    span: SourceSpan::default(),
+                }]
+                .into(),
+                has_block: true,
+                children,
+                exported: false,
+                span: SourceSpan::default(),
+            };
+        let sprite = node(
+            "sprite",
+            Some("texture"),
+            PropExpr::Asset(AssetRef::new(IDLE).unwrap()),
+            vec![],
+        );
+        let source = UiBlueprint {
+            declarations: vec![node(
+                "template",
+                None,
+                PropExpr::Literal("Row".into()),
+                vec![sprite],
+            )],
+            ..Default::default()
+        };
+        let module = source.compile(&[]).unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let uri = AssetUri::new(IDLE).unwrap();

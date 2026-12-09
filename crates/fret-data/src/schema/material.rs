@@ -1,6 +1,4 @@
 use super::UniformType;
-#[cfg(feature = "source")]
-use super::{UniformDescriptor, WireValue};
 use crate::UiValue;
 
 /// A validated reflected field, encoded in an internal property key after linking.
@@ -13,32 +11,6 @@ pub(crate) struct UniformField {
 
 impl UniformField {
     const PREFIX: &str = "@material-uniform:";
-
-    #[cfg(feature = "source")]
-    pub(crate) fn reflected(uniform: &UniformDescriptor) -> Self {
-        Self {
-            kind: uniform.kind,
-            color: uniform.semantic.is_some(),
-            offset: uniform.offset as usize,
-        }
-    }
-
-    #[cfg(feature = "source")]
-    pub(crate) fn type_name(self) -> &'static str {
-        match (self.kind, self.color) {
-            (UniformType::Float, _) => "Number",
-            (UniformType::Vec2, _) => "Vec2",
-            (UniformType::Vec3, _) => "Vec3",
-            (UniformType::Vec4, false) => "Vec4",
-            (UniformType::Vec4, true) => "Color",
-            (UniformType::U32, _) => "u32",
-        }
-    }
-
-    #[cfg(feature = "source")]
-    pub(crate) fn key(self) -> String {
-        format!("{}{}:{}", Self::PREFIX, self.type_name(), self.offset)
-    }
 
     pub(crate) fn from_key(key: &str) -> Option<Self> {
         let (kind, offset) = key.strip_prefix(Self::PREFIX)?.split_once(':')?;
@@ -68,50 +40,6 @@ impl UniformField {
             UniformType::Vec3 => 12,
             UniformType::Vec4 => 16,
         }
-    }
-
-    #[cfg(feature = "source")]
-    pub(crate) fn vector(self, components: &[f32]) -> Option<UiValue> {
-        match (self.kind, self.color, components) {
-            (UniformType::Vec2, _, &[x, y]) => Some(UiValue::Vec2([x, y])),
-            (UniformType::Vec3, _, &[x, y, z]) => Some(UiValue::Vec3([x, y, z])),
-            (UniformType::Vec4, false, &[x, y, z, w]) => Some(UiValue::Vec4([x, y, z, w])),
-            _ => None,
-        }
-    }
-
-    #[cfg(feature = "source")]
-    pub(crate) fn initial(self, default: Option<&WireValue>) -> Option<UiValue> {
-        let components = match default {
-            Some(WireValue::Number(value)) => {
-                return if self.kind == UniformType::U32 {
-                    Some(UiValue::U64(u32::try_from(value.signed()?).ok()?.into()))
-                } else {
-                    Some(UiValue::F64(value.get()))
-                };
-            }
-            Some(WireValue::Array(values)) => {
-                let mut components = [0.; 4];
-                for (component, value) in components.iter_mut().zip(values) {
-                    let WireValue::Number(value) = value else {
-                        return None;
-                    };
-                    *component = value.get() as f32;
-                }
-                components
-            }
-            None => [0.; 4],
-            _ => return None,
-        };
-        Some(match self.kind {
-            UniformType::Float => UiValue::F64(0.),
-            UniformType::U32 => UiValue::U64(0),
-            UniformType::Vec4 if self.color => {
-                let [r, g, b, a] = components;
-                UiValue::Color(fret_render::Color::from_linear(r, g, b, a))
-            }
-            _ => self.vector(&components[..self.size() / 4])?,
-        })
     }
 
     pub(crate) fn accepts(self, value: &UiValue) -> bool {

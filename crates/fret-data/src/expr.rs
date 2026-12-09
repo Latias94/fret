@@ -13,35 +13,22 @@ use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
 use std::{
     borrow::Cow,
-    cell::Cell,
     fmt::{self, Write},
     slice,
     sync::Arc,
 };
-use thiserror::Error;
 
 mod compiler;
-mod finite;
 mod ops;
 mod path;
-pub(crate) mod wire;
 
 pub(crate) use compiler::valid_calc_length;
-#[cfg(feature = "source")]
-pub(crate) use compiler::valid_track_bound;
 pub use compiler::{
     CasePayload, CatalogSignature, EnumCase, ExprOptions, ExprType, LocalizationProfile,
     MatchDomain, PatternCase, PatternSelection, PatternType, TypedPattern,
 };
-#[cfg(feature = "source")]
-pub(crate) use compiler::{
-    LinkContext, decode_string, leaf_literal, parse_body, query_path,
-    requires_concrete_intrinsic_args, validate_expression_fragment,
-};
 pub use compiler::{PatternBinding, ProductSelection};
 pub(crate) use compiler::{encode_grid_tracks, valid_track_text};
-#[cfg(feature = "source")]
-pub(crate) use ops::index_key_error;
 pub use path::{PathAccess, PathAccessError, VectorChannel, resolve_path_access};
 
 /// Layout calculation programs travel in an aggregate value without exposing
@@ -64,19 +51,8 @@ pub(crate) enum SelfMetric {
     AvailableHeight,
 }
 
+#[cfg(test)]
 impl SelfMetric {
-    pub(crate) fn parse(name: &str) -> Option<Self> {
-        match name {
-            "$self.width" => Some(Self::Width),
-            "$self.height" => Some(Self::Height),
-            "$self.content-width" => Some(Self::ContentWidth),
-            "$self.content-height" => Some(Self::ContentHeight),
-            "$self.available-width" | "--available-width" => Some(Self::AvailableWidth),
-            "$self.available-height" | "--available-height" => Some(Self::AvailableHeight),
-            _ => None,
-        }
-    }
-
     fn value(self, metrics: NodeMetrics) -> UiValue {
         let extent = match self {
             Self::AvailableWidth => metrics.available.map(|size| size[0]),
@@ -93,10 +69,12 @@ pub(crate) struct NodeMetrics {
     pub(crate) available: Option<[f32; 2]>,
 }
 
-fn format_operand(ty: ExprType, precision: bool) -> bool {
+fn format_operand(ty: ExprType) -> bool {
     !ty.nullable
-        && (matches!(ty.kind, ValueKind::I64 | ValueKind::U64 | ValueKind::F64)
-            || !precision && ty.kind == ValueKind::Str)
+        && matches!(
+            ty.kind,
+            ValueKind::I64 | ValueKind::U64 | ValueKind::F64 | ValueKind::Str
+        )
 }
 
 impl NodeMetrics {
@@ -186,7 +164,7 @@ data_records! {
         },
     }
     /// Buffers retained across evaluations by the data store.
-    [Default] pub struct EvalScratch { text: String, localized: String, stack: SmallVec<[UiValue; 8]>, payloads: SmallVec<[UiValue; 4]>, }
+    [Default] pub struct EvalScratch { text: String, localized: String, stack: SmallVec<[UiValue; 8]>, }
 }
 /// Localization metadata and the program that supplies its arguments and fallback.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -221,6 +199,40 @@ pub struct LocalizationCall<'a> {
     pub range: Option<(u32, u32)>,
 }
 
+pub(crate) enum FormatOperand<'a> {
+    Path(PathId),
+    Literal(&'a UiValue),
+}
+
+impl CompiledExpr {
+    /// Visits interpolation operands that can be formatted directly from value slots.
+    pub(crate) fn visit_simple_format(
+        &self,
+        mut visit: impl FnMut(FormatOperand<'_>),
+    ) -> Option<()> {
+        fn operand(op: &ExprOp) -> Option<FormatOperand<'_>> {
+            match op {
+                Path(path) => Some(FormatOperand::Path(*path)),
+                Literal(value) => Some(FormatOperand::Literal(value)),
+                Nested(expr) => match expr.as_ref() {
+                    Direct(path) => Some(FormatOperand::Path(*path)),
+                    StackOps(code) => match code.0.ops.as_slice() {
+                        [op] => operand(op),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        let Format(code) = self else { return None };
+        for op in &code.0.ops {
+            visit(operand(op)?);
+        }
+        Some(())
+    }
+}
+
 impl LocalizeArgs {
     fn split(&self) -> (&[ExprOp], Option<&ExprOp>) {
         let count = if self.record_args {
@@ -244,85 +256,6 @@ struct Program<A> {
     metrics: u8,
 }
 
-/// A lexical frame. Arguments are evaluated by the caller before the frame opens.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ExpressionScope {
-    keep: Arc<[bool]>,
-    bindings: Vec<(bool, CompiledExpr)>,
-    tail: CompiledExpr,
-    result: Option<ExprType>,
-    deps: SmallVec<[PathId; 4]>,
-    metrics: u8,
-    /// Pure calls share their body, so charge its expanded cost without traversing the DAG.
-    pure_cost: Option<usize>,
-}
-
-impl ExpressionScope {
-    fn new(
-        keep: Arc<[bool]>,
-        bindings: Vec<(bool, CompiledExpr)>,
-        tail: CompiledExpr,
-        result: Option<ExprType>,
-        pure: bool,
-    ) -> Self {
-        let mut scope = Self {
-            keep,
-            bindings,
-            tail,
-            result,
-            deps: SmallVec::new(),
-            metrics: 0,
-            pure_cost: None,
-        };
-        for expr in scope
-            .bindings
-            .iter()
-            .map(|(_, expr)| expr)
-            .chain([&scope.tail])
-        {
-            for path in expr.dependencies() {
-                if !scope.deps.contains(&path) {
-                    scope.deps.push(path);
-                }
-            }
-            scope.metrics |= expr.self_metrics();
-        }
-        if pure {
-            scope.pure_cost = Some(scope.expressions().fold(1usize, |cost, expr| {
-                cost.saturating_add(expr.op_count(&mut |_| 1))
-            }));
-        }
-        scope
-    }
-
-    fn expressions(&self) -> impl Iterator<Item = &CompiledExpr> {
-        self.bindings
-            .iter()
-            .map(|(_, expr)| expr)
-            .chain([&self.tail])
-    }
-
-    fn expressions_mut(&mut self) -> impl Iterator<Item = &mut CompiledExpr> {
-        self.bindings
-            .iter_mut()
-            .map(|(_, expr)| expr)
-            .chain([&mut self.tail])
-    }
-
-    fn substitute(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> Self {
-        Self::new(
-            Arc::clone(&self.keep),
-            self.bindings
-                .iter()
-                .map(|(keep, expr)| (*keep, expr.substitute(map)))
-                .collect(),
-            self.tail.substitute(map),
-            self.result,
-            false,
-        )
-    }
-}
-
 impl<A> Program<A> {
     accessors! {
         fn pack(ops: Ops, names: A, locale: bool) -> Self = {
@@ -332,10 +265,9 @@ impl<A> Program<A> {
                 deps.extend((!deps.contains(&path)).then_some(path));
             }
             let metrics = ops.iter().fold(0, |mask, op| mask | match op {
+                #[cfg(test)]
                 Metric(metric) => 1 << (*metric as u8),
                 Nested(expr) => expr.self_metrics(),
-                Match(table) => table.program.metrics,
-                Scope(scope, _) => scope.metrics,
                 _ => 0,
             });
             Self { ops, deps, names, metrics }
@@ -344,43 +276,8 @@ impl<A> Program<A> {
             Ops::from_iter(self.ops.iter().map(|op| match op {
                 Path(path) => map(*path).into_operand(),
                 Nested(expr) => expr.substitute(map).into_operand(),
-                Match(table) => Match(Arc::new(table.substitute(map))),
-                Scope(scope, limits) if !scope.deps.is_empty() => Scope(Arc::new(scope.substitute(map)), *limits),
                 op => op.clone(),
             }));
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("expression at byte {offset}: {message}")]
-/// An error while compiling an expression fragment.
-pub struct ExprError {
-    /// Byte offset within the fragment.
-    pub offset: usize,
-    /// Description of the invalid expression.
-    pub message: &'static str,
-}
-
-type Parsed<T> = Result<T, ExprError>;
-type Syntax<T> = Result<T, &'static str>;
-
-#[cfg(not(feature = "source"))]
-const SOURCE_REQUIRED: ExprError = ExprError {
-    offset: 0,
-    message: "Fret source compilation requires the `source` feature",
-};
-
-#[cfg(not(feature = "source"))]
-pub(crate) fn validate_expression_fragment(_: &str, _: crate::ParseLimits) -> Parsed<()> {
-    Err(SOURCE_REQUIRED)
-}
-
-#[cfg(not(feature = "source"))]
-impl CompiledExpr {
-    pub(crate) fn compile_expr_with_access(
-        _: &str,
-        _: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
-    ) -> Parsed<Self> {
-        Err(SOURCE_REQUIRED)
     }
 }
 
@@ -407,7 +304,9 @@ impl CompiledExpr {
         };
         fn into_operand(self) -> ExprOp = match self {
             Direct(path) => Path(path),
-            StackOps(mut code) if matches!(code.0.ops.as_slice(), [Literal(_) | Path(_) | Metric(_) | MatchPayload(..) | NodeRef(..) | ScopedNodeRef(_)]) => code.0.ops.remove(0),
+            #[cfg(test)]
+            StackOps(mut code) if matches!(code.0.ops.as_slice(), [Metric(_)]) => code.0.ops.remove(0),
+            StackOps(mut code) if matches!(code.0.ops.as_slice(), [Literal(_) | Path(_) | NodeRef(..) | ScopedNodeRef(_)]) => code.0.ops.remove(0),
             _ => Nested(Arc::new(self)),
         };
         pub(crate) fn length_or(primary: &Arc<Self>, fallback: Option<Arc<Self>>, seed: &UiValue, clear: bool) -> Arc<Self> =
@@ -422,15 +321,6 @@ impl CompiledExpr {
                 _ => StackOps(ExprCode(Program::pack(ops, (), false))),
             }
         };
-        /// Compiles a source expression with a whole-path resolver.
-        /// Use [`Self::compile_expr_with_access`] to resolve declared vector channels.
-        #[cfg(feature = "source")]
-        pub fn compile_expr(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> =
-            Self::compile_expr_with_access(source, |path| PathAccess::resolve(path, |_| None).map(|access| access.map_base(&mut resolve)));
-        /// Compiles a format string or interpolation fragment using a whole-path resolver.
-        #[cfg(feature = "source")]
-        pub fn compile_template(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> =
-            Self::compile_template_with_access(source, |path| PathAccess::resolve(path, |_| None).map(|access| access.map_base(&mut resolve)));
         /// Lists each static path once, including the locale revision for translations.
         pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ = self.paths().iter().copied();
         pub(crate) fn self_metrics(&self) -> u8 = match self {
@@ -457,26 +347,6 @@ impl CompiledExpr {
             self.into_operand(),
             IntrinsicCall(compiler::Intrinsic::GridTracks),
         ])
-    }
-
-    #[cfg(feature = "source")]
-    pub(crate) fn check_expanded_budget(&self, limit: usize) -> bool {
-        self.op_count(&mut |_| 1) <= limit
-    }
-
-    pub(crate) fn uses_structured_rich_text(&self) -> bool {
-        let ops = match self {
-            Direct(_) => return false,
-            StackOps(code) | Format(code) => &code.0.ops,
-            Localize { args, .. } => &args.program.ops,
-        };
-        ops.iter().any(|op| match op {
-            RichSpans => true,
-            Nested(expr) => expr.uses_structured_rich_text(),
-            Scope(scope, _) => scope.expressions().any(Self::uses_structured_rich_text),
-            Match(table) => table.branches().any(Self::uses_structured_rich_text),
-            _ => false,
-        })
     }
 
     /// Evaluates the expression and reports failed checked numeric conversions.
@@ -560,18 +430,6 @@ impl CompiledExpr {
                         ]));
                     }
                     Nested(expr) => Arc::make_mut(expr).scope_node_refs(epoch),
-                    Match(table) => {
-                        for op in &mut Arc::make_mut(table).program.ops {
-                            if let Nested(expr) = op {
-                                Arc::make_mut(expr).scope_node_refs(epoch);
-                            }
-                        }
-                    }
-                    Scope(scope, _) if !scope.deps.is_empty() => {
-                        for expr in Arc::make_mut(scope).expressions_mut() {
-                            expr.scope_node_refs(epoch);
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -626,12 +484,6 @@ impl CompiledExpr {
                     },
                 }),
                 Nested(expr) => expr.collect_path_accesses(accesses),
-                Match(table) => table
-                    .branches()
-                    .for_each(|expr| expr.collect_path_accesses(accesses)),
-                Scope(scope, _) if !scope.deps.is_empty() => scope
-                    .expressions()
-                    .for_each(|expr| expr.collect_path_accesses(accesses)),
                 _ => {}
             }
         }
@@ -663,15 +515,8 @@ impl CompiledExpr {
             }
         };
         for op in ops {
-            match op {
-                Nested(expr) => expr.walk_localizations(visit),
-                Match(table) => table
-                    .branches()
-                    .for_each(|expr| expr.walk_localizations(visit)),
-                Scope(scope, _) if scope.deps.contains(&PathId::LOCALE_REV) => scope
-                    .expressions()
-                    .for_each(|expr| expr.walk_localizations(visit)),
-                _ => {}
+            if let Nested(expr) = op {
+                expr.walk_localizations(visit);
             }
         }
     }
@@ -679,10 +524,6 @@ impl CompiledExpr {
     /// Lists string literals and whole paths that can supply the expression result.
     /// Branch conditions and operands consumed by other operations are discarded.
     pub(crate) fn action_results(&self) -> ActionResults<'_> {
-        self.action_results_in(&mut Vec::new())
-    }
-
-    fn action_results_in<'a>(&'a self, locals: &mut Vec<ActionResults<'a>>) -> ActionResults<'a> {
         let ops = match self {
             Direct(path) => return smallvec![ActionResult::Path(*path)],
             StackOps(code) => &code.0.ops,
@@ -696,54 +537,11 @@ impl CompiledExpr {
             }
             let result = match op {
                 Path(path) => smallvec![ActionResult::Path(*path)],
+                #[cfg(test)]
                 Metric(_) => SmallVec::new(),
-                MatchPayload(depth, _) => {
-                    locals.iter().rev().nth(*depth).cloned().unwrap_or_default()
-                }
-                Try(_) => continue,
                 Literal(Str(name)) | NodeRef(_, name) => smallvec![ActionResult::Name(name)],
                 Literal(_) | ScopedNodeRef(_) => SmallVec::new(),
-                Nested(expr) => expr.action_results_in(locals),
-                Match(table) => {
-                    let start = stack.len().saturating_sub(table.arity);
-                    let inputs = stack.drain(start..).collect::<SmallVec<[_; 8]>>();
-                    let base = locals.len();
-                    let mut results = ActionResults::new();
-                    for (pattern, branch) in table.program.names.iter().zip(table.branches()) {
-                        for slot in 0..pattern.bindings().len() {
-                            locals.push(
-                                pattern
-                                    .direct_captures(slot)
-                                    .filter_map(|column| inputs.get(column))
-                                    .flatten()
-                                    .copied()
-                                    .collect(),
-                            );
-                        }
-                        results.extend(branch.action_results_in(locals));
-                        locals.truncate(base);
-                    }
-                    results
-                }
-                Scope(scope, _) => {
-                    let start = stack.len().saturating_sub(scope.keep.len());
-                    let base = locals.len();
-                    locals.extend(
-                        stack
-                            .drain(start..)
-                            .zip(scope.keep.iter())
-                            .filter_map(|(result, keep)| keep.then_some(result)),
-                    );
-                    for (keep, expr) in &scope.bindings {
-                        if *keep {
-                            let result = expr.action_results_in(locals);
-                            locals.push(result);
-                        }
-                    }
-                    let result = scope.tail.action_results_in(locals);
-                    locals.truncate(base);
-                    result
-                }
+                Nested(expr) => expr.action_results(),
                 JumpIfFalse(_) => {
                     stack.pop();
                     continue;
@@ -797,38 +595,19 @@ impl CompiledExpr {
         declared_type: &mut impl FnMut(PathId) -> Option<ExprType>,
         strict: bool,
     ) -> Option<ExprType> {
-        self.infer_type_in(declared_type, strict, &[])
-    }
-
-    pub(super) fn infer_type_in(
-        &self,
-        declared_type: &mut impl FnMut(PathId) -> Option<ExprType>,
-        strict: bool,
-        locals: &[Option<ExprType>],
-    ) -> Option<ExprType> {
-        let local = |depth: usize| locals.iter().rev().nth(depth).copied().flatten();
         let ops = match self {
             Direct(path) => return declared_type(*path),
             Format(code) => {
                 if strict {
-                    let mut segments = code.0.ops.iter();
-                    while let Some(op) = segments.next() {
-                        let (op, precision) = match op {
-                            FormatPrecision(precision) if *precision <= 18 => {
-                                (segments.next()?, true)
-                            }
-                            FormatPrecision(_) => return None,
-                            op => (op, false),
-                        };
+                    for op in &code.0.ops {
                         let operand = match op {
                             Path(path) => declared_type(*path),
                             Literal(value) => Some(ExprType::from_value(value)),
                             NodeRef(..) => Some(ExprType::from_kind(ValueKind::Str)),
-                            MatchPayload(depth, ty) => local(*depth).or(*ty),
-                            Nested(expr) => expr.infer_type_in(declared_type, true, locals),
+                            Nested(expr) => expr.infer_type(declared_type, true),
                             _ => None,
                         }?;
-                        if !format_operand(operand, precision) {
+                        if !format_operand(operand) {
                             return None;
                         }
                     }
@@ -855,8 +634,7 @@ impl CompiledExpr {
             }
             let kind = match op {
                 Path(path) => declared_type(*path),
-                MatchPayload(depth, ty) => local(*depth).or(*ty),
-                Try(_) => continue,
+                #[cfg(test)]
                 Metric(metric) => Some(ExprType::new(
                     ValueKind::F64,
                     matches!(
@@ -867,32 +645,7 @@ impl CompiledExpr {
                 Literal(value) => Some(ExprType::from_value(value)),
                 NodeRef(..) => Some(ExprType::from_kind(ValueKind::Str)),
                 ScopedNodeRef(_) => Some(ExprType::from_kind(ValueKind::List)),
-                Nested(expr) => expr.infer_type_in(declared_type, strict, locals),
-                Match(table) => {
-                    let start = stack.len().checked_sub(table.arity)?;
-                    let ty = table.result_type(declared_type, strict, &stack[start..], locals);
-                    stack.truncate(start);
-                    ty
-                }
-                Scope(scope, _) => {
-                    let start = stack.len().checked_sub(scope.keep.len())?;
-                    let mut inner = SmallVec::<[Option<ExprType>; 8]>::from_slice(locals);
-                    inner.extend(
-                        stack
-                            .drain(start..)
-                            .zip(scope.keep.iter())
-                            .filter_map(|(ty, keep)| keep.then_some(ty)),
-                    );
-                    scope.result.or_else(|| {
-                        for (keep, value) in &scope.bindings {
-                            let ty = value.infer_type_in(declared_type, strict, &inner);
-                            if *keep {
-                                inner.push(ty);
-                            }
-                        }
-                        scope.tail.infer_type_in(declared_type, strict, &inner)
-                    })
-                }
+                Nested(expr) => expr.infer_type(declared_type, strict),
                 JumpIfFalse(_) => {
                     stack.pop()?;
                     continue;
@@ -919,25 +672,12 @@ impl CompiledExpr {
                     let operands = &stack[start..];
                     let kinds: SmallVec<[_; 8]> =
                         operands.iter().map(|ty| ty.map(|ty| ty.kind)).collect();
-                    let kind = if strict
-                        && matches!(
-                            op,
-                            IntrinsicCall(compiler::Intrinsic::FilterContains { .. })
-                        ) {
-                        operands[0].map(|input| match input.kind {
-                            ValueKind::Null => input,
-                            _ => ExprType::new(ValueKind::List, input.nullable),
-                        })
-                    } else {
-                        op.result_kind(&kinds).map(|kind| {
-                            let nullable = matches!(op, Channel(_) | Coerce(_))
-                                && operands[0]
-                                    .is_some_and(|ty| ty.nullable || ty.kind == ValueKind::Null);
-                            #[cfg(feature = "source")]
-                            let nullable = nullable || matches!(op, Index);
-                            ExprType::new(kind, strict && nullable)
-                        })
-                    };
+                    let kind = op.result_kind(&kinds).map(|kind| {
+                        let nullable = matches!(op, Channel(_) | Coerce(_))
+                            && operands[0]
+                                .is_some_and(|ty| ty.nullable || ty.kind == ValueKind::Null);
+                        ExprType::new(kind, strict && nullable)
+                    });
                     stack.truncate(start);
                     kind
                 }
@@ -1085,18 +825,6 @@ impl CompiledExpr {
                 Nested(expr) if expr.paths().contains(&PathId::LOCALE_REV) => {
                     Arc::make_mut(expr).set_fallback(fallback);
                 }
-                Match(table) if table.program.deps.contains(&PathId::LOCALE_REV) => {
-                    for op in &mut Arc::make_mut(table).program.ops {
-                        if let Nested(expr) = op {
-                            Arc::make_mut(expr).set_fallback(fallback);
-                        }
-                    }
-                }
-                Scope(scope, _) if scope.deps.contains(&PathId::LOCALE_REV) => {
-                    for expr in Arc::make_mut(scope).expressions_mut() {
-                        expr.set_fallback(fallback);
-                    }
-                }
                 _ => {}
             }
         }
@@ -1112,16 +840,6 @@ impl CompiledExpr {
             sum.saturating_add(match op {
                 Path(path) => path_cost(*path),
                 Nested(expr) => 1usize.saturating_add(expr.op_count(path_cost)),
-                Match(table) => table
-                    .branches()
-                    .fold(table.comparison_count().saturating_add(1), |cost, expr| {
-                        cost.saturating_add(expr.op_count(path_cost))
-                    }),
-                Scope(scope, _) => scope.pure_cost.unwrap_or_else(|| {
-                    scope.expressions().fold(1usize, |cost, expr| {
-                        cost.saturating_add(expr.op_count(path_cost))
-                    })
-                }),
                 _ => 1,
             })
         })
@@ -1185,9 +903,9 @@ impl CompiledExpr {
             scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, EvalError> =
             self.evaluate_with_metrics(values, localizer, scratch, previous, (max_bytes, NodeMetrics::default()));
         pub(crate) fn evaluate_with_metrics(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
-            scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, EvalError> = {
-            let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, metrics, scan: Cell::default(), scan_limit: Cell::new(ScanCost::UNLIMITED) }, None);
-            if value.is_err() { scratch.text.clear(); scratch.stack.clear(); scratch.payloads.clear(); }
+            scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, _metrics): (usize, NodeMetrics)) -> Result<UiValue, EvalError> = {
+            let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, #[cfg(test)] metrics: _metrics }, None);
+            if value.is_err() { scratch.text.clear(); scratch.stack.clear(); }
             let value = value?;
             if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(EvalError::StringLimit); }
             Ok(value)
@@ -1196,10 +914,7 @@ impl CompiledExpr {
 }
 
 fn is_equality(op: &ExprOp) -> bool {
-    matches!(
-        op,
-        Eq | Ne | IntrinsicCall(compiler::Intrinsic::Checked(Eq | Ne))
-    )
+    matches!(op, Eq | Ne)
 }
 
 fn selects(ops: &[ExprOp], path: PathId) -> bool {
@@ -1221,43 +936,8 @@ struct EvalInputs<'a> {
     localizer: Option<&'a dyn Localizer>,
     previous: Option<&'a UiValue>,
     max_bytes: usize,
+    #[cfg(test)]
     metrics: NodeMetrics,
-    scan: Cell<ScanCost>,
-    scan_limit: Cell<ScanCost>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ScanCost {
-    items: usize,
-    bytes: usize,
-}
-
-impl ScanCost {
-    const UNLIMITED: Self = Self {
-        items: usize::MAX,
-        bytes: usize::MAX,
-    };
-
-    fn tightened(self, limits: Self) -> Self {
-        Self {
-            items: self.items.min(limits.items),
-            bytes: self.bytes.min(limits.bytes),
-        }
-    }
-
-    fn charge(&self, items: usize, bytes: usize, limits: Self) -> Result<Self, EvalError> {
-        let items = self
-            .items
-            .checked_add(items)
-            .filter(|&count| count <= limits.items)
-            .ok_or(EvalError::ListScanLimit)?;
-        let bytes = self
-            .bytes
-            .checked_add(bytes)
-            .filter(|&count| count <= limits.bytes)
-            .ok_or(EvalError::StringLimit)?;
-        Ok(Self { items, bytes })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -1320,41 +1000,16 @@ struct BoundedText<'a> {
     end: usize,
 }
 
-fn write_format_segment(
-    out: &mut impl Write,
-    value: &UiValue,
-    precision: Option<usize>,
-) -> Result<(), EvalError> {
-    match (value, precision) {
-        (I64(value), Some(precision)) if precision != 0 => {
-            write!(out, "{value}.{:0>precision$}", "")
-        }
-        (I64(value), _) => write!(out, "{value}"),
-        (U64(value), Some(precision)) if precision != 0 => {
-            write!(out, "{value}.{:0>precision$}", "")
-        }
-        (U64(value), _) => write!(out, "{value}"),
-        (F64(value), Some(precision)) if value.is_finite() => {
-            write!(out, "{value:.precision$}")
-        }
-        (F64(value), None) if value.is_finite() => write!(out, "{value}"),
-        (Str(value), None) => out.write_str(value),
+pub(crate) fn write_format_segment(out: &mut impl Write, value: &UiValue) -> Result<(), EvalError> {
+    match value {
+        I64(value) => write!(out, "{value}"),
+        U64(value) => write!(out, "{value}"),
+        F64(value) if value.is_finite() => write!(out, "{value}"),
+        Str(value) => out.write_str(value),
         _ => return Err(EvalError::InvalidOperand),
     }?;
     Ok(())
 }
-
-pub(crate) fn format_segment(value: &UiValue, precision: Option<usize>) -> Option<String> {
-    let mut result = String::new();
-    write_format_segment(&mut result, value, precision).ok()?;
-    Some(result)
-}
-
-pub(crate) fn values_equal(left: &UiValue, right: &UiValue) -> bool {
-    Eq.evaluate(&[left.clone(), right.clone()]) == Bool(true)
-}
-
-pub(crate) use ops::numeric_order;
 
 impl Write for BoundedText<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
@@ -1510,12 +1165,12 @@ impl EvalScratch {
     ) -> Result<Cow<'source, UiValue>, EvalError> {
         Ok(match op {
             Path(path) => Cow::Borrowed(inputs.values.read(*path)?),
+            #[cfg(test)]
             Metric(metric) => Cow::Owned(metric.value(inputs.metrics)),
             Literal(value) => Cow::Borrowed(value),
             NodeRef(_, handle) => Cow::Owned(Str(Arc::clone(handle))),
             ScopedNodeRef(target) => Cow::Owned(scoped_node_ref(target, inputs.max_bytes)?),
             Nested(expr) => Cow::Owned(self.eval(expr, inputs, append_end)?),
-            MatchPayload(depth, _) => Cow::Owned(self.payload(*depth)?),
             _ => return Err(EvalError::StringLimit),
         })
     }
@@ -1526,18 +1181,9 @@ impl EvalScratch {
         inputs: &EvalInputs<'_>,
         end: usize,
     ) -> Result<(), EvalError> {
-        let mut segments = ops.iter();
-        while let Some(segment) = segments.next() {
-            let (op, precision) = match segment {
-                FormatPrecision(precision) => (
-                    segments.next().ok_or(fmt::Error)?,
-                    Some(usize::from(*precision)),
-                ),
-                op => (op, None),
-            };
+        for op in ops {
             // Nested text programs append directly to this buffer and return a null sentinel.
-            if precision.is_none()
-                && let Nested(expr) = op
+            if let Nested(expr) = op
                 && matches!(expr.as_ref(), Format(_) | Localize { .. })
             {
                 self.eval(expr, inputs, Some(end))?;
@@ -1548,51 +1194,9 @@ impl EvalScratch {
                 text: &mut self.text,
                 end,
             };
-            write_format_segment(&mut out, &value, precision)?;
+            write_format_segment(&mut out, &value)?;
         }
         Ok(())
-    }
-
-    fn payload(&self, depth: usize) -> Result<UiValue, EvalError> {
-        self.payloads
-            .iter()
-            .rev()
-            .nth(depth)
-            .cloned()
-            .ok_or(EvalError::InvalidOperand)
-    }
-
-    fn scope(
-        &mut self,
-        scope: &ExpressionScope,
-        inputs: &EvalInputs<'_>,
-        limits: ScanCost,
-    ) -> Result<UiValue, EvalError> {
-        let base = self.payloads.len();
-        let start = self
-            .stack
-            .len()
-            .checked_sub(scope.keep.len())
-            .ok_or(EvalError::InvalidOperand)?;
-        for (value, keep) in self.stack.drain(start..).zip(scope.keep.iter()) {
-            if *keep {
-                self.payloads.push(value);
-            }
-        }
-        let before = inputs.scan_limit.get();
-        inputs.scan_limit.set(before.tightened(limits));
-        let result = (|| {
-            for (keep, expr) in &scope.bindings {
-                let value = self.eval(expr, inputs, None)?;
-                if *keep {
-                    self.payloads.push(value);
-                }
-            }
-            self.eval(&scope.tail, inputs, None)
-        })();
-        inputs.scan_limit.set(before);
-        self.payloads.truncate(base);
-        result
     }
 
     fn run(&mut self, ops: &[ExprOp], inputs: &EvalInputs<'_>) -> Result<(), EvalError> {
@@ -1620,119 +1224,22 @@ impl EvalScratch {
                     cursor = *target;
                     continue;
                 }
-                Try(target) => {
-                    let stack_base = self.stack.len();
-                    let text_base = self.text.len();
-                    let payload_base = self.payloads.len();
-                    let primary = ops.get(cursor).ok_or(EvalError::InvalidOperand)?;
-                    match self.operand(primary, inputs, None) {
-                        Ok(value) => {
-                            cursor += 1;
-                            value.into_owned()
-                        }
-                        Err(EvalError::Arithmetic(_)) => {
-                            self.stack.truncate(stack_base);
-                            self.text.truncate(text_base);
-                            self.payloads.truncate(payload_base);
-                            cursor = *target;
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                MatchPayload(depth, _) => self.payload(*depth)?,
                 Path(path) => inputs.values.read(*path)?.clone(),
+                #[cfg(test)]
                 Metric(metric) => metric.value(inputs.metrics),
                 Literal(value) => value.clone(),
                 NodeRef(_, handle) => Str(Arc::clone(handle)),
                 ScopedNodeRef(target) => scoped_node_ref(target, inputs.max_bytes)?,
                 Nested(expr) => self.eval(expr, inputs, None)?,
-                Match(table) => {
-                    let start = self
-                        .stack
-                        .len()
-                        .checked_sub(table.arity)
-                        .ok_or(EvalError::InvalidOperand)?;
-                    let base = self.payloads.len();
-                    let branch = {
-                        let (branch, selection) = table.select(&self.stack[start..])?;
-                        self.payloads.extend(selection.values.into_iter().cloned());
-                        branch
-                    };
-                    self.stack.truncate(start);
-                    let result = self.eval(branch, inputs, None);
-                    self.payloads.truncate(base);
-                    result?
-                }
-                Scope(scope, limits) => self.scope(scope, inputs, *limits)?,
-                ListSpread(items) => {
-                    let start = self.stack.len() - items.len();
-                    let mut result = Vec::new();
-                    for (value, spread) in self.stack.drain(start..).zip(items.iter()) {
-                        if *spread {
-                            if value_kind(&value) == ValueKind::Length {
-                                return Err(EvalError::InvalidOperand);
-                            }
-                            let values = value.as_list().ok_or(EvalError::InvalidOperand)?;
-                            if result.len().saturating_add(values.len())
-                                > compiler::MAX_COLLECTION_ITEMS
-                            {
-                                return Err(EvalError::InvalidOperand);
-                            }
-                            result.extend_from_slice(values);
-                        } else {
-                            if result.len() == compiler::MAX_COLLECTION_ITEMS {
-                                return Err(EvalError::InvalidOperand);
-                            }
-                            result.push(value);
-                        }
-                    }
-                    UiValue::List(result.into())
-                }
-                RecordSpread(fields) => {
-                    let start = self.stack.len() - fields.len();
-                    let mut result = std::collections::BTreeMap::new();
-                    for (value, name) in self.stack.drain(start..).zip(fields.iter()) {
-                        if let Some(name) = name {
-                            result.insert(name.clone(), value);
-                        } else {
-                            let fields = value.as_object().ok_or(EvalError::InvalidOperand)?;
-                            for (key, value) in fields {
-                                result.insert(key.clone(), value.clone());
-                                if result.len() > compiler::MAX_COLLECTION_ITEMS {
-                                    return Err(EvalError::InvalidOperand);
-                                }
-                            }
-                        }
-                        if result.len() > compiler::MAX_COLLECTION_ITEMS {
-                            return Err(EvalError::InvalidOperand);
-                        }
-                    }
-                    UiValue::Object(Arc::new(result))
-                }
-                RichSpans => {
-                    let value = self.stack.pop().ok_or(EvalError::InvalidOperand)?;
-                    let values = value.as_list().ok_or(EvalError::InvalidOperand)?;
-                    crate::patch::rich_text::structured(inputs.localizer, values, inputs.max_bytes)?
-                        .ok_or(EvalError::InvalidOperand)?
-                }
-                RequireBool => match self.stack.pop() {
-                    Some(value @ Bool(_)) => value,
-                    _ => return Err(EvalError::InvalidOperand),
-                },
                 IntrinsicCall(call) => {
                     let start = self.stack.len() - call.arity();
-                    let value = call.evaluate(
-                        &self.stack[start..],
-                        inputs.max_bytes,
-                        &inputs.scan,
-                        inputs.scan_limit.get(),
-                    )?;
+                    let value = call.evaluate(&self.stack[start..], inputs.max_bytes)?;
                     self.stack.truncate(start);
                     value
                 }
                 op => {
                     let start = self.stack.len() - op.arity();
+                    #[cfg(test)]
                     if op.inexact_unsigned_operand(&self.stack[start..]) {
                         return Err(EvalError::InexactUnsigned);
                     }
@@ -1748,10 +1255,46 @@ impl EvalScratch {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fret_core::layout::Length;
     use fret_render::Color;
+
+    pub(crate) fn sum(left: CompiledExpr, right: CompiledExpr) -> CompiledExpr {
+        CompiledExpr::stack(smallvec![left.into_operand(), right.into_operand(), Add])
+    }
+
+    pub(crate) fn product(left: CompiledExpr, right: CompiledExpr) -> CompiledExpr {
+        CompiledExpr::stack(smallvec![left.into_operand(), right.into_operand(), Mul])
+    }
+
+    pub(crate) fn equal(left: CompiledExpr, right: impl Into<UiValue>) -> CompiledExpr {
+        CompiledExpr::stack(smallvec![left.into_operand(), Literal(right.into()), Eq])
+    }
+
+    pub(crate) fn at_least(left: CompiledExpr, right: impl Into<UiValue>) -> CompiledExpr {
+        CompiledExpr::stack(smallvec![left.into_operand(), Literal(right.into()), Ge])
+    }
+
+    pub(crate) fn divide(left: impl Into<UiValue>, right: CompiledExpr) -> CompiledExpr {
+        CompiledExpr::stack(smallvec![
+            Literal(left.into()),
+            right.into_operand(),
+            IntrinsicCall(compiler::Intrinsic::Checked(&Div))
+        ])
+    }
+
+    pub(crate) fn metric(metric: SelfMetric) -> CompiledExpr {
+        CompiledExpr::stack(smallvec![Metric(metric)])
+    }
+
+    pub(crate) fn interpolate(values: impl IntoIterator<Item = CompiledExpr>) -> CompiledExpr {
+        Format(ExprCode(Program::pack(
+            values.into_iter().map(CompiledExpr::into_operand).collect(),
+            (),
+            false,
+        )))
+    }
 
     #[test]
     fn coerces_dynamic_color_and_length_and_keeps_null_for_reset() {
@@ -1782,9 +1325,13 @@ mod tests {
     #[test]
     fn retains_selector_after_result_coercion_unless_a_branch_reads_its_path() {
         let path = PathId(1);
-        let expr = CompiledExpr::compile_expr("1 == selected ? #ffffff : #000000", |_| path)
-            .unwrap()
-            .coerce(ValueKind::Color);
+        let condition = CompiledExpr::stack(smallvec![Literal(I64(1)), Path(path), Eq]);
+        let expr = CompiledExpr::select(
+            condition.clone(),
+            CompiledExpr::literal(UiValue::Color(Color::WHITE)),
+            CompiledExpr::literal(UiValue::Color(Color::BLACK)),
+        )
+        .coerce(ValueKind::Color);
         assert_eq!(expr.selector(), Some((path, ValueKey::I64(1))));
         let mut scratch = EvalScratch::default();
         assert_eq!(
@@ -1795,8 +1342,11 @@ mod tests {
             expr.evaluate(&[Null, I64(2)], None, &mut scratch, None),
             UiValue::Color(Color::BLACK)
         );
-        let expr =
-            CompiledExpr::compile_expr("selected == 1 ? 0 : selected + 1", |_| path).unwrap();
+        let expr = CompiledExpr::select(
+            condition,
+            CompiledExpr::literal(I64(0)),
+            sum(Direct(path), CompiledExpr::literal(I64(1))),
+        );
         assert!(expr.selector().is_none());
     }
 

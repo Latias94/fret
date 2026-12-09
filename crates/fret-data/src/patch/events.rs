@@ -89,32 +89,64 @@ impl EventRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        parse_blueprint,
-        patch::{CustomTagSpec, MountOptions},
+    use crate::patch::{
+        CustomTagSpec, MountOptions,
+        test_support::{BlueprintFixture, annotation, arg, node, prop, template},
     };
     use fret_core::{ChangeReason, ChangeSource, SeatId};
 
     #[test]
     fn authored_edits_keep_the_skin_record_and_share_the_intent_transaction() {
         let tag = CustomTagSpec::new("axis_edit", &[]).with_value_events(&[("change", "Sample")]);
-        let program = parse_blueprint(
-            r#"@fret(1)
-            struct Sample { channel: Int; value: Number; }
-            extern host_value: Number
-            action changed(Sample)
-            template Main {
-                axis_edit { key: "editor";
-                    on change(sample) => {
-                        emit write_intent(host_value, sample.value)
-                        emit changed(sample)
-                    }
-                }
-            }"#,
-        )
-        .unwrap()
-        .compile(&[tag])
-        .unwrap();
+        let fixture = BlueprintFixture::default();
+        let sample = node(
+            "@struct",
+            [arg("Sample")],
+            [
+                node("@member", [arg("channel"), prop("@type", "Int")], []),
+                node("@member", [arg("value"), prop("@type", "Number")], []),
+            ],
+        );
+        let emit = fixture.typed(
+            node(
+                "emit",
+                [
+                    annotation(arg("changed"), "@emit-bare"),
+                    fixture.read("arg", "sample"),
+                ],
+                [],
+            ),
+            "Sample",
+        );
+        let write = node(
+            "write-intent",
+            [
+                fixture.target("host_value"),
+                fixture.expression(None, fixture.path("sample").project("value")),
+            ],
+            [],
+        );
+        let handler = fixture.typed(
+            node(
+                "on",
+                [arg("change"), prop("@event-binder", "sample")],
+                [write, emit],
+            ),
+            "Sample",
+        );
+        let action = fixture.typed(node("action", [arg("changed")], []), "Sample");
+        let program = fixture
+            .finish([
+                sample,
+                node("extern", [arg("host_value"), arg("float")], []),
+                action,
+                template(
+                    "Main",
+                    [node("axis_edit", [prop("key", "editor")], [handler])],
+                ),
+            ])
+            .compile(&[tag])
+            .unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let path = store.path("host_value");

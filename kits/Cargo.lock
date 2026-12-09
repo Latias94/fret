@@ -529,6 +529,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-compiler"
+version = "0.2.0"
+dependencies = [
+ "fret-loader",
+ "fret-syntax",
+ "rustc-hash 2.1.4",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "fret-core"
 version = "0.2.0"
 dependencies = [
@@ -560,7 +571,9 @@ dependencies = [
 name = "fret-data"
 version = "0.2.0"
 dependencies = [
+ "fret-compiler",
  "fret-core",
+ "fret-loader",
  "fret-render",
  "fret-syntax",
  "rustc-hash 2.1.4",
@@ -707,6 +720,10 @@ dependencies = [
  "smol_str",
  "thiserror",
 ]
+
+[[package]]
+name = "fret-loader"
+version = "0.2.0"
 
 [[package]]
 name = "fret-lsp"

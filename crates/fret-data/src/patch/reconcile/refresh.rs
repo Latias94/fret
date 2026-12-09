@@ -7,42 +7,7 @@ impl MountedBlueprint {
         store: &mut DataStore,
         opened_popovers: &mut SmallVec<[NodeId; 1]>,
     ) -> bool {
-        let privacy_generation = store.privacy_generation();
-        let changes = store.mount_changes_mut(self.token);
-        let mut pending = std::mem::take(&mut changes.configuration);
-        if changes.fact_privacy_generation != privacy_generation {
-            changes.fact_privacy_generation = privacy_generation;
-            for (id, node) in &self.nodes {
-                if node
-                    .props
-                    .iter()
-                    .any(|property| property.0.starts_with("@fact:"))
-                {
-                    pending.insert(id, false);
-                }
-            }
-        }
-        let mut directions = FxHashMap::default();
-        if self.program.rtl_rules {
-            let root_rtl = tree.root_direction().is_rtl();
-            let locale_changed = std::mem::replace(&mut self.root_rtl, root_rtl) != root_rtl;
-            let rtl = style::inherited_rtl(tree, Some(self.root), root_rtl);
-            let layout_roots = locale_changed
-                .then(|| tree.layout_roots())
-                .into_iter()
-                .flatten();
-            directions = style::direction_changes(
-                tree,
-                &self.nodes,
-                self.root,
-                (self.rtl, rtl),
-                pending.keys().copied().chain(layout_roots),
-            );
-            self.rtl = rtl;
-            for &id in directions.keys() {
-                pending.entry(id).or_insert(false);
-            }
-        }
+        let mut pending = std::mem::take(&mut store.mount_changes_mut(self.token).configuration);
         let mut layer_changes = SmallVec::<[NodeId; 4]>::new();
         let mut focus_changes = SmallVec::<[NodeId; 4]>::new();
         let mut scope_changed = false;
@@ -85,99 +50,16 @@ impl MountedBlueprint {
             let Some(node) = self.nodes.get_mut(id) else {
                 continue;
             };
-            let mut state = node.style.clone();
-            state.rtl = directions.get(&id).copied().unwrap_or(state.rtl);
-            selector_state(
-                &self.program,
-                store,
-                &node.props,
-                (node.max_string_bytes, Some((tree.id(), id))),
-                &mut state,
-            );
-            if store
-                .mount_changes(self.token)
-                .is_some_and(|changes| changes.proposed_parts.contains_key(&id))
-            {
-                state.part.clone_from(&node.style.part);
-                state.attrs.retain(|(name, _)| name != "part");
-                state.attrs.extend(
-                    node.style
-                        .attrs
-                        .iter()
-                        .filter(|(name, _)| name == "part")
-                        .cloned(),
-                );
-            }
-            if node.style != state {
-                let rules = store.transaction(self.token, |store| {
-                    let mut expansion = Expansion::new(
-                        &self.program,
-                        store,
-                        &self.namespace,
-                        &self.themes,
-                        (self.tree, self.surface),
-                    );
-                    let mut rules = expansion.style_properties(
-                        &node.tag,
-                        node.span.file_id,
-                        &state,
-                        Some((tree, id)),
-                    )?;
-                    rules.keep_attached(&node.rules, &node.tag, &state, Some((tree, id)));
-                    expansion.finish_theme_tokens(&[])?;
-                    expansion
-                        .store
-                        .mount_sources_mut(self.token)
-                        .scoped_tokens
-                        .extend(expansion.scoped_tokens);
-                    Ok(rules)
-                });
-                if let Ok(rules) = rules {
-                    node.style = state;
-                    if node.rules != rules {
-                        node.rules = rules;
-                        let hidden = !tree.eligibility(id).is_painted();
-                        let direction = self
-                            .program
-                            .rtl_rules
-                            .then(|| style::direction_override(tree, id));
-                        let refresh = |tree: &mut UiTree| {
-                            refresh_node(
-                                tree,
-                                store,
-                                id,
-                                node,
-                                (self.token, &self.program),
-                                false,
-                                &mut [],
-                            );
-                        };
-                        if layout_feedback {
-                            tree.with_layout_feedback(refresh);
-                        } else {
-                            let mut refresh = refresh;
-                            refresh(tree);
-                        }
-                        revealed |= hidden && tree.eligibility(id).is_painted();
-                        revealed |= direction
-                            .is_some_and(|before| before != style::direction_override(tree, id));
-                    }
-                }
-            }
             if let Some(value) = parts.remove(&id) {
                 let changes = store.mount_changes_mut(self.token);
-                if node.style.part.as_deref() == value.as_str() {
-                    changes.publish_binding(id, "part", &value, layout_feedback);
-                    changes.part_changed(id);
-                } else {
-                    changes.proposed_parts.insert(id, value);
-                }
+                node.style.part = value.as_str().map(SmolStr::new);
+                changes.publish_binding(id, "part", &value, layout_feedback);
+                changes.part_changed(id);
             }
             let changes = store.mount_changes_mut(self.token);
-            let refresh_motion = changes.motion_dirty.remove(&id)
-                || node.effects.as_deref().is_some_and(|effects| {
-                    !effects.stagger_matches(changes.prop(id, "animation-delay"))
-                });
+            let refresh_motion = node.effects.as_deref().is_some_and(|effects| {
+                !effects.stagger_matches(changes.prop(id, "animation-delay"))
+            });
             if refresh_motion && !tree.is_exiting_subtree(id) {
                 let refresh = |tree: &mut UiTree| {
                     refresh_node(
@@ -280,12 +162,7 @@ impl MountedBlueprint {
         layer_changes.dedup();
         revealed |= self.portals.release_removed(tree, &self.exit_paint);
         for id in layer_changes {
-            let parent = tree.layout_parent(id);
             revealed |= self.refresh_layer(tree, store, surface, id, opened_popovers);
-            if self.program.rtl_rules && parent != tree.layout_parent(id) {
-                store.mount_changes_mut(self.token).queue_configuration(id);
-                revealed = true;
-            }
         }
         revealed |= self.portals.sync(
             tree,
@@ -382,24 +259,6 @@ impl MountedBlueprint {
                     None => tree.open_layer(surface, layer),
                 };
                 if opened.is_ok() {
-                    let node = &mut self.nodes[id];
-                    if !was_exiting
-                        && !tree.pseudo_state(id).contains(PseudoState::STARTING)
-                        && node.rules.watches(PseudoState::STARTING)
-                    {
-                        tree.mark_starting(id);
-                        if node.sync_selector_states(tree, id, tree.pseudo_state(id)) {
-                            refresh_node_with_effects(
-                                tree,
-                                store,
-                                id,
-                                node,
-                                (self.token, &self.program),
-                                (true, false, None),
-                                &mut [],
-                            );
-                        }
-                    }
                     if matches!(layer.kind, LayerKind::Popover | LayerKind::HoverCard) {
                         opened_popovers.push(id);
                     }
@@ -457,86 +316,5 @@ impl MountedBlueprint {
             links.track_relations(tree, id, fields, changes);
         }
         semantics::apply(tree, id, fields, changes, self.links.as_deref(), defaults)
-    }
-
-    pub(super) fn refresh_selectors(&mut self, tree: &mut UiTree, store: &mut DataStore) -> bool {
-        let mut revealed = false;
-        let changed: SmallVec<[_; 8]> = tree
-            .drain_pseudo_changes(|id| self.nodes.contains_key(*id))
-            .collect();
-        for (id, transitions) in changed {
-            if self.exit_paint.contains(&id) {
-                continue;
-            }
-            let was_hidden = !tree.eligibility(id).is_painted();
-            let direction = self
-                .program
-                .rtl_rules
-                .then(|| style::direction_override(tree, id));
-            for change in transitions {
-                if self.nodes[id].sync_selector_states(tree, id, change.state) {
-                    tree.with_cue_origin(change.origin, |tree| {
-                        refresh_node_with_effects(
-                            tree,
-                            store,
-                            id,
-                            &mut self.nodes[id],
-                            (self.token, &self.program),
-                            (false, false, Some(change.origin)),
-                            &mut [],
-                        );
-                        let changes = store.mount_changes_mut(self.token);
-                        if let Some(fields) = changes.semantics.remove(&id) {
-                            self.apply_semantics(tree, id, &fields, changes);
-                        }
-                    });
-                }
-            }
-            let node = &mut self.nodes[id];
-            if node.sync_selector_states(tree, id, tree.pseudo_state(id)) {
-                refresh_node(
-                    tree,
-                    store,
-                    id,
-                    node,
-                    (self.token, &self.program),
-                    false,
-                    &mut [],
-                );
-            }
-            tree.finish_exit_transition(id);
-            revealed |= was_hidden && tree.eligibility(id).is_painted();
-            revealed |=
-                direction.is_some_and(|before| before != style::direction_override(tree, id));
-        }
-        let attrs: SmallVec<[_; 8]> = tree
-            .drain_state_attr_changes(|id| self.nodes.contains_key(*id))
-            .collect();
-        for id in attrs {
-            let node = &mut self.nodes[id];
-            if !self.exit_paint.contains(&id)
-                && node.sync_selector_states(tree, id, tree.pseudo_state(id))
-            {
-                let was_hidden = !tree.eligibility(id).is_painted();
-                let direction = self
-                    .program
-                    .rtl_rules
-                    .then(|| style::direction_override(tree, id));
-                refresh_node(
-                    tree,
-                    store,
-                    id,
-                    node,
-                    (self.token, &self.program),
-                    false,
-                    &mut [],
-                );
-                revealed |= was_hidden && tree.eligibility(id).is_painted();
-                revealed |=
-                    direction.is_some_and(|before| before != style::direction_override(tree, id));
-            }
-        }
-        let (_, semantics_revealed) = self.refresh_semantics(tree, store);
-        revealed || semantics_revealed
     }
 }

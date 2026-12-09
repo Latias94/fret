@@ -1697,12 +1697,12 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         self.themes = prepared.themes;
     }
 
-    /// Applies selector changes produced by controller projections during Phase B.
+    /// Applies retained configuration changes produced by controllers during Phase B.
     #[doc(hidden)]
     pub fn flush_admitted_selectors(&mut self, tree: &mut UiTree, store: &mut DataStore) {
         for slot in &mut self.slots {
             if slot.current_key.is_some() {
-                slot.mount.flush_admitted_pool_selectors(tree, store);
+                slot.mount.flush_pool_projections(tree, store);
             }
         }
     }
@@ -1916,6 +1916,7 @@ fn set_visible(tree: &mut UiTree, root: NodeId, visible: bool) -> Result<(), Tre
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patch::test_support::{BlueprintFixture, annotation, node, prop, state, template};
     use fret_core::{FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage, NodeKind, NodeStyle};
     use std::sync::Mutex;
 
@@ -1936,16 +1937,15 @@ mod tests {
 
     #[test]
     fn invalid_window_cannot_grow_the_pool_or_claim_ownership() {
-        let program = crate::parse_blueprint(
-            r#"@fret(1)
-            template Row {
-                state name: String = "default"
-                text { value: name }
-            }"#,
-        )
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+        let fixture = BlueprintFixture::default();
+        let row = template(
+            "Row",
+            [
+                state("name", "string", "default"),
+                node("text", [fixture.read("value", "name")], []),
+            ],
+        );
+        let program = fixture.finish([row]).compile(&[]).unwrap();
         let mut pool = VirtualRowPool::new(program, "Row", 2, ["name"]);
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -1990,19 +1990,25 @@ mod tests {
     fn authoritative_refresh_keeps_the_occupant_and_other_locals() {
         use fret_core::InputEvent;
 
-        let program = crate::parse_blueprint(
-            r#"@fret(1)
-            template Row {
-                state title: String = ""
-                state count: Int = 0
-                state draft: String = ""
-                text { value: title }
-                text_input { value <=> draft using enter }
-            }"#,
-        )
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+        let fixture = BlueprintFixture::default();
+        let row = template(
+            "Row",
+            [
+                state("title", "string", ""),
+                state("count", "int", 0),
+                state("draft", "string", ""),
+                node("text", [fixture.read("value", "title")], []),
+                node(
+                    "text_input",
+                    [annotation(
+                        fixture.write("bind:value", "draft", fixture.path("draft")),
+                        "enter",
+                    )],
+                    [],
+                ),
+            ],
+        );
+        let program = fixture.finish([row]).compile(&[]).unwrap();
         let mut pool = VirtualRowPool::new(program, "Row", 1, ["title", "count"]);
         let mut store = DataStore::new();
         let mut tree = UiTree::new();
@@ -2078,12 +2084,15 @@ mod tests {
 
     #[test]
     fn guarded_operations_reject_a_removed_presenting_surface() {
-        let program = crate::parse_blueprint(
-            "@fret(1)\ntemplate Row { state title: String = \"\"; text { value: title } }",
-        )
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+        let fixture = BlueprintFixture::default();
+        let row = template(
+            "Row",
+            [
+                state("title", "string", ""),
+                node("text", [fixture.read("value", "title")], []),
+            ],
+        );
+        let program = fixture.finish([row]).compile(&[]).unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -2112,24 +2121,26 @@ mod tests {
     }
 
     #[test]
-    fn stylesheet_reload_updates_resident_slots_and_preserves_row_credentials() {
-        let source = |opacity| {
-            format!(
-                r#"@fret(1)
-                style (.caption) {{ opacity: {opacity} }}
-                template Row {{
-                    state title: String = ""
-                    text {{ class: "caption"; value: title }}
-                }}"#,
-            )
-        };
-        let compile = |source: &str| {
-            crate::parse_blueprint(source)
-                .unwrap()
+    fn presentation_reload_updates_resident_slots_and_preserves_row_credentials() {
+        let compile = |opacity: f64, extra_node: bool| {
+            let fixture = BlueprintFixture::default();
+            let mut children = vec![
+                state("title", "string", ""),
+                node(
+                    "text",
+                    [prop("opacity", opacity), fixture.read("value", "title")],
+                    [],
+                ),
+            ];
+            if extra_node {
+                children.insert(0, node("button", [], []));
+            }
+            fixture
+                .finish([template("Row", children)])
                 .compile(&[])
                 .unwrap()
         };
-        let mut pool = VirtualRowPool::new(compile(&source(0.5)), "Row", 2, ["title"]);
+        let mut pool = VirtualRowPool::new(compile(0.5, false), "Row", 2, ["title"]);
         let mut store = DataStore::new();
         let mut tree = UiTree::new();
         let container = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -2147,10 +2158,9 @@ mod tests {
         ];
         let labels = tokens.map(|token| tree.children(token.occupant().node)[0]);
 
-        pool.reload_module(&mut tree, &mut store, compile(&source(0.25)))
+        pool.reload_module(&mut tree, &mut store, compile(0.25, false))
             .unwrap();
-        let incompatible =
-            compile(&source(0.75).replace("state title:", "button {}; state title:"));
+        let incompatible = compile(0.75, true);
         assert!(matches!(
             pool.reload_module(&mut tree, &mut store, incompatible),
             Err(VirtualRowPoolError::IncompatibleTemplate)
@@ -2170,20 +2180,21 @@ mod tests {
     fn a_recycled_row_reinstalls_unchanged_focus_policies_for_the_new_occupant() {
         use fret_core::{ScopeKind, behaviors::NavTrap};
 
-        let program = crate::parse_blueprint(
-            r#"@fret(1)
-            template Row {
-                box {
-                    focus-scope: "trap"
-                    trap-pointer: true
-                    nav-trap: "vertical"
-                    button {}
-                }
-            }"#,
-        )
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+        let program = BlueprintFixture::default()
+            .finish([template(
+                "Row",
+                [node(
+                    "box",
+                    [
+                        prop("focus-scope", "trap"),
+                        prop("trap-pointer", true),
+                        prop("nav-trap", "vertical"),
+                    ],
+                    [node("button", [], [])],
+                )],
+            )])
+            .compile(&[])
+            .unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let container = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -2225,8 +2236,8 @@ mod tests {
 
     #[test]
     fn recycled_slot_rotates_its_occupant_and_semantic_identity_once() {
-        let program = crate::parse_blueprint("@fret(1)\ntemplate Row { text { value: \"row\"; } }")
-            .unwrap()
+        let program = BlueprintFixture::default()
+            .finish([template("Row", [node("text", [prop("value", "row")], [])])])
             .compile(&[])
             .unwrap();
         let mut tree = UiTree::new();

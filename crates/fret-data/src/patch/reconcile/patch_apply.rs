@@ -92,8 +92,18 @@ impl MountedBlueprint {
         presence: Option<&mut PresenceSettlement<'_>>,
     ) -> Checked<FlushStats> {
         let mut publication = store.begin_publication();
-        let prepared = self
-            .prepare_apply(
+        let prepared = (|| {
+            #[cfg(feature = "source")]
+            if self.omega.is_some() {
+                self.ensure_root(tree)?;
+                let mut prepared = PreparedApply::layout_only();
+                if let Some((program, _)) = replacement {
+                    self.reload_omega(tree, &mut publication, &program)?;
+                    prepared.replacement = Some(program);
+                }
+                return Ok(prepared);
+            }
+            let prepared = self.prepare_apply(
                 tree,
                 &mut publication,
                 replacement,
@@ -103,11 +113,10 @@ impl MountedBlueprint {
                     presence: presence.is_some(),
                     ..Default::default()
                 },
-            )
-            .and_then(|prepared| {
-                publication.validate_gpu_reservations()?;
-                Ok(prepared)
-            });
+            )?;
+            publication.validate_gpu_reservations()?;
+            Ok(prepared)
+        })();
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -136,6 +145,15 @@ impl MountedBlueprint {
         store: &mut DataStore,
         prepared: PreparedApply,
     ) -> (FlushStats, SmallVec<[NodeId; 4]>) {
+        #[cfg(feature = "source")]
+        if self.omega.is_some() {
+            if let Some(program) = prepared.replacement {
+                self.program = program;
+            }
+            store.sync_tree_language(tree);
+            self.refresh_omega(tree, store);
+            return Default::default();
+        }
         let PreparedApply {
             replacement,
             container_sites,
@@ -152,29 +170,6 @@ impl MountedBlueprint {
             self.container_sites = sites;
         }
         store.publish_mount(self.token, self.tree, notifications, |store| {
-            let plan = match plan {
-                ApplyPlan::Reconcile(plan) => plan,
-                ApplyPlan::Styles(plan) => {
-                    self.publish_styles(
-                        tree,
-                        store,
-                        replacement,
-                        themes,
-                        reload.compatible_spans(),
-                        plan,
-                    );
-                    let stats = self.flush_changes(tree, store, derived);
-                    #[cfg(feature = "hot-reload")]
-                    if let Some(prior) = prior {
-                        self.publish_reload_impact(
-                            prior,
-                            &FxHashMap::default(),
-                            &FxHashSet::default(),
-                        );
-                    }
-                    return (stats, SmallVec::new());
-                }
-            };
             let PreparedReconcile {
                 reset_state,
                 initial,
@@ -270,9 +265,6 @@ impl MountedBlueprint {
             changes.structural_dirty = false;
             changes.privacy_dirty = false;
             changes.proposed_parts.clear();
-            let program = replacement.as_ref().unwrap_or(&self.program);
-            changes.selector_attrs = Arc::clone(&program.selector_attrs);
-            changes.rtl_rules = program.rtl_rules;
             changes
                 .configuration
                 .extend(self.layers.keys().map(|&id| (id, false)));
@@ -391,7 +383,7 @@ impl MountedBlueprint {
             if let Some(prior) = prior {
                 self.publish_reload_impact(prior, &resets.reasons, &resets.changed_routes);
             }
-            self.refresh_selectors(tree, store);
+            self.refresh_semantics(tree, store);
             if let Some(plan) = resets.choreography {
                 let mut choreography = store.choreography.take(self.tree, self.token);
                 let privacy_generation = store.privacy_generation();
@@ -419,88 +411,5 @@ impl MountedBlueprint {
             );
             (presence_stats, changed)
         })
-    }
-}
-
-impl MountedBlueprint {
-    fn publish_styles(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        replacement: Option<Arc<CompiledModule>>,
-        themes: Option<ThemeStack>,
-        spans: Option<&FxHashMap<Span, Span>>,
-        plan: PreparedStyles,
-    ) {
-        let sources = store.mount_sources_mut(self.token);
-        sources.tokens = plan.tokens;
-        sources.scoped_tokens.extend(plan.scoped_tokens);
-        if let Some(program) = replacement {
-            let changes = store.mount_changes_mut(self.token);
-            changes.selector_attrs = Arc::clone(&program.selector_attrs);
-            changes.rtl_rules = program.rtl_rules;
-            self.program = program;
-        }
-        if let Some(themes) = themes {
-            self.themes = themes;
-        }
-        store.sync_tree_language(tree);
-        if let Some(spans) = spans.filter(|spans| !spans.is_empty()) {
-            for (id, node) in &mut self.nodes {
-                if let Some(&span) = spans.get(&node.span) {
-                    node.span = span;
-                    if (tree.authored_semantics(id).is_some())
-                        && let Ok(mut node) = tree.node_mut(id)
-                    {
-                        node.set_source_span(self.program.type_tables.authored_span(span));
-                    }
-                }
-                for property in &mut node.props {
-                    if let Some(span) = property.2.as_ref().and_then(|span| spans.get(span)) {
-                        property.2 = Some(*span);
-                    }
-                    if let PropertyValue::Declaration(entries, _) = &mut property.1
-                        && entries.iter().any(|entry| spans.contains_key(&entry.span))
-                    {
-                        *entries = entries
-                            .iter()
-                            .cloned()
-                            .map(|mut entry| {
-                                entry.span = spans.get(&entry.span).copied().unwrap_or(entry.span);
-                                entry
-                            })
-                            .collect();
-                    }
-                }
-            }
-        }
-        for (id, state, rules) in plan.changed {
-            let node = &mut self.nodes[id];
-            let changed = node.rules != rules;
-            if node.style.part != state.part {
-                let changes = store.mount_changes_mut(self.token);
-                changes.part_changed(id);
-                changes.proposed_parts.remove(&id);
-                changes.publish_binding(
-                    id,
-                    "part",
-                    &state.part.as_deref().map_or(UiValue::Null, UiValue::from),
-                    false,
-                );
-            }
-            node.style = state;
-            node.rules = rules;
-            if changed {
-                refresh_node(
-                    tree,
-                    store,
-                    id,
-                    node,
-                    (self.token, &self.program),
-                    false,
-                    &mut [],
-                );
-            }
-        }
     }
 }

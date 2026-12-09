@@ -19,6 +19,7 @@ pub mod i18n;
 mod lowering;
 mod macros;
 mod motion;
+pub mod omega;
 pub mod patch;
 pub mod reflect;
 /// Admission policies and resource quotas for mounted UI.

@@ -186,16 +186,13 @@ impl ResidentMountCandidate<'_> {
     }
 
     /// Resolves the retained root and the candidate's direction declarations before
-    /// admitting a nested module with its own direction selectors.
+    /// admitting a nested mount.
     pub fn effective_rtl(
         &self,
         tree: &UiTree,
         store: &mut DataStore,
         node: &ControllerCandidate<'_>,
     ) -> bool {
-        if self.program.rtl_rules {
-            return node.node.node.style.rtl;
-        }
         let fallback = store
             .locale_direction()
             .unwrap_or_else(|| tree.root_direction())
@@ -206,7 +203,11 @@ impl ResidentMountCandidate<'_> {
             for &index in &node.path {
                 let desired = &siblings[index];
                 let node = &desired.node;
-                if let Some(Property(_, direction, _)) = node.rules.direction(&node.props) {
+                if let Some(Property(_, direction, _)) = node
+                    .props
+                    .iter()
+                    .rfind(|Property(name, ..)| name == "direction")
+                {
                     rtl = match direction.evaluate(store, node.max_string_bytes).as_str() {
                         Some("rtl") => true,
                         Some("ltr") => false,
@@ -295,9 +296,9 @@ impl<'a> ControllerCandidate<'a> {
                     && (next.identity.key_kind != crate::patch::IdentityKeyKind::Derived
                         || old
                             .style
-                            .selector_id
+                            .handle
                             .as_ref()
-                            .zip(next.style.selector_id.as_ref())
+                            .zip(next.style.handle.as_ref())
                             .is_none_or(|(old, next)| old == next))
             };
             let previous = if let Some(by_identity) = &by_identity {

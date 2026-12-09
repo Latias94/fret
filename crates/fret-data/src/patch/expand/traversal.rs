@@ -4,7 +4,7 @@ use super::*;
 
 type LoopCounts<'a> = FxHashMap<(&'a str, &'a str), usize>;
 
-struct Block<'a, 'program> {
+struct Block<'a> {
     scope: ScopeFrame<'a>,
     nodes: &'a [Node],
     next: usize,
@@ -15,12 +15,12 @@ struct Block<'a, 'program> {
     row_key: Option<ValueKey>,
     branch: Option<bool>,
     output: Option<BlockOutput<'a>>,
-    rows: Option<Box<Rows<'a, 'program>>>,
+    rows: Option<Box<Rows<'a>>>,
 }
 
-struct Rows<'a, 'program> {
+struct Rows<'a> {
     cursor: RowCursor<'a>,
-    archetype: Option<RowArchetype<'program>>,
+    archetype: Option<RowArchetype>,
 }
 
 enum BlockOutput<'a> {
@@ -33,7 +33,6 @@ struct Element<'a> {
     node: &'a Node,
     prepared: Box<PreparedElement>,
     conditional_before: usize,
-    rtl: bool,
 }
 
 impl<'program> Expansion<'program> {
@@ -56,7 +55,7 @@ impl<'program> Expansion<'program> {
         nodes: &'a [Node],
         depth: usize,
         lexical_context: bool,
-    ) -> Checked<Block<'a, 'program>>
+    ) -> Checked<Block<'a>>
     where
         'program: 'a,
     {
@@ -82,10 +81,7 @@ impl<'program> Expansion<'program> {
             local.inherit_root_properties(&scope);
             scope = FrameRef::Shared(Rc::new(local));
         }
-        if (self.program.anchors || self.program.style_anchors)
-            && scope.instance.is_some()
-            && scope.theme_links.is_none()
-        {
+        if self.program.anchors && scope.instance.is_some() && scope.theme_links.is_none() {
             let links = ThemeLinks::new(scope.clone(), nodes, scope.skip_named_slots);
             scope = FrameRef::Shared(Rc::new(Scope {
                 theme_links: Some(FrameRef::Shared(Rc::new(links))),
@@ -144,23 +140,6 @@ impl<'program> Expansion<'program> {
     where
         'program: 'a,
     {
-        let rtl = self.rtl;
-        let result = self.walk_active_blocks(scope, nodes, out, depth, lexical_context);
-        self.rtl = rtl;
-        result
-    }
-
-    fn walk_active_blocks<'a>(
-        &mut self,
-        scope: ScopeFrame<'a>,
-        nodes: &'a [Node],
-        out: &mut Vec<Desired>,
-        depth: usize,
-        lexical_context: bool,
-    ) -> Checked<()>
-    where
-        'program: 'a,
-    {
         if nodes.is_empty() {
             return Ok(());
         }
@@ -206,9 +185,7 @@ impl<'program> Expansion<'program> {
                         node,
                         mut prepared,
                         conditional_before,
-                        rtl,
                     })) => {
-                        self.rtl = rtl;
                         prepared.desired.children = outputs.pop().expect("entered an element");
                         Self::validate_siblings(&prepared.desired.children)?;
                         prepared.desired.conditional_children =
@@ -295,14 +272,12 @@ impl<'program> Expansion<'program> {
                     }))
                 };
                 let conditional_before = self.conditional_parts;
-                let rtl = std::mem::replace(&mut self.rtl, prepared.desired.node.style.rtl);
                 let mut subtree = self.block(inner, &node.children, depth + 1, true)?;
                 subtree.output = Some(BlockOutput::Element(Element {
                     scope: child,
                     node,
                     prepared,
                     conditional_before,
-                    rtl,
                 }));
                 outputs.push(Vec::new());
                 pending.push(subtree);

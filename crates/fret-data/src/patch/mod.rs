@@ -1,8 +1,4 @@
-//! Compiles declarative UI and reconciles edits against the live tree.
-//!
-//! Style blocks accept `@transition(bg, 180ms, "ease-out")`. Define keyframes with
-//! `keyframes pulse { from { opacity: 0 }; to { opacity: 1 } }` and select them with `@animation`.
-
+//! Mounts declarative UI and reconciles edits against the live tree.
 mod admission;
 pub use admission::GpuAdmissionBudget;
 mod analysis;
@@ -19,13 +15,14 @@ mod instances;
 mod keymap;
 mod manifest;
 mod parts;
-mod portable;
 mod portal;
 mod reconcile;
 mod row_pool;
 mod semantics;
 mod style;
 pub(crate) use style::valid_filter;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod text_config;
 mod theme_scope;
 mod validation;
@@ -35,31 +32,22 @@ pub use crate::handles::{LocalChannelPath, LocalPath, UntypedLocalPath};
 pub use crate::schema::canonical_property;
 pub(crate) use crate::schema::is_text_tag;
 pub use analysis::StaticAnalysis;
-#[cfg(feature = "source")]
-pub(crate) use expand::extract_manifest;
 pub use instances::InstanceId;
-pub use portable::{CompiledIr, DebugMap, FretbArchive, FretbError, FretbHost, FretbTemplate};
 pub(crate) use reconcile::MountChanges;
 #[cfg(feature = "hot-reload")]
 pub use reconcile::patch_blueprint;
 pub use reconcile::pool::{RowTemplateCandidate, RowTemplatePart};
-#[cfg(not(feature = "source"))]
-pub(crate) use reconcile::source_disabled::{mount_internal, patch_draft};
 pub use reconcile::{
-    CascadeDeclarationTrace, CascadePropertyTrace, ControllerAnchor, ControllerCandidate,
-    ControllerProjections, MountAdmission, MountPublication, MountedBlueprint,
-    ResidentMountCandidate, SubtreeBindings,
+    ControllerAnchor, ControllerCandidate, ControllerProjections, MountAdmission, MountPublication,
+    MountedBlueprint, ResidentMountCandidate, SubtreeBindings,
 };
-#[cfg(feature = "source")]
 pub use reconcile::{mount_blueprint, mount_blueprint_with_tags};
-#[cfg(feature = "source")]
 pub(crate) use reconcile::{mount_internal, patch_draft};
 pub use row_pool::{
     GuardedRowAction, GuardedVirtualDrop, PreparedRowPoolMount, PreparedRowPoolReload,
     PreparedRowWindow, RowPoolTemplate, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
 };
 pub use row_pool::{VirtualFieldSource, VirtualWriteScope};
-pub use style::{CascadeTier, Selector};
 pub(crate) use style::{coerce_kind, valid_compositing_binding, valid_edge_length};
 pub use virtual_adapter::{
     VirtualAdapterError, VirtualAdapterSnapshot, VirtualAdapters, VirtualKeyLease, VirtualRowLease,
@@ -71,14 +59,10 @@ pub use virtual_adapter::window::{
     VirtualReadingAnchor, VirtualRegion, VirtualRevision, VirtualWindowItem, VirtualWindowSnapshot,
 };
 
-pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
-    style::selector_variants(selector)
-}
-
 use std::{collections::BTreeMap, sync::Arc};
 
 use fret_core::text::TextEditConfig;
-use fret_core::{NodeId, NodeKind, OccupantId, PseudoState, WriteBinding};
+use fret_core::{NodeId, NodeKind, OccupantId, WriteBinding};
 use fret_core::{layout::Overflow, semantics::SemanticsNode};
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(feature = "hot-reload")]
@@ -86,7 +70,7 @@ use serde::Serialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use self::style::{StyleRules, Theme};
+use self::style::Theme;
 use crate::blueprint::{BlueprintEntry as Entry, SourceSpan as Span, UiBlueprint};
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
@@ -224,10 +208,10 @@ data_records! {
         theme_declarations: FxHashMap<Span, SmolStr>, theme_references: FxHashMap<Span, Arc<[SmolStr]>>,
         sites: Option<instances::AuthoredSites>,
         keymaps: Vec<keymap::AuthoredKeyBinding>,
-        color_schemes: [Option<SmolStr>; 2], high_contrast: Option<SmolStr>, anchors: bool, style_anchors: bool,
+        color_schemes: [Option<SmolStr>; 2], high_contrast: Option<SmolStr>, anchors: bool,
         local: FxHashSet<SmolStr>, definitions: Vec<instances::Definition>,
         externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
-        expressions: FxHashMap<(ExprMode, SmolStr, Span), Expr>, selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
+        expressions: FxHashMap<(ExprMode, SmolStr, Span), Expr>,
         path_kinds: FxHashMap<SmolStr, ValueKind>,
         extern_aliases: FxHashMap<(u32, SmolStr), SmolStr>,
         parts: parts::PublicParts,
@@ -235,11 +219,11 @@ data_records! {
         type_tables: Arc<crate::lowering::types::TypeGraph>,
         virtual_sites: virtual_adapter::VirtualSites,
         action_signatures: FxHashMap<SmolStr, crate::action_wire::ActionSignature>,
-        attached_styles: style::AttachedStyles,
         manifest: manifest::ManifestGraph,
-        portable_expressions: bool,
         choreography: choreography::Compiled,
         has_compositing: bool,
+        #[cfg(feature = "source")]
+        omega: Option<crate::omega::OmegaBundle>,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
     [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Target, Value }
@@ -407,10 +391,10 @@ data_records! {
         choreography_site: Option<choreography::Site>,
     }
     [] struct MountedNode {
-        identity: Identity, owner: Option<InstanceId>, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
+        identity: Identity, owner: Option<InstanceId>, tag: SmolStr, span: Span, props: Vec<Property>,
         input_role: Option<SmolStr>,
         focus_request: Option<Box<crate::store::EffectRead>>,
-        style: NodeStyleState, forced: Option<Box<(fret_core::OccupantId, PseudoState)>>,
+        style: NodeStyleState,
         active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
         button_container: bool, presence: Option<PresenceProperties>,
@@ -418,10 +402,7 @@ data_records! {
     }
     [Clone, Copy, PartialEq, Eq] struct PresenceProperties { primary: &'static str, default: Option<&'static str>, }
     [Clone, Default, PartialEq] struct NodeStyleState {
-        pseudo: PseudoState, classes: SmallVec<[SmolStr; 2]>, class_bits: u64, attrs: SmallVec<[(SmolStr, UiValue); 2]>, rtl: bool,
-        theme: theme_scope::ThemeScope, selector_id: Option<SmolStr>, part: Option<SmolStr>, caller_class: Option<Arc<str>>,
-        endpoints: Option<Arc<[parts::Endpoint]>>,
-        facts: Option<Arc<FxHashMap<crate::lowering::types::FactId, UiValue>>>,
+        theme: theme_scope::ThemeScope, handle: Option<SmolStr>, part: Option<SmolStr>,
     }
     /// Configures instance-local state without mutating the compiled module.
     [Default] pub struct MountOptions {
@@ -595,9 +576,7 @@ pub(crate) enum AdmittedRead {
 
 #[derive(Debug)]
 pub(crate) struct MountSchemaAdmission {
-    #[cfg(feature = "source")]
     pins: Option<Arc<PinnedConstants>>,
-    #[cfg(feature = "source")]
     schema: Option<Arc<SchemaCompatPolicy>>,
     pub(crate) reads: BTreeMap<SmolStr, AdmittedRead>,
     warnings: Vec<SchemaCompatWarning>,
@@ -727,7 +706,6 @@ impl TagSpec {
         self
     }
 
-    #[cfg(feature = "source")]
     pub(super) fn qualify(mut self, package: &'static str) -> Self {
         self.package = Some(package);
         self
@@ -1012,6 +990,24 @@ impl TagSpec {
     pub const fn with_default_semantics(mut self, make: fn() -> SemanticsNode) -> Self {
         self.default_semantics = Some(make);
         self
+    }
+
+    pub(crate) fn omega_defaults(
+        &self,
+        kind: &mut NodeKind,
+        style: &mut fret_core::NodeStyle,
+    ) -> Option<SemanticsNode> {
+        if let Some(make) = self.default_kind {
+            *kind = make();
+        }
+        if let Some(focusable) = self.default_focusable {
+            style.focus_mode = focusable.into();
+        }
+        if let Some([x, y]) = self.default_overflow {
+            style.overflow_x = x;
+            style.overflow_y = y;
+        }
+        self.default_semantics.map(|make| make())
     }
 }
 #[derive(Debug, Clone)]

@@ -21,6 +21,20 @@ impl MountedBlueprint {
                 Ok(FlushStats::default())
             };
         }
+        #[cfg(feature = "source")]
+        if self.omega.is_some() {
+            let stats = tree.defer_observer_invalidations(|tree| {
+                let derived = store.evaluate_derived(tree);
+                let stats = self.flush_changes(tree, store, derived);
+                self.refresh_omega(tree, store);
+                store.settle_focus_requests(tree, Some(tree.interaction_root(self.root)));
+                stats
+            });
+            tree.flush_observer_invalidations();
+            return self
+                .omega_projection_error()
+                .map_or(Ok(stats), |error| Err(self.omega_error(error)));
+        }
         let themes = self.next_theme_stack(
             &self.program,
             store,
@@ -28,9 +42,7 @@ impl MountedBlueprint {
         );
         let stats = self.apply(tree, store, None, themes, ApplyMode::Update, Some(settle))?;
         self.reap_frame_exits(tree, store, true);
-        if store.settle_focus_requests(tree, Some(tree.interaction_root(self.root))) {
-            self.refresh_selectors(tree, store);
-        }
+        store.settle_focus_requests(tree, Some(tree.interaction_root(self.root)));
         Ok(stats)
     }
 
@@ -75,6 +87,12 @@ impl MountedBlueprint {
     }
 
     pub(super) fn retire_handle(&mut self, tree: &mut UiTree) {
+        #[cfg(feature = "source")]
+        {
+            self.omega = None;
+            self.omega_nodes.clear();
+            self.omega_projection_error = None;
+        }
         self.decorators.clear();
         let root = std::mem::take(&mut self.root);
         tree.uninstall_keymap(root);
@@ -303,28 +321,21 @@ impl MountedBlueprint {
             links.queue_removals(tree, store.mount_changes_mut(self.token));
         }
         let (_, revealed_by_semantics) = self.refresh_semantics(tree, store);
-        let revealed_by_selectors = self.refresh_selectors(tree, store);
         let (mut stats, mut revealed) = store.flush_bindings(tree, derived, Some(self.token));
-        revealed |= revealed_by_semantics || revealed_by_selectors;
+        revealed |= revealed_by_semantics;
         let mut opened_popovers = SmallVec::new();
         loop {
             let configured = self.refresh_configuration(tree, store, &mut opened_popovers);
             let (patched, semantics_revealed) = self.refresh_semantics(tree, store);
             stats.bindings_patched += patched;
-            if !(configured
-                || revealed
-                || semantics_revealed
-                || self.refresh_selectors(tree, store))
-            {
+            if !(configured || revealed || semantics_revealed) {
                 if opened_popovers.is_empty() {
                     break;
                 }
                 for root in opened_popovers.drain(..) {
                     tree.settle_popover_autofocus(root);
                 }
-                if !self.refresh_selectors(tree, store) {
-                    break;
-                }
+                break;
             }
             let evaluated = store.evaluate_derived(tree);
             let (catch_up, next) = store.flush_bindings(tree, evaluated, Some(self.token));

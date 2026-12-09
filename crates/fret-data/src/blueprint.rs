@@ -3,7 +3,9 @@
 mod diagnostics;
 mod source;
 #[cfg(feature = "source")]
-pub use crate::lowering::{
+pub(crate) mod source_compile;
+#[cfg(feature = "source")]
+pub use source_compile::{
     StoryIdError, parse_blueprint, parse_blueprint_document, parse_blueprint_with_file_id,
     parse_story_id,
 };
@@ -47,19 +49,12 @@ pub(crate) fn value_name(name: &str) -> bool {
 
 use crate::{
     asset::{
-        AssetDependency, AssetRef, AssetUri, ImportDag, ModuleScope, PackageRoots, TokenLinks,
-        Visibility,
+        AssetDependency, AssetRef, AssetUri, ModuleScope, PackageRoots, TokenLinks, Visibility,
     },
     expr::{LocalizationProfile, VectorChannel},
     macros::{accessors, data_records},
     schema::PropSchema,
     value::{PathOrigin, UiValue, is_asset_path, is_system_token, token_path},
-};
-#[cfg(feature = "source")]
-use crate::{
-    expr::{CompiledExpr as Expr, ExprOptions, ExprType, PathAccess, PathAccessError},
-    patch::extract_manifest,
-    value::PathId,
 };
 use PropExpr::*;
 use UiValue as V;
@@ -122,10 +117,13 @@ data_records! {
         /// Host-supplied localization profiles indexed by the declaring file's projection ID.
         pub localization: FxHashMap<u32, Arc<LocalizationProfile>>,
         pub(crate) module_scopes: Arc<[ModuleScope]>,
-        pub(crate) import_dag: Arc<ImportDag>,
         pub(crate) token_links: Arc<TokenLinks>,
+        #[cfg(test)]
+        pub(crate) fixture_bindings: Option<Box<crate::patch::test_support::FixtureBindings>>,
         #[cfg(feature = "source")]
-        pub(crate) load_config: crate::asset::LoadProvenance,
+        pub(crate) load_config: Arc<crate::asset::LoadProvenance>,
+        #[cfg(feature = "source")]
+        pub(crate) compilation: Option<Arc<source_compile::SourceCompilation>>,
     }
     /// A declared capability or dependency with its source provenance.
     [Clone, PartialEq, Eq] pub struct ManifestEntry {
@@ -213,54 +211,6 @@ impl BlueprintEntry {
         pub(crate) fn field(&self) -> &str = self.name.as_deref().unwrap_or("value");
         pub(crate) fn require_text(&self, message: &'static str) -> Parsed<&str> = self.need(self.as_str(), message);
         pub(crate) fn need<T>(&self, value: Option<T>, message: &'static str) -> Parsed<T> = need(value, self.span, message);
-    }
-    #[cfg(feature = "source")]
-    pub(crate) fn compile_with_options(
-        &self,
-        mut resolve: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
-        declared_type: impl FnMut(&str) -> Option<ExprType>,
-        options: ExprOptions<'_>,
-        match_domain: impl FnMut(&fret_syntax::SyntaxNode) -> Option<crate::expr::MatchDomain>,
-    ) -> Parsed<Option<Expr>> {
-        let expr = match &self.value {
-            Literal(_) | Asset(_) => return Ok(None),
-            WriteTarget(code) => {
-                if crate::expr::SelfMetric::parse(code.trim().trim_matches(['{', '}']).trim())
-                    .is_some()
-                {
-                    return fail(self.span, "node-local layout metrics are read-only");
-                }
-                return resolve(code)
-                    .map(Expr::from_path_access)
-                    .map(Some)
-                    .map_err(|error| invalid(self.span, error.to_string()));
-            }
-            Expression(code) => Expr::compile_expr_with_match_domains(
-                code,
-                resolve,
-                declared_type,
-                options,
-                match_domain,
-            ),
-            Token(token) => {
-                return resolve(token)
-                    .map(Expr::from_path_access)
-                    .map(Some)
-                    .map_err(|error| invalid(self.span, error.to_string()));
-            }
-        };
-        expr.map(Some).map_err(|error| {
-            let span = if matches!(self.value, Expression(_)) {
-                source_span(
-                    self.span.file_id,
-                    self.span.start + error.offset.min(self.span.len),
-                    self.span.len.saturating_sub(error.offset),
-                )
-            } else {
-                self.span
-            };
-            invalid(span, error.to_string())
-        })
     }
 }
 accessors! {
@@ -368,7 +318,7 @@ impl UiBlueprint {
             self.dependencies.get(file as usize).filter(|dep| dep.file_id == file);
         /// Returns the exact revision for a span from this loaded blueprint.
         pub fn source_snapshot(&self, file_id: u32) -> Option<&SourceSnapshot> =
-            self.source_snapshots.get(file_id as usize).map(Arc::as_ref);
+            self.diagnostic_snapshot(file_id).map(Arc::as_ref);
         /// Returns the import namespace of the indicated source projection.
         pub fn namespace(&self, file: u32) -> &str = self.source(file).map_or("", |dep| dep.namespace.as_str());
         pub(crate) fn asset_uri(&self, span: SourceSpan, reference: &AssetRef) -> Parsed<AssetUri> = self.source(span.file_id)
@@ -458,9 +408,23 @@ impl UiBlueprint {
         }
     }
 
+    fn diagnostic_snapshot(&self, file_id: u32) -> Option<&Arc<SourceSnapshot>> {
+        #[cfg(feature = "source")]
+        if let Some(standalone) = self
+            .compilation
+            .as_ref()
+            .and_then(|source| source.standalone_file)
+        {
+            return (file_id == standalone)
+                .then(|| self.source_snapshots.first())
+                .flatten();
+        }
+        self.source_snapshots.get(file_id as usize)
+    }
+
     pub(crate) fn attach_error_source(&self, error: BlueprintError) -> BlueprintError {
         if error.diagnostics.is_empty()
-            && let Some(source) = self.source_snapshots.get(error.span.file_id as usize)
+            && let Some(source) = self.diagnostic_snapshot(error.span.file_id)
         {
             return error.with_source(Arc::clone(source));
         }
@@ -478,6 +442,7 @@ accessors! {
     pub(crate) fn fail<T>(span: SourceSpan, message: impl Into<String>) -> Parsed<T> = Err(invalid(span, message));
     pub(crate) fn need<T>(value: Option<T>, span: SourceSpan, message: &'static str) -> Parsed<T> =
         value.ok_or_else(|| invalid(span, message));
+    #[cfg(feature = "source")]
     pub(crate) fn source_span(file_id: u32, start: usize, len: usize) -> SourceSpan = SourceSpan { file_id, start, len };
 }
 
@@ -559,7 +524,7 @@ impl UiBlueprint {
         &self,
         tags: &[crate::patch::CustomTagSpec],
     ) -> Parsed<BlueprintManifest> {
-        extract_manifest(self, tags).map_err(|error| self.attach_error_source(error))
+        self.clone().compile(tags)?.manifest_all()
     }
 }
 accessors! {

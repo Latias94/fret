@@ -198,13 +198,6 @@ pub(super) fn try_to_string(value: &impl Serialize) -> Result<String, Error> {
     value.serialize(Json::VALUE)
 }
 
-pub(crate) fn executable_to_string(value: &impl Serialize) -> Result<String, Error> {
-    value.serialize(Json {
-        exact_integers: true,
-        ..Json::VALUE
-    })
-}
-
 pub(super) fn set_key(value: &impl Serialize) -> Result<String, Error> {
     value.serialize(Json::KEY)
 }

@@ -275,7 +275,7 @@ impl MountedBlueprint {
             virtual_subtree,
             ..
         } = *context;
-        let mut node = item.node;
+        let node = item.node;
         let witnessed_container = shifted.as_ref().and_then(|shifted| shifted[index]);
         let mut previous = witnessed_container
             .or_else(|| {
@@ -291,9 +291,9 @@ impl MountedBlueprint {
                             || node.identity.key_kind != crate::patch::IdentityKeyKind::Derived
                             || old
                                 .style
-                                .selector_id
+                                .handle
                                 .as_ref()
-                                .zip(node.style.selector_id.as_ref())
+                                .zip(node.style.handle.as_ref())
                                 .is_none_or(|(previous, current)| previous == current))
                 })
             });
@@ -479,15 +479,11 @@ impl MountedBlueprint {
         if was_exiting {
             store.mount_changes_mut(self.token).part_changed(id);
         }
-        if spawned && node.rules.watches(PseudoState::STARTING) {
-            tree.mark_starting(id);
-        }
         if let Some(instance) = item.instance {
             self.node_instances.insert(id, instance);
         } else if !self.node_instances.is_empty() {
             self.node_instances.remove(id);
         }
-        node.style.pseudo = tree.pseudo_state(id);
         if let Some(endpoint) = item.attachment_endpoint.take() {
             self.attachment_handles
                 .extend(endpoint.handles.into_iter().map(|handle| (handle, id)));
@@ -516,7 +512,7 @@ impl MountedBlueprint {
                 tree,
                 item.link_scope,
                 id,
-                node.style.selector_id.as_ref(),
+                node.style.handle.as_ref(),
                 item.has_links,
                 item.visual,
             );
@@ -561,9 +557,7 @@ impl MountedBlueprint {
             node.effects = old.effects;
             if !reset {
                 node.active = old.active;
-                node.forced = old.forced;
             }
-            node.sync_selector_states_with_seeds(tree, id, tree.pseudo_state(id), &mut item.seeds);
             let retagged = old.tag != node.tag;
             if retagged || old.style.part != node.style.part {
                 store.mount_changes_mut(self.token).part_changed(id);
@@ -583,13 +577,8 @@ impl MountedBlueprint {
                 || old.text_selectable != node.text_selectable
                 || old.focus_request != node.focus_request
                 || old.props != node.props
-                || old.rules != node.rules
-                || old.style.pseudo != node.style.pseudo
                 || old.max_string_bytes != node.max_string_bytes
         });
-        if spawned {
-            node.sync_selector_states_with_seeds(tree, id, tree.pseudo_state(id), &mut item.seeds);
-        }
         if changed {
             let seeds = &mut item.seeds;
             let initialize = spawned || reset && !was_exiting;
@@ -804,22 +793,8 @@ impl MountedBlueprint {
         let mut pending: SmallVec<[NodeId; 16]> = smallvec![root];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(tree.children(id));
-            let Some(node) = self.nodes.get_mut(id) else {
+            if !self.nodes.contains_key(id) {
                 continue;
-            };
-            if !choreographed
-                && id == root
-                && node.sync_selector_states(tree, id, tree.pseudo_state(id))
-            {
-                refresh_node(
-                    tree,
-                    store,
-                    id,
-                    node,
-                    (self.token, &self.program),
-                    false,
-                    &mut [],
-                );
             }
             self.exit_paint.insert(id);
             if let Some(links) = &mut self.links {

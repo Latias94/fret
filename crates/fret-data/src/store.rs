@@ -170,10 +170,6 @@ impl EvaluationFaultCounts {
         };
         *count = count.saturating_add(1);
     }
-
-    fn record_delay_domain(&mut self) {
-        self.animation_delay_out_of_range = self.animation_delay_out_of_range.saturating_add(1);
-    }
 }
 
 pub(crate) fn eval_issue(
@@ -501,10 +497,8 @@ type BindingInput<E = BindingExpr> = (SmolStr, E, Option<UiValue>);
 type Readers = SmallVec<[(BindingId, usize); 2]>;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum BindingEffect {
-    Focus(Option<SmolStr>),
-    Restart,
-    Delay(f64),
+pub(crate) struct BindingEffect {
+    pub(crate) seat_role: Option<SmolStr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -721,7 +715,7 @@ impl BindingReaders {
 }
 impl Binding {
     fn is_focus_request(&self) -> bool {
-        matches!(self.effect.as_deref(), Some(BindingEffect::Focus(_)))
+        self.effect.is_some()
     }
 
     fn layout_focus(&self) -> bool {
@@ -745,15 +739,7 @@ impl Binding {
             return None;
         }
         match state.eval_binding(&self.expr, scratch, self.previous.as_ref(), inputs) {
-            Ok(value) => {
-                if let Some(BindingEffect::Delay(limit)) = self.effect.as_deref()
-                    && !matches!(&value, UiValue::F64(ms) if (0.0..=*limit).contains(ms))
-                {
-                    faults.record_delay_domain();
-                    return None;
-                }
-                Some(value)
-            }
+            Ok(value) => Some(value),
             Err(EvalError::Arithmetic(fault)) => {
                 faults.record(fault);
                 None
@@ -1141,7 +1127,7 @@ impl DataStore {
         }
     }
 
-    /// Gates derived field state before it is exposed to selectors or public semantics.
+    /// Gates derived field state before it is exposed to controls or public semantics.
     pub fn allows_derived_field_attr(
         &self,
         tree: &UiTree,
@@ -1570,44 +1556,6 @@ impl DataStore {
     pub(crate) fn record_animation_delay_faults(&mut self, count: u64) {
         let faults = &mut self.evaluation_faults.animation_delay_out_of_range;
         *faults = faults.saturating_add(count);
-    }
-
-    pub(crate) fn motion_binding_value(
-        &mut self,
-        tree: &UiTree,
-        node: NodeId,
-        read: &EffectRead,
-        max_bytes: usize,
-    ) -> Option<&UiValue> {
-        let TreeSubscriptions { nodes, subs, .. } = self.trees.get_mut(&tree.id())?;
-        let &id = nodes
-            .get(node)?
-            .bindings
-            .iter()
-            .find(|&&id| subs.bindings[id].prop == read.name)?;
-        let binding = &mut subs.bindings[id];
-        if binding
-            .pending
-            .take()
-            .is_some_and(|pending| pending != Unchanged)
-            || binding.privacy_generation != self.privacy_generation
-        {
-            let metrics = subs
-                .layout
-                .get(&binding.owner)
-                .and_then(|samples| samples.get(node))
-                .map_or_else(NodeMetrics::default, |sample| sample.read(tree, node));
-            if let Some(value) = binding.read_effect(
-                &self.state,
-                &mut self.scratch,
-                &mut self.evaluation_faults,
-                self.privacy_generation,
-                (max_bytes, metrics),
-            ) {
-                binding.previous = Some(value);
-            }
-        }
-        binding.previous.as_ref()
     }
 
     pub(crate) fn settle_focus_requests(
@@ -2127,6 +2075,13 @@ impl DataStore {
         }
     }
 
+    #[cfg(feature = "source")]
+    pub(crate) fn omega_host_paths(&self) -> impl Iterator<Item = (PathId, &str)> {
+        self.state.interner.entries().filter_map(|(_, path, name)| {
+            (self.origin(path) == Some(PathOrigin::Host)).then_some((path, name))
+        })
+    }
+
     /// Returns the environment path for this tree and presenting surface.
     pub fn surface_environment_path(
         &self,
@@ -2347,13 +2302,9 @@ impl DataStore {
                             mount.changes.privacy_dirty = true;
                         }
                     }
-                    if privacy == PathPrivacy::Secret {
-                        if binding.is_focus_request() {
-                            tree.subs.focus_requests.remove(&binding.node);
-                        }
-                        if binding.effect.is_some() {
-                            binding.enqueue(id, &mut tree.subs.work, Forced);
-                        }
+                    if privacy == PathPrivacy::Secret && binding.is_focus_request() {
+                        tree.subs.focus_requests.remove(&binding.node);
+                        binding.enqueue(id, &mut tree.subs.work, Forced);
                     }
                 }
             }
@@ -2424,13 +2375,6 @@ impl DataStore {
                 let owner = tree.nodes.get(node)?.owner;
                 Some(tree.subs.layout.get(&owner)?.get(node)?.metrics)
             }).unwrap_or_default()
-        };
-        pub(crate) fn published_layout_binding(&self, tree: TreeId, node: NodeId, name: &str, expr: &BindingExpr) -> Option<&UiValue> = {
-            let tree = self.trees.get(&tree)?;
-            tree.nodes.get(node)?.bindings.iter().find_map(|&id| {
-                let binding = &tree.subs.bindings[id];
-                (binding.prop == name && binding.expr == *expr).then_some(binding.previous.as_ref()).flatten()
-            })
         };
         pub(crate) fn last_good_binding(&self, (tree, node, name): (TreeId, NodeId, &str), expr: &BindingExpr) -> Option<&UiValue> = {
             if expr.dependencies().any(|path| self.is_diagnostic_redacted(path)) { return None; }
@@ -3462,7 +3406,8 @@ impl DataStore {
         fn touch(&mut self, path: PathId) -> () = {
             if let Some(journal) = &mut self.journal { journal.save(&self.state, path); }
         };
-        pub(crate) fn transaction<T>(&mut self, mount: MountToken, operation: impl FnOnce(&mut Self) -> Checked<T>) -> Checked<T> = {
+        #[cfg(test)]
+        fn transaction<T>(&mut self, mount: MountToken, operation: impl FnOnce(&mut Self) -> Checked<T>) -> Checked<T> = {
             let (value, notifications) = self.prepare_mount(mount, operation)?;
             for (path, (old, changed)) in notifications {
                 self.notify(path, Some(&old), changed);
@@ -3565,6 +3510,8 @@ impl DataStore {
         };
         /// Returns the current localizer, if one is installed.
         pub fn localizer(&self) -> Option<&dyn Localizer> = self.state.localizer.as_deref();
+        pub(crate) fn catalog_locale(&self) -> Option<&str> = self.localizer().map(Localizer::locale)
+            .or_else(|| self.state.environment.system_locale.as_ref().map(|(_, tag)| tag.as_str()));
         /// Returns the injected localizer for host catalog updates.
         pub fn localizer_mut(&mut self) -> Option<&mut (dyn Localizer + 'static)> = self.state.localizer.as_deref_mut();
         /// Removes and returns the current localizer.
@@ -4115,25 +4062,22 @@ impl DataStore {
         );
     }
 
-    /// Schedules fresh effect observations for a recycled node. Returns whether motion needs refresh.
-    pub(crate) fn rebase_effect_bindings(&mut self, tree: TreeId, node: NodeId) -> bool {
+    /// Schedules fresh focus observations for a recycled node.
+    pub(crate) fn rebase_effect_bindings(&mut self, tree: TreeId, node: NodeId) {
         let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get_mut(&tree) else {
-            return false;
+            return;
         };
         subs.focus_requests.remove(&node);
-        let mut motion = false;
         let Some(links) = nodes.get(node) else {
-            return false;
+            return;
         };
         for &id in &links.bindings {
             let binding = &mut subs.bindings[id];
             if binding.effect.is_some() {
                 binding.previous = None;
                 binding.enqueue(id, &mut subs.work, Forced);
-                motion |= !binding.is_focus_request();
             }
         }
-        motion
     }
 
     fn replace_node_bindings<E: Into<BindingExpr>>(
@@ -4412,52 +4356,22 @@ impl DataStore {
                         subs.layout.get(&binding.owner).and_then(|samples| samples.get(binding.node))
                             .map_or_else(NodeMetrics::default, |sample| sample.metrics)
                     } else { NodeMetrics::default() };
-                    if binding.effect.is_some() {
+                    if let Some(BindingEffect { seat_role }) = binding.effect.as_deref() {
+                        let seat = self.mounts.get(&binding.owner)
+                            .and_then(|mount| mount.effect_seat(tree, seat_role.as_deref()));
                         if let Some(value) = binding.read_effect(
                             &self.state, &mut self.scratch, &mut self.evaluation_faults,
                             self.privacy_generation, (max_bytes, metrics),
                         ) {
-                            if let Some(mount) = self.mounts.get_mut(&binding.owner) {
-                                match binding.effect.as_deref() {
-                                    Some(BindingEffect::Focus(role)) => {
-                                        if crate::motion::impulse_fired(binding.previous.as_ref(), Some(&value))
-                                            && let Some(seat) = mount.effect_seat(tree, role.as_deref())
-                                            && let Some(request) = crate::patch::FocusRequest::capture(tree, binding.node, seat)
-                                        {
-                                            subs.focus_requests.insert(binding.node, request);
-                                        }
-                                    }
-                                    _ if binding.previous.as_ref() != Some(&value) => {
-                                        mount.changes.queue_motion(binding.node, layout_feedback);
-                                    }
-                                    _ => {}
-                                }
+                            if crate::motion::impulse_fired(binding.previous.as_ref(), Some(&value))
+                                && let Some(seat) = seat
+                                && let Some(request) = crate::patch::FocusRequest::capture(tree, binding.node, seat)
+                            {
+                                subs.focus_requests.insert(binding.node, request);
                             }
                             binding.previous = Some(value);
                         } else if binding.expr.dependencies().any(|path| self.state.is_redacted(path)) {
-                            match binding.effect.as_deref() {
-                                Some(BindingEffect::Focus(_)) => {
-                                    subs.focus_requests.remove(&binding.node);
-                                }
-                                Some(BindingEffect::Restart) => {
-                                    let track = binding
-                                        .prop
-                                        .strip_prefix("@motion:restart:")
-                                        .filter(|track| !track.is_empty());
-                                    let (source, seat) = tree.motion_origin();
-                                    tree.set_animation_track_for_seat(
-                                        binding.node,
-                                        track,
-                                        None,
-                                        source,
-                                        seat,
-                                    );
-                                    if let Some(mount) = self.mounts.get_mut(&binding.owner) {
-                                        mount.changes.queue_motion(binding.node, layout_feedback);
-                                    }
-                                }
-                                _ => {}
-                            }
+                            subs.focus_requests.remove(&binding.node);
                         }
                         return false;
                     }
@@ -5520,23 +5434,20 @@ fn binding_can_run(
 ) -> bool {
     let prop = binding.prop.as_str();
     let changes = mounts.get(&binding.owner).map(|mount| &mount.changes);
-    // These bindings can change the visibility or matching selectors of their own node.
+    // These bindings can change the visibility or controller eligibility of their node.
     let reveals_self = matches!(
         prop,
         "display"
             | "aria-hidden"
             | "layer"
-            | "class"
-            | "@caller-class"
+            | "part"
             | "disabled"
             | "read-only"
             | "checked"
             | "selected"
             | "aria-invalid"
             | "aria-expanded"
-    ) || binding.is_presence
-        || prop.starts_with("class:")
-        || changes.is_some_and(|changes| changes.drives_selector(prop));
+    ) || binding.is_presence;
     let mut current = Some(binding.node);
     while let Some(node) = current {
         let at_target = node == binding.node;
@@ -5966,7 +5877,13 @@ fn decode_extern(codec: crate::action_wire::WireCodec, value: &UiValue) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{blueprint::parse_blueprint, patch::mount_blueprint};
+    use crate::{
+        expr::tests::equal,
+        patch::{
+            mount_blueprint,
+            test_support::{BlueprintFixture, node, template},
+        },
+    };
 
     #[test]
     fn deep_row_projection_pushdown_writeback_and_rollback_fit_a_debug_thread() {
@@ -6065,8 +5982,12 @@ mod tests {
         let mut left = UiTree::new();
         let mut right = UiTree::new();
         let visible = store.path("visible");
-        let source =
-            || parse_blueprint("@fret(1)\ntemplate Main { if (visible == true) { box } }").unwrap();
+        let source = || {
+            let fixture = BlueprintFixture::default();
+            let condition = fixture.expression(None, equal(fixture.path("visible"), true));
+            let branch = node("if", [condition], [node("box", [], [])]);
+            fixture.finish([template("Main", [branch])])
+        };
         let a = mount_blueprint(&mut left, &mut store, source(), "Main", None).unwrap();
         let b = mount_blueprint(&mut right, &mut store, source(), "Main", None).unwrap();
         assert!(store.trees.is_empty());

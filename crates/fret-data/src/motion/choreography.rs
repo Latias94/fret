@@ -2,14 +2,11 @@
 
 use std::{collections::BTreeSet, num::NonZeroU32, ops::Range, sync::Arc, time::Duration};
 
-use crate::expr::{CompiledExpr, EvalScratch, MatchDomain, PathAccessError};
-use crate::value::ValueSlots;
+use crate::expr::MatchDomain;
 
 use super::*;
 
 mod runtime;
-#[path = "../lowering/choreography.rs"]
-pub(crate) mod syntax;
 pub(crate) use runtime::{Candidate, Channel, Event, Generation, Origin, Pose, Prepared, Runtime};
 
 const MAX_AUTHORED_TIME: Duration = Duration::from_secs(FINITE_MOTION_SECONDS);
@@ -501,47 +498,15 @@ fn time(
     node: &Node,
     name: &str,
     default: Option<Duration>,
-    sandbox: Option<&Sandbox>,
+    _sandbox: Option<&Sandbox>,
 ) -> Result<Duration> {
     let Some(entry) = node.prop(name) else {
         return default.ok_or_else(|| invalid(node.span, format!("missing choreography {name}")));
     };
-    let value = match &entry.value {
-        Literal(value) => value.clone(),
-        PropExpr::Expression(text) => {
-            let expression =
-                CompiledExpr::compile_expr_with_access(text, |_| Err(PathAccessError::InvalidPath))
-                    .map_err(|_| invalid(entry.span, "expected a static choreography time"))?;
-            entry.span.ensure(
-                expression.dependencies().next().is_none() && expression.self_metrics() == 0,
-                "expected a static choreography time",
-            )?;
-            let limits = sandbox.map_or_else(crate::sandbox::SandboxLimits::default, |sandbox| {
-                sandbox.policy.limits
-            });
-            limits
-                .check(
-                    crate::sandbox::SandboxLimit::ExprOps,
-                    expression.op_count(&mut |_| 1),
-                    entry.span,
-                )
-                .map_err(|error| invalid(entry.span, error.to_string()))?;
-            expression
-                .evaluate_limited(
-                    ValueSlots::dense(&[]),
-                    None,
-                    &mut EvalScratch::default(),
-                    None,
-                    limits.max_string_bytes,
-                )
-                .map_err(|error| invalid(entry.span, error.to_string()))?
-        }
-        _ => Null,
-    };
-    let millis = match value {
-        I64(value) => Some(value as f64),
-        UiValue::U64(value) => Some(value as f64),
-        F64(value) => Some(value),
+    let millis = match entry.value {
+        PropExpr::Literal(I64(value)) => Some(value as f64),
+        PropExpr::Literal(UiValue::U64(value)) => Some(value as f64),
+        PropExpr::Literal(F64(value)) => Some(value),
         _ => None,
     };
     entry.need(
@@ -554,11 +519,14 @@ fn time(
 
 #[cfg(test)]
 mod tests {
+    use fret_core::behaviors::{
+        AnimationDirection, AnimationFill, AnimationIterations, KeyframeTrack,
+    };
     use fret_core::input::{ChangeSource, SeatId};
 
     use super::*;
+    use crate::ValueKind;
     use crate::expr::{EnumCase, ExprType};
-    use crate::{ValueKind, parse_blueprint};
 
     const LIMITS: Limits = Limits {
         edge_slots: 20,
@@ -588,32 +556,89 @@ mod tests {
         }
     }
 
-    fn linked(edges: &str, frames: &str, domain: &MatchDomain, limits: Limits) -> Checked<Program> {
-        let source = format!(
-            "@fret(1)\n{frames}\ntemplate App {{ choreography flow(mode) {{\n{edges}\n}} }}"
-        );
-        let parse = fret_syntax::parse(&source);
-        assert!(parse.diagnostics().is_empty(), "{:?}", parse.diagnostics());
-        let node = parse
-            .root()
-            .descendants()
-            .find(|node| node.kind() == fret_syntax::SyntaxKind::Choreo)
-            .unwrap();
-        let declaration = syntax::lower(&node, 0, |node, name| {
-            let literal = crate::expr::leaf_literal(node).unwrap();
-            Ok(Entry {
-                name: name.map(Into::into),
-                span: SourceSpan::default(),
-                annotation: None,
-                value: literal.map_or_else(|| PropExpr::Expression(node.text().into()), Literal),
-            })
-        })?;
-        assert_eq!(declaration.name()?, "flow");
-        assert!(matches!(
-            declaration.prop("observe").unwrap().value,
-            PropExpr::Expression(_)
-        ));
-        let source = parse_blueprint(&format!("@fret(1)\n{frames}"))?;
+    fn argument(value: impl Into<UiValue>) -> Entry {
+        Entry {
+            name: None,
+            span: SourceSpan::default(),
+            annotation: None,
+            value: Literal(value.into()),
+        }
+    }
+
+    fn field(name: &str, value: impl Into<UiValue>) -> Entry {
+        Entry {
+            name: Some(name.into()),
+            ..argument(value)
+        }
+    }
+
+    fn node(tag: &str, entries: impl Into<Arc<[Entry]>>, children: Vec<Node>) -> Node {
+        Node {
+            tag: tag.into(),
+            entries: entries.into(),
+            has_block: !children.is_empty(),
+            children,
+            span: SourceSpan::default(),
+            exported: false,
+        }
+    }
+
+    fn with_fields(mut node: Node, fields: impl IntoIterator<Item = Entry>) -> Node {
+        let mut entries = node.entries.to_vec();
+        entries.extend(fields);
+        node.entries = entries.into();
+        node
+    }
+
+    fn edge(from: &str, to: &str, children: Vec<Node>) -> Node {
+        node("@edge", [field("from", from), field("to", to)], children)
+    }
+
+    fn track(tag: &str, name: &str, target: &str, duration: impl Into<UiValue>) -> Node {
+        node(
+            tag,
+            [
+                argument(name),
+                field("target", target),
+                field("duration", duration),
+                field("curve", "linear"),
+            ],
+            vec![],
+        )
+    }
+
+    fn opacity(target: &str, duration: i64) -> Node {
+        track("transition", "opacity", target, duration)
+    }
+
+    fn cue(name: &str, at: i64) -> Node {
+        node("cue", [argument(name), field("at", at)], vec![])
+    }
+
+    fn frame(offset: f64, children: Vec<Node>) -> Node {
+        node("at", [argument(offset)], children)
+    }
+
+    fn fade(mut frames: Vec<Node>) -> Node {
+        for (index, frame) in frames.iter_mut().enumerate() {
+            for child in &mut frame.children {
+                Arc::make_mut(&mut child.entries)[0].span.start = index;
+            }
+        }
+        node("keyframes", [argument("fade")], frames)
+    }
+
+    fn linked(
+        edges: Vec<Node>,
+        declarations: Vec<Node>,
+        domain: &MatchDomain,
+        limits: Limits,
+    ) -> Checked<Program> {
+        let declaration = node("@choreography", [argument("flow")], edges);
+        let source = UiBlueprint {
+            declarations,
+            ..Default::default()
+        };
         let frames = keyframes(&source, None)?;
         Program::link(
             &declaration,
@@ -750,15 +775,22 @@ mod tests {
     #[test]
     fn exact_edges_preempt_wildcards_and_ids_dedup_within_an_epoch() {
         let program = linked(
-            r#"
-            from * -> B { cue("audio/wild") at 0ms }
-            from Mode::A -> Mode::B {
-                cue("audio/late") at 20ms
-                cue("audio/first", param: 0.75, haptic: "light") at 0ms
-                cue("audio/tie") at 0ms
-            }
-        "#,
-            "",
+            vec![
+                edge("*", "B", vec![cue("audio/wild", 0)]),
+                edge(
+                    "Mode::A",
+                    "Mode::B",
+                    vec![
+                        cue("audio/late", 20),
+                        with_fields(
+                            cue("audio/first", 0),
+                            [field("param", 0.75), field("haptic", "light")],
+                        ),
+                        cue("audio/tie", 0),
+                    ],
+                ),
+            ],
+            vec![],
             &domain(),
             LIMITS,
         )
@@ -842,16 +874,39 @@ mod tests {
     #[test]
     fn wait_exit_uses_only_admitted_retiring_generations_and_caps_the_barrier() {
         let program = linked(
-            r#"
-            from A -> B {
-                handoff: wait-exit
-                &absent { transition opacity duration: 1000ms curve: "linear" phase: exit }
-                &outgoing { transition opacity duration: 100ms curve: "linear" phase: exit at 10ms }
-                &live { play fade duration: 100ms curve: "linear" at 20ms }
-                cue("audio/edge") at 0ms
-            }
-        "#,
-            "keyframes fade { from { opacity: $(alpha) }; to { opacity: 1 } }",
+            vec![with_fields(
+                edge(
+                    "A",
+                    "B",
+                    vec![
+                        with_fields(opacity("absent", 1000), [field("phase", "exit")]),
+                        with_fields(
+                            opacity("outgoing", 100),
+                            [field("phase", "exit"), field("at", 10_i64)],
+                        ),
+                        with_fields(
+                            track("play", "fade", "live", 100_i64),
+                            [field("at", 20_i64)],
+                        ),
+                        cue("audio/edge", 0),
+                    ],
+                ),
+                [field("handoff", "wait-exit")],
+            )],
+            vec![fade(vec![
+                frame(
+                    0.0,
+                    vec![node(
+                        "opacity",
+                        [Entry {
+                            value: PropExpr::Token("$alpha".into()),
+                            ..argument(0.0)
+                        }],
+                        vec![],
+                    )],
+                ),
+                frame(1.0, vec![node("opacity", [argument(1.0)], vec![])]),
+            ])],
             &domain(),
             LIMITS,
         )
@@ -900,20 +955,32 @@ mod tests {
     #[test]
     fn empty_barrier_and_overlap_keep_distinct_clocks() {
         let program = linked(
-            r#"
-            from A -> B {
-                handoff: wait-exit
-                &absent { transition opacity duration: 1000ms curve: "linear" phase: exit }
-                cue("audio/empty") at 0ms
-            }
-            from B -> C {
-                handoff: overlap(75ms)
-                &outgoing { transition opacity duration: 20ms curve: "linear" phase: exit }
-                &live { transition opacity duration: 100ms curve: "linear" }
-                cue("audio/overlap") at 0ms
-            }
-        "#,
-            "",
+            vec![
+                with_fields(
+                    edge(
+                        "A",
+                        "B",
+                        vec![
+                            with_fields(opacity("absent", 1000), [field("phase", "exit")]),
+                            cue("audio/empty", 0),
+                        ],
+                    ),
+                    [field("handoff", "wait-exit")],
+                ),
+                with_fields(
+                    edge(
+                        "B",
+                        "C",
+                        vec![
+                            with_fields(opacity("outgoing", 20), [field("phase", "exit")]),
+                            opacity("live", 100),
+                            cue("audio/overlap", 0),
+                        ],
+                    ),
+                    [field("handoff", "overlap"), field("overlap", 75_i64)],
+                ),
+            ],
+            vec![],
             &domain(),
             LIMITS,
         )
@@ -965,17 +1032,19 @@ mod tests {
     #[test]
     fn failed_candidates_and_interruption_preserve_the_sampled_clock_pose() {
         let program = linked(
-            r#"
-            from A -> B {
-                &live { transition opacity duration: 100ms curve: "linear" }
-                cue("audio/cancelled") at 90ms
-            }
-            from B -> C {
-                &live { transition opacity duration: 100ms curve: "linear" }
-                cue("audio/replacement") at 0ms
-            }
-        "#,
-            "",
+            vec![
+                edge(
+                    "A",
+                    "B",
+                    vec![opacity("live", 100), cue("audio/cancelled", 90)],
+                ),
+                edge(
+                    "B",
+                    "C",
+                    vec![opacity("live", 100), cue("audio/replacement", 0)],
+                ),
+            ],
+            vec![],
             &domain(),
             LIMITS,
         )
@@ -1033,24 +1102,42 @@ mod tests {
 
     #[test]
     fn reduced_motion_releases_leases_and_skips_decorative_markers() {
-        let frames = r#"
-            action finished() = "finished"
-            keyframes fade {
-                from { opacity: 0; @cue(marker, "audio/decorative") }
-                50% { @cue(marker, "audio/intermediate") }
-                to { opacity: 1; emit finished() }
-            }
-        "#;
         let program = linked(
-            r#"
-            from A -> B {
-                handoff: wait-exit
-                &outgoing { transition opacity duration: 500ms curve: "linear" phase: exit }
-                &live { play fade duration: 100ms curve: "linear" }
-                cue("audio/edge") at 0ms
-            }
-        "#,
-            frames,
+            vec![with_fields(
+                edge(
+                    "A",
+                    "B",
+                    vec![
+                        with_fields(opacity("outgoing", 500), [field("phase", "exit")]),
+                        track("play", "fade", "live", 100_i64),
+                        cue("audio/edge", 0),
+                    ],
+                ),
+                [field("handoff", "wait-exit")],
+            )],
+            vec![
+                node("action", [argument("finished")], vec![]),
+                fade(vec![
+                    frame(
+                        0.0,
+                        vec![
+                            node("opacity", [argument(0.0)], vec![]),
+                            node("cue", [argument("audio/decorative")], vec![]),
+                        ],
+                    ),
+                    frame(
+                        0.5,
+                        vec![node("cue", [argument("audio/intermediate")], vec![])],
+                    ),
+                    frame(
+                        1.0,
+                        vec![
+                            node("opacity", [argument(1.0)], vec![]),
+                            node("emit", [argument("finished")], vec![]),
+                        ],
+                    ),
+                ]),
+            ],
             &domain(),
             LIMITS,
         )
@@ -1097,11 +1184,11 @@ mod tests {
             unreachable!()
         };
         cases[0].payload = Some(ExprType::new(ValueKind::I64, false));
-        assert!(linked("", "", &payload, LIMITS).is_err());
+        assert!(linked(vec![], vec![], &payload, LIMITS).is_err());
         assert!(
             linked(
-                "",
-                "",
+                vec![],
+                vec![],
                 &domain(),
                 Limits {
                     edge_slots: 19,
@@ -1110,46 +1197,48 @@ mod tests {
             )
             .is_err()
         );
+        let on_edge = |children| vec![edge("A", "B", children)];
         for invalid in [
-            "from A -> Missing {}",
-            "from Different::A -> B {}",
-            "from A -> B {}\nfrom A -> B {}",
-            "from * -> B {}\nfrom * -> B {}",
-            r#"from A -> B { &recurring { transition opacity duration: 1ms curve: "linear" } }"#,
-            r#"from A -> B { &live { transition opacity duration: 1ms curve: "invented" } }"#,
-            r#"from A -> B { &live { transition opacity duration: dynamic curve: "linear" } }"#,
-            r#"from A -> B { &live { transition opacity duration: 1ms curve: "linear" }; &alias { transition opacity duration: 1ms curve: "linear" } }"#,
-            r#"from A -> B { &live { transition bg duration: 1ms curve: "linear"; transition background duration: 1ms curve: "linear" } }"#,
-            r#"from A -> B { &live { transition shadow-offset duration: 1ms curve: "linear"; transition shadow-offset-y duration: 1ms curve: "linear" } }"#,
+            vec![edge("A", "Missing", vec![])],
+            vec![edge("Different::A", "B", vec![])],
+            vec![edge("A", "B", vec![]); 2],
+            vec![edge("*", "B", vec![]); 2],
+            on_edge(vec![opacity("recurring", 1)]),
+            on_edge(vec![with_fields(
+                opacity("live", 1),
+                [field("curve", "invented")],
+            )]),
+            on_edge(vec![track("transition", "opacity", "live", "dynamic")]),
+            on_edge(vec![opacity("live", 1), opacity("alias", 1)]),
+            on_edge(vec![
+                track("transition", "bg", "live", 1_i64),
+                track("transition", "background", "live", 1_i64),
+            ]),
+            on_edge(vec![
+                track("transition", "shadow-offset", "live", 1_i64),
+                track("transition", "shadow-offset-y", "live", 1_i64),
+            ]),
         ] {
-            assert!(linked(invalid, "", &domain(), LIMITS).is_err(), "{invalid}");
+            assert!(linked(invalid, vec![], &domain(), LIMITS).is_err());
         }
     }
 
     #[test]
     fn compiler_sites_admit_forward_handles_only_in_proved_singleton_scopes() {
-        let source = parse_blueprint(
-            r#"@fret(1)
-        template App {
-            box &always
-            if (show) @key("panel") {
-                box {
-                    box &optional
-                }
-            }
-            if (other) {
-                box &unproved
-            }
-            for item in (rows) key(item.id) {
-                box &recurring
-            }
-            box &duplicate
-            box &duplicate
-        }"#,
-        )
-        .unwrap();
-        let body = &source.declarations("template").next().unwrap().children;
-        let targets = Targets::index(body, |node| match node.tag.as_str() {
+        let named = |name| node("box", [field("@handle", name)], vec![]);
+        let body = [
+            named("always"),
+            node(
+                "if",
+                [field("@site-key", "panel")],
+                vec![node("box", [], vec![named("optional")])],
+            ),
+            node("if", [], vec![named("unproved")]),
+            node("for", [], vec![named("recurring")]),
+            named("duplicate"),
+            named("duplicate"),
+        ];
+        let targets = Targets::index(&body, |node| match node.tag.as_str() {
             "if" => node.key().map(Into::into),
             _ => node.text("@handle").map(Into::into),
         });
@@ -1162,20 +1251,34 @@ mod tests {
 
     #[test]
     fn zero_time_play_snaps_and_orders_collapsed_markers_by_source() {
-        let frames = r#"
-            keyframes fade {
-                to { opacity: 1; @cue(marker, "audio/authored-first") }
-                from { opacity: 0; @cue(marker, "audio/authored-second") }
-            }
-        "#;
         let program = linked(
-            r#"
-            from A -> B {
-                &live { play fade duration: (1ms - 1ms) curve: "ease-out" at 5ms }
-                cue("audio/edge") at 5ms
-            }
-        "#,
-            frames,
+            vec![edge(
+                "A",
+                "B",
+                vec![
+                    with_fields(
+                        track("play", "fade", "live", 0_i64),
+                        [field("curve", "ease-out"), field("at", 5_i64)],
+                    ),
+                    cue("audio/edge", 5),
+                ],
+            )],
+            vec![fade(vec![
+                frame(
+                    1.0,
+                    vec![
+                        node("opacity", [argument(1.0)], vec![]),
+                        node("cue", [argument("audio/authored-first")], vec![]),
+                    ],
+                ),
+                frame(
+                    0.0,
+                    vec![
+                        node("opacity", [argument(0.0)], vec![]),
+                        node("cue", [argument("audio/authored-second")], vec![]),
+                    ],
+                ),
+            ])],
             &domain(),
             LIMITS,
         )
@@ -1214,10 +1317,11 @@ mod tests {
     #[test]
     fn infinite_style_animation_cannot_join_the_wait_exit_barrier() {
         let program = linked(
-            r#"
-            from A -> B { handoff: wait-exit; cue("audio/start") at 0ms }
-        "#,
-            "",
+            vec![with_fields(
+                edge("A", "B", vec![cue("audio/start", 0)]),
+                [field("handoff", "wait-exit")],
+            )],
+            vec![],
             &domain(),
             LIMITS,
         )

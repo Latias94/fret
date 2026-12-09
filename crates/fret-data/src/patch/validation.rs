@@ -272,7 +272,6 @@ pub(super) fn validate_source(module: &CompiledModule, source: &UiBlueprint) -> 
     SourceValidation::new(module, source, false)?.declarations()
 }
 
-#[cfg(feature = "source")]
 pub(super) fn validate_control_descriptors(tags: &[TagSpec]) -> Parsed<()> {
     for (index, tag) in tags.iter().enumerate() {
         if tags[..index]
@@ -399,8 +398,7 @@ pub(super) fn validate_properties(module: &CompiledModule) -> Vec<BlueprintError
         Ok(validation) => validation,
         Err(error) => return vec![error],
     };
-    let mut errors: Vec<_> = validation.declarations().err().into_iter().collect();
-    validation.style_properties(&mut errors);
+    let errors: Vec<_> = validation.declarations().err().into_iter().collect();
     errors
 }
 
@@ -1203,22 +1201,6 @@ impl<'a> SourceValidation<'a> {
                 "focus request requires exactly one concrete root",
             )?;
         }
-        if call
-            .children
-            .iter()
-            .filter_map(|block| self.module.attached_styles.get(block.span))
-            .any(|rule| rule.targets_root())
-        {
-            let scope = PartScope::default();
-            let bounds = self.root_bounds(
-                &self.source.declarations[index].children,
-                PartScope::callee(call, &scope),
-            )?;
-            call.span.ensure(
-                bounds == (1, 1),
-                "instance style requires exactly one concrete root",
-            )?;
-        }
         if !forwards_rest(call) {
             for parameter in &signature.required {
                 let name = parameter.name()?;
@@ -1681,34 +1663,6 @@ impl<'a> SourceValidation<'a> {
             );
         }
         Ok(())
-    }
-
-    fn style_properties(&self, errors: &mut Vec<BlueprintError>) {
-        let module = self.module;
-        let rules = module
-            .base
-            .sheet
-            .rules
-            .iter()
-            .chain(module.rules(module.themes.keys().map(SmolStr::as_str)));
-        for rule in rules {
-            let tag = rule.selector.tag();
-            for (node, effect) in &rule.properties {
-                let name = canonical_property(tag, &node.tag);
-                let subject = if (tag.as_str(), name) == ("render-slot", "id") {
-                    tag.as_str()
-                } else {
-                    ""
-                };
-                if effect.is_none()
-                    && let Some(kind) = property_kind(tag, name, module.custom_tags())
-                    && let Some(entry) = node.arg(0)
-                    && let Err(error) = self.check_property(subject, name, kind, entry, &[])
-                {
-                    errors.push(error);
-                }
-            }
-        }
     }
 
     fn check_argument(
@@ -2973,13 +2927,12 @@ fn missing_part(tag: &'static str, span: Span, part: &PartSpec, actual: usize) -
     .into())
 }
 
-/// Hit, layout and selector inputs can govern a descendant's route even if that
+/// Hit and layout inputs can govern a descendant's route even if that
 /// descendant itself reads no private values.
 pub(super) fn validate_effect_ownership(
     module: &CompiledModule,
     store: &crate::DataStore,
     roots: &[Desired],
-    themes: &[SmolStr],
 ) -> Parsed<()> {
     use super::{PropertyValue, admission::PrivateTextGeometry};
     use crate::motion::Effect;
@@ -3034,17 +2987,13 @@ pub(super) fn validate_effect_ownership(
         };
         ancestors.pop();
         let node = &item.node;
-        let properties = || node.props.iter().chain(&node.rules.props);
+        let properties = || node.props.iter();
         let local_effect = item.handlers.is_some()
             || node.focus_request.is_some()
             || properties().any(|property| {
                 matches!(
                     property.1,
                     PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
-                ) || matches!(
-                    &property.1,
-                    PropertyValue::Declaration(_, Effect::Animation(_, Some(timeline)))
-                        if timeline.has_markers()
                 )
             });
         if local_effect && let Some(span) = branch.contained {
@@ -3056,7 +3005,6 @@ pub(super) fn validate_effect_ownership(
         for property in properties() {
             if let Some(span) = private_geometry_input(module, store, node, property) {
                 if property.0 == "value"
-                    && !module.selector_attrs.contains("value")
                     && crate::schema::is_text_tag(&node.tag)
                     && !matches!(node.tag.as_str(), "button" | "rich_text")
                     && item.children.is_empty()
@@ -3074,7 +3022,6 @@ pub(super) fn validate_effect_ownership(
                 module,
                 item,
                 &ancestors,
-                themes,
                 local_text.is_some(),
             ) {
                 PrivateTextGeometry::Inline => {}
@@ -3137,24 +3084,19 @@ pub(super) fn validate_live_effect_ownership(
             ..
         } = pending.pop().expect("active part");
         if let Some(node) = nodes.get(id) {
-            let properties = || node.props.iter().chain(&node.rules.props);
+            let properties = || node.props.iter();
             let local_effect = store.has_node_handlers(tree.id(), id)
                 || node.focus_request.is_some()
                 || properties().any(|property| {
                     matches!(
                         property.1,
                         PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
-                    ) || matches!(
-                        &property.1,
-                        PropertyValue::Declaration(_, Effect::Animation(_, Some(timeline)))
-                            if timeline.has_markers()
                     )
                 });
             scope.effects |= local_effect;
             for property in properties() {
                 if let Some(span) = private_geometry_input(module, store, node, property) {
                     let contained_leaf_text = property.0 == "value"
-                        && !module.selector_attrs.contains("value")
                         && crate::schema::is_text_tag(&node.tag)
                         && !matches!(node.tag.as_str(), "button" | "rich_text")
                         && tree.children(id).is_empty()
@@ -3181,33 +3123,7 @@ pub(super) fn validate_live_effect_ownership(
     Ok(())
 }
 
-const PRIVATE_GEOMETRY: &str =
-    "secret expression controls observable layout, picking or selector state";
-
-pub(super) fn has_private_geometry(
-    module: &CompiledModule,
-    store: &crate::DataStore,
-    node: &MountedNode,
-) -> bool {
-    node.props
-        .iter()
-        .chain(&node.rules.props)
-        .any(|property| private_geometry_input(module, store, node, property).is_some())
-}
-
-pub(super) fn validate_private_geometry<'a>(
-    module: &CompiledModule,
-    store: &crate::DataStore,
-    node: &MountedNode,
-    mut properties: impl Iterator<Item = &'a super::Property>,
-) -> Parsed<()> {
-    if let Some(span) =
-        properties.find_map(|prop| private_geometry_input(module, store, node, prop))
-    {
-        return fail(span, PRIVATE_GEOMETRY);
-    }
-    Ok(())
-}
+const PRIVATE_GEOMETRY: &str = "secret expression controls observable layout or picking";
 
 fn private_geometry_input(
     module: &CompiledModule,
@@ -3228,10 +3144,7 @@ fn private_geometry_input(
 pub(super) fn private_geometry_property(module: &CompiledModule, tag: &str, name: &str) -> bool {
     use crate::schema::PropertyEffect;
 
-    module.selector_attrs.contains(name)
-        || name.starts_with("class:")
-        || name.starts_with("@fact:")
-        || matches!(name, "@caller-class" | "part" | "secret" | "placeholder")
+    matches!(name, "part" | "secret" | "placeholder")
         || crate::schema::resolve_property_effects(tag, name, module.custom_tags()).is_some_and(
             |effects| {
                 [
@@ -3494,12 +3407,7 @@ impl PartKeys {
 }
 
 fn mounted_part_key(node: &MountedNode) -> (Option<&str>, Option<&str>) {
-    match node
-        .props
-        .iter()
-        .chain(&node.rules.props)
-        .rfind(|prop| prop.0 == "item-key")
-    {
+    match node.props.iter().rfind(|prop| prop.0 == "item-key") {
         Some(super::Property(_, super::PropertyValue::Literal(value), _)) => (value.as_str(), None),
         Some(_) => (None, None),
         None => (
@@ -3671,7 +3579,7 @@ fn validate_parts(module: &CompiledModule, roots: &[Desired]) -> Parsed<()> {
     Ok(())
 }
 
-/// Validates a batch of proposed selector part names against their owning controllers.
+/// Validates a batch of proposed part names against their owning controllers.
 pub(super) fn validate_part_changes(
     module: &CompiledModule,
     tree: &UiTree,

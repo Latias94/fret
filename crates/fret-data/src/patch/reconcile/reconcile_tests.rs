@@ -1,12 +1,15 @@
 use super::*;
 
-use crate::parse_blueprint;
+use crate::expr::{
+    CompiledExpr,
+    tests::{at_least, sum as add},
+};
+use crate::patch::test_support::{BlueprintFixture, arg, node, prop, state, template};
 use crate::patch::*;
 use fret_core::{ChangeSource, EditMode, UiAction};
 
-fn tracked(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
-    parse_blueprint(source)
-        .unwrap()
+fn tracked(source: UiBlueprint, tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
+    source
         .compile(&[])
         .unwrap()
         .mount(
@@ -21,8 +24,41 @@ fn tracked(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBlu
         .unwrap()
 }
 
+fn tracked_text(
+    name: &str,
+    path: &str,
+    tree: &mut UiTree,
+    store: &mut DataStore,
+) -> MountedBlueprint {
+    let fixture = BlueprintFixture::default();
+    let text = node("text", [prop("key", name), fixture.read("value", path)], []);
+    tracked(fixture.finish([template("Main", [text])]), tree, store)
+}
+
+fn increment(fixture: &BlueprintFixture) -> BlueprintNode {
+    let next = add(fixture.path("count"), CompiledExpr::literal(1_i64.into()));
+    node(
+        "set",
+        [fixture.target("count"), fixture.expression(None, next)],
+        [],
+    )
+}
+
+fn rows(fixture: &BlueprintFixture) -> BlueprintNode {
+    node(
+        "for",
+        [
+            fixture.read("in", "rows"),
+            prop("item", "row"),
+            prop("key", "self"),
+        ],
+        [node("text", [fixture.read("value", "row")], [])],
+    )
+}
+
 #[test]
 fn diamond_publication_is_atomic_in_both_mount_orders() {
+    use crate::expr::tests::product;
     use crate::frame::PublishedBatch;
     use fret_core::{FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage};
     use std::sync::Mutex;
@@ -45,58 +81,75 @@ fn diamond_publication_is_atomic_in_both_mount_orders() {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let host = store.path("external");
-        let rows = store.path("rows");
+        let row_path = store.path("rows");
         assert!(store.set(host, 0_i64.into()));
-        assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+        assert!(store.set(row_path, vec![1_i64.into(), 1_i64.into()].into()));
+        let fixture = BlueprintFixture::default();
+        let click = node(
+            "on",
+            [arg("click")],
+            [
+                increment(&fixture),
+                node(
+                    "write-intent",
+                    [
+                        fixture.target("external"),
+                        fixture.expression(None, fixture.path("count")),
+                    ],
+                    [],
+                ),
+            ],
+        );
+        let button = node(
+            "button",
+            [prop("key", "step"), fixture.read("value", "count")],
+            [click],
+        );
+        let branch = node(
+            "if",
+            [fixture.expression(None, at_least(fixture.path("count"), 2_i64))],
+            [node(
+                "text",
+                [prop("key", "staged"), prop("value", "added")],
+                [],
+            )],
+        );
         let mut source = tracked(
-            r#"@fret(1)
-            state count: Int = 0
-            extern external: Int
-            template Main {
-                button { key: "step"; value: count; on click => { set count = count + 1; emit write_intent(external, count); } }
-                if (count >= 2) { text { key: "staged"; value: "added"; } }
-            }"#,
+            fixture.finish([
+                state("count", "int", 0_i64),
+                node("extern", [arg("external"), arg("int")], []),
+                template("Main", [button, branch]),
+            ]),
             &mut tree,
             &mut store,
         );
         let button = tree.find_by_key(source.root(), "step").unwrap();
         let count = source.module_local_path(&store, button, "count").unwrap();
         let [left, right, sum] = ["left", "right", "sum"].map(|name| store.path(name));
-        let compile = |text, inputs: &[(&str, PathId)]| {
-            crate::expr::CompiledExpr::compile_expr(text, |path| {
-                inputs
-                    .iter()
-                    .find_map(|&(name, id)| (name == path).then_some(id))
-                    .unwrap()
-            })
-            .unwrap()
-        };
+        let read = CompiledExpr::Direct;
+        let number = |value: i64| CompiledExpr::literal(value.into());
         store
             .replace_computed([
-                (
-                    sum,
-                    Some(compile("left + right", &[("left", left), ("right", right)])),
-                ),
-                (right, Some(compile("count * 4", &[("count", count)]))),
-                (left, Some(compile("count + 2", &[("count", count)]))),
+                (sum, Some(add(read(left), read(right)))),
+                (right, Some(product(read(count), number(4)))),
+                (left, Some(add(read(count), number(2)))),
             ])
             .unwrap();
-        let mut a = tracked(
-            "@fret(1)\ntemplate Main { text { key: \"left\"; value: left; } }",
-            &mut tree,
-            &mut store,
+        let mut a = tracked_text("left", "left", &mut tree, &mut store);
+        let mut b = tracked_text("right", "right", &mut tree, &mut store);
+        let fixture = BlueprintFixture::default();
+        let sum_text = node(
+            "text",
+            [prop("key", "sum"), fixture.read("value", "sum")],
+            [],
         );
-        let mut b = tracked(
-            "@fret(1)\ntemplate Main { text { key: \"right\"; value: right; } }",
-            &mut tree,
-            &mut store,
+        let branch = node(
+            "if",
+            [fixture.expression(None, at_least(fixture.path("sum"), 12_i64))],
+            [rows(&fixture)],
         );
         let mut consumer = tracked(
-            r#"@fret(1)
-            template Main {
-                text { key: "sum"; value: sum; }
-                if (sum >= 12) { for row in (rows) key (row.self) { text { value: row; } } }
-            }"#,
+            fixture.finish([template("Main", [sum_text, branch])]),
             &mut tree,
             &mut store,
         );
@@ -184,7 +237,7 @@ fn diamond_publication_is_atomic_in_both_mount_orders() {
         assert_eq!(tree.kind(button), Some(&NodeKind::Text("1".into())));
         assert!(tree.pending_actions().is_empty());
 
-        assert!(store.set(rows, vec![1_i64.into(), 2_i64.into()].into()));
+        assert!(store.set(row_path, vec![1_i64.into(), 2_i64.into()].into()));
         let next = publish(
             &mut tree,
             &mut store,
@@ -249,8 +302,14 @@ fn panicking_observer_leaves_the_committed_batch_reusable() {
     let mut store = DataStore::new();
     let show = store.path("show");
     assert!(store.set(show, false.into()));
+    let fixture = BlueprintFixture::default();
+    let branch = node(
+        "if",
+        [fixture.expression(None, fixture.path("show"))],
+        [node("box", [prop("key", "child")], [])],
+    );
     let mut mount = tracked(
-        "@fret(1)\ntemplate Main { if (show) { box { key: \"child\" } } }",
+        fixture.finish([template("Main", [branch])]),
         &mut tree,
         &mut store,
     );
@@ -297,10 +356,14 @@ fn panicking_localizer_rolls_back_the_prepare_journal_and_preserves_the_input() 
 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
+    let fixture = BlueprintFixture::default();
+    let button = node(
+        "box",
+        [prop("key", "button")],
+        [node("on", [arg("click")], [increment(&fixture)])],
+    );
     let mut mount = tracked(
-        r#"@fret(1)
-        state count: Int = 0
-        template Main { box { key: "button"; on click => set count = count + 1 } }"#,
+        fixture.finish([state("count", "int", 0_i64), template("Main", [button])]),
         &mut tree,
         &mut store,
     );
@@ -338,19 +401,24 @@ fn an_externally_removed_root_retires_only_its_mount() {
         let mut store = DataStore::new();
         let input = store.path("input");
         assert!(store.set(input, 1_i64.into()));
+        let fixture = BlueprintFixture::default();
+        let editor = node(
+            "text_input",
+            [
+                prop("key", "editor"),
+                fixture.write("bind:value", "saved", fixture.path("saved")),
+            ],
+            [],
+        );
         let mut lost = tracked(
-            r#"@fret(1)
-            state saved: String = "draft"
-            template Main { text_input { key: "editor"; value <=> saved; } }
-            "#,
+            fixture.finish([
+                state("saved", "string", "draft"),
+                template("Main", [editor]),
+            ]),
             &mut tree,
             &mut store,
         );
-        let mut sibling = tracked(
-            "@fret(1)\ntemplate Main { text { key: \"alive\"; value: input; } }",
-            &mut tree,
-            &mut store,
-        );
+        let mut sibling = tracked_text("alive", "input", &mut tree, &mut store);
         let editor = tree.find_by_key(lost.root(), "editor").unwrap();
         let alive = tree.find_by_key(sibling.root(), "alive").unwrap();
         let path = lost.write_binding(editor, "value").unwrap().path;
@@ -401,22 +469,39 @@ fn closing_controller_layer_keeps_its_paint_through_the_post_publish_callback() 
     let payload = store.path("payload");
     assert!(store.set(shown, true.into()));
     assert!(store.set(payload, "before".into()));
-    let mut mount = parse_blueprint(
-        r#"@fret(1)
-        template Main {
-            dialog { key: "dialog"; open: shown;
-                box @part(content) { key: "panel";
-                    text { key: "message"; value: payload; }
-                    if (shown) { text { key: "detail"; value: "Detail"; } }
-                }
-            }
-        }"#,
-    )
-    .unwrap()
-    .compile(&[DIALOG])
-    .unwrap()
-    .mount(&mut tree, &mut store, "Main", MountOptions::default())
-    .unwrap();
+    let fixture = BlueprintFixture::default();
+    let detail = node(
+        "if",
+        [fixture.expression(None, fixture.path("shown"))],
+        [node(
+            "text",
+            [prop("key", "detail"), prop("value", "Detail")],
+            [],
+        )],
+    );
+    let panel = node(
+        "box",
+        [prop("part", "content"), prop("key", "panel")],
+        [
+            node(
+                "text",
+                [prop("key", "message"), fixture.read("value", "payload")],
+                [],
+            ),
+            detail,
+        ],
+    );
+    let dialog = node(
+        "dialog",
+        [prop("key", "dialog"), fixture.read("open", "shown")],
+        [panel],
+    );
+    let mut mount = fixture
+        .finish([template("Main", [dialog])])
+        .compile(&[DIALOG])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
     let dialog = tree.find_by_key(mount.root(), "dialog").unwrap();
     let panel = tree.find_by_key(dialog, "panel").unwrap();
     let message = tree.find_by_key(panel, "message").unwrap();
@@ -443,48 +528,36 @@ fn closing_controller_layer_keeps_its_paint_through_the_post_publish_callback() 
 }
 
 #[test]
+#[cfg(feature = "hot-reload")]
 fn deep_mount_reload_rollback_and_drop_fit_a_debug_thread() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            let depth = 60;
-            let source = format!(
-                "@fret(1)\ntemplate Main {{ {} text {{ key: \"deep\"; value: \"old\"; }} {} }}",
-                "box {\n".repeat(depth),
-                "}\n".repeat(depth)
+            let body = (0..60).fold(
+                node("text", [prop("key", "deep"), prop("value", "old")], []),
+                |child, _| node("box", [], [child]),
             );
+            let source = BlueprintFixture::default().finish([template("Main", [body])]);
             let mut tree = UiTree::new();
             let mut store = DataStore::new();
-            let mut mount = tracked(&source, &mut tree, &mut store);
+            let mut reloaded = source.clone();
+            let mut mount = tracked(source, &mut tree, &mut store);
             let leaf = tree.find_by_key(mount.root(), "deep").unwrap();
             mount.take_delta(&mut store);
-            let reloaded = source.replace("\"old\"", "\"new\"");
-            patch_blueprint(
-                &mut tree,
-                &mut store,
-                &mut mount,
-                parse_blueprint(&reloaded).unwrap(),
-            )
-            .unwrap();
+            let mut child = &mut reloaded.declarations[0];
+            while !child.children.is_empty() {
+                child = &mut child.children[0];
+            }
+            Arc::make_mut(&mut child.entries)[1].value = crate::PropExpr::Literal("new".into());
+            patch_blueprint(&mut tree, &mut store, &mut mount, reloaded.clone()).unwrap();
             assert_eq!(tree.kind(leaf), Some(&NodeKind::Text("new".into())));
 
-            let rows = store.path("rows");
-            assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
-            let mut rejected = reloaded;
-            let end = rejected.rfind('}').unwrap();
-            rejected.insert_str(
-                end,
-                "for row in (rows) key (row.self) { text { value: row; } }\n",
-            );
-            assert!(
-                patch_blueprint(
-                    &mut tree,
-                    &mut store,
-                    &mut mount,
-                    parse_blueprint(&rejected).unwrap()
-                )
-                .is_err()
-            );
+            let row_path = store.path("rows");
+            assert!(store.set(row_path, vec![1_i64.into(), 1_i64.into()].into()));
+            let fixture = BlueprintFixture::default();
+            reloaded.declarations[0].children.push(rows(&fixture));
+            let rejected = fixture.finish(reloaded.declarations);
+            assert!(patch_blueprint(&mut tree, &mut store, &mut mount, rejected).is_err());
             assert_eq!(tree.kind(leaf), Some(&NodeKind::Text("new".into())));
             assert!(mount.unmount(&mut tree, &mut store).removed.contains(&leaf));
             assert!(tree.kind(leaf).is_none());
@@ -497,23 +570,24 @@ fn deep_mount_reload_rollback_and_drop_fit_a_debug_thread() {
 
 #[test]
 fn structural_rebuilds_reuse_the_link_index_without_retiring_nodes() {
-    let source = parse_blueprint(
-        r##"
-        @fret(1)
-
-        template Main {
-            if (epoch >= 0) {
-                text &caption {
-                    value: "Caption"
-                }
-                button &target {
-                    labelled-by: "#caption"
-                }
-            }
-        }
-    "##,
-    )
-    .unwrap();
+    let fixture = BlueprintFixture::default();
+    let branch = node(
+        "if",
+        [fixture.expression(None, at_least(fixture.path("epoch"), 0_i64))],
+        [
+            node(
+                "text",
+                [prop("@handle", "caption"), prop("value", "Caption")],
+                [],
+            ),
+            node(
+                "button",
+                [prop("@handle", "target"), prop("labelled-by", "#caption")],
+                [],
+            ),
+        ],
+    );
+    let source = fixture.finish([template("Main", [branch])]);
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let epoch = store.key::<i64>("epoch");
@@ -557,44 +631,130 @@ fn forwarded_lexical_semantic_refs_follow_target_scope_and_lifetime() {
     let mut store = DataStore::new();
     let show_hint = store.key::<bool>("show_hint");
     assert!(store.set_typed(show_hint, true));
+    let fixture = BlueprintFixture::default();
+    let show = || {
+        node(
+            "param",
+            [arg("show"), prop("required", true), prop("type", "bool")],
+            [],
+        )
+    };
+    let editor = template(
+        "Editor",
+        [
+            fixture.typed(
+                node(
+                    "param",
+                    [arg("hint_ref"), arg(UiValue::Null), prop("type", "string?")],
+                    [],
+                ),
+                "NodeRef?",
+            ),
+            node(
+                "box",
+                [prop("@handle", "receiver")],
+                [
+                    node(
+                        "text",
+                        [prop("@handle", "hint"), prop("value", "Local hint")],
+                        [],
+                    ),
+                    node(
+                        "text_input",
+                        [
+                            prop("@handle", "entry"),
+                            fixture.read("described-by", "hint_ref"),
+                            prop("labelled-by", "#hint"),
+                        ],
+                        [],
+                    ),
+                ],
+            ),
+        ],
+    );
+    let field = template(
+        "Field",
+        [
+            show(),
+            node(
+                "box",
+                [prop("@handle", "field")],
+                [
+                    node(
+                        "if",
+                        [
+                            fixture.expression(None, fixture.path("show")),
+                            prop("@site-key", "hint-branch"),
+                        ],
+                        [node(
+                            "text",
+                            [prop("@handle", "hint"), prop("value", "Field hint")],
+                            [],
+                        )],
+                    ),
+                    node(
+                        "slot",
+                        [arg("control"), fixture.read("hint_ref", "&hint")],
+                        [],
+                    ),
+                ],
+            ),
+        ],
+    );
+    let projected = template(
+        "ProjectedField",
+        [
+            show(),
+            node(
+                "use",
+                [arg("Field"), fixture.read("show", "show")],
+                [node(
+                    "slot",
+                    [arg("control"), prop("@slot-import:hint_ref", "hint_ref")],
+                    [node(
+                        "use",
+                        [arg("Editor"), fixture.read("hint_ref", "hint_ref")],
+                        [],
+                    )],
+                )],
+            ),
+        ],
+    );
+    let main = template(
+        "Main",
+        [
+            node(
+                "use",
+                [
+                    arg("ProjectedField"),
+                    prop("@handle", "first"),
+                    fixture.read("show", "show_hint"),
+                ],
+                [],
+            ),
+            node(
+                "use",
+                [
+                    arg("ProjectedField"),
+                    prop("@handle", "second"),
+                    prop("show", true),
+                ],
+                [],
+            ),
+        ],
+    );
     let mut mount = tracked(
-        r##"
-        @fret(1)
-
-        extern readonly show_hint: Bool
-
-        template Editor {
-            param hint_ref: NodeRef? = null
-            box &receiver {
-                text &hint { value: "Local hint" }
-                text_input &entry {
-                    described-by: hint_ref
-                    labelled-by: "#hint"
-                }
-            }
-        }
-        template Field {
-            param show: Bool
-            box &field {
-                if (show) @key("hint-branch") {
-                    text &hint { value: "Field hint" }
-                }
-                slot control(hint_ref: &hint)
-            }
-        }
-        template ProjectedField {
-            param show: Bool
-            Field(show: show) {
-                slot control(hint_ref) {
-                    Editor(hint_ref: hint_ref)
-                }
-            }
-        }
-        template Main {
-            ProjectedField &first(show: show_hint)
-            ProjectedField &second(show: true)
-        }
-        "##,
+        fixture.finish([
+            node(
+                "extern",
+                [arg("show_hint"), arg("bool"), prop("read-only", true)],
+                [],
+            ),
+            editor,
+            field,
+            projected,
+            main,
+        ]),
         &mut tree,
         &mut store,
     );

@@ -165,7 +165,6 @@ impl OpenerIndex {
 #[derive(Default)]
 pub(super) struct ThemeTokens {
     frames: FxHashMap<InstanceId, ThemeScope>,
-    rules: FxHashMap<SmolStr, ThemeScope>,
     pending: FxHashMap<PathId, Option<Computed>>,
     pending_span: Option<Span>,
     computed: Option<usize>,
@@ -460,61 +459,6 @@ impl Expansion<'_> {
         Ok(theme)
     }
 
-    pub(super) fn rule_token_scope(
-        &mut self,
-        scope: &Scope<'_>,
-        span: Span,
-        blocks: &[Node],
-    ) -> Checked<ThemeScope> {
-        let address = format_smolstr!(
-            "{}:{}:{:?}:{:?}:{}",
-            span.file_id,
-            span.start,
-            scope.theme.id(),
-            scope.instance,
-            scope.group
-        );
-        if let Some(theme) = self.theme_tokens.rules.get(&address) {
-            return Ok(theme.clone());
-        }
-        let mut definitions = FxHashMap::default();
-        for node in blocks.iter().flat_map(|block| &block.children) {
-            let previous = definitions.insert(
-                inline_token(&self.program.source, node)?,
-                node.require_arg(0)?,
-            );
-            node.span
-                .ensure(previous.is_none(), "duplicate style token")?;
-        }
-        let mut tokens = FxHashMap::default();
-        for (name, entry) in &definitions {
-            let path = format_smolstr!("$rule::{address}::{name}");
-            let path = self.program.intern(
-                self.store,
-                Some(self.namespace),
-                &path,
-                PathOrigin::Token,
-                entry.span,
-            )?;
-            self.scoped_tokens.insert(path);
-            tokens.insert(name.clone(), path);
-        }
-        let frame = Arc::new(ThemeFrame {
-            id: InstanceId(crate::store::next_id()),
-            parent: scope.theme.clone(),
-            named: Arc::default(),
-            tokens,
-        });
-        let theme = ThemeScope(Some(frame.clone()));
-        let lexical = scope.with_theme(theme.clone());
-        for (name, entry) in definitions {
-            let expr = self.bind(&lexical, entry)?;
-            self.queue_scoped_computed(frame.tokens[&name], expr, entry.span)?;
-        }
-        self.theme_tokens.rules.insert(address, theme.clone());
-        Ok(theme)
-    }
-
     pub(super) fn queue_scoped_computed(
         &mut self,
         path: PathId,
@@ -737,11 +681,7 @@ impl Expansion<'_> {
                 let PropertyValue::Bound(expr) = value else {
                     return false;
                 };
-                let read_now = self.program.selector_attrs.contains(name)
-                    || name.starts_with("class:")
-                    || matches!(name.as_str(), "class" | "@caller-class" | "part")
-                    || self.program.rtl_rules && name == "direction";
-                read_now
+                name == "part"
                     && expr
                         .dependencies()
                         .any(|path| self.theme_tokens.pending.contains_key(&path))

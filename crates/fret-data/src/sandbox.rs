@@ -5,7 +5,6 @@ use crate::{
     PathPrivacy, PropExpr, SourceSpan as Span, SymbolKind, UiBlueprint, UiValue,
     asset::{AssetUri, PackageRoots, binding_uri, valid_scheme},
     blueprint::{SourceSpanWire, invalid, namespace_segment},
-    expr::validate_expression_fragment,
     macros::{accessors, data_records},
     patch::{
         CompiledModule, CustomTagSpec, MountOptions, MountedBlueprint, canonical_property, is_flow,
@@ -1138,7 +1137,7 @@ fn edit(
     source: &mut UiBlueprint,
     op: PatchOp,
     writes: &mut FxHashSet<SmolStr>,
-    parse_limits: ParseLimits,
+    _parse_limits: ParseLimits,
 ) -> Checked<()> {
     match op {
         PatchOp::UpsertNode { parent, node } => {
@@ -1181,20 +1180,12 @@ fn edit(
             let (&index, parents) = path.split_last().expect("node address");
             children(&mut source.declarations, parents).remove(index);
         }
-        PatchOp::UpsertStyle { mut style } => {
-            if style.tag != "style" {
-                return Err(invalid(style.span, "expected a style declaration").into());
-            }
-            let selector = style.name()?;
-            let index = source.declarations.iter().rposition(|old| {
-                old.tag == "style"
-                    && old.name().ok() == Some(selector)
-                    && (source.dependencies.is_empty() || old.span.file_id == style.span.file_id)
-            });
-            if let Some(index) = index {
-                style.span.file_id = source.declarations[index].span.file_id;
-            }
-            put(&mut source.declarations, index, style);
+        PatchOp::UpsertStyle { style } => {
+            return Err(invalid(
+                style.span,
+                "Route Ω style edits require recompiling the source document",
+            )
+            .into());
         }
         PatchOp::SetLocalState { path, value } => {
             writes.insert(path.clone());
@@ -1202,12 +1193,7 @@ fn edit(
         }
         PatchOp::SetComputed { path, expression } => {
             writes.remove(&path);
-            let value = {
-                validate_expression_fragment(&expression, parse_limits)
-                    .map_err(|error| invalid(Span::default(), error.to_string()))?;
-                PropExpr::Expression(expression)
-            };
-            definition(source, &path, "computed", value)?;
+            definition(source, &path, "computed", PropExpr::Expression(expression))?;
         }
     }
     Ok(())

@@ -911,68 +911,192 @@ pub(super) fn freeze(tree: &mut UiTree, root: NodeId) {
 #[cfg(test)]
 mod tests {
     use crate::{
+        UiBlueprint,
+        expr::tests::equal,
         frame::{SurfaceFrame, SurfaceFrameInput},
-        parse_blueprint,
+        patch::test_support::{BlueprintFixture, arg, node, prop, px, state, template},
     };
-    use fret_core::{behaviors::Curve, layout::ViewportMetrics};
+    use fret_core::{
+        behaviors::{Curve, TransitionSpec},
+        layout::ViewportMetrics,
+    };
 
     use super::*;
 
-    const SOURCE: &str = r#"@fret(1)
-export enum Mode { First, Second }
-state mode: Mode = First
-state focus_sequence: Int = 0
-state alpha: Number = 1.0
-keyframes outgoing { from { opacity: 1 } to { opacity: 0 } }
-keyframes incoming { from { opacity: 0 } to { opacity: 1 } }
-keyframes ui_slide {
-    from { translate-x: 0px; curve: "ease-in"; }
-    50% { translate-x: 16px; }
-    to { translate-x: 32px; }
-}
-style (.fade) { @transition(opacity, 250ms, "linear") }
-template Main {
-    choreography gameplay(mode) {
-        from First -> Second {
-            handoff: wait-exit
-            &old { play outgoing duration: 250ms curve: "linear" phase: exit }
-            &new { play incoming duration: 250ms curve: "linear" }
-            cue("audio/sim") at 0ms
-        }
+    fn blueprint() -> UiBlueprint {
+        let fixture = BlueprintFixture::default();
+        let play = |sequence, handle, duration, exit| {
+            let mut entries = vec![
+                arg(sequence),
+                prop("target", handle),
+                prop("duration", duration),
+                prop("curve", "linear"),
+            ];
+            if exit {
+                entries.push(prop("phase", "exit"));
+            }
+            node("play", entries, [])
+        };
+        let choreography = |name, wait, events| {
+            let mut edge = vec![prop("from", "First"), prop("to", "Second")];
+            if wait {
+                edge.push(prop("handoff", "wait-exit"));
+            }
+            fixture.typed(
+                node(
+                    "@choreography",
+                    [arg(name), fixture.read("observe", "mode")],
+                    [node("@edge", edge, events)],
+                ),
+                "Mode",
+            )
+        };
+        let game = choreography(
+            "gameplay",
+            true,
+            vec![
+                play("outgoing", "old", 250.0, true),
+                play("incoming", "new", 250.0, false),
+                node("cue", [arg("audio/sim"), prop("at", 0.0)], []),
+            ],
+        );
+        let ui = choreography(
+            "interface",
+            false,
+            vec![
+                play("ui_slide", "steady", 500.0, false),
+                node("cue", [arg("audio/real"), prop("at", 62.5)], []),
+            ],
+        );
+        let frame = |offset: f64, property, value: UiValue, easing| {
+            let mut properties = vec![node(property, [arg(value)], [])];
+            if let Some(easing) = easing {
+                properties.push(node("curve", [arg(easing)], []));
+            }
+            node("at", [arg(offset)], properties)
+        };
+        let fade = |name, start: f64, end: f64| {
+            node(
+                "keyframes",
+                [arg(name)],
+                [
+                    frame(0.0, "opacity", start.into(), None),
+                    frame(1.0, "opacity", end.into(), None),
+                ],
+            )
+        };
+        let slide = node(
+            "keyframes",
+            [arg("ui_slide")],
+            [
+                frame(0.0, "translate-x", px(0.0), Some("ease-in")),
+                frame(0.5, "translate-x", px(16.0), None),
+                frame(1.0, "translate-x", px(32.0), None),
+            ],
+        );
+        let panel = node(
+            "box",
+            [
+                prop("@handle", "panel"),
+                prop("@portal-host-space", "local"),
+                prop("@portal-host-clip", "panel"),
+                prop("@portal-host-modal", "local"),
+                prop("width", px(160.0)),
+                prop("height", px(80.0)),
+            ],
+            [],
+        );
+        let steady = node(
+            "box",
+            [
+                prop("@handle", "steady"),
+                prop("key", "steady"),
+                fixture.read("opacity", "alpha"),
+                prop("width", px(40.0)),
+                prop("height", px(20.0)),
+            ],
+            [],
+        );
+        let focus = node(
+            "button",
+            [
+                prop("key", "focus"),
+                prop("width", px(30.0)),
+                prop("height", px(20.0)),
+                prop("focusable", true),
+                fixture.read("@focus-request", "focus_sequence"),
+            ],
+            [],
+        );
+        let overlay = node(
+            "box",
+            [
+                prop("@handle", "overlay"),
+                prop("@portal-target", "panel"),
+                prop("key", "overlay"),
+                prop("width", px(80.0)),
+                prop("height", px(40.0)),
+            ],
+            [focus],
+        );
+        let branch = |name, key, mode, mut siblings: Vec<Node>| {
+            let content = node(
+                "box",
+                [
+                    prop("@handle", name),
+                    prop("key", name),
+                    prop("width", px(30.0)),
+                    prop("height", px(15.0)),
+                ],
+                [],
+            );
+            siblings.insert(0, content);
+            node(
+                "if",
+                [
+                    fixture.expression(None, equal(fixture.path("mode"), mode)),
+                    prop("@site-key", key),
+                ],
+                siblings,
+            )
+        };
+        let main = template(
+            "Main",
+            [
+                game,
+                ui,
+                panel,
+                steady,
+                branch("old", "old-branch", "First", vec![]),
+                branch("new", "new-branch", "Second", vec![overlay]),
+            ],
+        );
+        let mode = fixture.typed(state("mode", "string", "First"), "Mode");
+        fixture.finish([
+            node(
+                "@enum",
+                [arg("Mode")],
+                [
+                    node("@member", [arg("First")], []),
+                    node("@member", [arg("Second")], []),
+                ],
+            ),
+            mode,
+            state("focus_sequence", "int", 0_i64),
+            state("alpha", "float", 1.0),
+            fade("outgoing", 1.0, 0.0),
+            fade("incoming", 0.0, 1.0),
+            slide,
+            main,
+        ])
     }
-    choreography interface(mode) {
-        from First -> Second {
-            &steady { play ui_slide duration: 500ms curve: "linear" }
-            cue("audio/real") at 62.5ms
-        }
-    }
-    box &panel @portal-host(space: local, clip: panel, modal: local) {
-        width: 160px
-        height: 80px
-    }
-    box &steady { key: "steady"; class: "fade"; opacity: alpha; width: 40px; height: 20px; }
-    if (mode == "First") @key("old-branch") {
-        box &old { key: "old"; width: 30px; height: 15px; }
-    }
-    if (mode == "Second") @key("new-branch") {
-        box &new { key: "new"; width: 30px; height: 15px; }
-        box &overlay @portal(to: &panel) {
-            key: "overlay"
-            width: 80px
-            height: 40px
-            button { key: "focus"; width: 30px; height: 20px; focusable: true; @focus { request: focus_sequence } }
-        }
-    }
-}
-"#;
 
     #[test]
     fn frozen_sim_wait_exit_allows_real_choreography_transitions_portal_and_focus() {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         tree.set_cue_capacity(8);
-        let mut mount = parse_blueprint(SOURCE)
-            .unwrap()
+        let mut mount = blueprint()
             .compile(&[])
             .unwrap()
             .mount(&mut tree, &mut store, "Main", Default::default())
@@ -1019,6 +1143,16 @@ template Main {
         };
         let old = tree.find_by_key(root, "old").unwrap();
         let steady = tree.find_by_key(root, "steady").unwrap();
+        tree.set_transitions(
+            steady,
+            &[(
+                MotionProperty::Opacity,
+                TransitionSpec {
+                    duration: 0.25,
+                    curve: Curve::Linear,
+                },
+            )],
+        );
         frame(&mut tree, &mut store, &mut mount, 1, 0.0, 0.0);
         assert!(store.set(mode, "Second".into()));
         assert!(store.set(alpha, 0.0.into()));
@@ -1063,12 +1197,11 @@ template Main {
     #[test]
     fn scrub_writer_conflict_rejects_choreography_before_publication() {
         use crate::motion::scrub::ScrubTrackError;
-        use fret_core::behaviors::{KeyframeTrack, TransitionSpec};
+        use fret_core::behaviors::KeyframeTrack;
 
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let mut mount = parse_blueprint(SOURCE)
-            .unwrap()
+        let mut mount = blueprint()
             .compile(&[])
             .unwrap()
             .mount(&mut tree, &mut store, "Main", Default::default())

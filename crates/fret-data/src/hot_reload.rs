@@ -63,7 +63,7 @@ impl LiveBlueprint {
                 .map(|dep| dep.uri.clone())
                 .collect(),
             candidate: BTreeSet::new(),
-            load_config: blueprint.load_config.clone(),
+            load_config: blueprint.load_config.as_ref().clone(),
             sources: SourceStore::default(),
             banner: ErrorBanner::default(),
         }
