@@ -1,4 +1,4 @@
-//! Typed, source-backed views over the Route Ω concrete syntax tree.
+//! Typed, source-backed views over the `@fret(1)` concrete syntax tree.
 use crate::{BuiltinDirective, SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 pub trait AstNode: Sized {

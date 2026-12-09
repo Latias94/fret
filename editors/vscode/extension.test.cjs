@@ -325,7 +325,7 @@ test("contextual declarations, modifiers and clauses use their syntactic positio
     }
 });
 
-test("layout heads, enum shorthand, handles and token paths use Route Omega spellings", () => {
+test("layout heads, enum shorthand, handles and token paths use @fret(1) spellings", () => {
     const layout = "support.class.layout.fret";
     for (const tag of ["row", "col", "flow", "grid", "stack", "frame"]) {
         expectScope("code", `  ${tag} &pane(w: 1fr) {`, layout, tag);

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-04/schema#",
   "title": "Fret package manifest",
-  "description": "The fret.toml manifest for Route Ω packages and workspaces.",
+  "description": "The fret.toml manifest for Fret packages and workspaces.",
   "type": "object",
   "additionalProperties": false,
   "anyOf": [

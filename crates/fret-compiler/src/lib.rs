@@ -1,4 +1,4 @@
-//! Hostless Route Ω `@fret(1)` package manifest, Cargo-style lint engine, canonical pure-Rust
+//! Hostless `@fret(1)` package manifest, Cargo-style lint engine, canonical pure-Rust
 //! BLAKE3 hashing, and `.fretb` / `.fretpak` compilation frontend.
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
@@ -8,7 +8,7 @@ pub mod fmt;
 pub mod manifest;
 
 pub use diagnostics::{
-    CompilerDiagnostic, LintGroup, LintLevel, LintRuleSpec, LintSetting, ROUTE_OMEGA_LINT_RULES,
+    BUILTIN_LINT_RULES, CompilerDiagnostic, LintGroup, LintLevel, LintRuleSpec, LintSetting,
     ResolvedLintConfig, Severity, find_lint_rule, is_hard_error_code,
 };
 pub use fmt::{

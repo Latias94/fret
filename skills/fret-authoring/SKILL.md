@@ -1,15 +1,15 @@
 ---
 name: fret-authoring
-description: Author, format, and validate Route Omega @fret(1) modules, fret.toml manifests, typed skins, tokens/themes, layouts, and Mod overrides.
+description: Author, format, and validate @fret(1) modules, fret.toml manifests, typed skins, tokens/themes, layouts, and Mod overrides.
 ---
 
-# Fret authoring (Route Ω `@fret(1)`)
+# Fret authoring (`@fret(1)`)
 
 1. Start every module with `@fret(1)` on line 1 and anchor packages with exact lowercase `fret.toml` (`role = "library" | "app" | "mod"`, paired with `fret.lock`). See the frozen `docs/fret-language-spec.md` and `docs/fret-pkg-abi-spec.md` specifications in the repository.
-2. Consult the [Route Ω syntax quick reference](references/ebnf-quickref.md) for the closed 22 reserved words, 6 layout primitives, single-slot `Size` algebra, 17 parenthesized `@` directives, two-level `Secret<T>` rules, and `fret.toml` `[lints]`. Start from the [App, Studio and Game HUD recipes](references/recipes.md) for complete idiomatic modules. For a Figma reference, follow the [visual comparison workflow](references/figma-mcp-workflow.md).
+2. Consult the [`@fret(1)` syntax quick reference](references/ebnf-quickref.md) for the closed 22 reserved words, 6 layout primitives, single-slot `Size` algebra, 17 parenthesized `@` directives, two-level `Secret<T>` rules, and `fret.toml` `[lints]`. Start from the [App, Studio and Game HUD recipes](references/recipes.md) for complete idiomatic modules. For a Figma reference, follow the [visual comparison workflow](references/figma-mcp-workflow.md).
 3. Format modules with `fret fmt`, validate with `fret check` (honoring `fret.toml [lints]` / `[workspace.lints]`), check Mod ABI compatibility with `fret semver-check`, and visually verify pixels and semantics with `fret preview --check`.
 
-## Compose a Route Ω component and skin
+## Compose a component and skin
 
 ```fret
 @fret(1)

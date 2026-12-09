@@ -1,4 +1,4 @@
-//! Typed frontend and the Route Ω information-flow checks.
+//! Typed frontend and `@fret(1)` information-flow checks.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod body;
@@ -32,7 +32,7 @@ use structure::Structure;
 use tokens::TokenTables;
 use types::{InferencePattern, Substitution, Ty, TypeError, Types};
 
-/// The Route Ω value taint. The discriminants are the ABI v1 taint bits.
+/// Value taint level. The discriminants are the ABI v1 taint bits.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Taint {

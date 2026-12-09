@@ -1,4 +1,4 @@
-//! Unified Route Ω compiler diagnostics (`E1xx`–`E6xx`, `W601`–`W603`) and Cargo-style `[lints]` registry.
+//! Unified Fret compiler diagnostics (`E1xx`–`E6xx`, `W601`–`W603`) and Cargo-style `[lints]` registry.
 
 use core::fmt;
 use rustc_hash::FxHashMap;
@@ -33,7 +33,7 @@ pub enum LintLevel {
 pub enum LintGroup {
     /// Package manifest, lockfile, unused dependencies/assets/fonts/i18n, and Mod target SemVer hygiene.
     Manifest,
-    /// Route Ω single-slot sizing, Taffy constraints, scroll viewports, split scopes, and RTL edges.
+    /// Single-slot sizing, Taffy constraints, scroll viewports, split scopes, and RTL edges.
     Layout,
     /// Multi-`@theme` geometry invalidation, Mod admission quotas, exit snapshot duration, and 120 Hz hot loops.
     Perf,
@@ -72,7 +72,7 @@ impl LintGroup {
     }
 }
 
-/// Descriptor for a registered Route Ω lint rule.
+/// Descriptor for a registered Fret lint rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LintRuleSpec {
     /// Canonical snake_case lint name used in `fret.toml [lints]`.
@@ -85,8 +85,8 @@ pub struct LintRuleSpec {
     pub summary: &'static str,
 }
 
-/// Complete registry of Route Ω lint rules (cleanly excludes legacy rules eliminated by `@fret(1)`).
-pub const ROUTE_OMEGA_LINT_RULES: &[LintRuleSpec] = &[
+/// Complete registry of built-in `@fret(1)` lint rules.
+pub const BUILTIN_LINT_RULES: &[LintRuleSpec] = &[
     // Manifest group (Cargo-grade package hygiene)
     LintRuleSpec {
         name: "unused_dependency",
@@ -136,7 +136,7 @@ pub const ROUTE_OMEGA_LINT_RULES: &[LintRuleSpec] = &[
         default_level: LintLevel::Warn,
         summary: "mod target_version spans multiple major host versions",
     },
-    // Layout group (Route Ω single-slot sizing & Taffy traps)
+    // Layout group (single-slot sizing & Taffy traps)
     LintRuleSpec {
         name: "empty_stretch_in_fit",
         group: LintGroup::Layout,
@@ -263,9 +263,9 @@ pub const ROUTE_OMEGA_LINT_RULES: &[LintRuleSpec] = &[
     },
 ];
 
-/// Looks up a registered Route Ω lint rule by name.
+/// Looks up a registered built-in lint rule by name.
 pub fn find_lint_rule(name: &str) -> Option<&'static LintRuleSpec> {
-    ROUTE_OMEGA_LINT_RULES.iter().find(|r| r.name == name)
+    BUILTIN_LINT_RULES.iter().find(|r| r.name == name)
 }
 
 /// Returns whether a key resembles a frozen hard error code (`E1xx`–`E6xx`) that cannot be configured in `[lints]`.
@@ -309,7 +309,7 @@ impl ResolvedLintConfig {
         self.rules.insert(name.into(), setting);
     }
 
-    /// Resolves the effective level for a known Route Ω lint rule, honoring `forbid` and Cargo priority order.
+    /// Resolves the effective level for a known built-in lint rule, honoring `forbid` and Cargo priority order.
     pub fn effective_level(&self, rule_name: &str) -> Option<LintLevel> {
         let spec = find_lint_rule(rule_name)?;
         let group_cfg = self.groups.get(&spec.group).copied();

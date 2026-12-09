@@ -1,4 +1,4 @@
-//! Lossless source formatting for Route Ω `@fret(1)` modules.
+//! Lossless source formatting for `@fret(1)` modules.
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

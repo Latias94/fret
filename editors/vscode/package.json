@@ -1,7 +1,7 @@
 {
   "name": "fret",
   "displayName": "Fret",
-  "description": "Route Ω @fret(1) syntax highlighting and optional language server support for Fret UI files.",
+  "description": "@fret(1) syntax highlighting and optional language server support for Fret UI files.",
   "version": "0.1.0",
   "publisher": "Latias94",
   "license": "MIT OR Apache-2.0",

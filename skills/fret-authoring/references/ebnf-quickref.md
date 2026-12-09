@@ -1,4 +1,4 @@
-# Frozen Route Ω `@fret(1)` Quick Reference
+# Frozen `@fret(1)` Quick Reference
 
 Authoritative source: `docs/fret-language-spec.md` (`v1.0-final`) and `docs/fret-pkg-abi-spec.md` (`v1.0-final`).
 
@@ -15,7 +15,7 @@ Every module starts with `@fret(1)` on line 1. Packages are rooted by exact lowe
 
 ## Core Declarations
 
-| Construct | Route Ω `@fret(1)` Spelling |
+| Construct | `@fret(1)` Spelling |
 |---|---|
 | Imports & visibility | `import { A, B as C } from "./mod.fret"`, `import { Button } from "@fret_ui/app"`, `export`, `export(package)` (`E109` on public `extern`/`action` in libraries) |
 | Data types | `export enum Tone { Quiet, Strong }`, `export struct Item { id: RowKey, key: Secret<String> }`, `type Items = List<Item>` |

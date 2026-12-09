@@ -3226,7 +3226,7 @@ export component PhantomHud() {
                         value: (dimension)))))))))))))
 
 ==================
-Legacy CSS selector and cascade syntax is not a Route Omega construct
+Legacy CSS selector and cascade syntax is not valid @fret(1) syntax
 :error
 ==================
 @fret(1)

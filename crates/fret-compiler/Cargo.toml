@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
-description = "Hostless Route Omega @fret(1) package manifest, lint engine, semantic linker, and deterministic .fretb/.fretpak emitter"
+description = "Hostless @fret(1) package manifest, lint engine, semantic linker, and deterministic .fretb/.fretpak emitter"
 exclude = ["/tests/"]
 
 [lints]

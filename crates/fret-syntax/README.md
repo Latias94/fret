@@ -1,6 +1,6 @@
 # fret-syntax
 
-The dependency-free Route Ω frontend for `@fret(1)`. It provides lossless syntax trees, typed AST views, fragment parsers, diagnostics, and source coordinates.
+The dependency-free frontend for `@fret(1)`. It provides lossless syntax trees, typed AST views, fragment parsers, diagnostics, and source coordinates.
 
 ```rust
 use fret_syntax::{ast::{AstNode, Module}, parse};

@@ -9,7 +9,7 @@ Fret is a pure-Rust, hostless, data-driven retained UI engine for desktop apps, 
 | [Architecture](#fret-architecture) | System topology, crate responsibilities, dependency direction, and frame dataflow. |
 | [Core contracts](contracts.md) | Public runtime invariants, ABI and memory budgets, data ownership, and lifecycle guarantees. |
 | [Engine integration](engine-integration.md) | Host setup, input routing, frame scheduling, and rendering. |
-| [`.fret` language specification](fret-language-spec.md) | Frozen `@fret(1)` Route Ω syntax, layout primitives, typography, skins, `Secret` firewall, and core invariants (`v1.0-final`). |
+| [`.fret` language specification](fret-language-spec.md) | Frozen `@fret(1)` syntax, layout primitives, typography, skins, `Secret` firewall, and core invariants (`v1.0-final`). |
 | [Package & binary ABI specification](fret-pkg-abi-spec.md) | Frozen `fret.toml`/`.fretb`/`.fretpak` container format, `TypeTable`/`FlatExprDag` verifier, 12-pool relocation, and Mod evolution (`v1.0-final`). |
 | [Design system](design-system.md) | Official registry visuals, interaction states, and composition patterns. |
 | [UI semantics matrix](ui-semantics-matrix.md) | Capability coverage, ownership by layer, and implementation status. |

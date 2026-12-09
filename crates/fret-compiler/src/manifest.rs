@@ -501,7 +501,7 @@ pub struct WorkspaceManifest {
     pub lints: ResolvedLintConfig,
 }
 
-/// Validated Route Ω `fret.toml` package manifest.
+/// Validated `@fret(1)` `fret.toml` package manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageManifest {
     /// Package name.

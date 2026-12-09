@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 macro_rules! builtins {
     ($($variant:ident => $name:literal),+ $(,)?) => {
-        /// The closed set of parenthesized Route Ω directives.
+        /// The closed set of parenthesized `@fret(1)` directives.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[non_exhaustive]
         pub enum BuiltinDirective { $($variant),+ }

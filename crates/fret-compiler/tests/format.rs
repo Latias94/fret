@@ -475,7 +475,7 @@ fn skip_optional_commas<'a>(root: &GreenNode, source: &'a str) -> Vec<(K, &'a st
 }
 
 #[test]
-fn all_directives_and_route_omega_syntax_are_stable_at_each_width() {
+fn all_directives_and_v1_syntax_are_stable_at_each_width() {
     let parsed = parse(MESSY);
     let root = parsed.root();
     let expected_nodes: Vec<_> = root.descendants().map(|node| node.kind()).collect();

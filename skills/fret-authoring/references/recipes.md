@@ -1,6 +1,6 @@
-# Route Ω `@fret(1)` App, Studio, and Game HUD Recipes
+# `@fret(1)` App, Studio, and Game HUD Recipes
 
-All recipes below conform to the frozen Route Ω `@fret(1)` specification (`docs/fret-language-spec.md`) and pair with a `fret.toml` manifest.
+All recipes below conform to the frozen `@fret(1)` specification (`docs/fret-language-spec.md`) and pair with a `fret.toml` manifest.
 
 ## 1. App Settings Card
 

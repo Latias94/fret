@@ -1,6 +1,6 @@
 # Fret editor support
 
-VS Code and Zed recognize `.fret` files and highlight Route Ω `@fret(1)` syntax. The optional language
+VS Code and Zed recognize `.fret` files and highlight `@fret(1)` syntax. The optional language
 server runs over stdio. Install `fret-lsp` separately and put it on the editor's `PATH`, or configure
 an absolute executable path in the editor's user settings.
 

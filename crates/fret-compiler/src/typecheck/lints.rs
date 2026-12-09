@@ -1,4 +1,4 @@
-//! Source lints for Route Ω layout, presentation cost, and accessibility.
+//! Source lints for `@fret(1)` layout, presentation cost, and accessibility.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
