@@ -523,6 +523,7 @@ impl GestureArena {
     pub(super) fn begin_legacy(
         &mut self,
         surface: NodeId,
+        seat: SeatId,
         pointer: (InputDeviceId, PointerId, PointerButton),
         point: [f32; 2],
         time_ns: u64,
@@ -539,7 +540,7 @@ impl GestureArena {
             button: pointer.2,
             sequence,
         };
-        self.begin(key, SeatId::PRIMARY, surface, point, time_ns, slop)
+        self.begin(key, seat, surface, point, time_ns, slop)
             .inspect(|&id| self.set_legacy(id))
     }
 

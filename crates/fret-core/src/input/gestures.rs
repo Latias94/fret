@@ -602,8 +602,10 @@ impl UiTree {
             .iter()
             .find(|press| press.device == device && press.key == (pointer, button))
             .and_then(|press| press.sequence);
+        let seat = self.pointer_device_seat(device);
         let Ok(id) = self.input.arena.begin_legacy(
             root,
+            seat,
             (device, pointer, button),
             point,
             self.input_time_ns(),

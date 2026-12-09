@@ -1018,10 +1018,16 @@ impl UiTree {
         }
         released
     }
-    pub(super) fn cancel_mount_pointers(&mut self, surface: NodeId, mount: NodeId) -> bool {
+    pub(super) fn cancel_mount_pointers(
+        &mut self,
+        surface: NodeId,
+        mount: NodeId,
+        seat: SeatId,
+    ) -> bool {
         let mut presses = std::mem::take(&mut self.input.outside_presses);
         presses.retain(|press| {
             press.surface != surface
+                || self.pointer_device_seat(press.device) != seat
                 || match press.kind {
                     PointerPressKind::Dismiss(press) => self.layer_mount(press.root) != Some(mount),
                     PointerPressKind::Middle { target, .. } => {
@@ -1032,14 +1038,35 @@ impl UiTree {
         self.input.outside_presses = presses;
         self.cancel_captures(
             |tree, capture| {
-                capture.surface == surface && tree.mount_scope(capture.spec.target) == Some(mount)
+                capture.surface == surface
+                    && tree.pointer_device_seat(capture.device) == seat
+                    && tree.mount_scope(capture.spec.target) == Some(mount)
             },
             ChangeReason::Escape,
         ) | self.cancel_transfers_where(|tree, transfer| {
             transfer.root == surface
+                && transfer.session.seat() == seat
                 && transfer.session.origin().tree == tree.id()
                 && tree.mount_scope(transfer.session.source()) == Some(mount)
         })
+    }
+
+    pub(super) fn cancel_seat_pointers(&mut self, root: NodeId, seat: SeatId) -> bool {
+        let mut presses = std::mem::take(&mut self.input.outside_presses);
+        presses.retain(|press| {
+            press.surface != root || self.pointer_device_seat(press.device) != seat
+        });
+        self.input.outside_presses = presses;
+        self.cancel_captures(
+            |tree, capture| {
+                capture.surface == root && tree.pointer_device_seat(capture.device) == seat
+            },
+            ChangeReason::Escape,
+        ) | self.cancel_transfers_where(|_, transfer| {
+            transfer.root == root && transfer.session.seat() == seat
+        }) | (self.cancel_sequences_where(|_, _, sequence| {
+            sequence.surface == root && sequence.seat == seat
+        }) != 0)
     }
 
     pub(crate) fn clear_pointers(&mut self, root: NodeId, escape: bool) -> bool {
@@ -1929,13 +1956,8 @@ impl UiTree {
                     self.route_wheel::<TRACE>(root, event, &path[enabled..], delta);
             } else if matches!(phase, Down(PointerButton::Primary)) {
                 self.break_pointer_clicks(root, device, id, Some(PointerButton::Primary));
-                let _ = self.emit_cue(
-                    disabled,
-                    CueTrigger::Disabled,
-                    source,
-                    SeatId::PRIMARY,
-                    point,
-                );
+                let seat = self.pointer_device_seat(device);
+                let _ = self.emit_cue(disabled, CueTrigger::Disabled, source, seat, point);
                 if touch
                     && scroll_passthrough
                     && capture.is_none()

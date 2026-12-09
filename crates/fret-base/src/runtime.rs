@@ -802,6 +802,9 @@ impl BaseRuntime {
                         Behavior::Layers(_) => self.retire_layers(tree, id),
                         Behavior::Menus(_) => self.retire_menus(tree, id),
                         Behavior::Feedback(_) => self.retire_feedback(tree, id),
+                        Behavior::InputCapture(_) => {
+                            self.armed_captures.retain(|_, owner| *owner != id);
+                        }
                         _ => {}
                     }
                     self.retire_button_space(tree, id);
