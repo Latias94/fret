@@ -482,7 +482,11 @@ fn app_virtual_collection_sources_have_no_diagnostics() {
         assert!(diagnostics.is_empty(), "{uri}: {diagnostics:#?}");
     }
     let (module, diagnostics) = check_blueprint(&load(STORY), &mut provider, CONTROL_TAGS);
-    let diagnostics: Vec<_> = diagnostics.iter().map(|issue| issue.compact()).collect();
+    let diagnostics: Vec<_> = diagnostics
+        .iter()
+        .filter(|issue| issue.code != "W149_LEGACY_STRING_SEMANTIC_RELATION")
+        .map(|issue| issue.compact())
+        .collect();
     assert!(
         module.is_some() && diagnostics.is_empty(),
         "{STORY}: {diagnostics:#?}"

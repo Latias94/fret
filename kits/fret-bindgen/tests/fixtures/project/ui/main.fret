@@ -9,7 +9,7 @@ template Other {
     text {
         value: unrelated.path
     }
-    host_slot { id: "unrelated_slot"; }
+    host_slot { key: "unrelated_slot"; }
     custom {
         @material("unrelated.wgsl")
     }

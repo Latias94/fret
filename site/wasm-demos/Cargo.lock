@@ -172,7 +172,8 @@ dependencies = [
 [[package]]
 name = "dockspace"
 version = "0.3.0"
-source = "git+https://github.com/Latias94/dockspace.git?branch=main#5f0fb58f1c5e8c8b43d5c531a2d3173fde1997ba"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3697b1345766166c80debf8f66e2cbb3b80657b6a72a0b1203b0cd246bbdc945"
 dependencies = [
  "thiserror",
 ]
@@ -180,7 +181,8 @@ dependencies = [
 [[package]]
 name = "dockspace_chrome"
 version = "0.3.0"
-source = "git+https://github.com/Latias94/dockspace.git?branch=main#5f0fb58f1c5e8c8b43d5c531a2d3173fde1997ba"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dad10e5414550ec7781f0ed837ef3cea5541a328bcc5d58bf84ab3ad56e13e59"
 dependencies = [
  "dockspace",
 ]

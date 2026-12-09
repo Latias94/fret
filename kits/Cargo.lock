@@ -294,7 +294,8 @@ dependencies = [
 [[package]]
 name = "dockspace"
 version = "0.3.0"
-source = "git+https://github.com/Latias94/dockspace.git?branch=main#5f0fb58f1c5e8c8b43d5c531a2d3173fde1997ba"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3697b1345766166c80debf8f66e2cbb3b80657b6a72a0b1203b0cd246bbdc945"
 dependencies = [
  "thiserror",
 ]
@@ -302,7 +303,8 @@ dependencies = [
 [[package]]
 name = "dockspace_chrome"
 version = "0.3.0"
-source = "git+https://github.com/Latias94/dockspace.git?branch=main#5f0fb58f1c5e8c8b43d5c531a2d3173fde1997ba"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dad10e5414550ec7781f0ed837ef3cea5541a328bcc5d58bf84ab3ad56e13e59"
 dependencies = [
  "dockspace",
 ]
@@ -487,8 +489,6 @@ dependencies = [
  "fret-core",
  "fret-data",
  "fret-render",
- "quote",
- "syn 3.0.10",
  "tempfile",
  "thiserror",
 ]
@@ -1223,9 +1223,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jellyflow"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6109311aa40cd559098837a9ccad1a5b0c0647f71965eb72ee5e06ce2e07aa17"
+checksum = "029b9418a98a3a46352bad1799653b9a2a8e048e9f7dc0475da52154dcaf672b"
 dependencies = [
  "rustc-hash 2.1.4",
  "serde",

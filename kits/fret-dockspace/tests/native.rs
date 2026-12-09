@@ -9,7 +9,7 @@ use fret_dockspace::dockspace::{
     CloseDecision, CloseOutcome, CloseResolution, CloseScope, DefaultMetrics, DesktopDragInput,
     DockEffect, DockLayout, DockNode, DockPolicy, DockRoot, DockSurface, Dockspace, DragModifiers,
     DropZone, ItemId, LayoutDirection, LogicalPoint, LogicalRect, MonitorWorkArea, PhysicalPoint,
-    PhysicalRect, RootId, ScaleFactor, SurfaceId,
+    PhysicalRect, RootId, ScaleFactor, SurfaceId, ViewportPlacement,
 };
 use fret_dockspace::native::{fit_to_monitors, native_pane};
 use fret_dockspace::{
@@ -40,6 +40,7 @@ fn a_tab_drag_cancels_its_preview_or_opens_exactly_one_native_window() {
         hovered_surface: None,
         hovered_local_pos: None,
         over_foreign_window: false,
+        over_own_chrome: false,
         monitors: vec![MonitorWorkArea::physical(
             area,
             area,
@@ -149,11 +150,17 @@ fn a_tab_drag_cancels_its_preview_or_opens_exactly_one_native_window() {
                     .window_effects
                     .contains(&DockEffect::CloseSurface { surface: *surface })
             );
-            assert!(finished.window_effects.contains(&DockEffect::OpenSurface {
-                surface: popped,
-                bounds: Some(*bounds),
-                title: None
-            }));
+            assert!(
+                finished.window_effects.contains(&DockEffect::OpenSurface {
+                    surface: popped,
+                    placement: Some(
+                        ViewportPlacement::physical(*bounds)
+                            .with_scale_factor(1.5)
+                            .unwrap()
+                    ),
+                    title: None
+                })
+            );
             assert!(
                 finished
                     .window_effects
@@ -208,7 +215,7 @@ fn native_window_lifecycle_uses_the_workspace_outbox_and_close_tokens() {
         assert_eq!(dock.item_location(sibling).unwrap().surface, main);
         assert!(dock.drain_effects().contains(&DockEffect::OpenSurface {
             surface,
-            bounds: Some(bounds),
+            placement: Some(ViewportPlacement::physical(bounds)),
             title: Some("Pane".into()),
         }));
         surface

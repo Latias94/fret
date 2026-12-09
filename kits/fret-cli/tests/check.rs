@@ -275,7 +275,7 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
         ("class:*", "bool"),
         ("cue-*", "asset"),
         ("material-param.float.*", "scalar"),
-        ("material-param.vec4.*", "vec4"),
+        ("material-param.vec4.*", "Vec4"),
     ] {
         assert_eq!(named("patterned_props", pattern)["kind"], kind);
     }

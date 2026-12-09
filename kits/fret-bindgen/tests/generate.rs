@@ -155,7 +155,7 @@ template Main {
     }
     viewport { fit: graphics_fit; }
     render_slot { id: 4294967295; }
-    host_slot { id: "overlay"; }
+    host_slot { key: "overlay"; }
 }
 "#,
     )

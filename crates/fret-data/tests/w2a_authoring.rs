@@ -476,7 +476,7 @@ fn host_slot_requires_a_literal_public_key() {
         "key: 17",
         "key: name",
         "key: name ?? \"fallback\"",
-        r#"key: "overlay"; key <=> name"#,
+        "key <=> name",
     ] {
         let source = format!(
             "@fret(1)\nextern name: String = \"host.name\"\n\
