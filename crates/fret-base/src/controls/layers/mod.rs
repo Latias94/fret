@@ -26,13 +26,14 @@ use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlSpec, ControlState,
     DismissReason, EditOrigin, PartCardinality as Count, PartId, PortKind,
     controls::{Behavior, drag_number::scalar},
+    pending_intent::PendingIntentSlot,
     registry::{CONTENT, HANDLE, TRIGGER, project, schema_parts, value_ports},
 };
 
 pub(super) use dismissal::{
     DismissIntent, can_delegate_dismiss, delegate_dismiss, interactive_modal_close,
 };
-use dismissal::{LayerDismiss, LayerWrite, PendingClose, top_modal};
+use dismissal::{LayerDismiss, LayerWrite, PendingClosePayload, top_modal};
 use hover::{Hover, PATIENT_CLICK, Truncation, WARM_GRACE, hover_focus, opposite};
 use presentation::{LayerOpening, layer_live};
 pub(super) use swipe::{Swipe, SwipeDirection, cancel_swipe, route_swipe};
@@ -274,7 +275,7 @@ pub(crate) struct Layers {
     opening: Option<LayerOpening>,
     opening_seat: Option<SeatStamp>,
     has_exit: bool,
-    pending_close: Option<PendingClose>,
+    pending_close: PendingIntentSlot<PendingClosePayload>,
     exit_handlers: SmallVec<[(NodeId, u64); 2]>,
     guarded_revision: Option<u64>,
     anchor_hidden: bool,
@@ -318,7 +319,7 @@ impl Layers {
             opening: None,
             opening_seat: None,
             has_exit: false,
-            pending_close: None,
+            pending_close: PendingIntentSlot::default(),
             exit_handlers: SmallVec::new(),
             guarded_revision: None,
             anchor_hidden: false,
@@ -426,12 +427,12 @@ impl BaseRuntime {
     ) {
         let now = self.timed.now(tree);
         let control = &mut self.controls[id];
-        let surface = tree.interaction_root(control.root);
         let trigger = control.part(TRIGGER);
         let content = control.part(CONTENT);
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
+        let surface = layers.surface(tree, control.root);
         if layers
             .swipe
             .is_some_and(|swipe| !swipe.has_capture(tree) && !swipe.scroll_capture(tree))
@@ -452,9 +453,9 @@ impl BaseRuntime {
             }
             let presented = layers.presented(tree);
             let hover = &mut layers.hover;
-            hover.sample(now);
+            hover.sample(tree, surface, now);
             if let (Some(trigger), Some(content)) = (trigger, content) {
-                hover.reconcile_pointers(tree, surface, trigger, content, !layers.interactive);
+                hover.reconcile_interest(tree, surface, trigger, content, !layers.interactive);
                 hover.focus = hover_focus(
                     tree,
                     surface,

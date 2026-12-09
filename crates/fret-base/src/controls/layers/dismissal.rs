@@ -1,28 +1,31 @@
 use fret_core::EditPhase;
 
-use crate::{DismissAttempt, EditKey, EditProposal};
+use crate::{DismissAttempt, EditKey, EditProposal, pending_intent::PendingIntent};
 
 use super::*;
 
 #[derive(Debug)]
-pub(super) struct PendingClose {
-    pub(super) key: EditKey,
-    pub(super) intent: DismissIntent,
+pub(super) struct PendingClosePayload {
+    dismissal: DismissalStamp,
+    pub(super) attempt: Option<DismissAttempt>,
     pub(super) previous_source: ChangeSource,
-    pub(super) previous_reason: fret_core::ChangeReason,
+    pub(super) previous_reason: ChangeReason,
 }
 
-impl PendingClose {
+impl PendingIntent<PendingClosePayload> {
     pub(super) fn invalidation(
         &self,
         tree: &UiTree,
         surface: NodeId,
         content: Option<NodeId>,
     ) -> Option<DismissalInvalidation> {
-        if content != Some(self.intent.content.node) || surface != self.intent.surface.node {
+        if content != Some(self.target.node) || !self.is_on_surface(surface) || !self.is_live(tree)
+        {
             return Some(DismissalInvalidation::Stale);
         }
-        self.intent.invalidation(tree)
+        self.payload
+            .dismissal
+            .invalidation(tree, surface, self.target.node, self.payload.attempt)
     }
 }
 
@@ -104,10 +107,15 @@ impl BaseRuntime {
         let Some(pending) = layers.pending_close.take() else {
             return;
         };
-        pending.intent.reject(tree);
+        if let Some(attempt) = pending.payload.attempt {
+            let _ = tree.resolve_dismiss_attempt(attempt, false);
+        }
         let release = layers.release.take();
         layers.recover_swipe(tree, release);
-        if control.edit_key() == Some(pending.key) {
+        if control
+            .edit_key()
+            .is_some_and(|key| pending.matches_key(&key))
+        {
             self.cancel(tree, id, false);
             if blocked {
                 self.controls[id].issue =
@@ -132,8 +140,8 @@ impl BaseRuntime {
                 let Behavior::Layers(layers) = &control.behavior else {
                     return None;
                 };
-                let pending = layers.pending_close.as_ref()?;
-                if pending.key != key || layers.surface(tree, control.root) != surface {
+                let pending = layers.pending_close.get()?;
+                if !pending.matches_key(&key) || layers.surface(tree, control.root) != surface {
                     return None;
                 }
                 let invalidation = pending.invalidation(tree, surface, control.part(CONTENT))?;
@@ -355,12 +363,20 @@ impl BaseRuntime {
             if request.open {
                 previous_opening_seat = layers.opening_seat.replace(tree.seat_stamp(request.seat));
             }
-            layers.pending_close = request.dismiss.map(|intent| PendingClose {
-                key,
-                intent,
-                previous_source,
-                previous_reason,
-            });
+            layers.pending_close.set(request.dismiss.map(|intent| {
+                PendingIntent::from_occupants(
+                    key,
+                    intent.surface,
+                    intent.content,
+                    tree.seat_stamp(intent.seat),
+                    PendingClosePayload {
+                        dismissal: intent.dismissal,
+                        attempt: intent.attempt,
+                        previous_source,
+                        previous_reason,
+                    },
+                )
+            }));
         }
         let submitted = self.submit(tree, store, request.id);
         if submitted.is_none() {
@@ -414,12 +430,41 @@ fn dismiss_change_reason(reason: DismissReason) -> ChangeReason {
 pub(in crate::runtime) struct DismissIntent {
     content: OccupantId,
     surface: OccupantId,
-    generation: u64,
-    dismissal_revision: u64,
+    dismissal: DismissalStamp,
     pub(in crate::runtime) seat: SeatId,
     pub(in crate::runtime) source: ChangeSource,
     pub(in crate::runtime) reason: ChangeReason,
     pub(in crate::runtime) attempt: Option<DismissAttempt>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DismissalStamp {
+    generation: u64,
+    revision: u64,
+}
+
+impl DismissalStamp {
+    fn invalidation(
+        self,
+        tree: &UiTree,
+        surface: NodeId,
+        content: NodeId,
+        attempt: Option<DismissAttempt>,
+    ) -> Option<DismissalInvalidation> {
+        if tree.layer_surface(content) != Some(surface)
+            || tree.layer_open_generation(content) != Some(self.generation)
+        {
+            return Some(DismissalInvalidation::Stale);
+        }
+        if tree.layer_dismissal_blocked(surface, content)
+            || tree.layer_dismissal_revision(content) != Some(self.revision)
+        {
+            return Some(DismissalInvalidation::Blocked);
+        }
+        attempt
+            .filter(|&attempt| !tree.is_current_dismiss_attempt(attempt))
+            .map(|_| DismissalInvalidation::Stale)
+    }
 }
 
 impl DismissIntent {
@@ -431,8 +476,10 @@ impl DismissIntent {
         let intent = Self {
             content: tree.occupant_id(origin.target)?,
             surface: tree.occupant_id(origin.surface)?,
-            generation: tree.layer_open_generation(origin.target)?,
-            dismissal_revision: tree.layer_dismissal_revision(origin.target)?,
+            dismissal: DismissalStamp {
+                generation: tree.layer_open_generation(origin.target)?,
+                revision: tree.layer_dismissal_revision(origin.target)?,
+            },
             seat: origin.seat,
             source: origin.source,
             reason,
@@ -456,24 +503,12 @@ impl DismissIntent {
         intent.is_current(tree).then_some(intent)
     }
 
-    fn matches_opening(self, tree: &UiTree) -> bool {
-        self.occupants_live(tree)
-            && tree.layer_surface(self.content.node) == Some(self.surface.node)
-            && tree.layer_open_generation(self.content.node) == Some(self.generation)
-    }
-
     fn invalidation(self, tree: &UiTree) -> Option<DismissalInvalidation> {
-        if !self.matches_opening(tree) {
+        if !self.occupants_live(tree) {
             return Some(DismissalInvalidation::Stale);
         }
-        if tree.layer_dismissal_blocked(self.surface.node, self.content.node)
-            || tree.layer_dismissal_revision(self.content.node) != Some(self.dismissal_revision)
-        {
-            return Some(DismissalInvalidation::Blocked);
-        }
-        self.attempt
-            .filter(|&attempt| !tree.is_current_dismiss_attempt(attempt))
-            .map(|_| DismissalInvalidation::Stale)
+        self.dismissal
+            .invalidation(tree, self.surface.node, self.content.node, self.attempt)
     }
 
     pub(in crate::runtime) fn is_current(self, tree: &UiTree) -> bool {

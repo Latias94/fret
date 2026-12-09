@@ -140,12 +140,13 @@ impl BaseRuntime {
             if layers.at_edge() {
                 consumed |= self.route_drawer_swipe(input, id, now);
             } else if layers.hover_kind()
+                && layers.surface(input.tree, control.root) == input.surface
                 && let (Some(trigger), Some(content)) = (trigger, content)
             {
                 let presented = layers.presented(input.tree);
                 let hover = &mut layers.hover;
                 let interested = hover.interested();
-                hover.sample(now);
+                hover.sample(input.tree, input.surface, now);
                 hover.update_pointer(
                     input,
                     (trigger, content),
@@ -155,7 +156,7 @@ impl BaseRuntime {
                     (now, layers.delay),
                 );
                 if !matches!(input.event, InputEvent::PointerMove { .. }) {
-                    hover.reconcile_pointers(
+                    hover.reconcile_interest(
                         input.tree,
                         input.surface,
                         trigger,
@@ -169,7 +170,12 @@ impl BaseRuntime {
                         .tree
                         .focused_for_seat(seat)
                         .filter(|&focus| within(input.tree, focus, trigger))
-                        .map(|_| (seat, input.tree.focus_revision_for_seat(seat)));
+                        .map(|_| {
+                            (
+                                input.tree.seat_stamp(seat),
+                                input.tree.focus_revision_for_seat(seat),
+                            )
+                        });
                 }
                 if matches!(input.event, InputEvent::WindowFocus(false)) {
                     hover.focus = None;
@@ -198,7 +204,7 @@ impl BaseRuntime {
                     hover.suppressed = true;
                     hover.suppressed_focus = hover
                         .focus
-                        .map(|seat| (seat, input.tree.focus_revision_for_seat(seat)));
+                        .map(|stamp| (stamp, input.tree.focus_revision_for_seat(stamp.seat)));
                     if let Some(intent) = DismissIntent::new(
                         input.tree,
                         EditOrigin {

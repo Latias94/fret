@@ -616,6 +616,15 @@ impl Deck {
             .min()
     }
 
+    pub(super) fn rebase_deadlines(&mut self, old: Duration, now: Duration) {
+        self.timer_time = now;
+        for entry in &mut self.queue {
+            if let Some(ToastDeadline::Running(deadline)) = &mut entry.deadline {
+                *deadline = now.saturating_add(deadline.saturating_sub(old));
+            }
+        }
+    }
+
     fn sync_slots(
         &mut self,
         tree: &mut UiTree,
@@ -1486,12 +1495,7 @@ impl BaseRuntime {
             let Some(deck) = self.toast_deck_mut(id) else {
                 continue;
             };
-            deck.timer_time = now;
-            for entry in &mut deck.queue {
-                if let Some(ToastDeadline::Running(deadline)) = &mut entry.deadline {
-                    *deadline = now.saturating_add(deadline.saturating_sub(old));
-                }
-            }
+            deck.rebase_deadlines(old, now);
             let deadline = deck.next_deadline();
             let exiting = deck.has_exits();
             self.timed

@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeReason, ChangeSource, FocusMode, InputEvent, KeyCode, NavDirection, NodeId, OccupantId,
-    PointerButton, PseudoState as P, SeatId, UiTree, WakeReason,
+    ChangeReason, ChangeSource, FocusMode, InputEvent, KeyCode, NodeId, OccupantId, PointerButton,
+    PseudoState as P, SeatId, UiTree, WakeReason,
     behaviors::Interaction,
     input::{ArenaCandidateId, CandidateState, DragAxis, arena::AxisDragOptions},
     semantics::{AriaCurrent, LiveRegion, Orientation, SemanticsRole as Role},
@@ -17,9 +17,10 @@ use crate::{
     ControlPortSpec, ControlProjector, ControlSpec, ControlState, EditKey, EditOrigin,
     PartCardinality as Count, PartId, PortKind,
     controls::{Behavior, pointer_lease::PointerLease},
+    logical_axis::{axis_step, drag_sign, horizontal_reversed, is_rtl},
     projector::{Projection, activatable, activation},
     registry::{project, schema_parts, value_ports},
-    runtime::{RoutedInput, duration_prop, orientation, roving_keys, rtl, within},
+    runtime::{RoutedInput, duration_prop, orientation, roving_keys, within},
 };
 
 const SLIDE: PartId = PartId("slide");
@@ -364,19 +365,14 @@ impl Carousel {
     }
 
     fn key(&self, tree: &UiTree, node: NodeId, key: KeyCode) -> Option<Move> {
-        use NavDirection::{Down, Left, Right, Up};
-        match (self.orientation, key) {
-            (_, KeyCode::Home) => Some(Move::Page(1)),
-            (_, KeyCode::End) => Some(Move::Last),
-            (Orientation::Horizontal, KeyCode::Arrow(dir @ (Left | Right))) => {
-                Some(if (dir == Right) ^ rtl(tree, node) {
-                    Move::Next
-                } else {
-                    Move::Previous
-                })
+        match key {
+            KeyCode::Home => Some(Move::Page(1)),
+            KeyCode::End => Some(Move::Last),
+            KeyCode::Arrow(direction) => {
+                let rtl = self.orientation == Orientation::Horizontal && is_rtl(tree, node);
+                axis_step(self.orientation, direction, rtl)
+                    .map(|step| if step > 0 { Move::Next } else { Move::Previous })
             }
-            (Orientation::Vertical, KeyCode::Arrow(Down)) => Some(Move::Next),
-            (Orientation::Vertical, KeyCode::Arrow(Up)) => Some(Move::Previous),
             _ => None,
         }
     }
@@ -562,7 +558,8 @@ impl Carousel {
             return None;
         }
         let horizontal = carousel.orientation == Orientation::Horizontal;
-        let (negative, positive) = if horizontal && rtl(tree, root) {
+        let rtl = horizontal && is_rtl(tree, root);
+        let (negative, positive) = if horizontal_reversed(carousel.orientation, rtl) {
             (previous, next)
         } else {
             (next, previous)
@@ -652,7 +649,10 @@ impl Carousel {
             let movement = delta
                 .filter(|delta| held && delta.is_finite() && delta.abs() >= self.threshold)
                 .map(|delta| {
-                    if (delta < 0.0) ^ (horizontal && rtl(input.tree, root)) {
+                    let physical_sign = if delta < 0.0 { -1.0 } else { 1.0 };
+                    let rtl = horizontal && is_rtl(input.tree, root);
+                    let logical_sign = physical_sign * drag_sign(self.orientation, rtl);
+                    if logical_sign < 0.0 {
                         Move::Next
                     } else {
                         Move::Previous
@@ -793,6 +793,10 @@ impl Carousel {
     }
 
     pub(super) fn rebase(&mut self, old: Duration, now: Duration) {
+        self.rebase_deadlines(old, now);
+    }
+
+    pub(super) fn rebase_deadlines(&mut self, old: Duration, now: Duration) {
         self.deadline = self
             .deadline
             .map(|deadline| now.saturating_add(deadline.saturating_sub(old)));

@@ -132,10 +132,7 @@ impl Layers {
             _ => LayerKind::Modal,
         };
         let mut placement = self.placement;
-        let cursor = self
-            .follow_cursor
-            .then_some(self.hover.follow_point())
-            .flatten();
+        let cursor = self.cursor_follow_point();
         let target = if self.at_edge() {
             let extent = tree
                 .surface_mapping(surface)
@@ -286,8 +283,10 @@ impl BaseRuntime {
     pub(in crate::runtime) fn sync_layers(&mut self, tree: &mut UiTree, id: ControlId) {
         let control = &self.controls[id];
         if let Behavior::Layers(layers) = &control.behavior
-            && let Some(pending) = &layers.pending_close
-            && control.edit_key() == Some(pending.key)
+            && let Some(pending) = layers.pending_close.get()
+            && control
+                .edit_key()
+                .is_some_and(|key| pending.matches_key(&key))
         {
             let surface = layers.surface(tree, control.root);
             let content = control.part(CONTENT);
@@ -336,6 +335,7 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
+        layers.hover.reposition_cursor = false;
         let was_presented = layers.opening.is_some();
         let was_requested = layers.requested_open;
         layers.reconcile_swipe(tree, content);
@@ -354,20 +354,21 @@ impl BaseRuntime {
         let surface = layers.surface(tree, root);
         let trigger_identity = trigger.and_then(|node| tree.occupant_id(node));
         let live = tree.layer_surface(content) == Some(surface) && layer_live(tree, content);
-        if let Some(pending) = &layers.pending_close
-            && (key != Some(pending.key) || issue || !live)
+        if let Some(pending) = layers
+            .pending_close
+            .take_if(|pending| issue || !live || !key.is_some_and(|key| pending.matches_key(&key)))
         {
             let accepted = key.is_none() && !requested && !issue;
             let accept = accepted && pending.invalidation(tree, surface, Some(content)).is_none();
-            let committed = if let Some(attempt) = pending.intent.attempt {
+            let committed = if let Some(attempt) = pending.payload.attempt {
                 tree.resolve_managed_dismiss_attempt(attempt, accept) && accept
             } else {
                 accept
             };
             if accepted && !committed && live {
                 layers.guarded_revision = Some(revision);
-                control.value_state.source = pending.previous_source;
-                control.value_state.reason = pending.previous_reason;
+                control.value_state.source = pending.payload.previous_source;
+                control.value_state.reason = pending.payload.previous_reason;
                 self.delta.ports.retain(|change| {
                     !matches!(change, PortDelta::ValueChanged {
                         control, current: UiValue::Bool(false), revision: changed_revision, ..
@@ -381,7 +382,6 @@ impl BaseRuntime {
             {
                 layers.hover.close_attempted = true;
             }
-            layers.pending_close = None;
         }
         if layers.guarded_revision != Some(revision) {
             layers.guarded_revision = None;
@@ -562,7 +562,7 @@ impl BaseRuntime {
         tree: &mut UiTree,
         surface: Option<NodeId>,
     ) {
-        self.sync_layer_hover_pointers(tree, surface);
+        self.sync_layer_hover_interest(tree, surface, true);
         let changed: SmallVec<[ControlId; 4]> = self
             .anchored_overlays
             .iter()

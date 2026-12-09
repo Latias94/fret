@@ -2,7 +2,7 @@ use fret_core::{
     ChangeReason, CollectionTopology, EditPhase, NavDelegate, semantics::SemanticActionRequest,
 };
 
-use crate::{EditProposal, virtual_axis::VirtualRange};
+use crate::{EditProposal, logical_axis::is_inline_forward, virtual_axis::VirtualRange};
 
 use super::*;
 
@@ -818,7 +818,7 @@ impl BaseRuntime {
                 TreeNavigation::default().navigate(&topology, Some(&entry.key), *direction)
             }
             KeyCode::Arrow(direction @ (NavDirection::Left | NavDirection::Right)) => {
-                let expand = (*direction == NavDirection::Right) != rtl(input.tree, node);
+                let expand = is_inline_forward(*direction, rtl(input.tree, node));
                 let expanded = current.end > current.index + 1;
                 if expanded != expand
                     && !entry.children.is_empty()
