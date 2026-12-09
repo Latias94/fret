@@ -298,6 +298,9 @@ fn project(mut value: &UiValue, path: &str) -> UiValue {
 }
 
 fn index(value: &UiValue, key: &UiValue) -> Option<UiValue> {
+    if super::value_kind(value) == ValueKind::Length {
+        return None;
+    }
     if let Some(fields) = value.as_object() {
         return fields.get(key.as_str()?).cloned();
     }
@@ -312,6 +315,7 @@ fn index(value: &UiValue, key: &UiValue) -> Option<UiValue> {
     VectorChannel::from_index(index)?.project(value)
 }
 
+#[cfg(feature = "source")]
 pub(crate) fn index_key_error(container: ValueKind, key: ValueKind) -> Option<&'static str> {
     match container {
         ValueKind::Object if key != ValueKind::Str => Some("map index requires a String key"),
@@ -327,6 +331,7 @@ pub(crate) fn index_key_error(container: ValueKind, key: ValueKind) -> Option<&'
 fn len(value: &UiValue) -> Option<usize> {
     match value {
         Str(text) => Some(text.chars().count()),
+        UiValue::List(_) if super::value_kind(value) == ValueKind::Length => None,
         UiValue::List(list) => Some(list.len()),
         UiValue::Object(fields) => Some(fields.len()),
         _ => Some(value.as_vector()?.len()),

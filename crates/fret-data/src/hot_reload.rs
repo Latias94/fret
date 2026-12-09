@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use crate::{
     BlueprintError, DataStore, Diagnostic, SourceStore, UiBlueprint,
     asset::{
-        AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots,
-        load_blueprint_with_sources, load_blueprint_with_sources_and_policy,
+        AssetLoaderConfig, AssetProvider, AssetStatus, AssetUri, LoadOutcome, LoadProvenance,
+        PackageRoots,
     },
     patch::{MountedBlueprint, patch_blueprint},
 };
@@ -27,6 +27,7 @@ pub struct LiveBlueprint {
     root: AssetUri,
     mounted: BTreeSet<AssetUri>,
     candidate: BTreeSet<AssetUri>,
+    load_config: LoadProvenance,
     sources: SourceStore,
     banner: ErrorBanner,
 }
@@ -46,6 +47,7 @@ pub enum ReloadError {
 }
 
 impl LiveBlueprint {
+    /// Watches a loaded blueprint using its original source options and policy.
     pub fn new(root: AssetUri, blueprint: &UiBlueprint) -> Self {
         Self {
             root,
@@ -55,9 +57,17 @@ impl LiveBlueprint {
                 .map(|dep| dep.uri.clone())
                 .collect(),
             candidate: BTreeSet::new(),
+            load_config: blueprint.load_config.clone(),
             sources: SourceStore::default(),
             banner: ErrorBanner::default(),
         }
+    }
+
+    /// Supplies source options for future reloads. The initial and current mount policies
+    /// both continue to constrain source reads and parsing.
+    pub fn with_load_config(mut self, config: AssetLoaderConfig) -> Self {
+        self.load_config.config = config;
+        self
     }
 
     pub fn watches(&self, uri: &AssetUri) -> bool {
@@ -119,15 +129,12 @@ impl LiveBlueprint {
             provider,
             uris: &mut self.candidate,
         };
-        let loaded = match mounted.sandbox_policy() {
-            Some(policy) => load_blueprint_with_sources_and_policy(
-                &mut attempt,
-                &self.root,
-                &mut self.sources,
-                policy,
-            ),
-            None => load_blueprint_with_sources(&mut attempt, &self.root, &mut self.sources),
-        };
+        let loaded = self.load_config.load(
+            &mut attempt,
+            &self.root,
+            &mut self.sources,
+            mounted.sandbox_policy(),
+        );
         let result = loaded.and_then(|outcome| match outcome {
             LoadOutcome::Ready(blueprint) => {
                 publish(tree, store, mounted, blueprint)?;

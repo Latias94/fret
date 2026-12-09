@@ -2,6 +2,7 @@
 
 mod diagnostics;
 mod source;
+#[cfg(feature = "source")]
 pub use crate::lowering::{
     parse_blueprint, parse_blueprint_document, parse_blueprint_with_file_id,
 };
@@ -9,19 +10,52 @@ pub use crate::lowering::{
 pub use diagnostics::{BlueprintError, Diagnostic};
 pub use source::{SourceSnapshot, SourceStore};
 
+/// Limits on authored input in the sandbox policy.
+#[cfg(not(feature = "source"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseLimits {
+    pub max_bytes: u32,
+    pub max_depth: usize,
+    pub max_errors: usize,
+}
+
+#[cfg(not(feature = "source"))]
+impl Default for ParseLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 8 * 1024 * 1024,
+            max_depth: 128,
+            max_errors: 128,
+        }
+    }
+}
+
+#[cfg(not(feature = "source"))]
+pub(crate) fn value_name(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.split('_').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
 use crate::{
     asset::{
         AssetDependency, AssetRef, AssetUri, ImportDag, ModuleScope, PackageRoots, TokenLinks,
         Visibility,
     },
-    expr::{
-        CompiledExpr as Expr, ExprOptions, ExprType, LocalizationProfile, PathAccess,
-        PathAccessError, VectorChannel,
-    },
+    expr::{LocalizationProfile, VectorChannel},
     macros::{accessors, data_records},
-    patch::extract_manifest,
     schema::PropSchema,
-    value::{PathId, PathOrigin, UiValue, is_asset_path, is_system_token, token_path},
+    value::{PathOrigin, UiValue, is_asset_path, is_system_token, token_path},
+};
+#[cfg(feature = "source")]
+use crate::{
+    expr::{CompiledExpr as Expr, ExprOptions, ExprType, PathAccess, PathAccessError},
+    patch::extract_manifest,
+    value::PathId,
 };
 use PropExpr::*;
 use UiValue as V;
@@ -49,7 +83,7 @@ data_records! {
         pub name: Option<SmolStr>, pub value: PropExpr, pub annotation: Option<SmolStr>,
         #[serde(with = "SourceSpanWire")] pub span: SourceSpan,
     }
-    [Clone, PartialEq, Serialize, Deserialize] pub struct BlueprintNode {
+    [Clone, Serialize, Deserialize] pub struct BlueprintNode {
         pub tag: SmolStr, pub entries: Arc<[BlueprintEntry]>, pub children: Vec<BlueprintNode>,
         #[serde(with = "SourceSpanWire")] pub span: SourceSpan,
         pub exported: bool, pub has_block: bool,
@@ -65,6 +99,8 @@ data_records! {
         pub(crate) module_scopes: Arc<[ModuleScope]>,
         pub(crate) import_dag: Arc<ImportDag>,
         pub(crate) token_links: Arc<TokenLinks>,
+        #[cfg(feature = "source")]
+        pub(crate) load_config: crate::asset::LoadProvenance,
     }
     [Clone, PartialEq, Eq] pub struct ManifestEntry {
         pub name: SmolStr, pub span: SourceSpan,
@@ -85,6 +121,27 @@ data_records! {
         Literal(UiValue), WriteTarget(SmolStr), Token(SmolStr), Asset(AssetRef), Expression(SmolStr),
     }
 }
+
+impl PartialEq for BlueprintNode {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = smallvec::SmallVec::<[_; 8]>::new();
+        pending.push((self, other));
+        while let Some((left, right)) = pending.pop() {
+            if left.tag != right.tag
+                || left.entries != right.entries
+                || left.span != right.span
+                || left.exported != right.exported
+                || left.has_block != right.has_block
+                || left.children.len() != right.children.len()
+            {
+                return false;
+            }
+            pending.extend(left.children.iter().zip(&right.children).rev());
+        }
+        true
+    }
+}
+
 pub(crate) trait SpanCheck {
     fn ensure(self, condition: bool, message: &'static str) -> Parsed<()>;
 }
@@ -108,6 +165,7 @@ impl BlueprintEntry {
         pub(crate) fn require_text(&self, message: &'static str) -> Parsed<&str> = self.need(self.as_str(), message);
         pub(crate) fn need<T>(&self, value: Option<T>, message: &'static str) -> Parsed<T> = need(value, self.span, message);
     }
+    #[cfg(feature = "source")]
     pub(crate) fn compile_with_options(
         &self,
         mut resolve: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
@@ -399,11 +457,13 @@ accessors! {
 
 impl UiBlueprint {
     /// Describes the whole document, treating `Main` as an independent entry point.
+    #[cfg(feature = "source")]
     pub fn extract_manifest(&self) -> Parsed<BlueprintManifest> {
         self.extract_manifest_with_tags(&[])
     }
 
     /// Describes the whole document using the types and event contracts from the supplied tags.
+    #[cfg(feature = "source")]
     pub fn extract_manifest_with_tags(
         &self,
         tags: &[crate::patch::CustomTagSpec],

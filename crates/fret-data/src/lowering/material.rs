@@ -4,7 +4,7 @@ use rustc_hash::FxHashSet;
 use super::*;
 use crate::schema::{UniformDescriptor, material::UniformField};
 
-pub(super) fn link(
+pub(in crate::lowering) fn link(
     span: SourceSpan,
     uniforms: &[UniformDescriptor],
     entries: &mut Vec<Entry>,

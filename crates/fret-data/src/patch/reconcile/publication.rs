@@ -1,5 +1,6 @@
 use super::controller::RetainedCandidatePaths;
 use super::*;
+use crate::frame::{EditSettlement, PublishedBatch};
 use crate::patch::events::StagedActions;
 
 #[derive(Default)]
@@ -10,6 +11,27 @@ struct MountBatch {
     allow_direct: bool,
 }
 
+struct TreeMounts<'tree, 'mount> {
+    tree: &'tree mut UiTree,
+    mounts: SmallVec<[&'mount mut MountedBlueprint; 4]>,
+    actions: StagedActions,
+    plans: SmallVec<[Option<PreparedApply>; 4]>,
+}
+
+impl<'tree, 'mount> TreeMounts<'tree, 'mount> {
+    fn new(
+        tree: &'tree mut UiTree,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+    ) -> Self {
+        Self {
+            tree,
+            mounts: mounts.into_iter().collect(),
+            actions: StagedActions::default(),
+            plans: SmallVec::new(),
+        }
+    }
+}
+
 impl PreparedApply {
     fn layout_only() -> Self {
         Self {
@@ -17,6 +39,7 @@ impl PreparedApply {
             container_sites: None,
             themes: None,
             spans: None,
+            #[cfg(feature = "hot-reload")]
             prior: None,
             derived: 0,
             notifications: FxHashMap::default(),
@@ -64,8 +87,36 @@ impl DataStore {
         &mut self,
         tree: &mut UiTree,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
-    ) -> Result<crate::frame::PublishedBatch> {
+    ) -> Result<PublishedBatch> {
         self.publish_mount_group(tree, mounts, None, true)
+    }
+
+    /// Publishes queued edits and ingress for several trees sharing this store.
+    /// Supply the affected mounts with their owning trees. If any candidate is
+    /// rejected, every tree keeps its queued input and ingress can be retried.
+    /// On success, each tree's actions and receipts appear in input order, with
+    /// a shared publication ID. An empty input leaves pending ingress queued.
+    pub fn publish_frames<'tree, 'mount, Mounts>(
+        &mut self,
+        groups: impl IntoIterator<Item = (&'tree mut UiTree, Mounts)>,
+    ) -> Result<Vec<PublishedBatch>>
+    where
+        Mounts: IntoIterator<Item = &'mount mut MountedBlueprint>,
+    {
+        let mut groups: SmallVec<[_; 1]> = groups
+            .into_iter()
+            .map(|(tree, mounts)| TreeMounts::new(tree, mounts))
+            .collect();
+        self.publish_mount_batches(
+            &mut groups,
+            &MountBatch {
+                drain_actions: true,
+                allow_direct: true,
+                ..Default::default()
+            },
+            &mut (),
+        )
+        .map(SmallVec::into_vec)
     }
 
     pub(crate) fn publish_mount_group<'mount>(
@@ -74,7 +125,7 @@ impl DataStore {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         metrics: Option<crate::frame::SurfaceFrameInput>,
         drain_actions: bool,
-    ) -> Result<crate::frame::PublishedBatch> {
+    ) -> Result<PublishedBatch> {
         self.publish_mount_batch(
             tree,
             mounts,
@@ -96,7 +147,7 @@ impl DataStore {
         metrics: Option<crate::frame::SurfaceFrameInput>,
         drain_actions: bool,
         controllers: &mut impl MountPublication,
-    ) -> Result<crate::frame::PublishedBatch> {
+    ) -> Result<PublishedBatch> {
         self.publish_mount_batch(
             tree,
             mounts,
@@ -110,6 +161,7 @@ impl DataStore {
     }
 
     #[doc(hidden)]
+    #[cfg(feature = "hot-reload")]
     pub fn reload_mount_with(
         &mut self,
         tree: &mut UiTree,
@@ -121,6 +173,7 @@ impl DataStore {
     }
 
     /// Reloads one source and admits any supplied peer mounts in the same publication.
+    #[cfg(feature = "hot-reload")]
     pub fn reload_mount_group_with<'mount>(
         &mut self,
         tree: &mut UiTree,
@@ -156,166 +209,138 @@ impl DataStore {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         batch: MountBatch,
         controllers: &mut impl MountPublication,
-    ) -> Result<crate::frame::PublishedBatch> {
-        let result = tree.defer_observer_invalidations(|tree| {
-            self.publish_mount_batch_inner(tree, mounts, batch, controllers)
-        });
-        if result.is_ok() {
-            tree.flush_observer_invalidations();
-        }
-        result
+    ) -> Result<PublishedBatch> {
+        self.publish_mount_batches(&mut [TreeMounts::new(tree, mounts)], &batch, controllers)
+            .map(|mut published| published.pop().expect("one tree published"))
     }
 
-    fn publish_mount_batch_inner<'mount>(
+    fn publish_mount_batches(
         &mut self,
-        tree: &mut UiTree,
-        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
-        batch: MountBatch,
+        groups: &mut [TreeMounts<'_, '_>],
+        batch: &MountBatch,
         controllers: &mut impl MountPublication,
-    ) -> Result<crate::frame::PublishedBatch> {
-        let mut mounts: SmallVec<[_; 4]> = mounts.into_iter().collect();
-        if mounts.len() > 1 {
-            mounts.sort_by_key(|mount| {
-                std::iter::successors(tree.parent(mount.root()), |&node| tree.parent(node)).count()
+    ) -> Result<SmallVec<[PublishedBatch; 1]>> {
+        if groups.is_empty() {
+            return Ok(SmallVec::new());
+        }
+        for TreeMounts { tree, mounts, .. } in &mut *groups {
+            if mounts.len() > 1 {
+                mounts.sort_by_key(|mount| {
+                    std::iter::successors(tree.parent(mount.root()), |&node| tree.parent(node))
+                        .count()
+                });
+            }
+            tree.defer_observer_invalidations(|tree| {
+                // External destruction revokes authority independently of admission.
+                for mount in mounts {
+                    mount.retire_if_lost(tree, self);
+                }
+                if batch.drain_actions {
+                    tree.flush_drag_events();
+                }
+                self.retire_local_edit_occupants(tree);
+                self.release_delivered_projections(tree);
             });
         }
-        // External destruction revokes authority independently of candidate admission.
-        for mount in &mut mounts {
-            mount.retire_if_lost(tree, self);
-        }
-        if batch.drain_actions {
-            tree.flush_drag_events();
-        }
-        self.retire_local_edit_occupants(tree);
-        self.release_delivered_projections(tree);
         let mut store = self.begin_publication();
-        if batch.allow_direct
-            && !mounts.is_empty()
-            && batch
-                .metrics
-                .is_none_or(|input| store.surface_metrics_unchanged(tree, input))
-            && mounts
-                .iter()
-                .all(|mount| mount.can_flush_layout_directly(tree, &store))
-            && store.can_publish_layout_directly(tree, None, true)
-        {
-            store.start_atomic_publish([]);
-            let actions = store.stage_frame_actions(tree, !batch.drain_actions);
-            store.hold_staged_action_projections(
-                tree,
-                actions.actions.iter().map(|item| &item.action),
-            );
-            tree.consume_published_input(actions.consumed.0, actions.consumed.1);
-            store.sync_tree_language(tree);
-            for mount in &mut mounts {
-                mount.flush_changes(tree, &mut store, 0);
-            }
-            store.flush(tree);
-            if batch.metrics.is_none() && store.settle_focus_requests(tree, None) {
-                for mount in &mut mounts {
-                    mount.refresh_selectors(tree, &mut store);
-                }
-            }
-            let id = store.finish_publication(tree);
-            drop(store);
-            return Ok(self.deliver_mount_batch(tree, id, batch.drain_actions, actions));
+        let direct = batch.allow_direct
+            && matches!(&*groups, [TreeMounts { tree, mounts, .. }]
+                if !mounts.is_empty()
+                    && batch.metrics.is_none_or(|input| store.surface_metrics_unchanged(tree, input))
+                    && mounts.iter().all(|mount| mount.can_flush_layout_directly(tree, &store))
+                    && store.can_publish_layout_directly(tree, None, true));
+        if !direct && let Err(error) = store.prepare_mount_batches(groups, batch, controllers) {
+            store.reject_publication_for(groups.iter_mut().map(|group| &mut *group.tree));
+            return Err(error.into());
         }
-        let staged = store.prepare_mount(MountToken::default(), |store| {
-            if let Some(input) = batch.metrics {
-                input.publish_metrics(tree, store);
+        store.start_atomic_publish([]);
+        for group in &mut *groups {
+            if direct {
+                group.actions = store.stage_frame_actions(group.tree, !batch.drain_actions);
             }
-            store.stage_ingress();
-            let actions = store.stage_frame_actions(tree, !batch.drain_actions);
-            store.settle_on(None, Some(tree))?;
-            Ok(actions)
-        });
-        let (prepared, mut actions) = match staged.and_then(|(actions, _)| {
-            let mut prepared =
-                store.prepare_mounts(tree, &mounts, &batch, &actions.settlements, controllers)?;
-            for (mount, plan) in mounts.iter().zip(&mut prepared) {
-                if let Some(plan) = plan {
-                    let resident =
-                        controllers.has_resident_mounts(mount, plan.replacement.is_some());
-                    let admission = controllers.admission(mount);
-                    if !resident && admission.is_none() {
-                        continue;
-                    }
-                    let program = plan.replacement.as_ref().unwrap_or(&mount.program);
-                    let candidate = ResidentMountCandidate {
-                        mount,
-                        program,
-                        reloading: plan.replacement.is_some(),
-                        candidate: plan.desired_tree().map(|desired| {
-                            let roots = desired.nodes.0.as_slice();
-                            (roots, retained_candidate_paths(tree, mount, program, roots))
-                        }),
-                    };
-                    if let Some(admission) = admission {
-                        store.prepare_mount(MountToken::default(), |store| {
-                            admission
-                                .prepare(tree, store, mount, &candidate)
-                                .map_err(Into::into)
-                        })?;
-                    }
-                    if resident {
-                        let closing = controllers
-                            .prepare_resident_mounts(tree, &mut store, mount, &candidate)?;
-                        plan.closing_layers.extend(closing);
+            store.hold_staged_action_projections(
+                group.tree,
+                group.actions.actions.iter().map(|item| &item.action),
+            );
+        }
+        for TreeMounts {
+            tree,
+            mounts,
+            actions,
+            plans,
+        } in &mut *groups
+        {
+            tree.defer_observer_invalidations(|tree| {
+                tree.consume_published_input(actions.consumed.0, actions.consumed.1);
+                if direct {
+                    store.sync_tree_language(tree);
+                } else {
+                    store.publish_tree_mounts(tree, mounts, actions, plans, controllers);
+                }
+                for mount in &mut *mounts {
+                    if !mount.retired && store.mount_changes(mount.token).is_some() {
+                        mount.flush_changes(tree, &mut store, 0);
                     }
                 }
-            }
-            store.check_affected_mounts(tree, |owner| {
-                mounts.iter().any(|mount| mount.token == owner)
-            })?;
-            store.validate_gpu_reservations()?;
-            Ok((prepared, actions))
-        }) {
-            Ok(staged) => staged,
-            Err(error) => {
-                store.reject_publication(tree);
-                return Err(error.into());
-            }
-        };
-        store.start_atomic_publish(
-            prepared
+                store.flush(tree);
+                if batch.metrics.is_none() && store.settle_focus_requests(tree, None) {
+                    for mount in mounts {
+                        if !mount.retired && store.mount_changes(mount.token).is_some() {
+                            mount.refresh_selectors(tree, &mut store);
+                        }
+                    }
+                }
+            });
+        }
+        let id = store.finish_publication_for(groups.iter_mut().map(|group| &mut *group.tree));
+        drop(store);
+        let published = groups
+            .iter_mut()
+            .map(|group| {
+                let actions = std::mem::take(&mut group.actions);
+                group.tree.defer_observer_invalidations(|tree| {
+                    self.deliver_mount_batch(tree, id, batch.drain_actions, actions)
+                })
+            })
+            .collect();
+        for group in groups {
+            group.tree.flush_observer_invalidations();
+        }
+        Ok(published)
+    }
+
+    fn publish_tree_mounts(
+        &mut self,
+        tree: &mut UiTree,
+        mounts: &mut [&mut MountedBlueprint],
+        actions: &mut StagedActions,
+        plans: &mut SmallVec<[Option<PreparedApply>; 4]>,
+        controllers: &mut impl MountPublication,
+    ) {
+        // Closing layers use tree-local NodeIds.
+        self.set_closing_layers(
+            plans
                 .iter()
                 .flatten()
                 .flat_map(|plan| plan.closing_layers.iter().copied()),
         );
-        store.hold_staged_action_projections(tree, actions.actions.iter().map(|item| &item.action));
-        tree.consume_published_input(actions.consumed.0, actions.consumed.1);
         let mut changed_presence = SmallVec::<[_; 4]>::new();
-        for (mount, plan) in mounts.iter_mut().zip(prepared) {
+        for (mount, plan) in mounts.iter_mut().zip(plans.drain(..)) {
             let mut presence = SmallVec::new();
             if let Some(plan) = plan
-                && !mount.retire_if_lost(tree, &mut store)
+                && self.mount_changes(mount.token).is_some()
+                && !mount.retire_if_lost(tree, self)
             {
-                (_, presence) = mount.publish_apply(tree, &mut store, plan);
-                mount.reap_frame_exits(tree, &mut store, false);
-                controllers.publish_resident_mounts(tree, &mut store, mount);
+                (_, presence) = mount.publish_apply(tree, self, plan);
+                mount.reap_frame_exits(tree, self, false);
+                controllers.publish_resident_mounts(tree, self, mount);
             }
             changed_presence.push(presence);
         }
         actions.retire_settlements(tree);
         for (mount, presence) in mounts.iter_mut().zip(changed_presence) {
-            controllers.commit(tree, &mut store, mount, &presence, &actions.settlements);
+            controllers.commit(tree, self, mount, &presence, &actions.settlements);
         }
-        for mount in &mut mounts {
-            if !mount.retired && store.mount_changes(mount.token).is_some() {
-                mount.flush_changes(tree, &mut store, 0);
-            }
-        }
-        store.flush(tree);
-        if batch.metrics.is_none() && store.settle_focus_requests(tree, None) {
-            for mount in &mut mounts {
-                if !mount.retired && store.mount_changes(mount.token).is_some() {
-                    mount.refresh_selectors(tree, &mut store);
-                }
-            }
-        }
-        let id = store.finish_publication(tree);
-        drop(store);
-        Ok(self.deliver_mount_batch(tree, id, batch.drain_actions, actions))
     }
 
     fn deliver_mount_batch(
@@ -324,7 +349,7 @@ impl DataStore {
         id: crate::patch::PublishBatchId,
         drain_actions: bool,
         mut actions: StagedActions,
-    ) -> crate::frame::PublishedBatch {
+    ) -> PublishedBatch {
         self.retire_local_edit_occupants(tree);
         let (actions, confirmations, settlements) = if drain_actions {
             if let Some(mut deferred) = self.deferred_frame_actions.remove(&tree.id()) {
@@ -344,7 +369,7 @@ impl DataStore {
             (Vec::new(), Vec::new(), settlements)
         };
         self.remember_local_receipts(tree, &settlements);
-        crate::frame::PublishedBatch {
+        PublishedBatch {
             id,
             actions,
             confirmations,
@@ -352,62 +377,187 @@ impl DataStore {
         }
     }
 
-    fn prepare_mounts(
+    fn prepare_mount_batches(
         &mut self,
-        tree: &mut UiTree,
-        mounts: &[&mut MountedBlueprint],
+        groups: &mut [TreeMounts<'_, '_>],
         batch: &MountBatch,
-        settlements: &[crate::frame::EditSettlement],
         controllers: &mut impl MountPublication,
-    ) -> Checked<SmallVec<[Option<PreparedApply>; 4]>> {
-        let mut plans = SmallVec::<[Option<PreparedMount>; 4]>::with_capacity(mounts.len());
-        for mount in mounts {
-            mount.check_owner(tree, self)?;
-            let plan = self.mount_changes(mount.token).is_some().then(|| {
-                self.prepare_frame_mount(tree, mount, batch, settlements, controllers, None)
-            });
-            plans.push(plan);
+    ) -> Checked<()> {
+        self.prepare_mount(MountToken::default(), |store| {
+            if let Some(input) = batch.metrics {
+                input.publish_metrics(groups[0].tree, store);
+            }
+            store.stage_ingress();
+            for group in &mut *groups {
+                group.actions = store.stage_frame_actions(group.tree, !batch.drain_actions);
+            }
+            store.settle_on(None, single_tree(groups))
+        })?;
+
+        let mount_count = groups.iter().map(|group| group.mounts.len()).sum();
+        let mut candidates = SmallVec::<[_; 4]>::with_capacity(mount_count);
+        for TreeMounts {
+            tree,
+            mounts,
+            actions,
+            ..
+        } in &mut *groups
+        {
+            tree.defer_observer_invalidations(|tree| -> Checked<()> {
+                for mount in mounts {
+                    mount.check_owner(tree, self)?;
+                    candidates.push(self.mount_changes(mount.token).is_some().then(|| {
+                        self.prepare_frame_mount(
+                            tree,
+                            mount,
+                            batch,
+                            &actions.settlements,
+                            controllers,
+                            None,
+                        )
+                    }));
+                }
+                Ok(())
+            })?;
         }
+        self.settle_mount_candidates(groups, batch, controllers, &mut candidates)?;
+        let mut candidates = candidates.into_iter();
+        for group in &mut *groups {
+            group.plans = candidates
+                .by_ref()
+                .take(group.mounts.len())
+                .map(|candidate| {
+                    candidate
+                        .map(|plan| plan.result.map_err(Into::into))
+                        .transpose()
+                })
+                .collect::<Checked<_>>()?;
+        }
+
+        // Every tree reads the same final staged inputs before any retained state changes.
+        for TreeMounts {
+            tree,
+            mounts,
+            plans,
+            ..
+        } in &mut *groups
+        {
+            tree.defer_observer_invalidations(|tree| {
+                for (mount, plan) in mounts.iter().zip(plans.iter_mut()) {
+                    if let Some(plan) = plan {
+                        self.admit_frame_mount(tree, mount, plan, controllers)?;
+                    }
+                }
+                Ok::<_, crate::sandbox::ValidationIssue>(())
+            })?;
+        }
+        self.check_affected_mounts(
+            |id| {
+                groups
+                    .iter()
+                    .find(|group| group.tree.id() == id)
+                    .map(|group| &*group.tree)
+            },
+            |owner| {
+                groups
+                    .iter()
+                    .any(|group| group.mounts.iter().any(|mount| mount.token == owner))
+            },
+        )?;
+        self.validate_gpu_reservations()
+    }
+
+    fn settle_mount_candidates(
+        &mut self,
+        groups: &mut [TreeMounts<'_, '_>],
+        batch: &MountBatch,
+        controllers: &mut impl MountPublication,
+        candidates: &mut [Option<PreparedMount>],
+    ) -> Checked<()> {
         // An expansion can update another mount's inputs. Settle only ranked work and
         // rebuild candidates affected by a newly staged source or controller projection.
-        for _ in 0..mounts.len().saturating_add(32) {
+        for _ in 0..candidates.len().saturating_add(32) {
             self.prepare_mount(MountToken::default(), |store| {
-                store.settle_on(None, Some(tree))
+                store.settle_on(None, single_tree(groups))
             })?;
             let mut changed = false;
-            for (mount, plan) in mounts.iter().zip(&mut plans) {
-                if let Some(plan) = plan
-                    && (plan.needs_recheck
-                        || self.staged_paths_since(plan.revision).any(|path| {
-                            plan.result.as_ref().map_or(true, |prepared| {
-                                self.mount_reads_for_admission(tree.id(), mount.token, path)
-                                    || prepared.reads_for_admission(path)
-                                    || plan.controller_inputs.contains(&path)
-                            })
-                        }))
-                {
-                    *plan = self.prepare_frame_mount(
-                        tree,
-                        mount,
-                        batch,
-                        settlements,
-                        controllers,
-                        plan.result
-                            .as_ref()
-                            .ok()
-                            .and_then(PreparedApply::desired_tree),
-                    );
-                    changed = true;
-                }
+            let mut candidates = candidates.iter_mut();
+            for TreeMounts {
+                tree,
+                mounts,
+                actions,
+                ..
+            } in &mut *groups
+            {
+                tree.defer_observer_invalidations(|tree| {
+                    for (mount, plan) in mounts.iter().zip(candidates.by_ref()) {
+                        if let Some(plan) = plan
+                            && (plan.needs_recheck
+                                || self.staged_paths_since(plan.revision).any(|path| {
+                                    plan.result.as_ref().map_or(true, |prepared| {
+                                        self.mount_reads_for_admission(tree.id(), mount.token, path)
+                                            || prepared.reads_for_admission(path)
+                                            || plan.controller_inputs.contains(&path)
+                                    })
+                                }))
+                        {
+                            *plan = self.prepare_frame_mount(
+                                tree,
+                                mount,
+                                batch,
+                                &actions.settlements,
+                                controllers,
+                                plan.result
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(PreparedApply::desired_tree),
+                            );
+                            changed = true;
+                        }
+                    }
+                });
             }
             if !changed {
-                return plans
-                    .into_iter()
-                    .map(|plan| plan.map(|plan| plan.result.map_err(Into::into)).transpose())
-                    .collect();
+                return Ok(());
             }
         }
         Err(invalid(Span::default(), "mount admission inputs do not settle").into())
+    }
+
+    fn admit_frame_mount(
+        &mut self,
+        tree: &mut UiTree,
+        mount: &MountedBlueprint,
+        plan: &mut PreparedApply,
+        controllers: &mut impl MountPublication,
+    ) -> Checked<()> {
+        let resident = controllers.has_resident_mounts(mount, plan.replacement.is_some());
+        let admission = controllers.admission(mount);
+        if !resident && admission.is_none() {
+            return Ok(());
+        }
+        let program = plan.replacement.as_ref().unwrap_or(&mount.program);
+        let candidate = ResidentMountCandidate {
+            mount,
+            program,
+            reloading: plan.replacement.is_some(),
+            candidate: plan.desired_tree().map(|desired| {
+                let roots = desired.nodes.0.as_slice();
+                (roots, retained_candidate_paths(tree, mount, program, roots))
+            }),
+        };
+        if let Some(admission) = admission {
+            self.prepare_mount(MountToken::default(), |store| {
+                admission
+                    .prepare(tree, store, mount, &candidate)
+                    .map_err(Into::into)
+            })?;
+        }
+        if resident {
+            let closing = controllers.prepare_resident_mounts(tree, self, mount, &candidate)?;
+            plan.closing_layers.extend(closing);
+        }
+        Ok(())
     }
 
     fn prepare_frame_mount(
@@ -415,7 +565,7 @@ impl DataStore {
         tree: &mut UiTree,
         mount: &MountedBlueprint,
         batch: &MountBatch,
-        settlements: &[crate::frame::EditSettlement],
+        settlements: &[EditSettlement],
         controllers: &mut impl MountPublication,
         previous_candidate: Option<&PreparedTree>,
     ) -> PreparedMount {
@@ -548,6 +698,13 @@ impl DataStore {
             needs_recheck,
             controller_inputs,
         }
+    }
+}
+
+fn single_tree<'a>(groups: &'a [TreeMounts<'_, '_>]) -> Option<&'a UiTree> {
+    match groups {
+        [group] => Some(group.tree),
+        _ => None,
     }
 }
 

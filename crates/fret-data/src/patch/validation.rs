@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use fret_core::{NodeId, UiTree};
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SparseSecondaryMap;
@@ -58,7 +60,29 @@ impl<'a> DeclaredType<'a> {
     }
 }
 
-type Locals<'a> = SmallVec<[(&'a str, Option<DeclaredType<'a>>); 8]>;
+type Local<'a> = (&'a str, Option<DeclaredType<'a>>);
+type Locals<'a> = SmallVec<[Local<'a>; 8]>;
+type SlotExports<'a> = FxHashMap<&'a str, Locals<'a>>;
+
+enum VisitStep<'a> {
+    Block {
+        children: std::slice::Iter<'a, Node>,
+        restore: usize,
+        implicit: bool,
+    },
+    Call {
+        call: &'a Node,
+        children: std::slice::Iter<'a, Node>,
+        exports: SlotExports<'a>,
+        visited_implicit: bool,
+    },
+}
+
+type ValidationStack<'a> = SmallVec<[VisitStep<'a>; 8]>;
+
+fn projected_argument(node: &Node) -> bool {
+    !node.slot_input() && !call_instance_child(node)
+}
 
 fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
     let (_, item, key) = node.loop_inputs()?;
@@ -560,7 +584,7 @@ impl<'a> SourceValidation<'a> {
         self.local_states.clear();
         {
             self.check_slot_topology(&template.children)?;
-            self.check_anchor_slots(&template.children, None)?;
+            self.check_anchor_slots(&template.children)?;
         }
         if template.prop("@props-pack").is_some() {
             let bounds = self.topology_bounds(
@@ -573,7 +597,7 @@ impl<'a> SourceValidation<'a> {
                         .filter(|entry| is_rest_marker(entry))
                         .take(2)
                         .count() as u8;
-                    Ok((receivers, receivers))
+                    Ok(BoundLeaf::Value((receivers, receivers)))
                 },
                 true,
             )?;
@@ -636,13 +660,18 @@ impl<'a> SourceValidation<'a> {
         Ok(())
     }
 
-    fn visit_block(
-        &mut self,
-        children: impl Iterator<Item = &'a Node> + Clone,
+    fn enter_block(
+        &self,
+        children: &'a [Node],
         locals: &mut Locals<'a>,
-    ) -> Parsed<()> {
-        let outer = locals.len();
-        for child in children.clone().filter(|node| node.tag == "consume") {
+        restore: usize,
+        implicit: bool,
+        pending: &mut ValidationStack<'a>,
+    ) {
+        for child in children
+            .iter()
+            .filter(|node| node.tag == "consume" && (!implicit || projected_argument(node)))
+        {
             if let Some(alias) = child.text("as") {
                 let ty = self.module.type_tables.get(child.span).and_then(|ty| {
                     let (kind, nullable) = ty.storage();
@@ -661,15 +690,11 @@ impl<'a> SourceValidation<'a> {
                 locals.push((alias, ty));
             }
         }
-        for child in children {
-            if child.tag == "let" {
-                self.bind_let(child, locals)?;
-            } else {
-                self.visit(child, locals)?;
-            }
-        }
-        locals.truncate(outer);
-        Ok(())
+        pending.push(VisitStep::Block {
+            children: children.iter(),
+            restore,
+            implicit,
+        });
     }
 
     fn add_pattern_locals(&self, node: &Node, locals: &mut Locals<'a>) {
@@ -717,145 +742,184 @@ impl<'a> SourceValidation<'a> {
                         .strip_prefix("@slot_has_output:")
                 })
         }
-        fn walk<'a>(
-            module: &'a CompiledModule,
-            nodes: &'a [Node],
-            outer: &[&'a str],
-            output: &mut FxHashMap<&'a str, Vec<&'a str>>,
-        ) -> Parsed<Vec<&'a str>> {
-            let mut result = Vec::new();
-            let mut branch = Vec::new();
-            for node in nodes.iter().filter(|node| projected_content(node)) {
-                if !matches!(node.tag.as_str(), "else-if" | "else") {
-                    branch.clear();
-                }
-                if matches!(node.tag.as_str(), "if" | "else-if") {
-                    branch.extend(dependencies(module, node.require_arg(0)?));
-                }
-                let mut controls = outer.to_vec();
-                controls.extend(branch.iter().copied());
-                controls.extend(
-                    node.prop("when")
-                        .into_iter()
-                        .flat_map(|guard| dependencies(module, guard)),
-                );
-                if node.tag == "match" {
-                    controls.extend(match_tests(node).flat_map(|test| dependencies(module, test)));
-                }
-                if node.tag == "for" {
-                    controls.extend(
-                        node.prop("in")
-                            .into_iter()
-                            .flat_map(|input| dependencies(module, input)),
-                    );
-                }
-                let children = if node.tag != "use" {
-                    walk(module, &node.children, &controls, output)?
-                } else {
-                    for relay in node.children.iter().filter(|node| node.flag("@slot-relay")) {
-                        output
-                            .entry(relay.name()?)
+        struct Block<'a> {
+            nodes: std::slice::Iter<'a, Node>,
+            controls: Vec<&'a str>,
+            branch: Vec<&'a str>,
+            result: Vec<&'a str>,
+            owner: Option<&'a Node>,
+        }
+
+        let mut graph = FxHashMap::<&str, Vec<&str>>::default();
+        let mut pending = SmallVec::<[_; 8]>::new();
+        pending.push(Block {
+            nodes: nodes.iter(),
+            controls: Vec::new(),
+            branch: Vec::new(),
+            result: Vec::new(),
+            owner: None,
+        });
+        while let Some(block) = pending.last_mut() {
+            let Some(node) = block.nodes.find(|node| projected_content(node)) else {
+                let block = pending.pop().expect("active block");
+                if let (Some(parent), Some(node)) = (pending.last_mut(), block.owner) {
+                    if node.tag == "slot" {
+                        graph
+                            .entry(node.name()?)
                             .or_default()
-                            .extend(controls.iter().copied());
+                            .extend(block.controls.iter().chain(&block.result).copied());
                     }
-                    Vec::new()
-                };
-                if node.tag == "slot" {
-                    let edges = output.entry(node.name()?).or_default();
-                    edges.extend(controls.iter().chain(&children).copied());
+                    parent.result.extend(block.controls);
+                    if is_flow(&node.tag) {
+                        parent.result.extend(block.result);
+                    }
                 }
-                result.extend(controls);
-                if is_flow(&node.tag) {
-                    result.extend(children);
-                }
+                continue;
+            };
+            if !matches!(node.tag.as_str(), "else-if" | "else") {
+                block.branch.clear();
             }
-            Ok(result)
-        }
-        fn cyclic<'a>(
-            name: &'a str,
-            graph: &FxHashMap<&'a str, Vec<&'a str>>,
-            stack: &mut FxHashSet<&'a str>,
-            done: &mut FxHashSet<&'a str>,
-        ) -> bool {
-            if done.contains(name) {
-                return false;
+            if matches!(node.tag.as_str(), "if" | "else-if") {
+                block
+                    .branch
+                    .extend(dependencies(self.module, node.require_arg(0)?));
             }
-            if !stack.insert(name) {
-                return true;
+            let mut controls = block.controls.clone();
+            controls.extend(block.branch.iter().copied());
+            controls.extend(
+                node.prop("when")
+                    .into_iter()
+                    .flat_map(|entry| dependencies(self.module, entry)),
+            );
+            if node.tag == "match" {
+                controls
+                    .extend(match_tests(node).flat_map(|entry| dependencies(self.module, entry)));
             }
-            if graph
-                .get(name)
-                .is_some_and(|edges| edges.iter().any(|name| cyclic(name, graph, stack, done)))
-            {
-                return true;
-            }
-            stack.remove(name);
-            done.insert(name);
-            false
-        }
-        let mut graph = FxHashMap::default();
-        walk(self.module, nodes, &[], &mut graph)?;
-        let mut done = FxHashSet::default();
-        for name in graph.keys() {
-            if cyclic(name, &graph, &mut FxHashSet::default(), &mut done) {
-                return fail(
-                    nodes.first().map_or(Span::default(), |node| node.span),
-                    "cyclic slot_has_output dependency",
+            if node.tag == "for" {
+                controls.extend(
+                    node.prop("in")
+                        .into_iter()
+                        .flat_map(|entry| dependencies(self.module, entry)),
                 );
+            }
+            if node.tag == "use" {
+                for relay in node.children.iter().filter(|node| node.flag("@slot-relay")) {
+                    graph
+                        .entry(relay.name()?)
+                        .or_default()
+                        .extend(controls.iter().copied());
+                }
+                block.result.extend(controls);
+            } else if node.children.is_empty() {
+                if node.tag == "slot" {
+                    graph
+                        .entry(node.name()?)
+                        .or_default()
+                        .extend(controls.iter().copied());
+                }
+                block.result.extend(controls);
+            } else {
+                pending.push(Block {
+                    nodes: node.children.iter(),
+                    controls,
+                    branch: Vec::new(),
+                    result: Vec::new(),
+                    owner: Some(node),
+                });
+            }
+        }
+
+        let mut active = FxHashSet::default();
+        let mut done = FxHashSet::default();
+        let mut pending = SmallVec::<[_; 8]>::new();
+        for &name in graph.keys() {
+            pending.push((name, false));
+            while let Some((name, exiting)) = pending.pop() {
+                if exiting {
+                    active.remove(name);
+                    done.insert(name);
+                } else if !done.contains(name) {
+                    if !active.insert(name) {
+                        return fail(
+                            nodes.first().map_or(Span::default(), |node| node.span),
+                            "cyclic slot_has_output dependency",
+                        );
+                    }
+                    pending.push((name, true));
+                    if let Some(edges) = graph.get(name) {
+                        pending.extend(edges.iter().rev().map(|&edge| (edge, false)));
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    fn check_anchor_slots(
-        &self,
-        nodes: &[Node],
-        owner: Option<(&Node, TagSpec, PartParent<'_>)>,
-    ) -> Parsed<()> {
-        for node in nodes.iter().filter(|node| projected_content(node)) {
+    fn check_anchor_slots(&self, nodes: &[Node]) -> Parsed<()> {
+        struct Block<'a> {
+            nodes: std::slice::Iter<'a, Node>,
+            owner: Option<(&'a Node, TagSpec, usize)>,
+            restore: usize,
+        }
+        let mut ancestors = SmallVec::<[_; 8]>::new();
+        let mut pending = SmallVec::<[_; 8]>::new();
+        pending.push(Block {
+            nodes: nodes.iter(),
+            owner: None,
+            restore: 0,
+        });
+        while let Some(block) = pending.last_mut() {
+            let Some(node) = block.nodes.find(|node| projected_content(node)) else {
+                ancestors.truncate(block.restore);
+                pending.pop();
+                continue;
+            };
+            let owner = block.owner;
             if node.flag("@slot-anchor") {
-                let part = node.text("part");
                 node.span.ensure(
                     node.authored_id().is_some(),
                     "anchor slot requires a unique wrapper handle and part",
                 )?;
                 node.span.ensure(
-                    owner.is_some_and(|(controller, spec, parent)| {
+                    owner.is_some_and(|(controller, spec, base)| {
+                        let parents = &ancestors[base..];
                         controller.prop("trigger-wrapper").is_some_and(|policy| {
                             self.condition(policy, &PartScope::default()) != Some(false)
                         }) && spec.property("trigger-wrapper").is_some()
-                            && part == Some("trigger")
+                            && node.text("part") == Some("trigger")
                             && spec.parts().iter().any(|spec| {
-                                Some(spec.name) == part && parent.allows(spec.placement)
+                                spec.name == "trigger"
+                                    && allows_part(
+                                        spec.placement,
+                                        parents.is_empty(),
+                                        parents.len() == 1,
+                                        parents.iter().rev().copied(),
+                                    )
                             })
                     }),
                     "anchor slot requires descriptor-approved trigger-wrapper placement",
                 )?;
             }
-            let nested = if let Some(spec) = self
-                .module
-                .custom_tag(&node.tag)
-                .filter(|spec| !spec.parts().is_empty())
-            {
-                Some((node, spec, PartParent::Controller))
-            } else if !is_flow(&node.tag) {
-                let Some((controller, spec, parent)) = owner else {
-                    self.check_anchor_slots(&node.children, None)?;
-                    continue;
+            if !node.children.is_empty() {
+                let restore = ancestors.len();
+                let owner = if let Some(spec) = self
+                    .module
+                    .custom_tag(&node.tag)
+                    .filter(|spec| !spec.parts().is_empty())
+                {
+                    Some((node, spec, restore))
+                } else {
+                    if owner.is_some() && !is_flow(&node.tag) {
+                        ancestors.push(PartName::Known(node.text("part")));
+                    }
+                    owner
                 };
-                let ancestor = PartAncestor {
-                    name: PartName::Known(node.text("part")),
-                    parent,
-                };
-                self.check_anchor_slots(
-                    &node.children,
-                    Some((controller, spec, PartParent::Within(&ancestor))),
-                )?;
-                continue;
-            } else {
-                owner
-            };
-            self.check_anchor_slots(&node.children, nested)?;
+                pending.push(Block {
+                    nodes: node.children.iter(),
+                    owner,
+                    restore,
+                });
+            }
         }
         Ok(())
     }
@@ -873,6 +937,67 @@ impl<'a> SourceValidation<'a> {
     }
 
     fn visit(&mut self, node: &'a Node, locals: &mut Locals<'a>) -> Parsed<()> {
+        let mut pending = ValidationStack::new();
+        self.visit_node(node, locals, &mut pending)?;
+        while let Some(step) = pending.last_mut() {
+            match step {
+                VisitStep::Block {
+                    children,
+                    restore,
+                    implicit,
+                } => {
+                    let child = children.find(|node| !*implicit || projected_argument(node));
+                    if let Some(child) = child {
+                        if child.tag == "let" {
+                            self.bind_let(child, locals)?;
+                        } else {
+                            self.visit_node(child, locals, &mut pending)?;
+                        }
+                    } else {
+                        locals.truncate(*restore);
+                        pending.pop();
+                    }
+                }
+                VisitStep::Call {
+                    call,
+                    children,
+                    exports,
+                    visited_implicit,
+                } => {
+                    let Some(child) = children.next() else {
+                        pending.pop();
+                        continue;
+                    };
+                    if call_instance_child(child) {
+                        self.visit_node(child, locals, &mut pending)?;
+                        continue;
+                    }
+                    let named = child.slot_input();
+                    let (name, content) = if named {
+                        (child.name()?, child.children.as_slice())
+                    } else {
+                        if std::mem::replace(visited_implicit, true) {
+                            continue;
+                        }
+                        ("default", call.children.as_slice())
+                    };
+                    let restore = locals.len();
+                    if let Some(exports) = exports.get(name) {
+                        locals.extend(self.projected_bindings(named.then_some(child), exports)?);
+                    }
+                    self.enter_block(content, locals, restore, !named, &mut pending);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_node(
+        &mut self,
+        node: &'a Node,
+        locals: &mut Locals<'a>,
+        pending: &mut ValidationStack<'a>,
+    ) -> Parsed<()> {
         let count = locals.len();
         if locals
             .iter()
@@ -934,30 +1059,13 @@ impl<'a> SourceValidation<'a> {
                 if !self.check_properties {
                     self.validate_part_call(index, node, &scope)?;
                 }
-                let exports = self.call_slot_exports(index, node, locals, &scope)?;
-                let mut implicit = false;
-                for child in &node.children {
-                    if call_instance_child(child) {
-                        self.visit(child, locals)?;
-                        continue;
-                    }
-                    let named = child.slot_input();
-                    let (slot, content) = if named {
-                        (child.name()?, child.children.as_slice())
-                    } else {
-                        if std::mem::replace(&mut implicit, true) {
-                            continue;
-                        }
-                        ("default", node.children.as_slice())
-                    };
-                    if let Some(exports) = exports.get(slot) {
-                        locals.extend(self.projected_bindings(named.then_some(child), exports)?);
-                    }
-                    let children = content.iter().filter(|child| {
-                        named || !child.slot_input() && !call_instance_child(child)
+                if !node.children.is_empty() {
+                    pending.push(VisitStep::Call {
+                        call: node,
+                        children: node.children.iter(),
+                        exports: self.call_slot_exports(index, node, locals, &scope)?,
+                        visited_implicit: false,
                     });
-                    self.visit_block(children, locals)?;
-                    locals.truncate(count);
                 }
                 return Ok(());
             }
@@ -1039,8 +1147,11 @@ impl<'a> SourceValidation<'a> {
                 }
             }
         }
-        self.visit_block(node.children.iter(), locals)?;
-        locals.truncate(count);
+        if node.children.is_empty() {
+            locals.truncate(count);
+        } else {
+            self.enter_block(&node.children, locals, count, false, pending);
+        }
         Ok(())
     }
 
@@ -1153,123 +1264,164 @@ impl<'a> SourceValidation<'a> {
         self.roots_with(nodes, scope, &mut |_| Ok(()))
     }
 
-    fn roots_with(
+    fn roots_with<'n>(
         &self,
-        nodes: &[Node],
-        scope: PartScope<'_>,
+        nodes: &'n [Node],
+        scope: PartScope<'n>,
         check: &mut impl FnMut(&Node) -> Parsed<()>,
-    ) -> Parsed<(u8, u8)> {
+    ) -> Parsed<(u8, u8)>
+    where
+        'a: 'n,
+    {
         self.topology_bounds(
             nodes,
             scope,
             &mut |node, scope| match node.tag.as_str() {
                 "use" => {
                     check(node)?;
-                    self.roots_with(
+                    Ok(BoundLeaf::Block(
                         &self.source.declarations[self.callee(node)?].children,
-                        PartScope::callee(node, &scope),
-                        check,
-                    )
+                        PartScope::callee(node, scope),
+                    ))
                 }
-                "slot" if !node.flag("@slot-anchor") => match scope.project(node)? {
-                    Some((children, scope)) => self.roots_with(children, scope, check),
-                    None => Ok((0, 2)),
-                },
+                "slot" if !node.flag("@slot-anchor") => Ok(match scope.project(node)? {
+                    Some((children, scope)) => BoundLeaf::Block(children, scope),
+                    None => BoundLeaf::Value((0, 2)),
+                }),
                 _ => {
                     check(node)?;
-                    Ok((1, 1))
+                    Ok(BoundLeaf::Value((1, 1)))
                 }
             },
             false,
         )
     }
 
-    fn topology_bounds(
+    fn topology_bounds<'n>(
         &self,
-        nodes: &[Node],
-        scope: PartScope<'_>,
-        leaf: &mut impl FnMut(&Node, PartScope<'_>) -> Parsed<(u8, u8)>,
+        nodes: &'n [Node],
+        scope: PartScope<'n>,
+        leaf: &mut impl FnMut(&'n Node, &PartScope<'n>) -> Parsed<BoundLeaf<'n>>,
         descend: bool,
     ) -> Parsed<(u8, u8)> {
+        use BoundStep::*;
         let add = |left: (u8, u8), right: (u8, u8)| {
             ((left.0 + right.0).min(2), (left.1 + right.1).min(2))
         };
         let union = |left: (u8, u8), right: (u8, u8)| (left.0.min(right.0), left.1.max(right.1));
-        let mut total = (0, 0);
-        let mut nodes = nodes.iter().filter(|node| !scope.skips(node)).peekable();
-        while let Some(node) = nodes.next() {
-            let bound = match node.tag.as_str() {
-                "if" => {
-                    let mut alternative = None;
-                    let mut fallthrough = true;
-                    let mut arm = node;
-                    loop {
-                        let condition = if arm.tag == "else" {
-                            Some(true)
-                        } else {
-                            arm.arg(0).and_then(|entry| self.condition(entry, &scope))
-                        };
-                        if fallthrough && condition != Some(false) {
-                            let bound =
-                                self.topology_bounds(&arm.children, scope.flow(), leaf, descend)?;
-                            alternative =
-                                Some(alternative.map_or(bound, |other| union(other, bound)));
+        let mut work = vec![Block(BoundBlock::new(nodes, scope))];
+        let mut values = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                Block(mut block) => {
+                    let Some(node) = block.next() else {
+                        values.push(block.total);
+                        continue;
+                    };
+                    let scope = block.scope.clone();
+                    match node.tag.as_str() {
+                        "if" => {
+                            let mut alternatives = Vec::new();
+                            let mut fallthrough = true;
+                            let mut arm = node;
+                            loop {
+                                let condition = if arm.tag == "else" {
+                                    Some(true)
+                                } else {
+                                    arm.arg(0).and_then(|entry| self.condition(entry, &scope))
+                                };
+                                if fallthrough && condition != Some(false) {
+                                    alternatives.push(arm.children.as_slice());
+                                }
+                                fallthrough &= condition != Some(true);
+                                let Some(next) = block.next_branch() else {
+                                    break;
+                                };
+                                arm = next;
+                            }
+                            work.push(Resume(block, node));
+                            work.push(Union(alternatives.len(), fallthrough));
+                            work.extend(
+                                alternatives
+                                    .into_iter()
+                                    .rev()
+                                    .map(|nodes| Block(BoundBlock::new(nodes, scope.flow()))),
+                            );
                         }
-                        fallthrough &= condition != Some(true);
-                        if !nodes
-                            .peek()
-                            .is_some_and(|arm| matches!(arm.tag.as_str(), "else-if" | "else"))
-                        {
-                            break;
+                        "match" => {
+                            let selected = self.selected_match_arm(node, &scope);
+                            let arms = match_arms(node)
+                                .filter(|arm| {
+                                    selected.is_none_or(|selected| std::ptr::eq(*arm, selected))
+                                })
+                                .collect::<Vec<_>>();
+                            work.push(Resume(block, node));
+                            work.push(Union(arms.len(), false));
+                            work.extend(
+                                arms.into_iter()
+                                    .rev()
+                                    .map(|arm| Block(BoundBlock::new(&arm.children, scope.flow()))),
+                            );
                         }
-                        arm = nodes.next().expect("peeked branch");
+                        "for" | "virtual-for" => {
+                            work.push(Resume(block, node));
+                            work.push(Repeat);
+                            work.push(Block(BoundBlock::new(&node.children, scope.flow())));
+                        }
+                        _ => {
+                            work.push(Resume(block, node));
+                            match leaf(node, &scope)? {
+                                BoundLeaf::Block(nodes, scope) => {
+                                    work.push(Block(BoundBlock::new(nodes, scope)));
+                                }
+                                BoundLeaf::Value(value) if descend && node.tag != "use" => {
+                                    work.push(Add(value));
+                                    work.push(Block(BoundBlock::new(
+                                        &node.children,
+                                        scope.children(),
+                                    )));
+                                }
+                                BoundLeaf::Value(value) => values.push(value),
+                            }
+                        }
                     }
-                    let bound = alternative.unwrap_or_default();
-                    if fallthrough {
+                }
+                Resume(mut block, node) => {
+                    let bound = values.pop().expect("completed topology node");
+                    let bound = match node
+                        .prop("when")
+                        .map(|entry| self.condition(entry, &block.scope))
+                    {
+                        Some(Some(false)) => (0, 0),
+                        Some(None) => (0, bound.1),
+                        _ => bound,
+                    };
+                    block.total = add(block.total, bound);
+                    work.push(Block(block));
+                }
+                Union(count, fallthrough) => {
+                    let start = values.len() - count;
+                    let mut alternatives = values.drain(start..);
+                    let bound = alternatives
+                        .next()
+                        .map_or((0, 0), |first| alternatives.fold(first, union));
+                    values.push(if fallthrough {
                         union(bound, (0, 0))
                     } else {
                         bound
-                    }
+                    });
                 }
-                "match" => {
-                    let mut alternative = None;
-                    let selected = self.selected_match_arm(node, &scope);
-                    for arm in match_arms(node)
-                        .filter(|arm| selected.is_none_or(|selected| std::ptr::eq(*arm, selected)))
-                    {
-                        let bound =
-                            self.topology_bounds(&arm.children, scope.flow(), leaf, descend)?;
-                        alternative = Some(alternative.map_or(bound, |other| union(other, bound)));
-                    }
-                    alternative.unwrap_or_default()
+                Repeat => {
+                    let (_, max) = values.pop().expect("completed topology loop");
+                    values.push((0, if max == 0 { 0 } else { 2 }));
                 }
-                "for" | "virtual-for" => {
-                    let (_, max) =
-                        self.topology_bounds(&node.children, scope.flow(), leaf, descend)?;
-                    (0, if max == 0 { 0 } else { 2 })
+                Add(value) => {
+                    let children = values.pop().expect("completed topology children");
+                    values.push(add(value, children));
                 }
-                _ => {
-                    let result = leaf(node, scope)?;
-                    if descend && node.tag != "use" {
-                        add(
-                            result,
-                            self.topology_bounds(&node.children, scope.children(), leaf, descend)?,
-                        )
-                    } else {
-                        result
-                    }
-                }
-            };
-            total = add(
-                total,
-                match node.prop("when").map(|entry| self.condition(entry, &scope)) {
-                    Some(Some(false)) => (0, 0),
-                    Some(None) => (0, bound.1),
-                    _ => bound,
-                },
-            );
+            }
         }
-        Ok(total)
+        Ok(values.pop().expect("completed topology block"))
     }
 
     fn check_pack(&self, call: &'a Node, index: usize, locals: &Locals<'a>) -> Parsed<()> {
@@ -1760,10 +1912,10 @@ impl<'a> SourceValidation<'a> {
     fn projected_bindings(
         &self,
         slot: Option<&'a Node>,
-        exports: &Locals<'a>,
+        exports: &[Local<'a>],
     ) -> Parsed<Locals<'a>> {
         let Some(slot) = slot else {
-            return Ok(exports.clone());
+            return Ok(SmallVec::from_slice(exports));
         };
         for entry in slot.entries.iter() {
             if let Some(name) = entry.field().strip_prefix("@slot-import:")
@@ -1793,87 +1945,116 @@ impl<'a> SourceValidation<'a> {
         index: usize,
         call: &'a Node,
         caller: &Locals<'a>,
-        scope: &PartScope<'_>,
-    ) -> Parsed<FxHashMap<&'a str, Locals<'a>>> {
-        let mut exports = FxHashMap::default();
-        if !call.children.is_empty() {
-            self.collect_slot_exports(
-                &self.source.declarations[index].children,
-                &PartScope::callee(call, scope),
-                &mut self.call_locals(index, call, caller)?,
-                &mut exports,
-            )?;
+        scope: &PartScope<'a>,
+    ) -> Parsed<SlotExports<'a>> {
+        use ExportStep::*;
+        if call.children.is_empty() {
+            return Ok(FxHashMap::default());
         }
-        Ok(exports)
-    }
-
-    fn collect_slot_exports(
-        &self,
-        nodes: &'a [Node],
-        scope: &PartScope<'_>,
-        locals: &mut Locals<'a>,
-        exports: &mut FxHashMap<&'a str, Locals<'a>>,
-    ) -> Parsed<()> {
-        let mut branch_taken = false;
-        let block_start = locals.len();
-        for node in nodes {
-            if node.tag == "let" {
-                self.bind_let(node, locals)?;
-                continue;
-            }
-            if scope.skips(node) || !self.visible_branch(node, scope, &mut branch_taken) {
-                continue;
-            }
-            let count = locals.len();
-            match node.tag.as_str() {
-                "use" => {
-                    if has_slot_projections(&node.children, true) {
-                        let bindings =
-                            self.call_slot_exports(self.callee(node)?, node, locals, scope)?;
-                        for (name, bindings) in bindings {
-                            if let Some((projected, owner)) =
-                                super::expand::projected_slot(&node.children, name)
-                            {
-                                locals.extend(self.projected_bindings(owner, &bindings)?);
-                                self.collect_slot_exports(
-                                    projected,
-                                    &PartScope {
-                                        skip_named_slots: owner.is_none(),
-                                        ..*scope
-                                    },
-                                    locals,
-                                    exports,
-                                )?;
-                                locals.truncate(count);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                "for" => add_loop_locals(locals, node)?,
-                "match-arm" => self.add_pattern_locals(node, locals),
-                "slot" => {
-                    let bindings = self.slot_exports(node, locals);
-                    let name = node.name()?;
-                    if scope
-                        .call
-                        .is_some_and(|call| slot_content(call.node, name).is_some())
-                    {
-                        exports
-                            .entry(name)
-                            .and_modify(|previous| merge_slot_types(previous, &bindings))
-                            .or_insert(bindings);
+        let mut contexts = vec![ExportContext {
+            locals: self.call_locals(index, call, caller)?,
+            exports: FxHashMap::default(),
+        }];
+        let mut work = vec![Block(ExportBlock::new(
+            &self.source.declarations[index].children,
+            PartScope::callee(call, scope),
+            0,
+        ))];
+        while let Some(step) = work.pop() {
+            match step {
+                Block(mut block) => {
+                    let context = contexts.last_mut().expect("active slot export call");
+                    let Some(node) = block.nodes.next() else {
+                        context.locals.truncate(block.restore);
+                        continue;
+                    };
+                    let scope = block.scope.clone();
+                    if node.tag == "let" {
+                        self.bind_let(node, &mut context.locals)?;
+                        work.push(Block(block));
                         continue;
                     }
-                    locals.extend(bindings.iter().copied());
+                    let visible =
+                        !scope.skips(node) && self.visible_branch(node, &scope, &mut block.taken);
+                    work.push(Block(block));
+                    if !visible {
+                        continue;
+                    }
+                    let count = context.locals.len();
+                    match node.tag.as_str() {
+                        "use" => {
+                            if has_slot_projections(&node.children, true) {
+                                let index = self.callee(node)?;
+                                let locals = self.call_locals(index, node, &context.locals)?;
+                                work.push(ReturnCall(node, scope.clone()));
+                                contexts.push(ExportContext {
+                                    locals,
+                                    exports: FxHashMap::default(),
+                                });
+                                work.push(Block(ExportBlock::new(
+                                    &self.source.declarations[index].children,
+                                    PartScope::callee(node, &scope),
+                                    0,
+                                )));
+                            }
+                            continue;
+                        }
+                        "for" => add_loop_locals(&mut context.locals, node)?,
+                        "match-arm" => self.add_pattern_locals(node, &mut context.locals),
+                        "slot" => {
+                            let bindings = self.slot_exports(node, &context.locals);
+                            let name = node.name()?;
+                            if scope
+                                .call
+                                .as_deref()
+                                .is_some_and(|call| slot_content(call.node, name).is_some())
+                            {
+                                context
+                                    .exports
+                                    .entry(name)
+                                    .and_modify(|previous| merge_slot_types(previous, &bindings))
+                                    .or_insert(bindings);
+                                continue;
+                            }
+                            context.locals.extend(bindings.iter().copied());
+                        }
+                        _ => {}
+                    }
+                    work.push(Block(ExportBlock::new(
+                        &node.children,
+                        scope.children(),
+                        count,
+                    )));
                 }
-                _ => {}
+                ReturnCall(call, scope) => {
+                    let exports = contexts.pop().expect("completed slot export call").exports;
+                    let projections = exports
+                        .into_iter()
+                        .filter_map(|(name, bindings)| {
+                            let (nodes, owner) =
+                                super::expand::projected_slot(&call.children, name)?;
+                            Some(Projection(
+                                nodes,
+                                owner,
+                                scope.clone(),
+                                bindings.into_boxed_slice(),
+                            ))
+                        })
+                        .collect::<Vec<_>>();
+                    work.extend(projections.into_iter().rev());
+                }
+                Projection(nodes, owner, mut scope, bindings) => {
+                    let context = contexts.last_mut().expect("slot projection caller");
+                    let count = context.locals.len();
+                    context
+                        .locals
+                        .extend(self.projected_bindings(owner, &bindings)?);
+                    scope.skip_named_slots = owner.is_none();
+                    work.push(Block(ExportBlock::new(nodes, scope, count)));
+                }
             }
-            self.collect_slot_exports(&node.children, &scope.children(), locals, exports)?;
-            locals.truncate(count);
         }
-        locals.truncate(block_start);
-        Ok(())
+        Ok(contexts.pop().expect("completed slot exports").exports)
     }
 
     fn validate_write(
@@ -2008,7 +2189,7 @@ impl<'a> SourceValidation<'a> {
         locals: &[(&str, Option<DeclaredType<'a>>)],
     ) -> Option<ValueKind> {
         if let Some(value) = constant(self.module, entry) {
-            return Some((&value).into());
+            return Some(crate::expr::value_kind(&value));
         }
         self.module.expression(entry)?.static_kind(|symbol| {
             let name = self.module.symbols.resolve(symbol)?;
@@ -2075,7 +2256,7 @@ impl<'a> SourceValidation<'a> {
                 guaranteed: false,
             };
             let count =
-                self.possible_parts(&node.children, &scope, PartParent::Controller, query)?;
+                self.possible_parts(&node.children, &scope, PartParent::default(), query)?;
             if count < part.min_count {
                 if part.role == crate::schema::PartRole::Decorator {
                     continue;
@@ -2084,7 +2265,7 @@ impl<'a> SourceValidation<'a> {
                     && self.possible_parts(
                         &node.children,
                         &scope,
-                        PartParent::Controller,
+                        PartParent::default(),
                         PartQuery {
                             name,
                             placement: PartPlacement::Descendant,
@@ -2101,7 +2282,7 @@ impl<'a> SourceValidation<'a> {
                 let count = self.possible_parts(
                     &node.children,
                     &scope,
-                    PartParent::Controller,
+                    PartParent::default(),
                     PartQuery {
                         guaranteed: true,
                         limit: maximum.saturating_add(1),
@@ -2125,16 +2306,18 @@ impl<'a> SourceValidation<'a> {
         Ok(())
     }
 
-    fn static_part_keys(
+    fn static_part_keys<'n>(
         &self,
-        nodes: &[Node],
-        scope: &PartScope<'_>,
+        nodes: &'n [Node],
+        scope: &PartScope<'n>,
         keys: &mut PartKeys,
     ) -> Parsed<()> {
-        for node in nodes
-            .iter()
-            .filter(|node| projected_content(node) && !scope.skips(node))
-        {
+        let mut work = vec![(nodes.iter(), scope.clone())];
+        while let Some((siblings, scope)) = work.last_mut() {
+            let Some(node) = siblings.find(|node| !scope.skips(node)) else {
+                work.pop();
+                continue;
+            };
             if is_flow(&node.tag)
                 || node.prop("when").is_some()
                 || node.entries.iter().any(is_rest_marker)
@@ -2151,48 +2334,68 @@ impl<'a> SourceValidation<'a> {
                 None => keys.complete = false,
                 _ => {}
             }
-            if part_boundary(self.module, &node.tag).is_none() {
-                self.static_part_keys(&node.children, &scope.children(), keys)?;
+            if part_boundary(self.module, &node.tag).is_none() && !node.children.is_empty() {
+                let children = scope.children();
+                work.push((node.children.iter(), children));
             }
         }
         Ok(())
     }
 
-    fn validate_part_call(
+    fn validate_part_call<'n>(
         &mut self,
         index: usize,
-        call: &Node,
-        caller: &PartScope<'_>,
-    ) -> Parsed<()> {
+        call: &'n Node,
+        caller: &PartScope<'n>,
+    ) -> Parsed<()>
+    where
+        'a: 'n,
+    {
         if !self.module.custom_tags.iter().any(has_part_constraints)
             || call.children.is_empty() && !self.empty_part_calls.insert(index)
         {
             return Ok(());
         }
         let scope = PartScope::callee(call, caller);
-        self.validate_projected_parts(&self.source.declarations[index].children, &scope)
-    }
-
-    fn validate_projected_parts(&mut self, nodes: &[Node], scope: &PartScope<'_>) -> Parsed<()> {
-        let mut branch_taken = false;
-        for node in nodes {
-            if scope.skips(node) || !self.visible_branch(node, scope, &mut branch_taken) {
+        let mut work = vec![(
+            self.source.declarations[index].children.iter(),
+            scope,
+            false,
+        )];
+        while let Some((siblings, scope, taken)) = work.last_mut() {
+            let Some(node) =
+                siblings.find(|node| !scope.skips(node) && self.visible_branch(node, scope, taken))
+            else {
+                work.pop();
                 continue;
-            }
-            match node.tag.as_str() {
-                "use" => self.validate_part_call(self.callee(node)?, node, scope)?,
-                "slot" => {
-                    if let Some((nodes, projected)) = scope.project(node)? {
-                        self.validate_projected_parts(nodes, &projected)?;
+            };
+            let (children, child_scope) = match node.tag.as_str() {
+                "use" => {
+                    let index = self.callee(node)?;
+                    if node.children.is_empty() && !self.empty_part_calls.insert(index) {
+                        continue;
                     }
+                    (
+                        self.source.declarations[index].children.as_slice(),
+                        PartScope::callee(node, scope),
+                    )
+                }
+                "slot" => {
+                    let Some(projection) = scope.project(node)? else {
+                        continue;
+                    };
+                    projection
                 }
                 "for" | "if" | "else-if" | "else" | "match" | "match-arm" => {
-                    self.validate_projected_parts(&node.children, &scope.flow())?;
+                    (&node.children[..], scope.flow())
                 }
                 _ => {
                     self.validate_static_parts(node, scope)?;
-                    self.validate_projected_parts(&node.children, &scope.children())?;
+                    (&node.children[..], scope.children())
                 }
+            };
+            if !children.is_empty() {
+                work.push((children.iter(), child_scope, false));
             }
         }
         Ok(())
@@ -2222,155 +2425,196 @@ impl<'a> SourceValidation<'a> {
 
     // An unresolved projection may supply parts. Branch alternatives contribute at most the
     // largest arm, while a loop can repeat any part that its body can produce.
-    fn possible_parts(
+    fn possible_parts<'n>(
         &mut self,
-        nodes: &[Node],
-        scope: &PartScope<'_>,
-        parent: PartParent<'_>,
+        nodes: &'n [Node],
+        scope: &PartScope<'n>,
+        parent: PartParent,
         query: PartQuery,
-    ) -> Parsed<usize> {
-        let mut count = 0_usize;
-        let mut branch_max = 0;
-        let mut branch_taken = false;
-        for node in nodes {
-            if scope.skips(node) {
-                continue;
-            }
-            let tag = node.tag.as_str();
-            if query.guaranteed
-                && (matches!(tag, "if" | "else-if" | "else" | "for")
-                    || node
-                        .prop("when")
-                        .is_some_and(|entry| self.condition(entry, scope) != Some(true)))
-            {
-                continue;
-            }
-            if !matches!(tag, "else-if" | "else") {
-                count = count.saturating_add(branch_max);
-                branch_max = 0;
-            }
-            if self.visible_branch(node, scope, &mut branch_taken) {
-                let alternative = self.possible_node_parts(node, scope, parent, query)?;
-                if matches!(tag, "if" | "else-if" | "else") {
-                    branch_max = branch_max.max(alternative);
-                } else {
-                    count = count.saturating_add(alternative);
-                }
-            }
-            if query.placement == PartPlacement::Descendant
-                && count.saturating_add(branch_max) >= query.limit
-            {
-                return Ok(query.limit);
-            }
-        }
-        Ok(count.saturating_add(branch_max).min(query.limit))
-    }
-
-    fn possible_node_parts(
-        &mut self,
-        node: &Node,
-        scope: &PartScope<'_>,
-        parent: PartParent<'_>,
-        query: PartQuery,
-    ) -> Parsed<usize> {
-        match node.tag.as_str() {
-            "slot" => {
-                if node.flag("@slot-anchor") && node.text("part") == Some(query.name) {
-                    return Ok(usize::from(parent.allows(query.placement)));
-                }
-                return match scope.project(node)? {
-                    Some((nodes, projected)) => {
-                        self.possible_parts(nodes, &projected, parent, query)
+    ) -> Parsed<usize>
+    where
+        'a: 'n,
+    {
+        use PartStep::*;
+        let mut work = vec![Block(PartBlock::new(nodes, scope.clone(), parent))];
+        let mut values = Vec::<usize>::new();
+        while let Some(step) = work.pop() {
+            match step {
+                Block(mut block) => {
+                    let total = block.count.saturating_add(block.branch_max);
+                    if query.placement == PartPlacement::Descendant && total >= query.limit {
+                        values.push(query.limit);
+                        continue;
                     }
-                    None => Ok(if !query.guaranteed && parent.allows(query.placement) {
-                        query.limit
-                    } else {
-                        0
-                    }),
-                };
-            }
-            "use" => {
-                let index = self.callee(node)?;
-                let key = node.children.is_empty().then_some((
-                    index,
-                    query,
-                    matches!(parent, PartParent::Controller),
-                    parent.allows(query.placement),
-                ));
-                if let Some(count) = key.and_then(|key| self.template_parts.get(&key).copied()) {
-                    return Ok(count);
-                }
-                let count = self.possible_parts(
-                    &self.source.declarations[index].children,
-                    &PartScope::callee(node, scope),
-                    parent,
-                    query,
-                )?;
-                if let Some(key) = key {
-                    self.template_parts.insert(key, count);
-                }
-                return Ok(count);
-            }
-            "for" => {
-                return Ok(
-                    if self.possible_parts(&node.children, &scope.flow(), parent, query)? > 0 {
-                        query.limit
-                    } else {
-                        0
-                    },
-                );
-            }
-            "if" | "else-if" | "else" => {
-                return self.possible_parts(&node.children, &scope.flow(), parent, query);
-            }
-            "match" => {
-                if let Some(arm) = self.selected_match_arm(node, scope) {
-                    return self.possible_parts(&arm.children, &scope.flow(), parent, query);
-                }
-                let mut count = None;
-                for arm in match_arms(node) {
-                    let next = self.possible_parts(&arm.children, &scope.flow(), parent, query)?;
-                    let combine = if query.guaranteed {
-                        usize::min
-                    } else {
-                        usize::max
+                    let mut active = None;
+                    for node in block.nodes.by_ref() {
+                        if block.scope.skips(node) {
+                            continue;
+                        }
+                        let tag = node.tag.as_str();
+                        if query.guaranteed
+                            && (matches!(tag, "if" | "else-if" | "else" | "for")
+                                || node.prop("when").is_some_and(|entry| {
+                                    self.condition(entry, &block.scope) != Some(true)
+                                }))
+                        {
+                            continue;
+                        }
+                        if !matches!(tag, "else-if" | "else") {
+                            block.count = block.count.saturating_add(block.branch_max);
+                            block.branch_max = 0;
+                        }
+                        if self.visible_branch(node, &block.scope, &mut block.taken) {
+                            active = Some(node);
+                            break;
+                        }
+                    }
+                    let Some(node) = active else {
+                        values.push(
+                            block
+                                .count
+                                .saturating_add(block.branch_max)
+                                .min(query.limit),
+                        );
+                        continue;
                     };
-                    count = Some(count.map_or(next, |count| combine(count, next)));
+                    let scope = block.scope.clone();
+                    let parent = block.parent;
+                    let branch = matches!(node.tag.as_str(), "if" | "else-if" | "else");
+                    work.push(Resume(block, branch));
+                    match node.tag.as_str() {
+                        "slot" => {
+                            if node.flag("@slot-anchor") && node.text("part") == Some(query.name) {
+                                values.push(usize::from(parent.allows(query.placement)));
+                            } else if let Some((children, scope)) = scope.project(node)? {
+                                work.push(Block(PartBlock::new(children, scope, parent)));
+                            } else {
+                                values.push(
+                                    if !query.guaranteed && parent.allows(query.placement) {
+                                        query.limit
+                                    } else {
+                                        0
+                                    },
+                                );
+                            }
+                        }
+                        "use" => {
+                            let index = self.callee(node)?;
+                            let key = node.children.is_empty().then_some((
+                                index,
+                                query,
+                                parent.depth == 0,
+                                parent.allows(query.placement),
+                            ));
+                            if let Some(count) =
+                                key.and_then(|key| self.template_parts.get(&key).copied())
+                            {
+                                values.push(count);
+                            } else {
+                                if let Some(key) = key {
+                                    work.push(Cache(key));
+                                }
+                                work.push(Block(PartBlock::new(
+                                    &self.source.declarations[index].children,
+                                    PartScope::callee(node, &scope),
+                                    parent,
+                                )));
+                            }
+                        }
+                        "for" => {
+                            work.push(Repeat);
+                            work.push(Block(PartBlock::new(&node.children, scope.flow(), parent)));
+                        }
+                        "if" | "else-if" | "else" => {
+                            work.push(Block(PartBlock::new(&node.children, scope.flow(), parent)));
+                        }
+                        "match" => {
+                            if let Some(arm) = self.selected_match_arm(node, &scope) {
+                                work.push(Block(PartBlock::new(
+                                    &arm.children,
+                                    scope.flow(),
+                                    parent,
+                                )));
+                            } else {
+                                let arms = match_arms(node).collect::<Vec<_>>();
+                                work.push(Match(arms.len()));
+                                work.extend(arms.into_iter().rev().map(|arm| {
+                                    Block(PartBlock::new(&arm.children, scope.flow(), parent))
+                                }));
+                            }
+                        }
+                        _ => {
+                            let value = self.static_part(node, &scope);
+                            let name = value
+                                .as_ref()
+                                .map_or(PartName::Unknown, |value| PartName::Known(value.as_str()));
+                            let allowed = parent.allows(query.placement);
+                            if !allowed
+                                && matches!(name, PartName::Known(Some(name)) if name == query.name)
+                            {
+                                return Err(misplaced_part(
+                                    query.owner,
+                                    node.span,
+                                    query.name,
+                                    query.placement,
+                                ));
+                            }
+                            let count = usize::from(
+                                allowed
+                                    && match name {
+                                        PartName::Unknown => !query.guaranteed,
+                                        PartName::Known(name) => name == Some(query.name),
+                                    },
+                            );
+                            if part_boundary(self.module, &node.tag).is_none()
+                                && !node.children.is_empty()
+                            {
+                                work.push(Add(count));
+                                work.push(Block(PartBlock::new(
+                                    &node.children,
+                                    scope.children(),
+                                    parent.child(name, query.placement),
+                                )));
+                            } else {
+                                values.push(count);
+                            }
+                        }
+                    }
                 }
-                return Ok(count.unwrap_or_default());
+                Resume(mut block, branch) => {
+                    let count = values.pop().expect("completed part node");
+                    if branch {
+                        block.branch_max = block.branch_max.max(count);
+                    } else {
+                        block.count = block.count.saturating_add(count);
+                    }
+                    work.push(Block(block));
+                }
+                Cache(key) => {
+                    self.template_parts
+                        .insert(key, *values.last().expect("completed part call"));
+                }
+                Repeat => {
+                    let count = values.pop().expect("completed part loop");
+                    values.push(if count > 0 { query.limit } else { 0 });
+                }
+                Match(count) => {
+                    let start = values.len() - count;
+                    let arms = values.drain(start..);
+                    let count = if query.guaranteed {
+                        arms.min()
+                    } else {
+                        arms.max()
+                    };
+                    values.push(count.unwrap_or_default());
+                }
+                Add(count) => {
+                    let children = values.pop().expect("completed part children");
+                    values.push(count.saturating_add(children).min(query.limit));
+                }
             }
-            _ => {}
         }
-        let value = self.static_part(node, scope);
-        let name = value
-            .as_ref()
-            .map_or(PartName::Unknown, |value| PartName::Known(value.as_str()));
-        let allowed = parent.allows(query.placement);
-        if !allowed && matches!(name, PartName::Known(Some(name)) if name == query.name) {
-            return Err(misplaced_part(
-                query.owner,
-                node.span,
-                query.name,
-                query.placement,
-            ));
-        }
-        let mut count = usize::from(
-            allowed
-                && match name {
-                    PartName::Unknown => !query.guaranteed,
-                    PartName::Known(name) => name == Some(query.name),
-                },
-        );
-        if part_boundary(self.module, &node.tag).is_none() {
-            let ancestor = PartAncestor { name, parent };
-            count = count.saturating_add(self.possible_parts(
-                &node.children,
-                &scope.children(),
-                PartParent::Within(&ancestor),
-                query,
-            )?);
-        }
-        Ok(count.min(query.limit))
+        Ok(values.pop().expect("completed part block"))
     }
 
     fn selected_match_arm<'n>(&self, node: &'n Node, scope: &PartScope<'_>) -> Option<&'n Node> {
@@ -2404,7 +2648,7 @@ impl<'a> SourceValidation<'a> {
     }
 
     fn static_value(&self, entry: &Entry, scope: &PartScope<'_>) -> Option<UiValue> {
-        let Some(call) = scope.call else {
+        let Some(call) = scope.call.as_deref() else {
             return constant(self.module, entry);
         };
         known_value(self.module, entry, |name| {
@@ -2422,43 +2666,45 @@ struct PartQuery {
     guaranteed: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PartScope<'a> {
-    call: Option<PartCall<'a>>,
+    call: Option<Rc<PartCall<'a>>>,
     skip_named_slots: bool,
 }
 
-#[derive(Clone, Copy)]
 struct PartCall<'a> {
     node: &'a Node,
-    caller: &'a PartScope<'a>,
+    caller: PartScope<'a>,
 }
 
 impl<'a> PartScope<'a> {
-    fn callee(node: &'a Node, caller: &'a Self) -> Self {
+    fn callee(node: &'a Node, caller: &Self) -> Self {
         Self {
-            call: Some(PartCall { node, caller }),
+            call: Some(Rc::new(PartCall {
+                node,
+                caller: caller.clone(),
+            })),
             skip_named_slots: false,
         }
     }
 
-    fn children(self) -> Self {
+    fn children(&self) -> Self {
         self.flow()
     }
 
-    fn flow(self) -> Self {
+    fn flow(&self) -> Self {
         Self {
             skip_named_slots: false,
-            ..self
+            ..self.clone()
         }
     }
 
-    fn skips(self, node: &Node) -> bool {
+    fn skips(&self, node: &Node) -> bool {
         !projected_content(node) || self.skip_named_slots && node.slot_input()
     }
 
-    fn project(self, node: &'a Node) -> Parsed<Option<(&'a [Node], Self)>> {
-        let Some(call) = self.call else {
+    fn project(&self, node: &'a Node) -> Parsed<Option<(&'a [Node], Self)>> {
+        let Some(call) = self.call.as_deref() else {
             return Ok(None);
         };
         Ok(Some(match slot_content(call.node, node.name()?) {
@@ -2466,12 +2712,92 @@ impl<'a> PartScope<'a> {
                 nodes,
                 Self {
                     skip_named_slots,
-                    ..*call.caller
+                    ..call.caller.clone()
                 },
             ),
             None => (&node.children, self.flow()),
         }))
     }
+}
+
+struct ExportContext<'a> {
+    locals: Locals<'a>,
+    exports: SlotExports<'a>,
+}
+
+struct ExportBlock<'a> {
+    nodes: std::slice::Iter<'a, Node>,
+    scope: PartScope<'a>,
+    restore: usize,
+    taken: bool,
+}
+
+impl<'a> ExportBlock<'a> {
+    fn new(nodes: &'a [Node], scope: PartScope<'a>, restore: usize) -> Self {
+        Self {
+            nodes: nodes.iter(),
+            scope,
+            restore,
+            taken: false,
+        }
+    }
+}
+
+enum ExportStep<'a> {
+    Block(ExportBlock<'a>),
+    ReturnCall(&'a Node, PartScope<'a>),
+    Projection(
+        &'a [Node],
+        Option<&'a Node>,
+        PartScope<'a>,
+        Box<[Local<'a>]>,
+    ),
+}
+
+enum BoundLeaf<'a> {
+    Value((u8, u8)),
+    Block(&'a [Node], PartScope<'a>),
+}
+
+struct BoundBlock<'a> {
+    remaining: &'a [Node],
+    scope: PartScope<'a>,
+    total: (u8, u8),
+}
+
+impl<'a> BoundBlock<'a> {
+    fn new(remaining: &'a [Node], scope: PartScope<'a>) -> Self {
+        Self {
+            remaining,
+            scope,
+            total: (0, 0),
+        }
+    }
+
+    fn next(&mut self) -> Option<&'a Node> {
+        while let Some((node, rest)) = self.remaining.split_first() {
+            self.remaining = rest;
+            if !self.scope.skips(node) {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    fn next_branch(&mut self) -> Option<&'a Node> {
+        let node = self.remaining.iter().find(|node| !self.scope.skips(node))?;
+        matches!(node.tag.as_str(), "else-if" | "else")
+            .then(|| self.next())
+            .flatten()
+    }
+}
+
+enum BoundStep<'a> {
+    Block(BoundBlock<'a>),
+    Resume(BoundBlock<'a>, &'a Node),
+    Union(usize, bool),
+    Repeat,
+    Add((u8, u8)),
 }
 
 fn slot_content<'a>(call: &'a Node, name: &str) -> Option<(&'a [Node], bool)> {
@@ -2480,10 +2806,18 @@ fn slot_content<'a>(call: &'a Node, name: &str) -> Option<(&'a [Node], bool)> {
 }
 
 fn has_slot_projections(nodes: &[Node], named_arguments: bool) -> bool {
-    nodes.iter().any(|node| {
-        node.tag == "slot" && !(named_arguments && node.slot_input())
-            || has_slot_projections(&node.children, node.tag == "use")
-    })
+    let mut pending = vec![(nodes, named_arguments)];
+    while let Some((nodes, named_arguments)) = pending.pop() {
+        for node in nodes {
+            if node.tag == "slot" && !(named_arguments && node.slot_input()) {
+                return true;
+            }
+            if !node.children.is_empty() {
+                pending.push((&node.children, node.tag == "use"));
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn known_value(
@@ -2609,7 +2943,7 @@ fn valid_property_value(name: &str, expected: PropType, value: &UiValue) -> bool
         Color | Value(ValueKind::Color) => value.as_color().is_some(),
         Length if super::style::is_layout_length(name) => true,
         Length | Value(ValueKind::Length) if name != "line-height" => value.length().is_some(),
-        _ => valid_property_kind(name, expected, value.into()),
+        _ => valid_property_kind(name, expected, crate::expr::value_kind(value)),
     }
 }
 
@@ -2675,83 +3009,98 @@ pub(super) fn validate_effect_ownership(
         }
     }
 
-    fn visit<'a>(
-        module: &CompiledModule,
-        store: &crate::DataStore,
-        roots: &'a [Desired],
-        themes: &[SmolStr],
-        ancestors: &mut SmallVec<[&'a Desired; 16]>,
-    ) -> Parsed<Ownership> {
-        let mut scope = Ownership::default();
-        for item in roots {
-            let node = &item.node;
-            let properties = || node.props.iter().chain(&node.rules.props);
-            ancestors.push(item);
-            let mut branch = visit(module, store, &item.children, themes, ancestors)?;
-            ancestors.pop();
-            let local_effect = item.handlers.is_some()
-                || node.focus_request.is_some()
-                || properties().any(|property| {
-                    matches!(
-                        property.1,
-                        PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
-                    ) || matches!(
-                        &property.1,
-                        PropertyValue::Declaration(_, Effect::Animation(_, Some(timeline)))
-                            if timeline.has_markers()
-                    )
-                });
-            if local_effect && let Some(span) = branch.contained {
-                // An ancestor's own route can still receive events from inside the box.
-                return fail(span, PRIVATE_GEOMETRY);
-            }
-            branch.effects |= local_effect;
-            let mut local_text = None;
-            for property in properties() {
-                if let Some(span) = private_geometry_input(module, store, node, property) {
-                    if property.0 == "value"
-                        && !module.selector_attrs.contains("value")
-                        && crate::schema::is_text_tag(&node.tag)
-                        && !matches!(node.tag.as_str(), "button" | "rich_text")
-                        && item.children.is_empty()
-                    {
-                        local_text.get_or_insert(span);
-                    } else {
-                        branch.private.get_or_insert(span);
-                    }
-                }
-            }
-            branch.geometry = branch.geometry.or(local_text);
-            branch.reject_public_effect()?;
-            if let Some(span) = branch.geometry {
-                match super::admission::private_text_geometry(
-                    module,
-                    item,
-                    ancestors,
-                    themes,
-                    local_text.is_some(),
-                ) {
-                    PrivateTextGeometry::Inline => {}
-                    PrivateTextGeometry::Contained => {
-                        branch.contained.get_or_insert(span);
-                        branch.geometry = None;
-                    }
-                    PrivateTextGeometry::Unproved => {
-                        branch.private.get_or_insert(span);
-                        branch.geometry = None;
-                    }
-                }
-            }
-            scope.effects |= branch.effects;
-            scope.geometry = scope.geometry.or(branch.geometry);
-            scope.private = scope.private.or(branch.private);
-            scope.contained = scope.contained.or(branch.contained);
-        }
-        scope.reject_public_effect()?;
-        Ok(scope)
+    struct Part<'a> {
+        owner: Option<&'a Desired>,
+        children: std::slice::Iter<'a, Desired>,
+        ownership: Ownership,
     }
 
-    visit(module, store, roots, themes, &mut SmallVec::new()).map(|_| ())
+    let mut ancestors = SmallVec::<[_; 16]>::new();
+    let mut pending = SmallVec::<[_; 8]>::new();
+    pending.push(Part {
+        owner: None,
+        children: roots.iter(),
+        ownership: Ownership::default(),
+    });
+    while let Some(part) = pending.last_mut() {
+        if let Some(item) = part.children.next() {
+            ancestors.push(item);
+            pending.push(Part {
+                owner: Some(item),
+                children: item.children.iter(),
+                ownership: Ownership::default(),
+            });
+            continue;
+        }
+        let part = pending.pop().expect("active part");
+        let mut branch = part.ownership;
+        branch.reject_public_effect()?;
+        let Some(item) = part.owner else {
+            break;
+        };
+        ancestors.pop();
+        let node = &item.node;
+        let properties = || node.props.iter().chain(&node.rules.props);
+        let local_effect = item.handlers.is_some()
+            || node.focus_request.is_some()
+            || properties().any(|property| {
+                matches!(
+                    property.1,
+                    PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
+                ) || matches!(
+                    &property.1,
+                    PropertyValue::Declaration(_, Effect::Animation(_, Some(timeline)))
+                        if timeline.has_markers()
+                )
+            });
+        if local_effect && let Some(span) = branch.contained {
+            // An ancestor's own route can still receive events from inside the box.
+            return fail(span, PRIVATE_GEOMETRY);
+        }
+        branch.effects |= local_effect;
+        let mut local_text = None;
+        for property in properties() {
+            if let Some(span) = private_geometry_input(module, store, node, property) {
+                if property.0 == "value"
+                    && !module.selector_attrs.contains("value")
+                    && crate::schema::is_text_tag(&node.tag)
+                    && !matches!(node.tag.as_str(), "button" | "rich_text")
+                    && item.children.is_empty()
+                {
+                    local_text.get_or_insert(span);
+                } else {
+                    branch.private.get_or_insert(span);
+                }
+            }
+        }
+        branch.geometry = branch.geometry.or(local_text);
+        branch.reject_public_effect()?;
+        if let Some(span) = branch.geometry {
+            match super::admission::private_text_geometry(
+                module,
+                item,
+                &ancestors,
+                themes,
+                local_text.is_some(),
+            ) {
+                PrivateTextGeometry::Inline => {}
+                PrivateTextGeometry::Contained => {
+                    branch.contained.get_or_insert(span);
+                    branch.geometry = None;
+                }
+                PrivateTextGeometry::Unproved => {
+                    branch.private.get_or_insert(span);
+                    branch.geometry = None;
+                }
+            }
+        }
+        let scope = &mut pending.last_mut().expect("parent part").ownership;
+        scope.effects |= branch.effects;
+        scope.geometry = scope.geometry.or(branch.geometry);
+        scope.private = scope.private.or(branch.private);
+        scope.contained = scope.contained.or(branch.contained);
+    }
+    Ok(())
 }
 
 pub(super) fn validate_live_effect_ownership(
@@ -2770,19 +3119,29 @@ pub(super) fn validate_live_effect_ownership(
         private: Option<Span>,
     }
 
-    fn visit(
-        module: &CompiledModule,
-        store: &crate::DataStore,
-        tree: &UiTree,
+    struct Part<'a> {
         id: NodeId,
-        nodes: &slotmap::SparseSecondaryMap<NodeId, MountedNode>,
-    ) -> Parsed<Ownership> {
-        let mut scope = Ownership::default();
-        for &child in tree.children(id) {
-            let branch = visit(module, store, tree, child, nodes)?;
-            scope.effects |= branch.effects;
-            scope.private = scope.private.or(branch.private);
+        children: std::slice::Iter<'a, NodeId>,
+        ownership: Ownership,
+    }
+
+    let frame = |id| Part {
+        id,
+        children: tree.children(id).iter(),
+        ownership: Ownership::default(),
+    };
+    let mut pending = SmallVec::<[_; 8]>::new();
+    pending.push(frame(root));
+    while let Some(part) = pending.last_mut() {
+        if let Some(&child) = part.children.next() {
+            pending.push(frame(child));
+            continue;
         }
+        let Part {
+            id,
+            ownership: mut scope,
+            ..
+        } = pending.pop().expect("active part");
         if let Some(node) = nodes.get(id) {
             let properties = || node.props.iter().chain(&node.rules.props);
             let local_effect = store.has_node_handlers(tree.id(), id)
@@ -2820,10 +3179,12 @@ pub(super) fn validate_live_effect_ownership(
                 return fail(span, PRIVATE_GEOMETRY);
             }
         }
-        Ok(scope)
+        if let Some(parent) = pending.last_mut() {
+            parent.ownership.effects |= scope.effects;
+            parent.ownership.private = parent.ownership.private.or(scope.private);
+        }
     }
-
-    visit(module, store, tree, root, nodes).map(|_| ())
+    Ok(())
 }
 
 const PRIVATE_GEOMETRY: &str =
@@ -2895,7 +3256,7 @@ pub(super) fn validate_candidate_parts(module: &CompiledModule, roots: &[Desired
         super::attachments::validate_candidate(roots)?;
     }
     if module.custom_tags.iter().any(needs_part_validation) {
-        validate_parts(module, roots, PartParent::Outside, None)?;
+        validate_parts(module, roots)?;
     }
     Ok(())
 }
@@ -2906,45 +3267,100 @@ enum PartName<'a> {
     Unknown,
 }
 
-#[derive(Clone, Copy)]
-enum PartParent<'a> {
-    Outside,
-    Controller,
-    Within(&'a PartAncestor<'a>),
+#[derive(Clone, Copy, Default)]
+struct PartParent {
+    depth: usize,
+    matching_ancestor: bool,
 }
 
-struct PartAncestor<'a> {
-    name: PartName<'a>,
-    parent: PartParent<'a>,
-}
-
-impl PartParent<'_> {
+impl PartParent {
     fn allows(self, placement: PartPlacement) -> bool {
         match placement {
             PartPlacement::Descendant => true,
-            PartPlacement::DescendantOf(name) => {
-                let mut parent = self;
-                while let Self::Within(ancestor) = parent {
-                    if matches!(ancestor.name, PartName::Unknown)
-                        || matches!(ancestor.name, PartName::Known(Some(part)) if part == name)
-                    {
-                        return true;
-                    }
-                    parent = ancestor.parent;
-                }
-                false
+            PartPlacement::DescendantOf(_) => self.matching_ancestor,
+            PartPlacement::DirectChild => self.depth == 0,
+            PartPlacement::DirectChildOrChildOf(_) => {
+                self.depth == 0 || self.depth == 1 && self.matching_ancestor
             }
-            PartPlacement::DirectChild => matches!(self, Self::Controller),
-            PartPlacement::DirectChildOrChildOf(name) => match self {
-                Self::Controller => true,
-                Self::Within(ancestor) if matches!(ancestor.parent, Self::Controller) => {
-                    matches!(ancestor.name, PartName::Unknown)
-                        || matches!(ancestor.name, PartName::Known(Some(part)) if part == name)
-                }
-                _ => false,
-            },
         }
     }
+
+    fn child(self, name: PartName<'_>, placement: PartPlacement) -> Self {
+        let matches = match placement {
+            PartPlacement::DescendantOf(expected)
+            | PartPlacement::DirectChildOrChildOf(expected) => {
+                matches!(name, PartName::Unknown)
+                    || matches!(name, PartName::Known(Some(name)) if name == expected)
+            }
+            _ => false,
+        };
+        Self {
+            depth: self.depth + 1,
+            matching_ancestor: self.matching_ancestor || matches,
+        }
+    }
+}
+
+type PartCacheKey = (usize, PartQuery, bool, bool);
+
+struct PartBlock<'a> {
+    nodes: std::slice::Iter<'a, Node>,
+    scope: PartScope<'a>,
+    parent: PartParent,
+    count: usize,
+    branch_max: usize,
+    taken: bool,
+}
+
+impl<'a> PartBlock<'a> {
+    fn new(nodes: &'a [Node], scope: PartScope<'a>, parent: PartParent) -> Self {
+        Self {
+            nodes: nodes.iter(),
+            scope,
+            parent,
+            count: 0,
+            branch_max: 0,
+            taken: false,
+        }
+    }
+}
+
+enum PartStep<'a> {
+    Block(PartBlock<'a>),
+    Resume(PartBlock<'a>, bool),
+    Cache(PartCacheKey),
+    Repeat,
+    Match(usize),
+    Add(usize),
+}
+
+fn allows_part<'a>(
+    placement: PartPlacement,
+    direct: bool,
+    parent_is_direct: bool,
+    mut ancestors: impl Iterator<Item = PartName<'a>>,
+) -> bool {
+    let named = |ancestor, name| {
+        matches!(ancestor, PartName::Unknown)
+            || matches!(ancestor, PartName::Known(Some(part)) if part == name)
+    };
+    match placement {
+        PartPlacement::Descendant => true,
+        PartPlacement::DescendantOf(name) => ancestors.any(|ancestor| named(ancestor, name)),
+        PartPlacement::DirectChild => direct,
+        PartPlacement::DirectChildOrChildOf(name) => {
+            direct || parent_is_direct && ancestors.next().is_some_and(|parent| named(parent, name))
+        }
+    }
+}
+
+fn allows_mounted_part(ancestors: &[Option<&str>], placement: PartPlacement) -> bool {
+    allows_part(
+        placement,
+        ancestors.is_empty(),
+        ancestors.len() == 1,
+        ancestors.iter().rev().copied().map(PartName::Known),
+    )
 }
 
 fn misplaced_part(
@@ -3124,7 +3540,7 @@ impl PartRequirements {
     fn observe(
         &mut self,
         name: &str,
-        parent: PartParent<'_>,
+        allows: impl Fn(PartPlacement) -> bool,
         span: Span,
         nested: Option<TagSpec>,
     ) -> Parsed<()> {
@@ -3148,7 +3564,7 @@ impl PartRequirements {
         }
         for part in &mut self.parts {
             if part.spec.name == name {
-                if !parent.allows(part.spec.placement) {
+                if !allows(part.spec.placement) {
                     return Err(misplaced_part(
                         self.owner.tag,
                         span,
@@ -3187,24 +3603,44 @@ impl PartRequirements {
     }
 }
 
-fn validate_parts(
-    module: &CompiledModule,
-    children: &[Desired],
-    parent: PartParent<'_>,
-    mut enclosing: Option<&mut PartRequirements>,
-) -> Parsed<()> {
-    for Desired {
-        node,
-        children,
-        conditional_children,
-        attachment_endpoint,
-        ..
-    } in children
-    {
+fn validate_parts(module: &CompiledModule, roots: &[Desired]) -> Parsed<()> {
+    enum Step<'a> {
+        Enter(&'a Desired),
+        LeaveAncestor,
+        FinishController,
+    }
+    let mut pending = SmallVec::<[_; 16]>::from_iter(roots.iter().rev().map(Step::Enter));
+    let mut ancestors = Vec::new();
+    let mut controllers = Vec::<(usize, PartRequirements)>::new();
+    while let Some(step) = pending.pop() {
+        let desired = match step {
+            Step::Enter(desired) => desired,
+            Step::LeaveAncestor => {
+                ancestors.pop();
+                continue;
+            }
+            Step::FinishController => {
+                let (_, parts) = controllers.pop().expect("entered a controller");
+                parts.finish()?;
+                continue;
+            }
+        };
+        let Desired {
+            node,
+            children,
+            conditional_children,
+            attachment_endpoint,
+            ..
+        } = desired;
         let name = node.style.part.as_deref();
         let nested = part_boundary(module, &node.tag);
-        if let (Some(name), Some(parts)) = (name, enclosing.as_deref_mut()) {
-            parts.observe(name, parent, node.span, nested)?;
+        if let (Some(name), Some((start, parts))) = (name, controllers.last_mut()) {
+            parts.observe(
+                name,
+                |placement| allows_mounted_part(&ancestors[*start..], placement),
+                node.span,
+                nested,
+            )?;
             let (key, scope) = mounted_part_key(node);
             parts.keys.observe(name, key, scope, node.span)?;
         }
@@ -3221,24 +3657,22 @@ fn validate_parts(
                             .as_ref()
                             .is_none_or(|route| part.routes.contains(&route.as_str()))
                 }) {
-                    parts.observe(part.name, PartParent::Controller, node.span, None)?;
+                    parts.observe(
+                        part.name,
+                        |placement| allows_mounted_part(&[], placement),
+                        node.span,
+                        None,
+                    )?;
                 }
             }
             parts.keys.complete = !conditional_children;
-            validate_parts(module, children, PartParent::Controller, Some(&mut parts))?;
-            parts.finish()?;
+            controllers.push((ancestors.len(), parts));
+            pending.push(Step::FinishController);
         } else {
-            let ancestor = PartAncestor {
-                name: PartName::Known(name),
-                parent,
-            };
-            validate_parts(
-                module,
-                children,
-                PartParent::Within(&ancestor),
-                enclosing.as_deref_mut(),
-            )?;
+            ancestors.push(name);
+            pending.push(Step::LeaveAncestor);
         }
+        pending.extend(children.iter().rev().map(Step::Enter));
     }
     Ok(())
 }
@@ -3282,7 +3716,7 @@ pub(super) fn validate_part_changes(
     for (id, spec, span) in pending {
         let mut parts = PartRequirements::new(spec, span);
         parts.keys.complete = false;
-        live.visit(tree.children(id), PartParent::Controller, &mut parts)?;
+        live.visit(tree.children(id), &mut parts)?;
         parts.finish()?;
     }
     Ok(())
@@ -3297,13 +3731,19 @@ struct LiveParts<'a> {
 }
 
 impl LiveParts<'_> {
-    fn visit(
-        &self,
-        children: &[NodeId],
-        parent: PartParent<'_>,
-        parts: &mut PartRequirements,
-    ) -> Parsed<()> {
-        for &id in children {
+    fn visit(&self, children: &[NodeId], parts: &mut PartRequirements) -> Parsed<()> {
+        let mut pending = SmallVec::<[_; 8]>::new();
+        let mut children = children.iter();
+        let mut ancestors = SmallVec::<[_; 8]>::new();
+        loop {
+            let Some(&id) = children.next() else {
+                let Some(siblings) = pending.pop() else {
+                    return Ok(());
+                };
+                children = siblings;
+                ancestors.pop();
+                continue;
+            };
             let Some(node) = self.nodes.get(id).filter(|_| !self.exiting.contains(&id)) else {
                 continue;
             };
@@ -3314,18 +3754,20 @@ impl LiveParts<'_> {
                 .as_deref();
             let nested = part_boundary(self.module, &node.tag);
             if let Some(name) = name {
-                parts.observe(name, parent, node.span, nested)?;
+                parts.observe(
+                    name,
+                    |placement| allows_mounted_part(&ancestors, placement),
+                    node.span,
+                    nested,
+                )?;
                 let (key, scope) = mounted_part_key(node);
                 parts.keys.observe(name, key, scope, node.span)?;
             }
-            if nested.is_none() {
-                let ancestor = PartAncestor {
-                    name: PartName::Known(name),
-                    parent,
-                };
-                self.visit(self.tree.children(id), PartParent::Within(&ancestor), parts)?;
+            if nested.is_none() && !self.tree.children(id).is_empty() {
+                ancestors.push(name);
+                pending.push(children);
+                children = self.tree.children(id).iter();
             }
         }
-        Ok(())
     }
 }

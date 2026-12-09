@@ -42,7 +42,11 @@ impl BufferedFormat {
         let expr =
             expr.substitute(&mut |path| CompiledExpr::Direct(symbols.intern(&path.0.to_string())));
         let mut parts = Vec::new();
-        Self::lower(wire::Expression::encode(&expr, &symbols)?, None, &mut parts)?;
+        Self::lower(
+            wire::Expression::encode(&expr, &|path| symbols.resolve(path).map(str::to_owned))?,
+            None,
+            &mut parts,
+        )?;
         Some(Self(parts.into_boxed_slice()))
     }
 

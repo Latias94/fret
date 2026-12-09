@@ -3,7 +3,7 @@ use super::*;
 use rustc_hash::FxHashSet;
 
 const MAX_EXPANDED_BYTES: usize = 16 * 1024;
-pub(super) const STYLE_LET: &str = "@style-let";
+pub(in crate::lowering) const STYLE_LET: &str = "@style-let";
 
 #[derive(Clone, Default)]
 pub(super) struct StyleAliases {
@@ -181,7 +181,7 @@ impl StyleAliases {
     }
 }
 
-pub(super) fn arm_bindings(arm: &SyntaxNode) -> impl Iterator<Item = SmolStr> + '_ {
+pub(in crate::lowering) fn arm_bindings(arm: &SyntaxNode) -> impl Iterator<Item = SmolStr> + '_ {
     binding_cases(arm).map(|(_, name)| name)
 }
 

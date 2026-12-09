@@ -7,7 +7,7 @@ use crate::{blueprint::parameter_name, schema::OutputDescriptor};
 type Templates = FxHashMap<(u32, SmolStr), usize>;
 type Dependencies = FxHashMap<SmolStr, Vec<SmolStr>>;
 
-pub(super) fn check(
+pub(in crate::lowering) fn check(
     nodes: &[Node],
     templates: &Templates,
     outputs: &FxHashMap<SmolStr, Vec<OutputDescriptor>>,

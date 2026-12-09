@@ -1,15 +1,24 @@
+#[cfg(feature = "source")]
+use super::super::{ArgNames, CompiledExpr, Ops, Parsed};
 use super::super::{
     EvalError, EvalFault, ExprOptions, ScanCost, UiValue, ValueKind,
     ops::{self, ExprOp, ExprOp::*},
 };
-use super::{
-    ArgNames, CompiledExpr, K, Lowerer, Ops, Parsed, SyntaxNode, error, expression, ident,
-};
-use crate::patch::rich_text::{self, SpanStyle};
+#[cfg(feature = "source")]
+use super::source::{Access, Lowerer, error, expression, ident};
+use crate::patch::rich_text;
+#[cfg(feature = "source")]
+use crate::patch::rich_text::SpanStyle;
+#[cfg(feature = "source")]
 use fret_core::text::TextSpan;
-use fret_core::{ClipPath, layout::Length};
+use fret_core::{
+    ClipPath,
+    layout::{CalcLengths, Length},
+};
 use fret_render::Color;
 use fret_render::{MAX_CLIP_POLYGON_VERTICES, MAX_GRADIENT_STOPS, oklab_to_linear_srgb};
+#[cfg(feature = "source")]
+use fret_syntax::{SyntaxKind as K, SyntaxNode};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{cell::Cell, fmt::Write, mem::discriminant, sync::Arc};
@@ -140,6 +149,11 @@ impl Intrinsic {
         }
         let value = match self {
             Self::Checked(Len) if matches!(args, [Null]) => I64(0),
+            Self::Checked(Len) | Self::FilterContains { .. }
+                if args.first().is_some_and(CalcLengths::has_expression_tag) =>
+            {
+                return Err(EvalError::InvalidOperand);
+            }
             Self::FilterContains { .. } if matches!(args, [Null, Str(_), Str(_)]) => Null,
             Self::FilterContains {
                 max_items,
@@ -170,13 +184,15 @@ impl Intrinsic {
                 {
                     return Err(EvalError::Arithmetic(EvalFault::InvertedClamp));
                 }
-                if let Some(value) = length_compare(op, args).or_else(|| length_calc(op, args)) {
+                if let Some(value) = length_compare(op, args) {
                     return Ok(value);
                 }
                 let value = op.evaluate(args);
                 if value == Null {
-                    return Err(arithmetic_fault(op, args)
-                        .map_or(EvalError::InvalidOperand, EvalError::Arithmetic));
+                    return length_calc(op, args).ok_or_else(|| {
+                        arithmetic_fault(op, args)
+                            .map_or(EvalError::InvalidOperand, EvalError::Arithmetic)
+                    });
                 }
                 value
             }
@@ -229,9 +245,10 @@ impl Intrinsic {
     }
 }
 
+#[cfg(feature = "source")]
 impl<R, T, D> Lowerer<'_, R, T, D>
 where
-    R: FnMut(&str) -> super::Access,
+    R: FnMut(&str) -> Access,
     T: FnMut(&str) -> Option<super::ExprType>,
     D: FnMut(&SyntaxNode) -> Option<super::MatchDomain>,
 {
@@ -338,64 +355,39 @@ impl ColorSpace {
 }
 
 fn length_calc(op: &ExprOp, args: &[UiValue]) -> Option<UiValue> {
-    let is_length = |value: &UiValue| matches!(value, UiValue::Length(_)) || is_calc(value);
-    if !args.iter().any(is_length) {
-        return None;
-    }
-    let component = |value: &UiValue| match value {
-        UiValue::Length(length) => encode_length(*length),
-        UiValue::Str(text) => text
-            .strip_prefix("calc(")?
-            .strip_suffix(')')
-            .map(|s| format!("({s})")),
-        value => ops::number(value).map(|n| n.to_string()),
-    };
-    let value = match (op, args) {
-        (Add | Sub, [left, right]) if is_length(left) && is_length(right) => {
-            if matches!((left, right), (UiValue::Length(a), UiValue::Length(b)) if discriminant(a) == discriminant(b))
-            {
-                return None;
-            }
-            let sign = if matches!(op, Add) { '+' } else { '-' };
-            format!("{} {sign} {}", component(left)?, component(right)?)
-        }
-        (Mul | Div, [left, right])
-            if is_length(left) != is_length(right)
-                && (matches!(op, Mul) || is_length(left) && ops::number(right)? != 0.0)
-                && (left.as_str().is_some() || right.as_str().is_some()) =>
+    let composite = |value: &UiValue| CalcLengths::has_expression_tag(value) || is_calc_text(value);
+    let operator = match (op, args) {
+        (Add | Sub, [UiValue::Length(left), UiValue::Length(right)])
+            if discriminant(left) == discriminant(right) =>
         {
-            let sign = if matches!(op, Mul) { '*' } else { '/' };
-            format!("{} {sign} {}", component(left)?, component(right)?)
+            return None;
         }
-        (Min | Max | Clamp, _) if args.iter().all(is_length) => {
-            let function = match op {
-                Min => "min",
-                Max => "max",
-                _ => "clamp",
-            };
-            let args = args.iter().map(component).collect::<Option<Vec<_>>>()?;
-            format!("{function}({})", args.join(", "))
-        }
+        (Add, _) => "+",
+        (Sub, _) => "-",
+        (Mul, [left, right]) if composite(left) || composite(right) => "*",
+        (Div, [left, right]) if composite(left) && ops::number(right)? != 0.0 => "/",
+        (Neg, [value]) if composite(value) => "negate",
+        (Min, _) => "min",
+        (Max, _) => "max",
+        (Clamp, _) => "clamp",
         _ => return None,
     };
-    Some(UiValue::Str(format!("calc({value})").into()))
+    CalcLengths::compose(operator, args)
 }
 
-fn is_calc(value: &UiValue) -> bool {
+fn is_calc_text(value: &UiValue) -> bool {
     value
         .as_str()
         .is_some_and(|text| text.starts_with("calc(") && text.ends_with(')'))
 }
 
 pub(crate) fn valid_calc_length(text: &str) -> bool {
-    text.starts_with("calc(")
-        && fret_core::tree::NodeStyle::default()
-            .calc_length(text)
-            .is_some()
+    text.starts_with("calc(") && CalcLengths::is_valid_text(text)
 }
 
+#[cfg(feature = "source")]
 pub(crate) fn valid_track_bound(value: &UiValue, flex: bool) -> bool {
-    encode_track(value, flex, false).is_some()
+    CalcLengths::is_expression(value) || encode_track(value, flex, false).is_some()
 }
 
 fn length_bounds_inverted(lower: Length, upper: Length) -> bool {
@@ -412,8 +404,10 @@ fn arithmetic_fault(op: &ExprOp, args: &[UiValue]) -> Option<EvalFault> {
         value => ops::number(value),
     };
     if let (Div | Rem, [left, right]) = (op, args)
-        && (is_calc(left) || magnitude(left).is_some())
         && magnitude(right) == Some(0.0)
+        && (magnitude(left).is_some()
+            || CalcLengths::is_expression(left)
+            || left.as_str().is_some_and(valid_calc_length))
     {
         return Some(EvalFault::ZeroDivisor);
     }
@@ -552,6 +546,7 @@ fn encode_track(value: &UiValue, flex: bool, compound: bool) -> Option<String> {
     match value {
         UiValue::Length(Length::Auto) => return Some("auto".into()),
         UiValue::Length(length) if nonnegative_length(*length) => return encode_length(*length),
+        UiValue::List(_) => return CalcLengths::expression_text(value),
         _ => {}
     }
     let text = value.as_str()?;
@@ -577,7 +572,8 @@ fn encode_track(value: &UiValue, flex: bool, compound: bool) -> Option<String> {
 
 /// Adapts the typed track list to Core's grid property input.
 pub(crate) fn encode_grid_tracks(value: &UiValue, max_bytes: usize) -> Result<UiValue, EvalError> {
-    let tracks = match value {
+    let tracks: &[UiValue] = match value {
+        UiValue::List(_) if CalcLengths::has_expression_tag(value) => std::slice::from_ref(value),
         UiValue::List(tracks) => tracks,
         UiValue::Null => return Ok(UiValue::Null),
         UiValue::Str(text) if text.len() <= max_bytes => return Ok(value.clone()),
@@ -618,11 +614,21 @@ fn fraction(text: &str) -> bool {
 }
 
 fn minmax_bounds(text: &str) -> Option<(&str, &str)> {
-    let (low, high) = text
-        .strip_prefix("minmax(")?
-        .strip_suffix(')')?
-        .split_once(',')?;
-    Some((low.trim(), high.trim()))
+    let args = text.strip_prefix("minmax(")?.strip_suffix(')')?;
+    let mut depth = 0_usize;
+    let comma = args.find(|ch| match ch {
+        '(' => {
+            depth += 1;
+            false
+        }
+        ')' => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        ',' => depth == 0,
+        _ => false,
+    })?;
+    Some((args[..comma].trim(), args[comma + 1..].trim()))
 }
 
 fn nonnegative_length(length: Length) -> bool {
@@ -724,4 +730,95 @@ fn text_effect(name: &str, args: &[UiValue]) -> Option<String> {
     }
     text.push(')');
     Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EvalError, ExprOp::*, Intrinsic, UiValue, encode_grid_tracks};
+    use crate::{
+        expr::{
+            CompiledExpr, EvalScratch,
+            wire::{Expression, Instruction},
+        },
+        value::{PathInterner, ValueSlots},
+    };
+    use fret_core::layout::{CalcLengths, Length};
+    use smallvec::smallvec;
+
+    #[test]
+    fn mixed_length_bytecode_uses_zero_string_budget() {
+        let eval = |expr: CompiledExpr| {
+            expr.evaluate_limited(
+                ValueSlots::dense(&[]),
+                None,
+                &mut EvalScratch::default(),
+                None,
+                0,
+            )
+        };
+        let mixed = CompiledExpr::stack(smallvec![
+            Literal(Length::Percent(50.0).into()),
+            Literal(Length::Px(12.0).into()),
+            IntrinsicCall(Intrinsic::Checked(&Sub)),
+        ]);
+        let mixed_value = eval(mixed.clone()).unwrap();
+        assert!(CalcLengths::is_expression(&mixed_value));
+        assert!(mixed_value.strings_fit(0));
+
+        let nested = CompiledExpr::stack(smallvec![
+            Literal(Length::Px(40.0).into()),
+            mixed.into_operand(),
+            Literal(2_i64.into()),
+            IntrinsicCall(Intrinsic::Checked(&Mul)),
+            Literal(Length::Rem(1.0).into()),
+            IntrinsicCall(Intrinsic::Checked(&Max)),
+            Literal(Length::Px(120.0).into()),
+            IntrinsicCall(Intrinsic::Checked(&Clamp)),
+        ]);
+        let value = eval(nested.clone()).unwrap();
+        assert!(CalcLengths::is_expression(&value));
+        assert!(value.strings_fit(0));
+        let mut symbols = PathInterner::default();
+        let wire = Expression::encode(&nested, &|_| None).unwrap();
+        assert_eq!(
+            eval(wire.decode(&mut symbols, 128, 0, 128).unwrap()),
+            Ok(value)
+        );
+        assert_eq!(
+            eval(CompiledExpr::literal(UiValue::from("x"))),
+            Err(EvalError::StringLimit)
+        );
+    }
+
+    #[test]
+    fn wire_calc_literals_validate_shape_and_charge_instructions() {
+        let calc = CalcLengths::compose(
+            "+",
+            &[Length::Percent(25.0).into(), Length::Px(12.0).into()],
+        )
+        .unwrap();
+        let cells = calc.as_list().unwrap();
+        let mut forged = cells.to_vec();
+        forged[2] = UiValue::F64(12.0);
+        let mut symbols = PathInterner::default();
+        let mut decode = |value, limit| {
+            Expression::Stack(vec![Instruction::Literal(value)]).decode(&mut symbols, limit, 0, 128)
+        };
+        let expr = decode(calc.clone(), 128).unwrap();
+        assert_eq!(expr.constant(), Some(&calc));
+        assert!(decode(calc, 1).is_none());
+        assert!(decode(UiValue::from(forged), 128).is_none());
+    }
+
+    #[test]
+    fn a_calc_program_can_supply_one_grid_track() {
+        let value = CalcLengths::compose(
+            "+",
+            &[Length::Percent(25.0).into(), Length::Px(12.0).into()],
+        )
+        .unwrap();
+        let text = "calc(25% + 12px)";
+        assert_eq!(encode_grid_tracks(&value, text.len()), Ok(text.into()));
+        assert_eq!(encode_grid_tracks(&value, 0), Err(EvalError::StringLimit));
+    }
 }

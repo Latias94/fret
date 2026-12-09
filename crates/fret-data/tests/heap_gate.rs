@@ -239,14 +239,35 @@ fn mounted_authored_tree_heap() {
         "CST trivia affected retained heap"
     );
     let RuntimeHeap {
+        mounted_release_bytes,
+        store_release_bytes,
+        module_release_bytes,
         tree_before_layout,
         tree_after_layout,
         ..
     } = compact_heap;
+    let retained_outside_tree = mounted_release_bytes + store_release_bytes + module_release_bytes;
+    let full_before_layout = tree_before_layout + retained_outside_tree;
+    let full_after_layout = tree_after_layout + retained_outside_tree;
     assert!(tree_before_layout > 0 && tree_after_layout > 0);
     if cfg!(target_pointer_width = "64") {
-        assert!(tree_before_layout <= 8_350_000, "{compact_heap:?}");
-        assert!(tree_after_layout <= 8_600_000, "{compact_heap:?}");
+        // The full-mount budgets allow less than 8 B/node above the arm64 macOS
+        // test-profile baselines, so each catches another retained word per node.
+        for (part, bytes, limit) in [
+            ("UiTree before layout", tree_before_layout, 8_350_000),
+            ("UiTree after layout", tree_after_layout, 8_600_000),
+            ("MountedBlueprint", mounted_release_bytes, 20_800_000), // 20_734_284 B
+            ("DataStore", store_release_bytes, 9_600_000),           // 9_539_364 B
+            (
+                "Compiled module and source",
+                module_release_bytes,
+                11_640_000,
+            ), // 11_576_228 B
+            ("Full mount before layout", full_before_layout, 47_150_000), // 47_073_484 B
+            ("Full mount after layout", full_after_layout, 47_200_000), // 47_127_676 B
+        ] {
+            assert!(bytes <= limit, "{part} retains {bytes} B, budget {limit} B");
+        }
     }
     println!(
         "{NODE_COUNT} mounted Fret nodes: UiTree {tree_before_layout} B before layout ({:.2} B/node), {tree_after_layout} B after layout ({:.2} B/node)",
@@ -254,14 +275,7 @@ fn mounted_authored_tree_heap() {
         tree_after_layout as f64 / NODE_COUNT as f64,
     );
     println!(
-        "Full stack after layout: {} B (UiTree {tree_after_layout}, Mounted {}, DataStore {}, CompiledIr and source {})",
-        tree_after_layout
-            + compact_heap.mounted_release_bytes
-            + compact_heap.store_release_bytes
-            + compact_heap.module_release_bytes,
-        compact_heap.mounted_release_bytes,
-        compact_heap.store_release_bytes,
-        compact_heap.module_release_bytes,
+        "Full mount: {full_before_layout} B before layout, {full_after_layout} B after layout (UiTree {tree_after_layout}, MountedBlueprint {mounted_release_bytes}, DataStore {store_release_bytes}, compiled module and source {module_release_bytes})",
     );
     for (column, bytes) in &compact_heap.columns {
         println!("  {column:36} {bytes:>10} B");

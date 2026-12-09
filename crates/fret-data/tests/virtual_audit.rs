@@ -1,12 +1,19 @@
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
 
 use fret_core::{
     ChangeReason, ChangeSource, CoreEditProposal, EditMode, EditPhase, EventKind, NodeKind, SeatId,
     TransactionId, UiAction, UiTree, WriterAuthority,
 };
 use fret_data::patch::{
-    CustomTagSpec, MountOptions, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowSize,
-    patch_blueprint,
+    CompiledModule, CustomTagSpec, MountOptions, VirtualAdapterError, VirtualAdapterSnapshot,
+    VirtualAdapters, VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualKeyOracle,
+    VirtualRevision, VirtualRowSize, VirtualWindowItem, VirtualWindowSnapshot, patch_blueprint,
 };
 use fret_data::schema::{AdapterDescriptor, AdapterTopology, TagDescriptor, VirtualSourcePolicy};
 use fret_data::{DataStore, UiValue, ValueKey, parse_blueprint};
@@ -210,7 +217,7 @@ fn snapshot_for(generation: u64, revision: u64, visible: Range<usize>) -> Virtua
     VirtualAdapterSnapshot::new(
         generation,
         revision,
-        ["A", "B", "C", "D"]
+        LABELS
             .into_iter()
             .enumerate()
             .map(|(index, label)| (ValueKey::U64(index as u64), UiValue::from(label)))
@@ -219,6 +226,87 @@ fn snapshot_for(generation: u64, revision: u64, visible: Range<usize>) -> Virtua
         VirtualRowSize::Fixed(18.0),
     )
     .unwrap()
+}
+
+const LABELS: [&str; 4] = ["A", "B", "C", "D"];
+
+#[derive(Debug)]
+struct CountingOracle {
+    revision: VirtualRevision,
+    forward: AtomicUsize,
+    reverse: AtomicUsize,
+}
+
+impl CountingOracle {
+    fn calls(&self) -> (usize, usize) {
+        (self.forward.load(Relaxed), self.reverse.load(Relaxed))
+    }
+}
+
+impl VirtualKeyOracle for CountingOracle {
+    fn revision(&self) -> VirtualRevision {
+        self.revision
+    }
+
+    fn key_at(
+        &self,
+        revision: VirtualRevision,
+        axis: VirtualAxis,
+        index: usize,
+    ) -> Result<Option<ValueKey>, VirtualAdapterError> {
+        assert_eq!((revision, axis), (self.revision, VirtualAxis::Row));
+        self.forward.fetch_add(1, Relaxed);
+        Ok((index < LABELS.len()).then_some(ValueKey::U64(index as u64)))
+    }
+
+    fn index_of(
+        &self,
+        revision: VirtualRevision,
+        axis: VirtualAxis,
+        key: &ValueKey,
+    ) -> Result<Option<usize>, VirtualAdapterError> {
+        assert_eq!((revision, axis), (self.revision, VirtualAxis::Row));
+        self.reverse.fetch_add(1, Relaxed);
+        Ok((0..LABELS.len()).find(|&index| ValueKey::U64(index as u64) == *key))
+    }
+}
+
+fn window_snapshot(
+    generation: u64,
+    revision: u64,
+    visible: Range<usize>,
+) -> (VirtualAdapterSnapshot, Arc<CountingOracle>) {
+    let oracle = Arc::new(CountingOracle {
+        revision: VirtualRevision {
+            generation,
+            revision,
+        },
+        forward: 0.into(),
+        reverse: 0.into(),
+    });
+    let snapshot = VirtualWindowSnapshot::new(
+        oracle.revision(),
+        oracle.clone(),
+        VirtualAxisWindow {
+            count: LABELS.len(),
+            visible,
+            sticky: vec![],
+            pinned: vec![],
+            sizes: VirtualAxisSize::Fixed(18.0),
+        },
+        None,
+        LABELS
+            .into_iter()
+            .enumerate()
+            .map(|(row, label)| VirtualWindowItem {
+                row,
+                column: None,
+                value: label.into(),
+                fields: vec![],
+            }),
+    )
+    .unwrap();
+    (snapshot.into(), oracle)
 }
 
 const LOOP: &str = r#"@fret(1)
@@ -232,9 +320,31 @@ template Main {
 }
 "#;
 
+fn owned_loop() -> String {
+    LOOP.replace(
+        "box &viewport",
+        "row_viewport &viewport @virtual(adapter: \"rows\")",
+    )
+}
+
 #[test]
-fn virtual_loop_uses_the_bounded_snapshot_and_keeps_surviving_keys() {
-    let program = parse_blueprint(LOOP).unwrap().compile(ROW_TAGS).unwrap();
+fn eager_and_revisioned_loops_trim_overscan_and_rollback_required_overflow() {
+    let program = parse_blueprint(&owned_loop())
+        .unwrap()
+        .compile(ROW_TAGS)
+        .unwrap();
+    for make_snapshot in [
+        snapshot_for as fn(u64, u64, Range<usize>) -> VirtualAdapterSnapshot,
+        |generation, revision, visible| window_snapshot(generation, revision, visible).0,
+    ] {
+        check_window_updates(&program, make_snapshot);
+    }
+}
+
+fn check_window_updates(
+    program: &Arc<CompiledModule>,
+    make_snapshot: impl Fn(u64, u64, Range<usize>) -> VirtualAdapterSnapshot,
+) {
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
     assert!(
@@ -243,7 +353,7 @@ fn virtual_loop_uses_the_bounded_snapshot_and_keeps_surviving_keys() {
             .is_err()
     );
     let mut inputs = VirtualAdapters::default();
-    inputs.insert("rows", snapshot(1, 1..2)).unwrap();
+    inputs.insert("rows", make_snapshot(1, 1, 1..2)).unwrap();
     let mut mounted = program
         .mount_with_virtual_adapters(
             &mut tree,
@@ -262,15 +372,40 @@ fn virtual_loop_uses_the_bounded_snapshot_and_keeps_surviving_keys() {
     assert_eq!(tree.kind(first[2]), Some(&NodeKind::Text("2: C".into())));
 
     mounted
-        .set_virtual_adapter("rows", snapshot(2, 1..3))
+        .set_virtual_adapter("rows", make_snapshot(1, 2, 1..3))
         .unwrap();
-    assert!(mounted.flush(&mut tree, &mut store).is_err());
+    mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.children(viewport), first);
-    assert_eq!(tree.kind(first[0]), Some(&NodeKind::Text("0: A".into())));
-    assert!(mounted.accepts_virtual_row_lease(&tree, first_lease));
+    for (row, label) in first.iter().zip(["0: A", "1: B", "2: C"]) {
+        assert_eq!(tree.kind(*row), Some(&NodeKind::Text(label.into())));
+    }
 
     mounted
-        .set_virtual_adapter("rows", snapshot(3, 2..3))
+        .set_virtual_adapter("rows", make_snapshot(1, 3, 0..4))
+        .unwrap();
+    let error = mounted.flush(&mut tree, &mut store).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("virtual window exceeds capacity"),
+        "{error}"
+    );
+    assert_eq!(tree.children(viewport), first);
+    for (row, label) in first.iter().zip(["0: A", "1: B", "2: C"]) {
+        assert_eq!(tree.kind(*row), Some(&NodeKind::Text(label.into())));
+    }
+    assert_eq!(
+        mounted
+            .virtual_viewport_snapshot(viewport)
+            .unwrap()
+            .revision(),
+        2
+    );
+    assert!(mounted.accepts_virtual_row_lease(&tree, first_lease));
+    assert!(mounted.accepts_virtual_row_lease(&tree, surviving_lease));
+
+    mounted
+        .set_virtual_adapter("rows", make_snapshot(1, 4, 2..3))
         .unwrap();
     mounted.flush(&mut tree, &mut store).unwrap();
     let next = tree.children(viewport);
@@ -281,15 +416,56 @@ fn virtual_loop_uses_the_bounded_snapshot_and_keeps_surviving_keys() {
     assert!(mounted.accepts_virtual_row_lease(&tree, surviving_lease));
     assert!(
         mounted
-            .set_virtual_adapter("rows", snapshot(2, 2..3))
+            .set_virtual_adapter("rows", make_snapshot(1, 2, 2..3))
             .is_err()
     );
     mounted
-        .set_virtual_adapter("rows", snapshot_for(2, 1, 2..3))
+        .set_virtual_adapter("rows", make_snapshot(2, 1, 2..3))
         .unwrap();
     mounted.flush(&mut tree, &mut store).unwrap();
     assert!(tree.children(viewport).iter().all(|id| !first.contains(id)));
     assert!(!mounted.accepts_virtual_row_lease(&tree, surviving_lease));
+}
+
+#[test]
+fn viewport_and_loop_share_key_verification_with_equal_or_distinct_budgets() {
+    for (overscan, selected) in [(0, 2), (1, 3)] {
+        let source = owned_loop()
+            .replace("overscan: 1", &format!("overscan: {overscan}"))
+            .replace(
+                "key: \"viewport\"",
+                "key: \"viewport\"\n        if (extra) { box {} }",
+            )
+            + "\nextern extra: Bool\n";
+        let program = parse_blueprint(&source).unwrap().compile(ROW_TAGS).unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let extra = store.path("extra");
+        assert!(store.set(extra, false.into()));
+        let mut inputs = VirtualAdapters::default();
+        let (snapshot, oracle) = window_snapshot(1, 1, 1..3);
+        inputs.insert("rows", snapshot).unwrap();
+        let mut mounted = program
+            .mount_with_virtual_adapters(
+                &mut tree,
+                &mut store,
+                "Main",
+                MountOptions::default(),
+                inputs,
+            )
+            .unwrap();
+        assert_eq!(oracle.calls(), (selected, selected), "overscan {overscan}");
+
+        assert!(store.set(extra, true.into()));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(oracle.calls(), (2 * selected, 2 * selected));
+
+        let (snapshot, next_oracle) = window_snapshot(1, 2, 1..3);
+        mounted.set_virtual_adapter("rows", snapshot).unwrap();
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(next_oracle.calls(), (selected, selected));
+        assert_eq!(oracle.calls(), (2 * selected, 2 * selected));
+    }
 }
 
 #[test]

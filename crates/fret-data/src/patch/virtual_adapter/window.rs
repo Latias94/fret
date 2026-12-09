@@ -1,19 +1,21 @@
-use std::{ops::Range, sync::Arc};
+use std::{collections::hash_map::Entry, ops::Range, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::geometry::{GridGeometry, GridPlacement};
-use super::{VirtualAdapterError, VirtualKeyLease, stable_key};
+use super::{
+    SnapshotData, VirtualAdapterError, VirtualAdapterSnapshot, VirtualKeyLease, stable_key,
+};
 use crate::{UiValue, ValueKey};
 
 /// The provider lifetime and the immutable data/window revision within that lifetime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VirtualRevision {
     pub generation: u64,
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VirtualAxis {
     Row,
     Column,
@@ -112,68 +114,85 @@ impl VirtualAxisWindow {
         overscan: usize,
         persisted: &[usize],
     ) -> Result<Vec<usize>, VirtualAdapterError> {
-        // Merge a constant number of sorted bands, stopping at the first excess occupant.
-        let mut bands = [
-            (0..frozen.min(self.count)).peekable(),
-            self.visible.clone().peekable(),
-        ];
-        let mut extra = [self.sticky.as_slice(), self.pinned.as_slice(), persisted]
-            .map(|indices| indices.iter().peekable());
-        let mut mandatory = Vec::new();
-        while let Some(index) = bands
-            .iter_mut()
-            .filter_map(|band| band.peek().copied())
-            .chain(extra.iter_mut().filter_map(|band| band.peek().map(|&&i| i)))
-            .min()
-        {
-            if mandatory.len() == capacity {
-                return Err(VirtualAdapterError::Capacity);
-            }
-            mandatory.push(index);
-            for band in &mut bands {
-                band.next_if_eq(&index);
-            }
-            for band in &mut extra {
-                band.next_if_eq(&&index);
-            }
-        }
-        if overscan == 0 || self.visible.is_empty() || mandatory.len() == capacity {
-            return Ok(mandatory);
-        }
-        let present: FxHashSet<_> = mandatory.iter().copied().collect();
-        let mut before = (self.visible.start.saturating_sub(overscan)..self.visible.start).rev();
-        let mut after = self.visible.end..self.visible.end.saturating_add(overscan).min(self.count);
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        let mut remaining = capacity - mandatory.len();
-        while remaining > 0 {
-            let preceding = before.find(|index| !present.contains(index));
-            if let Some(index) = preceding {
-                left.push(index);
-                remaining -= 1;
-            }
-            if remaining == 0 {
-                break;
-            }
-            let following = after.find(|index| !present.contains(index));
-            if let Some(index) = following {
-                right.push(index);
-                remaining -= 1;
-            } else if preceding.is_none() {
-                break;
-            }
-        }
-        let mut overscan = left.into_iter().rev().chain(right).peekable();
-        let mut selected = Vec::with_capacity(capacity - remaining);
-        for index in mandatory {
-            while let Some(earlier) = overscan.next_if(|&earlier| earlier < index) {
-                selected.push(earlier);
-            }
-            selected.push(index);
-        }
-        selected.extend(overscan);
-        Ok(selected)
+        select_axis(
+            self.count,
+            &self.visible,
+            [self.sticky.as_slice(), self.pinned.as_slice(), persisted],
+            capacity,
+            frozen,
+            overscan,
+        )
     }
+}
+
+fn select_axis(
+    count: usize,
+    visible: &Range<usize>,
+    required: [&[usize]; 3],
+    capacity: usize,
+    frozen: usize,
+    overscan: usize,
+) -> Result<Vec<usize>, VirtualAdapterError> {
+    // Merge a constant number of sorted bands, stopping at the first excess occupant.
+    let mut bands = [
+        (0..frozen.min(count)).peekable(),
+        visible.clone().peekable(),
+    ];
+    let mut extra = required.map(|indices| indices.iter().peekable());
+    let mut mandatory = Vec::new();
+    while let Some(index) = bands
+        .iter_mut()
+        .filter_map(|band| band.peek().copied())
+        .chain(extra.iter_mut().filter_map(|band| band.peek().map(|&&i| i)))
+        .min()
+    {
+        if mandatory.len() == capacity {
+            return Err(VirtualAdapterError::Capacity);
+        }
+        mandatory.push(index);
+        for band in &mut bands {
+            band.next_if_eq(&index);
+        }
+        for band in &mut extra {
+            band.next_if_eq(&&index);
+        }
+    }
+    if overscan == 0 || visible.is_empty() || mandatory.len() == capacity {
+        return Ok(mandatory);
+    }
+    let present: FxHashSet<_> = mandatory.iter().copied().collect();
+    let mut before = (visible.start.saturating_sub(overscan)..visible.start).rev();
+    let mut after = visible.end..visible.end.saturating_add(overscan).min(count);
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut remaining = capacity - mandatory.len();
+    while remaining > 0 {
+        let preceding = before.find(|index| !present.contains(index));
+        if let Some(index) = preceding {
+            left.push(index);
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            break;
+        }
+        let following = after.find(|index| !present.contains(index));
+        if let Some(index) = following {
+            right.push(index);
+            remaining -= 1;
+        } else if preceding.is_none() {
+            break;
+        }
+    }
+    let mut overscan = left.into_iter().rev().chain(right).peekable();
+    let mut selected = Vec::with_capacity(capacity - remaining);
+    for index in mandatory {
+        while let Some(earlier) = overscan.next_if(|&earlier| earlier < index) {
+            selected.push(earlier);
+        }
+        selected.push(index);
+    }
+    selected.extend(overscan);
+    Ok(selected)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -256,7 +275,7 @@ struct PersistedKeys {
     columns: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::patch) struct WindowBudget {
     pub(in crate::patch) rows: usize,
     pub(in crate::patch) columns: Option<usize>,
@@ -269,6 +288,73 @@ pub(in crate::patch) struct WindowBudget {
 pub(in crate::patch) struct AdmittedWindow {
     pub(in crate::patch) rows: Vec<(usize, ValueKey)>,
     pub(in crate::patch) columns: Option<Vec<(usize, ValueKey)>>,
+}
+
+impl AdmittedWindow {
+    pub(in crate::patch) fn item_count(&self) -> usize {
+        self.rows.len() * self.columns.as_ref().map_or(1, Vec::len)
+    }
+}
+
+type VerifiedKeys = FxHashMap<(VirtualAxis, usize), ValueKey>;
+
+#[derive(Default)]
+struct SnapshotAdmission {
+    windows: FxHashMap<WindowBudget, Arc<AdmittedWindow>>,
+    keys: VerifiedKeys,
+}
+
+/// Admission results for the staged adapters in one candidate pass.
+#[derive(Default)]
+pub(in crate::patch) struct VirtualAdmission<'a> {
+    snapshots: FxHashMap<(&'a str, VirtualRevision), SnapshotAdmission>,
+}
+
+impl<'a> VirtualAdmission<'a> {
+    pub(in crate::patch) fn admit(
+        &mut self,
+        adapter: &'a str,
+        snapshot: &VirtualAdapterSnapshot,
+        budget: WindowBudget,
+    ) -> Result<Arc<AdmittedWindow>, VirtualAdapterError> {
+        if let Some(window) = snapshot.as_window() {
+            window.check_revision()?;
+        }
+        // The staged adapter revision identifies its immutable bands, including resolved pins.
+        let revision = VirtualRevision {
+            generation: snapshot.generation(),
+            revision: snapshot.revision(),
+        };
+        let cache = self.snapshots.entry((adapter, revision)).or_default();
+        let entry = match cache.windows.entry(budget) {
+            Entry::Occupied(entry) => return Ok(Arc::clone(entry.get())),
+            Entry::Vacant(entry) => entry,
+        };
+        let admitted = match &snapshot.data {
+            SnapshotData::Eager(data) => {
+                if budget.columns.is_some() {
+                    return Err(VirtualAdapterError::Dimensions);
+                }
+                let indices = select_axis(
+                    data.rows.len(),
+                    &data.visible,
+                    [&[]; 3],
+                    budget.rows.min(budget.cells),
+                    budget.frozen_rows,
+                    budget.overscan,
+                )?;
+                AdmittedWindow {
+                    rows: indices
+                        .into_iter()
+                        .map(|index| (index, data.rows[index].0.clone()))
+                        .collect(),
+                    columns: None,
+                }
+            }
+            SnapshotData::Window(window) => window.admit(budget, &mut cache.keys)?,
+        };
+        Ok(Arc::clone(entry.insert(Arc::new(admitted))))
+    }
 }
 
 impl VirtualWindowSnapshot {
@@ -549,11 +635,11 @@ impl VirtualWindowSnapshot {
         }
     }
 
-    pub(in crate::patch) fn admit(
+    fn admit(
         &self,
         budget: WindowBudget,
+        verified: &mut VerifiedKeys,
     ) -> Result<AdmittedWindow, VirtualAdapterError> {
-        self.check_revision()?;
         let rows = self.data.rows.select(
             budget.rows,
             budget.frozen_rows,
@@ -580,14 +666,21 @@ impl VirtualWindowSnapshot {
         if count.is_none_or(|count| count > budget.cells) {
             return Err(VirtualAdapterError::Capacity);
         }
-        let keys = |axis, indices: Vec<usize>| {
+        let mut keys = |axis, indices: Vec<usize>| {
             let mut seen = FxHashSet::default();
             indices
                 .into_iter()
                 .map(|index| {
-                    let key = self
-                        .key_at(axis, index)?
-                        .ok_or(VirtualAdapterError::InvalidKey)?;
+                    let key = match verified.entry((axis, index)) {
+                        Entry::Occupied(entry) => entry.get().clone(),
+                        Entry::Vacant(entry) => {
+                            let key = self
+                                .key_at(axis, index)?
+                                .ok_or(VirtualAdapterError::InvalidKey)?;
+                            entry.insert(key.clone());
+                            key
+                        }
+                    };
                     if !seen.insert(key.clone()) {
                         return Err(VirtualAdapterError::InvalidKey);
                     }
@@ -700,21 +793,27 @@ mod tests {
             frozen_columns: 0,
             overscan: 20,
         };
+        let input = VirtualAdapterSnapshot::from(snapshot.clone());
+        let mut admission = VirtualAdmission::default();
         assert_eq!(oracle.calls.load(Relaxed), 0);
         assert!(matches!(
-            snapshot.admit(WindowBudget { rows: 3, ..budget }),
+            admission.admit("rows", &input, WindowBudget { rows: 3, ..budget }),
             Err(VirtualAdapterError::Capacity)
         ));
         assert_eq!(oracle.calls.load(Relaxed), 0);
-        let window = snapshot.admit(budget).unwrap();
+        let window = admission.admit("rows", &input, budget).unwrap();
         assert_eq!(
             window
                 .rows
-                .into_iter()
-                .map(|(index, _)| index)
+                .iter()
+                .map(|&(index, _)| index)
                 .collect::<Vec<_>>(),
             [0, 59, 60, 61, 500]
         );
+        assert!(Arc::ptr_eq(
+            &window,
+            &admission.admit("rows", &input, budget).unwrap(),
+        ));
         assert_eq!(oracle.calls.load(Relaxed), 10);
         assert_eq!(
             snapshot.axis(VirtualAxis::Row).unwrap().size_at(60),
@@ -768,7 +867,7 @@ mod tests {
             Err(VirtualAdapterError::StaleRevision)
         ));
         assert!(matches!(
-            snapshot.admit(budget),
+            admission.admit("rows", &input, budget),
             Err(VirtualAdapterError::StaleRevision)
         ));
         assert_eq!(oracle.calls.load(Relaxed), calls);

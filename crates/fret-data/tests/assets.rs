@@ -1,3 +1,5 @@
+#![cfg(feature = "source")]
+
 use std::sync::Arc;
 
 use fret_data::asset::{
@@ -463,4 +465,383 @@ fn parse_budget_applies_to_each_imported_physical_document() {
     assert!(error.message.contains("source byte limit exceeded"));
     assert_eq!(error.diagnostics[0].uri.as_deref(), Some("lib.fret"));
     assert_eq!(error.span.file_id, 1);
+}
+
+#[cfg(feature = "hot-reload")]
+mod reload_config {
+    use super::*;
+    use fret_core::{NodeId, NodeKind, NodeStyle, UiTree, layout::Direction};
+    use fret_data::{
+        BlueprintDraft, BlueprintError, DataStore, MountId,
+        asset::AssetLoaderConfig,
+        expr::{CatalogSignature, LocalizationProfile},
+        hot_reload::{LiveBlueprint, ReloadError, ReloadOutcome},
+        i18n::{L10nRequest, Localizer},
+        patch::{MountedBlueprint, mount_blueprint},
+    };
+
+    const ENTRY: &str = "ui/main.fret";
+    const PART: &str = "ui/part.fret";
+    const MAIN: &str =
+        "@fret(1)\nimport \"./part.fret\" as part\ntemplate Main { text(\"entry\"); part::Part }\n";
+    const PART_SOURCE: &str = "@fret(1)\nexport template Part { text(\"part\") }\n";
+
+    fn reload_provider() -> Provider {
+        let mut provider = Provider::default();
+        provider.insert(ENTRY, MAIN);
+        provider.insert(PART, PART_SOURCE);
+        provider
+    }
+
+    struct ReloadMount {
+        watcher: LiveBlueprint,
+        tree: UiTree,
+        surface: NodeId,
+        store: DataStore,
+        mounted: MountedBlueprint,
+    }
+
+    impl ReloadMount {
+        fn new(blueprint: UiBlueprint, policy: Option<&SandboxPolicy>) -> Self {
+            let watcher = LiveBlueprint::new(AssetUri::new(ENTRY).unwrap(), &blueprint);
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            store.set_localizer(Some(Box::new(DomainLocalizer)));
+            let mounted = match policy {
+                Some(policy) => BlueprintDraft::new(blueprint)
+                    .mount(
+                        &mut tree,
+                        &mut store,
+                        "Main",
+                        Some(reload_namespace()),
+                        policy,
+                    )
+                    .unwrap(),
+                None => mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap(),
+            };
+            let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+            tree.append_child(surface, mounted.root()).unwrap();
+            Self {
+                watcher,
+                tree,
+                surface,
+                store,
+                mounted,
+            }
+        }
+
+        fn reload(&mut self, provider: &mut Provider) -> Result<ReloadOutcome, ReloadError> {
+            self.watcher.reload(
+                provider,
+                &mut self.tree,
+                self.surface,
+                &mut self.store,
+                &mut self.mounted,
+            )
+        }
+
+        fn assert_rejected(&mut self, provider: &mut Provider, expected: &BlueprintError) {
+            let previous = Arc::clone(self.mounted.module());
+            let error = self.reload(provider).expect_err(&expected.to_string());
+            let ReloadError::Blueprint(error) = error else {
+                panic!("expected source diagnostic, got {error}");
+            };
+            assert_eq!(error.message, expected.message);
+            assert_eq!(error.span, expected.span);
+            assert_eq!(error.diagnostics, expected.diagnostics);
+            assert_eq!(
+                self.watcher.banner_diagnostic(),
+                expected.diagnostics.first()
+            );
+            assert!(Arc::ptr_eq(self.mounted.module(), &previous));
+        }
+
+        fn texts(&self) -> Vec<&str> {
+            self.tree
+                .children(self.mounted.root())
+                .iter()
+                .map(|&id| match self.tree.kind(id).unwrap() {
+                    NodeKind::Text(text) => text.as_str(),
+                    kind => panic!("expected text, got {kind:?}"),
+                })
+                .collect()
+        }
+    }
+
+    fn save_source(provider: &mut Provider, uri: &str, source: &str) -> u64 {
+        provider
+            .catalog
+            .insert(uri, AssetBytes::Shared(Arc::from(source.as_bytes())))
+            .unwrap()
+    }
+
+    fn assert_parse_limit_diagnostics(
+        live: &mut ReloadMount,
+        provider: &mut Provider,
+        load: impl Fn(&mut Provider) -> Result<LoadOutcome, BlueprintError>,
+    ) {
+        for (uri, source) in [(ENTRY, MAIN), (PART, PART_SOURCE)] {
+            let revision = save_source(provider, uri, &format!("{source}// {}\n", "x".repeat(128)));
+            let expected = load(provider).unwrap_err();
+            assert!(expected.message.contains("source byte limit exceeded"));
+            assert_eq!(expected.diagnostics[0].uri.as_deref(), Some(uri));
+            assert_eq!(expected.diagnostics[0].source().revision(), Some(revision));
+            live.assert_rejected(provider, &expected);
+            provider.insert(uri, source);
+        }
+    }
+
+    fn source_limits(max_bytes: u32) -> ParseLimits {
+        ParseLimits {
+            max_bytes,
+            ..ParseLimits::default()
+        }
+    }
+
+    #[test]
+    fn reload_matches_loader_parse_limit_diagnostics_for_entry_and_import() {
+        let root = AssetUri::new(ENTRY).unwrap();
+        let mut provider = reload_provider();
+        let load = |provider: &mut Provider| {
+            AssetLoader::new(provider, &mut SourceStore::default())
+                .with_parse_limits(source_limits(128))
+                .load(&root)
+        };
+        let mut live = ReloadMount::new(ready(load(&mut provider).unwrap()), None);
+        assert_parse_limit_diagnostics(&mut live, &mut provider, load);
+    }
+
+    struct DomainLocalizer;
+
+    impl Localizer for DomainLocalizer {
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn locale(&self) -> &str {
+            "en"
+        }
+        fn direction(&self) -> Direction {
+            Direction::Ltr
+        }
+        fn format(&self, request: &L10nRequest<'_>, out: &mut String) -> bool {
+            let Some(domain) = request.domain else {
+                return false;
+            };
+            out.push_str(domain);
+            true
+        }
+    }
+
+    fn profile(domain: &str) -> LocalizationProfile {
+        LocalizationProfile {
+            default_domain: Some(domain.into()),
+            catalogs: Some(Arc::from([CatalogSignature {
+                domain: Some(domain.into()),
+                key: "label".into(),
+                attr: None,
+                has_base_message: true,
+                arguments: Arc::default(),
+            }])),
+            strict: false,
+        }
+    }
+
+    fn catalog_config() -> AssetLoaderConfig {
+        AssetLoaderConfig::default()
+            .with_module_localization(AssetUri::new(ENTRY).unwrap(), profile("entry-catalog"))
+            .with_module_localization(AssetUri::new(PART).unwrap(), profile("part-catalog"))
+            .with_module_localization(
+                AssetUri::new("ui/extra.fret").unwrap(),
+                profile("extra-catalog"),
+            )
+            .with_strict_catalogs()
+    }
+
+    fn load_with_catalogs(provider: &mut Provider) -> UiBlueprint {
+        ready(
+            AssetLoader::new(provider, &mut SourceStore::default())
+                .with_config(catalog_config())
+                .load(&AssetUri::new(ENTRY).unwrap())
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn reload_matches_cold_localization_with_reordered_and_new_imports() {
+        let mut provider = reload_provider();
+        let mut inherited = ReloadMount::new(load_with_catalogs(&mut provider), None);
+        let root = AssetUri::new(ENTRY).unwrap();
+        let mut explicit =
+            ReloadMount::new(ready(load_blueprint(&mut provider, &root).unwrap()), None);
+        explicit.watcher = explicit.watcher.with_load_config(catalog_config());
+        provider.insert(
+            ENTRY,
+            r#"@fret(1)
+import "extra.fret" as extra
+import "./part.fret" as part
+import "part.fret" as other
+template Main { text(t("label")); part::Part; extra::Extra; other::Part }
+"#,
+        );
+        provider.insert(
+            PART,
+            "@fret(1)\nexport template Part { text(t(\"label\")) }\n",
+        );
+        provider.insert(
+            "ui/extra.fret",
+            "@fret(1)\nexport template Extra { text(t(\"label\")) }\n",
+        );
+        let expected = ReloadMount::new(load_with_catalogs(&mut provider), None);
+        for live in [&mut inherited, &mut explicit] {
+            assert_eq!(live.reload(&mut provider).unwrap(), ReloadOutcome::Applied);
+            assert_eq!(live.texts(), expected.texts());
+            assert_eq!(
+                live.texts(),
+                [
+                    "entry-catalog",
+                    "part-catalog",
+                    "extra-catalog",
+                    "part-catalog"
+                ]
+            );
+            assert_eq!(
+                live.mounted.module().documents(),
+                expected.mounted.module().documents()
+            );
+        }
+    }
+
+    #[test]
+    fn reload_matches_catalog_diagnostics_for_entry_and_import() {
+        let mut provider = reload_provider();
+        let mut live = ReloadMount::new(load_with_catalogs(&mut provider), None);
+        for (uri, source, label) in [(ENTRY, MAIN, "\"entry\""), (PART, PART_SOURCE, "\"part\"")] {
+            for (expression, message) in [
+                (
+                    r#"t("missing", fallback: "offline")"#,
+                    "unknown localization key or attribute",
+                ),
+                (
+                    r#"t("label", domain: "unpinned", fallback: "offline")"#,
+                    "unverified localization catalog",
+                ),
+            ] {
+                save_source(&mut provider, uri, &source.replace(label, expression));
+                let expected = load_with_catalogs(&mut provider).compile(&[]).unwrap_err();
+                assert!(expected.message.contains(message));
+                assert_eq!(expected.diagnostics[0].uri.as_deref(), Some(uri));
+                live.assert_rejected(&mut provider, &expected);
+            }
+            provider.insert(uri, source);
+        }
+    }
+
+    #[test]
+    fn reload_keeps_strict_catalog_checks_for_an_import_without_a_profile() {
+        let mut provider = reload_provider();
+        let mut live = ReloadMount::new(load_with_catalogs(&mut provider), None);
+        provider.insert(
+            ENTRY,
+            r#"@fret(1)
+import "uncatalogued.fret" as extra
+template Main { extra::Extra }
+"#,
+        );
+        provider.insert(
+            "ui/uncatalogued.fret",
+            r#"@fret(1)
+export template Extra { text(t("label", fallback: "offline")) }
+"#,
+        );
+        let expected = load_with_catalogs(&mut provider).compile(&[]).unwrap_err();
+        assert!(expected.message.contains("unverified localization catalog"));
+        assert_eq!(
+            expected.diagnostics[0].uri.as_deref(),
+            Some("ui/uncatalogued.fret")
+        );
+        live.assert_rejected(&mut provider, &expected);
+        assert!(
+            live.watcher
+                .watches(&AssetUri::new("ui/uncatalogued.fret").unwrap())
+        );
+    }
+
+    fn reload_namespace() -> MountId {
+        MountId("mod.reload".into())
+    }
+
+    fn reload_policy() -> SandboxPolicy {
+        let mut policy = SandboxPolicy::for_mount(reload_namespace());
+        policy.allow_asset(ENTRY).allow_asset(PART);
+        policy
+    }
+
+    #[test]
+    fn reload_requires_initial_and_mount_grants_before_fetching_sources() {
+        let root = AssetUri::new(ENTRY).unwrap();
+        let mut provider = reload_provider();
+        let mut shared = reload_policy();
+        shared
+            .allow_asset("ui/initial-only.fret")
+            .allow_asset("ui/mount-only.fret");
+        let mut initial = shared.clone();
+        initial.allow_asset("ui/initial_only.fret");
+        let mut mount_policy = shared.clone();
+        mount_policy.allow_asset("ui/mount_only.fret");
+        let blueprint = ready(load_blueprint_with_policy(&mut provider, &root, &initial).unwrap());
+        let mut entry_denied = SandboxPolicy::for_mount(reload_namespace());
+        entry_denied.allow_asset(PART);
+        let expected = load_blueprint_with_policy(&mut provider, &root, &entry_denied).unwrap_err();
+        assert!(expected.message.contains(ENTRY));
+        let mut denied = ReloadMount::new(blueprint.clone(), Some(&entry_denied));
+        provider.fetched.clear();
+        denied.assert_rejected(&mut provider, &expected);
+        assert!(provider.fetched.is_empty());
+
+        let mut live = ReloadMount::new(blueprint, Some(&mount_policy));
+        live.watcher = live.watcher.with_load_config(AssetLoaderConfig::default());
+
+        // Each file is available to the provider and has an otherwise valid document.
+        for (existing, missing) in [
+            ("mount_only.fret", "mount-only.fret"),
+            ("initial_only.fret", "initial-only.fret"),
+        ] {
+            provider.insert(&format!("ui/{existing}"), "@fret(1)\n");
+            for import in [existing, missing] {
+                save_source(
+                    &mut provider,
+                    PART,
+                    &format!(
+                        "@fret(1)\nimport \"{import}\"\nexport template Part {{ text(\"part\") }}\n"
+                    ),
+                );
+                provider.fetched.clear();
+                let expected =
+                    load_blueprint_with_policy(&mut provider, &root, &shared).unwrap_err();
+                assert!(expected.message.contains(import));
+                assert_eq!(expected.diagnostics[0].uri.as_deref(), Some(PART));
+                assert!(expected.diagnostics[0].suggestion.is_none());
+                let cold_fetches = std::mem::take(&mut provider.fetched);
+                live.assert_rejected(&mut provider, &expected);
+                assert_eq!(provider.fetched, cold_fetches);
+                assert!(!provider.fetched.iter().any(|uri| uri.ends_with(existing)));
+            }
+        }
+    }
+
+    #[test]
+    fn reload_intersects_initial_and_mount_parse_limits() {
+        let root = AssetUri::new(ENTRY).unwrap();
+        let policy = |max_bytes| reload_policy().with_parse_limits(source_limits(max_bytes));
+        for (initial_limit, mount_limit) in [(128, Some(1024)), (1024, Some(128)), (128, None)] {
+            let mut provider = reload_provider();
+            let blueprint = ready(
+                load_blueprint_with_policy(&mut provider, &root, &policy(initial_limit)).unwrap(),
+            );
+            let mut live = ReloadMount::new(blueprint, mount_limit.map(policy).as_ref());
+            assert_parse_limit_diagnostics(&mut live, &mut provider, |provider| {
+                load_blueprint_with_policy(provider, &root, &policy(128))
+            });
+        }
+    }
 }

@@ -141,6 +141,7 @@ impl MountedBlueprint {
             container_sites,
             themes,
             spans: style_spans,
+            #[cfg(feature = "hot-reload")]
             prior,
             derived,
             notifications,
@@ -156,6 +157,7 @@ impl MountedBlueprint {
                 ApplyPlan::Styles(plan) => {
                     self.publish_styles(tree, store, replacement, themes, style_spans, plan);
                     let stats = self.flush_changes(tree, store, derived);
+                    #[cfg(feature = "hot-reload")]
                     if let Some(prior) = prior {
                         self.publish_reload_impact(
                             prior,
@@ -274,6 +276,7 @@ impl MountedBlueprint {
                 store
                     .mount_changes_mut(self.token)
                     .remove(id, node.host_container);
+                store.untrack_mount_node(self.token, id);
                 store.unsubscribe_node(tree.id(), id);
                 store.events.remove(&(tree.id(), id));
                 if let Some(links) = &mut self.links {
@@ -377,6 +380,7 @@ impl MountedBlueprint {
                     }
                 }
             }
+            #[cfg(feature = "hot-reload")]
             if let Some(prior) = prior {
                 self.publish_reload_impact(prior, &resets.reasons, &resets.changed_routes);
             }

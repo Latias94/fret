@@ -3,8 +3,7 @@ use fret_core::{ClipPath, layout::Length};
 
 use crate::patch::virtual_adapter::{
     ViewportOwner, ViewportTier, VirtualAdapterError, VirtualAdapterSnapshot, VirtualCell,
-    VirtualFieldSource, VirtualItemKey, VirtualRegion, VirtualRow, VirtualWindowItem, WindowBudget,
-    geometry::CellPlacement,
+    VirtualFieldSource, VirtualItemKey, VirtualRegion, VirtualRow, geometry::CellPlacement,
 };
 use crate::schema::{AdapterDescriptor, AdapterTopology};
 use crate::{
@@ -28,15 +27,11 @@ impl Expansion<'_> {
             (tier, None)
         } else {
             let snapshot = adapter_snapshot(self.virtual_adapters, descriptor, node.span)?;
-            let count = if let Some(window) = snapshot.as_window() {
-                let admitted = window
-                    .admit(*budget)
-                    .map_err(|error| invalid(node.span, error.to_string()))?;
-                admitted.rows.len() * admitted.columns.as_ref().map_or(1, Vec::len)
-            } else {
-                legacy_window(snapshot, *budget, node.span)?.len()
-            };
-            program.check_limit(SandboxLimit::ForItems, count, node.span)?;
+            let admitted = self
+                .virtual_admission
+                .admit(&descriptor.id, snapshot, *budget)
+                .map_err(|error| invalid(node.span, error.to_string()))?;
+            program.check_limit(SandboxLimit::ForItems, admitted.item_count(), node.span)?;
             (
                 ViewportTier::Adapter(snapshot.generation()),
                 Some(snapshot.clone()),
@@ -102,7 +97,7 @@ impl Expansion<'_> {
             .get(&node.span)
             .ok_or_else(|| invalid(node.span, "missing compiled virtual loop"))?;
         if let Some(viewport) = plan.viewport
-            && std::iter::successors(Some(scope), |scope| scope.outer)
+            && std::iter::successors(Some(scope), |scope| scope.parent())
                 .filter_map(|scope| scope.virtual_viewport_site)
                 .find(|(span, _)| *span == viewport)
                 .is_some_and(|(_, active)| !active)
@@ -128,6 +123,31 @@ impl Expansion<'_> {
             ),
             ordinal: 0,
         };
+        let window = snapshot.as_window();
+        let admitted = self
+            .virtual_admission
+            .admit(&plan.adapter.id, snapshot, plan.budget)
+            .map_err(|error| invalid(node.span, error.to_string()))?;
+        let geometry = if let Some(window) = window {
+            window
+                .grid_placement(&admitted, plan.budget)
+                .map_err(|error| invalid(node.span, error.to_string()))?
+        } else {
+            None
+        };
+        node.span.ensure(
+            geometry.is_none() || plan.direct_viewport_child,
+            "positioned virtual grid requires a loop directly inside its viewport",
+        )?;
+        let payload = |row, column| {
+            let payload = match window {
+                Some(window) => window
+                    .item(row, column)
+                    .map(|item| (&item.value, item.fields.as_slice())),
+                None => snapshot.row_at(row).map(|value| (value, &[][..])),
+            };
+            payload.ok_or_else(|| invalid(node.span, VirtualAdapterError::MissingItem.to_string()))
+        };
         let mut render =
             |index, key, value: &UiValue, fields: &[VirtualFieldSource], region, placement| {
                 expansion.expand_row(
@@ -141,75 +161,50 @@ impl Expansion<'_> {
                         fields,
                         region,
                         placement,
-                        windowed: snapshot.as_window().is_some(),
+                        windowed: window.is_some(),
                     },
                 )
             };
-        if let Some(window) = snapshot.as_window() {
-            let admitted = window
-                .admit(plan.budget)
-                .map_err(|error| invalid(node.span, error.to_string()))?;
-            let geometry = window
-                .grid_placement(&admitted, plan.budget)
-                .map_err(|error| invalid(node.span, error.to_string()))?;
-            node.span.ensure(
-                geometry.is_none() || plan.direct_viewport_child,
-                "positioned virtual grid requires a loop directly inside its viewport",
-            )?;
-            let payload = |row, col| {
-                window
-                    .item(row, col)
-                    .ok_or_else(|| invalid(node.span, VirtualAdapterError::MissingItem.to_string()))
-            };
-            for (row_slot, (row, row_key)) in admitted.rows.into_iter().enumerate() {
-                if let Some(columns) = &admitted.columns {
-                    for (col_slot, &(column, ref col_key)) in columns.iter().enumerate() {
-                        let VirtualWindowItem { value, fields, .. } = payload(row, Some(column))?;
-                        let region = VirtualRegion::for_axes(
-                            row < plan.budget.frozen_rows,
-                            column < plan.budget.frozen_columns,
-                        );
-                        let cell = VirtualCell {
-                            row_key: row_key.clone(),
-                            col_key: col_key.clone(),
-                            row_index: row as i64,
-                            col_index: column as i64,
-                            region,
-                            value: value.clone(),
-                        };
-                        let key = VirtualItemKey::Cell {
-                            row: row_key.clone(),
-                            column: col_key.clone(),
-                        };
-                        let value = cell_value(cell);
-                        let placement = geometry.as_ref().map(|grid| grid.cell(row_slot, col_slot));
-                        render(row, key, &value, fields, Some(region), placement)?;
-                    }
-                } else {
-                    let VirtualWindowItem { value, fields, .. } = payload(row, None)?;
-                    render(row, VirtualItemKey::Row(row_key), value, fields, None, None)?;
+        for (row_slot, &(row, ref row_key)) in admitted.rows.iter().enumerate() {
+            if let Some(columns) = &admitted.columns {
+                for (col_slot, &(column, ref col_key)) in columns.iter().enumerate() {
+                    let (value, fields) = payload(row, Some(column))?;
+                    let region = VirtualRegion::for_axes(
+                        row < plan.budget.frozen_rows,
+                        column < plan.budget.frozen_columns,
+                    );
+                    let cell = VirtualCell {
+                        row_key: row_key.clone(),
+                        col_key: col_key.clone(),
+                        row_index: row as i64,
+                        col_index: column as i64,
+                        region,
+                        value: value.clone(),
+                    };
+                    let key = VirtualItemKey::Cell {
+                        row: row_key.clone(),
+                        column: col_key.clone(),
+                    };
+                    let value = cell_value(cell);
+                    let placement = geometry.as_ref().map(|grid| grid.cell(row_slot, col_slot));
+                    render(row, key, &value, fields, Some(region), placement)?;
                 }
-            }
-            window
-                .check_revision()
-                .map_err(|error| invalid(node.span, error.to_string()))?;
-        } else {
-            for index in legacy_window(snapshot, plan.budget, node.span)? {
-                let key = snapshot
-                    .key_at(index)
-                    .ok_or_else(|| invalid(node.span, "missing virtual row key"))?;
-                let row = snapshot
-                    .row_at(index)
-                    .ok_or_else(|| invalid(node.span, "missing virtual row snapshot"))?;
+            } else {
+                let (value, fields) = payload(row, None)?;
                 render(
-                    index,
-                    VirtualItemKey::Row(key.clone()),
                     row,
-                    &[],
+                    VirtualItemKey::Row(row_key.clone()),
+                    value,
+                    fields,
                     None,
                     None,
                 )?;
             }
+        }
+        if let Some(window) = window {
+            window
+                .check_revision()
+                .map_err(|error| invalid(node.span, error.to_string()))?;
         }
         Ok(())
     }
@@ -223,17 +218,6 @@ fn adapter_snapshot<'a>(
     adapters
         .and_then(|adapters| adapters.get(&descriptor.id))
         .ok_or_else(|| invalid(span, format!("missing virtual adapter `{}`", descriptor.id)))
-}
-
-fn legacy_window(
-    snapshot: &VirtualAdapterSnapshot,
-    budget: WindowBudget,
-    span: Span,
-) -> Parsed<std::ops::Range<usize>> {
-    if budget.columns.is_some() {
-        return Err(invalid(span, VirtualAdapterError::Dimensions.to_string()));
-    }
-    snapshot.window(budget.rows, budget.overscan, span)
 }
 
 fn cell_value(cell: VirtualCell<UiValue>) -> UiValue {
@@ -380,15 +364,15 @@ impl VirtualExpansion<'_> {
         );
         let adapter = SmolStr::new(&self.plan.adapter.id);
         let mut child = Scope {
-            locals: &locals,
+            locals: FrameRef::Borrowed(&locals),
             rows: chain,
-            row_key: region.is_none().then_some(row_key),
+            row_key: region.is_none().then(|| row_key.clone()),
             row: Some(RowScope {
                 item: self.item,
                 source: None,
                 field: "",
-                key: row_key,
-                value: &current,
+                key: row_key.clone(),
+                value: current.into_owned(),
                 index,
             }),
             link_scope: expansion.new_link_scope(),
@@ -404,10 +388,15 @@ impl VirtualExpansion<'_> {
         let start = out.len();
         expansion.expand(&child, &self.node.children, out, depth)?;
         let rows = &mut out[start..];
-        fn count(nodes: &[Desired]) -> usize {
-            nodes.iter().map(|node| 1 + count(&node.children)).sum()
-        }
-        let count = count(rows);
+        let count = {
+            let mut count = 0;
+            let mut pending = SmallVec::<[_; 8]>::from_iter(rows.iter());
+            while let Some(node) = pending.pop() {
+                count += 1;
+                pending.extend(&node.children);
+            }
+            count
+        };
         let fixed = self.plan.adapter.topology == AdapterTopology::Fixed;
         span.ensure(
             count <= self.plan.topology_limit && (!fixed || count == self.plan.topology_limit),

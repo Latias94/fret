@@ -1,15 +1,20 @@
+#[cfg(feature = "source")]
 use fret_core::layout::Length;
+#[cfg(feature = "source")]
 use fret_syntax::{SyntaxElement, SyntaxKind as Kind, SyntaxNode, TextRange, ast};
 use smol_str::SmolStr;
 
-use super::{
-    AttributeValue, CascadeTier, Compound, IndexKey, Selector, class_bit, pseudo, runtime_attr,
-};
+use super::{AttributeValue, CascadeTier, Compound, IndexKey, Selector, runtime_attr};
 use crate::blueprint::{BlueprintError, SourceSpan};
 use crate::lowering::types::{Members, Type};
-use crate::patch::{CompiledModule, canonical_property};
+use crate::patch::CompiledModule;
 use crate::schema::{PropType, property_kind};
 use crate::value::UiValue;
+#[cfg(feature = "source")]
+use {
+    super::{class_bit, pseudo},
+    crate::patch::canonical_property,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Matcher {
@@ -73,6 +78,7 @@ impl Selector {
     }
 
     /// Lowers a selector node from a CST whose parse diagnostics have been checked.
+    #[cfg(feature = "source")]
     pub fn from_cst(cst: &SyntaxNode, file_id: u32) -> Result<Self, BlueprintError> {
         let lower = Lower {
             origin: SourceSpan {
@@ -89,6 +95,7 @@ impl Selector {
         Some((component, part))
     }
 
+    #[cfg(feature = "source")]
     pub(in crate::patch::style) fn from_fragment(
         text: &str,
         origin: SourceSpan,
@@ -104,6 +111,17 @@ impl Selector {
             .find(|node| node.kind() == Kind::Selector)
             .ok_or_else(|| lower.error(root.range(), "expected a selector"))?;
         lower.selector(&cst)
+    }
+
+    #[cfg(not(feature = "source"))]
+    pub(in crate::patch::style) fn from_fragment(
+        _: &str,
+        origin: SourceSpan,
+    ) -> Result<Self, BlueprintError> {
+        Err(BlueprintError::new(
+            origin,
+            "selector source requires the `source` feature",
+        ))
     }
 
     pub(in crate::patch::style) fn and_checked(&mut self, predicate: Self) {
@@ -270,14 +288,15 @@ fn attribute_label(value: &AttributeValue) -> Option<&str> {
 }
 
 fn selector_domain_error(
-    program: &CompiledModule,
+    #[cfg_attr(not(feature = "source"), allow(unused_variables))] program: &CompiledModule,
     span: SourceSpan,
-    tag: &str,
+    #[cfg_attr(not(feature = "source"), allow(unused_variables))] tag: &str,
     name: &str,
     value: &AttributeValue,
     variants: &[&str],
     quoted: bool,
 ) -> BlueprintError {
+    #[cfg(feature = "source")]
     let span = selector_value_span(program, span, tag, name, value).unwrap_or(span);
     let Some(label) = attribute_label(value).filter(|_| !variants.is_empty()) else {
         return BlueprintError::new(
@@ -297,6 +316,7 @@ fn selector_domain_error(
     BlueprintError::new(span, message)
 }
 
+#[cfg(feature = "source")]
 fn selector_value_span(
     program: &CompiledModule,
     span: SourceSpan,
@@ -391,10 +411,12 @@ fn nearest_variant<'a>(label: &str, variants: &[&'a str]) -> Option<&'a str> {
     matches.next().is_none().then_some(candidate)
 }
 
+#[cfg(feature = "source")]
 struct Lower {
     origin: SourceSpan,
 }
 
+#[cfg(feature = "source")]
 impl Lower {
     fn error(&self, range: TextRange, message: &str) -> BlueprintError {
         BlueprintError::new(
@@ -594,6 +616,7 @@ impl Lower {
     }
 }
 
+#[cfg(feature = "source")]
 fn number(text: &str) -> Option<UiValue> {
     if let Some(integer) = text.strip_suffix("u64") {
         return integer.parse().ok().map(UiValue::U64);

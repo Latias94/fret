@@ -1392,6 +1392,9 @@ fn cascade_edge((value, expr): &mut Resolved, (incoming, binding): &Resolved, cl
 }
 
 pub(crate) fn valid_edge_length(value: &UiValue) -> bool {
+    if fret_core::layout::CalcLengths::has_expression_tag(value) {
+        return fret_core::layout::CalcLengths::is_expression(value);
+    }
     match value.length() {
         Some(Length::MinContent | Length::MaxContent) => false,
         Some(_) => true,
@@ -1479,7 +1482,7 @@ impl CustomTagSpec {
         } in self.props
         {
             if let Some(entry) = authored(name) {
-                let bad_kind = |value| ValueKind::from(&coerce_kind(value, kind)) != kind;
+                let bad_kind = |value| crate::expr::value_kind(&coerce_kind(value, kind)) != kind;
                 if module
                     .expression(entry)
                     .and_then(Expr::constant)

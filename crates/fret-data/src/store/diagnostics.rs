@@ -120,7 +120,7 @@ impl DataStore {
             if self.vector_projection(path).is_some() {
                 Some(ValueKind::F64)
             } else if let InspectedValue::Public(value) = value {
-                (value != &UiValue::Null).then(|| ValueKind::from(value))
+                (value != &UiValue::Null).then(|| crate::expr::value_kind(value))
             } else {
                 None
             }
@@ -192,7 +192,7 @@ impl DataStore {
         if !value_is_finite(&value) {
             return Err(InspectionWriteError::NonFinite);
         }
-        let actual = ValueKind::from(&value);
+        let actual = crate::expr::value_kind(&value);
         let declared = slot.declared_kind();
         let mismatch = if let Some(expected) = declared {
             (!self.accepts(path, actual)).then_some(expected)

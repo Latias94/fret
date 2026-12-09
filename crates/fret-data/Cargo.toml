@@ -17,13 +17,16 @@ exclude = ["/tests/"]
 workspace = true
 
 [features]
+default = ["source", "hot-reload"]
+source = ["dep:fret-syntax"]
+hot-reload = ["source"]
 atlas = ["dep:serde_json"]
 complex-scripts = ["fret-core/complex-scripts"]
 
 [dependencies]
 fret-core = { workspace = true }
 fret-render = { workspace = true }
-fret-syntax = { workspace = true }
+fret-syntax = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { version = "1", optional = true }

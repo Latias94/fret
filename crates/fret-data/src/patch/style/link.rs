@@ -6,7 +6,9 @@ use std::iter::successors;
 use std::sync::Arc;
 
 use fret_core::PseudoState;
+#[cfg(feature = "source")]
 use fret_syntax::ast::{AstNode, Expr as SyntaxExpr};
+#[cfg(feature = "source")]
 use fret_syntax::{SyntaxElement, SyntaxKind as K, SyntaxNode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -25,14 +27,18 @@ use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, PropExpr, SourceSpan,
     SpanCheck, fail, parameter_name, use_argument,
 };
+use crate::expr::{CompiledExpr as Expr, EvalScratch, ExprType, TypedPattern};
+#[cfg(feature = "source")]
 use crate::expr::{
-    CompiledExpr as Expr, EvalScratch, ExprOptions, ExprType, LinkContext, PathAccess, PatternCase,
-    TypedPattern, format_segment, leaf_literal, parse_body, query_path,
+    ExprOptions, LinkContext, PathAccess, PatternCase, format_segment, leaf_literal, parse_body,
+    query_path,
 };
 use crate::lowering::types::{Members, Type, TypeId};
 use crate::motion::Effect;
 use crate::schema::edge_targets;
-use crate::value::{PathInterner, UiValue, ValueKind};
+#[cfg(feature = "source")]
+use crate::value::PathInterner;
+use crate::value::{UiValue, ValueKind};
 use UiValue::{I64, Null};
 
 #[derive(Clone, PartialEq)]
@@ -71,6 +77,7 @@ enum Relation {
 }
 
 impl Relation {
+    #[cfg(feature = "source")]
     fn negate(self) -> Self {
         match self {
             Self::Eq => Self::Ne,
@@ -82,6 +89,7 @@ impl Relation {
         }
     }
 
+    #[cfg(feature = "source")]
     fn reverse(self) -> Self {
         match self {
             Self::Eq | Self::Ne => self,
@@ -569,17 +577,23 @@ impl<'a> CascadeLink<'a> {
             .filter_map(|arm| Some((arm, self.program.type_tables.pattern(arm.span)?)))
             .collect();
         let patterns: Vec<_> = arms.iter().map(|&(_, pattern)| pattern).collect();
-        let domains = match_tests(node).enumerate().map(|(column, test)| {
+        let domains = match_tests(node).zip(0..).map(|(test, _column)| {
             if self.static_classes {
                 return None;
             }
-            self.values(test, &site).or_else(|| {
+            let values = self.values(test, &site);
+            #[cfg(feature = "source")]
+            let values = values.or_else(|| {
+                if self.program.portable_expressions {
+                    return None;
+                }
                 let PropExpr::Expression(text) = &test.value else {
                     return None;
                 };
                 let (expr, _) = parse_body(text, false).ok()?;
-                self.open_match_values(&expr, test.span, &site, &patterns, column)
-            })
+                self.open_match_values(&expr, test.span, &site, &patterns, _column)
+            });
+            values
         });
         for selected in self.match_domains(&patterns, domains) {
             self.work.check(node.span)?;
@@ -668,6 +682,7 @@ impl<'a> CascadeLink<'a> {
             .collect()
     }
 
+    #[cfg(feature = "source")]
     fn open_match_values(
         &self,
         test: &SyntaxNode,
@@ -1085,12 +1100,15 @@ impl<'a> CascadeLink<'a> {
         {
             return Some(vec![Alternative::literal(value)]);
         }
-        let PropExpr::Expression(text) = &entry.value else {
-            return None;
-        };
-        let (body, prefix) =
-            parse_body(text, entry.annotation.as_deref() == Some("@pure-block")).ok()?;
-        self.syntax_values(&body, (entry.span, prefix), scope)
+        #[cfg(feature = "source")]
+        if !self.program.portable_expressions
+            && let PropExpr::Expression(text) = &entry.value
+        {
+            let (body, prefix) =
+                parse_body(text, entry.annotation.as_deref() == Some("@pure-block")).ok()?;
+            return self.syntax_values(&body, (entry.span, prefix), scope);
+        }
+        None
     }
 
     fn finite_class(&self, entry: &Entry, scope: &StyleSite<'_>) -> Result<()> {
@@ -1164,17 +1182,22 @@ impl<'a> CascadeLink<'a> {
         self.type_values(linked.id)
     }
 
-    fn entry_type(&self, entry: &Entry) -> Option<TypeId> {
-        let PropExpr::Expression(text) = &entry.value else {
-            return None;
-        };
-        let (expression, _) =
-            parse_body(text, entry.annotation.as_deref() == Some("@pure-block")).ok()?;
-        self.program
-            .type_tables
-            .expression_type_id(entry.span, &expression)
+    fn entry_type(&self, _entry: &Entry) -> Option<TypeId> {
+        #[cfg(feature = "source")]
+        if !self.program.portable_expressions
+            && let PropExpr::Expression(text) = &_entry.value
+        {
+            let (expression, _) =
+                parse_body(text, _entry.annotation.as_deref() == Some("@pure-block")).ok()?;
+            return self
+                .program
+                .type_tables
+                .expression_type_id(_entry.span, &expression);
+        }
+        None
     }
 
+    #[cfg(feature = "source")]
     fn syntax_values(
         &self,
         expression: &SyntaxNode,
@@ -1363,7 +1386,9 @@ impl<'a> CascadeLink<'a> {
     }
 
     fn bool_values(&self, entry: &Entry, scope: &StyleSite<'_>) -> Domain {
-        if let PropExpr::Expression(text) = &entry.value
+        #[cfg(feature = "source")]
+        if !self.program.portable_expressions
+            && let PropExpr::Expression(text) = &entry.value
             && let Ok((expression, prefix)) = parse_body(text, false)
         {
             return self.condition(&expression, (entry.span, prefix), scope);
@@ -1377,6 +1402,7 @@ impl<'a> CascadeLink<'a> {
         })
     }
 
+    #[cfg(feature = "source")]
     fn condition(
         &self,
         expression: &SyntaxNode,
@@ -1440,6 +1466,7 @@ impl<'a> CascadeLink<'a> {
         conditioned(frame, subject, bool_domain())
     }
 
+    #[cfg(feature = "source")]
     fn comparison(
         &self,
         expression: &SyntaxNode,
@@ -1573,6 +1600,7 @@ impl<'a> CascadeLink<'a> {
         (scope.frame, name.into())
     }
 
+    #[cfg(feature = "source")]
     fn evaluate_finite(
         &self,
         expression: &SyntaxNode,
@@ -1761,12 +1789,14 @@ fn bool_domain() -> Vec<UiValue> {
     vec![UiValue::Bool(false), UiValue::Bool(true)]
 }
 
+#[cfg(feature = "source")]
 fn direct_token(expression: &SyntaxNode, kind: K) -> bool {
     expression
         .children_with_tokens()
         .any(|element| matches!(element, SyntaxElement::Token(token) if token.kind() == kind))
 }
 
+#[cfg(feature = "source")]
 fn compact_expression(expression: &SyntaxNode) -> SmolStr {
     fn append(node: &SyntaxNode, out: &mut String) {
         for child in node.children_with_tokens() {
@@ -1801,6 +1831,7 @@ fn push_distinct<T: PartialEq>(budget: &Budget, values: &mut Vec<T>, value: T) -
     Some(())
 }
 
+#[cfg(feature = "source")]
 fn combine_values(
     budget: &Budget,
     left: &Domain,

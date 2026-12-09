@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
-use super::expand::{Expansion, Scope, projected_content};
+use super::expand::{Expansion, FrameRef, Scope, projected_content};
 use super::{CompiledModule, InstanceId, Property, PropertyValue, is_flow};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed, PropExpr, SourceSpan as Span,
@@ -71,7 +71,7 @@ fn theme_token_name(scope: InstanceId, layer: &str, name: &str) -> SmolStr {
 /// Authored opener paths and guard results for one expansion of a template, row, or slot.
 #[derive(Debug)]
 pub(super) struct ThemeLinks<'a> {
-    root: &'a Scope<'a>,
+    root: FrameRef<'a, Scope<'a>>,
     nodes: &'a [Node],
     skip_named_slots: bool,
     index: OnceCell<OpenerIndex>,
@@ -80,7 +80,11 @@ pub(super) struct ThemeLinks<'a> {
 }
 
 impl<'a> ThemeLinks<'a> {
-    pub(super) fn new(root: &'a Scope<'a>, nodes: &'a [Node], skip_named_slots: bool) -> Self {
+    pub(super) fn new(
+        root: FrameRef<'a, Scope<'a>>,
+        nodes: &'a [Node],
+        skip_named_slots: bool,
+    ) -> Self {
         Self {
             root,
             nodes,
@@ -637,7 +641,7 @@ impl Expansion<'_> {
         anchor: &str,
     ) -> Checked<ThemeScope> {
         let inherited = || scope.theme.clone();
-        let Some(links) = scope.theme_links else {
+        let Some(links) = scope.theme_links.as_deref() else {
             return Ok(inherited());
         };
         if node.authored_id() == Some(anchor) {
@@ -688,7 +692,7 @@ impl Expansion<'_> {
         for step in ancestry.into_iter().rev() {
             let step = &index.steps[step];
             let mut scope = links.root.with_theme(theme);
-            scope.theme_links = Some(links);
+            scope.theme_links = Some(FrameRef::Borrowed(links));
             let preceding: SmallVec<[_; 4]> =
                 std::iter::successors(step.previous_branch, |&step| {
                     index.steps[step].previous_branch

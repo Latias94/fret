@@ -7,6 +7,7 @@ mod computed;
 mod diagnostics;
 mod direct;
 mod format;
+mod gpu;
 mod ingress;
 mod snapshot;
 
@@ -181,6 +182,8 @@ impl FlushStats {
 struct MountRuntime {
     tree: TreeId,
     root: NodeId,
+    // A parent can remove this root while the child handle is absent.
+    tracked_nodes: SparseSecondaryMap<NodeId, bool>,
     gpu: (NodeId, GpuAdmissionBudget),
     input: Option<MountInput>,
     namespace: MountId,
@@ -1045,6 +1048,7 @@ pub struct DataStore {
     choreography_wakes: FxHashMap<(TreeId, MountToken), (NodeId, ScopedWakeLease)>,
     retired_deltas: FxHashMap<MountToken, crate::patch::MountDelta>,
     mounts: FxHashMap<MountToken, MountRuntime>,
+    mount_roots: FxHashMap<(TreeId, NodeId), MountToken>,
     watches: FxHashMap<PathId, FxHashSet<MountToken>>,
     row_watches: FxHashMap<PathId, FxHashSet<MountToken>>,
     dropped_mounts: Arc<DroppedMounts>,
@@ -1055,7 +1059,7 @@ impl Default for DataStore {
         fn default() -> Self = Self {
             id: StoreId(next_id()), value_revision: 0, privacy_generation: 0, evaluation_faults: EvaluationFaultCounts::default(), trees: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
             formatted: String::new(), parked_readers: ParkedReaders::default(), projection_work: SmallVec::new(), ingress: None, attributions: None,
-            journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), watches: FxHashMap::default(),
+            journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), mount_roots: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
             published_begins: FxHashMap::default(), confirmation_decisions: Vec::new(),
@@ -1174,21 +1178,58 @@ impl DataStore {
             .map_or(&[], |batch| &batch.closing_layers)
     }
 
+    pub(crate) fn set_closing_layers(&mut self, layers: impl IntoIterator<Item = NodeId>) {
+        let closing = &mut self
+            .batch
+            .as_mut()
+            .expect("active publication")
+            .closing_layers;
+        closing.clear();
+        closing.extend(layers);
+    }
+
     pub(crate) fn finish_publication(&mut self, tree: &mut UiTree) -> PublishBatchId {
+        self.finish_publication_for([tree])
+    }
+
+    pub(crate) fn finish_publication_for<'tree>(
+        &mut self,
+        trees: impl IntoIterator<Item = &'tree mut UiTree>,
+    ) -> PublishBatchId {
         let unused = mem::take(&mut self.batch.as_mut().expect("active publication").new_mounts);
         for mount in unused {
             self.remove_mount(mount);
         }
-        self.end_publication(tree, true)
+        let batch = self.batch.take().expect("active frame publication");
+        if let Some(ingress) = &mut self.ingress {
+            ingress.finish(true);
+        }
+        for tree in trees {
+            tree.record_diagnostic(FrameDiagnosticRecord::PublicationBatch {
+                batch_id: batch.id.0,
+                committed: true,
+                rejected_mounts: 0,
+            });
+        }
+        batch.id
     }
 
     pub(crate) fn reject_publication(&mut self, tree: &mut UiTree) {
+        self.reject_publication_for([tree]);
+    }
+
+    pub(crate) fn reject_publication_for<'tree>(
+        &mut self,
+        trees: impl IntoIterator<Item = &'tree mut UiTree>,
+    ) {
         let batch = self.discard_publication().expect("staged publication");
-        tree.record_diagnostic(FrameDiagnosticRecord::PublicationBatch {
-            batch_id: batch.0,
-            committed: false,
-            rejected_mounts: 1,
-        });
+        for tree in trees {
+            tree.record_diagnostic(FrameDiagnosticRecord::PublicationBatch {
+                batch_id: batch.0,
+                committed: false,
+                rejected_mounts: 1,
+            });
+        }
     }
 
     fn discard_publication(&mut self) -> Option<PublishBatchId> {
@@ -1296,19 +1337,6 @@ impl DataStore {
             || self.published_begins.iter().any(|(&(owner, _), begins)| {
                 owner == tree.id() && begins.iter().any(|begin| !begin.is_live(tree))
             })
-    }
-
-    fn end_publication(&mut self, tree: &mut UiTree, committed: bool) -> PublishBatchId {
-        let batch = self.batch.take().expect("active frame publication");
-        if let Some(ingress) = &mut self.ingress {
-            ingress.finish(committed);
-        }
-        tree.record_diagnostic(FrameDiagnosticRecord::PublicationBatch {
-            batch_id: batch.id.0,
-            committed,
-            rejected_mounts: usize::from(!committed),
-        });
-        batch.id
     }
 
     pub(crate) fn staged_revision(&self) -> u64 {
@@ -1442,86 +1470,6 @@ impl DataStore {
             path,
             layout,
         )
-    }
-
-    /// Sets the shared GPU ceiling for restricted mounts in this store.
-    /// The host supplies their available capacity after accounting for its other leases.
-    pub fn set_gpu_device_limits(
-        &mut self,
-        limits: GpuAdmissionLimits,
-    ) -> Result<(), ValidationIssue> {
-        self.reap_dropped_mounts();
-        self.gpu_total(None)?.check(limits, SourceSpan::default())?;
-        self.gpu_device_limits = Some(limits);
-        Ok(())
-    }
-
-    /// Sets an additional aggregate ceiling for one presenting surface.
-    pub fn set_gpu_surface_limits(
-        &mut self,
-        tree: &UiTree,
-        surface: NodeId,
-        limits: GpuAdmissionLimits,
-    ) -> Result<(), ValidationIssue> {
-        self.reap_dropped_mounts();
-        let surface = (tree.id(), tree.interaction_root(surface));
-        self.gpu_total(Some(surface))?
-            .check(limits, SourceSpan::default())?;
-        self.gpu_surface_limits.insert(surface, limits);
-        Ok(())
-    }
-
-    fn gpu_total(&self, surface: Option<(TreeId, NodeId)>) -> Checked<GpuAdmissionBudget> {
-        let staged = self.batch.as_ref().map(|batch| &batch.gpu);
-        self.mounts
-            .iter()
-            .filter_map(|(token, mount)| {
-                let (root, budget) = staged
-                    .and_then(|gpu| gpu.get(token))
-                    .copied()
-                    .unwrap_or(mount.gpu);
-                surface
-                    .is_none_or(|key| key == (mount.tree, root))
-                    .then_some(budget)
-            })
-            .try_fold(GpuAdmissionBudget::default(), |total, budget| {
-                total.combine(budget, SourceSpan::default())
-            })
-    }
-
-    pub(crate) fn stage_gpu_reservation(
-        &mut self,
-        token: MountToken,
-        surface: NodeId,
-        candidate: GpuAdmissionBudget,
-    ) {
-        if self.gpu_device_limits.is_some() || !self.gpu_surface_limits.is_empty() {
-            self.batch
-                .as_mut()
-                .expect("staged publication")
-                .gpu
-                .insert(token, (surface, candidate));
-        }
-    }
-
-    pub(crate) fn validate_gpu_reservations(&self) -> Checked<()> {
-        let span = SourceSpan::default();
-        if let Some(limits) = self.gpu_device_limits {
-            self.gpu_total(None)?.check(limits, span)?;
-        }
-        for (&surface, &limits) in &self.gpu_surface_limits {
-            self.gpu_total(Some(surface))?.check(limits, span)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn publish_gpu_reservation(
-        &mut self,
-        token: MountToken,
-        surface: NodeId,
-        budget: GpuAdmissionBudget,
-    ) {
-        self.mounts.get_mut(&token).expect("active mount").gpu = (surface, budget);
     }
 
     pub(crate) fn publish_mount<T>(
@@ -2500,7 +2448,7 @@ impl DataStore {
             self.slot(path)?.local_type.as_ref();
         pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
             value_is_finite(value) && if let Some(codec) = self.extern_codec(path) && *value != Null {
-                codec.decode(value).is_some_and(|decoded| self.accepts_value(path, &decoded))
+                decode_extern(codec, value).is_some_and(|decoded| self.accepts_value(path, &decoded))
             } else { self.accepts_value(path, value) };
         pub(crate) fn path_kind(&self, path: PathId) -> Option<ValueKind> = {
             let index = self.state.interner.index(path)?;
@@ -2518,7 +2466,7 @@ impl DataStore {
             }
             let value = self.get(path).expect("interned extern path");
             let decoded = if let Some(codec) = contract.codec && *value != Null {
-                Some(codec.decode(value).ok_or(StoreError::Extern(path))?)
+                Some(decode_extern(codec, value).ok_or(StoreError::Extern(path))?)
             } else {
                 None
             };
@@ -2552,9 +2500,12 @@ impl DataStore {
                 && slot.local_type.as_ref().map_or_else(|| slot.local_kind.is_none_or(|local| local.accepts(kind)), |ty| ty.accepts_kind(kind)));
         fn extern_codec(&self, path: PathId) -> Option<crate::action_wire::WireCodec> =
             self.slot(path)?.extern_refs.as_ref()?.0.codec;
-        fn accepts_value(&self, path: PathId, value: &UiValue) -> bool = self.slot(path).is_some_and(|slot|
+        fn accepts_value(&self, path: PathId, value: &UiValue) -> bool =
+            (!fret_core::layout::CalcLengths::has_expression_tag(value) || fret_core::layout::CalcLengths::is_expression(value))
+            && !matches!(value, UiValue::Length(fret_core::layout::Length::Calc(_)))
+            && self.slot(path).is_some_and(|slot|
             slot.extern_refs.as_ref().is_none_or(|(contract, _)| contract.accepts_value(value))
-                && slot.local_type.as_ref().map_or_else(|| slot.local_kind.is_none_or(|local| local.accepts(value.into())), |ty| ty.accepts(value)));
+                && slot.local_type.as_ref().map_or_else(|| slot.local_kind.is_none_or(|local| local.accepts(crate::expr::value_kind(value))), |ty| ty.accepts(value)));
         /// Interns a fully qualified path and declares its origin.
         pub fn path_with_origin(&mut self, path: &str, origin: PathOrigin) -> PathId = {
             self.reap_dropped_mounts();
@@ -3052,7 +3003,7 @@ impl DataStore {
     ) {
         let pending = self.action_projections(actions.chain(tree.pending_actions()));
         if let Some(batch) = &mut self.batch {
-            batch.action_projections = pending;
+            batch.action_projections.extend(pending);
         }
     }
 
@@ -3184,7 +3135,7 @@ impl DataStore {
     fn set_source_from(&mut self, path: PathId, value: UiValue, source: Option<(WriteSource, Option<TransactionId>)>) -> bool = {
         let Some(index) = self.state.interner.index(path) else { return false; };
         let value = if let Some(codec) = self.extern_codec(path) && value != Null {
-            let Some(decoded) = codec.decode(&value) else { return false; };
+            let Some(decoded) = decode_extern(codec, &value) else { return false; };
             decoded
         } else { value };
         if !self.accepts_value(path, &value) || path == PathId::LOCALE_REV
@@ -3901,19 +3852,17 @@ impl DataStore {
             })
     }
 
-    pub(crate) fn check_affected_mounts(
+    pub(crate) fn check_affected_mounts<'tree>(
         &self,
-        tree: &UiTree,
+        tree: impl Fn(TreeId) -> Option<&'tree UiTree>,
         includes: impl Fn(MountToken) -> bool,
     ) -> Checked<()> {
         let missing = |owner: MountToken| {
             !includes(owner)
-                && self
-                    .mounts
-                    .get(&owner)
-                    .is_some_and(|mount| mount.tree != tree.id() || tree.kind(mount.root).is_some())
+                && self.mounts.get(&owner).is_some_and(|mount| {
+                    tree(mount.tree).is_none_or(|tree| tree.kind(mount.root).is_some())
+                })
         };
-        let subscriptions = self.trees.get(&tree.id()).map(|tree| &tree.subs);
         let affected = self.staged_paths_since(0).find_map(|path| {
             [&self.watches, &self.row_watches]
                 .into_iter()
@@ -3922,25 +3871,30 @@ impl DataStore {
                 .copied()
                 .find(|&owner| missing(owner))
                 .or_else(|| {
-                    let subs = subscriptions?;
-                    let readers = subs.paths.get(&path)?;
-                    readers
-                        .direct
-                        .iter()
-                        .chain(readers.selectors.values().flatten())
-                        .map(|&(id, _)| &subs.bindings[id])
-                        .find_map(|binding| {
-                            let owner = binding.owner;
-                            (missing(owner)
-                                && !self.mounts[&owner].pooled
-                                && (binding.is_presence
-                                    || binding.prop == "part"
-                                    || self.mounts[&owner]
-                                        .changes
-                                        .presence_default_property(binding.node)
-                                        == Some(binding.prop.as_str())))
-                            .then_some(owner)
-                        })
+                    self.trees.values().find_map(|partition| {
+                        if !partition.removed.is_live() {
+                            return None;
+                        }
+                        let subs = &partition.subs;
+                        let readers = subs.paths.get(&path)?;
+                        readers
+                            .direct
+                            .iter()
+                            .chain(readers.selectors.values().flatten())
+                            .map(|&(id, _)| &subs.bindings[id])
+                            .find_map(|binding| {
+                                let owner = binding.owner;
+                                (missing(owner)
+                                    && !self.mounts[&owner].pooled
+                                    && (binding.is_presence
+                                        || binding.prop == "part"
+                                        || self.mounts[&owner]
+                                            .changes
+                                            .presence_default_property(binding.node)
+                                            == Some(binding.prop.as_str())))
+                                .then_some(owner)
+                            })
+                    })
                 })
         });
         if let Some(owner) = affected {
@@ -4905,6 +4859,7 @@ impl DataStore {
             MountRuntime {
                 tree,
                 root: NodeId::default(),
+                tracked_nodes: SparseSecondaryMap::new(),
                 gpu: Default::default(),
                 input: None,
                 namespace: namespace.clone(),
@@ -4929,7 +4884,50 @@ impl DataStore {
     }
 
     pub(crate) fn set_mount_root(&mut self, token: MountToken, root: NodeId) {
-        self.mounts.get_mut(&token).expect("active mount").root = root;
+        let mount = self.mounts.get_mut(&token).expect("active mount");
+        if mount.root != NodeId::default() {
+            self.mount_roots.remove(&(mount.tree, mount.root));
+        }
+        mount.root = root;
+        self.mount_roots.insert((mount.tree, root), token);
+    }
+
+    pub(crate) fn mount_at_root(&self, tree: TreeId, root: NodeId) -> Option<MountToken> {
+        self.mount_roots.get(&(tree, root)).copied()
+    }
+
+    pub(crate) fn track_mount_node(
+        &mut self,
+        token: MountToken,
+        node: NodeId,
+        host_container: bool,
+    ) {
+        self.mounts
+            .get_mut(&token)
+            .expect("active mount")
+            .tracked_nodes
+            .insert(node, host_container);
+    }
+
+    pub(crate) fn untrack_mount_node(&mut self, token: MountToken, node: NodeId) {
+        self.mounts
+            .get_mut(&token)
+            .expect("active mount")
+            .tracked_nodes
+            .remove(node);
+    }
+
+    pub(crate) fn take_tracked_mount_nodes(
+        &mut self,
+        token: MountToken,
+    ) -> SparseSecondaryMap<NodeId, bool> {
+        mem::take(
+            &mut self
+                .mounts
+                .get_mut(&token)
+                .expect("active mount")
+                .tracked_nodes,
+        )
     }
 
     pub(crate) fn retire_instance_path(&mut self, token: MountToken, path: PathId) {
@@ -4948,6 +4946,7 @@ impl DataStore {
         self.watch(token, FxHashSet::default());
         self.watch_rows(token, FxHashSet::default());
         let mount = self.mounts.remove(&token)?;
+        self.mount_roots.remove(&(mount.tree, mount.root));
         self.choreography.remove(mount.tree, token);
         self.choreography_wakes.remove(&(mount.tree, token));
         self.events.retain(|_, events| events.mount != token);
@@ -5807,9 +5806,19 @@ fn collect_row_fields(
 impl Extern {
     pub(crate) fn accepts_value(&self, value: &UiValue) -> bool {
         self.linked.as_ref().map_or_else(
-            || self.kind == value.into() || self.nullable && *value == Null,
+            || self.kind == crate::expr::value_kind(value) || self.nullable && *value == Null,
             |linked| linked.accepts(value),
         )
+    }
+}
+
+fn decode_extern(codec: crate::action_wire::WireCodec, value: &UiValue) -> Option<UiValue> {
+    if matches!(codec, crate::action_wire::WireCodec::LengthText)
+        && fret_core::layout::CalcLengths::is_expression(value)
+    {
+        Some(value.clone())
+    } else {
+        codec.decode(value)
     }
 }
 

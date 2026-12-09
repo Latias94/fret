@@ -1,13 +1,36 @@
 use super::*;
 
-impl Expansion<'_> {
+struct ProjectionBlock<'a> {
+    scope: ScopeFrame<'a>,
+    nodes: &'a [Node],
+    next: usize,
+    bindings: Option<Rc<Vec<(SmolStr, Expr)>>>,
+    rows: Option<RowCursor<'a>>,
+}
+
+impl<'a> ProjectionBlock<'a> {
+    fn containing(scope: ScopeFrame<'a>, nodes: &'a [Node], key: &str) -> Option<Self> {
+        nodes
+            .iter()
+            .any(|node| projection_in(node, key))
+            .then_some(Self {
+                scope,
+                nodes,
+                next: 0,
+                bindings: None,
+                rows: None,
+            })
+    }
+}
+
+impl<'program> Expansion<'program> {
     pub(super) fn slot_has_output(
         &mut self,
         scope: &Scope<'_>,
         name: &str,
         span: Span,
     ) -> Checked<bool> {
-        let Some(frame) = std::iter::successors(Some(scope), |scope| scope.outer)
+        let Some(frame) = std::iter::successors(Some(scope), |scope| scope.parent())
             .find(|scope| scope.slot_sites.is_some())
         else {
             return Ok(false);
@@ -30,96 +53,140 @@ impl Expansion<'_> {
         Ok(output)
     }
 
-    pub(super) fn measure_projections(
+    fn measure_projections<'a>(
         &mut self,
-        scope: &Scope<'_>,
-        nodes: &[Node],
+        scope: &'a Scope<'a>,
+        nodes: &'a [Node],
         key: &str,
-    ) -> Checked<()> {
-        let contains = |node: &Node| projection_in(node, key);
-        if !nodes.iter().any(contains) {
-            return Ok(());
-        }
-        let mut bindings = Vec::new();
-        let mut index = 0;
-        while let Some(node) = nodes.get(index) {
-            if self.measuring_output == Some(true) {
-                break;
+    ) -> Checked<()>
+    where
+        'program: 'a,
+    {
+        let mut pending = SmallVec::<[_; 4]>::new();
+        pending.extend(ProjectionBlock::containing(
+            FrameRef::Borrowed(scope),
+            nodes,
+            key,
+        ));
+        while let Some(block) = pending.last_mut() {
+            if let Some(cursor) = block.rows.as_mut() {
+                if let Some(row) = self.next_row(cursor)? {
+                    if self.measuring_output != Some(true) {
+                        let children = &cursor.node.children;
+                        pending.extend(ProjectionBlock::containing(
+                            FrameRef::Shared(Rc::new(row)),
+                            children,
+                            key,
+                        ));
+                    }
+                    continue;
+                }
+                block.rows = None;
             }
-            index += 1;
+            let Some(node) = block
+                .nodes
+                .get(block.next)
+                .filter(|_| self.measuring_output != Some(true))
+            else {
+                pending.pop();
+                continue;
+            };
+            block.next += 1;
+            let scope = block.scope.lexical(block.bindings.as_ref(), None);
             if node.tag == "let" {
-                self.bind_let(scope, node, &mut bindings)?;
+                let value = self.bind(&scope, node.require_arg(1)?)?.read_only();
+                let name = node.name()?;
+                if name != "_" {
+                    Rc::make_mut(block.bindings.get_or_insert_with(Rc::default))
+                        .push((name.into(), value));
+                }
                 continue;
             }
-            let lexical = (!bindings.is_empty()).then(|| scope.with_bindings(&bindings));
-            let scope = lexical.as_deref().unwrap_or(scope);
             if node.tag == "if" {
-                let start = index - 1;
-                while nodes
-                    .get(index)
+                let start = block.next - 1;
+                while block
+                    .nodes
+                    .get(block.next)
                     .is_some_and(|arm| matches!(arm.tag.as_str(), "else-if" | "else"))
                 {
-                    index += 1;
+                    block.next += 1;
                 }
-                let arms = &nodes[start..index];
-                if arms.iter().any(contains) {
+                let arms = &block.nodes[start..block.next];
+                if arms.iter().any(|arm| projection_in(arm, key)) {
                     for arm in arms {
-                        if arm.tag == "else" || self.condition(scope, arm.require_arg(0)?)? {
-                            self.measure_projections(scope, &arm.children, key)?;
+                        if arm.tag == "else" || self.condition(&scope, arm.require_arg(0)?)? {
+                            pending.extend(ProjectionBlock::containing(scope, &arm.children, key));
                             break;
                         }
                     }
                 }
                 continue;
             }
-            if !contains(node) {
+            if !projection_in(node, key) {
                 continue;
             }
             if let Some(guard) = node.prop("when")
-                && !self.condition(scope, guard)?
+                && !self.condition(&scope, guard)?
             {
                 continue;
             }
-            match node.tag.as_str() {
+            let child = || Scope {
+                outer: Some(scope.clone()),
+                ..scope.child_frame(scope.group.clone())
+            };
+            let projection = match node.tag.as_str() {
                 "slot" if node.name()? == key => {
                     if node.flag("@slot-anchor") {
                         self.measuring_output = Some(true);
                     } else {
-                        self.expand_body(scope, std::slice::from_ref(node), &mut Vec::new(), 1)?;
+                        self.walk_blocks(
+                            scope,
+                            std::slice::from_ref(node),
+                            &mut Vec::new(),
+                            1,
+                            false,
+                        )?;
                     }
+                    continue;
                 }
-                "match" => self.visit_match(
-                    scope,
-                    scope.boxed_child(scope.group.clone()),
-                    node,
-                    |expansion, branch, arm| {
-                        expansion.measure_projections(branch, &arm.children, key)
-                    },
-                )?,
+                "match" => {
+                    let (child, arm) = self.prepare_match(&scope, Box::new(child()), node)?;
+                    (FrameRef::Shared(Rc::from(child)), arm.children.as_slice())
+                }
                 "for" => {
-                    let child = scope.child(scope.group.clone());
-                    self.visit_rows(&child, node, true, |expansion, row| {
-                        expansion.measure_projections(row, &node.children, key)
-                    })?;
+                    block.rows = self.row_cursor(FrameRef::Shared(Rc::new(child())), node, true)?;
+                    continue;
                 }
                 "use" => {
-                    let child = scope.child(scope.group.clone());
-                    self.expand_use(scope, Box::new(child), node, &mut Vec::new(), 2, Some(key))?;
+                    let child = child();
+                    self.prepare_use(scope, Box::new(child), node, 2)?
                 }
-                _ => self.measure_projections(scope, &node.children, key)?,
-            }
+                _ => (scope, node.children.as_slice()),
+            };
+            pending.extend(ProjectionBlock::containing(projection.0, projection.1, key));
         }
         Ok(())
     }
 }
 
 fn projection_in(node: &Node, name: &str) -> bool {
-    (node.tag == "slot" && node.name().ok() == Some(name))
-        || if node.tag == "use" {
-            node.children
+    let mut pending = SmallVec::<[_; 8]>::new();
+    pending.push(node);
+    while let Some(node) = pending.pop() {
+        if node.tag == "slot" && node.name().ok() == Some(name) {
+            return true;
+        }
+        if node.tag == "use" {
+            if node
+                .children
                 .iter()
                 .any(|child| child.flag("@slot-relay") && child.name().ok() == Some(name))
+            {
+                return true;
+            }
         } else {
-            node.children.iter().any(|child| projection_in(child, name))
+            pending.extend(&node.children);
         }
+    }
+    false
 }

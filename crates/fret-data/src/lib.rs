@@ -9,6 +9,7 @@ mod environment;
 pub mod expr;
 pub mod frame;
 mod handles;
+#[cfg(feature = "hot-reload")]
 pub mod hot_reload;
 pub mod i18n;
 mod lowering;
@@ -24,11 +25,22 @@ pub use action_wire::{ActionWireEnvelope, ActionWireError, ActionWirePayload};
 pub use asset::{ResourceStatus, SymbolKind, TextureResolution, VisibleBinding};
 pub use blueprint::{
     BlueprintEntry, BlueprintError, BlueprintNode, Diagnostic, PropExpr, SourceSnapshot,
-    SourceSpan, SourceStore, UiBlueprint, parse_blueprint, parse_blueprint_document,
-    parse_blueprint_with_file_id,
+    SourceSpan, SourceStore, UiBlueprint,
 };
+#[cfg(feature = "source")]
+pub use blueprint::{parse_blueprint, parse_blueprint_document, parse_blueprint_with_file_id};
+
+// Keep the source limit type used by the sandbox policy available to portable hosts.
+#[cfg(not(feature = "source"))]
+extern crate self as fret_syntax;
+#[cfg(not(feature = "source"))]
+pub use blueprint::ParseLimits;
+#[cfg(not(feature = "source"))]
+pub(crate) use blueprint::value_name as is_value_name;
 pub use environment::{Breakpoints, ColorScheme, SurfaceEnvironment};
 pub use fret_core::{ActionId, ActionInterner, UiAction};
+#[cfg(feature = "source")]
+pub use fret_syntax::ParseLimits;
 pub use handles::{ChannelPath, ChannelScalar, ReadChannelPath, ReadScopedPath};
 pub use patch::{
     ContainerAxisProof, EditorSubmitProvenance, GuardedRowAction, GuardedVirtualDrop, InstanceId,

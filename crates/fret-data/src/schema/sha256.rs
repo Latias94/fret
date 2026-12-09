@@ -1,5 +1,4 @@
-//! FIPS 180-4 SHA-256 for descriptor fingerprints.
-use std::fmt::Write;
+//! FIPS 180-4 SHA-256 for asset and descriptor fingerprints.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -13,6 +12,16 @@ const K: [u32; 64] = [
 ];
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(64);
+    for byte in digest_bytes(bytes) {
+        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        output.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    output
+}
+
+fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hash = [
         0x6a09e667_u32,
         0xbb67ae85,
@@ -23,50 +32,62 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
         0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut padded = bytes.to_vec();
-    padded.push(0x80);
-    padded.resize((padded.len() + 8).div_ceil(64) * 64 - 8, 0);
-    padded.extend_from_slice(&(bytes.len() as u64 * 8).to_be_bytes());
-    for block in padded.as_chunks::<64>().0 {
-        let mut w = [0_u32; 64];
-        for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*chunk);
-        }
-        for i in 16..64 {
-            let a = w[i - 15];
-            let b = w[i - 2];
-            w[i] = w[i - 16]
-                .wrapping_add(a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3))
-                .wrapping_add(w[i - 7])
-                .wrapping_add(b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10));
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = hash;
-        for i in 0..64 {
-            let t1 = h
-                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
-                .wrapping_add((e & f) ^ (!e & g))
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
-                .wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (state, word) in hash.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *state = state.wrapping_add(word);
-        }
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut hash, block);
     }
-    let mut output = String::with_capacity(64);
-    for word in hash {
-        write!(output, "{word:08x}").expect("string formatting");
+
+    let mut last = [0; 64];
+    last[..tail.len()].copy_from_slice(tail);
+    last[tail.len()] = 0x80;
+    if tail.len() >= 56 {
+        compress(&mut hash, &last);
+        last = [0; 64];
     }
-    output
+    last[56..].copy_from_slice(&(bytes.len() as u64).wrapping_mul(8).to_be_bytes());
+    compress(&mut hash, &last);
+
+    let mut digest = [0; 32];
+    for (output, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(hash) {
+        *output = word.to_be_bytes();
+    }
+    digest
+}
+
+fn compress(hash: &mut [u32; 8], block: &[u8; 64]) {
+    let mut words = [0_u32; 64];
+    for (word, chunk) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*chunk);
+    }
+    for i in 16..64 {
+        let x = words[i - 15];
+        let y = words[i - 2];
+        words[i] = words[i - 16]
+            .wrapping_add(x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3))
+            .wrapping_add(words[i - 7])
+            .wrapping_add(y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10));
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *hash;
+    for (constant, word) in K.into_iter().zip(words) {
+        let t1 = h
+            .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
+            .wrapping_add((e & f) ^ (!e & g))
+            .wrapping_add(constant)
+            .wrapping_add(word);
+        let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
+            .wrapping_add((a & b) ^ (a & c) ^ (b & c));
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (state, word) in hash.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *state = state.wrapping_add(word);
+    }
 }
 
 #[cfg(test)]
@@ -86,5 +107,52 @@ mod tests {
             digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn padding_and_block_boundaries() {
+        let input: [u8; 120] = std::array::from_fn(|i| i as u8);
+        for (len, expected) in [
+            (
+                55,
+                "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59",
+            ),
+            (
+                56,
+                "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562",
+            ),
+            (
+                63,
+                "29af2686fd53374a36b0846694cc342177e428d1647515f078784d69cdb9e488",
+            ),
+            (
+                64,
+                "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108",
+            ),
+            (
+                65,
+                "4bfd2c8b6f1eec7a2afeb48b934ee4b2694182027e6d0fc075074f2fabb31781",
+            ),
+            (
+                119,
+                "da18797ed7c3a777f0847f429724a2d8cd5138e6ed2895c3fa1a6d39d18f7ec6",
+            ),
+            (
+                120,
+                "f52b23db1fbb6ded89ef42a23ce0c8922c45f25c50b568a93bf1c075420bbb7c",
+            ),
+        ] {
+            assert_eq!(digest(&input[..len]), expected, "{len} input bytes");
+        }
+    }
+
+    #[test]
+    fn digest_allocates_only_the_hex_output() {
+        let input = [b'a'; 4096];
+        let mut hex = String::new();
+        let allocations = allocation_counter::measure(|| hex = digest(&input));
+        assert_eq!(hex.len(), 64);
+        assert_eq!(allocations.count_total, 1);
+        assert_eq!(allocations.bytes_total, 64);
     }
 }

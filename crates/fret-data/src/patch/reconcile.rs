@@ -172,7 +172,9 @@ data_records! {
     [Default] struct SessionResets {
         nodes: FxHashSet<NodeId>, focus: SmallVec<[(SeatId, NodeId); 1]>, reload: bool,
         style_spans: Option<FxHashMap<Span, Span>>, reversing: SmallVec<[NodeId; 4]>,
+        #[cfg(feature = "hot-reload")]
         reasons: FxHashMap<NodeId, super::ReloadResetReason>,
+        #[cfg(feature = "hot-reload")]
         changed_routes: FxHashSet<NodeId>,
         choreography: Option<super::choreography::Plan>,
     }
@@ -545,6 +547,7 @@ data_records! {
         virtual_rows: FxHashMap<NodeId, VirtualOccupancy>,
         virtual_write_generations: SparseSecondaryMap<NodeId, u64>,
         virtual_dirty: bool,
+        #[cfg(feature = "hot-reload")]
         reload_impact: Option<super::PatchImpactReport>,
         attachment_handles: FxHashMap<super::attachments::Handle, NodeId>,
         attachment_requests: Vec<(NodeId, super::attachments::Attachment)>,
@@ -588,6 +591,7 @@ enum ApplyMode<'seed, 'values> {
     ),
 }
 
+#[cfg(feature = "hot-reload")]
 type ReloadEvidenceMap = FxHashMap<NodeId, (Span, super::ReloadEvidence)>;
 
 struct PreparedApply {
@@ -595,6 +599,7 @@ struct PreparedApply {
     container_sites: Option<FxHashMap<Span, u8>>,
     themes: Option<ThemeStack>,
     spans: Option<FxHashMap<Span, Span>>,
+    #[cfg(feature = "hot-reload")]
     prior: Option<ReloadEvidenceMap>,
     derived: usize,
     notifications: crate::store::MountNotifications,
@@ -750,10 +755,12 @@ impl MountedBlueprint {
     }
 
     /// The last successful source reload's correspondence and session decisions.
+    #[cfg(feature = "hot-reload")]
     pub fn reload_impact(&self) -> Option<&super::PatchImpactReport> {
         self.reload_impact.as_ref()
     }
 
+    #[cfg(feature = "hot-reload")]
     fn publish_reload_impact(
         &mut self,
         previous: FxHashMap<NodeId, (Span, super::ReloadEvidence)>,
@@ -1625,12 +1632,14 @@ impl MountedBlueprint {
 accessors! {
     /// Mounts a template with local values and tokens scoped to `namespace`.
     /// Enable delta tracking via [`MountOptions::track_changes`] on [`CompiledModule::mount`].
+    #[cfg(feature = "source")]
     pub fn mount_blueprint(tree: &mut UiTree, store: &mut DataStore, blueprint: UiBlueprint,
         template: &str, namespace: Option<MountId>) -> Result<MountedBlueprint> =
         mount_blueprint_with_tags(tree, store, blueprint, template, namespace, &[]);
     /// Mounts a template and validates registered third-party tags on mount and source reload.
     /// For delta tracking, compile with `custom_tags` and enable [`MountOptions::track_changes`]
     /// on [`CompiledModule::mount`].
+    #[cfg(feature = "source")]
     pub fn mount_blueprint_with_tags(tree: &mut UiTree, store: &mut DataStore, blueprint: UiBlueprint,
         template: &str, namespace: Option<MountId>, custom_tags: &[CustomTagSpec]) -> Result<MountedBlueprint> = {
         let source = Arc::new(blueprint);
@@ -1638,11 +1647,13 @@ accessors! {
             .map_err(|error| source.attach_error_source(error.into()))
     };
     /// Applies a validated source change in place, preserving surviving node identities.
+    #[cfg(feature = "hot-reload")]
     pub fn patch_blueprint(tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
         blueprint: UiBlueprint) -> Result<()> = store.reload_mount_with(tree, mounted, blueprint, &mut ());
 }
 
 accessors! {
+    #[cfg(feature = "source")]
     pub(crate) fn mount_internal(tree: &mut UiTree, store: &mut DataStore, source: Arc<UiBlueprint>,
         template: &str, mut options: MountOptions, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
         if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, custom_tags, Some(template), None)?; }
@@ -1720,6 +1731,7 @@ accessors! {
             virtual_rows: FxHashMap::default(),
             virtual_write_generations: SparseSecondaryMap::new(),
             virtual_dirty: false,
+            #[cfg(feature = "hot-reload")]
             reload_impact: None,
             attachment_handles: FxHashMap::default(),
             attachment_requests: Vec::new(),
@@ -1734,6 +1746,7 @@ accessors! {
         };
         Ok((mounted, initial))
     };
+    #[cfg(feature = "source")]
     pub(crate) fn patch_draft(tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
         source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, writes: &FxHashSet<SmolStr>) -> Checked<()> = {
         mounted.check_owner(tree, store)?;
@@ -1745,6 +1758,7 @@ accessors! {
     };
 }
 
+#[cfg(feature = "source")]
 impl MountedBlueprint {
     fn compile_patch(
         &self,
@@ -1772,6 +1786,42 @@ impl MountedBlueprint {
             sandbox.validate_module(&program, store, &self.template)?;
         }
         Ok(Arc::new(program))
+    }
+}
+
+#[cfg(not(feature = "source"))]
+pub(super) mod source_disabled {
+    use super::*;
+
+    pub(crate) fn mount_internal(
+        _: &mut UiTree,
+        _: &mut DataStore,
+        _: Arc<UiBlueprint>,
+        _: &str,
+        _: MountOptions,
+        _: &[CustomTagSpec],
+        _: Option<Sandbox>,
+    ) -> Checked<MountedBlueprint> {
+        Err(invalid(
+            Span::default(),
+            "Fret source compilation requires the `source` feature",
+        )
+        .into())
+    }
+
+    pub(crate) fn patch_draft(
+        _: &mut UiTree,
+        _: &mut DataStore,
+        _: &mut MountedBlueprint,
+        _: Arc<UiBlueprint>,
+        _: Option<Sandbox>,
+        _: &FxHashSet<SmolStr>,
+    ) -> Checked<()> {
+        Err(invalid(
+            Span::default(),
+            "Fret source compilation requires the `source` feature",
+        )
+        .into())
     }
 }
 
@@ -1828,6 +1878,7 @@ fn seed_tag_semantics(
     }
 }
 
+#[cfg(feature = "source")]
 impl UiBlueprint {
     /// Compiles against runtime registrations whose exported descriptors match the authoring catalog.
     pub fn compile_with_descriptor_catalog(

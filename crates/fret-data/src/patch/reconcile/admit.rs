@@ -57,6 +57,7 @@ impl MountedBlueprint {
                 .then(|| style_patch(&self.program.source, &next.source))
                 .flatten()
         });
+        #[cfg(feature = "hot-reload")]
         let prior = replacement.is_some().then(|| {
             self.nodes
                 .iter()
@@ -109,6 +110,7 @@ impl MountedBlueprint {
                     replacement.map(|(program, _)| program),
                     themes,
                     style_spans,
+                    #[cfg(feature = "hot-reload")]
                     prior,
                 );
             }
@@ -373,6 +375,7 @@ impl MountedBlueprint {
             container_sites,
             themes: initial_themes.or(themes),
             spans: style_spans,
+            #[cfg(feature = "hot-reload")]
             prior,
             derived,
             notifications,
@@ -401,7 +404,7 @@ impl MountedBlueprint {
         replacement: Option<Arc<CompiledModule>>,
         themes: Option<ThemeStack>,
         spans: Option<FxHashMap<Span, Span>>,
-        prior: Option<ReloadEvidenceMap>,
+        #[cfg(feature = "hot-reload")] prior: Option<ReloadEvidenceMap>,
     ) -> Checked<PreparedApply> {
         let program = replacement.as_ref().unwrap_or(&self.program);
         let next_themes = themes.as_deref().unwrap_or(&self.themes);
@@ -491,6 +494,7 @@ impl MountedBlueprint {
             container_sites: None,
             themes,
             spans,
+            #[cfg(feature = "hot-reload")]
             prior,
             derived,
             notifications,

@@ -26,18 +26,33 @@ mod ops;
 mod path;
 pub(crate) mod wire;
 
+pub(crate) use compiler::valid_calc_length;
+#[cfg(feature = "source")]
+pub(crate) use compiler::valid_track_bound;
 pub use compiler::{
     CasePayload, CatalogSignature, EnumCase, ExprOptions, ExprType, LocalizationProfile,
     MatchDomain, PatternCase, PatternSelection, PatternType, TypedPattern,
 };
+#[cfg(feature = "source")]
 pub(crate) use compiler::{
-    LinkContext, decode_string, encode_grid_tracks, leaf_literal, parse_body, query_path,
-    requires_concrete_intrinsic_args, valid_track_text, validate_expression_fragment,
+    LinkContext, decode_string, leaf_literal, parse_body, query_path,
+    requires_concrete_intrinsic_args, validate_expression_fragment,
 };
 pub use compiler::{PatternBinding, ProductSelection};
-pub(crate) use compiler::{valid_calc_length, valid_track_bound};
+pub(crate) use compiler::{encode_grid_tracks, valid_track_text};
+#[cfg(feature = "source")]
 pub(crate) use ops::index_key_error;
 pub use path::{PathAccess, PathAccessError, VectorChannel, resolve_path_access};
+
+/// Layout calculation programs travel in an aggregate value without exposing
+/// their instruction cells to the authored collection type system.
+pub(crate) fn value_kind(value: &UiValue) -> ValueKind {
+    if fret_core::layout::CalcLengths::has_expression_tag(value) {
+        ValueKind::Length
+    } else {
+        value.into()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelfMetric {
@@ -322,6 +337,27 @@ pub struct ExprError {
 type Parsed<T> = Result<T, ExprError>;
 type Syntax<T> = Result<T, &'static str>;
 
+#[cfg(not(feature = "source"))]
+const SOURCE_REQUIRED: ExprError = ExprError {
+    offset: 0,
+    message: "Fret source compilation requires the `source` feature",
+};
+
+#[cfg(not(feature = "source"))]
+pub(crate) fn validate_expression_fragment(_: &str, _: crate::ParseLimits) -> Parsed<()> {
+    Err(SOURCE_REQUIRED)
+}
+
+#[cfg(not(feature = "source"))]
+impl CompiledExpr {
+    pub(crate) fn compile_expr_with_access(
+        _: &str,
+        _: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
+    ) -> Parsed<Self> {
+        Err(SOURCE_REQUIRED)
+    }
+}
+
 impl CompiledExpr {
     accessors! {
         pub fn literal(value: UiValue) -> Self = Self::stack(smallvec![Literal(value)]);
@@ -361,9 +397,11 @@ impl CompiledExpr {
         };
         /// Compiles a source expression with a whole-path resolver.
         /// Use [`Self::compile_expr_with_access`] to resolve declared vector channels.
+        #[cfg(feature = "source")]
         pub fn compile_expr(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> =
             Self::compile_expr_with_access(source, |path| PathAccess::resolve(path, |_| None).map(|access| access.map_base(&mut resolve)));
         /// Compiles a format string or interpolation fragment using a whole-path resolver.
+        #[cfg(feature = "source")]
         pub fn compile_template(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> =
             Self::compile_template_with_access(source, |path| PathAccess::resolve(path, |_| None).map(|access| access.map_base(&mut resolve)));
         /// Lists each static path once, including the locale revision for translations.
@@ -1598,6 +1636,9 @@ impl EvalScratch {
                     let mut result = Vec::new();
                     for (value, spread) in self.stack.drain(start..).zip(items.iter()) {
                         if *spread {
+                            if value_kind(&value) == ValueKind::Length {
+                                return Err(EvalError::InvalidOperand);
+                            }
                             let values = value.as_list().ok_or(EvalError::InvalidOperand)?;
                             if result.len().saturating_add(values.len())
                                 > compiler::MAX_COLLECTION_ITEMS

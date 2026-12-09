@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use fret_syntax::ParseLimits;
 use rustc_hash::FxHashMap;
@@ -6,56 +6,39 @@ use rustc_hash::FxHashMap;
 use super::{AssetProvider, AssetUri, LoadOutcome, load, visibility::SymbolKind};
 use crate::SandboxPolicy;
 use crate::blueprint::{
-    BlueprintError, BlueprintNode, Diagnostic, SourceSpan, SourceStore, UiBlueprint, invalid,
+    BlueprintError, BlueprintNode, SourceSpan, SourceStore, UiBlueprint, invalid,
 };
 use crate::expr::LocalizationProfile;
 use crate::patch::CustomTagSpec;
 use crate::sandbox::intersect_parse_limits;
 use crate::schema::builtin_tag;
 
-/// Configures strict source loading against an injected asset provider and revision store.
-pub struct AssetLoader<'a> {
-    provider: &'a mut dyn AssetProvider,
-    sources: &'a mut SourceStore,
-    policy: Option<&'a SandboxPolicy>,
-    config: Config<'a>,
-    localization: FxHashMap<AssetUri, Arc<LocalizationProfile>>,
+/// Reusable options for loading a source graph and its subsequent revisions.
+#[derive(Clone, Default)]
+pub struct AssetLoaderConfig {
+    limits: ParseLimits,
+    custom_tags: Arc<[CustomTagSpec]>,
+    localization: Option<Arc<FxHashMap<AssetUri, Arc<LocalizationProfile>>>>,
     strict_catalogs: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct Config<'a> {
-    pub(super) limits: ParseLimits,
-    pub(super) custom_tags: &'a [CustomTagSpec],
-}
-
-impl<'a> AssetLoader<'a> {
-    pub fn new(provider: &'a mut dyn AssetProvider, sources: &'a mut SourceStore) -> Self {
-        Self {
-            provider,
-            sources,
-            policy: None,
-            config: Config::default(),
-            localization: FxHashMap::default(),
-            strict_catalogs: false,
-        }
-    }
-
+impl AssetLoaderConfig {
     /// Sets the source parser limits for each physical document, including imports.
     pub fn with_parse_limits(mut self, limits: ParseLimits) -> Self {
-        self.config.limits = limits;
+        self.limits = limits;
         self
     }
 
     /// Checks visible template names against the supplied registration catalog.
-    pub fn with_custom_tags(mut self, custom_tags: &'a [CustomTagSpec]) -> Self {
-        self.config.custom_tags = custom_tags;
+    pub fn with_custom_tags(mut self, custom_tags: &[CustomTagSpec]) -> Self {
+        self.custom_tags = Arc::from(custom_tags);
         self
     }
 
     /// Applies a localization profile to every projection of the canonical source URI.
     pub fn with_module_localization(mut self, uri: AssetUri, profile: LocalizationProfile) -> Self {
-        self.localization.insert(uri, Arc::new(profile));
+        let profiles = self.localization.get_or_insert_with(Arc::default);
+        Arc::make_mut(profiles).insert(uri, Arc::new(profile));
         self
     }
 
@@ -65,60 +48,195 @@ impl<'a> AssetLoader<'a> {
         self
     }
 
-    /// Authorizes source URIs and intersects the loader's limits with the sandbox parser profile.
-    pub fn with_policy(mut self, policy: &'a SandboxPolicy) -> Self {
-        self.policy = Some(policy);
-        self
-    }
-
-    /// Resolves the import graph from the entry URI in authored order.
-    pub fn load(&mut self, uri: &AssetUri) -> Result<LoadOutcome, BlueprintError> {
-        let mut config = self.config;
-        if let Some(policy) = self.policy {
-            config.limits = intersect_parse_limits(config.limits, policy.parse_limits());
-        }
-        let mut outcome = load(self.provider, uri, self.sources, self.policy, config)?;
-        if let LoadOutcome::Ready(blueprint) = &mut outcome {
-            let strict = self.strict_catalogs.then(|| {
-                Arc::new(LocalizationProfile {
-                    strict: true,
-                    ..LocalizationProfile::default()
-                })
-            });
-            blueprint
-                .localization
-                .extend(blueprint.dependencies.iter().filter_map(|dep| {
-                    let profile = match self.localization.get(&dep.uri) {
-                        Some(profile) if self.strict_catalogs && !profile.strict => {
-                            Arc::new(LocalizationProfile {
-                                strict: true,
-                                ..profile.as_ref().clone()
-                            })
-                        }
-                        Some(profile) => Arc::clone(profile),
-                        None => Arc::clone(strict.as_ref()?),
-                    };
-                    Some((dep.file_id, profile))
-                }));
-        }
-        Ok(outcome)
+    fn apply_localization(&self, blueprint: &mut UiBlueprint) {
+        let strict = self.strict_catalogs.then(|| {
+            Arc::new(LocalizationProfile {
+                strict: true,
+                ..LocalizationProfile::default()
+            })
+        });
+        blueprint
+            .localization
+            .extend(blueprint.dependencies.iter().filter_map(|dep| {
+                let profile = self
+                    .localization
+                    .as_ref()
+                    .and_then(|profiles| profiles.get(&dep.uri));
+                let profile = match profile {
+                    Some(profile) if self.strict_catalogs && !profile.strict => {
+                        Arc::new(LocalizationProfile {
+                            strict: true,
+                            ..profile.as_ref().clone()
+                        })
+                    }
+                    Some(profile) => Arc::clone(profile),
+                    None => Arc::clone(strict.as_ref()?),
+                };
+                Some((dep.file_id, profile))
+            }));
     }
 }
 
-impl std::fmt::Debug for AssetLoader<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for AssetLoaderConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("AssetLoader")
-            .field("parse_limits", &self.config.limits)
-            .field("custom_tag_count", &self.config.custom_tags.len())
-            .field("has_policy", &self.policy.is_some())
-            .field("localization_profile_count", &self.localization.len())
+            .debug_struct("AssetLoaderConfig")
+            .field("parse_limits", &self.limits)
+            .field("custom_tag_count", &self.custom_tags.len())
+            .field(
+                "localization_profile_count",
+                &self
+                    .localization
+                    .as_ref()
+                    .map_or(0, |profiles| profiles.len()),
+            )
             .field("strict_catalogs", &self.strict_catalogs)
             .finish_non_exhaustive()
     }
 }
 
-pub(super) fn validate_scopes(
+/// Configures strict source loading against an injected asset provider and revision store.
+pub struct AssetLoader<'a> {
+    provider: &'a mut dyn AssetProvider,
+    sources: &'a mut SourceStore,
+    provenance: LoadProvenance,
+}
+
+impl<'a> AssetLoader<'a> {
+    pub fn new(provider: &'a mut dyn AssetProvider, sources: &'a mut SourceStore) -> Self {
+        Self {
+            provider,
+            sources,
+            provenance: LoadProvenance::default(),
+        }
+    }
+
+    /// Sets reusable source options for this load and the resulting blueprint's reloads.
+    pub fn with_config(mut self, config: AssetLoaderConfig) -> Self {
+        self.provenance.config = config;
+        self
+    }
+
+    /// Sets the source parser limits for each physical document, including imports.
+    pub fn with_parse_limits(mut self, limits: ParseLimits) -> Self {
+        self.provenance.config = self.provenance.config.with_parse_limits(limits);
+        self
+    }
+
+    /// Checks visible template names against the supplied registration catalog.
+    pub fn with_custom_tags(mut self, custom_tags: &[CustomTagSpec]) -> Self {
+        self.provenance.config = self.provenance.config.with_custom_tags(custom_tags);
+        self
+    }
+
+    /// Applies a localization profile to every projection of the canonical source URI.
+    pub fn with_module_localization(mut self, uri: AssetUri, profile: LocalizationProfile) -> Self {
+        self.provenance.config = self
+            .provenance
+            .config
+            .with_module_localization(uri, profile);
+        self
+    }
+
+    /// Requires pinned catalog verification for every localization call in the loaded graph.
+    pub fn with_strict_catalogs(mut self) -> Self {
+        self.provenance.config = self.provenance.config.with_strict_catalogs();
+        self
+    }
+
+    /// Authorizes source URIs and intersects the loader's limits with the sandbox parser profile.
+    pub fn with_policy(mut self, policy: &SandboxPolicy) -> Self {
+        self.provenance.policy = Some(Arc::new(policy.clone()));
+        self
+    }
+
+    /// Resolves the import graph from the entry URI in authored order.
+    pub fn load(&mut self, uri: &AssetUri) -> Result<LoadOutcome, BlueprintError> {
+        self.provenance.load(self.provider, uri, self.sources, None)
+    }
+}
+
+impl fmt::Debug for AssetLoader<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AssetLoader")
+            .field("provenance", &self.provenance)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct LoadProvenance {
+    pub(crate) config: AssetLoaderConfig,
+    policy: Option<Arc<SandboxPolicy>>,
+}
+
+impl LoadProvenance {
+    pub(crate) fn load(
+        &self,
+        provider: &mut dyn AssetProvider,
+        uri: &AssetUri,
+        sources: &mut SourceStore,
+        mount_policy: Option<&SandboxPolicy>,
+    ) -> Result<LoadOutcome, BlueprintError> {
+        let policies = SourcePolicies {
+            initial: self.policy.as_deref(),
+            mount: mount_policy,
+        };
+        let limits = policies.iter().fold(self.config.limits, |limits, policy| {
+            intersect_parse_limits(limits, policy.parse_limits())
+        });
+        let mut outcome = load(provider, uri, sources, policies, limits)?;
+        if let LoadOutcome::Ready(blueprint) = &mut outcome {
+            validate_scopes(blueprint, &self.config.custom_tags)?;
+            self.config.apply_localization(blueprint);
+            blueprint.load_config = self.clone();
+        }
+        Ok(outcome)
+    }
+}
+
+impl fmt::Debug for LoadProvenance {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoadProvenance")
+            .field("config", &self.config)
+            .field("has_policy", &self.policy.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for LoadProvenance {
+    fn eq(&self, _other: &Self) -> bool {
+        // Authored blueprint equality compares the loaded content and projections.
+        true
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct SourcePolicies<'a> {
+    initial: Option<&'a SandboxPolicy>,
+    mount: Option<&'a SandboxPolicy>,
+}
+
+impl<'a> SourcePolicies<'a> {
+    fn iter(self) -> impl Iterator<Item = &'a SandboxPolicy> {
+        [self.initial, self.mount].into_iter().flatten()
+    }
+
+    pub(super) fn check_asset(
+        self,
+        uri: &AssetUri,
+        span: SourceSpan,
+    ) -> Result<(), BlueprintError> {
+        for policy in self.iter() {
+            policy.check_asset(uri.as_str(), span)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_scopes(
     blueprint: &UiBlueprint,
     custom_tags: &[CustomTagSpec],
 ) -> Result<(), BlueprintError> {
@@ -137,25 +255,6 @@ pub(super) fn validate_scopes(
         }
     }
     Ok(())
-}
-
-pub(super) fn conflict(
-    blueprint: &UiBlueprint,
-    span: SourceSpan,
-    message: String,
-    previous: SourceSpan,
-    previous_message: String,
-) -> BlueprintError {
-    let mut error = blueprint.attach_error_source(invalid(span, message));
-    if let Some(source) = blueprint.source_snapshots.get(previous.file_id as usize) {
-        error.diagnostics.push(Diagnostic::new(
-            Arc::clone(source),
-            previous,
-            previous_message,
-            None,
-        ));
-    }
-    error
 }
 
 fn validate_library_layers(blueprint: &UiBlueprint) -> Result<(), BlueprintError> {

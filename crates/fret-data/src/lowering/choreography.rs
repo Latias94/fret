@@ -1,5 +1,7 @@
 //! CST lowering for template choreography declarations.
 
+#![cfg(feature = "source")]
+
 use fret_syntax::{
     SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken, TextRange,
     ast::{AstNode, Expr},

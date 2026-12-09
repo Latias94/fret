@@ -216,7 +216,7 @@ impl ModuleScope {
                 } else {
                     format!("ambiguous imported {kind} `{name}`")
                 };
-                return Err(super::loader::conflict(
+                return Err(super::conflict(
                     source,
                     span,
                     message,
@@ -603,7 +603,7 @@ impl ModuleScope {
         if let Some(&(other, previous, _)) = self.aliases.get(&name)
             && target != other
         {
-            return Err(super::loader::conflict(
+            return Err(super::conflict(
                 source,
                 span,
                 format!("ambiguous import alias `{name}`"),
