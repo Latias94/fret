@@ -94,6 +94,20 @@ data_records! {
         /// Canonical local and package-qualified assets granted to this mount.
         allowed_assets: Grants, allowed_schemes: FxHashSet<SmolStr>, trusted: bool,
     }
+    /// Explicit trust profile for mounting, loading, or reloading a blueprint in a `UiTree`.
+    ///
+    /// First-party signed `.fretb` or host-owned mounts use [`MountProfile::Trusted`] to avoid
+    /// per-frame ACL, fuel, or GPU-admission prepass overhead while keeping `< 1ns` generational
+    /// checks unconditionally active. Untrusted Mods use [`MountProfile::Sandboxed`], enforcing
+    /// their [`SandboxPolicy`] inside the same `UiTree`.
+    #[non_exhaustive]
+    [Clone, Default] pub enum MountProfile {
+        /// First-party trusted mount with zero per-frame sandbox overhead.
+        #[default]
+        Trusted,
+        /// Untrusted or restricted mount enforced by the supplied [`SandboxPolicy`].
+        Sandboxed(Box<SandboxPolicy>),
+    }
     [Clone, PartialEq, Eq, Serialize, Deserialize] pub enum NodeAddress {
         Template(SmolStr), Key(SmolStr), SourceSpan(#[serde(with = "SourceSpanWire")] Span),
         Anchor { file_id: u32, name: SmolStr },
@@ -471,19 +485,12 @@ impl SandboxPolicy {
     }
 }
 
-impl MountedBlueprint {
-    /// Returns the policy that must authorize source reads when reloading a sandboxed mount.
-    pub fn sandbox_policy(&self) -> Option<&SandboxPolicy> {
-        Some(&self.sandbox()?.policy)
-    }
-}
-
-impl Sandbox {
-    fn tightened(&self, policy: &SandboxPolicy) -> Checked<Self> {
-        if policy.trusted {
-            return Ok(self.clone());
-        }
-        let mut next = self.policy.as_ref().clone();
+impl SandboxPolicy {
+    /// Computes the monotonic intersection of `self` and `policy` (never widening grants,
+    /// raising limits, or weakening proven GPU surface worst-case bounds).
+    pub(crate) fn intersect_policy(&self, policy: &SandboxPolicy) -> SandboxPolicy {
+        let mut next = self.clone();
+        next.trusted = false;
         next.allowed_namespaces
             .retain(|namespace| policy.allowed_namespaces.contains(namespace));
         next.allowed_tags = SandboxTags(next.allowed_tags.0 & policy.allowed_tags.0);
@@ -516,33 +523,135 @@ impl Sandbox {
             (Some(prev), None) => Some(prev),
             (None, _) => None,
         };
+        let SandboxLimits {
+            max_nodes,
+            max_depth,
+            max_for_items,
+            max_bindings,
+            max_computed,
+            max_expr_ops,
+            max_string_bytes,
+            max_patch_ops_per_batch,
+            max_event_ops,
+            max_style_rules,
+            max_rules_per_bucket,
+            max_visual_subscribers,
+            max_keyframes,
+            max_attribute_owners,
+            max_overlays,
+            max_timers,
+            gpu,
+        } = policy.limits;
         let previous = &mut next.limits;
-        let current = policy.limits;
-        previous.gpu = previous.gpu.intersect(current.gpu);
-        previous.max_overlays = previous.max_overlays.min(current.max_overlays);
-        previous.max_timers = previous.max_timers.min(current.max_timers);
-        previous.max_nodes = previous.max_nodes.min(current.max_nodes);
-        previous.max_depth = previous.max_depth.min(current.max_depth);
-        previous.max_for_items = previous.max_for_items.min(current.max_for_items);
-        previous.max_bindings = previous.max_bindings.min(current.max_bindings);
-        previous.max_computed = previous.max_computed.min(current.max_computed);
-        previous.max_expr_ops = previous.max_expr_ops.min(current.max_expr_ops);
-        previous.max_event_ops = previous.max_event_ops.min(current.max_event_ops);
-        previous.max_style_rules = previous.max_style_rules.min(current.max_style_rules);
-        previous.max_rules_per_bucket = previous
-            .max_rules_per_bucket
-            .min(current.max_rules_per_bucket);
-        previous.max_visual_subscribers = previous
-            .max_visual_subscribers
-            .min(current.max_visual_subscribers);
-        previous.max_keyframes = previous.max_keyframes.min(current.max_keyframes);
-        previous.max_attribute_owners = previous
-            .max_attribute_owners
-            .min(current.max_attribute_owners);
-        previous.max_string_bytes = previous.max_string_bytes.min(current.max_string_bytes);
+        previous.max_nodes = previous.max_nodes.min(max_nodes);
+        previous.max_depth = previous.max_depth.min(max_depth);
+        previous.max_for_items = previous.max_for_items.min(max_for_items);
+        previous.max_bindings = previous.max_bindings.min(max_bindings);
+        previous.max_computed = previous.max_computed.min(max_computed);
+        previous.max_expr_ops = previous.max_expr_ops.min(max_expr_ops);
+        previous.max_string_bytes = previous.max_string_bytes.min(max_string_bytes);
         previous.max_patch_ops_per_batch = previous
             .max_patch_ops_per_batch
-            .min(current.max_patch_ops_per_batch);
+            .min(max_patch_ops_per_batch);
+        previous.max_event_ops = previous.max_event_ops.min(max_event_ops);
+        previous.max_style_rules = previous.max_style_rules.min(max_style_rules);
+        previous.max_rules_per_bucket = previous.max_rules_per_bucket.min(max_rules_per_bucket);
+        previous.max_visual_subscribers =
+            previous.max_visual_subscribers.min(max_visual_subscribers);
+        previous.max_keyframes = previous.max_keyframes.min(max_keyframes);
+        previous.max_attribute_owners = previous.max_attribute_owners.min(max_attribute_owners);
+        previous.max_overlays = previous.max_overlays.min(max_overlays);
+        previous.max_timers = previous.max_timers.min(max_timers);
+        previous.gpu = previous.gpu.intersect(gpu);
+        next
+    }
+}
+
+impl MountProfile {
+    /// Creates a trusted first-party mount profile.
+    pub fn trusted() -> Self {
+        Self::Trusted
+    }
+
+    /// Creates a sandboxed mount profile, forcing untrusted enforcement even if `policy`
+    /// had been initialized with [`SandboxPolicy::trusted`].
+    pub fn sandboxed(mut policy: SandboxPolicy) -> Self {
+        policy.trusted = false;
+        Self::Sandboxed(Box::new(policy))
+    }
+
+    /// Reports whether this profile mounts without sandbox restrictions.
+    pub fn is_trusted(&self) -> bool {
+        matches!(self, Self::Trusted)
+    }
+
+    /// Returns the active sandbox policy for restricted mounts, or `None` for trusted mounts.
+    pub fn sandbox_policy(&self) -> Option<&SandboxPolicy> {
+        match self {
+            Self::Trusted => None,
+            Self::Sandboxed(policy) => Some(policy),
+        }
+    }
+
+    /// Converts this profile into the equivalent [`SandboxPolicy`] representation.
+    pub fn to_sandbox_policy(&self) -> SandboxPolicy {
+        match self {
+            Self::Trusted => SandboxPolicy::trusted(),
+            Self::Sandboxed(policy) => {
+                let mut cloned = (**policy).clone();
+                cloned.trusted = false;
+                cloned
+            }
+        }
+    }
+
+    /// Monotonically tightens `self` with `next`.
+    ///
+    /// A [`MountProfile::Sandboxed`] profile never weakens back to [`MountProfile::Trusted`],
+    /// and two sandboxed profiles combine via strict monotonic policy intersection.
+    pub fn tightened(&self, next: &Self) -> Self {
+        match (self, next) {
+            (Self::Trusted, Self::Trusted) => Self::Trusted,
+            (Self::Trusted, Self::Sandboxed(curr)) => Self::sandboxed((**curr).clone()),
+            (Self::Sandboxed(prev), Self::Trusted) => Self::sandboxed((**prev).clone()),
+            (Self::Sandboxed(prev), Self::Sandboxed(curr)) => {
+                Self::Sandboxed(Box::new(prev.intersect_policy(curr)))
+            }
+        }
+    }
+}
+
+impl From<SandboxPolicy> for MountProfile {
+    fn from(policy: SandboxPolicy) -> Self {
+        if policy.trusted {
+            Self::Trusted
+        } else {
+            Self::Sandboxed(Box::new(policy))
+        }
+    }
+}
+
+impl MountedBlueprint {
+    /// Returns the policy that must authorize source reads when reloading a sandboxed mount.
+    pub fn sandbox_policy(&self) -> Option<&SandboxPolicy> {
+        Some(&self.sandbox()?.policy)
+    }
+
+    /// Returns the active trust profile for this mount.
+    pub fn mount_profile(&self) -> MountProfile {
+        match self.sandbox() {
+            None => MountProfile::Trusted,
+            Some(sandbox) => MountProfile::sandboxed(sandbox.policy.as_ref().clone()),
+        }
+    }
+}
+
+impl Sandbox {
+    fn tightened(&self, policy: &SandboxPolicy) -> Checked<Self> {
+        if policy.trusted {
+            return Ok(self.clone());
+        }
+        let next = self.policy.intersect_policy(policy);
         Self::new(&next, Some(&self.namespace))?.ok_or_else(|| {
             issue(
                 ValidationKind::Namespace,
@@ -977,6 +1086,19 @@ impl BlueprintDraft {
             Sandbox::new(policy, options.namespace.as_ref()).and_then(|sandbox| {
                 mount_internal(tree, store, self.source.clone(), template, options, custom_tags, sandbox)
             }).map_err(|issue| vec![issue]);
+        /// Validates and mounts this draft under an explicit [`MountProfile`].
+        pub fn mount_with_profile(&self, tree: &mut UiTree, store: &mut DataStore, template: &str, options: MountOptions,
+            profile: &MountProfile, custom_tags: &[CustomTagSpec]) -> Result<MountedBlueprint, Vec<ValidationIssue>> = {
+            let policy = profile.to_sandbox_policy();
+            self.mount_with_tags(tree, store, template, options, &policy, custom_tags)
+        };
+        /// Applies a transactional patch batch under an explicit [`MountProfile`].
+        /// A sandboxed mount never weakens back to [`MountProfile::Trusted`].
+        pub fn apply_with_profile(&mut self, tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
+            profile: &MountProfile, ops: impl IntoIterator<Item = PatchOp>) -> Result<(), Vec<ValidationIssue>> = {
+            let policy = profile.to_sandbox_policy();
+            self.apply(tree, store, mounted, &policy, ops)
+        };
         pub fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
             policy: &SandboxPolicy, ops: impl IntoIterator<Item = PatchOp>) -> Result<(), Vec<ValidationIssue>> = {
             let stage = || -> Checked<()> {

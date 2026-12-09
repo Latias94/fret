@@ -24,7 +24,8 @@ use smol_str::SmolStr;
 
 use super::{CompiledModule, CustomTagSpec, Entry, ExprMode};
 use crate::{
-    BlueprintNode, MountId, SandboxPolicy, SourceSpan, UiBlueprint, UiValue, ValueKind,
+    BlueprintNode, MountId, MountProfile, SandboxPolicy, SourceSpan, UiBlueprint, UiValue,
+    ValueKind,
     blueprint::{PropExpr, source_span},
     environment::system_type,
     expr::{
@@ -92,6 +93,17 @@ impl<'a> FretbHost<'a> {
             tags,
             digest: validated_manifest_digest(manifest, tags)?,
         })
+    }
+
+    /// Checks the archive, its proofs, and the explicit trust profile for this admission.
+    pub fn load_fretb_with_profile(
+        &self,
+        bytes: &[u8],
+        profile: &MountProfile,
+        namespace: Option<&MountId>,
+    ) -> Result<Arc<CompiledModule>, FretbError> {
+        let policy = profile.to_sandbox_policy();
+        self.load_fretb(bytes, &policy, namespace)
     }
 
     /// Checks the archive, its proofs, and the policy and namespace for this admission.

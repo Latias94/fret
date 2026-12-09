@@ -50,8 +50,8 @@ pub use patch::{
 pub use reflect::{FieldKind, FieldMeta, FieldRejection, UiReflect, UiSchema};
 pub use sandbox::{
     ActionPermission, BlueprintDraft, GpuAdmissionLimits, GpuAdmissionResource, GpuSurfaceBounds,
-    NodeAddress, PatchOp, SandboxLimit, SandboxLimits, SandboxPolicy, SandboxTags, ValidationIssue,
-    ValidationKind,
+    MountProfile, NodeAddress, PatchOp, SandboxLimit, SandboxLimits, SandboxPolicy, SandboxTags,
+    ValidationIssue, ValidationKind,
 };
 pub use schema::sha256::digest_bytes as sha256_digest;
 pub use store::{DataSnapshot, DataStore};
