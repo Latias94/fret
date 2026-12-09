@@ -1,0 +1,22 @@
+@fret(1)
+
+extern readonly selected: RowKey? = "assets.selected"
+action select_asset(id: RowKey) = "assets.select"
+
+export template AssetList {
+    listbox @virtual(adapter: "listbox.options") {
+        aria-label: "Assets"
+        height: 256px
+        value: selected
+        col @part(content) {
+            for item @virtual(adapter: "listbox.options", capacity: 32, overscan: 4) {
+                text(item.label) @part(option) {
+                    item-key: item.id
+                    disabled: item.disabled == true
+                    height: 24px
+                    on click => emit select_asset(id: item.id)
+                }
+            }
+        }
+    }
+}

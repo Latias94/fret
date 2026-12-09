@@ -1,0 +1,19 @@
+@fret(1)
+
+extern readonly ability_name: String = "hud.ability_name"
+action hold_ability() = "hud.hold_ability"
+
+export template LocalizedAbilityHint {
+    hold_button @input-seat(hud) {
+        hold-duration: 650ms
+        on press => emit hold_ability()
+        box @part(trigger) {
+            aria-label: "Charge ability"
+            rich_text(t(
+                "ability-hold",
+                args: { ability: ability_name },
+                inline: { key: input_prompt(hold_ability, seat: hud, alt: "Charge control") },
+            ))
+        }
+    }
+}

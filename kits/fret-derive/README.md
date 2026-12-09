@@ -1,7 +1,63 @@
 # fret-derive
 
-Derive `fret_data::UiReflect` for host structs, tuple structs, and unit enums.
 Add both `fret-derive` and `fret-data` to the consuming crate.
+
+## Typed view models
+
+Derive `UiViewModel` on a concrete named struct to publish host-owned externs for a
+HUD or fixed panel. The generated snapshot stores typed keys and the last synchronized
+Rust field values.
+
+```rust
+use std::sync::Arc;
+
+use fret_data::{DataStore, parse_blueprint};
+use fret_derive::UiViewModel;
+
+#[derive(UiViewModel)]
+#[view_model(prefix = "hud.player")]
+struct Hud {
+    hp: i64,
+    #[view_model(rename = "player_id")]
+    id: u64,
+    caption: Option<Arc<str>>,
+}
+
+let hud = Hud { hp: 100, id: u64::MAX, caption: None };
+let mut store = DataStore::new();
+let mut previous = HudSnapshot::default();
+assert_eq!(hud.sync_to_store(&mut store, &mut previous), Ok(2));
+assert_eq!(hud.sync_to_store(&mut store, &mut previous), Ok(0));
+
+let source = format!("@fret(1)\n{}", Hud::extern_declarations());
+let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
+assert_eq!(Hud::verify_extern_schema(&module), Ok(()));
+```
+
+Each field uses its `UiValueCodec`. `rename` sets the Fret declaration name and
+the last segment of its host path. `skip` omits host-only fields. Model options
+`data_crate = ::your_alias` and `snapshot = YourSnapshot` override the dependency
+path and generated snapshot name.
+
+Keep one snapshot per view model and store. A fresh snapshot synchronizes all
+fields, including absent optional values. Later calls skip fields whose Rust values
+compare equal. Sync returns the count of changed store values or the path of the
+first rejected field. Successful fields earlier in that call stay synchronized,
+and a later call retries the rejected field. Passing a different store starts a
+fresh snapshot automatically. Extern paths are shared by mounts in the same store.
+Give each host path a single writer and reset the snapshot after intentionally
+replacing any of its values from another source.
+
+`extern_schema_manifest()` returns a static slice of `(name, host path, Fret type)`
+tuples. Place the `extern readonly` declarations from `extern_declarations()` after a
+module's `@fret(1)` header so `fret check` and the LSP can use the generated types.
+Call `verify_extern_schema()` on the compiled module before mounting or replacing
+it to check host paths, linked types, and public read-only access. It allows extra
+externs and reports the first missing or incompatible path.
+
+## Inspector reflection
+
+Derive `fret_data::UiReflect` for host structs, tuple structs, and unit enums.
 
 ```rust
 use fret_data::{UiReflect, UiValue};

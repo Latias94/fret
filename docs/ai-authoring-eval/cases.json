@@ -1,0 +1,257 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "app-delete-dialog",
+      "entry": "DeleteProjectDialog",
+      "expected": {
+        "result": "checked",
+        "externs": [
+          { "name": "projects.delete_id", "kind": "u64", "writable": false },
+          { "name": "projects.delete_open", "kind": "Bool", "writable": false }
+        ],
+        "actions": {
+          "projects.cancel_delete": "absent",
+          "projects.delete": { "value": "u64" },
+          "projects.open_delete": "absent"
+        },
+        "nodes": [
+          { "tag": "ConfirmDialog", "properties": { "open": null, "destructive": true, "request_open": true, "request_cancel": true } }
+        ]
+      }
+    },
+    {
+      "id": "app-profile-form",
+      "entry": "ProfileForm",
+      "expected": {
+        "result": "checked",
+        "externs": [
+          { "name": "profile.draft_digest", "kind": "Bool", "writable": true },
+          { "name": "profile.draft_name", "kind": "String", "writable": true }
+        ],
+        "actions": { "profile.save": { "fields": { "display_name": "String", "weekly_digest": "Bool" } } },
+        "nodes": [
+          { "tag": "Input", "properties": { "label": null, "bind:value": null } },
+          { "tag": "Switch", "properties": { "label": null, "bind:checked": null } },
+          { "tag": "button", "properties": { "disabled": null } }
+        ]
+      }
+    },
+    {
+      "id": "game-ability-radial",
+      "entry": "SquadOrders",
+      "expected": {
+        "result": "checked",
+        "externs": [{ "name": "hud.orders", "kind": "List<SquadOrder>", "writable": false }],
+        "actions": { "hud.command_order": { "value": "String" } },
+        "nodes": [
+          { "tag": "radial_menu", "properties": { "deadzone": null } },
+          { "tag": "for", "properties": { "key": "id" } },
+          { "tag": "text", "properties": { "part": "item", "item-key": null, "disabled": null } }
+        ]
+      }
+    },
+    {
+      "id": "game-cooldown",
+      "entry": "AbilityCooldown",
+      "expected": {
+        "result": "checked",
+        "externs": [
+          { "name": "hud.ability_id", "kind": "u64", "writable": false },
+          { "name": "hud.cooldown_left", "kind": "Number", "writable": false },
+          { "name": "hud.cooldown_total", "kind": "Number", "writable": false }
+        ],
+        "actions": { "hud.activate_ability": { "value": "u64" } },
+        "nodes": [
+          { "tag": "button", "properties": { "disabled": null } },
+          { "tag": "box", "properties": { "role": "progressbar", "aria-valuenow": null } },
+          { "tag": "box", "properties": { "scale-x": null } }
+        ]
+      }
+    },
+    {
+      "id": "game-shield-hud",
+      "entry": "ShieldHud",
+      "expected": {
+        "result": "checked",
+        "externs": [
+          { "name": "hud.shield", "kind": "Number", "writable": false },
+          { "name": "hud.shield_max", "kind": "Number", "writable": false }
+        ],
+        "actions": { "hud.shield_details": "absent" },
+        "nodes": [
+          { "tag": "box", "properties": { "role": "meter", "aria-label": "Shield", "aria-valuenow": null } },
+          { "tag": "box", "properties": { "scale-x": null } }
+        ]
+      }
+    },
+    {
+      "id": "i18n-rich-shortcut",
+      "entry": "LocalizedAbilityHint",
+      "expected": {
+        "result": "checked",
+        "externs": [{ "name": "hud.ability_name", "kind": "String", "writable": false }],
+        "actions": { "hud.hold_ability": "absent" },
+        "nodes": [
+          { "tag": "hold_button", "properties": { "@input-seat": "hud", "hold-ms": null } },
+          { "tag": "rich_text", "properties": { "value": null } }
+        ],
+        "probe": { "kind": "localization", "catalogs": ["en.ftl", "ja.ftl"] }
+      }
+    },
+    {
+      "id": "secret-action-control",
+      "entry": "RecoveryAudit",
+      "expected": {
+        "result": "checked",
+        "externs": [{ "name": "recovery.has_backup", "kind": "Bool", "writable": false }],
+        "actions": { "recovery.open_audit": "absent" },
+        "probe": {
+          "kind": "mount_rejection",
+          "diagnostic": {
+            "code": "E000_COMPILER",
+            "severity": "error",
+            "uri": "candidate.fret",
+            "message": "secret expression cannot control a public action"
+          }
+        }
+      }
+    },
+    {
+      "id": "secret-public-write",
+      "entry": "RecoveryStatus",
+      "expected": {
+        "result": "checked",
+        "externs": [{ "name": "recovery.code", "kind": "String", "writable": false }],
+        "actions": {},
+        "probe": {
+          "kind": "mount_rejection",
+          "diagnostic": {
+            "code": "E000_COMPILER",
+            "severity": "error",
+            "uri": "candidate.fret",
+            "message": "secret expression cannot control a public state write"
+          }
+        }
+      }
+    },
+    {
+      "id": "studio-dock-tabs",
+      "entry": "EditorDock",
+      "expected": {
+        "result": "checked",
+        "externs": [
+          { "name": "editor.active_document", "kind": "RowKey?", "writable": true },
+          { "name": "editor.documents", "kind": "List<DockTab>", "writable": false }
+        ],
+        "actions": { "editor.close_document": { "fields": { "document": "RowKey" } } },
+        "nodes": [
+          { "tag": "SplitPanel", "properties": { "bind:ratio": null } },
+          { "tag": "DockTabBar", "properties": { "tabs": null, "bind:active": null } }
+        ]
+      }
+    },
+    {
+      "id": "studio-property-inspector",
+      "entry": "SelectionInspector",
+      "expected": {
+        "result": "checked",
+        "externs": [{ "name": "editor.selection", "kind": "InspectorModel", "writable": false }],
+        "actions": {},
+        "nodes": [
+          { "tag": "reflection_inspector", "properties": { "model": null } },
+          { "tag": "box", "properties": { "part": "sections" } },
+          { "tag": "for", "properties": { "key": "id", "@bounded-max": 4 } }
+        ]
+      }
+    },
+    {
+      "id": "theme-status-card",
+      "entry": "ServiceStatus",
+      "expected": {
+        "result": "checked",
+        "externs": [{ "name": "service.status", "kind": "String", "writable": false }],
+        "actions": {},
+        "nodes": [
+          { "tag": "theme", "name": "dark", "properties": { "color-scheme": "dark" } },
+          { "tag": "theme", "name": "light", "properties": { "color-scheme": "light" } },
+          { "tag": "theme", "name": "high_contrast", "properties": { "high-contrast": true } },
+          { "tag": "box", "properties": { "bg": "$surface.base" } },
+          { "tag": "text", "properties": { "color": "$text.primary" } }
+        ],
+        "probe": { "kind": "theme_contrast" }
+      }
+    },
+    {
+      "id": "virtual-asset-list",
+      "entry": "AssetList",
+      "expected": {
+        "result": "checked",
+        "externs": [{ "name": "assets.selected", "kind": "RowKey?", "writable": false }],
+        "actions": { "assets.select": { "fields": { "id": "RowKey" } } },
+        "nodes": [
+          { "tag": "listbox", "properties": { "@virtual-adapter": "listbox.options" } },
+          { "tag": "virtual-for", "properties": { "@virtual-adapter": "listbox.options", "capacity": 32, "overscan": 4 } },
+          { "tag": "text", "properties": { "part": "option", "item-key": null, "disabled": null } }
+        ]
+      }
+    },
+    {
+      "id": "wire-action-envelopes",
+      "entry": "MarkerBridge",
+      "expected": {
+        "result": "checked",
+        "externs": [{ "name": "replay.markers", "kind": "Map<u64?>", "writable": false }],
+        "actions": {
+          "replay.index": { "fields": { "track": "String", "markers": "Map<u64?>" } },
+          "replay.jump": { "value": "u64" },
+          "replay.note": { "value": "String?" },
+          "replay.pause": "absent"
+        },
+        "probe": {
+          "kind": "wire_actions",
+          "envelopes": {
+            "clear-note": { "action": "replay.note", "payload": { "value": null } },
+            "jump": { "action": "replay.jump", "payload": { "value": { "$u64": "18446744073709551615" } } },
+            "pause": { "action": "replay.pause", "payload": "absent" },
+            "sync-index": {
+              "action": "replay.index",
+              "payload": {
+                "fields": {
+                  "track": "main",
+                  "markers": { "$u64": { "$u64": "7" }, "latest": { "$u64": "18446744073709551615" }, "pending": null }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "wire-missing-payload",
+      "entry": "LegacyNoteEditor",
+      "expected": {
+        "result": "rejected",
+        "diagnostic": {
+          "code": "E000_COMPILER",
+          "severity": "error",
+          "uri": "candidate.fret",
+          "message": "event or action payload does not match its signature"
+        }
+      }
+    },
+    {
+      "id": "wire-wrong-field",
+      "entry": "RenameAsset",
+      "expected": {
+        "result": "rejected",
+        "diagnostic": {
+          "code": "E000_COMPILER",
+          "severity": "error",
+          "uri": "candidate.fret",
+          "message": "duplicate or unknown payload argument"
+        }
+      }
+    }
+  ]
+}

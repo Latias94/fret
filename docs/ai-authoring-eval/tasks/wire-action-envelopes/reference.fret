@@ -1,0 +1,29 @@
+@fret(1)
+
+extern readonly markers: Map<u64?> = "replay.markers"
+action pause() = "replay.pause"
+action note(String?) = "replay.note"
+action jump(u64) = "replay.jump"
+action sync_index(track: String, markers: Map<u64?>) = "replay.index"
+
+export template MarkerBridge {
+    row {
+        gap: 8px
+        button("Pause") {
+            key: "pause"
+            on click => emit pause()
+        }
+        button("Clear note") {
+            key: "clear-note"
+            on click => emit note(null)
+        }
+        button("Jump to last tick") {
+            key: "jump"
+            on click => emit jump(18_446_744_073_709_551_615u64)
+        }
+        button("Sync marker index") {
+            key: "sync-index"
+            on click => emit sync_index(track: "main", markers: markers)
+        }
+    }
+}

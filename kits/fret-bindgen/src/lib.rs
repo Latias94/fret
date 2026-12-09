@@ -6,6 +6,7 @@ mod manifest;
 mod paths;
 mod push_constants;
 mod render;
+mod rust_type;
 mod symbol_index;
 mod types;
 
@@ -14,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -33,9 +34,24 @@ pub use manifest::{
 };
 pub use symbol_index::{SymbolAnchor, write_symbol_index};
 
+/// The 64-bit fingerprint of the module's linked host wire contracts.
+pub type SchemaHash = u64;
+
+/// Output language for one generation run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TargetLanguage {
+    #[default]
+    Rust,
+    C99,
+    Cpp20,
+    CSharp,
+}
+
 /// Configures which handles are emitted and their Rust names and types.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// Rust bindings by default. The native targets emit fixed-layout read-only externs.
+    pub target: TargetLanguage,
     /// Canonical template name to generate for. `None` describes the whole document.
     pub entry: Option<String>,
     /// Wraps the output in a public Rust module with this snake-case identifier.
@@ -63,7 +79,7 @@ pub enum RustEdition {
     E2024,
 }
 
-/// Rust source and the deduplicated source documents that produced it.
+/// Generated source and the deduplicated source documents that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generated {
     pub code: String,
@@ -79,6 +95,47 @@ impl Generated {
     pub fn write_if_changed(&self, path: impl AsRef<Path>) -> io::Result<bool> {
         write_output(path.as_ref(), self.code.as_bytes())
     }
+
+    /// Checks a checked-in file. Accepts LF and CRLF checkouts.
+    pub fn assert_bindings_in_sync(&self, path: impl AsRef<Path>) -> Result<(), SyncError> {
+        let path = path.as_ref();
+        match fs::read_to_string(path) {
+            Ok(code) if code == self.code || code.replace("\r\n", "\n") == self.code => Ok(()),
+            Ok(_) => Err(SyncError::Drift(path.to_owned())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(SyncError::Drift(path.to_owned()))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error(transparent)]
+    Generate(#[from] Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("generated bindings differ from {0:?}; regenerate with sync_bindings_file")]
+    Drift(PathBuf),
+}
+
+/// Generates and atomically updates a checked-in bindings file, preserving identical bytes.
+pub fn sync_bindings_file(
+    blueprint: &UiBlueprint,
+    options: &Options,
+    path: impl AsRef<Path>,
+) -> Result<bool, SyncError> {
+    Ok(generate(blueprint, options)?.write_if_changed(path)?)
+}
+
+/// Verifies a checked-in bindings file without changing it.
+pub fn assert_bindings_in_sync(
+    blueprint: &UiBlueprint,
+    options: &Options,
+    path: impl AsRef<Path>,
+) -> Result<(), SyncError> {
+    generate(blueprint, options)?.assert_bindings_in_sync(path)
 }
 
 fn write_output(path: &Path, content: &[u8]) -> io::Result<bool> {
@@ -152,12 +209,8 @@ pub enum Error {
         first: SourceSpan,
         second: SourceSpan,
     },
-    #[error("invalid Rust type {ty:?} for path {path:?}: {source}")]
-    InvalidType {
-        path: String,
-        ty: String,
-        source: syn::Error,
-    },
+    #[error("invalid Rust type {ty:?} for path {path:?}")]
+    InvalidType { path: String, ty: String },
     #[error("vector component {path:?} requires f32 or f64, got {ty:?}")]
     InvalidChannelType { path: String, ty: String },
     #[error("invalid snake-case identifier {identifier:?} for {kind} {name:?}")]
@@ -218,12 +271,23 @@ fn generate_with(
     }
     let compiled = compile(blueprint.clone()).map_err(|error| compile_error(blueprint, error))?;
     let mut prepared = prepare(&compiled, options)?;
-    let (code, symbols) = render::code(
-        options.module.as_deref(),
-        compiled.documents(),
-        &mut prepared,
-    );
-    prepared.manifest.symbols = symbols;
+    let code = match options.target {
+        TargetLanguage::Rust => {
+            let (code, symbols) = render::code(
+                options.module.as_deref(),
+                compiled.documents(),
+                &mut prepared,
+            );
+            prepared.manifest.symbols = symbols;
+            code
+        }
+        target => push_constants::render_native(
+            &prepared.paths.paths,
+            options.module.as_deref(),
+            prepared.manifest.schema_hash,
+            target,
+        )?,
+    };
     Ok(Generated {
         code,
         dependencies: prepared
@@ -356,6 +420,7 @@ fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Err
         options.edition,
     )?;
     let mut manifest = BindingManifest::new(blueprint, &paths, &actions, &slots, &assets);
+    manifest.schema_hash = compiled.host_schema_hash();
     manifest.engine_schema_digest = engine_digest;
     codecs.manifest_types(&mut manifest)?;
     let mut catalog = vec![
@@ -785,13 +850,12 @@ fn default_identifier(name: &str, edition: RustEdition) -> String {
 }
 
 fn is_identifier(ident: &str, edition: RustEdition) -> bool {
-    !(ident == "gen" && edition >= RustEdition::E2024)
+    !rust_type::is_keyword(ident, edition)
+        && !ident.starts_with(|ch: char| ch.is_ascii_digit())
         && ident.bytes().any(|byte| byte.is_ascii_alphanumeric())
         && ident
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-        && (syn::parse_str::<syn::Ident>(ident).is_ok()
-            || edition == RustEdition::E2015 && matches!(ident, "async" | "await" | "dyn"))
 }
 
 #[cfg(all(test, unix))]

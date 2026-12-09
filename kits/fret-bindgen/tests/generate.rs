@@ -15,6 +15,8 @@ use fret_data::{
 };
 use fret_render::{Color, TextureId};
 
+mod support;
+
 type Level = i64;
 
 mod generated {
@@ -22,7 +24,6 @@ mod generated {
 }
 
 const SOURCE: &str = include_str!("fixtures/hud.fret");
-const GENERATED: &str = include_str!("fixtures/hud.rs");
 
 fn fixture_options() -> Options {
     let mut options = Options {
@@ -45,11 +46,97 @@ fn fixture_options() -> Options {
 }
 
 #[test]
-fn output_matches_compiled_fixture() {
+fn sync_fret_bindings() {
     let blueprint = parse_blueprint(SOURCE).unwrap();
     let result = generate(&blueprint, &fixture_options()).unwrap();
-    assert_eq!(result.code, GENERATED.replace("\r\n", "\n"));
+    support::assert_fixture("hud.rs", &result);
     assert!(result.dependencies.is_empty());
+}
+
+#[test]
+fn view_model_syncs_pending_values_and_resumes_after_a_rejected_write() {
+    use generated::bindings::{ViewModel, ViewModelSyncError};
+
+    let module = parse_blueprint(SOURCE).unwrap().compile(&[]).unwrap();
+    let mut store = DataStore::new();
+    let mut model = ViewModel::bind(&module, &mut store).unwrap();
+    assert_eq!(model.sync_to_store(&mut store), Ok(0));
+
+    let revision = store.value_revision();
+    model.set_camera_position([1.0, 2.0, 3.0]);
+    model.set_hud_zoom(f32::NAN);
+    model.set_player_health(50.0);
+    model.set_ready(false);
+    assert_eq!(
+        model.sync_to_store(&mut DataStore::new()),
+        Err(ViewModelSyncError::WrongStore),
+    );
+    let zoom = store.find_path("hud.zoom").unwrap();
+    assert_eq!(
+        model.sync_to_store(&mut store),
+        Err(ViewModelSyncError::Rejected(zoom))
+    );
+    let position = store.key::<[f32; 3]>("camera.position");
+    assert_eq!(store.get_typed(position), Some([1.0, 2.0, 3.0]));
+    assert_eq!(store.value_revision(), revision + 1);
+    assert_eq!(
+        model.sync_to_store(&mut store),
+        Err(ViewModelSyncError::Rejected(zoom))
+    );
+    assert_eq!(store.value_revision(), revision + 1);
+
+    model.set_hud_zoom(1.5);
+    assert_eq!(model.sync_to_store(&mut store), Ok(3));
+    let ready = store.key::<bool>("ready");
+    assert_eq!(store.get_typed(ready), Some(false));
+    let zoom = store.key::<f64>("hud.zoom");
+    assert_eq!(store.get_typed(zoom), Some(1.5));
+
+    // A clean field must leave an independent host write alone.
+    assert!(store.set_typed(ready, true));
+    let revision = store.value_revision();
+    model.set_ready(false);
+    model.set_camera_position([3.0, 2.0, 1.0]);
+    model.set_camera_position([1.0, 2.0, 3.0]);
+    assert_eq!(model.sync_to_store(&mut store), Ok(0));
+    assert_eq!(store.get_typed(ready), Some(true));
+    assert_eq!(store.value_revision(), revision);
+}
+
+#[test]
+fn virtual_slice_oracle_borrows_rows_and_parallel_host_columns() {
+    use generated::bindings::VirtualSliceOracle;
+
+    struct Row(u64);
+    let rows = [Row(10), Row(20), Row(30)];
+    let visible = rows.as_slice().visible_rows(1..3).unwrap();
+    assert!(std::ptr::eq(visible, &rows[1..]));
+    assert_eq!(visible[0].0, 20);
+    assert_eq!(rows.as_slice().visible_rows(3..3).unwrap().len(), 0);
+    assert!(rows.as_slice().visible_rows(0..4).is_none());
+
+    struct Columns<'a> {
+        ids: &'a [u64],
+        health: &'a [f32],
+    }
+    impl VirtualSliceOracle for Columns<'_> {
+        type Rows<'a>
+            = (&'a [u64], &'a [f32])
+        where
+            Self: 'a;
+
+        fn visible_rows(&self, range: std::ops::Range<usize>) -> Option<Self::Rows<'_>> {
+            Some((self.ids.get(range.clone())?, self.health.get(range)?))
+        }
+    }
+    let columns = Columns {
+        ids: &[1, 2, 3],
+        health: &[70.0, 30.0],
+    };
+    let (ids, health) = columns.visible_rows(1..2).unwrap();
+    assert!(std::ptr::eq(ids, &columns.ids[1..2]));
+    assert!(std::ptr::eq(health, &columns.health[1..2]));
+    assert!(columns.visible_rows(1..3).is_none());
 }
 
 #[test]

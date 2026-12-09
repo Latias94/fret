@@ -3,8 +3,9 @@
 use fret_bindgen::{Error, Options, generate};
 use fret_core::{ChangeSource, EventKind, UiTree, layout::Length};
 use fret_data::{
-    ActionWireEnvelope, ActionWireError, DataStore, MountId, UiValue, parse_blueprint,
-    patch::mount_blueprint,
+    ActionWireEnvelope, ActionWireError, DataStore, MountId, SandboxPolicy, UiValue,
+    parse_blueprint,
+    patch::{FretbHost, mount_blueprint},
     schema::{EngineRegistryPins, EngineSchemaManifest},
 };
 
@@ -13,6 +14,8 @@ use generated::{Action, Bindings, Locals, Report, Status};
 mod generated {
     include!("fixtures/typed.rs");
 }
+
+mod support;
 
 const SOURCE: &str = include_str!("fixtures/typed.fret");
 
@@ -50,10 +53,7 @@ fn generated_fixture_compiles_and_pins_the_descriptor_schema() {
         engine_schema: Some(manifest.clone()),
         ..Options::default()
     };
-    assert_eq!(
-        generate(&blueprint, &options).unwrap().code,
-        include_str!("fixtures/typed.rs").replace("\r\n", "\n"),
-    );
+    support::assert_fixture("typed.rs", &generate(&blueprint, &options).unwrap());
     assert_eq!(generated::ENGINE_SCHEMA_DIGEST, manifest.digest());
     options.engine_schema.as_mut().unwrap().general_properties = "0".repeat(64);
     assert!(matches!(
@@ -64,6 +64,7 @@ fn generated_fixture_compiles_and_pins_the_descriptor_schema() {
 
 #[test]
 fn typed_actions_match_the_dynamic_action_wire() {
+    let module = parse_blueprint(SOURCE).unwrap().compile(&[]).unwrap();
     for (action, json) in [
         (Action::Pause, r#"{"action":"pause","payload":"absent"}"#),
         (
@@ -93,6 +94,8 @@ fn typed_actions_match_the_dynamic_action_wire() {
             Action::from_envelope(&ActionWireEnvelope::from_json(json).unwrap()).unwrap(),
             action
         );
+        assert_eq!(Action::from_json(json, &module).unwrap(), action);
+        assert_eq!(Action::from_js_safe_json(json, &module).unwrap(), action);
     }
 
     for json in [
@@ -129,6 +132,96 @@ fn typed_actions_match_the_dynamic_action_wire() {
     let dynamic = absent.clone().into_ui_value().unwrap();
     assert!(!dynamic.as_object().unwrap().contains_key("known"));
     assert_eq!(Report::from_ui_value(&dynamic), Some(absent));
+}
+
+#[test]
+fn bindings_verify_the_linked_contract_before_interning() {
+    let compile = |source: &str| parse_blueprint(source).unwrap().compile(&[]).unwrap();
+    let module = compile(SOURCE);
+    let options = Options {
+        engine_schema: Some(engine_schema()),
+        ..Options::default()
+    };
+    let manifest = generate(&parse_blueprint(SOURCE).unwrap(), &options)
+        .unwrap()
+        .manifest;
+    assert_eq!(manifest.schema_hash, generated::SCHEMA_HASH);
+    assert_eq!(module.host_schema_hash(), generated::SCHEMA_HASH);
+
+    let namespace = MountId("checked".into());
+    let mut store = DataStore::new();
+    let initial_actions = store.action_interner().checkpoint();
+    for drift in [
+        SOURCE.replace("cast_skill(u64)", "cast_skill(Int)"),
+        SOURCE.replace("Failed(u64)", "Failed(String)"),
+        SOURCE.replace("extern report:", "extern readonly report:"),
+    ] {
+        assert_ne!(drift, SOURCE);
+        let changed = compile(&drift);
+        let rejection = Bindings::bind(&changed, &mut store, &namespace).unwrap_err();
+        assert_eq!(rejection.expected, generated::SCHEMA_HASH);
+        assert_eq!(rejection.actual, changed.host_schema_hash());
+        assert_eq!(store.action_interner().checkpoint(), initial_actions);
+        assert_eq!(store.find_path("hud.report"), None);
+    }
+
+    let visual_edit = SOURCE.replace("button(\"Update\")", "button(\"Send report\")");
+    assert_ne!(visual_edit, SOURCE);
+    Bindings::bind(&compile(&visual_edit), &mut store, &namespace).unwrap();
+    assert!(store.action_interner().checkpoint() > initial_actions);
+    assert!(store.find_path("hud.report").is_some());
+}
+
+#[test]
+fn source_and_fretb_share_a_host_schema_fingerprint() {
+    let source = r#"@fret(1)
+struct Packet<T> { value: T }
+extern readonly report: Packet<List<Int>> = "hud.report"
+action update(value: Packet<Map<u64?>>)
+action ping()
+template Main { box }
+"#;
+    let manifest = engine_schema();
+    let program = parse_blueprint(source).unwrap().compile(&[]).unwrap();
+    let (ir, _) = program.compiled_ir().unwrap();
+    let archive = ir.to_fretb(&manifest, &[]).unwrap();
+    let loaded = FretbHost::new(&manifest, &[])
+        .unwrap()
+        .load_fretb(&archive, &SandboxPolicy::trusted(), None)
+        .unwrap();
+    assert_eq!(program.host_schema_hash(), loaded.host_schema_hash());
+    let wire = r#"{"action":"update","payload":{"fields":{"value":{"value":{"$u64":{"$u64":"18446744073709551615"}}}}}}"#;
+    assert_eq!(
+        ActionWireEnvelope::from_json_with_schema(wire, &program).unwrap(),
+        ActionWireEnvelope::from_json_with_schema(wire, &loaded).unwrap(),
+    );
+}
+
+#[test]
+fn view_model_publishes_linked_records_and_explicit_null() {
+    let module = parse_blueprint(SOURCE).unwrap().compile(&[]).unwrap();
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let _mount = module
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap();
+    let mut model = generated::ViewModel::bind(&module, &mut store).unwrap();
+    let report = report(Status::Failed(u64::MAX));
+    model.set_hud_report(report.clone());
+    model.set_hud_pending(None);
+    assert_eq!(model.sync_to_store(&mut store), Ok(1));
+    let bindings = Bindings::bind(&module, &mut store, &MountId("verify".into())).unwrap();
+    assert_eq!(bindings.paths.hud_report.get(&store), Some(report.clone()));
+    assert_eq!(
+        store
+            .inspect_path(bindings.paths.hud_pending.id())
+            .unwrap()
+            .value,
+        fret_data::store::InspectedValue::Public(&UiValue::Null),
+    );
+    model.set_hud_report(report);
+    model.set_hud_pending(None);
+    assert_eq!(model.sync_to_store(&mut store), Ok(0));
 }
 
 #[test]

@@ -9,11 +9,11 @@ use fret_data::{
     expr::VectorChannel,
     schema::{Type, TypeGraph, TypeId},
 };
-use quote::ToTokens;
 
 use crate::{
     Attributes, Error, Name, Options, canonical_name, declarations_by_name, name,
     push_constants::Block,
+    rust_type,
     symbol_index::Origin,
     types::{Codec, Codecs, scalar_rust},
     validate_overrides,
@@ -52,6 +52,7 @@ pub(super) struct PathHandle {
     pub ty: Option<PathType>,
     pub scope: PathScope,
     pub writable: bool,
+    pub public_extern: bool,
     pub wire_codec: Option<String>,
     pub push_constants: Option<Block>,
 }
@@ -201,12 +202,13 @@ impl Handles {
                     ty,
                     scope,
                     writable,
+                    public_extern: external.is_some_and(|node| node.prop("@secret").is_none()),
                     wire_codec: external
                         .and_then(|node| node.prop("@codec")?.as_str())
                         .map(str::to_owned),
-                    push_constants: external
-                        .filter(|_| channel.is_none())
-                        .and_then(|node| Block::for_extern(node, graph, options.edition)),
+                    push_constants: external.filter(|_| channel.is_none()).and_then(|node| {
+                        Block::for_extern(node, graph, options.edition, options.target)
+                    }),
                 })
             })
             .collect::<Result<_, Error>>()?;
@@ -374,20 +376,18 @@ fn path_type(
     codecs: &mut Codecs<'_>,
 ) -> Result<Option<PathType>, Error> {
     if let Some(ty) = path_override(&options.path_types, key, alt)? {
-        let parsed = syn::parse_str::<syn::Type>(ty).map_err(|source| Error::InvalidType {
-            path: key.to_owned(),
-            ty: ty.clone(),
-            source,
-        })?;
+        let parsed =
+            rust_type::normalize(ty, options.edition).ok_or_else(|| Error::InvalidType {
+                path: key.to_owned(),
+                ty: ty.clone(),
+            })?;
         if channel && !is_channel_type(&parsed) {
             return Err(Error::InvalidChannelType {
                 path: key.to_owned(),
                 ty: ty.clone(),
             });
         }
-        return Ok(Some(PathType::Stored(Cow::Owned(
-            parsed.to_token_stream().to_string(),
-        ))));
+        return Ok(Some(PathType::Stored(Cow::Owned(parsed))));
     }
     if channel {
         return Ok(Some(PathType::Stored(Cow::Borrowed(
@@ -406,32 +406,13 @@ fn path_type(
     Ok(Some(ty))
 }
 
-fn is_channel_type(ty: &syn::Type) -> bool {
-    let syn::Type::Path(ty) = ty else {
-        return false;
-    };
-    if ty.qself.is_some()
-        || ty
-            .path
-            .segments
-            .iter()
-            .any(|segment| !segment.arguments.is_empty())
-    {
-        return false;
-    }
-    let names: Vec<_> = ty
-        .path
-        .segments
-        .iter()
-        .map(|segment| segment.ident.to_string())
-        .collect();
-    match names.as_slice() {
-        [scalar] => ty.path.leading_colon.is_none() && matches!(scalar.as_str(), "f32" | "f64"),
-        [module, primitive, scalar] => {
-            matches!(module.as_str(), "core" | "std")
-                && primitive == "primitive"
-                && matches!(scalar.as_str(), "f32" | "f64")
-        }
-        _ => false,
-    }
+fn is_channel_type(ty: &str) -> bool {
+    matches!(ty, "f32" | "f64")
+        || matches!(
+            ty.strip_prefix(":: ").unwrap_or(ty),
+            "core :: primitive :: f32"
+                | "core :: primitive :: f64"
+                | "std :: primitive :: f32"
+                | "std :: primitive :: f64"
+        )
 }
