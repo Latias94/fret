@@ -18,6 +18,7 @@ style (.game-vital-label) {
     font-family: $(hud.font)
     font-size: $(hud.label-size) * $(view.scale)
     font-weight: 600
+    .critical { color: $(signal.danger) }
 }
 style (.game-vital-readout) {
     color: $(hud.muted)
@@ -62,6 +63,10 @@ export style (.game-vital-segment) {
     radius: $(hud.radius) / 2
     clip-children: true
 }
+style (.game-vital-track.critical, .game-vital-segment.critical) {
+    border-color: $(signal.danger)
+    border-style: "dashed"
+}
 style (.game-vital-fill) {
     position: "absolute"
     inset-top: 0px
@@ -74,6 +79,7 @@ style (.game-vital-fill) {
 style (.game-vital-fill.kind-mana) { bg: $(resource.mana) }
 style (.game-vital-fill.kind-stamina) { bg: $(resource.stamina) }
 style (.game-vital-fill.kind-shield) { bg: $(resource.shield) }
+style (.game-vital-fill.critical) { bg: $(signal.danger) }
 style (.game-vital-shield) {
     position: "absolute"
     inset-top: 0px
@@ -128,39 +134,48 @@ export template VitalBar {
     param label: String = "Health"
     param kind: "health" | "mana" | "stamina" | "shield" = "health"
     param current: Number = 1
-    param ghost: Number = 1
+    /// An omitted ghost follows current until the host supplies a damage trail.
+    param ghost: Number? = null
     param shield: Number = 0
     param readout: String = ""
     param segmented: Bool = false
     forward root: Props<Layout, Paint, A11y>
     let clamped_current = clamp(current, 0, 1)
-    let clamped_ghost = clamp(ghost, 0, 1)
+    let clamped_ghost = clamp(ghost ?? clamped_current, 0, 1)
     let clamped_shield = clamp(shield, 0, 1)
+    let critical = kind == "health" && clamped_current <= 0.25
     col &vital ...root export @part(root) {
         class: "game-vital"
         role: "progressbar"
-        aria-label: label
+        aria-label: critical ? f"{label}, Critical" : label
         aria-valuenow: clamped_current * 100
         row &header {
             class: "game-vital-header"
-            text(label) { class: "game-vital-label" }
+            text(label) @class(critical, critical) { class: "game-vital-label" }
             if (readout != "") {
                 text(readout) { class: "game-vital-readout" }
             }
         }
-        box &track export @part(track) {
+        box &track @class(critical, critical && !segmented) export @part(track) {
             class: segmented ? "game-vital-segments" : "game-vital-track"
             if (segmented) {
                 for seg in ([0, 1, 2, 3]) key (seg) @bounded(max: 4) {
-                    box @part(segment) {
+                    box @part(segment) @class(critical, critical) {
                         class: "game-vital-segment"
                         box {
                             class: "game-vital-ghost"
                             scale-x: clamp(clamped_ghost * 4 - seg, 0, 1)
                         }
-                        box @class(kind-mana, kind == "mana") @class(kind-stamina, kind == "stamina") @class(kind-shield, kind == "shield") {
+                        box @class(kind-mana, kind == "mana") @class(kind-stamina, kind == "stamina") @class(kind-shield, kind == "shield") @class(critical, critical) {
                             class: "game-vital-fill"
                             scale-x: clamp(clamped_current * 4 - seg, 0, 1)
+                        }
+                        if (clamped_shield > 0) {
+                            box {
+                                key: "vital-shield"
+                                class: "game-vital-shield"
+                                scale-x: clamp(clamped_shield * 4 - seg, 0, 1)
+                            }
                         }
                     }
                 }
@@ -169,12 +184,13 @@ export template VitalBar {
                     class: "game-vital-ghost"
                     scale-x: clamped_ghost
                 }
-                box &current_fill @class(kind-mana, kind == "mana") @class(kind-stamina, kind == "stamina") @class(kind-shield, kind == "shield") {
+                box &current_fill @class(kind-mana, kind == "mana") @class(kind-stamina, kind == "stamina") @class(kind-shield, kind == "shield") @class(critical, critical) {
                     class: "game-vital-fill"
                     scale-x: clamped_current
                 }
                 if (clamped_shield > 0) {
                     box &shield_overlay {
+                        key: "vital-shield"
                         class: "game-vital-shield"
                         scale-x: clamped_shield
                     }

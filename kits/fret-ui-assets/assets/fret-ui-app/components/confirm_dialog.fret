@@ -37,6 +37,7 @@ export template ConfirmDialog {
     event confirm()
     param dismiss_on_backdrop: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    let has_description = description != "" && description != title
     alert_dialog &confirm_dialog @part(root) ...root {
         key: "confirm_dialog"
         class: "app-dialog"
@@ -66,7 +67,7 @@ export template ConfirmDialog {
             width: min(416, max(0, $(env.vw) - 2 * $(space.lg)))
             on dismiss => emit self::cancel()
             labelled-by: "#dialog_title"
-            described-by: "#dialog_description"
+            described-by: has_description ? "#dialog_description" : null
             col export @part(panel) {
                 class: "app-dialog-layout"
                 text &dialog_title {
@@ -75,26 +76,30 @@ export template ConfirmDialog {
                     value: title
                     flex-shrink: 0
                 }
-                scroll_view &dialog_body {
-                    class: "app-dialog-body"
-                    scroll-axis: "vertical"
-                    text &dialog_description {
-                        key: "dialog_description"
-                        class: "app-overlay-description"
-                        value: description == "" ? title : description
-                        selectable: true
-                    }
-                    if (impact != "") {
-                        box &dialog_impact {
-                            class: "app-confirm-impact"
-                            text &dialog_impact_text {
-                                class: "app-confirm-impact-text"
-                                value: impact
+                if (has_description || impact != "" || has_slot("body")) {
+                    scroll_view &dialog_body {
+                        class: "app-dialog-body"
+                        scroll-axis: "vertical"
+                        if (has_description) {
+                            text &dialog_description {
+                                key: "dialog_description"
+                                class: "app-overlay-description"
+                                value: description
                                 selectable: true
                             }
                         }
+                        if (impact != "") {
+                            box &dialog_impact {
+                                class: "app-confirm-impact"
+                                text &dialog_impact_text {
+                                    class: "app-confirm-impact-text"
+                                    value: impact
+                                    selectable: true
+                                }
+                            }
+                        }
+                        slot body
                     }
-                    slot body
                 }
                 box &dialog_footer {
                     class: "app-dialog-footer"
@@ -146,6 +151,7 @@ export template AlertDialog {
     event open_change()
     event confirm()
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    let has_description = description != "" && description != title
     alert_dialog &alert_dialog ...root {
         open <=>? open
         on open_change => emit self::open_change()
@@ -167,7 +173,7 @@ export template AlertDialog {
             class: "app-overlay-surface app-overlay-motion app-dialog-panel"
             width: min(416, max(0, $(env.vw) - 2 * $(space.lg)))
             labelled-by: "#alert_dialog_title"
-            described-by: "#alert_dialog_description"
+            described-by: has_description ? "#alert_dialog_description" : null
             col {
                 class: "app-dialog-layout"
                 text &alert_dialog_title {
@@ -176,16 +182,20 @@ export template AlertDialog {
                     value: title
                     flex-shrink: 0
                 }
-                scroll_view &dialog_body {
-                    class: "app-dialog-body"
-                    scroll-axis: "vertical"
-                    text &alert_dialog_description {
-                        key: "alert_dialog_description"
-                        class: "app-overlay-description"
-                        value: description == "" ? title : description
-                        selectable: true
+                if (has_description || has_slot("body")) {
+                    scroll_view &dialog_body {
+                        class: "app-dialog-body"
+                        scroll-axis: "vertical"
+                        if (has_description) {
+                            text &alert_dialog_description {
+                                key: "alert_dialog_description"
+                                class: "app-overlay-description"
+                                value: description
+                                selectable: true
+                            }
+                        }
+                        slot body
                     }
-                    slot body
                 }
                 box &alert_dialog_footer {
                     class: "app-dialog-footer"

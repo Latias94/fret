@@ -76,9 +76,11 @@ export style (.app-command-result[data-active="true"]:not(:disabled, [data-disab
 }
 export style (.app-command-result:active:not(:disabled, [data-disabled="true"])) {
     bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+export style (.app-command-result:active:not(:disabled, [data-disabled="true"], [data-active="true"])) {
     inset-shadow-color: $(border.strong)
     inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
-    @transition(bg, 0.0ms, "linear")
 }
 export style (.app-command-result:is(:disabled, [data-disabled="true"])) {
     bg: alpha($(surface.raised), 0)

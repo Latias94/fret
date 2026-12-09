@@ -2,6 +2,7 @@
 
 @style-facts {
     keyframe-state: KeyframeState
+    modified: Bool
 }
 
 layer components {
@@ -14,6 +15,19 @@ layer components {
         gap: $(space.sm)
         padding-end: $(space.md)
         bg: $(surface.panel)
+        [keyframe-state=Keyed] { bg: mix($(surface.panel), $(keyframe.keyed), 0.12) }
+        [keyframe-state=Animated] { bg: mix($(surface.panel), $(keyframe.animated), 0.12) }
+        [keyframe-state=Driven] { bg: mix($(surface.panel), $(keyframe.driven), 0.12) }
+        [modified=true] {
+            inset-shadow-color: $(dirty.indicator)
+            inset-shadow-spread: 1px
+        }
+        :disabled { bg: $(surface.input) }
+        :invalid {
+            ring-width: 1px
+            ring-offset: -2px
+            ring-color: $(status.danger)
+        }
     }
     style (.studio-property-row.reflow) {
         height: auto
@@ -432,6 +446,7 @@ export template PropertyRow {
     param label_max_width: Length? = null
     param reflow: Bool = false
     param overridden: Bool = false
+    param modified: Bool = false
     param keyframed: Bool = false
     param keyframe_state: KeyframeState = keyframed ? KeyframeState::Keyed : KeyframeState::None
     param label_indent: Int = 0
@@ -454,7 +469,7 @@ export template PropertyRow {
         Keyed => "Remove keyframe for",
         _ => "Add keyframe for",
     }
-    box &property @part(property) @class(reflow, reflow || has_details) @class(with-details, has_details) ...root {
+    box &property @part(property) @fact(modified, modified) @fact(keyframe-state, keyframe_state) @class(reflow, reflow || has_details) @class(with-details, has_details) ...root {
         key: "property"
         class: "studio-property-row"
         disabled: disabled

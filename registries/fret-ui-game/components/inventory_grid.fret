@@ -1,6 +1,7 @@
 @fret(1)
 
 import "../tokens.fret"
+import { slot_activation } from "_slot_activation.fret"
 
 @layer(components)
 
@@ -34,8 +35,10 @@ style (.game-inv-slot:focus-visible) {
     ring-offset: 1
 }
 style (.game-inv-slot:disabled) {
-    opacity: $(hud.disabled-opacity)
     cursor: "auto"
+}
+style (.game-inv-slot.activation-disabled) {
+    opacity: $(hud.disabled-opacity)
 }
 export style (.game-inv-header) {
     width: 100%
@@ -96,7 +99,7 @@ style (.game-inv-cooldown-fill) {
     width: 100%
     height: 100%
     origin-x: 0
-    bg: $(hud.accent)
+    bg: $(signal.warning)
 }
 
 export template InventorySlotCard {
@@ -108,21 +111,29 @@ export template InventorySlotCard {
     param cooldown: Number = 0
     param selected: Bool = false
     param disabled: Bool = false
+    param insufficient_resource: Bool = false
+    /// Emit an activation intent during cooldown when the host can queue it.
+    param allow_cooldown_queue: Bool = false
     event activate()
     forward root: Props<Layout, Paint, A11y>
     let cd = clamp(cooldown, 0, 1)
+    let activation = slot_activation(disabled, insufficient_resource, cd, allow_cooldown_queue, "Cooldown")
+    let cooling_down = activation.reason == "cooldown"
+    let name = show_rarity ? f"{label} ({rarity})" : label
     let rarity_badge = match (rarity) {
         "legendary" => "★ LEGENDARY",
         "epic" => "◆ EPIC",
         "rare" => "▲ RARE",
         _ => "● COMMON",
     }
-    button &slot @class(rarity-rare, rarity == "rare") @class(rarity-epic, rarity == "epic") @class(rarity-legendary, rarity == "legendary") ...root export @part(root) {
+    button &slot @class(rarity-rare, rarity == "rare") @class(rarity-epic, rarity == "epic") @class(rarity-legendary, rarity == "legendary") @class(activation-disabled, activation.reason == "disabled") ...root export @part(root) {
         class: "game-inv-slot"
         selected: selected
-        disabled: disabled
-        aria-label: show_rarity ? f"{label} ({rarity})" : label
-        on click => emit self::activate()
+        disabled: !activation.enabled
+        aria-label: activation.label == "" ? name : f"{name}, {activation.label}"
+        on click => {
+            if (activation.enabled) { emit self::activate() }
+        }
         if (show_rarity) {
             row &header {
                 class: "game-inv-header"
@@ -151,7 +162,12 @@ export template InventorySlotCard {
                 pointer-filter: "ignore-tree"
             }
         }
-        if (cd > 0) {
+        if (activation.badge != "") {
+            text(activation.badge) @class(activation-cooldown, cooling_down) @class(activation-resource, activation.reason == "resource") {
+                class: "game-slot-activation-status"
+            }
+        }
+        if (cooling_down) {
             box &cd_track {
                 class: "game-inv-cooldown-track"
                 pointer-filter: "ignore-tree"

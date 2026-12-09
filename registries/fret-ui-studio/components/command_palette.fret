@@ -50,7 +50,7 @@ layer components {
         )
     }
     style (.studio-palette-search) {
-        height: $(density.section)
+        min-height: max($(density.section) * 1px, $(font.size-md) * 1.5 + 2px)
         width: 100%
         min-width: 0px
         flex-shrink: 0
@@ -69,7 +69,7 @@ layer components {
         inset-shadow-spread: 2px
     }
     style (.studio-palette-option) {
-        height: $(density.row)
+        min-height: max($(density.row) * 1px, $(font.size-sm) * 1.5 + 2px)
         width: 100%
         min-width: 0px
         flex-shrink: 0
@@ -96,9 +96,11 @@ layer components {
     }
     style (.studio-palette-option:active:not(:disabled, [data-disabled="true"])) {
         bg: $(surface.pressed)
+        @transition(bg, 0.0ms, "linear")
+    }
+    style (.studio-palette-option:active:not(:disabled, [data-disabled="true"], [data-active="true"])) {
         inset-shadow-color: $(border.strong)
         inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
-        @transition(bg, 0.0ms, "linear")
     }
     style (.studio-palette-option:is(:disabled, [data-disabled="true"])) {
         bg: alpha($(surface.raised), 0)

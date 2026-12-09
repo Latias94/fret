@@ -3509,6 +3509,12 @@ fn studio_outliner_applies_hover_styles_to_resident_rows() {
     };
     let fill_of = |tester: &FretTester, row| tester.tree.style(row).unwrap().background;
     let unselected_fill = fill_of(&tester, normal);
+    assert_eq!(
+        fill_of(&tester, selected),
+        token(&tester, "$surface.selected-secondary")
+    );
+    assert!(tester.tree.set_accessibility_focus(tester.root(), selected));
+    tester.pump(Duration::ZERO).unwrap();
     let selected_fill = token(&tester, "$accent.subtle");
     assert_eq!(fill_of(&tester, selected), selected_fill);
 
@@ -4227,6 +4233,13 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     });
     tester.pump(Duration::ZERO).unwrap();
     assert!(Finder::Key("message").find(&tester.snapshot()).is_empty());
+    assert!(
+        tester.snapshot().nodes.iter().any(|node| matches!(
+            tester.tree.kind(node.id),
+            Some(fret_core::NodeKind::Text(value)) if value == "No entries"
+        )),
+        "the authored console should show its empty state after filtering out the last row"
+    );
 
     let search = tester.tree.find_by_key(external, "search").unwrap();
     assert!(tester.tree.set_focus_in(tester.root(), search));
@@ -4908,8 +4921,16 @@ fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
         assert_eq!(tester.tree.find_by_key(row, "label"), Some(label));
         assert_eq!(
             tester.tree.style(row).unwrap().background,
+            token(&tester, "$surface.selected-secondary")
+        );
+        assert!(tester.tree.set_accessibility_focus(tester.root(), row));
+        tester.pump(Duration::ZERO).unwrap();
+        assert_eq!(
+            tester.tree.style(row).unwrap().background,
             token(&tester, "$accent.subtle")
         );
+        tester.tree.clear_focus_for_seat(fret_core::SeatId::PRIMARY);
+        tester.pump(Duration::ZERO).unwrap();
         assert_eq!(
             tester.tree.style(label).unwrap().text_color,
             token(&tester, "$text.primary")

@@ -4,15 +4,22 @@ import "@fret-ui/game/tokens.fret"
 
 @layer(components)
 
-style (.hud-rebind-row) {
-    justify-content: "space-between"
-    align-items: "center"
-    gap: $(hud.space-md) * $(view.scale)
+style (.hud-rebind-panel) {
+    min-width: 0px
+    flex-direction: "column"
+    gap: $(hud.space-xs) * $(view.scale)
     padding: $(hud.space-sm) * $(view.scale)
     bg: $(hud.panel)
     border-width: $(hud.outline-width)
     border-color: $(hud.outline)
     radius: $(hud.radius)
+}
+style (.hud-rebind-row) {
+    min-width: 0px
+    justify-content: "space-between"
+    align-items: "center"
+    flex-wrap: "wrap"
+    gap: $(hud.space-sm) * $(view.scale)
 }
 style (.hud-rebind-action) {
     color: $(hud.ink)
@@ -25,13 +32,16 @@ style (.hud-rebind-trigger) {
     min-height: 32px * $(view.scale)
     padding-start: $(hud.space-sm) * $(view.scale)
     padding-end: $(hud.space-sm) * $(view.scale)
-    justify-content: "center"
-    align-items: "center"
+    text-align: "center"
+    vertical-align: "center"
     bg: $(hud.band)
     border-width: $(hud.outline-width)
     border-color: $(hud.outline)
     radius: $(hud.radius)
     color: $(hud.accent)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
     cursor: "pointer"
 }
 style (.hud-rebind-trigger[data-capturing="true"]) {
@@ -44,35 +54,64 @@ style (.hud-rebind-trigger:focus-visible) {
     ring-color: $(hud.accent)
     ring-offset: 1
 }
-style (.hud-rebind-value) {
-    color: $(hud.accent)
+style (.hud-rebind-feedback) {
+    min-width: 0px
+    color: $(hud.muted)
     font-family: $(hud.font)
     font-size: $(hud.label-size) * $(view.scale)
-    font-weight: 600
     pointer-filter: "ignore-tree"
+}
+style (.hud-rebind-feedback.conflict) {
+    color: $(signal.warning)
 }
 
 export template KeybindCapture {
     param action_label: String = "Interact"
     param binding: String = "Key(E)"
     param allow_modifiers: Bool = true
+    /// A warning from the host's binding validation. Clear it when the proposal is resolved.
+    param conflict: String = ""
     event change(String)
     event cancel()
     forward root: Props<Layout, Paint, A11y>
+    state cancelled: Bool = false
+
+    let listening_prompt = "Press a key or button"
+    let feedback = cancelled ? "Capture cancelled" : conflict
     input_capture &capture ...root export @part(root) {
-        class: "hud-rebind-row"
+        class: "hud-rebind-panel"
         value: binding
         allow-modifiers: allow_modifiers
-        on change(next) => emit self::change(next)
-        on cancel => emit self::cancel()
-        text(action_label) @part(label) {
-            class: "hud-rebind-action"
+        on change(next) => {
+            set cancelled = false
+            emit self::change(next)
         }
-        button @part(trigger) {
-            key: "rebind-trigger"
-            class: "hud-rebind-trigger"
-            aria-label: f"{action_label}: {binding}"
-            text(binding) { class: "hud-rebind-value" }
+        on cancel => {
+            set cancelled = true
+            emit self::cancel()
+        }
+        row {
+            class: "hud-rebind-row"
+            text(action_label) @part(label) { class: "hud-rebind-action" }
+            button @part(trigger) {
+                key: "rebind-trigger"
+                class: "hud-rebind-trigger"
+                described-by: &status
+                style {
+                    value: binding
+                    aria-label: f"{action_label}: {binding}"
+                    [data-capturing="true"] {
+                        value: listening_prompt
+                        aria-label: f"{action_label}: {listening_prompt}"
+                    }
+                }
+            }
+        }
+        text &status(feedback) @class(conflict, !cancelled && conflict != "") {
+            key: "rebind-feedback"
+            class: "hud-rebind-feedback"
+            aria-live: "polite"
+            display: feedback == "" ? "none" : "flex"
         }
     }
 }

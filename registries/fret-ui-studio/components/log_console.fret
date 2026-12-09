@@ -457,9 +457,7 @@ export template LogConsole {
                 }
             }
         }
-        if (empty ||(rows != null && len(rows) == 0 && !has_slot("viewport") && !has_slot("body") && !has_slot(
-            "default",
-        ))) {
+        if (empty || (rows != null && !has_slot("viewport") && !has_slot("body") && !has_slot("default") && !slot_has_output("default"))) {
             slot empty {
                 text &console_empty @part(empty) {
                     class: "studio-console-empty"
