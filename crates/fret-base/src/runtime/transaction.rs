@@ -21,7 +21,7 @@ use crate::{
     LocalSlotId, MountedParts, PortDelta, PortKind, PortMode, ValuePort, WriteIssue, WriteOutcome,
     WriteRejection,
     controls::Behavior,
-    port::WriteRoute,
+    port::{ReadPort, WriteRoute},
     registry::INPUT,
     write::{Draft, DraftMode},
 };
@@ -75,6 +75,35 @@ impl PortValueState {
 
     pub(crate) fn logical_draft(&self) -> Option<&UiValue> {
         self.value.draft.as_ref()
+    }
+
+    fn published_readback(
+        &self,
+        store: &DataStore,
+        mount: &MountedBlueprint,
+        root: NodeId,
+        revision: u64,
+    ) -> (UiValue, u64) {
+        if let Some(prop) = self.draft.as_ref().and_then(|draft| draft.readback_prop) {
+            // A request receipt can include writes to several paths. Keep a direct
+            // readback in its own revision domain for subsequent observations.
+            let revision = self
+                .port
+                .revision(store)
+                .unwrap_or(revision.max(self.revision));
+            return (
+                mount.active_prop(store, root, prop).unwrap_or_default(),
+                revision,
+            );
+        }
+        let value = self
+            .port
+            .read_path()
+            .and_then(|path| store.public_value(path))
+            .or_else(|| self.logical_draft())
+            .cloned()
+            .unwrap_or_default();
+        (value, revision)
     }
 
     pub(crate) fn set_draft_absolute(&mut self, value: UiValue) {
@@ -178,6 +207,7 @@ impl std::ops::DerefMut for PortValueState {
 struct PortTransaction<'a> {
     id: ControlId,
     root: NodeId,
+    property: Option<&'static str>,
     control: &'a mut PortValueState,
 }
 
@@ -272,7 +302,13 @@ impl PortTransaction<'_> {
             host_target: None,
             writer: None,
             address_revision: None,
-            readback_path: self.control.port.read_path(),
+            readback_prop: match self.control.port {
+                ValuePort::AuthoredControlled {
+                    read: ReadPort::Binding(_),
+                    ..
+                } => self.property,
+                _ => None,
+            },
             submitted_frame: 0,
             authored_begin: false,
             session,
@@ -628,6 +664,7 @@ impl ControlledPort {
         PortTransaction {
             id: self.id,
             root: self.root,
+            property: Some(self.spec.name),
             control: &mut self.state,
         }
     }
@@ -757,14 +794,9 @@ impl ControlledPort {
             let key = draft.key;
             match receipt.outcome {
                 SettlementOutcome::Applied { revision } => {
-                    let value = self
+                    let (value, revision) = self
                         .state
-                        .port
-                        .read_path()
-                        .and_then(|path| store.public_value(path))
-                        .cloned()
-                        .or_else(|| self.state.logical_draft().cloned())
-                        .unwrap_or_default();
+                        .published_readback(store, mount, self.root, revision);
                     self.accept(tree, key, value, revision, false);
                 }
                 SettlementOutcome::Rejected | SettlementOutcome::Superseded => {
@@ -1202,20 +1234,20 @@ impl BaseRuntime {
                 self.cancel_edit(tree, id, true, ChangeReason::CaptureLost);
                 continue;
             }
-            if self.settle_scrub_group_publication(tree, store, key, outcome)
-                || self.settle_menu_radio_publication(tree, store, key, outcome)
+            if self.settle_scrub_group_publication(tree, store, mount, key, outcome)
+                || self.settle_menu_radio_publication(tree, store, mount, key, outcome)
             {
                 continue;
             }
             match outcome {
                 SettlementOutcome::Applied { revision } => {
-                    let value = self.controls[id]
-                        .port
-                        .read_path()
-                        .and_then(|path| store.public_value(path))
-                        .cloned()
-                        .or_else(|| self.controls[id].draft_value().cloned())
-                        .unwrap_or_default();
+                    let control = &self.controls[id];
+                    let (value, revision) = control.value_state.published_readback(
+                        store,
+                        mount,
+                        control.root,
+                        revision,
+                    );
                     self.accept(tree, store, key, value, revision, false);
                 }
                 SettlementOutcome::Rejected | SettlementOutcome::Superseded => {
@@ -1238,6 +1270,7 @@ impl BaseRuntime {
         Some(PortTransaction {
             id,
             root: control.root,
+            property: control.spec.value_port().map(|port| port.name),
             control: &mut control.value_state,
         })
     }
@@ -1514,10 +1547,11 @@ impl BaseRuntime {
         Some(RadioEditState::Pending)
     }
 
-    pub(super) fn settle_menu_radio_publication(
+    fn settle_menu_radio_publication(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
+        mount: &MountedBlueprint,
         key: EditKey,
         outcome: SettlementOutcome,
     ) -> bool {
@@ -1527,13 +1561,10 @@ impl BaseRuntime {
         let outcome = match outcome {
             SettlementOutcome::Applied { revision } => {
                 let control = &self.controls[key.control];
-                let canonical = control
-                    .port
-                    .read_path()
-                    .and_then(|path| store.public_value(path))
-                    .or_else(|| control.draft_value())
-                    .cloned()
-                    .unwrap_or_default();
+                let (canonical, revision) =
+                    control
+                        .value_state
+                        .published_readback(store, mount, control.root, revision);
                 WriteOutcome::Accepted {
                     canonical,
                     revision,
@@ -1872,6 +1903,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
+        mount: &MountedBlueprint,
         key: EditKey,
         outcome: SettlementOutcome,
     ) -> bool {
@@ -1887,13 +1919,10 @@ impl BaseRuntime {
             return true;
         };
         let control = &self.controls[key.control];
-        let canonical = control
-            .port
-            .read_path()
-            .and_then(|path| store.public_value(path))
-            .or_else(|| control.draft_value())
-            .cloned()
-            .unwrap_or_default();
+        let (canonical, revision) =
+            control
+                .value_state
+                .published_readback(store, mount, control.root, revision);
         self.settle_scrub_group_receipt(
             tree,
             store,

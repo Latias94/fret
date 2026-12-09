@@ -133,7 +133,7 @@ pub(crate) struct Draft {
     pub host_target: Option<(PathId, Option<VectorChannel>)>,
     pub writer: Option<WriterAuthority>,
     pub address_revision: Option<u64>,
-    pub readback_path: Option<PathId>,
+    pub readback_prop: Option<&'static str>,
     pub authored_begin: bool,
     pub submitted_frame: u64,
     pub session: EditSession<UiValue, ()>,
@@ -176,7 +176,7 @@ impl Draft {
         proposal.occupant = self.origin_occupant(tree);
         proposal.writer = self.writer;
         proposal.address_revision = self.address_revision;
-        proposal.readback_path = self.readback_path;
+        proposal.readback_prop = self.readback_prop;
         proposal
     }
 

@@ -1480,16 +1480,19 @@ impl DataStore {
             // Continuous request events can expose their typed intent, but only Commit settles
             // the handler's UI-local state.
             if edit.is_none_or(|edit| edit.phase == EditPhase::Commit) {
-                if let Some(path) = edit.and_then(|edit| edit.readback_path)
-                    && self.changes_request_readback(
-                        &prepared.locals,
-                        path,
-                        (mount, tree, event.seat, event.surface.root),
-                    )
-                {
-                    readback = Some(path);
-                }
-                self.publish_staged_writes(prepared.locals);
+                let changed_readback =
+                    edit.and_then(|edit| edit.readback_prop)
+                        .is_some_and(|prop| {
+                            self.changes_request_readback(
+                                &prepared.locals,
+                                event.source,
+                                prop,
+                                (mount, tree, event.seat, event.surface.root),
+                            )
+                        });
+                readback = self
+                    .publish_staged_write_revisions(prepared.locals)
+                    .filter(|_| changed_readback);
             }
             for action in prepared.actions {
                 if live
@@ -1523,9 +1526,7 @@ impl DataStore {
                 EditSettlement {
                     tx: event.tx,
                     occupant: event.source_occupant(),
-                    outcome: readback
-                        .and_then(|path| self.revision(path))
-                        .map_or(Rejected, |revision| Applied { revision }),
+                    outcome: readback.map_or(Rejected, |revision| Applied { revision }),
                 },
                 Some(&event.publication_stamp(0)),
             );
@@ -1621,7 +1622,7 @@ impl Prepared {
                         expr,
                         &locals,
                         &host_writes,
-                        max,
+                        (max, Default::default()),
                         (mount, tree, event.seat, event.surface.root),
                     )
                     .map_err(|error| match error {
