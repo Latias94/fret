@@ -17,7 +17,7 @@ pub use cst::*;
 pub use diagnostic::*;
 pub use kind::*;
 use parser::Entry;
-pub use parser::value as is_value_name;
+pub use parser::{BuiltinDirective, value as is_value_name};
 pub use source::*;
 pub use span::*;
 use std::sync::Arc;
@@ -143,10 +143,10 @@ fn parse_parts(
     entry: Entry,
     at_source_end: bool,
 ) -> ParsedParts {
-    let mut lexed = if entry == Entry::Interpolation {
-        lexer::lex_interpolation(source, limits)
-    } else {
-        lexer::lex(source, limits)
+    let mut lexed = match entry {
+        Entry::Interpolation => lexer::lex_interpolation(source, limits),
+        Entry::Module | Entry::TokenTree => lexer::lex_envelope(source, limits),
+        _ => lexer::lex(source, limits),
     };
     let checkpoints = std::mem::take(&mut lexed.checkpoints);
     let delimiter_depth = lexed.delimiter_depth;
@@ -164,6 +164,9 @@ fn parse_parts(
     } else {
         entry
     };
+    if selected == Entry::Module {
+        lexer::validate_numbers(source, &mut lexed, limits);
+    }
     let (green, diagnostics) =
         parser::Parser::run(source, lexed, limits, selected, header, at_source_end);
     ParsedParts {
@@ -257,13 +260,20 @@ pub enum DirectiveOwner {
     Consume,
     Slot,
     Arm,
+    /// Suffix on an eager inner `for` loop.
     For,
+    /// The `@virtual` source in a `for` header.
     VirtualFor,
     Keyframes,
     Frame,
     Keymap,
     Body,
     Declaration,
+    NodeHead,
+    Conditional,
+    NodeWhen,
+    Skin,
+    Mod,
 }
 /// Parse a complete standalone directive in a node context.
 pub fn parse_directive_payload(source: &str) -> Parse {
@@ -376,7 +386,7 @@ fn reparse_item(prev: &Parse, source: &Source, edit: &TextEdit) -> Option<Parse>
     }
     let mut candidates = Vec::new();
     let mut path = Vec::new();
-    find_regions(&prev.green, 0, edit.range, &mut path, &mut candidates);
+    find_regions(&prev.green, 0, 0, edit.range, &mut path, &mut candidates);
     for region in candidates.iter().rev() {
         if let Some(result) = reparse_region(prev, source, edit, region) {
             return Some(result);
@@ -389,19 +399,29 @@ struct Region {
     path: Vec<usize>,
     start: u32,
     end: u32,
+    enclosing_depth: usize,
     kind: SyntaxKind,
     entry: Entry,
 }
 fn find_regions(
     node: &GreenNode,
     mut start: u32,
+    mut enclosing_depth: usize,
     edit: TextRange,
     path: &mut Vec<usize>,
     regions: &mut Vec<Region>,
 ) {
     for (index, child) in node.children().iter().enumerate() {
         let end = start + child.text_len();
-        if let GreenElement::Node(child) = child
+        // On a clean tree, complete sibling nodes on the path to a region
+        // are balanced. Track the delimiter tokens in the enclosing nodes.
+        if let GreenElement::Token(token) = child {
+            if token.kind.closer().is_some() {
+                enclosing_depth += 1;
+            } else if token.kind.is_closer() {
+                enclosing_depth = enclosing_depth.saturating_sub(1);
+            }
+        } else if let GreenElement::Node(child) = child
             && start < edit.start
             && edit.end < end
         {
@@ -409,14 +429,11 @@ fn find_regions(
             let entry = if path.len() == 1 && child.kind() != SyntaxKind::FretHeader {
                 Some(Entry::Top)
             } else if child.kind() == SyntaxKind::Property
-                && child
-                    .children()
-                    .iter()
-                    .any(|e| matches!(e, GreenElement::Node(n) if n.kind() == SyntaxKind::Binding))
+                && property_value_start(child).is_some_and(|value| start + value < edit.start)
             {
-                // All ordinary property declarations share the same hard-line
-                // production. Token declarations have a distinct path grammar.
-                Some(Entry::Body)
+                // The property key participates in its enclosing block's
+                // dispatch. Only the value is independently restartable.
+                Some(Entry::SkinProp)
             } else {
                 None
             };
@@ -425,17 +442,29 @@ fn find_regions(
                     path: path.clone(),
                     start,
                     end,
+                    enclosing_depth,
                     kind: child.kind(),
                     entry,
                 });
             }
-            find_regions(child, start, edit, path, regions);
+            find_regions(child, start, enclosing_depth, edit, path, regions);
             path.pop();
             break;
         }
         start = end;
     }
 }
+fn property_value_start(node: &GreenNode) -> Option<u32> {
+    let mut offset = 0;
+    for element in node.children() {
+        offset += element.text_len();
+        if matches!(element, GreenElement::Token(token) if token.kind == SyntaxKind::Colon) {
+            return Some(offset);
+        }
+    }
+    None
+}
+
 fn replace_green(node: &GreenNode, path: &[usize], replacement: &Arc<GreenNode>) -> Arc<GreenNode> {
     let Some((&index, rest)) = path.split_first() else {
         return replacement.clone();
@@ -455,6 +484,7 @@ fn reparse_region(
     let Region {
         start,
         end,
+        enclosing_depth,
         kind,
         entry,
         path,
@@ -463,7 +493,7 @@ fn reparse_region(
     // The source suffix must start at a stable separator. A property must
     // retain its explicit leaf terminator when parsed independently.
     let last_byte = prev.source.as_bytes()[end as usize - 1];
-    if (*entry == Entry::Body && !matches!(last_byte, b';' | b'\n'))
+    if (*entry == Entry::SkinProp && !matches!(last_byte, b';' | b'\n'))
         || (end as usize != prev.source.len() && !matches!(last_byte, b'}' | b';' | b'\n'))
     {
         return None;
@@ -485,7 +515,7 @@ fn reparse_region(
         green,
         diagnostics,
         checkpoints: local_checkpoints,
-        delimiter_depth,
+        delimiter_depth: local_depth,
         revision: _,
     } = parse_parts(
         source.get(start as usize..new_end as usize)?,
@@ -510,12 +540,8 @@ fn reparse_region(
     if path.len() > 1 && (new_node.height() as usize + path.len()) * 2 + 8 > prev.limits.depth() {
         return None;
     }
-    let delimiter_depth = if path.len() == 1 {
-        delimiter_depth.max(prev.delimiter_depth)
-    } else {
-        prev.delimiter_depth + delimiter_depth
-    };
-    if delimiter_depth > prev.limits.depth() {
+    let region_depth = enclosing_depth + local_depth;
+    if region_depth > prev.limits.depth() {
         return None;
     }
     let token_start = prev.checkpoints[first].token_index;
@@ -551,6 +577,6 @@ fn reparse_region(
         entry: prev.entry,
         revision: prev.revision,
         checkpoints: Arc::new(checkpoints),
-        delimiter_depth,
+        delimiter_depth: prev.delimiter_depth.max(region_depth),
     })
 }

@@ -1,507 +1,528 @@
 use super::*;
-impl Parser<'_> {
-    pub(super) fn expr(&mut self, min: u8) {
-        let m = self.mark();
+
+pub(super) type Binders<'a> = std::collections::BTreeMap<&'a str, TextRange>;
+
+#[derive(Default)]
+pub(super) enum ArgumentStyle {
+    #[default]
+    Unset,
+    Named,
+    Positional,
+    Rest,
+}
+
+impl<'a> Parser<'a> {
+    pub(super) fn expr(&mut self) {
+        self.pratt(0, true);
+    }
+
+    pub(super) fn expr_no_record(&mut self) {
+        self.pratt(0, false);
+    }
+
+    fn pratt(&mut self, min: u8, allow_record: bool) {
+        let mark = self.mark();
         if self.depth >= self.limits.depth() {
-            self.missing(D::DepthLimitExceeded, "expression depth limit");
+            self.missing(D::DepthLimitExceeded, "expression depth limit exceeded");
             return;
         }
         self.depth += 1;
         if matches!(self.kind(), K::Bang | K::Minus) {
-            let op = self.bump();
-            if op.kind == K::Minus {
+            let operator = self.bump().kind;
+            self.newlines();
+            if operator == K::Minus {
                 self.check_negative_unsigned();
             }
-            self.expr(90);
-            self.finish(m, K::PrefixExpr);
+            self.pratt(90, allow_record);
+            self.finish(mark, K::PrefixExpr);
         } else {
-            self.primary();
+            self.primary(allow_record);
         }
-        let mut seen = None;
+        let mut comparison = None;
         let mut chain = 0;
         loop {
-            let k = self.kind();
-            if chain >= self.limits.depth() {
-                if self.infix().is_some() || matches!(k, K::Dot | K::LBracket) {
-                    self.error(D::DepthLimitExceeded, "expression chain limit");
-                }
+            let kind = self.kind();
+            let postfix = matches!(kind, K::Dot | K::QuestionDot | K::LBracket);
+            let infix = infix(kind).filter(|&(power, _, _)| power >= min);
+            if !postfix && infix.is_none() {
                 break;
             }
-            if min <= 100 && k == K::Dot {
-                self.bump();
-                self.ident(value);
-                self.finish(m, K::PostfixField);
-            } else if min <= 100 && k == K::LBracket {
-                self.delimited(K::LBracket, K::RBracket, |p| p.expr(1));
-                self.finish(m, K::PostfixIndex);
-            } else if let Some((power, right, non)) = self.infix() {
-                if power < min {
-                    break;
-                }
-                if non && seen == Some(power) {
-                    self.error(D::ChainedComparison, "chained non-associative operator");
-                }
-                if non {
-                    seen = Some(power);
+            if chain >= self.limits.depth() {
+                self.error(D::DepthLimitExceeded, "expression chain limit exceeded");
+                break;
+            }
+            if postfix {
+                self.postfix(mark, kind);
+            } else if let Some((power, right, non_associative)) = infix {
+                if non_associative {
+                    if comparison == Some(power) {
+                        self.error(D::ChainedComparison, "chained non-associative operator");
+                    }
+                    comparison = Some(power);
                 }
                 self.bump();
                 self.newlines();
-                if k == K::Question {
-                    self.expr(1);
+                if kind == K::Question {
+                    self.pratt(0, allow_record);
                     if self.expect_cont(K::Colon) {
-                        self.expr(power);
+                        self.pratt(power, allow_record);
                     }
-                    self.finish(m, K::TernaryExpr);
+                    self.finish(mark, K::TernaryExpr);
                 } else {
-                    self.expr(power + u8::from(!right));
-                    self.finish(m, K::BinaryExpr);
+                    self.pratt(power + u8::from(!right), allow_record);
+                    self.finish(mark, K::BinaryExpr);
                 }
-            } else {
-                break;
             }
             chain += 1;
         }
         self.depth -= 1;
     }
-    fn primary(&mut self) {
+
+    fn postfix(&mut self, mark: usize, operator: K) {
+        if operator != K::LBracket {
+            self.bump();
+            self.newlines();
+        }
+        if operator == K::LBracket || operator == K::QuestionDot && self.kind() == K::LBracket {
+            self.delimited(K::LBracket, K::RBracket, Self::expr);
+            self.finish(mark, K::PostfixIndex);
+        } else {
+            self.project_member(member);
+            self.finish(mark, K::PostfixField);
+        }
+    }
+
+    fn project_member(&mut self, identifier: fn(&str) -> bool) {
+        if self.kind() != K::NumCandidate {
+            self.ident(identifier);
+            return;
+        }
+        let token = self.peek(0);
+        let text = self.text(token);
+        if let Some((first, second)) = text.split_once('.')
+            && tuple_index(first)
+            && tuple_index(second)
+        {
+            self.split_token(
+                &[(K::NumCandidate, first.len() as u32), (K::Dot, 1)],
+                K::NumCandidate,
+            );
+        } else if !tuple_index(text) {
+            self.error_at(
+                D::InvalidIdentifier,
+                token.range,
+                "expected an underscore-free tuple index without leading zeros",
+            );
+        }
+        self.bump();
+    }
+
+    fn primary(&mut self, allow_record: bool) {
         match self.kind() {
-            K::Ident if self.at("match") => self.node(K::MatchExpr, |p| {
-                p.bump();
-                let arity = p.scrutinees();
-                p.args(K::LBrace, K::RBrace, false, |p| {
-                    p.node(K::ValueArm, |p| {
-                        p.arm_pattern(arity);
-                        p.expect_cont(K::Arrow);
-                        p.expr(1);
-                    })
-                });
-            }),
-            K::Ident if !scalar_word(self.word()) => {
-                let m = self.mark();
-                self.path_ref(true);
+            K::Ident if self.at("match") => self.match_value(),
+            K::Ident if id(self.word()) => {
+                let mark = self.mark();
+                self.path_ref();
                 if self.kind() == K::LParen {
-                    self.args(K::LParen, K::RParen, true, Self::arg);
-                    self.finish(m, K::CallExpr);
+                    self.arguments();
+                    self.finish(mark, K::CallExpr);
                 } else {
-                    self.finish(m, K::NameExpr);
+                    self.finish(mark, K::NameExpr);
                 }
             }
-            K::FmtOpen => self.format_expr(),
-            K::QueryOpen => self.node(K::Query, |p| {
-                p.delimited(K::QueryOpen, K::RParen, |p| {
-                    while p.kind() == K::Ident && value(p.word()) && p.next() == K::ColonColon {
-                        p.ident(value);
-                        p.expect(K::ColonColon);
-                    }
-                    p.path();
-                })
+            K::Ident if !scalar_word(self.word()) => self.node(K::ErrorNode, |p| {
+                p.error(D::InvalidIdentifier, "expected a symbol or scalar literal");
+                p.bump();
+            }),
+            K::Dot => self.dot_enum(),
+            K::Dollar => self.node(K::Query, |p| {
+                p.bump();
+                p.require_adjacency("expected a token path immediately after '$'");
+                p.path();
             }),
             K::Amp => self.reference(),
-            K::LParen => self.node(K::ParenExpr, |p| p.condition()),
+            K::FmtOpen => self.format_expr(),
+            K::LParen => self.paren_expr(),
             K::LBracket => self.list_expr(),
-            K::LBrace => self.record_expr(),
+            K::LBrace if allow_record => self.record_expr(),
+            K::ErrorToken => self.node(K::ErrorNode, |p| {
+                p.bump();
+            }),
             _ => self.node(K::LiteralExpr, Self::literal),
         }
     }
-    pub(super) fn condition(&mut self) {
-        self.delimited(K::LParen, K::RParen, |p| p.expr(1));
-    }
 
-    pub(super) fn scrutinees(&mut self) -> usize {
-        let mut arity = 0;
-        self.args(K::LParen, K::RParen, false, |p| {
-            arity += 1;
-            if arity == 9 {
-                p.error(D::UnexpectedToken, "match accepts at most eight scrutinees");
+    fn paren_expr(&mut self) {
+        let mark = self.mark();
+        let mut kind = K::ParenExpr;
+        self.delimited(K::LParen, K::RParen, |p| {
+            p.expr();
+            if p.eat(K::Comma) {
+                kind = K::TupleExpr;
+                p.list(K::RParen, false, Self::expr);
             }
-            p.expr(1);
         });
-        arity
-    }
-    pub(super) fn named(&self, bindings: &[K]) -> bool {
-        self.kind() == K::Ident && value(self.word()) && bindings.contains(&self.next())
-    }
-    pub(super) fn arg(&mut self) {
-        if self.named(&[K::Colon]) {
-            self.node(K::RecordField, Self::named_value);
-        } else {
-            self.expr(1);
-        }
+        self.finish(mark, kind);
     }
 
-    pub(super) fn list_expr(&mut self) {
+    fn match_value(&mut self) {
+        self.node(K::MatchExpr, |p| {
+            p.bump();
+            p.expr_no_record();
+            p.args(K::LBrace, K::RBrace, true, |p| {
+                p.node(K::ValueArm, |p| {
+                    p.arm_pattern();
+                    p.expect_cont(K::Arrow);
+                    p.expr();
+                });
+            });
+        });
+    }
+
+    pub(super) fn named(&self, separators: &[K]) -> bool {
+        self.kind() == K::Ident && value(self.word()) && separators.contains(&self.peek(1).kind)
+    }
+
+    pub(super) fn arguments(&mut self) {
+        self.args(K::LParen, K::RParen, true, |p| {
+            p.arg();
+        });
+    }
+
+    // Arg: `V :` is the only named form. Other heads start an expression.
+    pub(super) fn arg(&mut self) -> Option<LexToken> {
+        let mut name = None;
+        self.node(K::Arg, |p| {
+            if p.named(&[K::Colon]) {
+                name = p.key();
+                p.expect_cont(K::Colon);
+            }
+            p.expr();
+        });
+        name
+    }
+
+    fn list_expr(&mut self) {
         self.node(K::ListExpr, |p| {
             p.args(K::LBracket, K::RBracket, true, |p| {
                 if p.kind() == K::Ellipsis {
                     p.node(K::ListSpread, |p| {
                         p.bump();
-                        p.expr(1);
+                        p.expr();
                     });
                 } else {
-                    p.expr(1);
+                    p.expr();
                 }
             });
         });
     }
 
-    pub(super) fn record_expr(&mut self) {
+    fn record_expr(&mut self) {
         self.node(K::RecordExpr, |p| {
-            p.args(K::LBrace, K::RBrace, true, Self::record_field);
+            p.args(K::LBrace, K::RBrace, true, |p| {
+                if p.kind() == K::Ellipsis {
+                    p.node(K::RecordSpread, |p| {
+                        p.bump();
+                        p.expr();
+                    });
+                } else {
+                    p.node(K::RecordField, |p| {
+                        p.key();
+                        p.expect_cont(K::Colon);
+                        p.expr();
+                    });
+                }
+            });
         });
     }
 
-    fn record_field(&mut self) {
-        self.node(K::RecordField, |p| {
-            if p.eat(K::Ellipsis) {
-                p.expr(1);
-            } else if p.named(&[K::Colon]) {
-                p.named_value();
-            } else {
-                p.ident(bindable);
+    pub(super) fn dot_enum(&mut self) {
+        self.node(K::DotEnum, |p| {
+            p.expect(K::Dot);
+            p.ident(member);
+            if p.kind() == K::LParen {
+                p.arguments();
             }
         });
-    }
-
-    fn named_value(&mut self) {
-        self.ident(value);
-        self.expect_cont(K::Colon);
-        self.expr(1);
     }
 
     pub(super) fn literal(&mut self) {
         match self.kind() {
-            K::NumCandidate => {
-                self.numeric(Num::Any);
-            }
-            K::String | K::Raw | K::Color => {
+            K::NumCandidate | K::String | K::Raw | K::Color | K::ErrorToken => {
                 self.bump();
             }
             K::Ident if scalar_word(self.word()) => {
                 self.bump();
             }
-            _ => {
-                self.missing(D::MissingExpression, "expected scalar expression");
-            }
-        }
-    }
-    pub(super) fn arm_pattern(&mut self, arity: usize) {
-        if self.kind() == K::LParen {
-            loop {
-                let start = self.peek(0).range.start;
-                let mut items = 0;
-                self.node(K::TuplePattern, |p| {
-                    p.args(K::LParen, K::RParen, false, |p| {
-                        items += 1;
-                        p.pattern();
-                    });
-                });
-                let range = TextRange::new(start, self.previous.max(start));
-                if arity == 1 {
-                    self.error_at(
-                        D::UnexpectedToken,
-                        range,
-                        "tuple pattern requires multiple scrutinees",
-                    );
-                } else if arity != items {
-                    self.error_at(
-                        D::UnexpectedToken,
-                        range,
-                        "tuple pattern arity must match the scrutinee count",
-                    );
-                }
-                if !self.eat_cont(K::Pipe) {
-                    break;
-                }
-            }
-        } else {
-            if arity > 1 && !(self.at("_") && self.next() == K::Arrow) {
-                self.error(
-                    D::UnexpectedToken,
-                    "multiple scrutinees require a tuple pattern or `_`",
-                );
-            }
-            self.pattern();
+            _ => self.missing(D::MissingExpression, "expected expression"),
         }
     }
 
-    fn pattern(&mut self) {
-        self.node(K::Pattern, |p| {
-            p.case();
-            while p.eat_cont(K::Pipe) {
-                p.case();
-            }
-        });
-    }
-    fn case(&mut self) {
-        self.node(K::Case, |p| {
-            if p.eat_word("_") {
-                return;
-            }
-            if p.eat(K::Minus) {
-                p.check_negative_unsigned();
-                p.numeric(Num::Any);
-            } else if p.kind() == K::Ident && !scalar_word(p.word()) {
-                if p.word().starts_with('_') {
-                    p.ident(local_bind);
-                    return;
-                }
-                if matches!(p.word(), "let" | "match")
-                    && !matches!(p.next(), K::ColonColon | K::LParen)
-                {
-                    p.error(
-                        D::InvalidIdentifier,
-                        "reserved word cannot bind a pattern value",
-                    );
-                }
-                p.name();
-                if p.kind() == K::LParen {
-                    p.args(K::LParen, K::RParen, false, Self::pat_arg);
-                }
-            } else {
-                p.literal();
-            }
-        });
-    }
-
-    fn pat_arg(&mut self) {
-        self.node(K::PatArg, |p| {
-            if p.eat(K::Ellipsis) {
-                if !(p.kind() == K::RParen || p.kind() == K::Comma && p.next() == K::RParen) {
-                    p.error(
-                        D::UnexpectedToken,
-                        "rest pattern must be the final argument",
-                    );
-                }
-                return;
-            }
-            if p.named(&[K::Colon]) {
-                p.ident(value);
-                p.expect(K::Colon);
-            }
-            p.pattern();
-        });
-    }
-    fn check_negative_unsigned(&mut self) {
-        if self.kind() == K::NumCandidate && self.word().ends_with("u64") {
+    pub(super) fn check_negative_unsigned(&mut self) {
+        if self.kind() == K::NumCandidate
+            && self.word().ends_with("u64")
+            && !self.word().contains('.')
+        {
             self.error(
                 D::InvalidNumberSuffix,
                 "unsigned magnitude cannot be negative",
             );
         }
     }
-    pub(super) fn writable(&mut self) {
-        self.node(K::Writable, |p| {
-            p.ident(value);
-            loop {
-                if p.eat(K::Dot) {
-                    p.ident(value);
-                } else if p.kind() == K::LBracket {
-                    p.delimited(K::LBracket, K::RBracket, |p| {
-                        p.numeric(Num::Uint);
-                    });
-                } else {
-                    break;
+
+    pub(super) fn arm_pattern(&mut self) {
+        self.pattern(&mut Binders::new());
+    }
+
+    fn pattern(&mut self, enclosing: &mut Binders<'a>) {
+        self.node(K::Pattern, |p| {
+            let mut first = Binders::new();
+            p.case(&mut first);
+            while p.eat(K::Pipe) {
+                let start = p.peek(0).range.start;
+                let mut alternative = Binders::new();
+                p.case(&mut alternative);
+                if first.len() != alternative.len()
+                    || first.keys().any(|key| !alternative.contains_key(key))
+                {
+                    p.error_at(
+                        D::UnexpectedToken,
+                        TextRange::new(start, p.previous.max(start)),
+                        "or-pattern alternatives must bind identical names",
+                    );
                 }
+            }
+            for (name, range) in first {
+                p.record_binder(enclosing, name, range);
             }
         });
     }
-    pub(super) fn binding(&mut self) {
-        self.node(K::Binding, |p| {
-            if p.eat_cont(K::Colon) {
-                p.expr(1);
-            } else {
-                if p.eat_cont(K::BindForward) {
-                    p.expr(1);
-                } else if p.expect_cont(K::Bind) {
-                    p.writable();
-                }
-                if p.eat_word("using") {
-                    p.choice(&["change", "blur", "enter"]);
-                }
-            }
-        });
-    }
-    fn format_expr(&mut self) {
-        self.node(K::FmtString, |p| {
-            let open = p.bump();
-            let balanced = p.balanced.contains_key(&open.range.start);
-            p.mode(balanced, |p| {
-                while !matches!(p.kind(), K::FmtClose | K::Eof | K::Newline) {
-                    let before = p.tokens.len();
-                    if matches!(p.kind(), K::FmtText | K::FmtEscape) {
-                        p.bump();
-                    } else if p.kind() == K::InterpOpen {
-                        p.interpolation(true);
-                    } else {
-                        p.error(D::UnexpectedToken, "expected format segment");
+
+    fn case(&mut self, binders: &mut Binders<'a>) {
+        self.node(K::Case, |p| match p.kind() {
+            K::LParen => p.node(K::TuplePattern, |p| {
+                p.delimited(K::LParen, K::RParen, |p| {
+                    p.pattern(binders);
+                    if p.expect(K::Comma) {
+                        p.list(K::RParen, false, |p| p.pattern(binders));
                     }
-                    p.progress(before);
+                });
+            }),
+            K::Dot => p.node(K::DotCase, |p| {
+                p.bump();
+                p.ident(member);
+                p.pattern_arguments(binders);
+            }),
+            K::Minus => {
+                p.bump();
+                p.check_negative_unsigned();
+                p.expect(K::NumCandidate);
+            }
+            K::Ident if !scalar_word(p.word()) => {
+                // Case: a qualified path is a variant, a bare V is a binder.
+                if id(p.word()) && p.peek(1).kind == K::ColonColon {
+                    p.node(K::VariantName, |p| {
+                        p.ident(id);
+                        let mut last = None;
+                        while p.eat(K::ColonColon) {
+                            last = p.ident(id);
+                        }
+                        if let Some(last) = last.filter(|&token| !type_name(p.text(token))) {
+                            p.error_at(
+                                D::InvalidIdentifier,
+                                last.range,
+                                "variant name must end in a PascalCase name",
+                            );
+                        }
+                    });
+                    p.pattern_arguments(binders);
+                } else {
+                    p.binder(binders);
                 }
-                p.expect(K::FmtClose);
+            }
+            _ => p.literal(),
+        });
+    }
+
+    fn pattern_arguments(&mut self, binders: &mut Binders<'a>) {
+        if self.kind() != K::LParen {
+            return;
+        }
+        let mut style = ArgumentStyle::default();
+        self.args(K::LParen, K::RParen, true, |p| {
+            p.node(K::PatArg, |p| {
+                // PatArg: a V followed by `:` precedes the nested pattern.
+                let named = p.named(&[K::Colon]);
+                if p.argument_style(&mut style, named) {
+                    return;
+                }
+                if named {
+                    p.key();
+                    p.expect_cont(K::Colon);
+                }
+                p.pattern(binders);
             });
         });
     }
+
+    pub(super) fn argument_style(&mut self, style: &mut ArgumentStyle, named: bool) -> bool {
+        use ArgumentStyle::*;
+        if matches!(style, Rest) {
+            self.error(D::UnexpectedToken, "rest must be the final argument");
+        }
+        if self.eat(K::Ellipsis) {
+            *style = Rest;
+            return true;
+        }
+        if matches!(style, Positional) && named || matches!(style, Named) && !named {
+            self.error(
+                D::UnexpectedToken,
+                "cannot mix named and positional arguments here",
+            );
+        }
+        *style = if named { Named } else { Positional };
+        false
+    }
+
+    pub(super) fn let_pattern(&mut self, binders: &mut Binders<'a>) {
+        self.node(K::LetPattern, |p| {
+            if p.kind() == K::LParen {
+                p.delimited(K::LParen, K::RParen, |p| {
+                    p.let_pattern(binders);
+                    if p.expect(K::Comma) {
+                        p.list(K::RParen, false, |p| p.let_pattern(binders));
+                    }
+                });
+            } else {
+                p.binder(binders);
+            }
+        });
+    }
+
+    pub(super) fn binder(&mut self, binders: &mut Binders<'a>) -> Option<LexToken> {
+        let mut binder = None;
+        self.node(K::LocalBind, |p| {
+            binder = p.ident(local_bind);
+            if let Some(token) = binder.filter(|&token| p.text(token) != "_") {
+                p.record_binder(binders, p.text(token), token.range);
+            }
+        });
+        binder
+    }
+
+    fn record_binder(&mut self, binders: &mut Binders<'a>, name: &'a str, range: TextRange) {
+        use std::collections::btree_map::Entry;
+        match binders.entry(name) {
+            Entry::Occupied(first) => {
+                let before = self.diagnostics.len();
+                self.error_at(D::DuplicateBinding, range, "duplicate binding");
+                if let Some(diagnostic) = self.diagnostics.get_mut(before) {
+                    diagnostic.related.push(*first.get());
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(range);
+            }
+        }
+    }
+
+    pub(super) fn writable(&mut self) {
+        self.node(K::Writable, |p| {
+            p.symbol(bindable);
+            loop {
+                match p.kind() {
+                    K::Dot => p.node(K::PlaceField, |p| {
+                        p.eat_cont(K::Dot);
+                        p.project_member(value);
+                    }),
+                    K::LBracket => p.node(K::PlaceIndex, |p| {
+                        p.delimited(K::LBracket, K::RBracket, Self::expr);
+                    }),
+                    _ => break,
+                }
+            }
+        });
+    }
+
+    pub(super) fn binding(&mut self) {
+        self.node(K::Binding, |p| {
+            if p.eat_cont(K::Colon) {
+                p.expr();
+            } else {
+                if p.eat_cont(K::BindForward) {
+                    p.expr();
+                } else if p.expect_cont(K::Bind) {
+                    p.writable();
+                }
+                if p.at("using") {
+                    p.node(K::Policy, |p| {
+                        p.bump();
+                        loop {
+                            p.expect(K::Dot);
+                            if let Some(choice) = p.key()
+                                && !matches!(p.text(choice), "change" | "blur" | "enter")
+                            {
+                                p.error_at(
+                                    D::UnexpectedToken,
+                                    choice.range,
+                                    "unknown binding commit policy",
+                                );
+                            }
+                            if !p.eat(K::Pipe) {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn format_expr(&mut self) {
+        self.node(K::FmtString, |p| {
+            p.bump();
+            while !matches!(p.kind(), K::FmtClose | K::Eof | K::Newline) {
+                match p.kind() {
+                    K::FmtText | K::FmtEscape | K::ErrorToken => {
+                        p.bump();
+                    }
+                    K::InterpOpen => p.with_mode(NlMode::Soft, |p| p.interpolation(true)),
+                    _ => {
+                        p.error(D::UnexpectedToken, "expected a format segment");
+                        p.bump();
+                    }
+                }
+            }
+            p.expect(K::FmtClose);
+        });
+    }
+
     pub(super) fn interpolation(&mut self, braced: bool) {
         self.node(K::Interpolation, |p| {
             if braced {
                 p.bump();
             }
-            p.expr(1);
+            p.expr();
             if p.eat(K::FmtColon) {
-                let token = p.peek(0);
-                if p.expect(K::FmtPrecision)
-                    && !p.text(token).strip_prefix('.').is_some_and(|digits| {
-                        !digits.is_empty()
-                            && digits.len() <= 2
-                            && digits.bytes().all(|byte| byte.is_ascii_digit())
-                            && digits.parse::<u8>().is_ok_and(|value| value <= 18)
-                    })
-                {
-                    p.error_at(
-                        D::InvalidPrecision,
-                        token.range,
-                        "expected precision 0 through 18",
-                    );
-                }
+                p.expect(K::FmtPrecision);
             }
             if braced {
                 p.expect(K::InterpClose);
             }
         });
     }
-    pub(super) fn selector(&mut self, flat: bool) {
-        self.node(if flat { K::FlatSelector } else { K::Selector }, |p| {
-            if flat {
-                p.predicates(true, true);
-                return;
-            }
-            match p.kind() {
-                K::Ident => {
-                    p.node(K::SelectorName, |p| {
-                        p.ident(id);
-                    });
-                    while p.kind() == K::ColonColon && p.adjacent() {
-                        let mark = p.mark();
-                        p.bump();
-                        if !p.adjacent() {
-                            p.error(D::InvalidSelector, "trivia in qualified selector");
-                        }
-                        if p.at("part") && p.next() == K::LParen {
-                            p.part_tail(mark);
-                            break;
-                        }
-                        p.node(K::SelectorName, |p| {
-                            p.ident(id);
-                        });
-                    }
-                    p.predicates(false, false);
-                }
-                K::Amp => {
-                    if !p.adjacent_next() {
-                        p.error(D::InvalidSelector, "trivia in selector reference");
-                    }
-                    p.reference();
-                    if p.kind() == K::ColonColon && p.adjacent() {
-                        let mark = p.mark();
-                        p.bump();
-                        p.part_tail(mark);
-                    }
-                    p.predicates(false, false);
-                }
-                K::ColonColon => {
-                    let mark = p.mark();
-                    p.bump();
-                    p.part_tail(mark);
-                    p.predicates(false, false);
-                }
-                _ => p.predicates(false, true),
-            }
-        });
-    }
-    fn part_tail(&mut self, mark: usize) {
-        if !self.adjacent() {
-            self.error(D::InvalidSelector, "trivia before part endpoint");
-        }
-        self.expect_word("part");
-        if !self.adjacent() {
-            self.error(D::InvalidSelector, "trivia in part endpoint");
-        }
-        self.delimited(K::LParen, K::RParen, |p| {
-            p.key();
-        });
-        self.finish(mark, K::PartTail);
-    }
-    pub(super) fn predicates(&mut self, flat: bool, required: bool) {
-        let mut first = required;
-        while matches!(self.kind(), K::Dot | K::Colon | K::LBracket) && (first || self.adjacent()) {
-            first = false;
-            match self.kind() {
-                K::LBracket => self.node(K::Attribute, |p| {
-                    p.delimited(K::LBracket, K::RBracket, |p| {
-                        p.key();
-                        if p.eat(K::Eq) {
-                            if p.eat(K::Minus) {
-                                p.check_negative_unsigned();
-                                p.numeric(Num::Any);
-                            } else if p.kind() == K::Ident && !scalar_word(p.word()) {
-                                p.ident(id);
-                            } else {
-                                p.literal();
-                            }
-                        }
-                    });
-                }),
-                kind => {
-                    let mark = self.mark();
-                    self.bump();
-                    if !self.adjacent() {
-                        self.error(D::InvalidSelector, "trivia after selector sigil");
-                    }
-                    if kind == K::Colon
-                        && !flat
-                        && matches!(self.word(), "is" | "not")
-                        && self.next() == K::LParen
-                    {
-                        self.bump();
-                        if !self.adjacent() {
-                            self.error(D::InvalidSelector, "trivia in predicate function");
-                        }
-                        self.args(K::LParen, K::RParen, false, |p| p.selector(true));
-                        self.finish(mark, K::PredFn);
-                    } else {
-                        self.key();
-                        self.finish(
-                            mark,
-                            if kind == K::Dot {
-                                K::ClassSelector
-                            } else {
-                                K::StateSelector
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        if first {
-            self.missing(D::InvalidSelector, "expected selector predicate");
-        }
-    }
-    fn infix(&self) -> Option<(u8, bool, bool)> {
-        Some(match self.kind() {
-            K::Question => (10, true, false),
-            K::Ident if self.at("recover") => (20, true, false),
-            K::Coalesce => (30, true, false),
-            K::Or => (35, false, false),
-            K::And => (40, false, false),
-            K::EqEq | K::NotEq => (50, false, true),
-            K::Lt | K::Le | K::Gt | K::Ge => (60, false, true),
-            K::Plus | K::Minus => (70, false, false),
-            K::Star | K::Slash | K::Percent => (80, false, false),
-            _ => return None,
-        })
-    }
 }
 
-fn scalar_word(word: &str) -> bool {
-    matches!(word, "true" | "false" | "null" | "auto")
+fn infix(kind: K) -> Option<(u8, bool, bool)> {
+    Some(match kind {
+        K::Question => (10, true, false),
+        K::Coalesce => (30, true, false),
+        K::Or => (35, false, false),
+        K::And => (40, false, false),
+        K::EqEq | K::NotEq => (50, false, true),
+        K::Lt | K::Le | K::Gt | K::Ge => (60, false, true),
+        K::Plus | K::Minus => (70, false, false),
+        K::Star | K::Slash | K::Percent => (80, false, false),
+        _ => return None,
+    })
 }
