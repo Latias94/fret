@@ -1,100 +1,583 @@
 {
   "name": "Fret",
   "scopeName": "source.fret",
-  "fileTypes": ["fret"],
-  "patterns": [{ "include": "#code" }],
+  "fileTypes": [
+    "fret"
+  ],
+  "patterns": [
+    { "include": "#preamble" },
+    { "include": "#code" }
+  ],
   "repository": {
+    "preamble": {
+      "comment": "Only the first non-trivia item can provide the revision. Let comments win at the end boundary.",
+      "begin": "\\A(?:\ufeff|(?=[ \\t\\r\\n]|//|/\\*|@fret\\(1\\)))",
+      "end": "(@fret)(\\()(1)(\\))(?=[ \\t]*(?:/\\*(?:[^*\\r\\n]|\\*(?!/))*\\*/[ \\t]*)*(?://[^\\r\\n]*|/\\*(?:[^*\\r\\n]|\\*(?!/))*)?\\r?$)|(?=[^ \\t\\r\\n]|\\r(?!\\n))",
+      "endCaptures": {
+        "1": { "name": "keyword.control.version.fret" },
+        "2": { "name": "punctuation.section.group.begin.fret" },
+        "3": { "name": "constant.numeric.version.fret" },
+        "4": { "name": "punctuation.section.group.end.fret" }
+      },
+      "applyEndPatternLast": 1,
+      "patterns": [
+        { "include": "#comments" }
+      ]
+    },
     "code": {
       "patterns": [
+        { "include": "#mod-override" },
+        { "include": "#directives" },
+        { "include": "#declarations" },
+        { "include": "#for-header" },
+        { "include": "#port-binding" },
+        { "include": "#clauses" },
+        { "include": "#layout" },
+        { "include": "#expression" }
+      ]
+    },
+    "expression": {
+      "patterns": [
         { "include": "#comments" },
         { "include": "#strings" },
-        { "match": "(@fret)(\\()(0|[1-9][0-9]*)(\\))", "captures": {
-          "1": { "name": "keyword.control.version.fret" },
-          "2": { "name": "punctuation.section.group.begin.fret" },
-          "3": { "name": "constant.numeric.version.fret" },
-          "4": { "name": "punctuation.section.group.end.fret" }
-        } },
-        { "match": "@[a-z][a-z0-9]*(?:-[a-z0-9]+)*", "name": "storage.modifier.directive.fret" },
-        { "include": "#query" },
-        { "match": "\\b(?:export(?:\\([ \\t]*package[ \\t]*\\))?[ \\t]+(?:enum|struct|import|type|const|context|fn|template|theme|style|keyframes)|forward[ \\t]+root|root(?=[ \\t]*\\{))\\b(?![\\w-]|::)", "name": "keyword.declaration.fret" },
-        { "match": "\\b(?:import|export|enum|struct|type|const|context|fn|template|param|event|out|let|state|computed|extern|action|theme|layer|style|keyframes|choreography|slot|provide|consume|keymap|command-context)\\b(?![\\w-]|::|[ \\t]*(?::|<=>))", "name": "keyword.declaration.fret" },
-        { "match": "\\bhandoff(?=[ \\t]*:)|\\b(?:if|else|match|for|on|set|emit|mask|as|in|key|using|from|to|at|cue|play|transition)\\b(?![\\w-]|::|[ \\t]*(?::|<=>))", "name": "keyword.control.fret" },
-        { "match": "\\binout\\b!?|\\b(?:readonly|secret)\\b", "name": "storage.modifier.fret" },
-        { "match": "\\brecover\\b", "name": "keyword.operator.fret" },
-        { "match": "\\.\\.\\.", "name": "keyword.operator.spread.fret" },
-        { "match": "(?:&[a-z][a-z0-9]*(?:_[a-z0-9]+)*)?::part\\(([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\\)", "name": "meta.selector.part.fret", "captures": {
-          "1": { "name": "entity.name.section.part.fret" }
-        } },
-        { "match": "&[a-z][a-z0-9]*(?:_[a-z0-9]+)*", "name": "variable.other.handle.fret" },
-        { "match": "\\b[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?=[ \\t]*(?::(?!:)|<=>))", "name": "entity.other.attribute-name.fret" },
-        { "match": "\\b[A-Z][A-Za-z0-9]*\\b", "name": "entity.name.type.fret" },
-        { "match": "\\b(?:box|row|col|grid|spacer|text|button|text_input|text_area|checkbox|toggle|tabs|slider|scroll_view|data_grid|data_table|tree_view|host_slot|dialog|popover|tooltip|icon|sprite)\\b", "name": "support.class.fret" },
+        { "include": "#turbofish" },
+        { "include": "#secret-type" },
+        { "include": "#token-query" },
+        { "include": "#handle" },
+        { "include": "#members" },
+        {
+          "match": "(?<![A-Za-z0-9_.@$-])(?!(?:true|false|null)(?![A-Za-z0-9_]))(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*(?=[ \\t]*(?::(?![:=]|[ \\t]*\\.[0-9])|<=>))",
+          "name": "entity.other.attribute-name.fret"
+        },
         { "include": "#literals" },
-        { "match": "<=>\\?|<=>|=>|->|::|\\?\\?|\\|\\||&&|[!=<>]=|[-+*/%!?=:<>|]", "name": "keyword.operator.fret" },
-        { "match": "[{}()\\[\\]]", "name": "punctuation.section.fret" },
-        { "match": "[.,;]", "name": "punctuation.separator.fret" }
+        {
+          "match": "(?<![.@$])\\b(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context)(?![A-Za-z0-9_])",
+          "name": "keyword.control.fret"
+        },
+        {
+          "match": "(?<![.@$])\\b[A-Z][A-Za-z0-9]*(?![A-Za-z0-9_])",
+          "name": "entity.name.type.fret"
+        },
+        {
+          "match": "\\.\\.\\.",
+          "name": "keyword.operator.spread.fret"
+        },
+        {
+          "match": "\\.\\.=?|:=",
+          "name": "invalid.illegal.operator.fret"
+        },
+        {
+          "match": "<=>\\??|=>|->|::|\\?\\?|\\?\\.|\\|\\||&&|[!=<>]=|[-+*/%!?=:<>|]",
+          "name": "keyword.operator.fret"
+        },
+        {
+          "match": "[{}()\\[\\]]",
+          "name": "punctuation.section.fret"
+        },
+        {
+          "match": "[.,;]",
+          "name": "punctuation.separator.fret"
+        },
+        {
+          "match": "[$@&]",
+          "name": "invalid.illegal.sigil.fret"
+        },
+        { "include": "#invalid-controls" }
       ]
     },
-    "comments": {
+    "mod-override": {
+      "match": "(@[ \\t]*mod)[ \\t]+(override)\\b",
+      "captures": {
+        "1": { "name": "keyword.declaration.fret" },
+        "2": { "name": "keyword.control.fret" }
+      }
+    },
+    "directives": {
       "patterns": [
-        { "match": "///.*$", "name": "comment.line.documentation.fret" },
-        { "match": "//.*$", "name": "comment.line.double-slash.fret" },
-        { "include": "#block-comment" }
+        {
+          "match": "@[ \\t]*(?:virtual|container|portal_host|portal|anchor_to|attach_to|visual_from|theme|transition|animation|focus|input_seat|material|shortcut|bounded|deprecated|story)(?=[ \\t]*\\()",
+          "name": "storage.modifier.directive.fret"
+        },
+        {
+          "match": "@[ \\t]*[A-Za-z_][A-Za-z0-9_]*",
+          "name": "invalid.illegal.directive.fret"
+        }
       ]
     },
-    "block-comment": {
-      "begin": "/\\*",
-      "end": "\\*/",
-      "name": "comment.block.fret",
-      "patterns": [{ "include": "#block-comment" }]
-    },
-    "strings": {
+    "declarations": {
       "patterns": [
-        { "begin": "\\br(#{0,16})\"", "end": "\"\\1", "name": "string.quoted.other.raw.fret" },
-        { "begin": "\\bf\"", "end": "\"|$", "name": "string.quoted.double.format.fret", "patterns": [
-          { "include": "#escape" },
-          { "match": "\\{\\{|\\}\\}", "name": "constant.character.escape.brace.fret" },
-          { "begin": "\\{", "end": "\\}", "name": "meta.interpolation.fret", "patterns": [
-            { "match": ":[ \\t]*(\\.(?:0?[0-9]|1[0-8]))(?![0-9])(?=[ \\t]*(?:\\}|/\\*|//|$))", "captures": {
-              "1": { "name": "constant.numeric.precision.fret" }
-            } },
-            { "include": "#interpolation-block" },
-            { "include": "#code" }
-          ] }
-        ] },
-        { "begin": "\"", "end": "\"|$", "name": "string.quoted.double.fret", "patterns": [{ "include": "#escape" }] }
+        {
+          "match": "(?<![.@$])\\b(export)[ \\t]*(\\()[ \\t]*(package)[ \\t]*(\\))",
+          "captures": {
+            "1": { "name": "keyword.control.fret" },
+            "2": { "name": "punctuation.section.group.begin.fret" },
+            "3": { "name": "storage.modifier.fret" },
+            "4": { "name": "punctuation.section.group.end.fret" }
+          }
+        },
+        {
+          "match": "(?<![.@$])\\bimport\\b(?=[ \\t]*(?:\\{|\"|r#*\"))",
+          "name": "keyword.declaration.fret"
+        },
+        {
+          "match": "(?<![.@$])\\b(?:enum|struct|type|tokens|component|skin)(?=[ \\t]+[A-Z][A-Za-z0-9]*(?![A-Za-z0-9_]))",
+          "name": "keyword.declaration.fret"
+        },
+        {
+          "match": "(?<![.@$])\\b(?:const|context|state|computed|out)(?=[ \\t]+(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*[ \\t]*:(?!:))",
+          "name": "keyword.declaration.fret"
+        },
+        {
+          "match": "(?<![.@$])\\b(?:fn|action|event|choreography|keyframes)(?=[ \\t]+(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*(?![A-Za-z0-9_]))",
+          "name": "keyword.declaration.fret"
+        },
+        {
+          "match": "(?<![.@$])\\bkeymap(?=[ \\t]+[A-Z][A-Za-z0-9]*(?![A-Za-z0-9_])|[ \\t]*[{@])",
+          "name": "keyword.declaration.fret"
+        },
+        {
+          "match": "(?<![.@$])\\b(extern)(?:[ \\t]+(readonly))?(?:[ \\t]+(secret))?(?=[ \\t]+(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*[ \\t]*:(?!:))",
+          "captures": {
+            "1": { "name": "keyword.declaration.fret" },
+            "2": { "name": "storage.modifier.fret" },
+            "3": { "name": "storage.modifier.fret" }
+          }
+        },
+        {
+          "match": "(?<![.@$])\\b(theme)[ \\t]+((?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*)[ \\t]+(for)\\b(?:[ \\t]+((?:[A-Za-z0-9_]+[ \\t]*::[ \\t]*)*[A-Za-z0-9_]+)[ \\t]+(extends)\\b)?",
+          "captures": {
+            "1": { "name": "keyword.declaration.fret" },
+            "2": { "name": "entity.name.theme.fret" },
+            "3": { "name": "keyword.control.fret" },
+            "4": { "name": "entity.name.type.fret" },
+            "5": { "name": "keyword.control.fret" }
+          }
+        }
       ]
     },
-    "interpolation-block": {
-      "begin": "\\{",
-      "end": "\\}",
-      "name": "meta.block.interpolation.fret",
-      "patterns": [{ "include": "#interpolation-block" }, { "include": "#code" }]
+    "for-header": {
+      "begin": "(?<![.@$])\\bfor(?=[ \\t]+[a-z_]|[ \\t]*\\()",
+      "end": "(?=[{;}]|\\r?$)",
+      "beginCaptures": {
+        "0": { "name": "keyword.control.fret" }
+      },
+      "patterns": [
+        {
+          "match": "(?<![.@$])\\bkey(?=[ \\t]+(?!in\\b)[A-Za-z0-9_&$.\"(\\[!\\-#])",
+          "name": "keyword.control.fret"
+        },
+        { "include": "#directives" },
+        { "include": "#parenthesized" },
+        { "include": "#bracketed" },
+        { "include": "#expression" }
+      ]
     },
-    "escape": {
-      "match": "\\\\(?:[\"\\\\nrt]|u\\{[0-9a-fA-F]{1,6}\\})",
-      "name": "constant.character.escape.fret"
+    "port-binding": {
+      "begin": "<=>\\??",
+      "end": "(?=[,;)}\\]]|\\r?$)",
+      "beginCaptures": {
+        "0": { "name": "keyword.operator.fret" }
+      },
+      "patterns": [
+        {
+          "match": "(?<![.@$])\\busing(?=[ \\t]+\\.[ \\t]*(?:change|blur|enter)(?![A-Za-z0-9_]))",
+          "name": "keyword.control.fret"
+        },
+        { "include": "#groups" },
+        { "include": "#expression" }
+      ]
     },
-    "query": {
-      "begin": "\\$\\(",
-      "end": "\\)",
-      "name": "meta.query.fret",
-      "beginCaptures": { "0": { "name": "punctuation.definition.query.begin.fret" } },
-      "endCaptures": { "0": { "name": "punctuation.definition.query.end.fret" } },
+    "clauses": {
+      "patterns": [
+        {
+          "match": "(?<![.@$])\\b(part)[ \\t]+((?!(?:true|false|null)(?![A-Za-z0-9_]))(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*)(?![A-Za-z0-9_])",
+          "captures": {
+            "1": { "name": "keyword.control.fret" },
+            "2": { "name": "entity.name.section.part.fret" }
+          }
+        },
+        {
+          "match": "(?<![.@$])\\bwraps(?=[ \\t]+(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*|[A-Z][A-Za-z0-9]*)(?![A-Za-z0-9_]))",
+          "name": "keyword.control.fret"
+        },
+        {
+          "match": "(?<![.@$])\\b(emit)[ \\t]+(write_intent)(?=[ \\t]*\\()",
+          "captures": {
+            "1": { "name": "keyword.control.fret" },
+            "2": { "name": "keyword.control.fret" }
+          }
+        },
+        {
+          "match": "(?<![.@$])\\b(consume)[ \\t]+(inout)(?=[ \\t]+(?!as\\b)(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*|[A-Z][A-Za-z0-9]*)(?![A-Za-z0-9_]))",
+          "captures": {
+            "1": { "name": "keyword.control.fret" },
+            "2": { "name": "storage.modifier.fret" }
+          }
+        },
+        {
+          "match": "(?<![.@$])\\b(inout)(?:(\\!)[ \\t]*|[ \\t]+)(?=(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*[ \\t]*:(?!:))",
+          "captures": {
+            "1": { "name": "storage.modifier.fret" },
+            "2": { "name": "keyword.operator.fret" }
+          }
+        },
+        {
+          "match": "(?<![.@$])\\bfrom\\b(?=[ \\t]*(?:\"|r#*\"|\\{|\\.|\\*|[A-Za-z][A-Za-z0-9_:]*[ \\t]*(?:\\||->)))",
+          "name": "keyword.control.fret"
+        },
+        {
+          "match": "(?<![.@$])\\bto(?=[ \\t]*\\{)",
+          "name": "keyword.control.fret"
+        },
+        {
+          "match": "(?<![.@$])\\bplay(?=[ \\t]+(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*|[A-Z][A-Za-z0-9]*)(?![A-Za-z0-9_]))",
+          "name": "keyword.control.fret"
+        },
+        {
+          "match": "(?<![.@$])\\btransition(?=[ \\t]+\\.(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*(?![A-Za-z0-9_]))",
+          "name": "keyword.control.fret"
+        },
+        {
+          "match": "(?<![.@$])\\bmask(?=[ \\t]+(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*(?![A-Za-z0-9_]))",
+          "name": "keyword.control.fret"
+        }
+      ]
+    },
+    "layout": {
+      "match": "(?:^|(?<=[;{}]))[ \\t]*(?:(row|col|flow|grid|stack|frame)|(hud_layer|scroll_view|spacer|text|rich_text|icon|image|host_slot|render_slot))\\b(?=[ \\t]*(?:[({&@;}]|as\\b|//|\\r?$))",
+      "captures": {
+        "1": { "name": "support.class.layout.fret" },
+        "2": { "name": "support.class.builtin.fret" }
+      }
+    },
+    "token-query": {
+      "comment": "Keep token members distinct from general postfix access, including after a quoted key.",
+      "name": "meta.token-query.fret",
+      "begin": "(\\$)((?:(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*[ \\t]*::[ \\t]*)*(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*|[A-Z][A-Za-z0-9]*))(?![A-Za-z0-9_]|[ \\t]*::)",
+      "end": "(?=[^ \\t]|\\r?$)",
+      "beginCaptures": {
+        "1": { "name": "punctuation.definition.variable.fret" },
+        "2": { "name": "variable.other.constant.token.fret" }
+      },
+      "applyEndPatternLast": 1,
+      "patterns": [
+        {
+          "match": "(\\.)[ \\t]*((?!(?:true|false|null)(?![A-Za-z0-9_]))(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*)(?![A-Za-z0-9_])",
+          "captures": {
+            "1": { "name": "punctuation.accessor.fret" },
+            "2": { "name": "variable.other.constant.token.fret" }
+          }
+        },
+        { "include": "#token-index" }
+      ]
+    },
+    "token-index": {
+      "name": "meta.index.token-query.fret",
+      "begin": "\\[(?=[ \\t]*(?:\"|r#*\"))",
+      "end": "\\]",
       "patterns": [
         { "include": "#comments" },
-        { "include": "#strings" },
-        { "match": "\\b(?:env|input|self)(?=\\.)", "name": "variable.language.fret" },
-        { "match": "[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*", "name": "variable.other.constant.token.fret" }
+        { "include": "#raw-string" },
+        { "include": "#cooked-string" },
+        { "include": "#invalid-controls" }
+      ]
+    },
+    "handle": {
+      "match": "(?<!&)&(?!(?:let|if|else|match|for|in|when|as|part|export|override|slot|fill|on|set|emit|provide|consume|command_context|true|false|null)(?![A-Za-z0-9_]))(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*(?![A-Za-z0-9_])",
+      "name": "variable.other.handle.fret"
+    },
+    "members": {
+      "patterns": [
+        {
+          "match": "(\\?\\.)[ \\t]*(?:((?!(?:true|false|null)(?![A-Za-z0-9_]))(?:(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*|[A-Z][A-Za-z0-9]*)(?![A-Za-z0-9_]))|((?:0|[1-9][0-9]*)(?![A-Za-z0-9_])))",
+          "captures": {
+            "1": { "name": "keyword.operator.fret" },
+            "2": { "name": "variable.other.member.fret" },
+            "3": { "name": "constant.numeric.tuple-index.fret" }
+          }
+        },
+        {
+          "match": "(?<=[A-Za-z0-9_)\\]}\"])\\.[ \\t]*(?:((?!(?:true|false|null)(?![A-Za-z0-9_]))(?:(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*|[A-Z][A-Za-z0-9]*)(?![A-Za-z0-9_]))|((?:0|[1-9][0-9]*)(?![A-Za-z0-9_])))",
+          "captures": {
+            "1": { "name": "variable.other.member.fret" },
+            "2": { "name": "constant.numeric.tuple-index.fret" }
+          }
+        },
+        {
+          "match": "(?<!\\.)\\.[ \\t]*((?!(?:true|false|null)(?![A-Za-z0-9_]))(?:(?:_[a-z0-9]+|[a-z][a-z0-9]*)(?:_[a-z0-9]+)*|[A-Z][A-Za-z0-9]*)(?![A-Za-z0-9_]))",
+          "captures": {
+            "1": { "name": "constant.other.enum.fret" }
+          }
+        },
+        {
+          "match": "(?:\\?\\.|\\.)[ \\t]*(?:true|false|null)(?![A-Za-z0-9_])",
+          "name": "invalid.illegal.member.fret"
+        }
       ]
     },
     "literals": {
       "patterns": [
-        { "match": "\\b(?:true|false|null|auto)\\b", "name": "constant.language.fret" },
-        { "match": "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![A-Za-z0-9_])", "name": "constant.other.color.fret" },
-        { "match": "(?<![\\w.])([0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?)(px|rem|vw|vh|vmin|vmax|%|fr|ms|s|deg|rad|turn|x|u64)?(?![\\w.%])", "name": "constant.numeric.fret", "captures": {
-          "2": { "name": "keyword.other.unit.fret" }
-        } }
+        {
+          "match": "(?<![.@$])\\b(?:true|false|null)(?![A-Za-z0-9_])",
+          "name": "constant.language.fret"
+        },
+        {
+          "match": "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![A-Za-z0-9_])",
+          "name": "constant.other.color.fret"
+        },
+        {
+          "match": "#[A-Za-z0-9_]*",
+          "name": "invalid.illegal.color.fret"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_.])[0-9](?:_?[0-9])*(u64)(?![A-Za-z0-9_])",
+          "name": "constant.numeric.fret",
+          "captures": {
+            "1": { "name": "keyword.other.unit.fret" }
+          }
+        },
+        {
+          "match": "(?<![A-Za-z0-9_.])[0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*)?(?!\\.[0-9])(?:(%)|(px|dp|rem|vw|vh|vmin|vmax|fr|x|ms|s|deg|rad|turn)?(?![A-Za-z0-9_]))",
+          "name": "constant.numeric.fret",
+          "captures": {
+            "1": { "name": "keyword.other.unit.fret" },
+            "2": { "name": "keyword.other.unit.fret" }
+          }
+        },
+        {
+          "match": "(?<![A-Za-z0-9_.])[0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*)?[A-Za-z0-9_]*",
+          "name": "invalid.illegal.number.fret"
+        },
+        {
+          "match": "(?<![.@$])\\bu64(?![A-Za-z0-9_])",
+          "name": "support.type.fret"
+        }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        { "include": "#doc-comment" },
+        { "include": "#line-comment" },
+        { "include": "#block-comment" }
+      ]
+    },
+    "doc-comment": {
+      "name": "comment.line.documentation.fret",
+      "begin": "///",
+      "end": "(?=[\\r\\n]|$)",
+      "patterns": [
+        { "include": "#invalid-controls" }
+      ]
+    },
+    "line-comment": {
+      "name": "comment.line.double-slash.fret",
+      "begin": "//",
+      "end": "(?=[\\r\\n]|$)",
+      "patterns": [
+        { "include": "#invalid-controls" }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.fret",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block-comment" },
+        { "include": "#invalid-controls" }
+      ]
+    },
+    "invalid-controls": {
+      "match": "[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]|\\r(?!\\n)",
+      "name": "invalid.illegal.control-character.fret"
+    },
+    "strings": {
+      "patterns": [
+        { "include": "#raw-string" },
+        { "include": "#format-string" },
+        { "include": "#cooked-string" }
+      ]
+    },
+    "raw-string": {
+      "name": "string.quoted.other.raw.fret",
+      "begin": "(?<![A-Za-z0-9_])r(#*)\"",
+      "end": "\"\\1",
+      "patterns": [
+        { "include": "#invalid-controls" }
+      ]
+    },
+    "cooked-string": {
+      "name": "string.quoted.double.fret",
+      "begin": "\"",
+      "end": "\"|(?=\\r?$)",
+      "patterns": [
+        { "include": "#string-escapes" },
+        { "include": "#invalid-controls" }
+      ]
+    },
+    "format-string": {
+      "name": "string.quoted.double.format.fret",
+      "begin": "(?<![A-Za-z0-9_])f\"",
+      "end": "\"|(?=\\r?$)",
+      "patterns": [
+        { "include": "#string-escapes" },
+        {
+          "match": "\\{\\{|\\}\\}",
+          "name": "constant.character.escape.brace.fret"
+        },
+        { "include": "#interpolation" },
+        {
+          "match": "\\}",
+          "name": "invalid.illegal.format-brace.fret"
+        },
+        { "include": "#invalid-controls" }
+      ]
+    },
+    "string-escapes": {
+      "patterns": [
+        {
+          "match": "\\\\(?:[\"\\\\nrt]|u\\{(?!0{0,2}[dD][89a-fA-F][0-9a-fA-F]{2}\\})(?:[0-9a-fA-F]{1,5}|10[0-9a-fA-F]{4}|0[0-9a-fA-F]{5})\\})",
+          "name": "constant.character.escape.fret"
+        },
+        {
+          "match": "\\\\(?:u\\{[0-9a-fA-F]*\\}|[^\\r\\n]|(?=\\r?$))",
+          "name": "invalid.illegal.string-escape.fret"
+        }
+      ]
+    },
+    "interpolation": {
+      "comment": "Only a colon at interpolation depth zero with no pending ternary can introduce precision.",
+      "name": "meta.embedded.interpolation.fret",
+      "begin": "\\{",
+      "end": "\\}",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.interpolation.begin.fret" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.section.interpolation.end.fret" }
+      },
+      "patterns": [
+        {
+          "match": "(:)(\\.(?:1[0-8]|0?[0-9]))(?![A-Za-z0-9_])(?=[ \\t]*(?:\\}|/\\*|//|\\r?$))",
+          "captures": {
+            "1": { "name": "punctuation.separator.precision.fret" },
+            "2": { "name": "constant.numeric.precision.fret" }
+          }
+        },
+        {
+          "match": ":[ \\t]*\\.[0-9]+",
+          "name": "invalid.illegal.precision.fret"
+        },
+        { "include": "#ternary" },
+        { "include": "#groups" },
+        { "include": "#expression" }
+      ]
+    },
+    "ternary": {
+      "begin": "\\?(?![.?])",
+      "end": "(?<!:):(?![:=])|(?=\\})",
+      "beginCaptures": {
+        "0": { "name": "keyword.operator.fret" }
+      },
+      "endCaptures": {
+        "0": { "name": "keyword.operator.fret" }
+      },
+      "patterns": [
+        { "include": "#ternary" },
+        { "include": "#groups" },
+        { "include": "#expression" }
+      ]
+    },
+    "groups": {
+      "patterns": [
+        { "include": "#parenthesized" },
+        { "include": "#bracketed" },
+        { "include": "#braced" }
+      ]
+    },
+    "parenthesized": {
+      "begin": "\\(",
+      "end": "\\)",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.group.begin.fret" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.section.group.end.fret" }
+      },
+      "patterns": [
+        { "include": "#groups" },
+        { "include": "#expression" }
+      ]
+    },
+    "bracketed": {
+      "begin": "\\[",
+      "end": "\\]",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.brackets.begin.fret" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.section.brackets.end.fret" }
+      },
+      "patterns": [
+        { "include": "#groups" },
+        { "include": "#expression" }
+      ]
+    },
+    "braced": {
+      "begin": "\\{",
+      "end": "\\}",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.block.begin.fret" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.section.block.end.fret" }
+      },
+      "patterns": [
+        { "include": "#groups" },
+        { "include": "#expression" }
+      ]
+    },
+    "turbofish": {
+      "begin": "(::)[ \\t]*(<)",
+      "end": ">",
+      "beginCaptures": {
+        "1": { "name": "keyword.operator.fret" },
+        "2": { "name": "punctuation.section.type-arguments.begin.fret" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.section.type-arguments.end.fret" }
+      },
+      "patterns": [
+        { "include": "#type-arguments" },
+        { "include": "#expression" }
+      ]
+    },
+    "secret-type": {
+      "begin": "(?<![.@$])\\b(Secret)[ \\t]*(<)",
+      "end": ">",
+      "beginCaptures": {
+        "1": { "name": "support.type.fret" },
+        "2": { "name": "punctuation.section.type-arguments.begin.fret" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.section.type-arguments.end.fret" }
+      },
+      "patterns": [
+        { "include": "#type-arguments" },
+        { "include": "#expression" }
+      ]
+    },
+    "type-arguments": {
+      "begin": "<",
+      "end": ">",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.type-arguments.begin.fret" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.section.type-arguments.end.fret" }
+      },
+      "patterns": [
+        { "include": "#type-arguments" },
+        { "include": "#expression" }
       ]
     }
   }

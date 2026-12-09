@@ -1,0 +1,3238 @@
+==================
+Closed declarations, imports, generic types and module visibility
+==================
+@fret(1)
+import "./types.fret" as types
+export import "./controls.fret" as controls
+export(package) type Cache<T> = Secret<List<T>>?
+export enum Status { Ready, Failed(message: String) }
+export struct Request { source: types::RowKey, cached: Bool = false }
+export const retry_count: Int = 3
+context active: Secret<String> = "host.active"
+fn double(value: Number) -> Number = value * 2
+export(package) extern readonly scene: Secret<types::RowKey> = "host.scene"
+export(package) action save(id: types::RowKey) = "scene.save"
+state visible: Bool = true
+computed count: Int = 0
+let unused = f"cache {retry_count}"
+keymap Global { @shortcut("Ctrl+S", save) }
+component Panel<T>(value: Secret<T>) wraps controls::Panel {
+    event submit(value: T)
+    out label: String = f"value {value}"
+    state enabled: Bool = true
+    computed display: String = f"{double(1.5):.2}"
+    row &root(w: 1fr) { text(label) }
+}
+
+---
+
+(source_file
+  (revision_header)
+  (import_declaration
+    path: (string)
+    alias: (identifier))
+  (import_declaration
+    (visibility)
+    path: (string)
+    alias: (identifier))
+  (type_declaration
+    (visibility)
+    name: (type_identifier)
+    (type_parameters
+      name: (type_identifier))
+    type: (type
+      (named_type
+        (name
+          (type_identifier))
+        (type_arguments
+          (type
+            (named_type
+              (name
+                (type_identifier))
+              (type_arguments
+                (type
+                  (named_type
+                    (name
+                      (type_identifier)))))))))))
+  (enum_declaration
+    (visibility)
+    name: (type_identifier)
+    (enum_body
+      (enum_case
+        name: (type_identifier))
+      (enum_case
+        name: (type_identifier)
+        (payload_field
+          name: (identifier)
+          type: (type
+            (named_type
+              (name
+                (type_identifier))))))))
+  (struct_declaration
+    (visibility)
+    name: (type_identifier)
+    (struct_body
+      (struct_field
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (identifier)
+              (type_identifier)))))
+      (struct_field
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (boolean))))
+  (const_declaration
+    (visibility)
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    value: (number))
+  (context_declaration
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))
+        (type_arguments
+          (type
+            (named_type
+              (name
+                (type_identifier)))))))
+    value: (string))
+  (function_declaration
+    name: (identifier)
+    (function_parameters
+      (function_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))))
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    value: (binary_expression
+      left: (path_expression
+        (path
+          (identifier)))
+      right: (number)))
+  (extern_declaration
+    (package_visibility)
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))
+        (type_arguments
+          (type
+            (named_type
+              (name
+                (identifier)
+                (type_identifier)))))))
+    host: (string))
+  (action_declaration
+    (package_visibility)
+    name: (identifier)
+    (signature
+      (payload_field
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (identifier)
+              (type_identifier))))))
+    host: (string))
+  (state_declaration
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    value: (boolean))
+  (computed_declaration
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    value: (number))
+  (let_declaration
+    pattern: (local_binding
+      name: (identifier))
+    value: (format_string
+      (format_text)
+      (interpolation
+        (path_expression
+          (path
+            (identifier))))))
+  (keymap_declaration
+    name: (type_identifier)
+    (keymap_body
+      (directive
+        (arguments
+          (string)
+          (path_expression
+            (path
+              (identifier)))))))
+  (component_declaration
+    name: (type_identifier)
+    (type_parameters
+      name: (type_identifier))
+    (component_parameters
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))
+            (type_arguments
+              (type
+                (named_type
+                  (name
+                    (type_identifier)))))))))
+    (wraps_clause
+      controller: (path
+        (identifier)
+        (type_identifier)))
+    (component_body
+      (event_declaration
+        name: (identifier)
+        (signature
+          (payload_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier)))))))
+      (out_declaration
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (format_string
+          (format_text)
+          (interpolation
+            (path_expression
+              (path
+                (identifier))))))
+      (state_declaration
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (boolean))
+      (computed_declaration
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (format_string
+          (interpolation
+            (call_expression
+              function: (path
+                (identifier))
+              (arguments
+                (number)))
+            (format_precision))))
+      (node
+        tag: (path
+          (identifier))
+        handle: (handle
+          name: (identifier))
+        (actuals
+          (named_actual
+            name: (identifier)
+            value: (dimension)))
+        (node_body
+          (node
+            tag: (path
+              (identifier))
+            (actuals
+              (path_expression
+                (path
+                  (identifier))))))))))
+
+==================
+Tokens, derived themes, static skins, parts and zero-trust overrides
+==================
+@fret(1)
+export tokens StudioTokens as st {
+    surface {
+        base: Color = #12141a
+        "2xs": Length = 2dp
+    }
+    type {
+        body: TextStyle = { font_family: "Inter", font_size: 0.875rem, line_height: 1.4x }
+    }
+}
+export theme light for StudioTokens {
+    surface { base = #f8fafc }
+}
+skin RowSkin(selected: Bool = false) {
+    bg: $st.surface.base
+    when selected { bg: #1f3354 }
+    part badge { font_size: 0.65rem; color: #fff }
+}
+@mod override ui::Inventory {
+    part slot {
+        bg: #171222
+        when .hover { border_color: #ff9f1c }
+    }
+    part badge { bg: #ffd166 }
+}
+/// Retained component API
+export component Inventory<T>(value: Secret<T>)
+    @deprecated(note: "Use InventoryPanel") {
+    stack(skin: RowSkin(selected: true)) { text(f"{value}") }
+}
+
+---
+
+(source_file
+  (revision_header)
+  (tokens_declaration
+    (visibility)
+    name: (type_identifier)
+    alias: (identifier)
+    (tokens_body
+      (token_group
+        name: (identifier)
+        (tokens_body
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (color))
+          (token_field
+            name: (string)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (dimension))))
+      (token_group
+        name: (identifier)
+        (tokens_body
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (record_expression
+              (record_field
+                name: (identifier)
+                value: (string))
+              (record_field
+                name: (identifier)
+                value: (dimension))
+              (record_field
+                name: (identifier)
+                value: (dimension))))))))
+  (theme_declaration
+    (visibility)
+    name: (identifier)
+    schema: (path
+      (type_identifier))
+    (theme_body
+      (theme_group
+        name: (identifier)
+        (theme_body
+          (theme_field
+            name: (identifier)
+            value: (color))))))
+  (skin_declaration
+    name: (type_identifier)
+    (skin_parameters
+      (skin_parameter
+        name: (identifier)
+        type: (discrete_type
+          (name
+            (type_identifier)))
+        value: (boolean)))
+    (skin_body
+      (property
+        name: (identifier)
+        value: (token_query
+          (token_path
+            schema: (identifier)
+            key: (identifier)
+            key: (identifier))))
+      (when_block
+        condition: (path_expression
+          (path
+            (identifier)))
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (color))))
+      (part_skin
+        name: (identifier)
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (dimension))
+          (property
+            name: (identifier)
+            value: (color))))))
+  (mod_override
+    target: (path
+      (identifier)
+      (type_identifier))
+    (mod_body
+      (mod_part
+        name: (identifier)
+        (mod_part_body
+          (property
+            name: (identifier)
+            value: (color))
+          (when_block
+            condition: (dot_variant
+              name: (identifier))
+            (mod_part_body
+              (property
+                name: (identifier)
+                value: (color))))))
+      (mod_part
+        name: (identifier)
+        (mod_part_body
+          (property
+            name: (identifier)
+            value: (color))))))
+  (doc_comment)
+  (component_declaration
+    (visibility)
+    name: (type_identifier)
+    (type_parameters
+      name: (type_identifier))
+    (component_parameters
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))
+            (type_arguments
+              (type
+                (named_type
+                  (name
+                    (type_identifier)))))))))
+    (deprecation
+      (deprecated_field
+        value: (string)))
+    (component_body
+      (node
+        tag: (path
+          (identifier))
+        (actuals
+          (named_actual
+            name: (identifier)
+            value: (call_expression
+              function: (path
+                (type_identifier))
+              (arguments
+                (named_argument
+                  name: (identifier)
+                  value: (boolean))))))
+        (node_body
+          (node
+            tag: (path
+              (identifier))
+            (actuals
+              (format_string
+                (interpolation
+                  (path_expression
+                    (path
+                      (identifier))))))))))))
+
+==================
+Six layout primitives, bindings, conditional flow and eager nested loops
+==================
+@fret(1)
+component Dashboard(items: List<Row>, inout! width: Length, ...root: Props<Layout>) {
+    state selected: RowKey? = null
+    computed ready: Bool = selected != null
+    row(w <=> width using .blur | .enter, ...root) {
+        on press(item: item_id) => {
+            if ready {
+                set selected = item_id
+            } else {
+                emit choose(item_id)
+            }
+        }
+        col { flow { grid { stack { frame { spacer() } } } } }
+        if let target = selected {
+            match target {
+                .Row(value) => { text(f"row {value:.2}") }
+                _ => { text("empty") }
+            }
+            for item in items key item.id {
+                for child, index in item.children key child.id
+                    @bounded(max: 12) {
+                    frame &entry(w <=>? width ?? child.width) {
+                        text(child.name, truncate: true)
+                    }
+                }
+            }
+        } else {
+            text("no selection")
+        }
+    }
+}
+
+---
+
+(source_file
+  (revision_header)
+  (component_declaration
+    name: (type_identifier)
+    (component_parameters
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))
+            (type_arguments
+              (type
+                (named_type
+                  (name
+                    (type_identifier))))))))
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier)))))
+      (root_parameter
+        (capabilities
+          (type_identifier))))
+    (component_body
+      (state_declaration
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (null))
+      (computed_declaration
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (binary_expression
+          left: (path_expression
+            (path
+              (identifier)))
+          right: (null)))
+      (node
+        tag: (path
+          (identifier))
+        (actuals
+          (named_actual
+            name: (identifier)
+            value: (writable
+              name: (identifier))
+            (commit_policy
+              (commit_trigger)
+              (commit_trigger)))
+          (root_spread))
+        (node_body
+          (on_handler
+            event: (identifier)
+            (event_bindings
+              (event_binding
+                key: (identifier)
+                name: (identifier)))
+            (handler_body
+              (if_handler
+                (if_condition
+                  (path_expression
+                    (path
+                      (identifier))))
+                (handler_body
+                  (set_statement
+                    target: (writable
+                      name: (identifier))
+                    value: (path_expression
+                      (path
+                        (identifier)))))
+                (else_handler
+                  (handler_body
+                    (emit_statement
+                      target: (name
+                        (identifier))
+                      (arguments
+                        (path_expression
+                          (path
+                            (identifier))))))))))
+          (node
+            tag: (path
+              (identifier))
+            (node_body
+              (node
+                tag: (path
+                  (identifier))
+                (node_body
+                  (node
+                    tag: (path
+                      (identifier))
+                    (node_body
+                      (node
+                        tag: (path
+                          (identifier))
+                        (node_body
+                          (node
+                            tag: (path
+                              (identifier))
+                            (node_body
+                              (node
+                                tag: (path
+                                  (identifier))
+                                (actuals))))))))))))
+          (if_node
+            (if_condition
+              (if_let
+                (pattern
+                  (local_binding
+                    name: (identifier)))
+                value: (path_expression
+                  (path
+                    (identifier)))))
+            (body
+              (match_node
+                value: (path_expression
+                  (path
+                    (identifier)))
+                (node_arms
+                  (node_arm
+                    (pattern
+                      (variant_pattern
+                        name: (type_identifier)
+                        (pattern
+                          (local_binding
+                            name: (identifier)))))
+                    (body
+                      (node
+                        tag: (path
+                          (identifier))
+                        (actuals
+                          (format_string
+                            (format_text)
+                            (interpolation
+                              (path_expression
+                                (path
+                                  (identifier)))
+                              (format_precision)))))))
+                  (node_arm
+                    (pattern
+                      (local_binding
+                        name: (discard)))
+                    (body
+                      (node
+                        tag: (path
+                          (identifier))
+                        (actuals
+                          (string)))))))
+              (for_node
+                item: (local_binding
+                  name: (identifier))
+                source: (for_source
+                  value: (path_expression
+                    (path
+                      (identifier)))
+                  key: (field_expression
+                    object: (path_expression
+                      (path
+                        (identifier)))
+                    name: (identifier)))
+                (body
+                  (for_node
+                    item: (local_binding
+                      name: (identifier))
+                    index: (local_binding
+                      name: (identifier))
+                    source: (for_source
+                      value: (field_expression
+                        object: (path_expression
+                          (path
+                            (identifier)))
+                        name: (identifier))
+                      key: (field_expression
+                        object: (path_expression
+                          (path
+                            (identifier)))
+                        name: (identifier))
+                      (directive_attachment
+                        (arguments
+                          (named_argument
+                            name: (identifier)
+                            value: (number)))))
+                    (body
+                      (node
+                        tag: (path
+                          (identifier))
+                        handle: (handle
+                          name: (identifier))
+                        (actuals
+                          (named_actual
+                            name: (identifier)
+                            value: (binary_expression
+                              left: (path_expression
+                                (path
+                                  (identifier)))
+                              right: (field_expression
+                                object: (path_expression
+                                  (path
+                                    (identifier)))
+                                name: (identifier)))))
+                        (node_body
+                          (node
+                            tag: (path
+                              (identifier))
+                            (actuals
+                              (field_expression
+                                object: (path_expression
+                                  (path
+                                    (identifier)))
+                                name: (identifier))
+                              (named_actual
+                                name: (identifier)
+                                value: (boolean)))))))))))
+            (else_node
+              (body
+                (node
+                  tag: (path
+                    (identifier))
+                  (actuals
+                    (string)))))))))))
+
+==================
+Directive attachments, lexical boundaries, raw strings and nested format expressions
+==================
+/* first /* nested */ comment */
+@fret(1)
+@story("preview")
+component Directives() {
+    frame &host
+        @container(axis: .inline)
+        @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &overlay @portal(to: &host) @anchor_to(&host, placement: .bottom) {}
+        row @attach_to(&host, route: .context) @visual_from(&host, .hover) {}
+        frame
+            @theme(apply: Base)
+            @transition(prop: .opacity, duration: 20ms)
+            @animation(frames: fade, duration: 20ms, track: "fade")
+            @focus(remember: true)
+            @input_seat(.hud)
+            @material(surface) { text("Directives") }
+    }
+    for entry in @virtual(adapter, extent: 24dp, capacity: 32) {
+        text(entry.name)
+    }
+}
+keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+let literals = [0px, 1dp, 2rem, 3fr, 4%, 5vw, 6vh, 7vmin, 8vmax,
+    9deg, 10rad, 11turn, 12ms, 13s, 14x, 15u64]
+let text = f"escaped {{brace}} {call({ item: [r#"}"#, "("] }, f"{name ?? "Guest"}"):.18} {ok ? x : y:.2}"
+let query = $schema.group["2xs"].fill?.name ?? fallback
+let colors = [#abc, #CAFE, #12141a, #000000aa]
+let before = 1 /* hard newline
+    /* nested */ */ let after = (before /* soft newline
+    */ + 1)
+
+---
+
+(source_file
+  (block_comment)
+  (revision_header)
+  (directive
+    (arguments
+      (string)))
+  (component_declaration
+    name: (type_identifier)
+    (component_parameters)
+    (component_body
+      (node
+        tag: (path
+          (identifier))
+        handle: (handle
+          name: (identifier))
+        (directive_attachment
+          (arguments
+            (named_argument
+              name: (identifier)
+              value: (dot_variant
+                name: (identifier)))))
+        (directive_attachment
+          (arguments
+            (named_argument
+              name: (identifier)
+              value: (dot_variant
+                name: (identifier)))
+            (named_argument
+              name: (identifier)
+              value: (dot_variant
+                name: (identifier)))
+            (named_argument
+              name: (identifier)
+              value: (dot_variant
+                name: (identifier)))))
+        (node_body
+          (node
+            tag: (path
+              (identifier))
+            handle: (handle
+              name: (identifier))
+            (directive_attachment
+              (arguments
+                (named_argument
+                  name: (identifier)
+                  value: (handle
+                    name: (identifier)))))
+            (directive_attachment
+              (arguments
+                (handle
+                  name: (identifier))
+                (named_argument
+                  name: (identifier)
+                  value: (dot_variant
+                    name: (identifier)))))
+            (node_body))
+          (node
+            tag: (path
+              (identifier))
+            (directive_attachment
+              (arguments
+                (handle
+                  name: (identifier))
+                (named_argument
+                  name: (identifier)
+                  value: (dot_variant
+                    name: (identifier)))))
+            (directive_attachment
+              (arguments
+                (handle
+                  name: (identifier))
+                (dot_variant
+                  name: (identifier))))
+            (node_body))
+          (node
+            tag: (path
+              (identifier))
+            (directive_attachment
+              (arguments
+                (named_argument
+                  name: (identifier)
+                  value: (path_expression
+                    (path
+                      (type_identifier))))))
+            (directive_attachment
+              (arguments
+                (named_argument
+                  name: (identifier)
+                  value: (dot_variant
+                    name: (identifier)))
+                (named_argument
+                  name: (identifier)
+                  value: (dimension))))
+            (directive_attachment
+              (arguments
+                (named_argument
+                  name: (identifier)
+                  value: (path_expression
+                    (path
+                      (identifier))))
+                (named_argument
+                  name: (identifier)
+                  value: (dimension))
+                (named_argument
+                  name: (identifier)
+                  value: (string))))
+            (directive_attachment
+              (arguments
+                (named_argument
+                  name: (identifier)
+                  value: (boolean))))
+            (directive_attachment
+              (arguments
+                (dot_variant
+                  name: (identifier))))
+            (directive_attachment
+              (arguments
+                (path_expression
+                  (path
+                    (identifier)))))
+            (node_body
+              (node
+                tag: (path
+                  (identifier))
+                (actuals
+                  (string)))))))
+      (for_node
+        item: (local_binding
+          name: (identifier))
+        source: (for_source
+          (directive_attachment
+            adapter: (path_expression
+              (path
+                (identifier)))
+            (virtual_option
+              value: (dimension))
+            (virtual_option
+              value: (number))))
+        (body
+          (node
+            tag: (path
+              (identifier))
+            (actuals
+              (field_expression
+                object: (path_expression
+                  (path
+                    (identifier)))
+                name: (identifier))))))))
+  (keyframes_declaration
+    name: (identifier)
+    (keyframes_body
+      (keyframe
+        (keyframe_body
+          (property
+            name: (identifier)
+            value: (number))))
+      (keyframe
+        (keyframe_body
+          (property
+            name: (identifier)
+            value: (number))))))
+  (let_declaration
+    pattern: (local_binding
+      name: (identifier))
+    value: (list_expression
+      (dimension)
+      (dimension)
+      (dimension)
+      (dimension)
+      (percentage)
+      (dimension)
+      (dimension)
+      (dimension)
+      (dimension)
+      (dimension)
+      (dimension)
+      (dimension)
+      (dimension)
+      (dimension)
+      (dimension)
+      (dimension)))
+  (let_declaration
+    pattern: (local_binding
+      name: (identifier))
+    value: (format_string
+      (format_text)
+      (escape_sequence)
+      (format_text)
+      (escape_sequence)
+      (format_text)
+      (interpolation
+        (call_expression
+          function: (path
+            (identifier))
+          (arguments
+            (record_expression
+              (record_field
+                name: (identifier)
+                value: (list_expression
+                  (raw_string)
+                  (string))))
+            (format_string
+              (interpolation
+                (binary_expression
+                  left: (path_expression
+                    (path
+                      (identifier)))
+                  right: (string))))))
+        (format_precision))
+      (format_text)
+      (interpolation
+        (conditional_expression
+          condition: (path_expression
+            (path
+              (identifier)))
+          consequence: (path_expression
+            (path
+              (identifier)))
+          alternative: (path_expression
+            (path
+              (identifier))))
+        (format_precision))))
+  (let_declaration
+    pattern: (local_binding
+      name: (identifier))
+    value: (binary_expression
+      left: (field_expression
+        object: (token_query
+          (token_path
+            schema: (identifier)
+            key: (identifier)
+            key: (string)
+            key: (identifier)))
+        name: (identifier))
+      right: (path_expression
+        (path
+          (identifier)))))
+  (let_declaration
+    pattern: (local_binding
+      name: (identifier))
+    value: (list_expression
+      (color)
+      (color)
+      (color)
+      (color)))
+  (let_declaration
+    pattern: (local_binding
+      name: (identifier))
+    value: (number)
+    (block_comment))
+  (let_declaration
+    pattern: (local_binding
+      name: (identifier))
+    value: (parenthesized_expression
+      (binary_expression
+        left: (path_expression
+          (path
+            (identifier)))
+        (block_comment)
+        right: (number)))))
+
+==================
+Production exemplar A: 3D Studio Workbench
+==================
+@fret(1)
+import { InspectorModel, OutlinerAdapter, RowKey, SceneNode } from "./studio_types.fret"
+export { Accordion, ScrubNumber, SplitPanel, TextInput } from "./controls/mod.fret"
+
+export tokens StudioTokens as st {
+    surface {
+        base: Color = #12141a
+        raised: Color = #1a1d26
+        hover: Color = #222a38
+    }
+    accent {
+        subtle: Color = #1f3354
+        ink: Color = #dcebff
+        danger: Color = #ef5350
+    }
+    text {
+        primary: Color = #e6edf7
+        secondary: Color = #9aa7bd
+    }
+    space {
+        "2xs": Length = 2dp
+        xs: Length = 4dp
+        sm: Length = 8dp
+        md: Length = 12dp
+        lg: Length = 16dp
+    }
+    type {
+        body_md: TextStyle = { font_family: "Inter", font_size: 0.875rem, font_weight: 400, line_height: 1.4x }
+        kicker: TextStyle = { font_family: "JetBrains Mono", font_size: 0.75rem, font_weight: 500, line_height: 1.5x }
+    }
+}
+
+export theme light for StudioTokens {
+    surface {
+        base = #f8fafc
+        raised = #ffffff
+        hover = #e2e8f0
+    }
+    text {
+        primary = #0f172a
+        secondary = #475569
+    }
+}
+
+export(package) extern readonly scene_tree: OutlinerAdapter<SceneNode> = "studio.outliner"
+export(package) extern inspector: InspectorModel = "studio.inspector"
+export(package) extern readonly active_node: SceneNode? = "studio.active_node"
+export(package) action select_node(id: RowKey) = "studio.select"
+
+skin BaseRowSkin {
+    radius: 4dp
+    pad_x: $st.space.sm
+    when .hover { bg: $st.surface.hover }
+}
+
+skin SelectableRowSkin(selected: Bool = false) {
+    ...BaseRowSkin
+    when selected {
+        bg: $st.accent.subtle
+        color: $st.accent.ink
+        when .hover { bg: $st.accent.subtle } // flattens to selected && .hover (layer 3 last-write-wins), preserving selection tint on hover
+    }
+}
+
+skin CompactRowSkin {
+    pad_x: $st.space.xs
+}
+
+export component PropertyRow(label: String, inout! value: Number) {
+    row(w: 1fr, h: .fit, align_y: .center, gap: $st.space.sm) {
+        text(label, w: .split_lead, truncate: true, color: $st.text.secondary)
+        ScrubNumber(value <=> value, w: 1fr)
+    }
+}
+
+export component StudioWorkbench(is_compact: Bool = false, is_light: Bool = false) {
+    state pane_ratio: Ratio = 0.24
+    state label_split: Ratio = 0.34
+    state selected_id: RowKey? = null
+
+    col &workspace(bg: $st.surface.base, text_style: $st.type.body_md, color: $st.text.primary, size: 1fr, gap: $st.space.sm)
+        @theme(apply: is_light ? light : StudioTokens) {
+        row &masthead(bg: $st.surface.raised, w: 1fr, h: clamp(44dp, .fit, 56dp), align_y: .center, gap: $st.space.lg, pad_x: $st.space.lg) {
+            text(active_node?.material.name ?? "No Selection", truncate: true, w: 1fr)
+            TextInput(value <=> inspector.material_name using .blur | .enter, w: 180dp)
+        }
+
+        SplitPanel &main_split(ratio <=> pane_ratio, w: 1fr, h: 1fr) {
+            fill first {
+                scroll_view &outliner(size: 1fr, pad: $st.space.xs, ensure_visible_key: selected_id) {
+                    for node, _idx in @virtual(scene_tree, extent: 26dp, capacity: 48, overscan: 6) {
+                        row(
+                            skin: [SelectableRowSkin(selected: node.id == selected_id), is_compact ? CompactRowSkin : null],
+                            w: 1fr,
+                            h: 26dp,
+                            align_y: .center,
+                            pad_start: node.depth * 14dp,
+                        ) {
+                            when node.has_error { color: $st.accent.danger } // overrides text color only on error rows; healthy selected rows keep $st.accent.ink
+                            on press => {
+                                set selected_id = node.id
+                                emit select_node(id: node.id)
+                            }
+                            text(node.name, truncate: true)
+                        }
+                    }
+                }
+            }
+
+            fill second {
+                scroll_view &inspector_scroll(size: 1fr, pad: $st.space.md) {
+                    if let target = active_node {
+                        col(w: 1fr, h: .fit, gap: $st.space.sm, split_scope: { ratio: label_split, min: 96dp, max: 220dp }) {
+                            Accordion(title: target.name, open: true) {
+                                PropertyRow(label: "Roughness", value <=> inspector.roughness)
+                                Accordion(title: "Clearcoat", open: true) {
+                                    PropertyRow(label: "Coat Weight", value <=> inspector.coat_weight)
+                                }
+                            }
+                            flow &cards(dir: .row, w: 1fr, h: .fit, gap: $st.space.sm) @container(axis: .inline) {
+                                when container.w < 460dp { dir: .col }
+                                frame(w: 1fr, h: .fit, pad: $st.space.sm, bg: $st.surface.raised) { text("Draw Calls: 142") }
+                                frame(w: 1fr, h: .fit, pad: $st.space.sm, bg: $st.surface.raised) { text("VRAM: 1.8 GB") }
+                            }
+                        }
+                    } else {
+                        frame(size: 1fr, align_x: .center, align_y: .center) {
+                            text("Select a scene object", color: $st.text.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+---
+
+(source_file
+  (revision_header)
+  (import_declaration
+    (import_list
+      (import_item
+        name: (type_identifier))
+      (import_item
+        name: (type_identifier))
+      (import_item
+        name: (type_identifier))
+      (import_item
+        name: (type_identifier)))
+    path: (string))
+  (reexport_declaration
+    (visibility)
+    (import_list
+      (import_item
+        name: (type_identifier))
+      (import_item
+        name: (type_identifier))
+      (import_item
+        name: (type_identifier))
+      (import_item
+        name: (type_identifier)))
+    path: (string))
+  (tokens_declaration
+    (visibility)
+    name: (type_identifier)
+    alias: (identifier)
+    (tokens_body
+      (token_group
+        name: (identifier)
+        (tokens_body
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (color))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (color))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (color))))
+      (token_group
+        name: (identifier)
+        (tokens_body
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (color))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (color))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (color))))
+      (token_group
+        name: (identifier)
+        (tokens_body
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (color))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (color))))
+      (token_group
+        name: (identifier)
+        (tokens_body
+          (token_field
+            name: (string)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (dimension))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (dimension))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (dimension))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (dimension))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (dimension))))
+      (token_group
+        name: (identifier)
+        (tokens_body
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (record_expression
+              (record_field
+                name: (identifier)
+                value: (string))
+              (record_field
+                name: (identifier)
+                value: (dimension))
+              (record_field
+                name: (identifier)
+                value: (number))
+              (record_field
+                name: (identifier)
+                value: (dimension))))
+          (token_field
+            name: (identifier)
+            type: (type
+              (named_type
+                (name
+                  (type_identifier))))
+            value: (record_expression
+              (record_field
+                name: (identifier)
+                value: (string))
+              (record_field
+                name: (identifier)
+                value: (dimension))
+              (record_field
+                name: (identifier)
+                value: (number))
+              (record_field
+                name: (identifier)
+                value: (dimension))))))))
+  (theme_declaration
+    (visibility)
+    name: (identifier)
+    schema: (path
+      (type_identifier))
+    (theme_body
+      (theme_group
+        name: (identifier)
+        (theme_body
+          (theme_field
+            name: (identifier)
+            value: (color))
+          (theme_field
+            name: (identifier)
+            value: (color))
+          (theme_field
+            name: (identifier)
+            value: (color))))
+      (theme_group
+        name: (identifier)
+        (theme_body
+          (theme_field
+            name: (identifier)
+            value: (color))
+          (theme_field
+            name: (identifier)
+            value: (color))))))
+  (extern_declaration
+    (package_visibility)
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))
+        (type_arguments
+          (type
+            (named_type
+              (name
+                (type_identifier)))))))
+    host: (string))
+  (extern_declaration
+    (package_visibility)
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    host: (string))
+  (extern_declaration
+    (package_visibility)
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    host: (string))
+  (action_declaration
+    (package_visibility)
+    name: (identifier)
+    (signature
+      (payload_field
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))))
+    host: (string))
+  (skin_declaration
+    name: (type_identifier)
+    (skin_body
+      (property
+        name: (identifier)
+        value: (dimension))
+      (property
+        name: (identifier)
+        value: (token_query
+          (token_path
+            schema: (identifier)
+            key: (identifier)
+            key: (identifier))))
+      (when_block
+        condition: (dot_variant
+          name: (identifier))
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier))))))))
+  (skin_declaration
+    name: (type_identifier)
+    (skin_parameters
+      (skin_parameter
+        name: (identifier)
+        type: (discrete_type
+          (name
+            (type_identifier)))
+        value: (boolean)))
+    (skin_body
+      (skin_spread
+        skin: (path
+          (type_identifier)))
+      (when_block
+        condition: (path_expression
+          (path
+            (identifier)))
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier))))
+          (property
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier))))
+          (when_block
+            condition: (dot_variant
+              name: (identifier))
+            (skin_leaf_body
+              (property
+                name: (identifier)
+                value: (token_query
+                  (token_path
+                    schema: (identifier)
+                    key: (identifier)
+                    key: (identifier))))))
+          (line_comment)))))
+  (skin_declaration
+    name: (type_identifier)
+    (skin_body
+      (property
+        name: (identifier)
+        value: (token_query
+          (token_path
+            schema: (identifier)
+            key: (identifier)
+            key: (identifier))))))
+  (component_declaration
+    (visibility)
+    name: (type_identifier)
+    (component_parameters
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier)))))
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))))
+    (component_body
+      (node
+        tag: (path
+          (identifier))
+        (actuals
+          (named_actual
+            name: (identifier)
+            value: (dimension))
+          (named_actual
+            name: (identifier)
+            value: (dot_variant
+              name: (identifier)))
+          (named_actual
+            name: (identifier)
+            value: (dot_variant
+              name: (identifier)))
+          (named_actual
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier)))))
+        (node_body
+          (node
+            tag: (path
+              (identifier))
+            (actuals
+              (path_expression
+                (path
+                  (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (dot_variant
+                  name: (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (boolean))
+              (named_actual
+                name: (identifier)
+                value: (token_query
+                  (token_path
+                    schema: (identifier)
+                    key: (identifier)
+                    key: (identifier))))))
+          (node
+            tag: (path
+              (type_identifier))
+            (actuals
+              (named_actual
+                name: (identifier)
+                value: (writable
+                  name: (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (dimension))))))))
+  (component_declaration
+    (visibility)
+    name: (type_identifier)
+    (component_parameters
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (boolean))
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (boolean)))
+    (component_body
+      (state_declaration
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (number))
+      (state_declaration
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (number))
+      (state_declaration
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))))
+        value: (null))
+      (node
+        tag: (path
+          (identifier))
+        handle: (handle
+          name: (identifier))
+        (actuals
+          (named_actual
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier))))
+          (named_actual
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier))))
+          (named_actual
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier))))
+          (named_actual
+            name: (identifier)
+            value: (dimension))
+          (named_actual
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier)))))
+        (directive_attachment
+          (arguments
+            (named_argument
+              name: (identifier)
+              value: (conditional_expression
+                condition: (path_expression
+                  (path
+                    (identifier)))
+                consequence: (path_expression
+                  (path
+                    (identifier)))
+                alternative: (path_expression
+                  (path
+                    (type_identifier)))))))
+        (node_body
+          (node
+            tag: (path
+              (identifier))
+            handle: (handle
+              name: (identifier))
+            (actuals
+              (named_actual
+                name: (identifier)
+                value: (token_query
+                  (token_path
+                    schema: (identifier)
+                    key: (identifier)
+                    key: (identifier))))
+              (named_actual
+                name: (identifier)
+                value: (dimension))
+              (named_actual
+                name: (identifier)
+                value: (call_expression
+                  function: (path
+                    (identifier))
+                  (arguments
+                    (dimension)
+                    (dot_variant
+                      name: (identifier))
+                    (dimension))))
+              (named_actual
+                name: (identifier)
+                value: (dot_variant
+                  name: (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (token_query
+                  (token_path
+                    schema: (identifier)
+                    key: (identifier)
+                    key: (identifier))))
+              (named_actual
+                name: (identifier)
+                value: (token_query
+                  (token_path
+                    schema: (identifier)
+                    key: (identifier)
+                    key: (identifier)))))
+            (node_body
+              (node
+                tag: (path
+                  (identifier))
+                (actuals
+                  (binary_expression
+                    left: (field_expression
+                      object: (field_expression
+                        object: (path_expression
+                          (path
+                            (identifier)))
+                        name: (identifier))
+                      name: (identifier))
+                    right: (string))
+                  (named_actual
+                    name: (identifier)
+                    value: (boolean))
+                  (named_actual
+                    name: (identifier)
+                    value: (dimension))))
+              (node
+                tag: (path
+                  (type_identifier))
+                (actuals
+                  (named_actual
+                    name: (identifier)
+                    value: (writable
+                      name: (identifier)
+                      (place_field
+                        name: (identifier)))
+                    (commit_policy
+                      (commit_trigger)
+                      (commit_trigger)))
+                  (named_actual
+                    name: (identifier)
+                    value: (dimension))))))
+          (node
+            tag: (path
+              (type_identifier))
+            handle: (handle
+              name: (identifier))
+            (actuals
+              (named_actual
+                name: (identifier)
+                value: (writable
+                  name: (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (dimension))
+              (named_actual
+                name: (identifier)
+                value: (dimension)))
+            (node_body
+              (fill_slot
+                name: (identifier)
+                (body
+                  (node
+                    tag: (path
+                      (identifier))
+                    handle: (handle
+                      name: (identifier))
+                    (actuals
+                      (named_actual
+                        name: (identifier)
+                        value: (dimension))
+                      (named_actual
+                        name: (identifier)
+                        value: (token_query
+                          (token_path
+                            schema: (identifier)
+                            key: (identifier)
+                            key: (identifier))))
+                      (named_actual
+                        name: (identifier)
+                        value: (path_expression
+                          (path
+                            (identifier)))))
+                    (node_body
+                      (for_node
+                        item: (local_binding
+                          name: (identifier))
+                        index: (local_binding
+                          name: (identifier))
+                        source: (for_source
+                          (directive_attachment
+                            adapter: (path_expression
+                              (path
+                                (identifier)))
+                            (virtual_option
+                              value: (dimension))
+                            (virtual_option
+                              value: (number))
+                            (virtual_option
+                              value: (number))))
+                        (body
+                          (node
+                            tag: (path
+                              (identifier))
+                            (actuals
+                              (named_actual
+                                name: (identifier)
+                                value: (list_expression
+                                  (call_expression
+                                    function: (path
+                                      (type_identifier))
+                                    (arguments
+                                      (named_argument
+                                        name: (identifier)
+                                        value: (binary_expression
+                                          left: (field_expression
+                                            object: (path_expression
+                                              (path
+                                                (identifier)))
+                                            name: (identifier))
+                                          right: (path_expression
+                                            (path
+                                              (identifier)))))))
+                                  (conditional_expression
+                                    condition: (path_expression
+                                      (path
+                                        (identifier)))
+                                    consequence: (path_expression
+                                      (path
+                                        (type_identifier)))
+                                    alternative: (null))))
+                              (named_actual
+                                name: (identifier)
+                                value: (dimension))
+                              (named_actual
+                                name: (identifier)
+                                value: (dimension))
+                              (named_actual
+                                name: (identifier)
+                                value: (dot_variant
+                                  name: (identifier)))
+                              (named_actual
+                                name: (identifier)
+                                value: (binary_expression
+                                  left: (field_expression
+                                    object: (path_expression
+                                      (path
+                                        (identifier)))
+                                    name: (identifier))
+                                  right: (dimension))))
+                            (node_body
+                              (when_block
+                                condition: (field_expression
+                                  object: (path_expression
+                                    (path
+                                      (identifier)))
+                                  name: (identifier))
+                                (skin_leaf_body
+                                  (property
+                                    name: (identifier)
+                                    value: (token_query
+                                      (token_path
+                                        schema: (identifier)
+                                        key: (identifier)
+                                        key: (identifier))))))
+                              (line_comment)
+                              (on_handler
+                                event: (identifier)
+                                (handler_body
+                                  (set_statement
+                                    target: (writable
+                                      name: (identifier))
+                                    value: (field_expression
+                                      object: (path_expression
+                                        (path
+                                          (identifier)))
+                                      name: (identifier)))
+                                  (emit_statement
+                                    target: (name
+                                      (identifier))
+                                    (arguments
+                                      (named_argument
+                                        name: (identifier)
+                                        value: (field_expression
+                                          object: (path_expression
+                                            (path
+                                              (identifier)))
+                                          name: (identifier)))))))
+                              (node
+                                tag: (path
+                                  (identifier))
+                                (actuals
+                                  (field_expression
+                                    object: (path_expression
+                                      (path
+                                        (identifier)))
+                                    name: (identifier))
+                                  (named_actual
+                                    name: (identifier)
+                                    value: (boolean))))))))))))
+              (fill_slot
+                name: (identifier)
+                (body
+                  (node
+                    tag: (path
+                      (identifier))
+                    handle: (handle
+                      name: (identifier))
+                    (actuals
+                      (named_actual
+                        name: (identifier)
+                        value: (dimension))
+                      (named_actual
+                        name: (identifier)
+                        value: (token_query
+                          (token_path
+                            schema: (identifier)
+                            key: (identifier)
+                            key: (identifier)))))
+                    (node_body
+                      (if_node
+                        (if_condition
+                          (if_let
+                            (pattern
+                              (local_binding
+                                name: (identifier)))
+                            value: (path_expression
+                              (path
+                                (identifier)))))
+                        (body
+                          (node
+                            tag: (path
+                              (identifier))
+                            (actuals
+                              (named_actual
+                                name: (identifier)
+                                value: (dimension))
+                              (named_actual
+                                name: (identifier)
+                                value: (dot_variant
+                                  name: (identifier)))
+                              (named_actual
+                                name: (identifier)
+                                value: (token_query
+                                  (token_path
+                                    schema: (identifier)
+                                    key: (identifier)
+                                    key: (identifier))))
+                              (named_actual
+                                name: (identifier)
+                                value: (record_expression
+                                  (record_field
+                                    name: (identifier)
+                                    value: (path_expression
+                                      (path
+                                        (identifier))))
+                                  (record_field
+                                    name: (identifier)
+                                    value: (dimension))
+                                  (record_field
+                                    name: (identifier)
+                                    value: (dimension)))))
+                            (node_body
+                              (node
+                                tag: (path
+                                  (type_identifier))
+                                (actuals
+                                  (named_actual
+                                    name: (identifier)
+                                    value: (field_expression
+                                      object: (path_expression
+                                        (path
+                                          (identifier)))
+                                      name: (identifier)))
+                                  (named_actual
+                                    name: (identifier)
+                                    value: (boolean)))
+                                (node_body
+                                  (node
+                                    tag: (path
+                                      (type_identifier))
+                                    (actuals
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (string))
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (writable
+                                          name: (identifier)
+                                          (place_field
+                                            name: (identifier))))))
+                                  (node
+                                    tag: (path
+                                      (type_identifier))
+                                    (actuals
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (string))
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (boolean)))
+                                    (node_body
+                                      (node
+                                        tag: (path
+                                          (type_identifier))
+                                        (actuals
+                                          (named_actual
+                                            name: (identifier)
+                                            value: (string))
+                                          (named_actual
+                                            name: (identifier)
+                                            value: (writable
+                                              name: (identifier)
+                                              (place_field
+                                                name: (identifier))))))))))
+                              (node
+                                tag: (path
+                                  (identifier))
+                                handle: (handle
+                                  name: (identifier))
+                                (actuals
+                                  (named_actual
+                                    name: (identifier)
+                                    value: (dot_variant
+                                      name: (identifier)))
+                                  (named_actual
+                                    name: (identifier)
+                                    value: (dimension))
+                                  (named_actual
+                                    name: (identifier)
+                                    value: (dot_variant
+                                      name: (identifier)))
+                                  (named_actual
+                                    name: (identifier)
+                                    value: (token_query
+                                      (token_path
+                                        schema: (identifier)
+                                        key: (identifier)
+                                        key: (identifier)))))
+                                (directive_attachment
+                                  (arguments
+                                    (named_argument
+                                      name: (identifier)
+                                      value: (dot_variant
+                                        name: (identifier)))))
+                                (node_body
+                                  (when_block
+                                    condition: (binary_expression
+                                      left: (field_expression
+                                        object: (path_expression
+                                          (path
+                                            (identifier)))
+                                        name: (identifier))
+                                      right: (dimension))
+                                    (skin_leaf_body
+                                      (property
+                                        name: (identifier)
+                                        value: (dot_variant
+                                          name: (identifier)))))
+                                  (node
+                                    tag: (path
+                                      (identifier))
+                                    (actuals
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (dimension))
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (dot_variant
+                                          name: (identifier)))
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (token_query
+                                          (token_path
+                                            schema: (identifier)
+                                            key: (identifier)
+                                            key: (identifier))))
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (token_query
+                                          (token_path
+                                            schema: (identifier)
+                                            key: (identifier)
+                                            key: (identifier)))))
+                                    (node_body
+                                      (node
+                                        tag: (path
+                                          (identifier))
+                                        (actuals
+                                          (string)))))
+                                  (node
+                                    tag: (path
+                                      (identifier))
+                                    (actuals
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (dimension))
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (dot_variant
+                                          name: (identifier)))
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (token_query
+                                          (token_path
+                                            schema: (identifier)
+                                            key: (identifier)
+                                            key: (identifier))))
+                                      (named_actual
+                                        name: (identifier)
+                                        value: (token_query
+                                          (token_path
+                                            schema: (identifier)
+                                            key: (identifier)
+                                            key: (identifier)))))
+                                    (node_body
+                                      (node
+                                        tag: (path
+                                          (identifier))
+                                        (actuals
+                                          (string))))))))))
+                        (else_node
+                          (body
+                            (node
+                              tag: (path
+                                (identifier))
+                              (actuals
+                                (named_actual
+                                  name: (identifier)
+                                  value: (dimension))
+                                (named_actual
+                                  name: (identifier)
+                                  value: (dot_variant
+                                    name: (identifier)))
+                                (named_actual
+                                  name: (identifier)
+                                  value: (dot_variant
+                                    name: (identifier))))
+                              (node_body
+                                (node
+                                  tag: (path
+                                    (identifier))
+                                  (actuals
+                                    (string)
+                                    (named_actual
+                                      name: (identifier)
+                                      value: (token_query
+                                        (token_path
+                                          schema: (identifier)
+                                          key: (identifier)
+                                          key: (identifier))))))))))))))))))))))
+
+==================
+Production exemplar B: RPG inventory skin and mod
+==================
+@fret(1)
+import "@fret_ui/game/tokens.fret" as hud
+import { TransferSlotItem } from "@fret_ui/game/types.fret"
+
+export enum Rarity {
+    Common,
+    Rare,
+    Epic,
+    Legendary,
+}
+export enum SlotState { Ready, Cooldown, Oom, Locked }
+
+export skin AbilitySlotSkin(rarity: Rarity? = .Common, state: SlotState = .Ready) {
+    size: 64dp
+    pad: 4dp
+    bg: $hud.panel
+    radius: $hud.radius
+    border: { width: 1px, color: $hud.outline }
+    color: $hud.ink
+    font_family: $hud.font
+    cursor: .pointer
+
+    when rarity == .Epic { border_color: $hud.rarity.epic }
+    when rarity == .Legendary { border_color: $hud.rarity.legendary }
+    when .hover && state != .Locked {
+        bg: $hud.panel_hover
+        transform: { scale: 1.04 }
+    }
+    when .pressed && state != .Locked { transform: { scale: 0.98 } }
+    when .focus_visible { outline: { width: 2dp, color: $hud.focus_ring } }
+    when .dragging { opacity: 0.72 }
+
+    part badge {
+        pad_x: 4dp
+        radius: 3dp
+        font_size: 0.65rem
+        font_weight: 700
+        when rarity == .Legendary { bg: $hud.rarity.legendary; color: #0b0d12 }
+    }
+    part hotkey {
+        font_size: 0.7rem
+        color: $hud.ink_muted
+        when state == .Cooldown || state == .Oom { opacity: 0.35 }
+        when .hover { color: $hud.ink } // projects automatically from host stack .hover
+    }
+}
+
+export component InventoryTransfer(
+    slots: List<TransferSlotItem> = [],
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::SlotTransfer {
+    row &transfer(wrap: true, gap: 8dp, ...root, hit: .passthrough) as export part root: Skin<Paint> {
+        for item in slots key item.id {
+            stack(skin: AbilitySlotSkin(rarity: item.rarity, state: item.state)) as export part slot: Skin<Paint, Typography> {
+                icon(item.icon, size: 36dp, anchor: .center)
+                if item.stacks > 1 {
+                    frame(anchor: .bottom_end) as export part badge: Skin<Paint, Typography> {
+                        text(f"x{item.stacks}")
+                    }
+                }
+                text(item.hotkey, anchor: .top_start) as export part hotkey: Skin<Typography>
+            }
+        }
+    }
+}
+
+@mod override InventoryTransfer {
+    part slot {
+        bg: #171222
+        when .hover { border: { color: #ff9f1c } } // per-field border desugaring; legal under Paint
+    }
+    part badge {
+        bg: #ffd166
+        color: #120d1a
+    }
+}
+
+export component StreamerLobbyBadge(lobby_code: Secret<String>) {
+    row(align_y: .center, gap: 8dp) {
+        text("Lobby:", color: $hud.ink_muted)
+        text(lobby_code, w: 140dp, truncate: true) // locks clip + constant 1*line_height + static primary-font baseline + zero scrollable overflow
+    }
+}
+
+---
+
+(source_file
+  (revision_header)
+  (import_declaration
+    path: (string)
+    alias: (identifier))
+  (import_declaration
+    (import_list
+      (import_item
+        name: (type_identifier)))
+    path: (string))
+  (enum_declaration
+    (visibility)
+    name: (type_identifier)
+    (enum_body
+      (enum_case
+        name: (type_identifier))
+      (enum_case
+        name: (type_identifier))
+      (enum_case
+        name: (type_identifier))
+      (enum_case
+        name: (type_identifier))))
+  (enum_declaration
+    (visibility)
+    name: (type_identifier)
+    (enum_body
+      (enum_case
+        name: (type_identifier))
+      (enum_case
+        name: (type_identifier))
+      (enum_case
+        name: (type_identifier))
+      (enum_case
+        name: (type_identifier))))
+  (skin_declaration
+    (visibility)
+    name: (type_identifier)
+    (skin_parameters
+      (skin_parameter
+        name: (identifier)
+        type: (discrete_type
+          (name
+            (type_identifier)))
+        value: (dot_variant
+          name: (type_identifier)))
+      (skin_parameter
+        name: (identifier)
+        type: (discrete_type
+          (name
+            (type_identifier)))
+        value: (dot_variant
+          name: (type_identifier))))
+    (skin_body
+      (property
+        name: (identifier)
+        value: (dimension))
+      (property
+        name: (identifier)
+        value: (dimension))
+      (property
+        name: (identifier)
+        value: (token_query
+          (token_path
+            schema: (identifier)
+            key: (identifier))))
+      (property
+        name: (identifier)
+        value: (token_query
+          (token_path
+            schema: (identifier)
+            key: (identifier))))
+      (property
+        name: (identifier)
+        value: (record_expression
+          (record_field
+            name: (identifier)
+            value: (dimension))
+          (record_field
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier))))))
+      (property
+        name: (identifier)
+        value: (token_query
+          (token_path
+            schema: (identifier)
+            key: (identifier))))
+      (property
+        name: (identifier)
+        value: (token_query
+          (token_path
+            schema: (identifier)
+            key: (identifier))))
+      (property
+        name: (identifier)
+        value: (dot_variant
+          name: (identifier)))
+      (when_block
+        condition: (binary_expression
+          left: (path_expression
+            (path
+              (identifier)))
+          right: (dot_variant
+            name: (type_identifier)))
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier))))))
+      (when_block
+        condition: (binary_expression
+          left: (path_expression
+            (path
+              (identifier)))
+          right: (dot_variant
+            name: (type_identifier)))
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)
+                key: (identifier))))))
+      (when_block
+        condition: (binary_expression
+          left: (dot_variant
+            name: (identifier))
+          right: (binary_expression
+            left: (path_expression
+              (path
+                (identifier)))
+            right: (dot_variant
+              name: (type_identifier))))
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier))))
+          (property
+            name: (identifier)
+            value: (record_expression
+              (record_field
+                name: (identifier)
+                value: (number))))))
+      (when_block
+        condition: (binary_expression
+          left: (dot_variant
+            name: (identifier))
+          right: (binary_expression
+            left: (path_expression
+              (path
+                (identifier)))
+            right: (dot_variant
+              name: (type_identifier))))
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (record_expression
+              (record_field
+                name: (identifier)
+                value: (number))))))
+      (when_block
+        condition: (dot_variant
+          name: (identifier))
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (record_expression
+              (record_field
+                name: (identifier)
+                value: (dimension))
+              (record_field
+                name: (identifier)
+                value: (token_query
+                  (token_path
+                    schema: (identifier)
+                    key: (identifier))))))))
+      (when_block
+        condition: (dot_variant
+          name: (identifier))
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (number))))
+      (part_skin
+        name: (identifier)
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (dimension))
+          (property
+            name: (identifier)
+            value: (dimension))
+          (property
+            name: (identifier)
+            value: (dimension))
+          (property
+            name: (identifier)
+            value: (number))
+          (when_block
+            condition: (binary_expression
+              left: (path_expression
+                (path
+                  (identifier)))
+              right: (dot_variant
+                name: (type_identifier)))
+            (skin_leaf_body
+              (property
+                name: (identifier)
+                value: (token_query
+                  (token_path
+                    schema: (identifier)
+                    key: (identifier)
+                    key: (identifier))))
+              (property
+                name: (identifier)
+                value: (color))))))
+      (part_skin
+        name: (identifier)
+        (skin_leaf_body
+          (property
+            name: (identifier)
+            value: (dimension))
+          (property
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier))))
+          (when_block
+            condition: (binary_expression
+              left: (binary_expression
+                left: (path_expression
+                  (path
+                    (identifier)))
+                right: (dot_variant
+                  name: (type_identifier)))
+              right: (binary_expression
+                left: (path_expression
+                  (path
+                    (identifier)))
+                right: (dot_variant
+                  name: (type_identifier))))
+            (skin_leaf_body
+              (property
+                name: (identifier)
+                value: (number))))
+          (when_block
+            condition: (dot_variant
+              name: (identifier))
+            (skin_leaf_body
+              (property
+                name: (identifier)
+                value: (token_query
+                  (token_path
+                    schema: (identifier)
+                    key: (identifier))))))
+          (line_comment)))))
+  (component_declaration
+    (visibility)
+    name: (type_identifier)
+    (component_parameters
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))
+            (type_arguments
+              (type
+                (named_type
+                  (name
+                    (type_identifier)))))))
+        value: (list_expression))
+      (root_parameter
+        (capabilities
+          (type_identifier)
+          (type_identifier)
+          (type_identifier))))
+    (wraps_clause
+      controller: (path
+        (identifier)
+        (type_identifier)))
+    (component_body
+      (node
+        tag: (path
+          (identifier))
+        handle: (handle
+          name: (identifier))
+        (actuals
+          (named_actual
+            name: (identifier)
+            value: (boolean))
+          (named_actual
+            name: (identifier)
+            value: (dimension))
+          (root_spread)
+          (named_actual
+            name: (identifier)
+            value: (dot_variant
+              name: (identifier))))
+        (part_attachment
+          name: (identifier)
+          (part_capabilities
+            (capabilities
+              (type_identifier))))
+        (node_body
+          (for_node
+            item: (local_binding
+              name: (identifier))
+            source: (for_source
+              value: (path_expression
+                (path
+                  (identifier)))
+              key: (field_expression
+                object: (path_expression
+                  (path
+                    (identifier)))
+                name: (identifier)))
+            (body
+              (node
+                tag: (path
+                  (identifier))
+                (actuals
+                  (named_actual
+                    name: (identifier)
+                    value: (call_expression
+                      function: (path
+                        (type_identifier))
+                      (arguments
+                        (named_argument
+                          name: (identifier)
+                          value: (field_expression
+                            object: (path_expression
+                              (path
+                                (identifier)))
+                            name: (identifier)))
+                        (named_argument
+                          name: (identifier)
+                          value: (field_expression
+                            object: (path_expression
+                              (path
+                                (identifier)))
+                            name: (identifier)))))))
+                (part_attachment
+                  name: (identifier)
+                  (part_capabilities
+                    (capabilities
+                      (type_identifier)
+                      (type_identifier))))
+                (node_body
+                  (node
+                    tag: (path
+                      (identifier))
+                    (actuals
+                      (field_expression
+                        object: (path_expression
+                          (path
+                            (identifier)))
+                        name: (identifier))
+                      (named_actual
+                        name: (identifier)
+                        value: (dimension))
+                      (named_actual
+                        name: (identifier)
+                        value: (dot_variant
+                          name: (identifier)))))
+                  (if_node
+                    (if_condition
+                      (binary_expression
+                        left: (field_expression
+                          object: (path_expression
+                            (path
+                              (identifier)))
+                          name: (identifier))
+                        right: (number)))
+                    (body
+                      (node
+                        tag: (path
+                          (identifier))
+                        (actuals
+                          (named_actual
+                            name: (identifier)
+                            value: (dot_variant
+                              name: (identifier))))
+                        (part_attachment
+                          name: (identifier)
+                          (part_capabilities
+                            (capabilities
+                              (type_identifier)
+                              (type_identifier))))
+                        (node_body
+                          (node
+                            tag: (path
+                              (identifier))
+                            (actuals
+                              (format_string
+                                (format_text)
+                                (interpolation
+                                  (field_expression
+                                    object: (path_expression
+                                      (path
+                                        (identifier)))
+                                    name: (identifier))))))))))
+                  (node
+                    tag: (path
+                      (identifier))
+                    (actuals
+                      (field_expression
+                        object: (path_expression
+                          (path
+                            (identifier)))
+                        name: (identifier))
+                      (named_actual
+                        name: (identifier)
+                        value: (dot_variant
+                          name: (identifier))))
+                    (part_attachment
+                      name: (identifier)
+                      (part_capabilities
+                        (capabilities
+                          (type_identifier)))))))))))))
+  (mod_override
+    target: (path
+      (type_identifier))
+    (mod_body
+      (mod_part
+        name: (identifier)
+        (mod_part_body
+          (property
+            name: (identifier)
+            value: (color))
+          (when_block
+            condition: (dot_variant
+              name: (identifier))
+            (mod_part_body
+              (property
+                name: (identifier)
+                value: (record_expression
+                  (record_field
+                    name: (identifier)
+                    value: (color))))))
+          (line_comment)))
+      (mod_part
+        name: (identifier)
+        (mod_part_body
+          (property
+            name: (identifier)
+            value: (color))
+          (property
+            name: (identifier)
+            value: (color))))))
+  (component_declaration
+    (visibility)
+    name: (type_identifier)
+    (component_parameters
+      (component_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (name
+              (type_identifier))
+            (type_arguments
+              (type
+                (named_type
+                  (name
+                    (type_identifier)))))))))
+    (component_body
+      (node
+        tag: (path
+          (identifier))
+        (actuals
+          (named_actual
+            name: (identifier)
+            value: (dot_variant
+              name: (identifier)))
+          (named_actual
+            name: (identifier)
+            value: (dimension)))
+        (node_body
+          (node
+            tag: (path
+              (identifier))
+            (actuals
+              (string)
+              (named_actual
+                name: (identifier)
+                value: (token_query
+                  (token_path
+                    schema: (identifier)
+                    key: (identifier))))))
+          (node
+            tag: (path
+              (identifier))
+            (actuals
+              (path_expression
+                (path
+                  (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (dimension))
+              (named_actual
+                name: (identifier)
+                value: (boolean)))
+            (line_comment)))))))
+
+==================
+Production exemplar C: 120Hz combat HUD
+==================
+@fret(1)
+import "@fret_ui/game/tokens.fret" as hud
+import { ProgressBar } from "@fret_ui/game/controls.fret"
+
+export enum HudPhase { Hidden, Intro, CutIn }
+extern readonly phase: HudPhase = "hud.phase"
+extern readonly threat_angle: Angle = "hud.threat_angle"
+extern readonly ult_energy: Number = "hud.ult_energy"
+extern readonly ult_energy_max: Number = "hud.ult_energy_max"
+action ultimate() = "phantom.ultimate"
+
+keyframes plate_in { from { opacity: 0 } to { opacity: 1.0 } }
+keyframes plate_out { from { opacity: 1.0 } to { opacity: 0 } }
+
+export component PhantomHud() {
+    choreography hud_flow(phase) {
+        from .Hidden | .Intro -> .CutIn {
+            handoff: .overlap(40ms)
+            cue("phantom/cutin", haptic: .heavy)
+            &cutin { play plate_in duration: 160ms curve: .ease_out phase: .enter at 40ms }
+        }
+        from .CutIn -> .Hidden {
+            handoff: .wait_exit
+            &cutin { play plate_out duration: 80ms curve: .linear phase: .exit }
+        }
+    }
+
+    hud_layer &root(safe_area: .title, color: $hud.ink, font_family: $hud.font)
+        @input_seat(.hud)
+        @portal_host(space: .local, clip: .panel, modal: .local) {
+        row &compass_bar(anchor: .top, w: 1fr, h: 32dp, align_x: .center, align_y: .center) {
+            text("N  000°  NE", text_style: $hud.type.compass, font_numeric: .tabular)
+        }
+
+        icon(
+            $hud.icons.threat_arc,
+            size: 128dp,
+            anchor: .center,
+            transform: { rotate: threat_angle },
+            a11y: .decorative,
+        )
+
+        col &ult_bar(anchor: .bottom_center, offset_y: -12dp, w: clamp(220dp, 18rem, 420dp), gap: 6dp) {
+            ProgressBar(value: ult_energy_max > 0.0 ? ratio(ult_energy / ult_energy_max) : 0, w: 1fr, h: 8dp)
+            rich_text(
+                t("hud.hold", args: { ability: "Rift" }, inline: { key: input_prompt(ultimate, seat: .hud) }),
+                w: 1fr,
+                text_align: .center,
+            )
+        }
+
+        if phase == .CutIn {
+            frame &cutin(
+                anchor: .center,
+                pad_x: 32dp,
+                pad_y: 16dp,
+                bg: linear_rgba($env.hdr_headroom, 0.12, 0.04, 1.0),
+            ) @portal(to: &root) {
+                text("RIFT OPEN", font_size: 2rem, font_weight: 800, line_height: 1.1x, letter_spacing: 0.08rem)
+            }
+        }
+    }
+}
+
+---
+
+(source_file
+  (revision_header)
+  (import_declaration
+    path: (string)
+    alias: (identifier))
+  (import_declaration
+    (import_list
+      (import_item
+        name: (type_identifier)))
+    path: (string))
+  (enum_declaration
+    (visibility)
+    name: (type_identifier)
+    (enum_body
+      (enum_case
+        name: (type_identifier))
+      (enum_case
+        name: (type_identifier))
+      (enum_case
+        name: (type_identifier))))
+  (extern_declaration
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    host: (string))
+  (extern_declaration
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    host: (string))
+  (extern_declaration
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    host: (string))
+  (extern_declaration
+    name: (identifier)
+    type: (type
+      (named_type
+        (name
+          (type_identifier))))
+    host: (string))
+  (action_declaration
+    name: (identifier)
+    (signature)
+    host: (string))
+  (keyframes_declaration
+    name: (identifier)
+    (keyframes_body
+      (keyframe
+        (keyframe_body
+          (property
+            name: (identifier)
+            value: (number))))
+      (keyframe
+        (keyframe_body
+          (property
+            name: (identifier)
+            value: (number))))))
+  (keyframes_declaration
+    name: (identifier)
+    (keyframes_body
+      (keyframe
+        (keyframe_body
+          (property
+            name: (identifier)
+            value: (number))))
+      (keyframe
+        (keyframe_body
+          (property
+            name: (identifier)
+            value: (number))))))
+  (component_declaration
+    (visibility)
+    name: (type_identifier)
+    (component_parameters)
+    (component_body
+      (choreography
+        name: (identifier)
+        value: (path_expression
+          (path
+            (identifier)))
+        (choreography_body
+          (edge
+            from: (edge_states
+              (edge_state
+                (type_identifier))
+              (edge_state
+                (type_identifier)))
+            to: (edge_states
+              (edge_state
+                (type_identifier)))
+            (edge_body
+              (handoff
+                value: (dot_variant
+                  name: (identifier)
+                  (arguments
+                    (dimension))))
+              (motion_cue
+                (string)
+                (named_argument
+                  name: (identifier)
+                  value: (dot_variant
+                    name: (identifier))))
+              (motion_target
+                (handle
+                  name: (identifier))
+                (track_body
+                  (track
+                    name: (name
+                      (identifier))
+                    (track_field
+                      value: (dimension))
+                    (track_field
+                      value: (dot_variant
+                        name: (identifier)))
+                    (track_field
+                      value: (dot_variant
+                        name: (identifier)))
+                    (track_offset
+                      value: (dimension)))))))
+          (edge
+            from: (edge_states
+              (edge_state
+                (type_identifier)))
+            to: (edge_states
+              (edge_state
+                (type_identifier)))
+            (edge_body
+              (handoff
+                value: (dot_variant
+                  name: (identifier)))
+              (motion_target
+                (handle
+                  name: (identifier))
+                (track_body
+                  (track
+                    name: (name
+                      (identifier))
+                    (track_field
+                      value: (dimension))
+                    (track_field
+                      value: (dot_variant
+                        name: (identifier)))
+                    (track_field
+                      value: (dot_variant
+                        name: (identifier))))))))))
+      (node
+        tag: (path
+          (identifier))
+        handle: (handle
+          name: (identifier))
+        (actuals
+          (named_actual
+            name: (identifier)
+            value: (dot_variant
+              name: (identifier)))
+          (named_actual
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier))))
+          (named_actual
+            name: (identifier)
+            value: (token_query
+              (token_path
+                schema: (identifier)
+                key: (identifier)))))
+        (directive_attachment
+          (arguments
+            (dot_variant
+              name: (identifier))))
+        (directive_attachment
+          (arguments
+            (named_argument
+              name: (identifier)
+              value: (dot_variant
+                name: (identifier)))
+            (named_argument
+              name: (identifier)
+              value: (dot_variant
+                name: (identifier)))
+            (named_argument
+              name: (identifier)
+              value: (dot_variant
+                name: (identifier)))))
+        (node_body
+          (node
+            tag: (path
+              (identifier))
+            handle: (handle
+              name: (identifier))
+            (actuals
+              (named_actual
+                name: (identifier)
+                value: (dot_variant
+                  name: (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (dimension))
+              (named_actual
+                name: (identifier)
+                value: (dimension))
+              (named_actual
+                name: (identifier)
+                value: (dot_variant
+                  name: (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (dot_variant
+                  name: (identifier))))
+            (node_body
+              (node
+                tag: (path
+                  (identifier))
+                (actuals
+                  (string)
+                  (named_actual
+                    name: (identifier)
+                    value: (token_query
+                      (token_path
+                        schema: (identifier)
+                        key: (identifier)
+                        key: (identifier))))
+                  (named_actual
+                    name: (identifier)
+                    value: (dot_variant
+                      name: (identifier)))))))
+          (node
+            tag: (path
+              (identifier))
+            (actuals
+              (token_query
+                (token_path
+                  schema: (identifier)
+                  key: (identifier)
+                  key: (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (dimension))
+              (named_actual
+                name: (identifier)
+                value: (dot_variant
+                  name: (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (record_expression
+                  (record_field
+                    name: (identifier)
+                    value: (path_expression
+                      (path
+                        (identifier))))))
+              (named_actual
+                name: (identifier)
+                value: (dot_variant
+                  name: (identifier)))))
+          (node
+            tag: (path
+              (identifier))
+            handle: (handle
+              name: (identifier))
+            (actuals
+              (named_actual
+                name: (identifier)
+                value: (dot_variant
+                  name: (identifier)))
+              (named_actual
+                name: (identifier)
+                value: (unary_expression
+                  operand: (dimension)))
+              (named_actual
+                name: (identifier)
+                value: (call_expression
+                  function: (path
+                    (identifier))
+                  (arguments
+                    (dimension)
+                    (dimension)
+                    (dimension))))
+              (named_actual
+                name: (identifier)
+                value: (dimension)))
+            (node_body
+              (node
+                tag: (path
+                  (type_identifier))
+                (actuals
+                  (named_actual
+                    name: (identifier)
+                    value: (conditional_expression
+                      condition: (binary_expression
+                        left: (path_expression
+                          (path
+                            (identifier)))
+                        right: (number))
+                      consequence: (call_expression
+                        function: (path
+                          (identifier))
+                        (arguments
+                          (binary_expression
+                            left: (path_expression
+                              (path
+                                (identifier)))
+                            right: (path_expression
+                              (path
+                                (identifier))))))
+                      alternative: (number)))
+                  (named_actual
+                    name: (identifier)
+                    value: (dimension))
+                  (named_actual
+                    name: (identifier)
+                    value: (dimension))))
+              (node
+                tag: (path
+                  (identifier))
+                (actuals
+                  (call_expression
+                    function: (path
+                      (identifier))
+                    (arguments
+                      (string)
+                      (named_argument
+                        name: (identifier)
+                        value: (record_expression
+                          (record_field
+                            name: (identifier)
+                            value: (string))))
+                      (named_argument
+                        name: (identifier)
+                        value: (record_expression
+                          (record_field
+                            name: (identifier)
+                            value: (call_expression
+                              function: (path
+                                (identifier))
+                              (arguments
+                                (path_expression
+                                  (path
+                                    (identifier)))
+                                (named_argument
+                                  name: (identifier)
+                                  value: (dot_variant
+                                    name: (identifier))))))))))
+                  (named_actual
+                    name: (identifier)
+                    value: (dimension))
+                  (named_actual
+                    name: (identifier)
+                    value: (dot_variant
+                      name: (identifier)))))))
+          (if_node
+            (if_condition
+              (binary_expression
+                left: (path_expression
+                  (path
+                    (identifier)))
+                right: (dot_variant
+                  name: (type_identifier))))
+            (body
+              (node
+                tag: (path
+                  (identifier))
+                handle: (handle
+                  name: (identifier))
+                (actuals
+                  (named_actual
+                    name: (identifier)
+                    value: (dot_variant
+                      name: (identifier)))
+                  (named_actual
+                    name: (identifier)
+                    value: (dimension))
+                  (named_actual
+                    name: (identifier)
+                    value: (dimension))
+                  (named_actual
+                    name: (identifier)
+                    value: (call_expression
+                      function: (path
+                        (identifier))
+                      (arguments
+                        (token_query
+                          (token_path
+                            schema: (identifier)
+                            key: (identifier)))
+                        (number)
+                        (number)
+                        (number)))))
+                (directive_attachment
+                  (arguments
+                    (named_argument
+                      name: (identifier)
+                      value: (handle
+                        name: (identifier)))))
+                (node_body
+                  (node
+                    tag: (path
+                      (identifier))
+                    (actuals
+                      (string)
+                      (named_actual
+                        name: (identifier)
+                        value: (dimension))
+                      (named_actual
+                        name: (identifier)
+                        value: (number))
+                      (named_actual
+                        name: (identifier)
+                        value: (dimension))
+                      (named_actual
+                        name: (identifier)
+                        value: (dimension)))))))))))))
+
+==================
+Legacy CSS selector and cascade syntax is not a Route Omega construct
+:error
+==================
+@fret(1)
+layer base { color: red }
+style (.button) { color: #fff }
+@style-facts { tone: Tone }
+let old = $(accent)
+
+---
