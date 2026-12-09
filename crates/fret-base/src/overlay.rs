@@ -1,4 +1,4 @@
-use fret_core::{NodeId, TreeError, UiTree, behaviors::Layer};
+use fret_core::{NodeId, SeatStamp, TreeError, UiTree, behaviors::Layer};
 
 pub use fret_core::behaviors::{DismissAttempt, DismissReason};
 
@@ -31,7 +31,7 @@ impl OverlayOpenState {
         layer: Layer,
     ) -> Result<(), TreeError> {
         if self.requested_open {
-            present_managed_layer(tree, surface, layer)?;
+            present_managed_layer(tree, surface, layer, None)?;
             self.presented = true;
         }
         Ok(())
@@ -61,9 +61,14 @@ pub(crate) fn present_managed_layer(
     tree: &mut UiTree,
     surface: NodeId,
     mut layer: Layer,
+    opening_seat: Option<SeatStamp>,
 ) -> Result<(), TreeError> {
     layer.managed_dismissal = true;
-    let result = tree.open_layer(surface, layer);
+    let result = if let Some(stamp) = opening_seat.filter(|&stamp| tree.is_seat_stamp_live(stamp)) {
+        tree.open_layer_for_seat(surface, layer, stamp.seat)
+    } else {
+        tree.open_layer(surface, layer)
+    };
     if matches!(result, Err(TreeError::MountOverlayLimit(_))) {
         let _ = tree.park_layer(layer.root);
     }

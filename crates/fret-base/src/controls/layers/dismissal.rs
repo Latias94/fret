@@ -190,7 +190,7 @@ impl BaseRuntime {
                 {
                     if !layers.requested_open {
                         layers.hover.suppressed = true;
-                        layers.hover.dwell = None;
+                        layers.hover.clear_dwell();
                     }
                     return None;
                 }
@@ -350,7 +350,11 @@ impl BaseRuntime {
         let control = &mut self.controls[request.id];
         let previous_source = control.source;
         let previous_reason = control.reason;
+        let mut previous_opening_seat = None;
         if let Behavior::Layers(layers) = &mut control.behavior {
+            if request.open {
+                previous_opening_seat = layers.opening_seat.replace(tree.seat_stamp(request.seat));
+            }
             layers.pending_close = request.dismiss.map(|intent| PendingClose {
                 key,
                 intent,
@@ -360,6 +364,11 @@ impl BaseRuntime {
         }
         let submitted = self.submit(tree, store, request.id);
         if submitted.is_none() {
+            if request.open
+                && let Behavior::Layers(layers) = &mut self.controls[request.id].behavior
+            {
+                layers.opening_seat = previous_opening_seat;
+            }
             self.cancel_layer_close(tree, request.id, false);
             if self.controls[request.id].edit_key() == Some(key) {
                 self.cancel_edit(tree, request.id, false, request.reason);

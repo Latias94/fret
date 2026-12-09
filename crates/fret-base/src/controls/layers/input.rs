@@ -1,6 +1,22 @@
-use crate::EditKey;
+use crate::{EditKey, controls::pointer_lease::PointerRoute};
 
 use super::*;
+
+impl RoutedInput<'_> {
+    pub(in crate::runtime) fn pointer_route(&self) -> PointerRoute<'_> {
+        PointerRoute {
+            surface: self.surface,
+            seat: self.seat,
+            device: self.pointer_device,
+            event: self.event,
+            target: self.target,
+            capture_token_before: self.capture_token_before,
+            gesture_before: self.gesture_before,
+            composing: self.composing,
+            cleanup_only: self.cleanup_only,
+        }
+    }
+}
 
 impl BaseRuntime {
     /// Returns whether this route handled the input and whether it dismissed a click-through layer.
@@ -118,80 +134,11 @@ impl BaseRuntime {
             let control = &mut self.controls[id];
             let trigger = control.part(TRIGGER);
             let content = control.part(CONTENT);
-            let handle = control.part(HANDLE).or(content);
             let Behavior::Layers(layers) = &mut control.behavior else {
                 continue;
             };
-            if layers.swipe_enabled
-                && let Some(content) = content.filter(|&node| layer_live(input.tree, node))
-                && top_modal(input.tree, input.surface, content) == Some(content)
-                && layers.release.is_none()
-            {
-                let previous = layers.swipe;
-                let owner = previous.map(Swipe::owner).unwrap_or_else(|| {
-                    if matches!(
-                        input.event,
-                        InputEvent::PointerDown {
-                            id: PointerId::Touch(_),
-                            ..
-                        }
-                    ) {
-                        handle
-                            .filter(|&node| {
-                                input
-                                    .target
-                                    .is_some_and(|target| within(input.tree, target, node))
-                            })
-                            .unwrap_or(content)
-                    } else {
-                        handle.unwrap_or(content)
-                    }
-                });
-                let result = route_swipe(
-                    input,
-                    &mut layers.swipe,
-                    owner,
-                    SwipeDirection::from(layers.placement.side),
-                    layers.swipe_threshold,
-                    owner == content,
-                    now,
-                );
-                if result.changed {
-                    consumed |= result.consumed;
-                    if let Some(release) = result.release {
-                        layers.release = Some(release);
-                    } else if layers.swipe.is_none() {
-                        layers.recover_swipe(input.tree, previous);
-                    } else if layers.swipe.is_some_and(|swipe| swipe.claimed) {
-                        layers.recovery = None;
-                    }
-                    self.project(input.tree, id);
-                }
-                if let Some(release) = result.release {
-                    let close = DismissIntent::new(
-                        input.tree,
-                        EditOrigin {
-                            target: content,
-                            surface: input.surface,
-                            seat: release.seat,
-                            source: release.pointer.source(),
-                        },
-                        ChangeReason::Drag,
-                    );
-                    let proposed = close.is_some_and(|intent| {
-                        matches!(
-                            self.request_layer_close(input.tree, input.store, id, owner, intent,),
-                            LayerDismiss::Proposed(_)
-                        )
-                    });
-                    if !proposed {
-                        if let Behavior::Layers(layers) = &mut self.controls[id].behavior {
-                            let release = layers.release.take();
-                            layers.recover_swipe(input.tree, release);
-                        }
-                        self.project(input.tree, id);
-                    }
-                }
+            if layers.at_edge() {
+                consumed |= self.route_drawer_swipe(input, id, now);
             } else if layers.hover_kind()
                 && let (Some(trigger), Some(content)) = (trigger, content)
             {
@@ -208,7 +155,7 @@ impl BaseRuntime {
                     (now, layers.delay),
                 );
                 if !matches!(input.event, InputEvent::PointerMove { .. }) {
-                    hover.reconcile_pointer(
+                    hover.reconcile_pointers(
                         input.tree,
                         input.surface,
                         trigger,
@@ -247,7 +194,7 @@ impl BaseRuntime {
                                 .target
                                 .is_some_and(|target| within(input.tree, target, trigger)))
                 {
-                    hover.dwell = None;
+                    hover.clear_dwell();
                     hover.suppressed = true;
                     hover.suppressed_focus = hover
                         .focus
@@ -309,6 +256,114 @@ impl BaseRuntime {
             self.drive_hover(input.tree, input.store, id, input.surface);
         }
         (consumed, click_through_dismissed)
+    }
+
+    fn route_drawer_swipe(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        id: ControlId,
+        now: Duration,
+    ) -> bool {
+        let control = &self.controls[id];
+        let Behavior::Layers(layers) = &control.behavior else {
+            return false;
+        };
+        let Some(content) = control.part(CONTENT) else {
+            return false;
+        };
+        let direction = SwipeDirection::from(layers.placement.side);
+        let threshold = layers.swipe_threshold;
+        let previous = layers.swipe;
+        if previous.is_some_and(|swipe| !layers.swipe_is_current(input.tree, swipe, Some(content)))
+        {
+            let Behavior::Layers(layers) = &mut self.controls[id].behavior else {
+                return false;
+            };
+            layers.reset_swipe(input.tree);
+            self.project(input.tree, id);
+            return false;
+        }
+        if previous.is_none() {
+            if !layers.swipe_enabled
+                || layers.release.is_some()
+                || !layer_live(input.tree, content)
+                || top_modal(input.tree, input.surface, content) != Some(content)
+            {
+                return false;
+            }
+            let touch = matches!(
+                input.event,
+                InputEvent::PointerDown {
+                    id: PointerId::Touch(_),
+                    ..
+                }
+            );
+            let owner = control
+                .part(HANDLE)
+                .filter(|&handle| {
+                    !touch
+                        || input
+                            .target
+                            .is_some_and(|target| within(input.tree, target, handle))
+                })
+                .unwrap_or(content);
+            if let Some(swipe) = self.begin_drawer_swipe(input, id, content, owner, direction, now)
+                && let Behavior::Layers(layers) = &mut self.controls[id].behavior
+            {
+                layers.swipe = Some(swipe);
+                self.project(input.tree, id);
+            }
+            return false;
+        }
+        let owner = previous.map(Swipe::owner).unwrap_or(content);
+        let Behavior::Layers(layers) = &mut self.controls[id].behavior else {
+            return false;
+        };
+        let result = route_swipe(
+            input,
+            &mut layers.swipe,
+            owner,
+            direction,
+            threshold,
+            owner == content,
+            now,
+        );
+        if result.changed {
+            if let Some(release) = result.release {
+                layers.release = Some(release);
+            } else if layers.swipe.is_none() {
+                layers.recover_swipe(input.tree, previous);
+            } else if layers.swipe.is_some_and(|swipe| swipe.claimed) {
+                layers.recovery = None;
+            }
+            self.project(input.tree, id);
+        }
+        if let Some(release) = result.release {
+            let close = DismissIntent::new(
+                input.tree,
+                EditOrigin {
+                    target: content,
+                    surface: input.surface,
+                    seat: release.lease.seat(),
+                    source: release.lease.pointer().source(),
+                },
+                ChangeReason::Drag,
+            );
+            let proposed = close.is_some_and(|intent| {
+                matches!(
+                    self.request_layer_close(input.tree, input.store, id, owner, intent),
+                    LayerDismiss::Proposed(_)
+                )
+            });
+            if !proposed {
+                if let Behavior::Layers(layers) = &mut self.controls[id].behavior {
+                    let release = layers.release.take();
+                    layers.recover_swipe(input.tree, release);
+                }
+                self.project(input.tree, id);
+            }
+        }
+        result.consumed
     }
 
     pub(in crate::runtime) fn activate_attached_popover(

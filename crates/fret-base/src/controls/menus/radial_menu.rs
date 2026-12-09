@@ -1,9 +1,11 @@
 use std::f32::consts::TAU;
 
 use fret_core::{
-    SeatStamp, TransactionId,
-    input::{GamepadAxis, GestureSpec, PointerLockCursor},
+    SeatStamp,
+    input::{GamepadAxis, GestureSpec},
 };
+
+use crate::controls::pointer_lease::PointerLease;
 
 use super::*;
 
@@ -70,16 +72,6 @@ impl Menus {
 impl BaseRuntime {
     pub(super) fn route_radial(&mut self, input: &mut RoutedInput<'_>) -> Option<bool> {
         let contact = input.pointer_contact();
-        let released = match *input.event {
-            InputEvent::PointerUp {
-                id,
-                button: PointerButton::Primary,
-                ..
-            } if !input.cleanup_only => input
-                .capture_before
-                .filter(|capture| capture.id == id && input.target == Some(capture.target)),
-            _ => None,
-        };
         let mut lost = SmallVec::<[_; 2]>::new();
         self.radials.retain(|&contact, &mut id| {
             let Some(control) = self.controls.get(id) else {
@@ -91,31 +83,21 @@ impl BaseRuntime {
             let Some(session) = menu.pointer.filter(|session| session.contact == contact) else {
                 return false;
             };
-            let matching = session.matches(input);
-            let released = matching && session.accepts_release(input, released, control.root);
-            let cancelled = input.surface == session.surface
-                && match input.event {
-                    InputEvent::WindowFocus(false) => true,
-                    InputEvent::Cancel { seat, .. } => *seat == session.seat(),
-                    InputEvent::KeyDown { stroke, .. } => {
-                        input.seat == session.seat()
-                            && stroke.key == KeyCode::Escape
-                            && !stroke.modifiers.shortcut()
-                    }
-                    InputEvent::PointerCancel { .. } | InputEvent::PointerLeave { .. } => matching,
-                    _ => false,
-                };
-            let keep = !cancelled
-                && input.tree.interaction_root(control.root) == session.surface
-                && input.tree.pointer_device_seat(contact.0) == session.seat()
-                && input.tree.is_seat_stamp_live(session.seat_stamp)
-                && (released || session.has_capture(input.tree));
+            let keep = !session.matches_cancel(input.pointer_route())
+                && session.is_live(input.tree)
+                && (session.accepts_release(
+                    input.pointer_route(),
+                    input.capture_before,
+                    control.root,
+                ) || session.has_capture(input.tree));
             if !keep {
                 lost.push((id, session));
             }
             keep
         });
-        let lost_current = lost.iter().any(|(_, session)| session.matches(input));
+        let lost_current = lost
+            .iter()
+            .any(|(_, session)| session.matches_input(input.pointer_route()));
         let cancelled_drag = lost
             .iter()
             .any(|(_, session)| session.surface == input.surface && session.seat() == input.seat);
@@ -142,7 +124,7 @@ impl BaseRuntime {
             _ if input.cleanup_only => return None,
             _ => {}
         }
-        let Some(contact @ (device, pointer)) = contact else {
+        let Some(contact @ (_, pointer)) = contact else {
             if let Some((id, _)) = input.before.and_then(|node| self.target(input.tree, node))
                 && self.controls[id].spec.kind == ControlKind::RadialMenu
             {
@@ -246,63 +228,39 @@ impl BaseRuntime {
                 ..
             }
         );
-        let session = menu.pointer.filter(|session| session.matches(input));
+        let session = menu
+            .pointer
+            .filter(|session| session.matches_input(input.pointer_route()));
         let point = match input.event {
             InputEvent::PointerDown {
                 button: PointerButton::Primary,
                 point,
                 ..
             } if menu.pointer.is_none() => {
-                let capture = PointerCapture {
-                    id: pointer,
-                    target: root,
-                    button: PointerButton::Primary,
-                    pointer_lock: false,
-                    cancel_on_escape: true,
-                };
-                if menu.confirm_radius.is_some() {
-                    let gesture = input.tree.pointer_gesture_for_device(
-                        surface,
-                        device,
-                        pointer,
-                        capture.button,
-                    )?;
-                    let candidate = self
-                        .register_control_gesture(
+                let mut lease = PointerLease::new(input.tree, input.pointer_route(), root)?;
+                let candidate = if menu.confirm_radius.is_some() {
+                    Some(
+                        self.register_control_gesture(
                             input.tree,
-                            gesture,
+                            lease.gesture?,
                             id,
                             root,
                             GestureSpec::FreeDrag { slop: 0.0 },
                             true,
                         )
-                        .ok()?;
-                    if !input.tree.capture_gesture_edit_pointer(
-                        gesture,
-                        candidate,
-                        capture,
-                        PointerLockCursor::Visible,
-                    ) {
-                        input.tree.cancel_gesture_candidate(gesture, candidate);
-                        return None;
+                        .ok()?,
+                    )
+                } else {
+                    None
+                };
+                if !lease.claim(input.tree, candidate) {
+                    if let Some(candidate) = candidate {
+                        lease.cancel_candidate(input.tree, candidate);
                     }
-                } else if !input.tree.capture_controller_edit_pointer_for_device(
-                    device,
-                    capture,
-                    PointerLockCursor::Visible,
-                ) {
                     return None;
                 }
-                let capture_token = input
-                    .tree
-                    .controller_capture_token_for_device(device, pointer)?;
                 if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
-                    menu.pointer = Some(RadialPointer {
-                        seat_stamp: input.tree.seat_stamp(seat),
-                        surface,
-                        contact,
-                        capture_token,
-                    });
+                    menu.pointer = Some(RadialPointer(lease));
                 }
                 self.radials.insert(contact, id);
                 *point
@@ -312,7 +270,10 @@ impl BaseRuntime {
                 button: PointerButton::Primary,
                 point,
                 ..
-            } if session.is_some_and(|session| session.accepts_release(input, released, root)) => {
+            } if session.is_some_and(|session| {
+                session.accepts_release(input.pointer_route(), input.capture_before, root)
+            }) =>
+            {
                 *point
             }
             _ => return None,
@@ -364,9 +325,8 @@ impl BaseRuntime {
                 .confirm_radius
                 .zip(vector)
                 .is_some_and(|(radius, [x, y])| x.hypot(y) > radius)
-            && input
-                .tree
-                .pointer_gesture_for_device(surface, device, pointer, PointerButton::Primary)
+            && session
+                .and_then(|session| session.gesture)
                 .and_then(|gesture| input.tree.gesture_arena().sequence(gesture))
                 .is_some_and(|sequence| sequence.max_excursion > 0.0)
             && chosen.is_some_and(|target| {
@@ -732,43 +692,20 @@ impl BaseRuntime {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RadialPointer {
-    seat_stamp: SeatStamp,
-    surface: NodeId,
-    pub(super) contact: PointerContact,
-    capture_token: TransactionId,
+pub(super) struct RadialPointer(PointerLease);
+
+impl std::ops::Deref for RadialPointer {
+    type Target = PointerLease;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl RadialPointer {
-    fn seat(self) -> SeatId {
-        self.seat_stamp.seat
-    }
-
-    fn matches(self, input: &RoutedInput<'_>) -> bool {
-        self.surface == input.surface
-            && self.seat() == input.seat
-            && input.pointer_contact() == Some(self.contact)
-    }
-
-    fn accepts_release(
-        self,
-        input: &RoutedInput<'_>,
-        capture: Option<PointerCapture>,
-        root: NodeId,
-    ) -> bool {
-        input.capture_token_before == Some(self.capture_token)
-            && capture.is_some_and(|capture| capture.target == root)
-    }
-
-    fn has_capture(self, tree: &UiTree) -> bool {
-        let (device, pointer) = self.contact;
-        tree.controller_capture_token_for_device(device, pointer) == Some(self.capture_token)
-    }
-
     pub(super) fn release(self, tree: &mut UiTree, root: NodeId) {
-        if self.has_capture(tree) {
-            let (device, pointer) = self.contact;
-            let _ = tree.release_pointer_capture_for_device(device, pointer, root);
+        if self.owner.node == root {
+            self.0.release(tree);
         }
     }
 }
