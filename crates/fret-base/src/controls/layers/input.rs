@@ -3,7 +3,8 @@ use crate::EditKey;
 use super::*;
 
 impl BaseRuntime {
-    pub(in crate::runtime) fn route_layers(&mut self, input: &mut RoutedInput<'_>) -> bool {
+    /// Returns whether this route handled the input and whether it dismissed a click-through layer.
+    pub(in crate::runtime) fn route_layers(&mut self, input: &mut RoutedInput<'_>) -> (bool, bool) {
         if matches!(
             input.event,
             InputEvent::Wheel { .. }
@@ -38,10 +39,23 @@ impl BaseRuntime {
             })
         };
         let mut consumed = false;
+        let mut click_through_dismissed = false;
         let mut dismissed: SmallVec<[NodeId; 4]> = SmallVec::new();
         for attempt in attempts {
             if let Some(owner) = self.part_owner(attempt.root) {
-                consumed |= self.dismiss_layers(input.tree, input.store, owner.control, attempt);
+                let click_through = self.controls[owner.control].spec.kind == ControlKind::Popover
+                    && attempt.reason == DismissReason::PointerDownOutside
+                    && matches!(input.event, InputEvent::PointerUp { .. })
+                    && input
+                        .tree
+                        .input_activation()
+                        .is_some_and(|target| !within(input.tree, target, attempt.root));
+                let handled = self.dismiss_layers(input.tree, input.store, owner.control, attempt);
+                if click_through {
+                    click_through_dismissed |= handled;
+                } else {
+                    consumed |= handled;
+                }
                 dismissed.push(attempt.root);
             }
         }
@@ -294,7 +308,7 @@ impl BaseRuntime {
         for (_, id) in hover_ids {
             self.drive_hover(input.tree, input.store, id, input.surface);
         }
-        consumed
+        (consumed, click_through_dismissed)
     }
 
     pub(in crate::runtime) fn activate_attached_popover(

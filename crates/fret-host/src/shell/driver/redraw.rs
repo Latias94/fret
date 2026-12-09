@@ -325,16 +325,13 @@ fn control_timer_redraw<'a>(
     let next = surfaces
         .into_iter()
         .filter_map(|ui| {
-            if ui.wake_demand(ui.control_clock_ns(now)).demand == WakeDemand::ContinuousFrame {
+            let demand = ui.wake_demand(ui.control_clock_ns(now)).demand;
+            if demand == WakeDemand::ContinuousFrame {
                 continuous = true;
                 return None;
             }
-            if ui.tree.has_pending_touch_highlight() {
-                ui.next_deadline(now)
-                    .or_else(|| ui.control_timer_deadline(now))
-            } else {
-                ui.control_timer_deadline(now)
-            }
+            ui.instant_at_deadline(demand)
+                .or_else(|| ui.control_timer_deadline(now))
         })
         .min();
     if continuous || next.is_some_and(|deadline| deadline <= now) {
@@ -1714,3 +1711,35 @@ mod native_gpu_submission;
 #[cfg(test)]
 #[path = "../../../tests/support/native_frame.rs"]
 mod native_frame;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_core::{
+        GamepadRepeatSettings, InputEvent, NavDirection, NodeKind, NodeStyle, SeatId, UiTree,
+    };
+
+    #[test]
+    fn native_redraw_schedules_a_core_only_one_shot_deadline() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+        let start = ui.clock.instant_at(Duration::ZERO).unwrap();
+        ui.tree.sample_frame_time(0);
+        let _ = ui.tree.dispatch(
+            root,
+            InputEvent::GamepadNavigationHold {
+                seat: SeatId::PRIMARY,
+                direction: Some(NavDirection::Right),
+            },
+            Default::default(),
+        );
+        let _ = ui.tree.tick_animations(0.0);
+        let due = start + GamepadRepeatSettings::default().initial_delay;
+
+        assert_eq!(ui.control_timer_deadline(start), None);
+        assert_eq!(ui.next_deadline(start), Some(due));
+        assert_eq!(control_timer_redraw([&ui], start), (false, Some(due)));
+        assert_eq!(control_timer_redraw([&ui], due), (true, None));
+    }
+}

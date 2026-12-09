@@ -3,10 +3,11 @@ use fret_core::{
     behaviors::{Layer, PlacementAdjustments, PlacementSize, PlacementTarget},
     input::ControlKeys,
 };
-use fret_data::patch::MountedBlueprint;
+use fret_data::patch::{MountedBlueprint, SubtreeBindings};
 
 use crate::{OverlayOpenState, PortDelta, overlay::present_managed_layer, projector::activation};
 
+use super::dismissal::DismissalInvalidation;
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,70 @@ impl LayerOpening {
 impl Layers {
     pub(super) fn presented(&self, tree: &UiTree) -> bool {
         self.content.is_some_and(|node| layer_live(tree, node))
+    }
+
+    pub(in crate::runtime) fn modal_exit_changed(
+        &self,
+        tree: &UiTree,
+        control: &ControlState,
+    ) -> bool {
+        self.modal()
+            && self.requested_open
+            && self.content.is_some_and(|content| {
+                self.has_exit
+                    != self.has_exit(
+                        tree,
+                        content,
+                        &control.parts,
+                        control.writable(),
+                        !control.value_state.secret,
+                    )
+            })
+    }
+
+    pub(in crate::runtime) fn sync_modal_exit_bindings(
+        &self,
+        mount: &MountedBlueprint,
+        store: &mut DataStore,
+    ) {
+        if self.modal()
+            && let Some(content) = self.content
+        {
+            // An exit's wrapper can become available while the modal is parked.
+            let policy = if self.requested_open && !self.has_exit && !self.exit_handlers.is_empty()
+            {
+                SubtreeBindings::KeepActive
+            } else {
+                SubtreeBindings::FollowVisibility
+            };
+            mount.set_subtree_bindings(store, content, policy);
+        }
+    }
+
+    fn has_exit(
+        &self,
+        tree: &UiTree,
+        content: NodeId,
+        parts: &[crate::PartBinding],
+        writable: bool,
+        public: bool,
+    ) -> bool {
+        if !self.modal() || writable && !self.delegate_dismiss {
+            return true;
+        }
+        let delegates = public && self.has_exit_event(tree, content, &EventKind::Dismiss);
+        delegates
+            && (self.swipe_enabled
+                || self.dismiss_escape
+                || self.dismisses_on_backdrop(self.alert(tree, content)))
+            || parts.iter().any(|binding| {
+                matches!(binding.owner.part, CLOSE | AUTHORED_CLOSE | SAFE_ACTION)
+                    && (self.has_exit_event(tree, binding.node, &EventKind::Click)
+                        || delegates
+                            && !self.delegate_close
+                            && matches!(binding.owner.part, CLOSE | SAFE_ACTION))
+                    && interactive_modal_close(tree, binding.node, content)
+            })
     }
 
     pub(super) fn surface(&self, tree: &UiTree, root: NodeId) -> NodeId {
@@ -230,21 +295,19 @@ impl BaseRuntime {
             let anchor_changed = !layers.modal()
                 && (layers.trigger != trigger.and_then(|node| tree.occupant_id(node))
                     || trigger.is_some_and(|node| !anchor_visible(tree, surface, node)));
-            let same_opening =
-                content.is_some_and(|node| pending.matches_opening(tree, surface, node));
-            let blocked = same_opening
-                && layers.modal()
-                && content.is_some_and(|node| top_modal(tree, surface, node) != Some(node));
+            let invalidation = pending.invalidation(tree, surface, content);
             if layers.content != content
                 || anchor_changed
-                || !same_opening
-                || !pending.intent.is_current(tree)
-                || blocked
+                || invalidation.is_some()
                 || tree
                     .semantic_flags(control.root)
                     .intersects(Flags::HIDDEN | Flags::DISABLED)
             {
-                self.cancel_layer_close(tree, id, blocked);
+                self.cancel_layer_close(
+                    tree,
+                    id,
+                    invalidation == Some(DismissalInvalidation::Blocked),
+                );
             }
         }
         let blocked = self.controls[id].spec.kind == ControlKind::Tooltip
@@ -293,13 +356,12 @@ impl BaseRuntime {
         if let Some(pending) = &layers.pending_close
             && (key != Some(pending.key) || issue || !live)
         {
-            let same_opening = pending.matches_opening(tree, surface, content);
             let accepted = key.is_none() && !requested && !issue;
-            let accept = accepted && same_opening;
+            let accept = accepted && pending.invalidation(tree, surface, Some(content)).is_none();
             let committed = if let Some(attempt) = pending.intent.attempt {
                 tree.resolve_managed_dismiss_attempt(attempt, accept) && accept
             } else {
-                accept && (!layers.modal() || top_modal(tree, surface, content) == Some(content))
+                accept
             };
             if accepted && !committed && live {
                 layers.guarded_revision = Some(revision);
@@ -385,23 +447,7 @@ impl BaseRuntime {
                 _ => {}
             }
         }
-        let has_dismiss_delegate = layers.has_exit_event(tree, content, &EventKind::Dismiss);
-        let has_exit = !layers.modal()
-            || writable && !layers.delegate_dismiss
-            || public
-                && has_dismiss_delegate
-                && (layers.swipe_enabled
-                    || layers.dismiss_escape
-                    || layers.dismisses_on_backdrop(layers.alert(tree, content)))
-            || control.parts.iter().any(|binding| {
-                matches!(binding.owner.part, CLOSE | AUTHORED_CLOSE | SAFE_ACTION)
-                    && (layers.has_exit_event(tree, binding.node, &EventKind::Click)
-                        || public
-                            && has_dismiss_delegate
-                            && !layers.delegate_close
-                            && matches!(binding.owner.part, CLOSE | SAFE_ACTION))
-                    && interactive_modal_close(tree, binding.node, content)
-            });
+        layers.has_exit = layers.has_exit(tree, content, &control.parts, writable, public);
         // Placement can advance the layout revision without changing the trigger text.
         // Keep a live opening while waiting for a current text measurement.
         let permitted = layers
@@ -412,7 +458,7 @@ impl BaseRuntime {
         }
         if requested
             && !blocked
-            && has_exit
+            && layers.has_exit
             && available
             && permitted
             && !layers.retired
@@ -426,7 +472,11 @@ impl BaseRuntime {
                 }
             }
             let mut layer = layers.spec(tree, surface, content, trigger, safe);
-            if layers.modal() && layers.delegate_open && has_dismiss_delegate && bound {
+            if layers.modal()
+                && layers.delegate_open
+                && bound
+                && layers.has_exit_event(tree, content, &EventKind::Dismiss)
+            {
                 layer.dismiss_open_target = Some(root);
             }
             if live {
@@ -539,6 +589,7 @@ impl BaseRuntime {
                         != trigger.is_some_and(|node| !anchor_visible(tree, owner, node)));
                 (opening != layers.opening
                     || opening.is_some_and(|opening| opening.surface != owner)
+                    || layers.modal_exit_changed(tree, control)
                     || anchor_changed)
                     .then_some(id)
             })
