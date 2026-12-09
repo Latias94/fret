@@ -661,6 +661,122 @@ impl<'a> SkinLint<'a> {
         }
     }
 
+    /// W146: Structural and text-editor configuration properties (`multiline`, `max-length`,
+    /// `ime-purpose`, `key`, `item-key`, `test-id`, `part`, `when`, `auto-focus`, etc.) are direct
+    /// node properties, not style properties; authoring them inside `style (...)` is silently ignored.
+    pub(super) fn node_only_prop_in_style_rule(&mut self) {
+        const NODE_ONLY_STYLE_PROPS: &[&str] = &[
+            "multiline",
+            "primary-enter-submit",
+            "clear-on-escape",
+            "select-all-on-focus",
+            "deselect-on-focus-loss",
+            "middle-mouse-paste",
+            "max-length",
+            "caret-blink-ms",
+            "ime-purpose",
+            "input-mode",
+            "enter-key-hint",
+            "key",
+            "item-key",
+            "test-id",
+            "part",
+            "when",
+            "auto-focus",
+        ];
+        for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
+            for child in &style.children {
+                if !NODE_ONLY_STYLE_PROPS.contains(&child.tag.as_str()) {
+                    continue;
+                }
+                let prop = &child.tag;
+                self.warn_once(self.warning(
+                    child.span,
+                    "W146_NODE_ONLY_PROP_IN_STYLE_RULE",
+                    format!(
+                        "`{prop}` inside a `style` rule is ignored because it is a direct node property, not a style property"
+                    ),
+                    &format!("move `{prop}` directly onto the target node instead of authoring it inside `style`"),
+                ));
+            }
+        }
+    }
+
+    /// W147: Passing a literal 0..1 fractional float (e.g. `0.55`) to a 0..100 progress bar or
+    /// meter renders nearly empty (`1%`) instead of the intended percentage (`55%`).
+    pub(super) fn progress_fractional_value(&mut self) {
+        let literal_fraction = |entry: Option<&BlueprintEntry>| -> Option<(SourceSpan, f64)> {
+            let entry = entry?;
+            match entry.value {
+                PropExpr::Literal(UiValue::F64(value))
+                    if value.is_finite() && value > 0.0 && value < 1.0 =>
+                {
+                    Some((entry.span, value))
+                }
+                _ => None,
+            }
+        };
+        let literal_max_is_unit_or_dynamic = |entry: Option<&BlueprintEntry>| -> bool {
+            match entry.map(|entry| &entry.value) {
+                None => false,
+                Some(PropExpr::Literal(UiValue::I64(value))) => *value <= 1,
+                Some(PropExpr::Literal(UiValue::U64(value))) => *value <= 1,
+                Some(PropExpr::Literal(UiValue::F64(value))) => *value <= 1.0,
+                Some(_) => true,
+            }
+        };
+        for template in self.blueprint.declarations("template") {
+            for node in descendants(&template.children) {
+                if node.tag == "use"
+                    && let Some(callee) = text(node.arg(0))
+                    && matches!(callee.rsplit("::").next(), Some("ProgressBar" | "Progress"))
+                    && !literal_max_is_unit_or_dynamic(node.prop("max"))
+                    && let Some((span, value)) = literal_fraction(node.prop("value"))
+                {
+                    let pct = value * 100.0;
+                    self.warn_once(self.warning(
+                        span,
+                        "W147_PROGRESS_FRACTIONAL_VALUE",
+                        format!(
+                            "`{callee}(value: {value})` passes a 0..1 fraction to a 0..100 progress bar (renders as {value:.2}% instead of {pct:.0}%)"
+                        ),
+                        &format!(
+                            "pass a 0..100 percentage such as `{pct:.0}` (or multiply a 0..1 fraction by 100)"
+                        ),
+                    ));
+                } else if text(node.prop("role")) == Some("progressbar")
+                    && !literal_max_is_unit_or_dynamic(node.prop("aria-valuemax"))
+                    && let Some((span, value)) = literal_fraction(node.prop("aria-valuenow"))
+                {
+                    let pct = value * 100.0;
+                    self.warn_once(self.warning(
+                        span,
+                        "W147_PROGRESS_FRACTIONAL_VALUE",
+                        format!(
+                            "`aria-valuenow: {value}` passes a 0..1 fraction to a 0..100 progressbar"
+                        ),
+                        &format!(
+                            "pass a 0..100 percentage such as `{pct:.0}`, or set `aria-valuemax: 1`"
+                        ),
+                    ));
+                } else if node.tag == "meter"
+                    && !literal_max_is_unit_or_dynamic(node.prop("max"))
+                    && let Some((span, value)) = literal_fraction(node.prop("value"))
+                {
+                    let pct = value * 100.0;
+                    self.warn_once(self.warning(
+                        span,
+                        "W147_PROGRESS_FRACTIONAL_VALUE",
+                        format!(
+                            "`meter` `value: {value}` passes a 0..1 fraction to a 0..100 meter"
+                        ),
+                        &format!("pass a 0..100 value such as `{pct:.0}`, or set `max: 1`"),
+                    ));
+                }
+            }
+        }
+    }
+
     pub(super) fn enum_selector_variants(&mut self, types: &TypeGraph) {
         for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
             let file_id = style.span.file_id;

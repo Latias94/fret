@@ -986,3 +986,89 @@ fn logical_corner_radii_resolve_with_direction_and_cascade_precedence() {
     );
     assert!(tree.style(mixed).is_some() && tree.style(cleared).is_some());
 }
+
+#[test]
+fn line_height_rem_error_explains_multiplier_alternative() {
+    let module = parse_blueprint(
+        r#"
+        @fret(1)
+        style (.copy) {
+            line-height: 1.25rem
+        }
+        template Main {
+            text("Hello") { class: "copy" }
+        }
+        "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let errors = module.analyze().errors;
+    assert!(
+        errors
+            .iter()
+            .any(|err| err.message.contains("rem") && err.message.contains("1.4x")),
+        "expected helpful rem line-height diagnostic, got: {errors:?}"
+    );
+    let mount_err = module
+        .mount(
+            &mut UiTree::new(),
+            &mut DataStore::new(),
+            "Main",
+            Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mount_err.contains("rem") && mount_err.contains("1.4x"),
+        "expected helpful rem line-height mount error, got: {mount_err}"
+    );
+}
+
+#[test]
+fn set_and_list_spread_propagate_expected_nominal_and_consensus_types() {
+    let program = parse_blueprint(
+        r#"
+        @fret(1)
+
+        struct ChatMessage {
+            sender: String
+            text: String
+            pinned: Bool = false
+        }
+
+        template Main {
+            state messages: List<ChatMessage> = []
+            state active: ChatMessage = { sender: "System", text: "Ready" }
+            state consensus: Consensus<Int> = Consensus::Mixed
+            state count: Int = 2
+            state ratio: Number = 2
+            computed computed_num: Number = ratio + 1.0
+            let preview = [...messages, { sender: "Local", text: "Spread" }]
+            box {
+                text(f"{len(preview)}:{active.text}")
+                button {
+                    key: "append"
+                    on click => {
+                        set messages = [...messages, { sender: "HQ", text: "Roger" }]
+                        set messages = [{ sender: "Scout", text: "Ping" }, ...messages]
+                        set active = { sender: "HQ", text: "Direct" }
+                        set consensus = Consensus::Same(42)
+                        set count = count + 1
+                        set ratio = computed_num - 1
+                    }
+                }
+            }
+        }
+        "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap();
+    assert!(tree.find_by_key(mounted.root(), "append").is_some());
+}

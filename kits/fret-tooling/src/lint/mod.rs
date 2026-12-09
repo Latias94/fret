@@ -148,6 +148,8 @@ fn skin_contracts<'a>(
     lint.sluggish_active_transitions(index);
     lint.fixed_line_height_with_scalable_font(index, palettes);
     lint.selectable_in_style_rule();
+    lint.node_only_prop_in_style_rule();
+    lint.progress_fractional_value();
     if let Some(types) = types {
         lint.enum_selector_variants(types);
         lint.unqualified_enum_reads(types);
