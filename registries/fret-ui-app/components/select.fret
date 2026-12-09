@@ -172,6 +172,7 @@ export template Select {
     param disabled: Bool = false
     param required: Bool = false
     param inout open: Bool? = null
+    param close_on_select: Bool = true
     param max_popup_height: Int = 220
     param empty_label: String = "No options"
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
@@ -186,6 +187,7 @@ export template Select {
                 class: "app-select"
                 value <=>? value
                 open <=>? open
+                close-on-select: close_on_select
                 focusable: false
                 button &select_trigger export @part(trigger) @part(trigger) @class(invalid, invalid) {
                     key: "select_trigger"

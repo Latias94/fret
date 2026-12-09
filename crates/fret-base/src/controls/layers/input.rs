@@ -21,6 +21,8 @@ impl RoutedInput<'_> {
 impl BaseRuntime {
     /// Returns whether this route handled the input and whether it dismissed a click-through layer.
     pub(in crate::runtime) fn route_layers(&mut self, input: &mut RoutedInput<'_>) -> (bool, bool) {
+        let passive_motion =
+            input.cleanup_only && matches!(input.event, InputEvent::PointerMove { .. });
         if matches!(
             input.event,
             InputEvent::Wheel { .. }
@@ -29,12 +31,13 @@ impl BaseRuntime {
                     id: PointerId::Touch(_),
                     ..
                 }
-        ) {
+        ) && !passive_motion
+        {
             self.sync_overlay_layout(input.tree, input.surface);
-        } else {
+        } else if !passive_motion {
             self.validate_pending_layer_closes(input.tree, input.surface);
         }
-        let attempts = if input.defer_dismissals {
+        let attempts = if input.defer_dismissals || passive_motion {
             SmallVec::new()
         } else {
             let authored: SmallVec<[_; 4]> = input
@@ -143,6 +146,10 @@ impl BaseRuntime {
             let Behavior::Layers(layers) = &mut control.behavior else {
                 continue;
             };
+            // Observe departures and bridge crossings on motion routed to the engine.
+            if passive_motion && (!layers.hover_kind() || layers.close_delay.is_zero()) {
+                continue;
+            }
             if layers.at_edge() {
                 consumed |= self.route_drawer_swipe(input, id, now);
             } else if layers.hover_kind()
@@ -159,7 +166,7 @@ impl BaseRuntime {
                     layers.kind != ControlKind::Tooltip || nearest_tooltip == Some(id),
                     !layers.interactive,
                     layer_live(input.tree, content),
-                    (now, layers.delay),
+                    (now, layers.delay, layers.close_delay),
                 );
                 if !matches!(input.event, InputEvent::PointerMove { .. }) {
                     hover.reconcile_interest(
@@ -228,7 +235,7 @@ impl BaseRuntime {
                 }
                 if !input.cleanup_only {
                     hover_ids.push((hover.interested(), id));
-                } else if interested != hover.interested() {
+                } else if interested != hover.interested() || passive_motion && hover.interested() {
                     self.project(input.tree, id);
                 }
             } else if !input.cleanup_only

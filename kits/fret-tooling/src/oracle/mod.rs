@@ -18,11 +18,12 @@ pub use descenders::{DescenderCheck, inspect_glyph_descenders};
 pub use geometry::inspect_geometry;
 pub use interactive::{
     InteractiveOverlayReplay, MixedChannelScrubObservation, ModalExitProbe, PreferenceKind,
-    PreferenceSnapshot, ValidationCue, ValidationFrame, find_overlay_vertical_scroller,
-    inspect_drawlist_focus, inspect_interactive_preference_replay,
-    inspect_long_overlay_scrollability, inspect_mixed_channel_scrub,
-    inspect_overlay_tail_reachability, inspect_stale_modal_backdrop,
-    inspect_text_scale_overlay_focus, inspect_validation_persistence,
+    PreferenceSnapshot, ProportionalLockObservation, ValidationCue, ValidationFrame,
+    find_overlay_vertical_scroller, inspect_drawlist_focus, inspect_high_contrast_disabled,
+    inspect_interactive_preference_replay, inspect_long_overlay_scrollability,
+    inspect_mixed_channel_scrub, inspect_mixed_channel_step, inspect_overlay_tail_reachability,
+    inspect_proportional_lock, inspect_stale_modal_backdrop, inspect_text_scale_overlay_focus,
+    inspect_validation_persistence,
 };
 pub use layout::{
     LayoutInput, LayoutInspection, LayoutIssue, LayoutIssueKind, LayoutNode, LayoutPolicy,

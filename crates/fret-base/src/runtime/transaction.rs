@@ -1431,6 +1431,7 @@ impl BaseRuntime {
     }
 
     pub(crate) fn retire_stale_edits(&mut self, tree: &mut UiTree) {
+        self.reconcile_number_step_holds(tree);
         let retired: SmallVec<[_; 4]> = self
             .active_edits
             .iter()
@@ -2395,6 +2396,7 @@ impl BaseRuntime {
         invalidate: bool,
         reason: ChangeReason,
     ) {
+        self.stop_number_step_hold(tree, id);
         self.cancel_scrub_group_for(tree, id, reason);
         if let Some(key) = self
             .controls

@@ -101,11 +101,13 @@ layer components {
         color: $(text.secondary)
         text-box-trim: "cap-alphabetic"
     }
+    style (.studio-color-hex, .studio-palette-command) {
+        min-height: max($(density.input) * 1px, $(font.size-sm) * 1.6 + 2px)
+    }
     style (.studio-color-hex) {
         width: 0px
         min-width: 0px
         flex-grow: 1
-        min-height: max($(density.input) * 1px, $(font.size-sm) * 1.6 + 2px)
         padding-start: $(space.md)
         padding-end: $(space.md)
         bg: $(surface.input)
@@ -151,7 +153,6 @@ layer components {
         gap: $(space.sm)
     }
     style (.studio-palette-command) {
-        height: $(density.input)
         padding-x: $(space.sm)
         align-items: "center"
         justify-content: "center"

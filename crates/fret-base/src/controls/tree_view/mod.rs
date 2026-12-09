@@ -78,6 +78,7 @@ const ROW_OUTPUTS: &[&str] = &[
     "data-active",
     "data-disabled",
     "data-depth",
+    "data-tree-focused",
     "data-editing",
     "data-drop-zone",
 ];

@@ -24,13 +24,24 @@ style (.app-file-dropzone) {
     @transition(bg, 80.0ms, "ease-out")
     @transition(border-color, 80.0ms, "ease-out")
 }
-style (.app-file-dropzone:drag-over) {
+style (.app-file-dropzone:drag-over:not(:disabled)) {
+    border-style: "solid"
+}
+style (.app-file-dropzone:drag-over:not(.invalid, :disabled)) {
     bg: $(accent.selection-subtle)
     border-color: $(accent.selection)
 }
 export style (.app-file-dropzone.invalid) {
     bg: $(status.danger-tint)
     border-color: $(status.danger-border)
+}
+style (.app-file-dropzone.invalid:drag-over:not(:disabled)) {
+    border-color: $(status.danger)
+}
+style (.app-file-dropzone:disabled) {
+    bg: $(surface.input)
+    border-style: "solid"
+    border-color: $(border.subtle)
 }
 export style (.app-file-dropzone-icon) {
     width: 36px
@@ -55,6 +66,9 @@ export style (.app-file-dropzone-hint) {
     font-family: $(font.ui)
     font-size: $(font.size-xs)
     text-align: "center"
+}
+style (.app-file-dropzone-label:disabled, .app-file-dropzone-hint:disabled) {
+    color: $(text.disabled)
 }
 export style (.app-file-dropzone-error) {
     color: $(status.danger-ink)
@@ -89,7 +103,8 @@ export template FileDropzone {
             role: "group"
             aria-label: label
             aria-invalid: invalid || error != ""
-            drop-kinds: "external-files"
+            aria-errormessage: error != "" ? &file_dropzone_error : null
+            drop-kinds: disabled ? null : "external-files"
             disabled: disabled
             if (show_icon) {
                 box &file_dropzone_icon @part(icon) {
@@ -97,7 +112,7 @@ export template FileDropzone {
                     icons::Icon(
                         path: $(icons::icon.folder-open),
                         size: 18,
-                        color: invalid || error != "" ? $(status.danger-ink) : $(text.secondary),
+                        color: disabled ? $(text.disabled) : invalid || error != "" ? $(status.danger-ink) : $(text.secondary),
                     ) {
                         root {
                             pointer-filter: "ignore-tree"
@@ -117,6 +132,7 @@ export template FileDropzone {
             }
             if (error != "") {
                 text &file_dropzone_error @part(error) {
+                    key: "file_dropzone_error"
                     class: "app-file-dropzone-error"
                     role: "alert"
                     aria-live: "polite"
@@ -125,12 +141,19 @@ export template FileDropzone {
                 }
             }
             if (show_browse) {
+                text &file_dropzone_keyboard_hint("Press Enter or Space to browse.") {
+                    key: "file_dropzone_keyboard_hint"
+                    class: "app-file-dropzone-hint"
+                    display: disabled ? "none" : "flex"
+                }
                 Button &browse_files(
                     part: "browse",
                     label: browse_label,
                     variant: Outline,
                     size: Sm,
+                    disabled: disabled,
                 ) {
+                    root { described-by: disabled ? null : &file_dropzone_keyboard_hint }
                     on activate => emit self::browse()
                 }
             }

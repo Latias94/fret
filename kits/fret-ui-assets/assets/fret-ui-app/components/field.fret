@@ -158,6 +158,10 @@ export style (.app-field-control:disabled) {
     placeholder-color: $(text.disabled)
     cursor: "auto"
 }
+// Keep the default write domain compatible with existing nonnullable bindings.
+style (.app-number-allow-empty) {
+    allow-empty: true
+}
 export template Field {
     param label: String = "Text"
     param description: String = ""
@@ -276,20 +280,24 @@ export template NumberField {
     param description: String = ""
     param error: String = ""
     param disabled: Bool = false
-    param inout value: Number
+    param inout value: Number?
     param min: Int = 0
     param max: Int = 100
     param step: Int = 1
     param unit: String? = null
+    param precision: Int? = null
+    /// Allow a cleared input to commit null to a nullable value binding.
+    param allow_empty: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     Field &number_field(label: label, description: description, error: error, disabled: disabled) ...root {
         slot default(label_ref, description_ref, invalid) {
-            drag_number &number {
+            drag_number &number @class(app-number-allow-empty, allow_empty) {
                 value <=>? value
                 min: min
                 max: max
                 step: step
                 unit: unit
+                precision: precision
                 focusable: false
                 flex-direction: "column"
                 gap: $(space.xs)

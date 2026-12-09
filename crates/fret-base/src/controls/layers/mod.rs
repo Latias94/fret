@@ -75,6 +75,7 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("sloppy-outside-press", PropType::Bool),
     PropSpec::new("dismiss-on-blur", PropType::Bool),
     PropSpec::new("delay-ms", PropType::Scalar),
+    PropSpec::new("close-delay", PropType::Scalar),
     PropSpec::new("spring-load-delay", PropType::Scalar),
     PropSpec::new("warm-group", PropType::Text),
     PropSpec::new("interactive", PropType::Bool),
@@ -87,6 +88,8 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("delegate-dismiss", PropType::Bool),
     PropSpec::new("trigger-wrapper", PropType::Bool),
     PropSpec::new("scrim-blur", PropType::Scalar),
+    PropSpec::new("modal", PropType::Bool),
+    PropSpec::new("auto-focus", PropType::Bool),
 ];
 
 const MODAL_PARTS: [ControlPartSpec; 3] = [
@@ -295,6 +298,11 @@ pub(crate) struct Layers {
     delegate_dismiss: bool,
     trigger_wrapper: bool,
     delay: Duration,
+    close_delay: Duration,
+    modal: bool,
+    auto_focus: bool,
+    autofocus_handled: bool,
+    autofocus_nodes: SmallVec<[OccupantId; 4]>,
     warm_group: SmolStr,
     hover: Hover,
     swipe_threshold: f32,
@@ -339,6 +347,11 @@ impl Layers {
             delegate_dismiss: false,
             trigger_wrapper: false,
             delay: PATIENT_CLICK,
+            close_delay: Duration::ZERO,
+            modal: true,
+            auto_focus: true,
+            autofocus_handled: false,
+            autofocus_nodes: SmallVec::new(),
             warm_group: SmolStr::default(),
             hover: Hover::default(),
             swipe_threshold: 48.0,
@@ -377,6 +390,8 @@ impl Layers {
                 .unwrap_or(default)
         };
         let flag = |name, default| prop(name).as_bool().unwrap_or(default);
+        self.modal = self.kind != ControlKind::Dialog || flag("modal", true);
+        self.auto_focus = flag("auto-focus", true);
         self.scrim = prop("scrim-color").as_color().unwrap_or(Color::TRANSPARENT);
         self.scrim_blur = positive("scrim-blur", 0.0);
         self.placement.gap = positive("placement-gap", if self.modal() { 0.0 } else { 8.0 });
@@ -401,6 +416,11 @@ impl Layers {
         self.delay = scalar(&prop("delay-ms"))
             .filter(|&value| value >= 0.0)
             .map_or(PATIENT_CLICK, |value| Duration::from_millis(value as u64));
+        let close_delay = crate::runtime::duration_prop(&prop("close-delay"), 0);
+        if self.close_delay != close_delay {
+            self.close_delay = close_delay;
+            self.hover.close_deadline = None;
+        }
         self.warm_group = prop("warm-group")
             .as_str()
             .map_or_else(SmolStr::default, SmolStr::new);

@@ -1,0 +1,374 @@
+//! Typed transfer keys, input ownership, and spatial inventory receipts.
+
+use fret_a11y::accesskit::{Action, Role};
+use fret_base::RowKey;
+use fret_core::semantics::SemanticsRole;
+use fret_core::{TransactionSink, layout::Direction};
+use fret_game::inventory::{
+    GridCell, InventoryGrid, InventoryMove, InventoryPlaceError, InventoryPlacement,
+};
+
+use super::{
+    AccessKitFrame, ActionResult, DOWN, FretTester, KeyCode, NavDirection, NodeId, P1, P2,
+    PointerId, PointerPhase, UP, UiValue, cancel, center, confirm, focus, key, labelled,
+    labelled_role, mount, navigate, node, present, record, set, silent, store, take_trigger,
+};
+
+const SIZE: (f32, f32) = (480.0, 260.0);
+const OFFICIAL: &str = r#"@fret(1)
+import { InventoryTransfer, TransferSlotItem } from "@fret-ui/hud/inventory_transfer.fret"
+import { InventorySlotCard } from "@fret-ui/game/components/inventory_grid.fret"
+extern slots: List<TransferSlotItem>
+extern accepted: Bool
+action picked(RowKey)
+action moved(Object)
+action cancelled(RowKey)
+template Scene {
+    col {
+        width: 100%; height: 100%; align-items: "start"; gap: 12px; padding: 12px
+        InventoryTransfer(slots: slots, wrap: false, label: "Inventory transfer") {
+            on pickup(id) => emit picked(id)
+            on transfer(move) => emit moved(move)
+            on cancel(id) => emit cancelled(id)
+        }
+        InventorySlotCard(label: "Equipped shield", quantity: 2, selected: accepted)
+    }
+}
+"#;
+
+fn slots(include_source: bool) -> UiValue {
+    let mut items = Vec::new();
+    if include_source {
+        items.push(record([
+            ("id", UiValue::I64(7)),
+            ("label", "Number slot".into()),
+        ]));
+    }
+    items.push(record([("id", "7".into()), ("label", "Text slot".into())]));
+    UiValue::List(items.into_iter().collect())
+}
+
+fn inventory() -> FretTester {
+    mount(
+        OFFICIAL,
+        store([("slots", slots(true)), ("accepted", false.into())]),
+        SIZE,
+        Default::default(),
+    )
+}
+
+fn transfer(from: UiValue, to: UiValue) -> Option<UiValue> {
+    Some(record([("from", from), ("to", to)]))
+}
+
+fn picked(ui: &FretTester, root: NodeId) -> Option<&RowKey> {
+    ui.base
+        .slot_transfer_picked_row_key(ui.base.control(root).unwrap())
+}
+
+#[test]
+fn pointer_transfer_preserves_typed_keys_and_commits_only_on_release() {
+    let mut ui = inventory();
+    let source = labelled_role(&ui, "Number slot", SemanticsRole::Button);
+    let dest = labelled_role(&ui, "Text slot", SemanticsRole::Button);
+    let controller = labelled(&ui, "Inventory transfer");
+    let equipped = labelled_role(&ui, "Equipped shield", SemanticsRole::Button);
+    let a11y = AccessKitFrame::new(&ui);
+    assert_eq!(a11y.node(source).role(), Role::Button);
+    assert_eq!(a11y.node(dest).role(), Role::Button);
+    assert_ne!(a11y.address(source), a11y.address(dest));
+
+    let [from, to] = [source, dest].map(|node| center(&ui, node));
+    ui.dispatch(DOWN.at(PointerId::Mouse, from));
+    assert_eq!(picked(&ui, controller), Some(&RowKey::Int(7)));
+    assert_eq!(ui.tree.state_attr(source, "data-picked"), Some("true"));
+    take_trigger(&mut ui, "picked", P1, Some(UiValue::I64(7)));
+    ui.dispatch(PointerPhase::Move([to[0] - from[0], 0.0]).at(PointerId::Mouse, to));
+    present(&mut ui);
+    assert_eq!(ui.tree.state_attr(dest, "data-drop-target"), Some("true"));
+    assert_eq!(AccessKitFrame::new(&ui).node(equipped).is_selected(), None);
+    silent(&mut ui);
+
+    ui.dispatch(UP.at(PointerId::Mouse, to));
+    take_trigger(&mut ui, "moved", P1, transfer(UiValue::I64(7), "7".into()));
+    assert_eq!(picked(&ui, controller), None);
+    assert_eq!(ui.tree.state_attr(dest, "data-drop-target"), None);
+    set(&mut ui, "accepted", true);
+    present(&mut ui);
+    assert_eq!(
+        AccessKitFrame::new(&ui).node(equipped).is_selected(),
+        Some(true)
+    );
+    ui.dispatch(UP.at(PointerId::Mouse, to));
+    silent(&mut ui);
+}
+
+#[test]
+fn keyboard_transfer_tracks_rtl_coordinates_and_escape_cancels_the_text_key() {
+    let mut ui = inventory();
+    ui.store.set_system_locale(Some("ar"), Direction::Rtl);
+    present(&mut ui);
+    let source = labelled_role(&ui, "Number slot", SemanticsRole::Button);
+    let dest = labelled_role(&ui, "Text slot", SemanticsRole::Button);
+    assert!(center(&ui, dest)[0] < center(&ui, source)[0]);
+    focus(&mut ui, P1, source);
+    key(&mut ui, KeyCode::Space);
+    take_trigger(&mut ui, "picked", P1, Some(UiValue::I64(7)));
+    key(&mut ui, KeyCode::Arrow(NavDirection::Left));
+    assert_eq!(ui.tree.focused(), Some(dest));
+    assert_eq!(ui.tree.state_attr(dest, "data-drop-target"), Some("true"));
+    key(&mut ui, KeyCode::Enter);
+    take_trigger(&mut ui, "moved", P1, transfer(UiValue::I64(7), "7".into()));
+
+    key(&mut ui, KeyCode::Enter);
+    let controller = labelled(&ui, "Inventory transfer");
+    assert_eq!(picked(&ui, controller), Some(&RowKey::String("7".into())));
+    take_trigger(&mut ui, "picked", P1, Some("7".into()));
+    key(&mut ui, KeyCode::Arrow(NavDirection::Right));
+    assert_eq!(ui.tree.focused(), Some(source));
+    key(&mut ui, KeyCode::Escape);
+    take_trigger(&mut ui, "cancelled", P1, Some("7".into()));
+    assert_eq!(ui.tree.state_attr(source, "data-drop-target"), None);
+    assert_eq!(ui.tree.state_attr(dest, "data-picked"), None);
+}
+
+#[test]
+fn second_seat_owns_its_pick_and_drop_while_primary_keeps_its_own_focus() {
+    let mut ui = inventory();
+    let source = labelled_role(&ui, "Number slot", SemanticsRole::Button);
+    let dest = labelled_role(&ui, "Text slot", SemanticsRole::Button);
+    let controller = labelled(&ui, "Inventory transfer");
+    focus(&mut ui, P2, source);
+    focus(&mut ui, P1, source);
+    confirm(&mut ui, P2);
+    take_trigger(&mut ui, "picked", P2, Some(UiValue::I64(7)));
+    navigate(&mut ui, P1, NavDirection::Right);
+    assert_eq!(ui.tree.focused_for_seat(P1), Some(dest));
+    assert_eq!(ui.tree.focused_for_seat(P2), Some(source));
+    assert_eq!(ui.tree.state_attr(dest, "data-drop-target"), None);
+    confirm(&mut ui, P1);
+    cancel(&mut ui, P1);
+    silent(&mut ui);
+    assert_eq!(picked(&ui, controller), Some(&RowKey::Int(7)));
+    focus(&mut ui, P1, source);
+
+    navigate(&mut ui, P2, NavDirection::Right);
+    assert_eq!(ui.tree.focused_for_seat(P2), Some(dest));
+    assert_eq!(ui.tree.state_attr(dest, "data-drop-target"), Some("true"));
+    confirm(&mut ui, P2);
+    take_trigger(&mut ui, "moved", P2, transfer(UiValue::I64(7), "7".into()));
+    assert_eq!(ui.tree.focused_for_seat(P1), Some(source));
+    assert_eq!(picked(&ui, controller), None);
+}
+
+#[test]
+fn deleted_source_cancels_once_even_when_the_pointer_releases_over_a_live_slot() {
+    let mut ui = inventory();
+    let source = labelled_role(&ui, "Number slot", SemanticsRole::Button);
+    let dest = labelled_role(&ui, "Text slot", SemanticsRole::Button);
+    let controller = labelled(&ui, "Inventory transfer");
+    let from = center(&ui, source);
+    let occupant = ui.tree.occupant_id(source).unwrap();
+    ui.dispatch(DOWN.at(PointerId::Mouse, from));
+    take_trigger(&mut ui, "picked", P1, Some(UiValue::I64(7)));
+    set(&mut ui, "slots", slots(false));
+    present(&mut ui);
+    assert!(!occupant.is_live_in(&ui.tree));
+    assert_eq!(labelled_role(&ui, "Text slot", SemanticsRole::Button), dest);
+    assert_eq!(picked(&ui, controller), None);
+    take_trigger(&mut ui, "cancelled", P1, Some(UiValue::I64(7)));
+    let to = center(&ui, dest);
+    ui.dispatch(UP.at(PointerId::Mouse, to));
+    silent(&mut ui);
+    fret_test::assert_retained_topology(&ui.tree);
+}
+
+#[test]
+fn recycled_source_retires_its_accesskit_identity_and_cannot_be_dropped() {
+    let mut ui = inventory();
+    let source = labelled_role(&ui, "Number slot", SemanticsRole::Button);
+    let dest = labelled_role(&ui, "Text slot", SemanticsRole::Button);
+    let controller = labelled(&ui, "Inventory transfer");
+    let initial = AccessKitFrame::new(&ui);
+    initial.click(&mut ui, source);
+    take_trigger(&mut ui, "picked", P1, Some(UiValue::I64(7)));
+
+    let occupant = ui.tree.occupant_id(source).unwrap();
+    assert!(ui.tree.retire_occupant(source).is_some());
+    assert!(!occupant.is_live_in(&ui.tree));
+    assert_eq!(
+        labelled_role(&ui, "Number slot", SemanticsRole::Button),
+        source
+    );
+    assert_eq!(
+        initial.request(&mut ui, source, Action::Click),
+        ActionResult::Ignored
+    );
+    initial.click(&mut ui, dest);
+    take_trigger(&mut ui, "cancelled", P1, Some(UiValue::I64(7)));
+    assert_eq!(picked(&ui, controller), None);
+    silent(&mut ui);
+}
+
+const REJECTION: &str = r#"@fret(1)
+extern source_key: RowKey
+extern preview_blocked: Bool
+extern drop_blocked: Bool
+action picked(RowKey)
+action previewed(Object)
+action moved(Object)
+action cancelled(RowKey)
+template Scene {
+    slot_transfer {
+        key: "transfer"
+        preview-rejected: preview_blocked
+        drop-rejected: drop_blocked
+        on pickup(id) => emit picked(id)
+        on preview(proposal) => emit previewed(proposal)
+        on transfer(move) => emit moved(move)
+        on cancel(id) => emit cancelled(id)
+        row {
+            box @part(slot) { key: "source"; item-key: source_key; width: 72px; height: 48px; aria-label: "Source" }
+            box @part(slot) { key: "target"; item-key: "7"; width: 72px; height: 48px; aria-label: "Target" }
+        }
+    }
+}
+"#;
+
+#[test]
+fn base_transfer_refusal_suppresses_drop_and_in_place_rekey_retires_the_pick() {
+    let mut ui = mount(
+        REJECTION,
+        store([
+            ("source_key", UiValue::I64(7)),
+            ("preview_blocked", false.into()),
+            ("drop_blocked", false.into()),
+        ]),
+        SIZE,
+        Default::default(),
+    );
+    let root = node(&ui, "transfer");
+    let source = node(&ui, "source");
+    let dest = node(&ui, "target");
+    for (path, attr) in [
+        ("preview_blocked", "data-preview-rejected"),
+        ("drop_blocked", "data-drop-rejected"),
+    ] {
+        focus(&mut ui, P1, source);
+        confirm(&mut ui, P1);
+        take_trigger(&mut ui, "picked", P1, Some(UiValue::I64(7)));
+        navigate(&mut ui, P1, NavDirection::Right);
+        take_trigger(
+            &mut ui,
+            "previewed",
+            P1,
+            transfer(UiValue::I64(7), "7".into()),
+        );
+        assert_eq!(ui.tree.state_attr(dest, "data-drop-target"), Some("true"));
+        set(&mut ui, path, true);
+        present(&mut ui);
+        assert_eq!(ui.tree.state_attr(dest, attr), Some("true"));
+        assert_eq!(ui.tree.state_attr(dest, "data-drop-target"), None);
+        confirm(&mut ui, P1);
+        take_trigger(&mut ui, "cancelled", P1, Some(UiValue::I64(7)));
+        assert_eq!(picked(&ui, root), None);
+        set(&mut ui, path, false);
+        present(&mut ui);
+        assert_eq!(ui.tree.state_attr(root, attr), None);
+    }
+
+    focus(&mut ui, P1, source);
+    confirm(&mut ui, P1);
+    take_trigger(&mut ui, "picked", P1, Some(UiValue::I64(7)));
+    set(&mut ui, "source_key", UiValue::U64(7));
+    present(&mut ui);
+    assert_eq!(node(&ui, "source"), source);
+    assert_eq!(picked(&ui, root), None);
+    take_trigger(&mut ui, "cancelled", P1, Some(UiValue::I64(7)));
+
+    focus(&mut ui, P1, source);
+    confirm(&mut ui, P1);
+    take_trigger(&mut ui, "picked", P1, Some(UiValue::U64(7)));
+    navigate(&mut ui, P1, NavDirection::Right);
+    take_trigger(
+        &mut ui,
+        "previewed",
+        P1,
+        transfer(UiValue::U64(7), "7".into()),
+    );
+    confirm(&mut ui, P1);
+    take_trigger(&mut ui, "moved", P1, transfer(UiValue::U64(7), "7".into()));
+    silent(&mut ui);
+}
+
+struct PlacementHost {
+    placement: InventoryPlacement,
+    reject: bool,
+    calls: Vec<InventoryMove>,
+}
+
+impl TransactionSink<InventoryMove> for PlacementHost {
+    type Receipt = InventoryMove;
+    type Rejection = &'static str;
+
+    fn apply(&mut self, proposal: InventoryMove) -> Result<Self::Receipt, Self::Rejection> {
+        assert_eq!(proposal.item, 7);
+        assert_eq!(proposal.from, self.placement);
+        self.calls.push(proposal);
+        if self.reject {
+            return Err("reserved destination");
+        }
+        self.placement = proposal.to;
+        Ok(proposal)
+    }
+}
+
+#[test]
+fn inventory_grid_veto_restores_all_cells_and_retry_commits_one_atomic_move() {
+    let mut ui = inventory();
+    let mut grid = InventoryGrid::new(4, 2).unwrap();
+    let from = InventoryPlacement::new(GridCell { row: 0, column: 0 }, [2, 1]);
+    let to = InventoryPlacement::new(GridCell { row: 1, column: 1 }, [2, 1]);
+    grid.set_item(7, from).unwrap();
+    let mut host = PlacementHost {
+        placement: from,
+        reject: true,
+        calls: Vec::new(),
+    };
+
+    assert!(grid.pick_in(&ui.tree, P2));
+    assert!(grid.set_cursor(to.anchor));
+    assert_eq!(grid.preview().unwrap().placement, to);
+    assert_eq!(grid.occupant(from.anchor), Some(7));
+    assert_eq!(grid.occupant(to.anchor), None);
+    assert_eq!(
+        grid.place_in(&ui.tree, &mut host),
+        Err(InventoryPlaceError::HostRejected("reserved destination"))
+    );
+    assert_eq!(host.calls.len(), 1);
+    assert_eq!(host.calls[0].seat, P2);
+    assert_eq!(grid.placement(7), Some(from));
+    assert_eq!(grid.cursor(), from.anchor);
+    assert_eq!(grid.preview(), None);
+    assert_eq!(grid.occupant(to.anchor), None);
+
+    host.reject = false;
+    assert!(grid.pick_in(&ui.tree, P2));
+    assert!(grid.set_cursor(to.anchor));
+    let receipt = grid.place_in(&ui.tree, &mut host).unwrap().unwrap();
+    assert_eq!(host.calls.as_slice(), &[host.calls[0], receipt]);
+    assert_ne!(host.calls[0].tx, receipt.tx);
+    assert_eq!((receipt.from, receipt.to, receipt.seat), (from, to, P2));
+    assert_eq!(grid.placement(7), Some(host.placement));
+    assert_eq!(grid.occupant(from.anchor), None);
+    assert_eq!(grid.occupant(GridCell { row: 1, column: 2 }), Some(7));
+
+    assert!(grid.pick_in(&ui.tree, P2));
+    ui.tree.retire_input_seat(P2);
+    assert_eq!(
+        grid.place_in(&ui.tree, &mut host),
+        Err(InventoryPlaceError::NoGrab)
+    );
+    assert_eq!(grid.preview(), None);
+    assert_eq!(host.calls.len(), 2);
+}

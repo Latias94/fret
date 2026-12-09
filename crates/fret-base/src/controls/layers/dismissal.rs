@@ -37,13 +37,53 @@ pub(super) enum DismissalInvalidation {
 
 impl Layers {
     pub(super) fn modal(&self) -> bool {
+        match self.kind {
+            ControlKind::Dialog => self.modal,
+            ControlKind::AlertDialog | ControlKind::Sheet | ControlKind::Drawer => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn requires_trigger(&self) -> bool {
         matches!(
             self.kind,
-            ControlKind::Dialog
-                | ControlKind::AlertDialog
-                | ControlKind::Sheet
-                | ControlKind::Drawer
+            ControlKind::Popover | ControlKind::Tooltip | ControlKind::HoverCard
         )
+    }
+
+    pub(super) fn suppress_popover_autofocus(&mut self, tree: &mut UiTree, content: NodeId) {
+        if self.autofocus_handled || self.kind != ControlKind::Popover || self.auto_focus {
+            return;
+        }
+        // Core checks authored autofocus on layer open and again after bindings settle.
+        let mut pending = smallvec::SmallVec::<[NodeId; 8]>::from_slice(&[content]);
+        while let Some(node) = pending.pop() {
+            if tree.style(node).is_some_and(|style| style.autofocus)
+                && let Some(occupant) = tree.occupant_id(node)
+            {
+                let _ = tree
+                    .node_mut(node)
+                    .and_then(|mut node| node.edit_style(|style| style.autofocus = false));
+                self.autofocus_nodes.push(occupant);
+            }
+            pending.extend(
+                tree.children(node)
+                    .iter()
+                    .copied()
+                    .filter(|&child| !tree.layers().is_layer_root(child)),
+            );
+        }
+        self.autofocus_handled = true;
+    }
+
+    pub(super) fn restore_popover_autofocus(&mut self, tree: &mut UiTree) {
+        for occupant in self.autofocus_nodes.drain(..) {
+            if occupant.is_live_in(tree) {
+                let _ = tree
+                    .node_mut(occupant.node)
+                    .and_then(|mut node| node.edit_style(|style| style.autofocus = true));
+            }
+        }
     }
 
     pub(super) fn alert(&self, tree: &UiTree, content: NodeId) -> bool {
@@ -292,11 +332,17 @@ impl BaseRuntime {
             return LayerDismiss::Rejected;
         }
         if layers.delegate_dismiss || can_delegate_dismiss(control, store, tree, content) {
-            return if intent.delegate(tree, store) {
-                LayerDismiss::Delegated
-            } else {
-                LayerDismiss::Rejected
-            };
+            if !intent.delegate(tree, store) {
+                return LayerDismiss::Rejected;
+            }
+            if let Behavior::Layers(layers) = &mut self.controls[id].behavior
+                && !layers.close_delay.is_zero()
+            {
+                layers.hover.clear_close_timing();
+                layers.hover.close_attempted = true;
+                self.project(tree, id);
+            }
+            return LayerDismiss::Delegated;
         }
         let write = LayerWrite {
             id,

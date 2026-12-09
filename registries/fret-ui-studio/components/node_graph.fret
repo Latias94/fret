@@ -94,15 +94,22 @@ layer components {
     style (.studio-graph-map:checked) {
         border-color: $(accent.text)
     }
-    style (.studio-graph-map:focus-visible, .studio-graph-canvas:focus-visible) {
+    style (.studio-graph-map:focus-visible) {
         ring-width: 2
         ring-offset: -2
         ring-color: $(border.focus)
     }
-    style (.studio-graph-canvas) {
+    style (.studio-graph-pane) {
         width: 100%
         min-width: 0px
         min-height: 96px
+        flex-grow: 1
+        flex-direction: "column"
+        position: "relative"
+    }
+    style (.studio-graph-canvas) {
+        width: 100%
+        min-width: 0px
         flex-grow: 1
         clip-children: true
         bg: $(surface.input)
@@ -123,6 +130,40 @@ layer components {
     }
     style (.studio-graph-canvas[data-graph-connection="rejected"]) {
         cursor: "not-allowed"
+    }
+    style (.studio-graph-feedback) {
+        position: "absolute"
+        inset-top: 0px
+        inset-bottom: 0px
+        inset-start: 0px
+        inset-end: 0px
+        clip-children: true
+        pointer-filter: "ignore-tree"
+        [data-visual-focus-visible-within] {
+            ring-width: 3
+            ring-offset: -3
+            ring-color: $(border.focus)
+        }
+        .valid { inset-shadow-color: $(status.success); inset-shadow-spread: 2px }
+        .rejected { inset-shadow-color: $(status.danger); inset-shadow-spread: 2px }
+    }
+    style (.studio-graph-connection-status) {
+        position: "absolute"
+        inset-top: $(space.sm)
+        inset-end: $(space.sm)
+        max-width: 100% - 2 * $(space.sm)
+        padding-x: $(space.sm)
+        padding-y: $(space.xs)
+        radius: $(radius.xs)
+        bg: $(status.success-tint)
+        color: $(status.success)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        overflow-wrap: "anywhere"
+    }
+    style (.studio-graph-connection-status.rejected) {
+        bg: $(status.danger-tint)
+        color: $(status.danger)
     }
 }
 
@@ -171,12 +212,28 @@ export template NodeGraph {
             }
             slot actions
         }
-        graph_canvas export @part(canvas) {
-            key: "graph-canvas"
-            class: "studio-graph-canvas"
-            focusable: true
-            aria-label: title
-            slot canvas
+        box {
+            class: "studio-graph-pane"
+            graph_canvas &canvas export @part(canvas) {
+                key: "graph-canvas"
+                class: "studio-graph-canvas"
+                focusable: true
+                aria-label: title
+                slot canvas
+            }
+            // Paint after the host canvas overlay so its background cannot cover the feedback.
+            box @visual-from(&canvas, focus-visible-within) @class(valid, projection.preview.state == "valid") @class(rejected, projection.preview.state == "rejected") {
+                key: "graph-feedback"
+                class: "studio-graph-feedback"
+                if (projection.preview.state == "valid" || projection.preview.state == "rejected") {
+                    text @class(rejected, projection.preview.state == "rejected") {
+                        class: "studio-graph-connection-status"
+                        role: "status"
+                        aria-live: "polite"
+                        value: projection.preview.state == "valid" ? "Valid connection" : projection.preview.reason ?? "Connection unavailable"
+                    }
+                }
+            }
         }
     }
 }

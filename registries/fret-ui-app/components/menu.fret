@@ -14,6 +14,8 @@ export struct MenuItem {
     group: String? = null
     kind: "item" | "checkbox" | "radio" | "heading" = "item"
     separator: Bool = false
+    /// Override the enclosing menu's policy for this checkable item or submenu.
+    close_on_select: Bool? = null
     items: List<Value>? = null
 }
 export struct MenuCheckRequest {
@@ -239,6 +241,7 @@ template AppMenuCheckable {
     param item: Value
     param inout checked: Bool? = null
     param check_request: Action<MenuCheckRequest>? = null
+    param close_on_select: Bool?
     event select(RowKey)
     state initial_checked: Bool = item.default_checked == true
     if (item.kind == "radio") {
@@ -252,6 +255,7 @@ template AppMenuCheckable {
             disabled: item.disabled == true
             value <=>? checked
             default-value: initial_checked
+            close-on-select: item.close_on_select ?? close_on_select
             on change(next) => emit (check_request)({ key: item.id, checked: next })
             on click => emit self::select(item.id)
             AppMenuCaption(item: item, radio: true)
@@ -266,6 +270,7 @@ template AppMenuCheckable {
             disabled: item.disabled == true
             value <=>? checked
             default-value: initial_checked
+            close-on-select: item.close_on_select ?? close_on_select
             on change(next) => emit (check_request)({ key: item.id, checked: next })
             on click => emit self::select(item.id)
             AppMenuCaption(item: item)
@@ -276,6 +281,7 @@ template AppMenuItem {
     param item: Value
     param selected: RowKey?
     param check_request: Action<MenuCheckRequest>?
+    param close_on_select: Bool?
     event select(RowKey)
     if (item.separator == true) {
         box &menu_separator @part(separator) {
@@ -291,11 +297,11 @@ template AppMenuItem {
             flex-shrink: 0
         }
     } else if (item.checked != null) {
-        AppMenuCheckable &controlled_check(item: item, checked: item.checked, check_request: check_request) {
+        AppMenuCheckable &controlled_check(item: item, checked: item.checked, check_request: check_request, close_on_select: close_on_select) {
             on select(key) => emit self::select(key)
         }
     } else if (item.kind == "radio" || item.kind == "checkbox" || item.default_checked != null) {
-        AppMenuCheckable &local_check(item: item) {
+        AppMenuCheckable &local_check(item: item, close_on_select: close_on_select) {
             on select(key) => emit self::select(key)
         }
     } else {
@@ -345,6 +351,7 @@ template AppMenuLeaves {
     param items: List<Value>?
     param selected: RowKey?
     param check_request: Action<MenuCheckRequest>?
+    param close_on_select: Bool?
     event select(RowKey)
     for child in (items) key (child.id) {
         if (len(child.items) > 0) {
@@ -356,7 +363,7 @@ template AppMenuLeaves {
                 AppMenuCaption(item: child, submenu: true)
             }
         } else {
-            AppMenuItem(item: child, selected: selected, check_request: check_request) {
+            AppMenuItem(item: child, selected: selected, check_request: check_request, close_on_select: close_on_select) {
                 on select(key) => emit self::select(key)
             }
         }
@@ -366,18 +373,19 @@ template AppMenuNestedItems {
     param items: List<Value>?
     param selected: RowKey?
     param check_request: Action<MenuCheckRequest>?
+    param close_on_select: Bool?
     event select(RowKey)
     for child in (items) key (child.id) {
         if (len(child.items) > 0) {
             AppSubmenuFrame(item: child) {
                 slot items {
-                    AppMenuLeaves(items: child.items, selected: selected, check_request: check_request) {
+                    AppMenuLeaves(items: child.items, selected: selected, check_request: check_request, close_on_select: child.close_on_select ?? close_on_select) {
                         on select(key) => emit self::select(key)
                     }
                 }
             }
         } else {
-            AppMenuItem(item: child, selected: selected, check_request: check_request) {
+            AppMenuItem(item: child, selected: selected, check_request: check_request, close_on_select: close_on_select) {
                 on select(key) => emit self::select(key)
             }
         }
@@ -387,6 +395,7 @@ export template Submenu {
     param item: MenuItem
     param selected: RowKey? = null
     param check_request: Action<MenuCheckRequest>? = null
+    param close_on_select: Bool? = null
     event select(RowKey)
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     AppSubmenuFrame(item: item) ...root {
@@ -401,13 +410,16 @@ export template Submenu {
                     if (len(child.items) > 0) {
                         AppSubmenuFrame(item: child) {
                             slot items {
-                                AppMenuNestedItems(items: child.items, selected: selected, check_request: check_request) {
+                                AppMenuNestedItems(
+                                    items: child.items, selected: selected, check_request: check_request,
+                                    close_on_select: child.close_on_select ?? item.close_on_select ?? close_on_select,
+                                ) {
                                     on select(key) => emit self::select(key)
                                 }
                             }
                         }
                     } else {
-                        AppMenuItem(item: child, selected: selected, check_request: check_request) {
+                        AppMenuItem(item: child, selected: selected, check_request: check_request, close_on_select: item.close_on_select ?? close_on_select) {
                             on select(key) => emit self::select(key)
                         }
                     }
@@ -420,14 +432,15 @@ template AppMenuItems {
     param items: List<MenuItem>?
     param selected: RowKey?
     param check_request: Action<MenuCheckRequest>?
+    param close_on_select: Bool?
     event select(RowKey)
     for item in (items) key (item.id) {
         if (len(item.items) > 0) {
-            Submenu &submenu(item: item, selected: selected, check_request: check_request) {
+            Submenu &submenu(item: item, selected: selected, check_request: check_request, close_on_select: close_on_select) {
                 on select(key) => emit self::select(key)
             }
         } else {
-            AppMenuItem &menu_entry(item: item, selected: selected, check_request: check_request) {
+            AppMenuItem &menu_entry(item: item, selected: selected, check_request: check_request, close_on_select: close_on_select) {
                 on select(key) => emit self::select(key)
             }
         }
@@ -441,6 +454,8 @@ export template Menu {
     param items: List<MenuItem>? = null
     param selected: RowKey? = null
     param check_request: Action<MenuCheckRequest>? = null
+    /// Default for checkable entries. Null keeps the controller's input-dependent dismissal.
+    param close_on_select: Bool? = null
     param inout open: Bool? = null
     param part: "root" | "entry" = "root"
     param title: String = ""
@@ -484,7 +499,7 @@ export template Menu {
                 }
             }
             slot items {
-                AppMenuItems &menu_entries(items: items, selected: selected, check_request: check_request) {
+                AppMenuItems &menu_entries(items: items, selected: selected, check_request: check_request, close_on_select: close_on_select) {
                     on select(key) => emit self::select(key)
                 }
             }
@@ -495,6 +510,7 @@ export template ContextMenu {
     param items: List<MenuItem>? = null
     param selected: RowKey? = null
     param check_request: Action<MenuCheckRequest>? = null
+    param close_on_select: Bool? = null
     param label: String = "Context menu"
     event select(RowKey)
     event dismiss()
@@ -531,6 +547,7 @@ export template ContextMenu {
                     items: items,
                     selected: selected,
                     check_request: check_request,
+                    close_on_select: close_on_select,
                 ) {
                     on select(key) => emit self::select(key)
                 }

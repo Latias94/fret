@@ -9,12 +9,12 @@ use std::{
 
 use fret_base::{ControlEvent, ControlInput, PartId, TreeRow, TreeViewSkin};
 use fret_core::{
-    ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId,
-    PointerButton, PointerId, PseudoState, SeatId, UiAction, UiValue,
+    ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
+    NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree, UiValue,
     behaviors::MotionProperty,
     input::PointerPhase,
     layout::{Direction, ViewportMetrics},
-    paint::PaintCache,
+    paint::{PaintCache, PaintOverlay, PaintOverlayContext, extract_draw_list_with_overlay},
     semantics::SemanticsRole,
     text::Blob,
 };
@@ -26,7 +26,7 @@ use fret_data::{
     },
     patch::{EnvironmentScope, MountOptions},
 };
-use fret_render::{BorderStyle, Color, Rect};
+use fret_render::{BorderStyle, Color, DrawCmd, DrawList, Rect};
 use fret_test::{
     Finder, FretTester,
     golden::{CpuGoldenRenderer, GoldenRenderer, GoldenTolerance, RgbaImage},
@@ -819,6 +819,438 @@ fn assert_gpu_and_cpu_parity(
     maybe_save_artifact(name, &gpu.image);
     gpu.assert_cpu_parity(name, &cpu, tolerance).unwrap();
     gpu.image
+}
+
+const STATE_TOLERANCE: GoldenTolerance = GoldenTolerance {
+    max_channel_delta: 4,
+    max_differing_pixels: 1000,
+};
+
+#[test]
+fn gpu_dynamic_carousel_rotation_control() {
+    let source = r#"@fret(1)
+import "@fret-ui/app/themes/dark.fret"
+import "@fret-ui/app/components/carousel.fret"
+export template Scene {
+    state page: Int = 1
+    col {
+        width: 440px
+        height: 180px
+        padding: $(space.lg)
+        bg: $(surface.base)
+        Carousel(page <=> page, autoplay: 1500,
+            slides: [{ id: "a", label: "Morning light" }, { id: "b", label: "Evening light" }])
+    }
+}
+"#;
+    let mut ui = mount_dynamic_scene(source, [440, 180], 1.0, Direction::Ltr, |_| {});
+    let toggle = find(&ui, Finder::Key("carousel_autoplay_toggle"));
+    key_down(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(toggle));
+    assert_eq!(
+        ui.tree.semantic_node(toggle).unwrap().label.as_deref(),
+        Some("Pause slide rotation")
+    );
+    let playing = assert_gpu_and_cpu_parity("dynamic_carousel_playing", &mut ui, STATE_TOLERANCE);
+    key_down(&mut ui, KeyCode::Enter);
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(
+        ui.tree.semantic_node(toggle).unwrap().label.as_deref(),
+        Some("Start slide rotation")
+    );
+    assert_eq!(ui.tree.state_attr(toggle, "data-autoplay"), Some("paused"));
+    let paused = assert_gpu_and_cpu_parity("dynamic_carousel_paused", &mut ui, STATE_TOLERANCE);
+    assert_ne!(playing.bytes(), paused.bytes());
+}
+
+#[test]
+fn gpu_dynamic_pagination_jumps_and_shrinks_the_window() {
+    use fret_core::semantics::AriaCurrent;
+
+    let source = r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/pagination.fret"
+extern readonly page_count: Int
+export template Scene {
+    state page: Int = 6
+    col {
+        width: 520px
+        height: 100px
+        padding: $(space.lg)
+        bg: $(surface.base)
+        Pagination(page <=> page, page_count: page_count)
+    }
+}
+"#;
+    let mut ui = mount_dynamic_scene(source, [520, 100], 1.0, Direction::Ltr, |_| {});
+    let count = ui.store.path("page_count");
+    assert!(ui.store.set(count, 12.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    let ellipses = |ui: &FretTester| {
+        Finder::Key("pagination_ellipsis")
+            .find(&ui.snapshot())
+            .len()
+    };
+    assert_eq!(ellipses(&ui), 2);
+    let middle = assert_gpu_and_cpu_parity("dynamic_pagination_middle", &mut ui, STATE_TOLERANCE);
+    let last = Finder::Role(SemanticsRole::Button).and(Finder::Label("Page 12"));
+    ui.click(&last, true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ellipses(&ui), 1);
+    let next = find(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Next")),
+    );
+    assert!(ui.tree.pseudo_state(next).contains(PseudoState::DISABLED));
+    let end = assert_gpu_and_cpu_parity("dynamic_pagination_last", &mut ui, STATE_TOLERANCE);
+    assert_ne!(middle.bytes(), end.bytes());
+
+    assert!(ui.store.set(count, 4.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ellipses(&ui), 0);
+    let current = find(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Page 4")),
+    );
+    assert_eq!(
+        ui.tree
+            .semantic_node(current)
+            .unwrap()
+            .properties
+            .unwrap()
+            .current,
+        Some(AriaCurrent::Page)
+    );
+    assert!(ui.tree.pseudo_state(next).contains(PseudoState::DISABLED));
+    let shrunk = assert_gpu_and_cpu_parity("dynamic_pagination_shrunk", &mut ui, STATE_TOLERANCE);
+    assert_ne!(end.bytes(), shrunk.bytes());
+}
+
+#[test]
+fn gpu_dynamic_select_keeps_its_open_popup_after_selection() {
+    let source = r#"@fret(1)
+import "@fret-ui/app/themes/dark.fret"
+import "@fret-ui/app/components/select.fret"
+export template Scene {
+    state choice: RowKey? = "Linen"
+    col {
+        width: 320px
+        height: 230px
+        padding: $(space.lg)
+        bg: $(surface.base)
+        Select(label: "Material", value <=> choice, items: ["Linen", "Canvas", "Wool"], close_on_select: false)
+    }
+}
+"#;
+    let mut ui = mount_dynamic_scene(source, [320, 230], 1.0, Direction::Ltr, |_| {});
+    ui.click(&Finder::Key("select_trigger"), true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let canvas = Finder::Role(SemanticsRole::Option).and(Finder::Label("Canvas"));
+    let [option] = canvas.find(&ui.snapshot()).try_into().unwrap();
+    assert_ne!(ui.tree.state_attr(option, "data-selected"), Some("true"));
+    ui.click(&canvas, true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.state_attr(option, "data-selected"), Some("true"));
+    let panel = find(&ui, Finder::Key("select_options"));
+    assert!(ui.tree.layers().contains(panel));
+    assert_gpu_and_cpu_parity("dynamic_select_stays_open", &mut ui, STATE_TOLERANCE);
+}
+
+#[test]
+fn gpu_dynamic_file_dropzone_distinguishes_drag_validation_and_disabled() {
+    let source = r#"@fret(1)
+import "@fret-ui/app/themes/dark.fret"
+import "@fret-ui/app/components/file_dropzone.fret"
+extern readonly invalid: Bool
+extern readonly disabled: Bool
+export template Scene {
+    col {
+        width: 340px
+        height: 218px
+        padding: $(space.lg)
+        bg: $(surface.base)
+        FileDropzone(show_browse: true, disabled: disabled == true,
+            error: invalid == true ? "Choose a PNG image" : "")
+    }
+}
+"#;
+    let mut ui = mount_dynamic_scene(source, [340, 218], 1.0, Direction::Ltr, |_| {});
+    let zone = find(&ui, Finder::Key("file_dropzone"));
+    let baseline =
+        assert_gpu_and_cpu_parity("dynamic_file_dropzone_idle", &mut ui, STATE_TOLERANCE);
+    let bounds = ui.tree.bounds(zone).unwrap();
+    ui.dispatch(InputEvent::ExternalFileHover {
+        paths: vec!["image.png".into()],
+        point: [bounds.x + 8.0, bounds.y + 8.0],
+    });
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
+    let dragging =
+        assert_gpu_and_cpu_parity("dynamic_file_dropzone_dragging", &mut ui, STATE_TOLERANCE);
+    assert_ne!(baseline.bytes(), dragging.bytes());
+
+    let invalid = ui.store.path("invalid");
+    assert!(ui.store.set(invalid, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    let danger =
+        assert_gpu_and_cpu_parity("dynamic_file_dropzone_invalid", &mut ui, STATE_TOLERANCE);
+    assert_ne!(danger.bytes(), dragging.bytes());
+
+    let disabled = ui.store.path("disabled");
+    assert!(ui.store.set(disabled, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    let disabled_image =
+        assert_gpu_and_cpu_parity("dynamic_file_dropzone_disabled", &mut ui, STATE_TOLERANCE);
+    assert_ne!(danger.bytes(), disabled_image.bytes());
+}
+
+#[test]
+fn gpu_dynamic_party_damage_and_timeline_track_states() {
+    let source = r#"@fret(1)
+import "@fret-ui/studio/themes/dark.fret"
+import "@fret-ui/studio/components/timeline_editor.fret"
+import "@fret-ui/game/components/party_frame.fret"
+extern readonly changed: Bool
+export template Scene {
+    row {
+        width: 744px
+        height: 270px
+        align-items: "start"
+        padding: $(space.lg)
+        gap: $(space.lg)
+        bg: $(surface.base)
+        PartyFrame(members: [
+            { id: "scout", name: "Avery", role_label: "Scout", health: 0.42,
+              ghost: changed == true ? 0.76 : null, leader: true, status: "Poisoned" },
+            { id: "medic", name: "Mina", role_label: "Medic", health: 0.68,
+              ghost: 0.9, downed: changed == true },
+        ])
+        TimelineEditor(track_width: 140px, rows: [
+            { id: "position", label: "Position", top: 0px, height: 28px, group: false,
+              child: false, collapsed: false, muted: changed == true, locked: false, selected: false },
+            { id: "rotation", label: "Rotation", top: 28px, height: 28px, group: false,
+              child: false, collapsed: false, muted: false, locked: changed == true, selected: false },
+            { id: "lighting", label: "Lighting", top: 56px, height: 28px, group: true,
+              child: false, collapsed: changed == true, muted: false, locked: false, selected: false },
+        ]) { root { width: 420px; height: 222px } }
+    }
+}
+"#;
+    let mut ui = mount_dynamic_scene(source, [744, 270], 1.0, Direction::Ltr, |_| {});
+    let scout = find(
+        &ui,
+        Finder::Role(SemanticsRole::ProgressIndicator).within(Finder::Label("Avery")),
+    );
+    let track = ui.tree.bounds(ui.tree.children(scout)[1]).unwrap();
+    let trail = |image: &RgbaImage| {
+        image.pixel(
+            (track.x + track.width * 0.6) as u32,
+            (track.y + track.height * 0.5) as u32,
+        )
+    };
+    let before = assert_gpu_and_cpu_parity("dynamic_party_timeline_rest", &mut ui, STATE_TOLERANCE);
+    let changed = ui.store.path("changed");
+    assert!(ui.store.set(changed, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    for label in [
+        "Downed",
+        "Position, muted",
+        "Rotation, locked",
+        "Lighting, collapsed",
+    ] {
+        find(&ui, Finder::Label(label));
+    }
+    let medic = find(
+        &ui,
+        Finder::Role(SemanticsRole::ProgressIndicator).within(Finder::Label("Mina")),
+    );
+    assert_eq!(
+        ui.tree.semantic_node(medic).unwrap().numeric.unwrap().value,
+        0.0
+    );
+    find(&ui, Finder::Key("timeline_mute"));
+    find(&ui, Finder::Key("timeline_lock"));
+    let after =
+        assert_gpu_and_cpu_parity("dynamic_party_timeline_changed", &mut ui, STATE_TOLERANCE);
+    assert_ne!(trail(&before), trail(&after));
+    let [red, green, blue, alpha] = trail(&after).unwrap();
+    assert!(red > green && red > blue && alpha == 255);
+}
+
+fn assert_graph_feedback_over_host_canvas(ui: &mut FretTester, graph: NodeId, status: NodeId) {
+    struct OpaqueCanvas(NodeId);
+    const BACKGROUND: Color = Color::from_linear(0.01, 0.02, 0.04, 1.0);
+
+    impl PaintOverlay for OpaqueCanvas {
+        fn bounds(&self, node: NodeId, bounds: Rect) -> Option<Rect> {
+            (node == self.0).then_some(bounds)
+        }
+
+        fn paint(&mut self, _: &UiTree, context: PaintOverlayContext, out: &mut DrawList) {
+            out.push(DrawCmd::SdfQuad {
+                bounds: context.bounds,
+                fill: BACKGROUND,
+                border_width: Default::default(),
+                paint: None,
+                opacity: context.opacity,
+            });
+        }
+    }
+
+    let mut text = std::mem::take(ui.text_cache());
+    let mut list = DrawList::new();
+    extract_draw_list_with_overlay(
+        &ui.tree,
+        ui.root(),
+        &mut text,
+        &mut PaintCache::default(),
+        ui.scale_factor(),
+        &mut list,
+        &mut OpaqueCanvas(graph),
+    );
+    *ui.text_cache() = text;
+    let host = list
+        .commands()
+        .iter()
+        .position(|command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == BACKGROUND))
+        .unwrap();
+    let overlays = &list.commands()[host + 1..];
+    let status_bounds = ui.tree.bounds(status).unwrap();
+    let status_fill = ui.tree.style(status).unwrap().background;
+    assert!(overlays.iter().any(|command| matches!(command,
+        DrawCmd::SdfQuad { bounds, fill, .. } if *bounds == status_bounds && *fill == status_fill
+    )));
+    assert!(overlays.iter().any(|command| {
+        let DrawCmd::SdfQuad {
+            paint: Some(paint), ..
+        } = command
+        else {
+            return false;
+        };
+        list.quad_paint(*paint)
+            .and_then(|paint| paint.decoration)
+            .and_then(|decoration| list.decoration(decoration))
+            .is_some_and(|decoration| decoration.ring_width >= 3.0)
+    }));
+}
+
+#[test]
+fn gpu_dynamic_studio_chrome_scales_and_keeps_overflowed_tabs_reachable() {
+    let source = r#"@fret(1)
+import "@fret-ui/studio/themes/dark.fret"
+import "@fret-ui/studio/components/menu_bar.fret"
+import "@fret-ui/studio/components/dock_tab_bar.fret"
+import "@fret-ui/studio/components/node_graph.fret"
+import "@fret-ui/studio/components/asset_picker_popover.fret"
+import "@fret-ui/studio/components/color_picker_popover.fret"
+extern readonly show_assets: Bool
+extern readonly show_color: Bool
+extern readonly valid_connection: Bool
+export template Scene {
+    state tab: RowKey? = "scene"
+    col {
+        width: 560px
+        height: 710px
+        padding: $(space.lg)
+        gap: $(space.sm)
+        bg: $(surface.base)
+        MenuBar(menus: [{ id: "file", label: "File", items: [{ id: "new", label: "New" }] }])
+        DockTabBar(active <=> tab, tabs: [
+            { id: "scene", label: "Scene overview" },
+            { id: "material", label: "Material library" },
+            { id: "animation", label: "Animation", reorder_target: "before" },
+        ]) { root { width: 248px } }
+        NodeGraph(projection: { zoom: 1, lod: "full", selection_count: 0u64, hovered_port: null, preview: {
+            state: valid_connection == true ? "valid" : "rejected",
+            fixed: { node: 1u64, port: 2u64 }, target: { node: 3u64, port: 4u64 },
+            replacing: null, reason: "Ports use different types", cubic: [],
+        } }) { root { height: 136px } }
+        row {
+            gap: $(space.lg)
+            AssetPickerPopover(open: show_assets == true, query: "Atlas", empty: true) {
+                root { width: 192px }
+            }
+            ColorPickerPopover(open: show_color == true, label: "Tint")
+        }
+    }
+}
+"#;
+    let mut ui = mount_dynamic_scene(source, [560, 710], 1.0, Direction::Ltr, |env| {
+        *env = env.with_font_scale(2.0);
+    });
+    let bar = find(&ui, Finder::Key("menu_bar"));
+    assert!(ui.tree.bounds(bar).unwrap().height > 28.0);
+    let strip = find(&ui, Finder::Key("dock_strip"));
+    assert!(ui.tree.scroll_limit(strip)[0] > 0.0);
+    let first = Finder::Role(SemanticsRole::Tab).and(Finder::Label("Scene overview"));
+    ui.click(&first, true).unwrap();
+    key_down(&mut ui, KeyCode::End);
+    ui.pump(Duration::ZERO).unwrap();
+    let last = find(
+        &ui,
+        Finder::Role(SemanticsRole::Tab).and(Finder::Label("Animation")),
+    );
+    assert_eq!(ui.tree.focused(), Some(last));
+    assert!(ui.tree.scroll_offset(strip)[0] > 0.0);
+    let graph = find(&ui, Finder::Key("graph-canvas"));
+    key_down(&mut ui, KeyCode::Tab);
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.focused(), Some(graph));
+    assert!(
+        ui.tree
+            .pseudo_state(graph)
+            .contains(PseudoState::FOCUS_VISIBLE)
+    );
+
+    let color_trigger = find(&ui, Finder::Key("color_picker_trigger"));
+    assert!(ui.tree.set_focus_in(ui.root(), color_trigger));
+    ui.dispatch(InputEvent::Navigate {
+        seat: SeatId::PRIMARY,
+        direction: NavDirection::Up,
+        device: ActiveInputDevice::Gamepad,
+    });
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.focused(), Some(graph));
+    let feedback = find(&ui, Finder::Key("graph-feedback"));
+    assert_eq!(ui.tree.bounds(feedback), ui.tree.bounds(graph));
+    let status = find(
+        &ui,
+        Finder::Role(SemanticsRole::Status).and(Finder::Label("Ports use different types")),
+    );
+    assert_graph_feedback_over_host_canvas(&mut ui, graph, status);
+    let rejected =
+        assert_gpu_and_cpu_parity("dynamic_studio_editor_chrome_2x", &mut ui, STATE_TOLERANCE);
+    let valid_connection = ui.store.path("valid_connection");
+    assert!(ui.store.set(valid_connection, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    find(
+        &ui,
+        Finder::Role(SemanticsRole::Status).and(Finder::Label("Valid connection")),
+    );
+    let valid = assert_gpu_and_cpu_parity(
+        "dynamic_studio_graph_connection_valid",
+        &mut ui,
+        STATE_TOLERANCE,
+    );
+    assert_ne!(valid.bytes(), rejected.bytes());
+
+    let show_assets = ui.store.path("show_assets");
+    assert!(ui.store.set(show_assets, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    let search = find(&ui, Finder::Label("Search assets"));
+    assert!(ui.tree.bounds(search).unwrap().height >= 35.0);
+    assert_gpu_and_cpu_parity("dynamic_studio_asset_picker_2x", &mut ui, STATE_TOLERANCE);
+
+    assert!(ui.store.set(show_assets, false.into()));
+    let show_color = ui.store.path("show_color");
+    assert!(ui.store.set(show_color, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    let hex = find(
+        &ui,
+        Finder::Role(SemanticsRole::TextInput).within(Finder::Key("color-picker-panel")),
+    );
+    assert!(ui.tree.bounds(hex).unwrap().height >= 35.0);
+    assert_gpu_and_cpu_parity("dynamic_studio_color_picker_2x", &mut ui, STATE_TOLERANCE);
 }
 
 #[test]
