@@ -1274,6 +1274,7 @@ impl UiTree {
             ..
         } = self.layers.open.remove(index);
         self.layers.portals.remove(&root);
+        self.forget_omega_portal(root);
         if let Some(scope) = self
             .layer_mount(root)
             .and_then(|owner| self.layers.mounts.get_mut(&owner))

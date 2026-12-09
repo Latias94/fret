@@ -2232,7 +2232,7 @@ impl UiTree {
         fn can_focus(&self, id: NodeId) -> bool = self.focus_mode(id) == FocusMode::All
             && self.styles.tab_indices.get(id).is_none_or(|&index| index >= 0);
         pub(crate) fn accepts_pointer_focus(&self, id: NodeId) -> bool = self.accepts_focus_cause(id, FocusCause::Pointer);
-        pub(crate) fn accepts_accessibility_focus(&self, id: NodeId) -> bool = self.styles.flags.get(id).is_some_and(|style| style.display != Display::Contents)
+        pub(crate) fn accepts_accessibility_focus(&self, id: NodeId) -> bool = self.styles.flags.get(id).is_some_and(|style| style.display() != Display::Contents)
             && (matches!(self.focus_mode(id), FocusMode::All | FocusMode::Accessibility)
                 || self.control_focus_when_disabled(id) || self.is_modal_container(id));
         fn accepts_focus_cause(&self, id: NodeId, cause: FocusCause) -> bool = self.is_modal_container(id) || match cause {

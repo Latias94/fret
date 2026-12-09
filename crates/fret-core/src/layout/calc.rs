@@ -30,7 +30,7 @@ pub(super) struct LengthContext<'a> {
 }
 
 impl LengthContext<'_> {
-    pub(super) fn calc(self, id: CalcId) -> LengthPercentage {
+    pub(super) fn calc(self, id: CalcId, non_negative: bool) -> LengthPercentage {
         let Some((node, calcs)) = self.calcs else {
             return LengthPercentage::length(0.0);
         };
@@ -40,10 +40,14 @@ impl LengthContext<'_> {
         self.units.set(self.units.get() | expr.units);
         if expr.percent {
             LengthPercentage::calc(CalcHandle::from_bits(
-                (u64::from(node_index(node)) << 32) | (u64::from(id.0 + 1) << 3),
+                (u64::from(node_index(node)) << 32)
+                    | u64::from(crate::omega::encode_calc_handle(id.0, non_negative)),
             ))
         } else {
-            LengthPercentage::length(expr.resolve(self.viewport, 0.0))
+            LengthPercentage::length(super::omega_node::solver_length(
+                expr.resolve(self.viewport, 0.0),
+                non_negative,
+            ))
         }
     }
 }
@@ -52,10 +56,10 @@ pub(super) fn node_index(node: NodeId) -> u32 {
     node.data().as_ffi() as u32
 }
 
-pub(super) fn decode(handle: CalcHandle) -> Option<(u32, CalcId)> {
+pub(super) fn decode(handle: CalcHandle) -> Option<(u32, CalcId, bool)> {
     let bits = handle.to_bits();
-    let index = ((bits as u32) >> 3).checked_sub(1)?;
-    Some(((bits >> 32) as u32, CalcId(index)))
+    let (non_negative, index) = crate::omega::decode_calc_handle(bits as u32)?;
+    Some(((bits >> 32) as u32, CalcId(index as u32), non_negative))
 }
 
 impl CalcLengths {
@@ -179,7 +183,7 @@ impl CalcLengths {
             index
         } else {
             let index = self.0.len();
-            if index >= (u32::MAX >> 3) as usize {
+            if index > crate::omega::CALC_POOL_INDEX_MASK as usize {
                 return None;
             }
             self.0.push(Some(Arc::new(expr)));
@@ -423,7 +427,7 @@ impl Expression {
     fn resolve(&self, viewport: ViewportMetrics, basis: f32) -> f32 {
         use Operator::*;
         let [width, height] = viewport.size;
-        let mut stack = SmallVec::<[f32; 16]>::new();
+        let mut stack = SmallVec::<[f32; MAX_OPS]>::new();
         for &op in &self.ops {
             let value = match op {
                 Op::Length(length) => match length {

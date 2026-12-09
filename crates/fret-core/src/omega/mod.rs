@@ -9,13 +9,14 @@ mod math;
 mod str_scratch;
 mod theme_and_text;
 
+pub(crate) use layout_kernel::project_axis_to_taffy;
 pub use layout_kernel::{
     AUTO_TRACK_SLICE, AspectRatioSizing, AxisSizing, AxisSizingColumns, CLAMPED_FIT_TRACK_SLICE,
-    CellPlacement, CompactAxisSizing, ContainerTopology, ExitSnapshotId, ExitingSnapshotQueue,
-    FR1_TRACK_SLICE, LayoutAxis, MINMAX_ZERO_FR1_TRACK_SLICE, ModBlurBreach, ModRuntimeDiagnostic,
-    ModRuntimeLedger, ModRuntimeState, ModRuntimeUsage, SplitCachePool, SplitScopeConfig,
-    SplitScopeFrame, derive_aspect_ratio_known_dimensions, finalize_child_placement,
-    single_cell_track,
+    CellPlacement, CompactAxisSizing, ContainerTopology, DisplayMode, ExitSnapshotId,
+    ExitingSnapshotQueue, FR1_TRACK_SLICE, LayoutAxis, MINMAX_ZERO_FR1_TRACK_SLICE, ModBlurBreach,
+    ModRuntimeDiagnostic, ModRuntimeLedger, ModRuntimeState, ModRuntimeUsage, SplitCachePool,
+    SplitScopeConfig, SplitScopeFrame, derive_aspect_ratio_known_dimensions,
+    finalize_child_placement, single_cell_track,
 };
 pub use math::{
     CALC_POOL_INDEX_MASK, css_clamp, decode_calc_handle, encode_calc_handle, finite_non_negative,

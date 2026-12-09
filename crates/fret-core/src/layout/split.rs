@@ -7,13 +7,12 @@ use taffy::prelude::Style;
 use taffy::style::{CalcHandle, Overflow};
 use taffy::{LayoutInput, MaybeResolve, ResolveOrZero};
 
+use super::Direction;
+use super::omega_node::BorderBoxConstraints;
 use super::solve::{LayoutFlags, LayoutNode, LayoutNodes};
-use super::{Direction, Edges};
-use crate::omega::{
-    AspectRatioSizing, LayoutAxis, OmegaNodeFlags, SplitCachePool, SplitScopeConfig,
-    SplitScopeFrame, css_clamp, resolve_definite_border_box,
-};
+use crate::omega::{OmegaNodeFlags, SplitCachePool, SplitScopeConfig, SplitScopeFrame, css_clamp};
 use crate::tree::{DenseColumn, NodeId, release_column};
+use taffy::geometry::Rect as Edges;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SplitChildren {
@@ -26,21 +25,29 @@ struct SplitNode {
     scope: Option<SplitScopeConfig>,
     children: SplitChildren,
     lead: bool,
+    sizing_lead: bool,
 }
 
 impl SplitNode {
+    fn is_lead(self) -> bool {
+        self.lead || self.sizing_lead
+    }
+
     fn contribution(self, layout: &LayoutNode) -> SplitChildren {
         if layout.flags.contains(LayoutFlags::EXITING) {
             return SplitChildren::default();
         }
         SplitChildren {
-            subtree: self.children.subtree.saturating_add(u32::from(self.lead)),
+            subtree: self
+                .children
+                .subtree
+                .saturating_add(u32::from(self.is_lead())),
             direct: if layout.flags.contains(LayoutFlags::HIDDEN) {
                 0
             } else if layout.contents {
                 self.children.direct
             } else {
-                u32::from(self.lead)
+                u32::from(self.is_lead())
             },
         }
     }
@@ -77,7 +84,7 @@ impl SplitState {
         };
         let mut flags = OmegaNodeFlags::empty();
         flags.set(OmegaNodeFlags::IS_SPLIT_SCOPE_ROOT, node.scope.is_some());
-        flags.set(OmegaNodeFlags::IS_SPLIT_LEAD, node.lead);
+        flags.set(OmegaNodeFlags::IS_SPLIT_LEAD, node.is_lead());
         flags.set(
             OmegaNodeFlags::SUBTREE_HAS_SPLIT_LEAD,
             node.children.subtree != 0,
@@ -94,7 +101,7 @@ impl SplitState {
     }
 
     pub(super) fn is_lead(&self, id: NodeId) -> bool {
-        self.nodes.get(id).is_some_and(|node| node.lead)
+        self.nodes.get(id).is_some_and(|node| node.is_lead())
     }
 
     pub(super) fn contains(&self, id: NodeId) -> bool {
@@ -112,12 +119,26 @@ impl SplitState {
     }
 
     pub(super) fn set_lead(&mut self, layout: &LayoutNodes, id: NodeId, enabled: bool) -> bool {
+        self.set_lead_flag(layout, id, enabled, |node| &mut node.lead)
+    }
+
+    pub(super) fn set_sizing_lead(&mut self, layout: &LayoutNodes, id: NodeId, enabled: bool) {
+        self.set_lead_flag(layout, id, enabled, |node| &mut node.sizing_lead);
+    }
+
+    fn set_lead_flag(
+        &mut self,
+        layout: &LayoutNodes,
+        id: NodeId,
+        enabled: bool,
+        field: impl Fn(&mut SplitNode) -> &mut bool,
+    ) -> bool {
         let mut node = self.nodes.get(id).copied().unwrap_or_default();
-        if node.lead == enabled {
+        let old = node.contribution(&layout[id]);
+        if *field(&mut node) == enabled {
             return false;
         }
-        let old = node.contribution(&layout[id]);
-        node.lead = enabled;
+        *field(&mut node) = enabled;
         let next = node.contribution(&layout[id]);
         self.store(id, node);
         self.update_parents(layout, layout[id].parent, old, next);
@@ -152,7 +173,7 @@ impl SplitState {
     }
 
     fn store(&mut self, id: NodeId, node: SplitNode) {
-        if node.scope.is_none() && !node.lead && node.children.subtree == 0 {
+        if node.scope.is_none() && !node.is_lead() && node.children.subtree == 0 {
             self.remove(id);
         } else if self.nodes.insert(id, node).is_none() {
             let slot = self.free.pop().or_else(|| {
@@ -190,6 +211,7 @@ impl SplitState {
         for (id, node) in &self.nodes {
             target.set_scope(id, node.scope);
             target.set_lead(layout, id, node.lead);
+            target.set_sizing_lead(layout, id, node.sizing_lead);
         }
     }
 }
@@ -212,69 +234,18 @@ impl SplitFrame {
     pub(super) fn enter(
         config: SplitScopeConfig,
         style: &Style,
+        constraints: &BorderBoxConstraints,
         input: &mut LayoutInput,
-        pending_flex_fraction: Option<LayoutAxis>,
-        calc: impl Fn(CalcHandle, f32) -> f32,
-    ) -> Self {
-        let padding = style
-            .padding
-            .resolve_or_zero(input.parent_size.width, &calc);
-        let border = style.border.resolve_or_zero(input.parent_size.width, &calc);
-        let insets = padding.sum_axes() + border.sum_axes();
-        let preferred = style.size.maybe_resolve(input.parent_size, &calc);
-        let min = style.min_size.maybe_resolve(input.parent_size, &calc);
-        let max = style.max_size.maybe_resolve(input.parent_size, &calc);
-        let available = input.available_space.into_options();
-        let mut known = [input.known_dimensions.width, input.known_dimensions.height];
-        let external = if style.size.width.is_auto()
-            && pending_flex_fraction != Some(LayoutAxis::X)
-            && known[0].is_none()
-            && known[1].or(preferred.height).is_some()
-        {
-            Some((LayoutAxis::Y, taffy::AbsoluteAxis::Vertical))
-        } else if style.size.height.is_auto() && pending_flex_fraction != Some(LayoutAxis::Y) {
-            Some((LayoutAxis::X, taffy::AbsoluteAxis::Horizontal))
-        } else {
-            None
-        };
-        if let Some((external_axis, axis)) = external {
-            crate::omega::derive_aspect_ratio_known_dimensions(
-                AspectRatioSizing {
-                    ratio: style.aspect_ratio,
-                    external_axis,
-                    pending_flex_main_fraction: pending_flex_fraction == Some(external_axis),
-                    preferred_external: preferred.get_abs(axis),
-                    min_external: min.get_abs(axis).unwrap_or(0.0),
-                    max_external: max.get_abs(axis).unwrap_or(f32::INFINITY),
-                    padding_border_external: insets.get_abs(axis),
-                    padding_border_auto: insets.get_abs(axis.other_axis()),
-                },
-                [available.width, available.height],
-                &mut known,
-            );
-        }
-        let width = resolve_definite_border_box(
-            known[0],
-            preferred.width,
-            available.width.unwrap_or(f32::INFINITY),
-            min.width.unwrap_or(0.0),
-            max.width.unwrap_or(f32::INFINITY),
-        )
-        .max(insets.width.min(f32::MAX));
-        // A resolved scope takes its width from its extrinsic input, including the
-        // viewport or pane when the scope's width is supplied by the containing box.
-        known[0] = known[0].or_else(|| {
-            (preferred.width.is_some()
-                || available.width.is_some() && pending_flex_fraction != Some(LayoutAxis::X))
-            .then_some(width)
-        });
-        if input.known_dimensions.width.is_none() && known[0].is_some() {
+        allow_available: bool,
+    ) -> Option<Self> {
+        let available = allow_available
+            .then(|| input.available_space.width.into_option())
+            .flatten();
+        let width = constraints.dimension(0, input.known_dimensions.width, available)?;
+        if input.known_dimensions.width.is_none() {
+            input.known_dimensions.width = Some(width);
             input.known_dimensions_are_definite.width = true;
         }
-        if input.known_dimensions.height.is_none() && known[1].is_some() {
-            input.known_dimensions_are_definite.height = true;
-        }
-        [input.known_dimensions.width, input.known_dimensions.height] = known;
         let gutter = if style.overflow.y == Overflow::Scroll {
             style.scrollbar_width
         } else {
@@ -282,14 +253,14 @@ impl SplitFrame {
         };
         let content = SplitScopeFrame::resolve_content_box_width(
             width,
-            padding.horizontal_axis_sum().min(f32::MAX),
-            border.horizontal_axis_sum().min(f32::MAX),
+            constraints.padding[0],
+            constraints.border[0],
             gutter,
         );
-        Self {
+        Some(Self {
             frame: SplitScopeFrame::enter(content, config),
             direction: Direction::from_taffy(style.direction),
-        }
+        })
     }
 
     pub(super) fn descend(self, style: &Style, calc: impl Fn(CalcHandle, f32) -> f32) -> Self {

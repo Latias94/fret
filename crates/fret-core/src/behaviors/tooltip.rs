@@ -174,7 +174,7 @@ impl UiTree {
                 .flags
                 .get(spec.content)
                 .ok_or(TreeError::MissingNode)?
-                .display;
+                .display();
             if self.is_within(anchor, spec.content)
                 || self
                     .tooltips
@@ -491,7 +491,7 @@ impl UiTree {
         trigger: Trigger,
     ) -> Option<Shown> {
         let spec = provider.spec;
-        let display = self.styles.flags.get(spec.content)?.display;
+        let display = self.styles.flags.get(spec.content)?.display();
         if self.layers().contains(spec.content)
             || self.visible_anchor_bounds(root, anchor).is_none()
         {

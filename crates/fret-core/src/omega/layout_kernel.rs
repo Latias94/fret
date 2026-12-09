@@ -118,6 +118,15 @@ impl AxisSizingColumns {
         Some(index)
     }
 
+    pub(crate) fn set_retained(&mut self, index: u32, tags: [u8; 2], payloads: [u32; 2]) {
+        let len = index as usize + 1;
+        if self.tags.len() < len {
+            self.tags.resize(len, [u8::MAX; 2]);
+            self.payloads.resize(len, [0; 2]);
+        }
+        self.set(index, tags, payloads);
+    }
+
     /// Returns the tags and exact payload bits for both axes.
     pub fn get(&self, index: u32) -> Option<([u8; 2], [u32; 2])> {
         Some((
@@ -146,6 +155,23 @@ pub enum AxisSizing {
     /// Omitted size. A stretching parent may supply the size.
     #[default]
     Auto,
+    /// Fills the available axis with a unit fractional share.
+    Fill,
+    /// A fixed resolved length.
+    Fixed(Length),
+    /// A percentage of the containing axis.
+    Percent(f32),
+    /// A CSS-ordered single-slot clamp.
+    Clamp {
+        /// Lower bound.
+        min: Length,
+        /// Preferred value.
+        value: Length,
+        /// Upper bound.
+        max: Length,
+    },
+    /// A calculated length expression.
+    Calc(Length),
     /// A definite length or a percentage of the containing size.
     Length(Length),
     /// Hugs the intrinsic content size.
@@ -199,10 +225,25 @@ pub enum ContainerTopology {
     Row,
     /// Vertical flex layout.
     Col,
+    /// Wrapping flex layout whose axis is selected by the node-local direction.
+    Flow,
     /// An explicit grid.
     Grid,
     /// A single grid cell overlaying its children.
     Stack,
+}
+
+/// Whether a retained node generates a box during layout.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DisplayMode {
+    /// Use the node's selected container topology.
+    #[default]
+    Auto,
+    /// Remove the node and its descendants from layout.
+    None,
+    /// Hoist the node's children into its effective layout parent.
+    Contents,
 }
 
 /// Intrinsic `auto` track which stretches when the grid has extra space.
@@ -238,9 +279,19 @@ pub fn single_cell_track(
 ) -> &'static [TrackSize] {
     use AxisSizing::*;
     let extrinsic = match sizing {
-        SplitLead => true,
+        SplitLead => return MINMAX_ZERO_FR1_TRACK_SLICE,
+        Fixed(length) | Calc(length) | Length(length) if !has_percent(length) => {
+            return MINMAX_ZERO_FR1_TRACK_SLICE;
+        }
+        Fixed(length) | Calc(length) | Length(length) => {
+            parent_axis_is_extrinsic || !has_percent(length)
+        }
+        Percent(_) => parent_axis_is_extrinsic,
+        Clamp { min, value, max } => {
+            parent_axis_is_extrinsic || ![min, value, max].into_iter().any(has_percent)
+        }
+        Fill => parent_axis_is_extrinsic,
         Auto if derived_by_aspect_ratio => true,
-        Length(length) => parent_axis_is_extrinsic || !has_percent(length),
         ClampLength { min, pref, max } => {
             parent_axis_is_extrinsic || ![min, pref, max].into_iter().any(has_percent)
         }
@@ -260,6 +311,125 @@ fn has_percent(length: Length) -> bool {
     // A legacy calc handle can include a percentage. The linking pass can classify it as
     // extrinsic by providing an already resolved length.
     matches!(length, Length::Percent(_) | Length::Calc(_))
+}
+
+impl AxisSizing {
+    pub(crate) fn lengths(self) -> impl Iterator<Item = Length> {
+        use AxisSizing::*;
+        match self {
+            Fixed(length) | Length(length) | Calc(length) => [Some(length), None, None],
+            Clamp { min, value, max }
+            | ClampLength {
+                min,
+                pref: value,
+                max,
+            } => [Some(min), Some(value), Some(max)],
+            BoundedFit { min, max } | ClampFr { min, max, .. } => [Some(min), max, None],
+            ShrinkableFit { min } => [Some(min), None, None],
+            Auto | Fill | Fit | Fr(_) | Percent(_) | SplitLead | FlexFit(_) => [None; 3],
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    pub(crate) fn is_fractional(self) -> bool {
+        matches!(self, Self::Fill | Self::Fr(_) | Self::ClampFr { .. })
+    }
+
+    pub(crate) fn is_extrinsic(self, parent: bool, has_percent: impl Fn(Length) -> bool) -> bool {
+        use AxisSizing::*;
+        match self {
+            SplitLead => true,
+            Fixed(_) | Length(_) | Calc(_) | Clamp { .. } | ClampLength { .. } => {
+                parent || !self.lengths().any(has_percent)
+            }
+            Percent(_) | Fill | Fr(_) | ClampFr { .. } => parent,
+            Auto | Fit | FlexFit(_) | BoundedFit { .. } | ShrinkableFit { .. } => false,
+        }
+    }
+}
+
+pub(crate) fn project_axis_to_taffy(
+    axis: LayoutAxis,
+    sizing: AxisSizing,
+    main_axis: Option<LayoutAxis>,
+    parent_stretches: bool,
+    resolve_len: impl Fn(Length) -> taffy::LengthPercentageAuto,
+    out: &mut taffy::Style,
+) {
+    use AxisSizing::*;
+    use taffy::{AlignSelf, Dimension, LengthPercentageAuto};
+    let main = main_axis == Some(axis);
+    let auto = LengthPercentageAuto::auto();
+    let zero = LengthPercentageAuto::length(0.0);
+    let (min, preferred, max) = match sizing {
+        Fixed(length) | Length(length) | Calc(length) => (auto, resolve_len(length), auto),
+        Percent(percent) => (
+            auto,
+            resolve_len(crate::layout::Length::Percent(percent)),
+            auto,
+        ),
+        Clamp { min, value, max }
+        | ClampLength {
+            min,
+            pref: value,
+            max,
+        } => (resolve_len(min), resolve_len(value), resolve_len(max)),
+        BoundedFit { min, max } | ClampFr { min, max, .. } => (
+            resolve_len(min),
+            auto,
+            max.map(&resolve_len).unwrap_or(auto),
+        ),
+        ShrinkableFit { min } => (
+            resolve_len(min),
+            auto,
+            if main {
+                auto
+            } else {
+                LengthPercentageAuto::percent(1.0)
+            },
+        ),
+        Fill | Fr(_) => (zero, auto, auto),
+        Auto | Fit | SplitLead | FlexFit(_) => (auto, auto, auto),
+    };
+    let (min_size, size, max_size) = match axis {
+        LayoutAxis::X => (
+            &mut out.min_size.width,
+            &mut out.size.width,
+            &mut out.max_size.width,
+        ),
+        LayoutAxis::Y => (
+            &mut out.min_size.height,
+            &mut out.size.height,
+            &mut out.max_size.height,
+        ),
+    };
+    (*min_size, *size, *max_size) = (min, Dimension::from(preferred), max);
+    if main {
+        (out.flex_grow, out.flex_shrink, out.flex_basis) = match sizing {
+            Fill => (1.0, 1.0, Dimension::length(0.0)),
+            Fr(weight) | ClampFr { fr: weight, .. } => {
+                (finite_non_negative(weight), 1.0, Dimension::length(0.0))
+            }
+            FlexFit(weight) => (finite_non_negative(weight), 1.0, Dimension::auto()),
+            ShrinkableFit { .. } | Auto => (0.0, 1.0, Dimension::auto()),
+            _ => (0.0, 0.0, Dimension::auto()),
+        };
+    } else {
+        let align = if main_axis.is_none() && axis == LayoutAxis::X {
+            &mut out.justify_self
+        } else {
+            &mut out.align_self
+        };
+        if sizing.is_fractional() {
+            *align = Some(AlignSelf::STRETCH);
+        } else if matches!(sizing, Fit | BoundedFit { .. } | ShrinkableFit { .. })
+            && parent_stretches
+            && align.is_none_or(|value| value == AlignSelf::NORMAL)
+        {
+            *align = Some(AlignSelf::START);
+        }
+    }
 }
 
 /// Physical placement of a flow child in a frame or stack's single grid cell.

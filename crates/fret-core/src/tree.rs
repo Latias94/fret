@@ -433,6 +433,8 @@ records! {
     pub enum TreeError {
         /// A layer could not resolve its anchor, parent, or presenting surface.
         #[error("invalid layer anchor, parent, or surface")] InvalidLayer,
+        /// A container query registration violates its bounds or layout scope.
+        #[error("invalid container query registration")] InvalidContainerQuery,
         /// The mount reached the supplied maximum number of overlays.
         #[error("mount overlay limit of {0} exceeded")] MountOverlayLimit(usize),
         /// The mount reached the supplied maximum number of timers.
@@ -696,7 +698,7 @@ tree_columns! {
     maps {
         pub(crate) kinds: KindColumn,
         keys: SparseSecondaryMap<NodeId, SmolStr>,
-        child_lists: SparseSecondaryMap<NodeId, SmallVec<[NodeId; 4]>>,
+        pub(crate) child_lists: SparseSecondaryMap<NodeId, SmallVec<[NodeId; 4]>>,
         pub(crate) text_styles: SparseSecondaryMap<NodeId, TextStyle>
             => "Borrows the node's explicit text style, when one is set." text_style -> Option<&TextStyle>,
         pub(crate) text_alignments: SparseSecondaryMap<NodeId, TextVerticalAlign>,
@@ -1411,7 +1413,7 @@ impl UiTree {
             || baseline
             || self.text_edits.contains_key(id)
             || !self.children(id).is_empty()
-            || flags.display == Display::Contents
+            || flags.display() == Display::Contents
         {
             return self.set_text_authoritative(id, text);
         }
@@ -1592,6 +1594,20 @@ impl UiTree {
             self.style_changed(id, flags, false, false);
         }
         Ok(())
+    }
+
+    pub(crate) fn publish_query_display(
+        &mut self,
+        id: NodeId,
+        display: Option<crate::omega::DisplayMode>,
+    ) {
+        if self.kind(id).is_none() || self.is_exiting_snapshot(id) {
+            return;
+        }
+        let old = self.styles.keys(id, self.layout.direction(id));
+        if self.styles.set_query_display(id, display) {
+            self.finish_style_change(id, old, PAINT_A11Y | DirtyFlags::HIT);
+        }
     }
 
     fn finish_style_change(

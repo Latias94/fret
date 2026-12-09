@@ -24,7 +24,7 @@ impl UiTree {
         };
         let measured = node.measured;
         let overflow = measured.scrollable_overflow_rect;
-        let insets = self.viewport_insets(id) + measured.padding;
+        let insets = self.viewport_insets(id) + Edges::from_solver(measured.padding);
         let natural = self
             .layout
             .reveal_natural_boxes
@@ -108,7 +108,7 @@ impl UiTree {
         if self.layout.is_exiting(id) {
             return;
         }
-        if self.styles.flags[id].display != Display::Contents
+        if self.styles.flags[id].display() != Display::Contents
             && self.styles.layout[id].position == Position::Sticky
         {
             self.layout
@@ -189,7 +189,7 @@ impl UiTree {
             let padding = self.layout.nodes[parent].measured.padding;
             inset_rect(
                 Rect::new(0.0, 0.0, parent_bounds.width, parent_bounds.height),
-                self.viewport_insets(parent) + padding,
+                self.viewport_insets(parent) + Edges::from_solver(padding),
             )
             .translated(self.visual_scroll_offset(parent))
         } else {
@@ -258,7 +258,7 @@ impl UiTree {
 
     pub(crate) fn viewport_insets(&self, id: NodeId) -> Edges<f32> {
         let measured = self.layout.nodes[id].measured;
-        measured.border + self.scrollbar_insets(id)
+        Edges::from_solver(measured.border) + self.scrollbar_insets(id)
     }
 
     pub(crate) fn scrollbar_insets(&self, id: NodeId) -> Edges<f32> {
