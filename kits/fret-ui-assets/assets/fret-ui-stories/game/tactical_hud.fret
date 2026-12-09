@@ -60,14 +60,46 @@ export template Story {
         }
         HudSafeFrame(band: "action", label: "Combat overlay") {
             slot content {
-                row {
+                col {
+                    width: 100%
                     gap: 12px
-                    flex-wrap: "wrap"
-                    align-items: "center"
-                    VitalBar(label: "Health", kind: "health", current: 0.72, ghost: 0.85, shield: 0.25, readout: "72 / 100")
-                    ActionPromptChip(glyph: "E", action_label: "Interact")
-                    InventorySlotCard(label: "Medkit", quantity: 3, rarity: "rare", selected: true)
-                    WorldMarkerPin(label: "Relay", distance: "120m", faction: "friendly")
+                    row {
+                        gap: 12px
+                        flex-wrap: "wrap"
+                        align-items: "center"
+                        VitalBar(label: "Shield", kind: "shield", segmented: true, current: 0.72, ghost: 0.88, readout: "72 / 100") {
+                            root { width: 220px }
+                        }
+                        VitalBar(label: "Health", kind: "health", current: 0.72, ghost: 0.85, shield: 0.25, readout: "240 / 240") {
+                            root { width: 220px }
+                        }
+                        WorldMarkerPin(label: "Outpost Echo", distance: "142m", faction: "friendly")
+                    }
+                    row {
+                        gap: 10px
+                        flex-wrap: "wrap"
+                        align-items: "start"
+                        InventorySlotCard(
+                            label: "Apex-9 Recon Helmet",
+                            rarity: "legendary",
+                            show_rarity: true,
+                            selected: true,
+                            details: "ARMOR +42 // SHIELD REGEN +15%",
+                        )
+                        InventorySlotCard(
+                            label: "Frost-Guard Rig",
+                            rarity: "epic",
+                            show_rarity: true,
+                        )
+                        InventorySlotCard(label: "Medkit", quantity: 3, rarity: "rare", show_rarity: true)
+                    }
+                    row {
+                        gap: 8px
+                        flex-wrap: "wrap"
+                        ActionPromptChip(glyph: "A", action_label: "Select", tone: "primary")
+                        ActionPromptChip(glyph: "B", action_label: "Back", tone: "danger")
+                        ActionPromptChip(glyph: "X", action_label: "Compare")
+                    }
                 }
             }
         }

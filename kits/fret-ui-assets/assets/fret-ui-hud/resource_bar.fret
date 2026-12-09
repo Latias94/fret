@@ -67,7 +67,7 @@ export template ResourceBar {
             box &ghost @part(ghost-trail) {
                 key: "hud-resource-ghost"
                 class: "hud-resource-fill"
-                bg: $(signal.warning)
+                bg: $(hud.damage-ghost)
             }
             box &current @part(current) {
                 key: "hud-resource-current"

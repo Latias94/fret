@@ -7,23 +7,25 @@ import "cue_profiles.fret"
 
 style (.hud-hotbar) {
     flex-wrap: "wrap"
-    gap: 4px
+    gap: $(hud.space-xs) * $(view.scale)
     pointer-filter: "ignore-self"
 }
 style (.hud-hotbar-slot) {
-    min-width: 64px
-    min-height: 44px
-    padding: 8px
-    gap: 4px
+    min-width: 68px * $(view.scale)
+    min-height: 48px * $(view.scale)
+    padding: $(hud.space-sm) * $(view.scale)
+    gap: $(hud.space-xs) * $(view.scale)
     flex-direction: "column"
-    justify-content: "center"
+    justify-content: "space-between"
     bg: $(hud.panel)
     border-width: $(hud.outline-width)
     border-color: $(hud.outline)
+    radius: $(hud.radius)
     cursor: "pointer"
 }
 style (.hud-hotbar-slot:selected) {
-    bg: $(hud.band)
+    bg: mix($(hud.band), $(hud.accent), 0.14)
+    border-width: $(hud.focus-width)
     border-color: $(hud.accent)
 }
 style (.hud-hotbar-slot:hover) {
@@ -39,16 +41,49 @@ style (.hud-hotbar-slot:disabled) {
     cursor: "auto"
 }
 style (.hud-hotbar-label) {
-    font-size: 13px
+    min-width: 0px
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
     color: $(hud.ink)
 }
+export style (.hud-hotbar-meta) {
+    width: 100%
+    min-width: 0px
+    align-items: "center"
+    justify-content: "space-between"
+    gap: $(hud.space-xs) * $(view.scale)
+    pointer-filter: "ignore-tree"
+}
+export style (.hud-hotbar-binding) {
+    padding-start: 4px * $(view.scale)
+    padding-end: 4px * $(view.scale)
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius) / 2
+    color: $(hud.accent)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 700
+    wrap: false
+    pointer-filter: "ignore-tree"
+}
+export style (.hud-hotbar-stat) {
+    color: $(hud.muted)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-variant-numeric: "tabular"
+    wrap: false
+    pointer-filter: "ignore-tree"
+}
 style (.hud-hotbar-track) {
-    height: 3px
+    height: 3px * $(view.scale)
     bg: $(hud.track)
 }
 style (.hud-hotbar-cooldown) {
     width: 100%
-    height: 3px
+    height: 3px * $(view.scale)
     origin-x: 0
     bg: $(hud.accent)
 }
@@ -58,6 +93,9 @@ export struct HotbarSlot {
     label: String
     disabled: Bool = false
     cooldown: Number = 0
+    binding: String? = null
+    cooldown_text: String? = null
+    count: Int? = null
 }
 
 export template Hotbar {
@@ -84,6 +122,28 @@ export template Hotbar {
                         class: "hud-hotbar-label"
                         value: item.label
                         pointer-filter: "ignore-tree"
+                    }
+                }
+                if ((item.binding != null && item.binding != "") || (item.cooldown_text != null && item.cooldown_text != "") || item.count != null) {
+                    row &hotbar_meta {
+                        class: "hud-hotbar-meta"
+                        if (item.binding != null && item.binding != "") {
+                            text &hotbar_binding {
+                                class: "hud-hotbar-binding"
+                                value: item.binding ?? ""
+                            }
+                        }
+                        if (item.cooldown_text != null && item.cooldown_text != "") {
+                            text &hotbar_cd_text {
+                                class: "hud-hotbar-stat"
+                                value: item.cooldown_text ?? ""
+                            }
+                        } else if (item.count != null) {
+                            text &hotbar_count {
+                                class: "hud-hotbar-stat"
+                                value: f"x{item.count}"
+                            }
+                        }
                     }
                 }
                 box &cooldown_track {

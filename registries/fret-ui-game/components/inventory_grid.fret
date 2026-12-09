@@ -10,20 +10,22 @@ style (.game-inv-slot) {
     align-items: "stretch"
     min-width: 56px * $(view.scale)
     min-height: 56px * $(view.scale)
-    padding: $(hud.space-xs) * $(view.scale)
-    gap: 2px * $(view.scale)
+    padding: $(hud.space-sm) * $(view.scale)
+    gap: $(hud.space-xs) * $(view.scale)
     justify-content: "space-between"
     bg: $(hud.panel)
     border-width: $(hud.outline-width)
     border-color: $(hud.outline)
     radius: $(hud.radius)
     cursor: "pointer"
+    @transition(border-color, 80.0ms, "ease-out")
 }
 style (.game-inv-slot.rarity-rare) { border-color: $(rarity.rare) }
 style (.game-inv-slot.rarity-epic) { border-color: $(rarity.epic) }
 style (.game-inv-slot.rarity-legendary) { border-color: $(rarity.legendary) }
 style (.game-inv-slot:selected) {
-    bg: $(hud.band)
+    bg: mix($(hud.band), $(hud.accent), 0.14)
+    border-width: $(hud.focus-width)
     border-color: $(hud.accent)
 }
 style (.game-inv-slot:focus-visible) {
@@ -35,11 +37,48 @@ style (.game-inv-slot:disabled) {
     opacity: $(hud.disabled-opacity)
     cursor: "auto"
 }
+export style (.game-inv-header) {
+    width: 100%
+    min-width: 0px
+    align-items: "center"
+    justify-content: "space-between"
+    gap: $(hud.space-sm) * $(view.scale)
+    pointer-filter: "ignore-tree"
+}
 style (.game-inv-label) {
+    min-width: 0px
     color: $(hud.ink)
     font-family: $(hud.font)
     font-size: $(hud.label-size) * $(view.scale)
     font-weight: 600
+}
+export style (.game-inv-rarity) {
+    flex-shrink: 0
+    padding-start: 6px * $(view.scale)
+    padding-end: 6px * $(view.scale)
+    padding-top: 2px * $(view.scale)
+    padding-bottom: 2px * $(view.scale)
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(rarity.common)
+    radius: $(hud.radius) / 2
+    color: $(rarity.common)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 700
+    wrap: false
+    pointer-filter: "ignore-tree"
+}
+export style (.game-inv-rarity.rarity-rare) { border-color: $(rarity.rare); color: $(rarity.rare) }
+export style (.game-inv-rarity.rarity-epic) { border-color: $(rarity.epic); color: $(rarity.epic) }
+export style (.game-inv-rarity.rarity-legendary) { border-color: $(rarity.legendary); color: $(rarity.legendary) }
+export style (.game-inv-details) {
+    min-width: 0px
+    color: $(hud.muted)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-variant-numeric: "tabular"
+    pointer-filter: "ignore-tree"
 }
 style (.game-inv-qty) {
     align-self: "end"
@@ -64,21 +103,47 @@ export template InventorySlotCard {
     param label: String = "Empty"
     param quantity: Int = 0
     param rarity: "common" | "rare" | "epic" | "legendary" = "common"
+    param show_rarity: Bool = false
+    param details: String = ""
     param cooldown: Number = 0
     param selected: Bool = false
     param disabled: Bool = false
     event activate()
     forward root: Props<Layout, Paint, A11y>
     let cd = clamp(cooldown, 0, 1)
+    let rarity_badge = match (rarity) {
+        "legendary" => "★ LEGENDARY",
+        "epic" => "◆ EPIC",
+        "rare" => "▲ RARE",
+        _ => "● COMMON",
+    }
     button &slot @class(rarity-rare, rarity == "rare") @class(rarity-epic, rarity == "epic") @class(rarity-legendary, rarity == "legendary") ...root export @part(root) {
         class: "game-inv-slot"
         selected: selected
         disabled: disabled
-        aria-label: label
+        aria-label: show_rarity ? f"{label} ({rarity})" : label
         on click => emit self::activate()
-        text(label) {
-            class: "game-inv-label"
-            pointer-filter: "ignore-tree"
+        if (show_rarity) {
+            row &header {
+                class: "game-inv-header"
+                text(label) {
+                    class: "game-inv-label"
+                    pointer-filter: "ignore-tree"
+                }
+                text(rarity_badge) @class(rarity-rare, rarity == "rare") @class(rarity-epic, rarity == "epic") @class(rarity-legendary, rarity == "legendary") {
+                    class: "game-inv-rarity"
+                }
+            }
+        } else {
+            text(label) {
+                class: "game-inv-label"
+                pointer-filter: "ignore-tree"
+            }
+        }
+        if (selected && details != "") {
+            text(details) {
+                class: "game-inv-details"
+            }
         }
         if (quantity > 1) {
             text(f"x{quantity}") {
