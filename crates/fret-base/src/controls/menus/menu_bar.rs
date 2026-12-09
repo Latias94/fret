@@ -161,7 +161,7 @@ impl BaseRuntime {
                     input.surface,
                     id,
                     trigger,
-                    input.event.seat(),
+                    input.seat,
                     input.source(),
                     false,
                 );
@@ -191,7 +191,7 @@ impl BaseRuntime {
                     && release_allows_target(input.tree, point, item, input.hit_filter)
                     && self.top_menu(input.tree, panel) == Some(opened)
                 {
-                    let seat = input.event.seat();
+                    let seat = input.seat;
                     let source = input.source();
                     if input.tree.can_interact_for_seat(
                         input.surface,
@@ -216,7 +216,7 @@ impl BaseRuntime {
                         input.surface,
                         ControlInput {
                             target: item,
-                            seat: input.event.seat(),
+                            seat: input.seat,
                             source: input.source(),
                             event: ControlEvent::Activate,
                         },
@@ -255,7 +255,7 @@ impl BaseRuntime {
             trigger: next,
             trigger_identity: input.tree.semantics_id(next),
             surface: input.surface,
-            seat: input.event.seat(),
+            seat: input.seat,
             source: input.source(),
             hover: None,
             focus: MenuInitialFocus::FirstEnabled,

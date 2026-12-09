@@ -424,13 +424,7 @@ impl DevTools {
             snapshot,
             response,
         );
-        if let Some(view) = store
-            .get(session.panel.ports.view)
-            .and_then(UiValue::as_str)
-            .and_then(DevToolsView::named)
-        {
-            session.set_view(tree, store, view);
-        }
+        session.sync_panel_view(tree, store);
         Ok(())
     }
 
@@ -714,9 +708,10 @@ impl DevTools {
             session.select(tree, store, mounts, None)?;
         }
         session.refresh_preview(tree, store, mounts)?;
-        if session.view == DevToolsView::Elements {
+        if session.view == DevToolsView::Elements || tree.has_input_output() {
             session.panel.flush(tree, store)?;
         }
+        session.sync_panel_view(tree, store);
         tree.flush_observer_invalidations();
         let model = match session.view {
             DevToolsView::Elements => session.project_elements(tree, store, mounts)?,
@@ -1052,6 +1047,16 @@ impl Session {
         Ok(())
     }
 
+    fn sync_panel_view(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        if let Some(view) = store
+            .get(self.panel.ports.view)
+            .and_then(UiValue::as_str)
+            .and_then(DevToolsView::named)
+        {
+            self.set_view(tree, store, view);
+        }
+    }
+
     fn set_view(&mut self, tree: &mut UiTree, store: &mut DataStore, view: DevToolsView) {
         if self.view != view {
             self.view = view;
@@ -1240,9 +1245,154 @@ fn valid_rect(rect: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fret_core::NodeKind;
-    use fret_core::semantics::{SemanticsNode, SemanticsNumeric};
+    use fret_core::{
+        KeyStroke, NavDirection, NodeKind,
+        input::PointerPhase,
+        layout::{LayoutPass, ViewportMetrics},
+        semantics::{SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsNumeric},
+    };
     use fret_data::parse_blueprint;
+
+    #[test]
+    fn studio_tabs_switch_the_live_session_for_keyboard_pointer_and_semantic_activation() {
+        let source = format!(
+            "{}\n{}",
+            include_str!("../../../registries/fret-ui-studio/themes/dark.fret"),
+            include_str!("../../../registries/fret-ui-studio/components/devtools.fret")
+                .strip_prefix("@fret(1)")
+                .unwrap()
+        );
+        let module = parse_blueprint(&source)
+            .unwrap()
+            .compile(&[DevToolsParts::TAGS, fret_base::CONTROL_TAGS].concat())
+            .unwrap();
+        let skin = DevToolsSkin::new(module, "DevTools", "DevToolsElement", 20.0, 4);
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let surface = tree.spawn(NodeKind::Box, Default::default());
+        let mut tools = DevTools::default();
+        tools
+            .open(&mut tree, &mut store, surface, surface, &skin)
+            .unwrap();
+        let panel = tools.root().unwrap();
+        let tab = |tree: &UiTree, view: DevToolsView| {
+            tree.find_by_key(panel, &format!("devtools-tab-{}", view.name()))
+                .unwrap()
+        };
+        for frame in 1..=2 {
+            tools.perf_tap().unwrap().record(FrameTiming {
+                frame,
+                stages: [(
+                    TimingStage::Layout,
+                    StageTiming {
+                        cpu: Some(std::time::Duration::from_millis(frame)),
+                        gpu: None,
+                    },
+                )]
+                .into(),
+            });
+        }
+
+        let dispatch = |tools: &mut DevTools, tree: &mut UiTree, store: &mut DataStore, event| {
+            let snapshot = tools.capture_input(tree, &event).unwrap();
+            let mut response = tree.dispatch(surface, event.clone(), Default::default());
+            tools
+                .route_input(tree, store, &event, snapshot, &mut response)
+                .unwrap();
+        };
+        let assert_view = |tools: &mut DevTools,
+                           tree: &mut UiTree,
+                           store: &mut DataStore,
+                           expected: DevToolsView| {
+            for action in store.publish_frame(tree, []).unwrap().into_actions() {
+                assert_eq!(
+                    tools.handle_action(tree, store, &mut [], &action).unwrap(),
+                    DevToolsAction::Handled
+                );
+            }
+            tools.sync(tree, store, &mut []).unwrap();
+            tree.layout(LayoutPass::new(ViewportMetrics::new([640.0, 360.0])));
+
+            assert_eq!(tools.view(), Some(expected));
+            let session = tools.session.as_ref().unwrap();
+            assert_eq!(
+                store
+                    .get(session.panel.ports.view)
+                    .and_then(UiValue::as_str),
+                Some(expected.name())
+            );
+            for view in DevToolsView::ALL {
+                let active = view == expected;
+                assert_eq!(
+                    tree.semantic_flags(tab(tree, view))
+                        .contains(SemanticsFlags::SELECTED),
+                    active
+                );
+                assert_eq!(tree.is_available(session.panel.parts.pane(view)), active);
+                let model = store.get(session.panel.ports.model(view)).unwrap();
+                if active {
+                    assert!(model.as_object().is_some(), "{view:?}: {model:?}");
+                } else {
+                    assert_eq!(model, &UiValue::Null);
+                }
+            }
+            assert_eq!(
+                session.events.routing_trace.is_some(),
+                expected == DevToolsView::Events
+            );
+            let mut painter = Painter2D::new();
+            assert_eq!(
+                tools.paint_perf(tree, store, &mut painter),
+                usize::from(expected == DevToolsView::Perf)
+            );
+        };
+
+        assert_view(&mut tools, &mut tree, &mut store, DevToolsView::Elements);
+        let elements = tab(&tree, DevToolsView::Elements);
+        assert!(tree.set_focus_in(surface, elements));
+        for (key, expected) in [
+            (KeyCode::Arrow(NavDirection::Right), DevToolsView::Cascade),
+            (KeyCode::Arrow(NavDirection::Right), DevToolsView::Store),
+            (KeyCode::Arrow(NavDirection::Right), DevToolsView::Events),
+            (KeyCode::End, DevToolsView::Perf),
+        ] {
+            dispatch(
+                &mut tools,
+                &mut tree,
+                &mut store,
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(key, Default::default()),
+                    repeat: false,
+                },
+            );
+            assert_eq!(tree.focused(), Some(tab(&tree, expected)));
+            assert_view(&mut tools, &mut tree, &mut store, expected);
+        }
+
+        let events = tab(&tree, DevToolsView::Events);
+        let bounds = tree.visual_bounds(events).unwrap();
+        let point = [
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        ];
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            dispatch(
+                &mut tools,
+                &mut tree,
+                &mut store,
+                phase.at(PointerId::Mouse, point),
+            );
+        }
+        assert_view(&mut tools, &mut tree, &mut store, DevToolsView::Events);
+
+        let perf = tab(&tree, DevToolsView::Perf);
+        assert!(tree.semantic_action_allowed(surface, perf, SemanticsActions::ACTIVATE));
+        assert!(tree.activate_semantic(surface, perf));
+        assert_view(&mut tools, &mut tree, &mut store, DevToolsView::Perf);
+    }
 
     #[test]
     fn numeric_details_churn_does_not_invalidate_the_inspected_hierarchy() {

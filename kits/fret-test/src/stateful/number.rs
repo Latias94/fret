@@ -7,7 +7,10 @@ use fret_core::{
 };
 use fret_data::{PathId, UiValue};
 
-use super::{FretTester, Observations, key, node};
+use super::{
+    FretTester, Observations, key, node,
+    runner::{FrameAudit, STORM_STEP},
+};
 
 struct Draft {
     value: u8,
@@ -54,6 +57,7 @@ impl NumberEditor {
         }
         let previous = self.draft.as_ref().map(|draft| draft.key);
         let text = format!("{value:04}");
+        ui.dispatch(key(KeyCode::Character("0".into())));
         let end = ui
             .tree
             .text_edit(editor)
@@ -292,6 +296,23 @@ impl NumberEditor {
         self.issue = None;
     }
 
+    pub(super) fn accept_scrub(&mut self, ui: &mut FretTester, key: EditKey, source: ChangeSource) {
+        let revision = ui.store.revision(self.path).unwrap_or_default() + 1;
+        assert!(ui.base.acknowledge_write(
+            &mut ui.tree,
+            &mut ui.store,
+            key,
+            WriteOutcome::Accepted {
+                canonical: value(self.accepted),
+                revision,
+            },
+        ));
+        self.retired = Some(key);
+        self.receipt_revision = Some(revision);
+        self.source = source;
+        self.issue = None;
+    }
+
     pub(super) fn on_programmatic_blur(&mut self, ui: &FretTester) {
         if self.draft.as_ref().is_some_and(|draft| !draft.submitted)
             && ui.tree.focused() != Some(node(ui, "editor"))
@@ -324,6 +345,7 @@ impl NumberEditor {
         ui: &mut FretTester,
         value: u8,
         observed: &mut Observations,
+        frames: &mut FrameAudit<'_>,
     ) {
         if self.pending().is_some() {
             return;
@@ -351,7 +373,7 @@ impl NumberEditor {
             next = (next + 1) % 101;
         }
         self.write(ui, next);
-        ui.pump(std::time::Duration::from_millis(8)).unwrap();
+        frames.present(ui, STORM_STEP, "numeric IME external write");
         assert!(
             ui.tree.marked_range_utf16(editor).is_some(),
             "external host write clobbered active numeric IME preedit"
@@ -378,7 +400,7 @@ impl NumberEditor {
             "cancelled numeric IME preedit left a marked range"
         );
         // Re-project the settled numeric display after IME cancellation.
-        ui.pump(std::time::Duration::from_millis(8)).unwrap();
+        frames.present(ui, STORM_STEP, "numeric IME cancelled");
         observed.ime_external_replaces += 1;
     }
 
@@ -421,26 +443,13 @@ impl NumberEditor {
             return false;
         }
         let actions = ui.take_output().actions;
-        let commit = actions.iter().find(|act| {
-            matches!(
-                act,
-                UiAction::SetPath {
-                    phase: EditPhase::Commit,
-                    path,
-                    ..
-                } if *path == self.path
-            )
-        });
-        let Some(commit) = commit else {
-            return false;
+        let edit_key = self.check_accesskit_proposal(ui, &actions, expected);
+        // The host rounds SetValue down to its own canonical value after validating the request.
+        let canonical = if action == fret_a11y::accesskit::Action::SetValue {
+            expected - 1
+        } else {
+            expected
         };
-        let UiAction::SetPath { source_kind, .. } = *commit else {
-            unreachable!()
-        };
-        let edit_key = ui
-            .base
-            .edit_key_for_action(commit)
-            .expect("AccessKit numeric commit receipt key");
         let revision = ui.store.revision(self.path).unwrap_or_default() + 1;
         assert!(
             ui.base.acknowledge_write(
@@ -448,20 +457,91 @@ impl NumberEditor {
                 &mut ui.store,
                 edit_key,
                 WriteOutcome::Accepted {
-                    canonical: value(expected),
+                    canonical: value(canonical),
                     revision,
                 },
             ),
             "AccessKit numeric receipt was rejected"
         );
         self.retired = Some(edit_key);
-        self.accepted = expected;
+        self.accepted = canonical;
         self.receipt_revision = Some(revision);
-        self.source = source_kind;
+        self.source = ChangeSource::Programmatic;
         self.issue = None;
         self.draft = None;
         observed.accesskit_actions += 1;
         true
+    }
+
+    fn check_accesskit_proposal(
+        &self,
+        ui: &FretTester,
+        actions: &[UiAction],
+        expected: u8,
+    ) -> EditKey {
+        let mut commits = actions.iter().filter(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    phase: EditPhase::Commit,
+                    ..
+                }
+            )
+        });
+        let commit = commits.next().expect("missing AccessKit numeric proposal");
+        assert!(
+            commits.next().is_none(),
+            "duplicate AccessKit numeric proposal"
+        );
+        let UiAction::SetPath {
+            source,
+            path,
+            channel,
+            seat,
+            surface,
+            mode,
+            source_kind,
+            ..
+        } = commit
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            *source,
+            node(ui, "number"),
+            "AccessKit numeric proposal source node"
+        );
+        assert_eq!(
+            (*path, *channel),
+            (self.path, None),
+            "AccessKit numeric proposal writer"
+        );
+        assert_eq!(
+            (*seat, *surface, *source_kind),
+            (
+                SeatId::PRIMARY,
+                ui.tree.surface_origin(ui.root()),
+                ChangeSource::Programmatic
+            ),
+            "AccessKit numeric proposal origin"
+        );
+        assert_eq!(
+            *mode,
+            EditMode::Absolute(value(expected)),
+            "AccessKit numeric proposal payload"
+        );
+        let proposal = ui
+            .base
+            .proposal_for_action(&ui.tree, commit)
+            .expect("admitted AccessKit numeric proposal");
+        assert_eq!(
+            proposal.occupant,
+            ui.tree.occupant_id(node(ui, "editor")),
+            "AccessKit numeric proposal target"
+        );
+        ui.base
+            .edit_key_for_action(commit)
+            .expect("AccessKit numeric commit receipt key")
     }
 
     fn pending(&self) -> Option<EditKey> {

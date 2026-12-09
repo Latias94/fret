@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use fret_core::{
-    InputEvent, InputResponse, KeyCode, NodeId, NodeKind, NodeStyle, OccupantId, PointerButton,
-    PointerFilter, PointerId, SeatId, UiTree,
+    InputDeviceId, InputEvent, InputResponse, KeyCode, NodeId, NodeKind, NodeStyle, OccupantId,
+    PointerButton, PointerFilter, PointerId, SeatId, UiTree,
     input::PointerCapture,
     layout::{Overflow, OverscrollBehavior},
 };
@@ -14,7 +14,9 @@ const NATIVE_SCROLL_SPAN: f64 = 65_536.0;
 
 #[derive(Debug)]
 pub(super) struct MarqueeDrag {
+    device: InputDeviceId,
     pointer: PointerId,
+    seat: SeatId,
     owner: OccupantId,
     start: [f64; 2],
     down: [f32; 2],
@@ -40,6 +42,7 @@ impl Grid {
         event: &InputEvent,
         response: &mut InputResponse,
     ) -> Option<bool> {
+        let device = response.pointer_device;
         if let InputEvent::PointerDown {
             id,
             point,
@@ -59,7 +62,9 @@ impl Grid {
             {
                 let modifiers = tree.input_modifiers();
                 self.marquee_drag = Some(MarqueeDrag {
+                    device,
                     pointer: id,
+                    seat: response.seat,
                     owner,
                     start,
                     down: point,
@@ -74,14 +79,15 @@ impl Grid {
         }
         let mut drag = self.marquee_drag.take()?;
         let active = drag.scroll.is_some();
+        let owns_pointer = device == drag.device && !response.suppressed;
         let cancel = !drag.owner.is_live_in(tree)
             || drag.owner.node != parent
-            || matches!(
-                event,
-                InputEvent::WindowFocus(false) | InputEvent::Cancel { .. }
-            )
-            || matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape)
-            || matches!(event, InputEvent::PointerCancel { id } if *id == drag.pointer);
+            || matches!(event, InputEvent::WindowFocus(false))
+            || response.seat == drag.seat
+                && (matches!(event, InputEvent::Cancel { .. })
+                    || matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape))
+            || owns_pointer
+                && matches!(event, InputEvent::PointerCancel { id } if *id == drag.pointer);
         if cancel {
             self.release_marquee(tree, drag);
             if active {
@@ -91,17 +97,17 @@ impl Grid {
             return None;
         }
         match *event {
-            InputEvent::PointerMove { id, point, .. } if id == drag.pointer => {
+            InputEvent::PointerMove { id, point, .. } if owns_pointer && id == drag.pointer => {
                 if !active {
                     let distance = (point[0] - drag.down[0]).hypot(point[1] - drag.down[1]);
                     if distance < tree.gesture_slop(id) {
                         self.marquee_drag = Some(drag);
                         return None;
                     }
-                    if response.suppressed || !self.capture_marquee(tree, &mut drag) {
+                    if !self.capture_marquee(tree, &mut drag) {
                         return None;
                     }
-                    self.slots.selection_presses.remove(&id);
+                    self.take_selection_press(device, id);
                 } else if !marquee_captured(tree, &drag) {
                     self.release_marquee(tree, drag);
                     return Some(true);
@@ -114,15 +120,13 @@ impl Grid {
                 id,
                 point,
                 button: PointerButton::Primary,
-            } if id == drag.pointer => {
-                if !active {
-                    return None;
-                }
+            } if owns_pointer && id == drag.pointer => {
+                let capture = drag.scroll.as_ref()?.node;
                 self.read_marquee_scroll(tree, &mut drag);
-                if !response.suppressed
+                if response.target == Some(capture)
                     && let Some(end) = self.marquee_point(tree, parent, point)
                 {
-                    self.commit_marquee(Some(tree), event.seat(), drag.start, end, drag.additive);
+                    self.commit_marquee(Some(tree), drag.seat, drag.start, end, drag.additive);
                 }
                 self.release_marquee(tree, drag);
             }
@@ -136,10 +140,11 @@ impl Grid {
     }
 
     fn capture_marquee(&self, tree: &mut UiTree, drag: &mut MarqueeDrag) -> bool {
-        if tree
-            .active_transfer_drags()
-            .any(|transfer| transfer.session.pointer() == drag.pointer)
-            || tree.pointer_capture(drag.pointer).is_some_and(|capture| {
+        if tree.active_transfer_drags().any(|transfer| {
+            transfer.key.device == drag.device && transfer.key.pointer == drag.pointer
+        }) || tree
+            .pointer_capture_for_device(drag.device, drag.pointer)
+            .is_some_and(|capture| {
                 capture.cancel_on_escape
                     || capture.pointer_lock
                     || capture.button != PointerButton::Primary
@@ -193,13 +198,16 @@ impl Grid {
                 },
             )
             .is_err()
-            || !tree.capture_pointer(PointerCapture {
-                id: drag.pointer,
-                button: PointerButton::Primary,
-                target: node,
-                pointer_lock: false,
-                cancel_on_escape: true,
-            })
+            || !tree.capture_pointer_for_device(
+                drag.device,
+                PointerCapture {
+                    id: drag.pointer,
+                    button: PointerButton::Primary,
+                    target: node,
+                    pointer_lock: false,
+                    cancel_on_escape: true,
+                },
+            )
         {
             let _ = tree.remove_subtree(node);
             return false;
@@ -302,7 +310,7 @@ impl Grid {
         drag.first = drag
             .bands
             .clone()
-            .and_then(|bands| self.single_marquee_key(tree, bands));
+            .and_then(|bands| self.single_marquee_key(tree, drag.seat, bands));
     }
 
     fn marquee_point(&self, tree: &UiTree, owner: NodeId, point: [f32; 2]) -> Option<[f64; 2]> {
@@ -329,7 +337,7 @@ impl Grid {
                     self.cell_of(key).is_some_and(|cell| {
                         columns.contains(&cell.column) && rows.contains(&cell.row)
                     })
-                }) && self.item_eligible(tree, SeatId::PRIMARY, None, key)
+                }) && self.item_eligible(tree, drag.seat, None, key)
             }
     }
 
@@ -341,7 +349,7 @@ impl Grid {
 
     fn release_marquee(&self, tree: &mut UiTree, drag: MarqueeDrag) {
         if let Some(scroll) = drag.scroll {
-            let _ = tree.release_pointer_capture(drag.pointer, scroll.node);
+            let _ = tree.release_pointer_capture_for_device(drag.device, drag.pointer, scroll.node);
             let _ = tree.remove_subtree(scroll.node);
         }
     }
@@ -358,8 +366,8 @@ fn marquee_captured(tree: &UiTree, drag: &MarqueeDrag) -> bool {
     let Some(scroll) = &drag.scroll else {
         return false;
     };
-    tree.eligible_pointer_captures()
-        .any(|capture| capture.id == drag.pointer && capture.target == scroll.node)
+    tree.pointer_capture_for_device(drag.device, drag.pointer)
+        .is_some_and(|capture| capture.target == scroll.node)
 }
 
 fn edge_speed(position: f64, extent: f64) -> f64 {

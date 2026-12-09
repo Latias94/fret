@@ -1,8 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use fret_core::{
-    CursorIcon, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, PseudoState,
-    UiValue,
+    CursorIcon, InputDeviceId, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton,
+    PointerDispatchOptions, PointerId, PseudoState, UiValue,
     input::PointerPhase,
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsRole, SortDirection},
 };
@@ -11,7 +11,9 @@ use fret_data::{
     asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
     patch::MountOptions,
 };
-use fret_table::{CellKey, ColumnDef, ColumnPin, DATA_TABLE_TAG, Row, Tables, WindowRequest};
+use fret_table::{
+    CellKey, ColumnDef, ColumnPin, DATA_TABLE_TAG, Row, SelectionMode, Tables, WindowRequest,
+};
 use fret_test::FretTester;
 
 const SKIN: &[u8] =
@@ -74,6 +76,123 @@ template Main {{
 
 fn keyed(ui: &FretTester, key: &str) -> NodeId {
     ui.tree.find_by_key(ui.root(), key).unwrap()
+}
+
+#[test]
+fn table_reorder_and_marquee_keep_the_starting_physical_pointer() {
+    let (mut ui, mut tables) = mount(
+        LIGHT,
+        r#"
+        DataTable(columns: [{ id: "name", label: "Name" }, { id: "qty", label: "Qty" }]) {
+            root { width: 180px }
+        }
+        "#,
+    );
+    let node = keyed(&ui, "data_table_viewport");
+    let [name, qty] = ["name", "qty"].map(|key| keyed(&ui, key));
+    let table = tables.get_mut(node).unwrap();
+    table
+        .table
+        .set_columns([ColumnDef::new("name", 64.0), ColumnDef::new("qty", 64.0)].into())
+        .unwrap();
+    table
+        .table
+        .set_rows([Row::new("a"), Row::new("b")].into())
+        .unwrap();
+    table
+        .table
+        .set_selection_mode(SelectionMode::Multiple, SelectionMode::Multiple);
+    let bounds = ui.tree.bounds(node).unwrap();
+    let request = WindowRequest {
+        viewport: [f64::from(bounds.width), f64::from(bounds.height)],
+        ..Default::default()
+    };
+    let reconcile = |ui: &mut FretTester, table: &mut fret_table::MountedTable| {
+        let window = table.table.window(request);
+        table
+            .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+            .unwrap();
+        ui.pump(Duration::ZERO).unwrap();
+    };
+    reconcile(&mut ui, table);
+    let center = |ui: &FretTester, node| {
+        let bounds = ui.tree.bounds(node).unwrap();
+        [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ]
+    };
+    let a = InputDeviceId(11);
+    let b = InputDeviceId::DEFAULT;
+    let id = PointerId::Mouse;
+    let down = PointerPhase::Down(PointerButton::Primary);
+    let up = PointerPhase::Up(PointerButton::Primary);
+    let motion = PointerPhase::Move([30.0, 0.0]);
+    let surface = ui.root();
+    let send =
+        |ui: &mut FretTester, table: &mut fret_table::MountedTable, device, event: InputEvent| {
+            let mut response = ui.tree.dispatch_with_pointer_options(
+                surface,
+                event.clone(),
+                Default::default(),
+                PointerDispatchOptions {
+                    device: Some(device),
+                    ..Default::default()
+                },
+            );
+            table.handle_input(&mut ui.tree, &event, &mut response)
+        };
+    let [start, mut end] = [name, qty].map(|node| center(&ui, node));
+    end[0] += 10.0;
+    assert_eq!(ui.tree.hit_test(surface, start), Some(name));
+    assert!(!send(&mut ui, table, a, down.at(id, start)));
+    assert!(!send(&mut ui, table, b, motion.at(id, end)));
+    assert!(table.column_drop_slot().is_none());
+    assert!(send(&mut ui, table, a, motion.at(id, end)));
+    let slot = table.column_drop_slot().unwrap().clone();
+    for event in [
+        motion.at(id, start),
+        up.at(id, start),
+        InputEvent::PointerCancel { id },
+    ] {
+        assert!(!send(&mut ui, table, b, event));
+        assert_eq!(table.column_drop_slot(), Some(&slot));
+        assert!(table.take_column_order_change().is_none());
+    }
+    assert!(send(&mut ui, table, a, up.at(id, end)));
+    assert!(table.take_column_order_change().is_some());
+    assert!(table.column_drop_slot().is_none());
+    assert!(ui.tree.pointer_capture_for_device(a, id).is_none());
+
+    reconcile(&mut ui, table);
+    let cell = |ui: &FretTester, row: &str, column: &str| {
+        center(
+            ui,
+            table
+                .cell_node(&CellKey {
+                    row: row.into(),
+                    column: column.into(),
+                })
+                .unwrap(),
+        )
+    };
+    let (start, end) = (cell(&ui, "a", "qty"), cell(&ui, "b", "name"));
+    assert!(!send(&mut ui, table, a, down.at(id, start)));
+    assert!(send(&mut ui, table, a, motion.at(id, end)));
+    let marquee = table.marquee().unwrap();
+    for event in [
+        motion.at(id, start),
+        up.at(id, start),
+        InputEvent::PointerCancel { id },
+    ] {
+        assert!(!send(&mut ui, table, b, event));
+        assert_eq!(table.marquee(), Some(marquee));
+        assert_eq!(table.table.selected_cells().count(), 4);
+    }
+    assert!(send(&mut ui, table, a, up.at(id, end)));
+    assert!(table.marquee().is_none());
+    assert_eq!(table.table.selected_cells().count(), 4);
+    assert!(ui.tree.pointer_capture_for_device(a, id).is_none());
 }
 
 #[test]

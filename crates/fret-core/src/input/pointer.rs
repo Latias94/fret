@@ -416,6 +416,9 @@ impl UiTree {
         /// Reports retained captures with their owning surface, including ineligible captures.
         pub fn pointer_captures(&self) -> impl Iterator<Item = (NodeId, PointerCapture)> + '_ =
             self.input.captures.iter().map(|capture| (capture.surface, capture.spec));
+        /// Reports retained captures with their physical device and owning surface.
+        pub fn pointer_captures_with_devices(&self) -> impl Iterator<Item = (InputDeviceId, NodeId, PointerCapture)> + '_ =
+            self.input.captures.iter().map(|capture| (capture.device, capture.surface, capture.spec));
         /// Iterates active captures whose targets remain eligible on their captured surfaces.
         pub fn eligible_pointer_captures(&self) -> impl Iterator<Item = PointerCapture> + '_ =
             self.input.captures.iter().copied().filter(|&capture| self.capture_available(capture)).map(|capture| capture.spec);
@@ -468,7 +471,22 @@ impl UiTree {
     /// Claims the pointer for an edit gesture that ends when the target becomes read-only.
     #[must_use]
     pub fn capture_edit_pointer(&mut self, spec: PointerCapture) -> bool {
-        self.capture_pointer_with_intent(spec, CaptureMode::BoundEdit, PointerLockCursor::Hidden)
+        self.capture_edit_pointer_for_device(InputDeviceId::DEFAULT, spec)
+    }
+
+    /// Claims an edit gesture for an explicitly identified physical device.
+    #[must_use]
+    pub fn capture_edit_pointer_for_device(
+        &mut self,
+        device: InputDeviceId,
+        spec: PointerCapture,
+    ) -> bool {
+        self.capture_pointer_for(
+            device,
+            spec,
+            CaptureMode::BoundEdit,
+            PointerLockCursor::Hidden,
+        )
     }
 
     /// Claims an edit gesture whose controller publishes its terminal action after capture ends.
@@ -545,15 +563,6 @@ impl UiTree {
         )
     }
 
-    fn capture_pointer_with_intent(
-        &mut self,
-        spec: PointerCapture,
-        mode: CaptureMode,
-        lock_cursor: PointerLockCursor,
-    ) -> bool {
-        self.capture_pointer_for(InputDeviceId::DEFAULT, spec, mode, lock_cursor)
-    }
-
     fn capture_pointer_for(
         &mut self,
         device: InputDeviceId,
@@ -562,6 +571,7 @@ impl UiTree {
         lock_cursor: PointerLockCursor,
     ) -> bool {
         let surface = self.interaction_root(spec.target);
+        let seat = self.pointer_device_seat(device);
         if self.legacy_transfer_for(device, spec.id).is_some()
             || self.capture_for(device, spec.id).is_some_and(|capture| {
                 capture.surface != surface
@@ -570,10 +580,11 @@ impl UiTree {
                         && !(capture.mode == CaptureMode::Pointer
                             && matches!(mode, CaptureMode::GestureEdit(..)))
             })
-            || !self.can_interact_in(surface, spec.target, Interaction::Pointer)
-            || self.input_route_policy(surface, spec.target) == InputRoutePolicy::EngineOnly
+            || !self.can_interact_for_seat(surface, seat, spec.target, Interaction::Pointer)
+            || self.input_route_policy_for_seat(surface, seat, spec.target)
+                == InputRoutePolicy::EngineOnly
             || mode != CaptureMode::Pointer
-                && !self.can_interact_in(surface, spec.target, Interaction::Edit)
+                && !self.can_interact_for_seat(surface, seat, spec.target, Interaction::Edit)
         {
             return false;
         }
@@ -1135,9 +1146,10 @@ impl UiTree {
             self.retire_unavailable_wheel_targets();
         };
         pub(super) fn capture_available(&self, capture: Capture) -> bool = {
-            self.can_interact_in(capture.surface, capture.spec.target, Interaction::Pointer)
-                && self.input_route_policy(capture.surface, capture.spec.target) != InputRoutePolicy::EngineOnly
-                && (capture.mode == CaptureMode::Pointer || self.can_interact_in(capture.surface, capture.spec.target, Interaction::Edit))
+            let seat = self.pointer_device_seat(capture.device);
+            self.can_interact_for_seat(capture.surface, seat, capture.spec.target, Interaction::Pointer)
+                && self.input_route_policy_for_seat(capture.surface, seat, capture.spec.target) != InputRoutePolicy::EngineOnly
+                && (capture.mode == CaptureMode::Pointer || self.can_interact_for_seat(capture.surface, seat, capture.spec.target, Interaction::Edit))
         };
         pub(super) fn pointer_owned_elsewhere_for(&self, root: NodeId, device: InputDeviceId, id: PointerId) -> bool = {
             self.capture_for(device, id).is_some_and(|capture| capture.surface != root)

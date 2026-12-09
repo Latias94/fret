@@ -3,12 +3,16 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use fret_core::{
-    ActionId, EditPhase, GestureCollector, GestureDelivery, GestureEvent, GestureId,
-    GestureRegistration, GestureSpec, InputDeviceId, InputEvent,
-    InputRoutePolicy as CoreRoutePolicy, NodeId, OwnerStamp, PointerButton, PointerDispatchOptions,
-    PointerId, SeatId, SequencePhase, TransactionSink, UiAction, UiTree,
+    ActionId, ActiveInputDevice, EditPhase, FocusMode, GestureCollector, GestureDelivery,
+    GestureEvent, GestureId, GestureRegistration, GestureSpec, InputDeviceId, InputEvent,
+    InputResponse, InputRoutePolicy as CoreRoutePolicy, KeyCode, KeyStroke, NodeId, NodeKind,
+    OwnerStamp, PhysicalSequenceId, PointerButton, PointerDispatchOptions, PointerId,
+    PointerSequenceKey, SeatId, SequencePhase, TransactionSink, UiAction, UiTree,
     behaviors::{Layer, LayerKind},
-    input::{PointerLockCursor, PointerPhase, arena::PointerSequence},
+    input::{
+        DragKindId, DragPayload, DropTarget, DropZones, PointerLockCursor, PointerPhase,
+        arena::PointerSequence,
+    },
 };
 use fret_data::{
     DataStore, UiBlueprint, UiValue,
@@ -352,6 +356,24 @@ impl PlayInEditor {
     }
 
     fn dispatch(&mut self, device: InputDeviceId, event: InputEvent) -> Option<NodeId> {
+        self.dispatch_with_sequence(device, event, None).target
+    }
+
+    fn focus_graph(&mut self) {
+        let canvas = self.owners[2];
+        let root = self.ui.root();
+        self.ui
+            .tree
+            .set_control_focus_mode(canvas, Some(FocusMode::All));
+        assert!(self.ui.tree.set_focus_in(root, canvas));
+    }
+
+    fn dispatch_with_sequence(
+        &mut self,
+        device: InputDeviceId,
+        event: InputEvent,
+        sequence: Option<PointerSequenceKey>,
+    ) -> InputResponse {
         let root = self.ui.root();
         let mut collect = |press: &mut GestureCollector<'_>| {
             let node = press.target();
@@ -391,18 +413,26 @@ impl PlayInEditor {
                     .is_none()
             );
         };
-        let response = self.ui.tree.dispatch_with_pointer_options(
-            root,
-            event,
-            Default::default(),
-            PointerDispatchOptions {
-                device: Some(device),
-                collect_gestures: Some(&mut collect),
-            },
-        );
+        let options = PointerDispatchOptions {
+            device: Some(device),
+            collect_gestures: Some(&mut collect),
+        };
+        let response = if let Some(sequence) = sequence {
+            self.ui.tree.dispatch_with_pointer_sequence(
+                root,
+                event,
+                Default::default(),
+                options,
+                sequence,
+            )
+        } else {
+            self.ui
+                .tree
+                .dispatch_with_pointer_options(root, event, Default::default(), options)
+        };
         self.deliver_gestures();
         assert_eq!(self.ui.tree.pending_actions(), [], "a drag leaked a click");
-        response.target
+        response
     }
 
     fn deliver_gestures(&mut self) {
@@ -476,6 +506,10 @@ impl PlayInEditor {
             .handle_input(input.clone(), &PortRules, &mut self.host)
             .unwrap();
         assert!(routed, "graph rejected its routed input {input:?}");
+        self.publish_graph();
+    }
+
+    fn publish_graph(&mut self) {
         let published = self
             .ui
             .with_mount(|tree, store, _, mount| {
@@ -483,6 +517,27 @@ impl PlayInEditor {
             })
             .unwrap();
         assert!(published);
+    }
+
+    fn apply_host_edges(&mut self) {
+        let graph = self.graph.snapshot();
+        let snapshot = GraphSnapshot::new(
+            graph.nodes().cloned(),
+            self.host.edges.clone(),
+            graph.groups().cloned(),
+        )
+        .unwrap();
+        self.graph
+            .replace_snapshot(snapshot, &mut self.host)
+            .unwrap();
+        self.publish_graph();
+        self.ui
+            .pump_with_mount_deltas(Duration::ZERO, |tree, _, mount, delta| {
+                self.graph_mount
+                    .sync(&mut self.graph, tree, mount, delta, &mut self.host)
+                    .unwrap();
+            })
+            .unwrap();
     }
 
     fn pointer(
@@ -790,6 +845,255 @@ fn studio_modal_and_mouse_cancel_leave_both_sticks_live() {
     play.assert_sticks([[0.0, -0.25], [0.0, 0.5]]);
     play.motion(AIM, [right[0] + 8.0, right[1]]);
     play.assert_sticks([[0.0, -0.25], [0.25, 0.0]]);
+}
+
+#[test]
+fn wire_preview_survives_finite_inverse_overflow_and_recovers_on_the_canvas() {
+    let mut play = PlayInEditor::new();
+    assert!(play.graph.set_view(play.graph.view().center(), 0.5));
+    play.begin_drags();
+
+    for x in [f32::MAX, f32::MIN] {
+        play.motion(MOUSE, [x, 0.0]);
+        let preview = play.preview();
+        assert!(
+            preview
+                .cubic
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+        );
+        assert_eq!(preview.cubic[0], OUTPUT_ANCHOR);
+        assert_eq!(preview.cubic[3][0], x);
+        assert_eq!(preview.target, None);
+
+        let last = preview.clone();
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                !play
+                    .graph
+                    .handle_input(
+                        GraphInput::Move {
+                            pointer: MOUSE.1,
+                            position: [invalid, 0.0]
+                        },
+                        &PortRules,
+                        &mut play.host,
+                    )
+                    .unwrap()
+            );
+            assert_eq!(play.preview(), &last);
+        }
+        play.motion(MOUSE, play.screen(WIRE_MIDPOINT));
+        assert_eq!(play.preview().cubic[3], WIRE_MIDPOINT);
+    }
+    play.motion(MOUSE, play.screen(INPUT_ANCHOR));
+    assert_eq!(play.preview().cubic[3], INPUT_ANCHOR);
+    play.focus_graph();
+    play.dispatch(
+        InputDeviceId::DEFAULT,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Escape, Default::default()),
+            repeat: false,
+        },
+    );
+    assert!(play.graph.connection_preview().is_none());
+    assert_transaction(&play.host.transactions, EditPhase::Cancel);
+    play.assert_sticks(MOVING);
+}
+
+#[test]
+fn transfer_and_stale_terminals_preserve_sibling_drags_through_graph_undo_redo() {
+    let mut play = PlayInEditor::new();
+    play.begin_drags();
+    let root = play.ui.root();
+    let canvas = play.owners[2];
+    let output = play.screen(OUTPUT_ANCHOR);
+    let input = play.screen(INPUT_ANCHOR);
+    let preview = play.preview().clone();
+
+    let kind = DragKindId(7);
+    let mut palette = UiTree::new();
+    let source = palette.spawn(NodeKind::Box, Default::default());
+    palette.set_drag_source(source, Some(DragPayload::new(kind, 1)));
+    play.ui.tree.set_drop_target(
+        canvas,
+        Some(DropTarget {
+            accepts: [kind].into_iter().collect(),
+            zones: DropZones::Vertical,
+            allow_ui_descendant: false,
+        }),
+    );
+    let transfer = PointerSequenceKey {
+        device: InputDeviceId(33),
+        pointer: MOUSE.1,
+        button: PRIMARY,
+        sequence: PhysicalSequenceId(8),
+    };
+    let seat = SeatId(4);
+    let gesture = palette
+        .begin_pointer_sequence(source, seat, transfer, [10.0; 2], 1)
+        .unwrap();
+    palette
+        .register_transfer_drag_candidate(gesture, source, 0, 6.0, false)
+        .unwrap();
+    assert!(palette.seal_pointer_sequence(gesture).is_empty());
+    let _ = palette.advance_pointer_sequence(transfer, [20.0, 10.0], 2);
+    let (handoff, session) = palette.take_transfer_drag(transfer).unwrap();
+    assert_eq!(handoff.key(), transfer);
+    assert_eq!(handoff.seat, seat);
+    play.ui
+        .tree
+        .resume_transfer_drag(root, handoff, session, input)
+        .unwrap();
+    assert_eq!(
+        play.ui
+            .tree
+            .dispatch_transfer_drag(
+                root,
+                transfer,
+                PointerPhase::Move([10.0, 0.0]),
+                input,
+                Default::default(),
+            )
+            .target,
+        Some(canvas)
+    );
+    assert!(
+        !play
+            .ui
+            .tree
+            .dispatch_transfer_drag(
+                root,
+                PointerSequenceKey {
+                    sequence: PhysicalSequenceId(7),
+                    ..transfer
+                },
+                PointerPhase::Up(PRIMARY),
+                input,
+                Default::default(),
+            )
+            .consumed
+    );
+    assert!(play.ui.tree.transfer_drag(transfer).is_some());
+    assert_eq!(
+        play.ui
+            .tree
+            .dispatch_transfer_drag(
+                root,
+                transfer,
+                PointerPhase::Up(PRIMARY),
+                input,
+                Default::default(),
+            )
+            .target,
+        Some(canvas)
+    );
+    assert!(play.ui.tree.transfer_drag(transfer).is_none());
+    assert!(
+        matches!(play.ui.tree.drain_actions().collect::<Vec<_>>().as_slice(),
+            [UiAction::DragDrop { target, .. }] if *target == canvas
+        )
+    );
+    assert!(matches!(
+        palette.drain_actions().collect::<Vec<_>>().as_slice(),
+        [UiAction::DragEnd { .. }]
+    ));
+    play.assert_drag_captures();
+    play.assert_sticks(MOVING);
+    assert_eq!(play.preview(), &preview);
+
+    play.focus_graph();
+    play.motion(MOUSE, input);
+    play.dispatch(
+        InputDeviceId::DEFAULT,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Escape, Default::default()),
+            repeat: false,
+        },
+    );
+    assert!(play.graph.connection_preview().is_none());
+    assert_transaction(&play.host.transactions, EditPhase::Cancel);
+    play.assert_sticks(MOVING);
+
+    let first = PointerSequenceKey {
+        device: MOUSE.0,
+        sequence: PhysicalSequenceId(20),
+        ..transfer
+    };
+    let next = PointerSequenceKey {
+        sequence: PhysicalSequenceId(21),
+        ..first
+    };
+    let send = |play: &mut PlayInEditor, seq, event| {
+        play.dispatch_with_sequence(MOUSE.0, event, Some(seq))
+    };
+    let start = |play: &mut PlayInEditor, seq| {
+        assert_eq!(
+            send(play, seq, PointerPhase::Down(PRIMARY).at(MOUSE.1, output)).target,
+            Some(canvas)
+        );
+        let delta = [input[0] - output[0], input[1] - output[1]];
+        send(play, seq, PointerPhase::Move(delta).at(MOUSE.1, input));
+        assert_eq!(
+            play.preview().target,
+            Some(ConnectionTarget::Valid {
+                port: INPUT,
+                draft: DRAFT
+            })
+        );
+    };
+    start(&mut play, first);
+    play.dispatch(
+        InputDeviceId::DEFAULT,
+        InputEvent::Cancel {
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    assert!(play.graph.connection_preview().is_none());
+    assert_transaction(&play.host.transactions[3..], EditPhase::Cancel);
+    assert!(play.host.edges.is_empty());
+    start(&mut play, next);
+    for event in [
+        PointerPhase::Up(PRIMARY).at(MOUSE.1, input),
+        InputEvent::PointerCancel { id: MOUSE.1 },
+    ] {
+        assert!(send(&mut play, first, event).suppressed);
+        play.assert_drag_captures();
+        assert_eq!(play.preview().cubic[3], INPUT_ANCHOR);
+    }
+    send(
+        &mut play,
+        next,
+        PointerPhase::Up(PRIMARY).at(MOUSE.1, input),
+    );
+    assert_transaction(&play.host.transactions[6..], EditPhase::Commit);
+    assert!(play.graph.connection_preview().is_none());
+    let [edge] = play.host.edges.as_slice() else {
+        panic!("expected one committed edge")
+    };
+    let edge = edge.clone();
+    assert_eq!((edge.from(), edge.to()), (OUTPUT, INPUT));
+    play.apply_host_edges();
+    assert_eq!(play.graph.snapshot().edges().next(), Some(&edge));
+    assert_eq!(play.host.edges.pop(), Some(edge.clone()));
+    play.apply_host_edges();
+    assert_eq!(play.graph.snapshot().edges().count(), 0);
+    play.host.edges.push(edge.clone());
+    play.apply_host_edges();
+    assert_eq!(play.graph.snapshot().edges().next(), Some(&edge));
+    assert!(play.graph.connection_preview().is_none());
+    assert_eq!(play.host.transactions.len(), 9);
+    play.assert_sticks(MOVING);
+    for (device, pointer) in [MOVE, AIM] {
+        assert!(
+            play.ui
+                .tree
+                .pointer_capture_for_device(device, pointer)
+                .is_some()
+        );
+    }
 }
 
 #[test]

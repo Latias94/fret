@@ -466,8 +466,13 @@ impl Hold {
             }
     }
 
-    fn released_early_by(self, event: &InputEvent, binding: Option<HoldBinding>) -> bool {
-        if event.seat() != self.seat || self.decaying {
+    fn released_early_by(
+        self,
+        event: &InputEvent,
+        seat: SeatId,
+        binding: Option<HoldBinding>,
+    ) -> bool {
+        if seat != self.seat || self.decaying {
             return false;
         }
         match (event, self.input) {
@@ -489,8 +494,14 @@ impl Hold {
         }
     }
 
-    fn cancelled_by(self, tree: &UiTree, event: &InputEvent, binding: Option<HoldBinding>) -> bool {
-        if event.seat() != self.seat {
+    fn cancelled_by(
+        self,
+        tree: &UiTree,
+        event: &InputEvent,
+        seat: SeatId,
+        binding: Option<HoldBinding>,
+    ) -> bool {
+        if seat != self.seat {
             return false;
         }
         match (event, self.input) {
@@ -1440,7 +1451,7 @@ impl BaseRuntime {
 
     pub(super) fn route_choices(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let event = input.event;
-        let seat = event.seat();
+        let seat = input.seat;
         let tree = &mut *input.tree;
         let surface = input.surface;
         let source = tree.active_input_device_for_seat(seat).source();
@@ -1454,10 +1465,14 @@ impl BaseRuntime {
             && matches!(&control.behavior, Behavior::Choices(choices) if choices.loading)
             && button_trigger(control) == target
         {
-            if let Some(capture) = tree.pointer_capture(pointer)
+            if let Some(capture) = tree.pointer_capture_for_device(input.pointer_device, pointer)
                 && within(tree, capture.target, target)
             {
-                let _ = tree.release_pointer_capture(pointer, capture.target);
+                let _ = tree.release_pointer_capture_for_device(
+                    input.pointer_device,
+                    pointer,
+                    capture.target,
+                );
             }
             return true;
         }
@@ -1476,7 +1491,7 @@ impl BaseRuntime {
         } else {
             false
         };
-        let started = self.start_hold(tree, surface, event, source, input.target);
+        let started = self.start_hold(tree, surface, event, seat, source, input.target);
         let navigated = self.navigate_choices(tree, input.store, surface, event, source);
         let switched = self.finish_switch_drag(input);
         button_key || discrete_hold || started || navigated || switched || consumed_cancel
@@ -1484,7 +1499,7 @@ impl BaseRuntime {
 
     pub(super) fn cleanup_choices(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let event = input.event;
-        let seat = event.seat();
+        let seat = input.seat;
         let tree = &mut *input.tree;
         let surface = input.surface;
         let escape = matches!(event, InputEvent::Cancel { .. })
@@ -1531,15 +1546,16 @@ impl BaseRuntime {
                     && choices.decay_rate > 0.0
                     && let Some(hold) = hold
                     && hold.elapsed < hold.duration
-                    && hold.released_early_by(event, choices.hold_binding)
+                    && hold.released_early_by(event, seat, choices.hold_binding)
                 {
                     consumed_cancel = true;
                     decaying.push(id);
                     return false;
                 }
                 let explicit = !outside_mount
-                    && hold
-                        .is_some_and(|hold| hold.cancelled_by(tree, event, choices.hold_binding));
+                    && hold.is_some_and(|hold| {
+                        hold.cancelled_by(tree, event, seat, choices.hold_binding)
+                    });
                 consumed_cancel |= explicit;
                 explicit || hold.is_some_and(|hold| !hold.live(tree, control))
             })
@@ -1549,7 +1565,6 @@ impl BaseRuntime {
                 && let Some(hold) = &mut choices.hold
             {
                 hold.decaying = true;
-                tree.request_anim_frame(hold.target);
             }
             self.project(tree, id);
         }
@@ -1900,6 +1915,7 @@ impl BaseRuntime {
         tree: &mut UiTree,
         surface: NodeId,
         event: &InputEvent,
+        seat: SeatId,
         source: ChangeSource,
         routed: Option<NodeId>,
     ) -> bool {
@@ -1916,9 +1932,10 @@ impl BaseRuntime {
                 let Behavior::Choices(choices) = &self.controls[id].behavior else {
                     return false;
                 };
-                let Some(mut hold) = choices.hold.filter(
-                    |hold| matches!(hold.input, HoldInput::Pointer { id, .. } if id == *pointer),
-                ) else {
+                let Some(mut hold) = choices.hold.filter(|hold| {
+                    hold.seat == seat
+                        && matches!(hold.input, HoldInput::Pointer { id, .. } if id == *pointer)
+                }) else {
                     return false;
                 };
                 if matches!(event, InputEvent::PointerDown { .. }) {
@@ -1936,7 +1953,7 @@ impl BaseRuntime {
                 let target = tree
                     .input_control_key()
                     .or_else(|| tree.input_activation())
-                    .or_else(|| tree.focused_for_seat(event.seat()));
+                    .or_else(|| tree.focused_for_seat(seat));
                 let Some(target) = target else {
                     return false;
                 };
@@ -1983,7 +2000,6 @@ impl BaseRuntime {
         let Behavior::Choices(choices) = &control.behavior else {
             return false;
         };
-        let seat = event.seat();
         let resumed_elapsed = choices
             .hold
             .filter(|hold| hold.decaying && hold.seat == seat && hold.target == target)
@@ -2098,6 +2114,7 @@ impl BaseRuntime {
     }
 
     fn begin_hold(&mut self, tree: &mut UiTree, id: ControlId, hold: Hold) {
+        // The timed controller's wake lease drives progress and decay on the host clock.
         if !self.timed.insert(tree, id, self.controls[id].root) {
             self.end_hold(tree, id);
             return;
@@ -2105,7 +2122,6 @@ impl BaseRuntime {
         if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
             choices.hold = Some(hold);
         }
-        tree.request_anim_frame(hold.target);
         self.project(tree, id);
     }
 
@@ -2201,8 +2217,6 @@ impl BaseRuntime {
                     hold.seat,
                     hold.source,
                 );
-            } else {
-                tree.request_anim_frame(hold.target);
             }
         }
         self.project(tree, id);
@@ -2236,11 +2250,8 @@ impl BaseRuntime {
             hold.elapsed = hold.elapsed.saturating_sub(delta);
             if hold.elapsed.is_zero() {
                 self.end_hold(tree, id);
-            } else {
-                if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
-                    choices.hold = Some(hold);
-                }
-                tree.request_anim_frame(hold.target);
+            } else if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
+                choices.hold = Some(hold);
             }
             self.project(tree, id);
             return;
@@ -2259,20 +2270,16 @@ impl BaseRuntime {
             if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
                 choices.hold = Some(hold);
             }
-            if hold.elapsed == hold.duration {
-                if !matches!(hold.input, HoldInput::Confirm) {
-                    emit_press(
-                        tree,
-                        &self.controls[id],
-                        id,
-                        hold.target,
-                        hold.surface,
-                        hold.seat,
-                        hold.source,
-                    );
-                }
-            } else {
-                tree.request_anim_frame(hold.target);
+            if hold.elapsed == hold.duration && !matches!(hold.input, HoldInput::Confirm) {
+                emit_press(
+                    tree,
+                    &self.controls[id],
+                    id,
+                    hold.target,
+                    hold.surface,
+                    hold.seat,
+                    hold.source,
+                );
             }
         } else {
             return;

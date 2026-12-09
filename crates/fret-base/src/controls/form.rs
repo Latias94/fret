@@ -631,6 +631,28 @@ impl FieldTarget {
     }
 }
 
+#[derive(Default)]
+struct FieldTargets(FxHashMap<ControlId, Option<FieldTarget>>);
+
+#[derive(Default)]
+struct FieldPreference(Option<(FieldTarget, (bool, bool))>);
+
+impl FieldPreference {
+    fn consider(&mut self, tree: &UiTree, target: FieldTarget, preferred: bool) -> bool {
+        let enabled = !target.is_disabled(tree);
+        // Value endpoints outrank generic focus targets. Keep the first at each priority.
+        let priority = (preferred, enabled);
+        if self.0.is_none_or(|(_, previous)| priority > previous) {
+            self.0 = Some((target, priority));
+        }
+        preferred && enabled
+    }
+
+    fn target(&self) -> Option<FieldTarget> {
+        self.0.map(|(target, _)| target)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct FieldFeedback {
     owner: NodeId,
@@ -1223,18 +1245,22 @@ impl BaseRuntime {
         mount: &MountedBlueprint,
         id: ControlId,
     ) -> bool {
-        if self.controls[id].spec.kind == ControlKind::PinInput {
-            let editor_changed = self.configure_pin_input(tree, store, mount, id);
-            if !editor_changed
-                && let Some(pin) = self.pin_input(id)
-                && let Some(draft) = self.controls[id].draft_value().and_then(UiValue::as_str)
-                && !pin.accepts(draft)
-            {
-                self.cancel(tree, id, true);
+        match self.controls[id].spec.kind {
+            ControlKind::PinInput => {
+                let editor_changed = self.configure_pin_input(tree, store, mount, id);
+                if !editor_changed
+                    && let Some(pin) = self.pin_input(id)
+                    && let Some(draft) = self.controls[id].draft_value().and_then(UiValue::as_str)
+                    && !pin.accepts(draft)
+                {
+                    self.cancel(tree, id, true);
+                }
+                return editor_changed;
             }
-            return editor_changed;
+            ControlKind::Field => {}
+            _ => return false,
         }
-        let target = self.field_target(tree, &self.controls[id]);
+        let target = self.field_target(tree, id);
         let editor = target.and_then(|target| target.editor);
         let control = &mut self.controls[id];
         let Behavior::Form(behavior) = &mut control.behavior else {
@@ -1518,12 +1544,13 @@ impl BaseRuntime {
         let Some(control) = self.controls.get(id) else {
             return;
         };
+        let mut targets = FieldTargets::default();
         match control.spec.kind {
             ControlKind::DragNumber => self.sync_number_edit(tree, id),
             ControlKind::PinInput => self.sync_pin_input(tree, id),
             ControlKind::Field => {
                 // Entering read-only can end the native text session and restore its baseline.
-                self.refresh_field_with_projection(tree, id, false, false, true);
+                self.refresh_field_with_projection(tree, id, false, false, true, &mut targets);
             }
             _ => {}
         }
@@ -1578,20 +1605,34 @@ impl BaseRuntime {
                             group.disabled = disabled;
                         }
                         for field in fields {
-                            self.refresh_field(tree, field, false, false);
+                            self.refresh_field_with_projection(
+                                tree,
+                                field,
+                                false,
+                                false,
+                                false,
+                                &mut targets,
+                            );
                         }
                     }
                 }
                 FormBehavior::PinInput(_) => {
                     for field in self.fields_at(tree, control.root) {
-                        self.refresh_field(tree, field, false, false);
+                        self.refresh_field_with_projection(
+                            tree,
+                            field,
+                            false,
+                            false,
+                            false,
+                            &mut targets,
+                        );
                     }
                 }
             }
         } else {
             let fields = self.fields_at(tree, control.root);
             for field in fields {
-                self.refresh_field(tree, field, false, false);
+                self.refresh_field_with_projection(tree, field, false, false, false, &mut targets);
             }
         }
     }
@@ -1676,11 +1717,6 @@ impl BaseRuntime {
     ) -> Option<(FieldTarget, bool)> {
         if let Some(id) = controller {
             let control = &self.controls[id];
-            if control.spec.kind == ControlKind::Field {
-                let mut target = self.field_target(tree, control)?;
-                target.delegated = true;
-                return Some((target, true));
-            }
             return Some((
                 FieldTarget {
                     owner: control_focus_owner(tree, control)?,
@@ -1709,66 +1745,137 @@ impl BaseRuntime {
         ))
     }
 
-    fn field_target(&self, tree: &UiTree, field: &ControlState) -> Option<FieldTarget> {
-        let input = primary_part(tree, field, INPUT)?;
-        if input == field.root {
-            return None;
-        }
-        let candidates = std::iter::once(input).chain(field.parts.iter().filter_map(|binding| {
-            (binding.owner.part == INPUT && binding.node != input).then_some(binding.node)
-        }));
-        let mut best = None;
-        let mut consider = |node, controller| {
-            let (target, preferred) = self.field_candidate(tree, node, controller)?;
-            let enabled = !target.is_disabled(tree);
-            // Value endpoints outrank generic focus targets. Keep the first at each priority.
-            let priority = (preferred, enabled);
-            if best.is_none_or(|(_, previous)| priority > previous) {
-                best = Some((target, priority));
-            }
-            (preferred && enabled).then_some(target)
-        };
+    fn field_candidates<'a>(
+        &'a self,
+        tree: &'a UiTree,
+        id: ControlId,
+    ) -> impl Iterator<Item = (NodeId, Option<ControlId>)> + 'a {
+        let field = &self.controls[id];
+        let input = primary_part(tree, field, INPUT).filter(|&node| node != field.root);
+        let mut explicit = input
+            .into_iter()
+            .chain(field.parts.iter().filter_map(move |binding| {
+                (binding.owner.part == INPUT && input.is_some_and(|node| node != binding.node))
+                    .then_some(binding.node)
+            }))
+            .filter(|&node| !tree.layers().contains(node));
         let nested_field = |controller: Option<ControlId>| {
             controller.is_some_and(|id| self.controls[id].spec.kind == ControlKind::Field)
         };
         let mut wrappers = SmallVec::<[NodeId; 2]>::new();
-        // Explicit parts take precedence over descendants found inside wrappers.
-        for node in candidates.filter(|&node| !tree.layers().contains(node)) {
-            let controller = self.control(node);
-            if let Some(target) = consider(node, controller) {
-                return Some(target);
-            }
-            if !nested_field(controller) {
-                wrappers.push(node);
-            }
-        }
-
+        let mut next_wrapper = 0;
         let mut covered_parts = SmallVec::<[NodeId; 2]>::new();
         let mut pending = SmallVec::<[NodeId; 8]>::new();
-        for wrapper in wrappers {
-            if covered_parts.contains(&wrapper) {
-                continue;
+        std::iter::from_fn(move || {
+            // Explicit parts take precedence over descendants found inside wrappers.
+            if let Some(node) = explicit.next() {
+                let controller = self.control(node);
+                if !nested_field(controller) {
+                    wrappers.push(node);
+                }
+                return Some((node, controller));
             }
-            pending.extend(tree.children(wrapper).iter().rev().copied());
-            while let Some(node) = pending.pop() {
+            loop {
+                let Some(node) = pending.pop() else {
+                    let wrapper = *wrappers.get(next_wrapper)?;
+                    next_wrapper += 1;
+                    if !covered_parts.contains(&wrapper) {
+                        pending.extend(tree.children(wrapper).iter().rev().copied());
+                    }
+                    continue;
+                };
                 if tree.layers().contains(node) {
                     continue;
                 }
                 let controller = self.control(node);
-                if self.part_owner(node).is_some_and(|owner| {
-                    owner.part == INPUT && self.controls[owner.control].root == field.root
-                }) {
-                    covered_parts.push(node);
-                } else if let Some(target) = consider(node, controller) {
-                    return Some(target);
-                }
+                let explicit = self
+                    .part_owner(node)
+                    .is_some_and(|owner| owner.part == INPUT && owner.control == id);
                 // A nested Field already resolved its own input parts.
                 if !nested_field(controller) {
                     pending.extend(tree.children(node).iter().rev().copied());
                 }
+                if explicit {
+                    covered_parts.push(node);
+                } else {
+                    return Some((node, controller));
+                }
+            }
+        })
+    }
+
+    fn field_target(&self, tree: &UiTree, id: ControlId) -> Option<FieldTarget> {
+        self.resolve_field_target(tree, id, &mut FieldTargets::default())
+    }
+
+    fn resolve_field_target(
+        &self,
+        tree: &UiTree,
+        id: ControlId,
+        targets: &mut FieldTargets,
+    ) -> Option<FieldTarget> {
+        if let Some(target) = targets.0.get(&id) {
+            return *target;
+        }
+
+        let mut stack = SmallVec::<[_; 4]>::new();
+        stack.push((
+            id,
+            self.field_candidates(tree, id),
+            FieldPreference::default(),
+        ));
+        let mut returned = None;
+        while let Some((field, candidates, best)) = stack.last_mut() {
+            let mut complete = returned.take().is_some_and(|target: FieldTarget| {
+                best.consider(
+                    tree,
+                    FieldTarget {
+                        delegated: true,
+                        ..target
+                    },
+                    true,
+                )
+            });
+            if !complete {
+                match candidates.next() {
+                    Some((_, Some(child)))
+                        if self.controls[child].spec.kind == ControlKind::Field =>
+                    {
+                        if let Some(target) = targets.0.get(&child) {
+                            complete = target.is_some_and(|target| {
+                                best.consider(
+                                    tree,
+                                    FieldTarget {
+                                        delegated: true,
+                                        ..target
+                                    },
+                                    true,
+                                )
+                            });
+                        } else {
+                            stack.push((
+                                child,
+                                self.field_candidates(tree, child),
+                                FieldPreference::default(),
+                            ));
+                            continue;
+                        }
+                    }
+                    Some((node, controller)) => {
+                        complete = self.field_candidate(tree, node, controller).is_some_and(
+                            |(target, preferred)| best.consider(tree, target, preferred),
+                        );
+                    }
+                    None => complete = true,
+                }
+            }
+            if complete {
+                returned = best.target();
+                targets.0.insert(*field, returned);
+                stack.pop();
             }
         }
-        best.map(|(target, _)| target)
+        returned
     }
 
     fn observe_field(
@@ -1832,7 +1939,14 @@ impl BaseRuntime {
     }
 
     fn refresh_field(&mut self, tree: &mut UiTree, id: ControlId, edited: bool, blurred: bool) {
-        self.refresh_field_with_projection(tree, id, edited, blurred, false);
+        self.refresh_field_with_projection(
+            tree,
+            id,
+            edited,
+            blurred,
+            false,
+            &mut FieldTargets::default(),
+        );
     }
 
     fn refresh_field_with_projection(
@@ -1842,6 +1956,7 @@ impl BaseRuntime {
         edited: bool,
         blurred: bool,
         project: bool,
+        targets: &mut FieldTargets,
     ) {
         let Some(control) = self.controls.get(id) else {
             return;
@@ -1851,7 +1966,7 @@ impl BaseRuntime {
         let input = primary_part(tree, control, INPUT);
         let focused = tree.pseudo_state(root).contains(P::FOCUS_WITHIN);
         let containers = self.form_containers(tree, root);
-        let target = self.field_target(tree, control);
+        let target = self.resolve_field_target(tree, id, targets);
         let projection_node = target
             .filter(|target| target.control.is_none() && !target.delegated)
             .map(|target| target.owner)
@@ -2075,12 +2190,13 @@ impl BaseRuntime {
             return false;
         };
         let fields: SmallVec<[_; 8]> = group.fields.keys().copied().collect();
+        let mut targets = FieldTargets::default();
         let edits: SmallVec<[_; 8]> = self
             .active_edits
             .iter()
             .copied()
             .filter(|&edit| {
-                self.edit_field(tree, edit)
+                self.edit_field(tree, edit, &mut targets)
                     .is_some_and(|field| fields.contains(&field))
             })
             .collect();
@@ -2088,9 +2204,10 @@ impl BaseRuntime {
             self.cancel(tree, edit, false);
             self.project(tree, edit);
         }
+        let mut targets = FieldTargets::default();
         for id in fields {
             if let Some(editor) = self
-                .field_target(tree, &self.controls[id])
+                .resolve_field_target(tree, id, &mut targets)
                 .and_then(|target| target.editor)
             {
                 let _ = tree.cancel_text_editing(editor);
@@ -2105,7 +2222,7 @@ impl BaseRuntime {
                 field.status.touched = false;
                 field.invalidate_validation();
             }
-            self.refresh_field(tree, id, false, false);
+            self.refresh_field_with_projection(tree, id, false, false, false, &mut targets);
             self.project(tree, id);
         }
         true
@@ -2180,12 +2297,13 @@ impl BaseRuntime {
             return false;
         };
         let root = control.root;
+        let mut targets = FieldTargets::default();
         let fields: SmallVec<[_; 8]> = group
             .fields
             .keys()
             .copied()
             .filter(|&id| {
-                self.field_target(tree, &self.controls[id])
+                self.resolve_field_target(tree, id, &mut targets)
                     .is_some_and(|target| !target.is_disabled(tree))
             })
             .collect();
@@ -2194,7 +2312,7 @@ impl BaseRuntime {
             .iter()
             .copied()
             .filter(|&id| {
-                self.edit_field(tree, id)
+                self.edit_field(tree, id, &mut targets)
                     .is_some_and(|field| fields.contains(&field))
             })
             .collect();
@@ -2206,10 +2324,11 @@ impl BaseRuntime {
         if edits.iter().any(|id| self.active_edits.contains(id)) {
             return false;
         }
-        if fields.iter().any(|id| {
-            self.controls
-                .get(*id)
-                .and_then(|field| self.field_target(tree, field))
+        if !edits.is_empty() {
+            targets.0.clear();
+        }
+        if fields.iter().any(|&id| {
+            self.resolve_field_target(tree, id, &mut targets)
                 .and_then(|target| target.editor)
                 .is_some_and(|editor| tree.marked_range_utf16(editor).is_some())
         }) {
@@ -2225,7 +2344,7 @@ impl BaseRuntime {
             {
                 state.submitted = true;
             }
-            self.refresh_field(tree, field, false, false);
+            self.refresh_field_with_projection(tree, field, false, false, false, &mut targets);
             let Some(control) = self.controls.get(field) else {
                 continue;
             };
@@ -2318,13 +2437,18 @@ impl BaseRuntime {
         );
     }
 
-    fn edit_field(&self, tree: &UiTree, edit: ControlId) -> Option<ControlId> {
+    fn edit_field(
+        &self,
+        tree: &UiTree,
+        edit: ControlId,
+        targets: &mut FieldTargets,
+    ) -> Option<ControlId> {
         let control = &self.controls[edit];
         if control.spec.kind == ControlKind::Field {
             Some(edit)
         } else {
             self.field_at(tree, control.root).filter(|&field| {
-                self.field_target(tree, &self.controls[field])
+                self.resolve_field_target(tree, field, targets)
                     .and_then(|target| target.control)
                     .is_some_and(|nested| nested.id == edit)
             })
@@ -2394,20 +2518,16 @@ impl BaseRuntime {
             }
             return None;
         }
-        let composing = tree.text_commit_is_ime(node);
-        if composing {
-            let _ = tree.discard_text_preedit(surface, node);
+        if tree.text_commit_is_ime(node) {
+            *text = SmolStr::default();
+            return None;
         }
         tree.cancel_key_chord(surface);
         Some(InputResponse {
             target: Some(node),
             consumed: true,
             ime_owned: true,
-            verdict: if composing {
-                InputRoutingVerdict::Ime
-            } else {
-                InputRoutingVerdict::ControlDefault
-            },
+            verdict: InputRoutingVerdict::ControlDefault,
             ..Default::default()
         })
     }
@@ -2660,8 +2780,9 @@ impl BaseRuntime {
         {
             self.semantic_collection_edit(tree, surface, SeatId::PRIMARY, owner.control, editor);
         }
+        let mut targets = FieldTargets::default();
         for field in self.fields_at(tree, editor) {
-            self.refresh_field(tree, field, true, false);
+            self.refresh_field_with_projection(tree, field, true, false, false, &mut targets);
         }
     }
 
@@ -2794,12 +2915,13 @@ impl BaseRuntime {
             .map_or_else(SmallVec::new, |node| self.fields_at(tree, node));
         let edited = matches!(input.event, InputEvent::TextCommit(_))
             || !input.composing && matches!(input.event, InputEvent::KeyDown { .. });
+        let mut targets = FieldTargets::default();
         for &field in &before {
             let blurred = focused != input.before
                 && !tree
                     .pseudo_state(self.controls[field].root)
                     .contains(P::FOCUS_WITHIN);
-            self.refresh_field(tree, field, edited, blurred);
+            self.refresh_field_with_projection(tree, field, edited, blurred, false, &mut targets);
         }
         if focused != input.before
             && let Some(node) = focused
@@ -2809,7 +2931,7 @@ impl BaseRuntime {
                 .into_iter()
                 .filter(|field| !before.contains(field))
             {
-                self.refresh_field(tree, field, false, false);
+                self.refresh_field_with_projection(tree, field, false, false, false, &mut targets);
             }
         }
         let Some(editor) = input.before else {

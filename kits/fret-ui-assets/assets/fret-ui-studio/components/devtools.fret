@@ -285,10 +285,7 @@ export template DevTools {
                         role: "tab"
                         aria-label: "Elements"
                         selected: view == "elements"
-                        on click => {
-                            set view = "elements"
-                            emit fret_devtools_view("elements")
-                        }
+                        on click => emit fret_devtools_view("elements")
                         text("Elements") {
                             class: "studio-devtools-tab-label"
                             pointer-filter: "ignore-tree"
@@ -301,10 +298,7 @@ export template DevTools {
                         role: "tab"
                         aria-label: "Cascade"
                         selected: view == "cascade"
-                        on click => {
-                            set view = "cascade"
-                            emit fret_devtools_view("cascade")
-                        }
+                        on click => emit fret_devtools_view("cascade")
                         text("Cascade") {
                             class: "studio-devtools-tab-label"
                             pointer-filter: "ignore-tree"
@@ -317,10 +311,7 @@ export template DevTools {
                         role: "tab"
                         aria-label: "Store"
                         selected: view == "store"
-                        on click => {
-                            set view = "store"
-                            emit fret_devtools_view("store")
-                        }
+                        on click => emit fret_devtools_view("store")
                         text("Store") {
                             class: "studio-devtools-tab-label"
                             pointer-filter: "ignore-tree"
@@ -333,10 +324,7 @@ export template DevTools {
                         role: "tab"
                         aria-label: "Events"
                         selected: view == "events"
-                        on click => {
-                            set view = "events"
-                            emit fret_devtools_view("events")
-                        }
+                        on click => emit fret_devtools_view("events")
                         text("Events") {
                             class: "studio-devtools-tab-label"
                             pointer-filter: "ignore-tree"
@@ -349,10 +337,7 @@ export template DevTools {
                         role: "tab"
                         aria-label: "Perf"
                         selected: view == "perf"
-                        on click => {
-                            set view = "perf"
-                            emit fret_devtools_view("perf")
-                        }
+                        on click => emit fret_devtools_view("perf")
                         text("Perf") {
                             class: "studio-devtools-tab-label"
                             pointer-filter: "ignore-tree"

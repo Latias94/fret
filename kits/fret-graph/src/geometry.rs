@@ -574,8 +574,16 @@ pub fn world_to_screen(view: &ViewPanner, point: GraphPoint) -> GraphPoint {
 }
 
 pub fn screen_to_world(view: &ViewPanner, point: GraphPoint) -> GraphPoint {
-    view.screen_to_data(point.map(f64::from))
-        .map(|axis| axis as f32)
+    let world = view.screen_to_data(point.map(f64::from));
+    std::array::from_fn(|axis| {
+        // Captured pointers can move far beyond the viewport. Keep finite samples
+        // representable in graph geometry while preserving invalid input samples.
+        if point[axis].is_finite() {
+            world[axis].clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+        } else {
+            world[axis] as f32
+        }
+    })
 }
 
 pub fn screen_rect(view: &ViewPanner, world: Rect) -> Rect {

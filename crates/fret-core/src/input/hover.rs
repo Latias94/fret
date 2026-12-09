@@ -556,6 +556,12 @@ impl UiTree {
     }
 
     pub(super) fn clear_seat_pointer_hovers(&mut self, seat: SeatId) {
+        let seats = &self.input.pointer_seats;
+        for position in &mut self.input.pointer_positions {
+            if seats.get(&position.device).copied().unwrap_or_default() == seat {
+                position.corridor = None;
+            }
+        }
         while let Some(key) = self
             .input
             .hovers

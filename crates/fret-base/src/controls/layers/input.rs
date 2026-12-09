@@ -45,7 +45,7 @@ impl BaseRuntime {
                 dismissed.push(attempt.root);
             }
         }
-        let seat = input.event.seat();
+        let seat = input.seat;
         if !input.cleanup_only {
             consumed |= self.route_attached_context(input, seat);
         }

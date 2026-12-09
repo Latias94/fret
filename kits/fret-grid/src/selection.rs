@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use fret_core::{
-    ActiveInputDevice, CollectionTopology, InputEvent, InputResponse, ItemEligibility, KeyCode,
-    Modifiers, NavDirection, NodeEligibility, NodeId, PointerButton, SeatId, SeatSelectionCursor,
-    SelectionCore, SelectionDelta, UiTree, UiValue,
+    ActiveInputDevice, CollectionTopology, InputDeviceId, InputEvent, InputResponse,
+    ItemEligibility, KeyCode, Modifiers, NavDirection, NodeEligibility, NodeId, OccupantId,
+    PointerButton, PointerId, SeatId, SeatSelectionCursor, SelectionCore, SelectionDelta, UiTree,
+    UiValue,
     behaviors::{
         Interaction, SelectionMode, SelectionOp,
         selection::{GridCell, GridNavDelegate, GridTopology},
@@ -22,6 +23,7 @@ pub(super) struct GridSelection {
     delta: SelectionDelta<RowKey>,
     active: HashMap<SeatId, ActiveItem>,
     marquees: HashSet<SeatId>,
+    device_presses: HashMap<(InputDeviceId, PointerId), OccupantId>,
     bound: bool,
     mounted: bool,
 }
@@ -39,6 +41,7 @@ impl Default for GridSelection {
             delta: SelectionDelta::default(),
             active: HashMap::new(),
             marquees: HashSet::new(),
+            device_presses: HashMap::new(),
             bound: false,
             mounted: false,
         }
@@ -566,7 +569,8 @@ impl Grid {
         let Some(parent) = self.slot_parent_in(tree) else {
             return false;
         };
-        let seat = event.seat();
+        let seat = response.seat;
+        let device = response.pointer_device;
         if let Some(handled) = self.route_marquee(tree, parent, event, response) {
             return handled;
         }
@@ -576,10 +580,10 @@ impl Grid {
             ..
         } = event
         {
-            let captured = self.slots.selection_presses.remove(id);
             if response.suppressed || response.ime_owned {
                 return false;
             }
+            let captured = self.take_selection_press(device, *id);
             let Some(node) = tree.input_activation() else {
                 return false;
             };
@@ -608,17 +612,23 @@ impl Grid {
                 button: PointerButton::Primary,
                 ..
             } => {
-                self.slots.selection_presses.remove(id);
+                self.take_selection_press(device, *id);
                 if let Some(occupant) = response
                     .target
                     .and_then(|node| self.item_at_node(tree, parent, node))
                 {
-                    self.slots.selection_presses.insert(*id, occupant);
+                    if device == InputDeviceId::DEFAULT {
+                        self.slots.selection_presses.insert(*id, occupant);
+                    } else {
+                        self.selection
+                            .device_presses
+                            .insert((device, *id), occupant);
+                    }
                 }
                 return false;
             }
             InputEvent::PointerCancel { id } => {
-                self.slots.selection_presses.remove(id);
+                self.take_selection_press(device, *id);
                 return false;
             }
             InputEvent::WindowFocus(false) => {
@@ -1111,12 +1121,13 @@ impl Grid {
     pub(super) fn single_marquee_key(
         &self,
         tree: &UiTree,
+        seat: SeatId,
         bands: [Range<usize>; 2],
     ) -> Option<RowKey> {
         if self.selected().mode() != SelectionMode::Single {
             return None;
         }
-        let items = self.items(Some(tree), SeatId::PRIMARY);
+        let items = self.items(Some(tree), seat);
         items
             .marquee(bands)
             .find(|key| items.eligibility(key).is_selectable())
@@ -1137,6 +1148,7 @@ impl Grid {
     }
 
     pub(super) fn cancel_marquees(&mut self) {
+        self.selection.device_presses.clear();
         let items = Items::new(&self.data, &self.locations, &self.geometry);
         for seat in self.selection.marquees.drain() {
             self.selection.core.apply_range_contribution(
@@ -1145,6 +1157,18 @@ impl Grid {
                 &items,
                 &mut self.selection.delta,
             );
+        }
+    }
+
+    pub(super) fn take_selection_press(
+        &mut self,
+        device: InputDeviceId,
+        pointer: PointerId,
+    ) -> Option<OccupantId> {
+        if device == InputDeviceId::DEFAULT {
+            self.slots.selection_presses.remove(&pointer)
+        } else {
+            self.selection.device_presses.remove(&(device, pointer))
         }
     }
 }

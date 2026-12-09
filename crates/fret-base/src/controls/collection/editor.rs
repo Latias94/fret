@@ -215,14 +215,7 @@ impl BaseRuntime {
         } else {
             QueryUpdate::Edited
         };
-        self.apply_collection_editor(
-            input.tree,
-            input.surface,
-            input.event.seat(),
-            id,
-            target,
-            update,
-        )
+        self.apply_collection_editor(input.tree, input.surface, input.seat, id, target, update)
     }
 
     pub(in crate::runtime) fn semantic_collection_edit(

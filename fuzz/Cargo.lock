@@ -280,9 +280,27 @@ version = "0.0.0"
 dependencies = [
  "fret-core",
  "fret-data",
+ "fret-datetime",
+ "fret-game",
+ "fret-table",
  "fret-test",
  "libfuzzer-sys",
  "serde_json",
+]
+
+[[package]]
+name = "fret-game"
+version = "0.2.0"
+dependencies = [
+ "bitflags",
+ "fret-base",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "rustc-hash",
+ "smallvec",
+ "smol_str",
+ "thiserror",
 ]
 
 [[package]]

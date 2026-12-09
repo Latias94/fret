@@ -107,6 +107,7 @@ impl DomainHitSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Presentation {
     host: PortalHost,
+    opener: Option<OccupantId>,
     hit: Option<DomainHit>,
 }
 
@@ -208,6 +209,7 @@ impl UiTree {
         };
         let portal = Presentation {
             host,
+            opener: opener.and_then(|node| self.occupant_id(node)),
             hit: hit.cloned(),
         };
         let presenting = tree_layer_source(self, root);
@@ -242,6 +244,27 @@ impl UiTree {
             None
         };
         self.open_layer_inner(surface, layer, context, Some(portal), Some(seat))
+    }
+
+    pub(super) fn reopen_portal(&mut self, layer: Layer, seat: SeatId) -> Result<(), TreeError> {
+        let portal = self
+            .layers
+            .portals
+            .get(&layer.root)
+            .cloned()
+            .ok_or(TreeError::InvalidLayer)?;
+        if !self.portal_is_live(layer.root)
+            || portal.opener.is_some_and(|opener| !opener.is_live_in(self))
+        {
+            return Err(TreeError::InvalidLayer);
+        }
+        self.open_portal(
+            portal.host,
+            layer,
+            portal.opener.map(|opener| opener.node),
+            portal.hit.as_ref(),
+            seat,
+        )
     }
 
     /// The effective clip host for a portal or a layer on a world-space surface.

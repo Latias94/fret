@@ -1,11 +1,13 @@
 //! One bounded operation stream for deterministic properties, corpus replay, and libFuzzer.
 
 mod collections;
+mod controls;
 mod fixture;
 mod number;
 mod ops;
 mod overlay;
 mod runner;
+mod virtual_a11y;
 
 use crate::FretTester;
 use fixture::{key, node};
@@ -16,6 +18,7 @@ pub use runner::run_ops;
 /// Transitions that actually occurred and passed their oracle checks during a replay.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Observations {
+    pub checked_frames: usize,
     pub preserved_list_anchors: usize,
     pub offscreen_list_pin: bool,
     pub pending_offscreen_focus: usize,
@@ -51,4 +54,10 @@ pub struct Observations {
     pub preference_toggles_with_overlay: usize,
     pub ime_external_replaces: usize,
     pub accesskit_actions: usize,
+    pub caption_updates: usize,
+    pub pin_submissions: usize,
+    pub tab_selections: usize,
+    pub hold_completions: usize,
+    pub hold_cancellations: usize,
+    pub virtual_accesskit_reveals: usize,
 }

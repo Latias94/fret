@@ -5,13 +5,46 @@ use fret_core::behaviors::{
 use fret_core::input::{CueSpec, PointerCapture, PointerPhase};
 use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, CueId, CueTrigger, EventKind, HapticKind,
-    InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, NodeStyle,
-    PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    InputDeviceId, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind,
+    NodeStyle, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
 };
 use fret_render::Rect;
 
 const P1: SeatId = SeatId::PRIMARY;
 const P2: SeatId = SeatId(1);
+
+#[test]
+fn a_secondary_pointer_blurs_only_its_own_focus() {
+    for point in [[50.0, 20.0], [110.0, 20.0]] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.node_mut(root)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 100.0, 40.0))
+            .unwrap();
+        let first = child(&mut tree, root, 0.0);
+        let second = child(&mut tree, root, 10.0);
+        let device = InputDeviceId(2);
+        tree.set_pointer_device_seat(device, P2);
+        assert!(tree.set_focus_for_seat(root, P1, first));
+        assert!(tree.set_focus_for_seat(root, P2, second));
+        let _ = tree.dispatch_with_pointer_options(
+            root,
+            InputEvent::PointerDown {
+                id: PointerId::Mouse,
+                button: PointerButton::Primary,
+                point,
+            },
+            Default::default(),
+            fret_core::input::PointerDispatchOptions {
+                device: Some(device),
+                ..Default::default()
+            },
+        );
+        assert_eq!(tree.focused_for_seat(P1), Some(first));
+        assert_eq!(tree.focused_for_seat(P2), None);
+    }
+}
 
 fn child(tree: &mut UiTree, root: NodeId, x: f32) -> NodeId {
     let node = tree

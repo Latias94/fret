@@ -423,8 +423,14 @@ impl BaseRuntime {
             return tree.resolve_dismiss_attempt(attempt, false);
         }
         if collection.is_controlled_open() {
-            let can_delegate = !collection.palette()
-                || store.has_deliverable_event(tree, attempt.root, &EventKind::Dismiss);
+            let palette = collection.palette();
+            let origin = (attempt.surface, attempt.seat, attempt.source);
+            let can_delegate =
+                !palette || store.has_deliverable_event(tree, attempt.root, &EventKind::Dismiss);
+            if palette && self.propose_collection_open(tree, owner.control, origin, false, None) {
+                let _ = tree.resolve_dismiss_attempt(attempt, false);
+                return true;
+            }
             let delegated = if can_delegate {
                 delegate_dismiss(
                     tree,
@@ -437,13 +443,8 @@ impl BaseRuntime {
                 let _ = tree.resolve_dismiss_attempt(attempt, false);
                 false
             };
-            let requested = self.propose_collection_open(
-                tree,
-                owner.control,
-                (attempt.surface, attempt.seat, attempt.source),
-                false,
-                None,
-            );
+            let requested =
+                !palette && self.propose_collection_open(tree, owner.control, origin, false, None);
             return delegated || requested;
         }
         let collection = self

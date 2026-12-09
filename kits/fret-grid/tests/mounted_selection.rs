@@ -1,7 +1,8 @@
 use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{
-    EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PathId,
-    PointerButton, PointerId, SeatId, UiAction, UiTree, UiValue,
+    ActiveInputDevice, EditMode, EditPhase, InputDeviceId, InputEvent, KeyCode, KeyStroke,
+    Modifiers, NavDirection, NodeId, PathId, PointerButton, PointerDispatchOptions, PointerId,
+    SeatId, UiAction, UiTree, UiValue,
     input::PointerPhase,
     layout::{LayoutPass, ViewportMetrics},
     semantics::SemanticsFlags,
@@ -117,9 +118,19 @@ template Main {{
     }
 
     fn send(&mut self, event: InputEvent) -> bool {
-        let mut response = self
-            .tree
-            .dispatch(self.mount.root(), event.clone(), Default::default());
+        self.send_on(InputDeviceId::DEFAULT, event)
+    }
+
+    fn send_on(&mut self, device: InputDeviceId, event: InputEvent) -> bool {
+        let mut response = self.tree.dispatch_with_pointer_options(
+            self.mount.root(),
+            event.clone(),
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(device),
+                ..Default::default()
+            },
+        );
         self.grids.handle_selection_input(
             &mut self.tree,
             &mut self.store,
@@ -462,6 +473,69 @@ fn bound_marquee_commits_offscreen_keys_and_settles_host_readback() {
         selected.cursor(SeatId::PRIMARY).unwrap().range_head,
         Some(RowKey::Int(10))
     );
+}
+
+#[test]
+fn pointer_marquee_ignores_another_mouse_and_another_seats_cancel() {
+    let initial = UiValue::List([UiValue::I64(7)].into());
+    let mut fixture = MountedGrid::new("multiple: true\nselection <=> picked", initial);
+    let grid = fixture.grids.get_mut(fixture.node).unwrap();
+    grid.set_drag_payload_mapper(|_| None);
+    grid.sync_nodes(&mut fixture.tree, fixture.node, &[], |_, _| {})
+        .unwrap();
+    fixture
+        .tree
+        .layout(LayoutPass::new(ViewportMetrics::new([120.0, 24.0])));
+    let owner = InputDeviceId(11);
+    let other = InputDeviceId(12);
+    let seat = SeatId(2);
+    let other_seat = SeatId(3);
+    fixture.tree.set_pointer_device_seat(owner, seat);
+    fixture.tree.set_pointer_device_seat(other, other_seat);
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let down = PointerPhase::Down(button).at(id, [42.0, 2.0]);
+    assert!(!fixture.send_on(owner, down));
+    assert!(!fixture.send_on(other, PointerPhase::Move([40.0, 20.0]).at(id, [82.0, 22.0])));
+    assert!(fixture.send_on(owner, PointerPhase::Move([40.0, 20.0]).at(id, [82.0, 22.0])));
+    let capture = fixture.tree.pointer_capture_for_device(owner, id).unwrap();
+    for event in [
+        PointerPhase::Move([10.0, 10.0]).at(id, [10.0, 10.0]),
+        PointerPhase::Up(button).at(id, [10.0, 10.0]),
+        InputEvent::PointerCancel { id },
+        InputEvent::Cancel {
+            device: ActiveInputDevice::Gamepad,
+            seat: other_seat,
+        },
+    ] {
+        assert!(!fixture.send_on(other, event));
+        assert_eq!(
+            fixture.tree.pointer_capture_for_device(owner, id),
+            Some(capture)
+        );
+        assert!(fixture.publish().is_empty());
+    }
+    assert!(fixture.send_on(owner, PointerPhase::Move([6.0, 0.0]).at(id, [88.0, 22.0])));
+    let release = PointerPhase::Up(button).at(id, [88.0, 22.0]);
+    assert!(fixture.send_on(owner, release.clone()));
+    assert!(fixture.tree.pointer_capture_for_device(owner, id).is_none());
+    assert!(fixture.tree.kind(capture.target).is_none());
+    let actions = fixture.publish();
+    let [begin, commit] = actions.as_slice() else {
+        panic!("expected one selection transaction: {actions:?}");
+    };
+    let key = fixture.grids.selection_edit_key(&commit.action).unwrap();
+    let grid = fixture.grids.get(fixture.node).unwrap();
+    assert!(grid.selection_cursor_for_seat(seat).is_some());
+    assert!(grid.selection_cursor_for_seat(other_seat).is_none());
+    for (entry, phase) in [(begin, EditPhase::Begin), (commit, EditPhase::Commit)] {
+        assert!(
+            matches!(entry.action, UiAction::SetPath { tx, seat: owner, phase: actual, .. }
+            if tx.0 == key.tx && owner == key.seat && actual == phase)
+        );
+    }
+    assert!(!fixture.send_on(owner, release));
+    assert!(fixture.publish().is_empty());
 }
 
 #[test]

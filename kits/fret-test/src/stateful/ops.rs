@@ -70,6 +70,10 @@ pub enum UiOp {
     TogglePreferences(u8),
     ImeExternalReplace(u8),
     AccessKitAction(u8),
+    PinInput(u8),
+    Tabs(u8),
+    HoldButton(u8),
+    VirtualAccessKit(u8),
 }
 
 impl<'a> Arbitrary<'a> for UiOp {
@@ -78,6 +82,14 @@ impl<'a> Arbitrary<'a> for UiOp {
         let byte = |input: &mut Unstructured<'_>| Ok(input.bytes(1)?[0]);
         let flag = |input: &mut Unstructured<'_>| Ok(byte(input)? & 1 != 0);
         let opcode = byte(input)?;
+        // These reserved opcodes leave the existing modulo-44 corpus encoding intact.
+        match opcode {
+            0xf8 => return Ok(PinInput(byte(input)?)),
+            0xf9 => return Ok(Tabs(byte(input)?)),
+            0xfa => return Ok(HoldButton(byte(input)?)),
+            0xfb => return Ok(VirtualAccessKit(byte(input)?)),
+            _ => {}
+        }
         Ok(match opcode % OP_COUNT {
             0 => Frame,
             1 => WriteNumber(byte(input)?),

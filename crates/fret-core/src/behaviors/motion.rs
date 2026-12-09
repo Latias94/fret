@@ -2591,6 +2591,8 @@ impl UiTree {
         if self.motion.starting.remove(&id) {
             self.set_pseudo_state(id, PseudoState::STARTING, false);
         }
+        // EXITING retires interactive state immediately. Settle blur edits while still live.
+        self.settle_layer_exit_edits(id);
         self.set_pseudo_state(id, flags, true);
         let origin = MotionOrigin::new(self, source_kind, seat);
         let running = self.with_node_motion(id, |tree, node| {
@@ -2641,7 +2643,7 @@ impl UiTree {
             && let Some(surface) = self.layer_surface(id)
             && let Some(layer) = self.layers.layer(id)
         {
-            if self.open_layer(surface, layer).is_err() {
+            if self.reopen_exiting_layer(surface, layer).is_err() {
                 let _ = self.close_layer(id);
             }
         } else {

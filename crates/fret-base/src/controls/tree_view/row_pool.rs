@@ -6,7 +6,7 @@ use fret_data::{GuardedRowAction, PathId, patch::RowTemplateCandidate};
 
 use crate::{
     PartOwner,
-    virtual_axis::{ScrollAlign, VirtualFocusOutcome, VirtualPlan},
+    virtual_axis::{VirtualFocusOutcome, VirtualPlan},
 };
 
 use super::*;
@@ -20,6 +20,7 @@ pub(super) fn plan_tree_window(
     skin: &TreeViewSkin,
     pins: &[usize],
 ) -> Result<VirtualPlan, VirtualRowPoolError> {
+    let (offset, extent) = canvas_window(axis, offset, extent);
     let frame = axis.begin_frame(offset, extent, ScrollAnchor::Start);
     let capacity = skin.capacity.unwrap_or(TreeViewSkin::DEFAULT_ROW_BUDGET);
     match axis.plan_budgeted(&frame, skin.overscan, &[], pins, capacity) {
@@ -27,6 +28,13 @@ pub(super) fn plan_tree_window(
         Err(_) if skin.capacity.is_none() => Ok(axis.plan(&frame, 0, &[], pins)),
         Err(_) => Err(VirtualRowPoolError::Capacity(capacity)),
     }
+}
+
+fn canvas_window(axis: &VirtualAxis, offset: f64, extent: f64) -> (f64, f64) {
+    let total = axis.total_size();
+    let top = offset.clamp(0.0, total);
+    let bottom = (offset + extent).clamp(top, total);
+    (top, bottom - top)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -160,11 +168,11 @@ pub(super) struct Rows {
     pub(super) drags: Vec<RowDrag>,
     pub(super) swipe: Option<RowSwipe>,
     window: Vec<usize>,
-    last_viewport: Option<(f64, f64, f64)>,
+    last_viewport: Option<RowViewport>,
     pub(super) failed_window: Option<FailedWindow>,
-    pub(super) model_revision: u64,
     pub(super) dirty: bool,
     pub(super) pending_scroll: Option<f64>,
+    canvas_resize: Option<u64>,
     binding_layout: FxHashMap<RowKey, (SlotToken, u64)>,
     pub(super) string_row_key: bool,
     sticky: Option<StickyParent>,
@@ -172,11 +180,11 @@ pub(super) struct Rows {
 
 #[derive(Debug)]
 pub(super) struct FailedWindow {
-    viewport: (f64, f64, f64),
-    capacity: usize,
-    model_revision: u64,
+    viewport: RowViewport,
+    row_revision: u64,
     pinned: SmallVec<[usize; 2]>,
     focus_sequence: Option<u64>,
+    admission: Option<(u64, fret_core::RemovalCursor)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,18 +194,76 @@ pub(super) struct RowHost {
     pub(super) surface: NodeId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct RowViewport {
+    pub(super) offset: f64,
+    pub(super) extent: f64,
+    origin: f64,
+    limit: f32,
+}
+
+impl RowViewport {
+    pub(super) fn visible(self, axis: &VirtualAxis, offset: f64) -> (f64, f64) {
+        canvas_window(axis, offset, self.extent)
+    }
+
+    fn native(self, offset: f64) -> f32 {
+        (offset + self.origin) as f32
+    }
+
+    fn clamp_native(self, offset: f32) -> f32 {
+        offset.clamp(self.limit.min(0.0), self.limit.max(0.0))
+    }
+
+    pub(super) fn reachable(self, offset: f64) -> f64 {
+        f64::from(self.clamp_native(self.native(offset))) - self.origin
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PendingSkin {
     pub(super) host: RowHost,
     pub(super) skin: TreeViewSkin,
-    pub(super) last_viewport: (f64, f64, f64),
-    pub(super) last_row_height: f32,
+    pool: Option<VirtualRowPool<RowKey>>,
+    last_viewport: RowViewport,
+    row_revision: u64,
 }
 
 impl PendingSkin {
-    fn should_retry(&self, tree: &UiTree, row_height: f32) -> bool {
-        self.last_row_height != row_height
-            || self.last_viewport != self.host.measure(tree, None, row_height)
+    pub(super) fn new(
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+        host: RowHost,
+        skin: TreeViewSkin,
+        view: &TreeView,
+    ) -> Result<Self, TreeViewError> {
+        let mut pool = Rows::new_pool(host.surface, &skin);
+        pool.inherit_themes(tree, store, mount, host.content)?;
+        Ok(Self {
+            host,
+            skin,
+            pool: Some(pool),
+            last_viewport: host.measure(tree, None, view.row_height),
+            row_revision: view.row_revision,
+        })
+    }
+
+    pub(super) fn inherit_themes(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+    ) {
+        if let Some(pool) = &mut self.pool {
+            let _ = pool.inherit_themes(tree, store, mount, self.host.content);
+        }
+    }
+
+    fn should_retry(&self, tree: &UiTree, view: &TreeView) -> bool {
+        self.pool.is_some()
+            && (self.row_revision != view.row_revision
+                || self.last_viewport != self.host.measure(tree, None, view.row_height))
     }
 }
 
@@ -306,14 +372,6 @@ impl Rows {
         .with_presenting_surface(host_surface)
     }
 
-    fn mount(tree: &mut UiTree, host: RowHost, skin: TreeViewSkin) -> Result<Self, TreeViewError> {
-        if skin.capacity == Some(0) {
-            return Err(VirtualRowPoolError::Capacity(0).into());
-        }
-        let pool = Self::new_pool(host.surface, &skin);
-        Self::attach_pool(tree, host, skin, pool)
-    }
-
     pub(super) fn attach_pool(
         tree: &mut UiTree,
         host: RowHost,
@@ -347,16 +405,16 @@ impl Rows {
             window: Vec::new(),
             last_viewport: None,
             failed_window: None,
-            model_revision: 0,
             dirty: true,
             pending_scroll: None,
+            canvas_resize: None,
             binding_layout: FxHashMap::default(),
             string_row_key: false,
             sticky: None,
         })
     }
 
-    pub(super) fn viewport(&self, tree: &UiTree, row_height: f32) -> (f64, f64, f64) {
+    pub(super) fn viewport(&self, tree: &UiTree, row_height: f32) -> RowViewport {
         self.host.measure(tree, Some(self.canvas), row_height)
     }
 
@@ -367,20 +425,19 @@ impl Rows {
         axis: &VirtualAxis,
         row_height: f32,
         index: usize,
-    ) -> Option<(f64, f64)> {
-        let (native, extent, origin) = self.viewport(tree, row_height);
-        let current = self.pending_scroll.unwrap_or(native);
+    ) -> Option<f64> {
+        let viewport = self.viewport(tree, row_height);
+        let current = self.pending_scroll.unwrap_or(viewport.offset);
         let inset = Self::sticky_at(model, axis, current)
             .filter(|(_, sticky, _)| sticky.index != index)
-            .map_or(0.0, |(_, _, inset)| inset);
-        let offset = axis.scroll_to_index_with_insets(
-            index,
-            ScrollAlign::Nearest,
-            current,
-            extent,
-            [inset, 0.0],
-        )?;
-        Some((offset, origin))
+            .map_or(0.0, |(_, _, inset)| inset.min(viewport.extent));
+        if index >= axis.item_count() {
+            return None;
+        }
+        // The native viewport can start before the canvas or extend past its end.
+        let start = axis.prefix(index) - inset;
+        let end = axis.prefix(index + 1) - viewport.extent;
+        Some(current.clamp(start.min(end), start.max(end)))
     }
 
     fn sticky_at<'a>(
@@ -402,14 +459,13 @@ impl Rows {
         })
     }
 
-    pub(super) fn scroll_to(&self, tree: &mut UiTree, offset: f64, origin: f64) -> bool {
+    pub(super) fn scroll_to(&self, tree: &mut UiTree, offset: f64, geometry: RowViewport) {
         let viewport = self.host.viewport;
         let mut requested = tree.scroll_offset(viewport);
-        requested[1] = (offset + origin).max(0.0) as f32;
+        requested[1] = geometry.clamp_native(geometry.native(offset));
         if tree.scroll_offset(viewport) != requested {
             let _ = tree.set_scroll_offset(viewport, requested);
         }
-        tree.scroll_offset(viewport) == requested
     }
 
     pub(super) fn bound_parts(&self, tree: &UiTree, key: &RowKey) -> Option<RowParts> {
@@ -479,10 +535,16 @@ impl Rows {
         rename: Option<&Rename>,
         scroll: Option<f64>,
     ) -> Result<VirtualPlan, TreeViewError> {
-        let (native, extent, _) = self.viewport(tree, row_height);
+        let viewport = self.viewport(tree, row_height);
         let pins = self.pinned_indices(tree, model, rename);
-        plan_tree_window(axis, scroll.unwrap_or(native), extent, &self.skin, &pins)
-            .map_err(Into::into)
+        plan_tree_window(
+            axis,
+            scroll.unwrap_or(viewport.offset),
+            viewport.extent,
+            &self.skin,
+            &pins,
+        )
+        .map_err(Into::into)
     }
 
     fn probe_empty(
@@ -631,24 +693,8 @@ impl Rows {
     ) -> Result<(), TreeViewError> {
         let [row_height, indentation] = geometry;
         let viewport = self.viewport(tree, row_height);
-        let (native, extent, origin) = viewport;
-        let requested = self.plan(tree, model, axis, row_height, rename, self.pending_scroll)?;
-        if self.dirty {
-            let extent = Length::Px(axis.total_size() as f32);
-            tree.node_mut(self.canvas)?
-                .edit_style(|style| style.height = extent)?;
-        }
-        let plan = if self.pending_scroll.is_some() || native > axis.scroll_limit(extent) {
-            if self.scroll_to(tree, requested.scroll_offset, origin) {
-                self.pending_scroll = None;
-                requested
-            } else {
-                self.pending_scroll = Some(requested.scroll_offset);
-                self.plan(tree, model, axis, row_height, rename, None)?
-            }
-        } else {
-            requested
-        };
+        let reachable = self.pending_scroll.map(|offset| viewport.reachable(offset));
+        let plan = self.plan(tree, model, axis, row_height, rename, reachable)?;
         let mut window: Vec<_> = plan.indices().collect();
         window.sort_unstable();
         if self.dirty || self.window != window {
@@ -698,6 +744,24 @@ impl Rows {
             }
             self.bind_window(tree, model, axis, indentation, window)?;
         }
+        let height = Length::Px(axis.total_size() as f32);
+        let layout = tree.settled_layout_revision();
+        if tree
+            .style(self.canvas)
+            .is_some_and(|style| style.height != height)
+        {
+            tree.node_mut(self.canvas)?
+                .edit_style(|style| style.height = height)?;
+            self.canvas_resize = Some(layout);
+        }
+        if let Some(offset) = self.pending_scroll {
+            self.scroll_to(tree, offset, viewport);
+            // The next layout can extend the native range after a canvas resize.
+            let requested = viewport.native(offset);
+            if self.canvas_resize != Some(layout) || requested == viewport.clamp_native(requested) {
+                self.pending_scroll = None;
+            }
+        }
         self.sticky = (!plan.visible.is_empty())
             .then(|| Self::sticky_at(model, axis, plan.scroll_offset))
             .flatten()
@@ -707,13 +771,17 @@ impl Rows {
                 depth: parent.depth,
                 offset: inset - (axis.prefix(visible.index + 1) - axis.prefix(visible.index)),
             });
-        self.last_viewport = Some(viewport);
+        self.last_viewport = Some(RowViewport {
+            offset: reachable.unwrap_or(viewport.offset),
+            ..viewport
+        });
         Ok(())
     }
 
-    fn unmount(mut self, tree: &mut UiTree, store: &mut DataStore) {
+    fn unmount(mut self, tree: &mut UiTree, store: &mut DataStore) -> VirtualRowPool<RowKey> {
         let _ = self.pool.unmount(tree, store);
         let _ = tree.remove_subtree(self.canvas);
+        self.pool
     }
 }
 
@@ -723,7 +791,7 @@ impl RowHost {
         tree: &UiTree,
         canvas: Option<NodeId>,
         row_height: f32,
-    ) -> (f64, f64, f64) {
+    ) -> RowViewport {
         let measured = tree.scroll_viewport_rect(self.viewport);
         let extent = measured
             .map(|rect| rect.height)
@@ -734,17 +802,22 @@ impl RowHost {
             })
             .unwrap_or(row_height);
         let origin = canvas
+            .filter(|&canvas| {
+                tree.local_bounds(canvas)
+                    .is_some_and(|rect| rect.width > 0.0 || rect.height > 0.0)
+            })
             .and_then(|canvas| tree.bounds(canvas))
             .or_else(|| tree.bounds(self.content))
             .zip(tree.bounds(self.viewport))
             .map_or(0.0, |(content, viewport)| {
                 f64::from(content.y - viewport.y - measured.map_or(0.0, |rect| rect.y))
             });
-        (
-            f64::from(tree.scroll_offset(self.viewport)[1]) - origin,
-            f64::from(extent),
+        RowViewport {
+            offset: f64::from(tree.scroll_offset(self.viewport)[1]) - origin,
+            extent: f64::from(extent),
             origin,
-        )
+            limit: tree.scroll_limit(self.viewport)[1],
+        }
     }
 }
 
@@ -762,7 +835,9 @@ impl BaseRuntime {
             return Err(TreeViewError::Unavailable);
         }
         let host = self.tree_view_host(tree, mount, id)?;
-        self.install_tree_view_skin(tree, store, Some(mount), id, host, skin.clone())?;
+        let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
+        let mut candidate = PendingSkin::new(tree, store, mount, host, skin.clone(), view)?;
+        self.install_tree_view_skin(tree, store, id, &mut candidate, Some(mount))?;
         self.refresh_tree_view(tree, store, id)?;
         self.tree_view_mut(id)
             .ok_or(TreeViewError::Unavailable)?
@@ -805,16 +880,19 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        mount: Option<&MountedBlueprint>,
         id: ControlId,
-        host: RowHost,
-        skin: TreeViewSkin,
+        candidate: &mut PendingSkin,
+        mount: Option<&MountedBlueprint>,
     ) -> Result<(), TreeViewError> {
-        if let Some(view) = self.tree_view_mut(id)
+        let PendingSkin {
+            host, skin, pool, ..
+        } = candidate;
+        if let Some(mount) = mount
+            && let Some(view) = self.tree_view_mut(id)
             && let Some(rows) = &mut view.rows
-            && rows.host == host
+            && rows.host == *host
             && tree.parent(rows.canvas) == Some(host.content)
-            && rows.skin.shares_pool_layout(&skin)
+            && rows.skin.shares_pool_layout(skin)
         {
             match rows
                 .pool
@@ -826,10 +904,8 @@ impl BaseRuntime {
                         .slots()
                         .map(|(_, mount)| Ok((mount.root(), RowParts::read(tree, mount)?)))
                         .collect::<Result<_, TreeViewError>>()?;
-                    if let Some(mount) = mount {
-                        rows.pool.inherit_themes(tree, store, mount, host.content)?;
-                    }
-                    rows.skin = skin;
+                    rows.pool.inherit_themes(tree, store, mount, host.content)?;
+                    rows.skin = skin.clone();
                     rows.dirty = true;
                     rows.failed_window = None;
                     view.pending_skin = None;
@@ -841,14 +917,17 @@ impl BaseRuntime {
         }
         let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
         let axis = view.axis()?;
-        let mut rows = Rows::mount(tree, host, skin)?;
+        if skin.capacity == Some(0) {
+            return Err(VirtualRowPoolError::Capacity(0).into());
+        }
+        let mut rows = Rows::attach_pool(
+            tree,
+            *host,
+            skin.clone(),
+            pool.take().ok_or(TreeViewError::Unavailable)?,
+        )?;
         rows.drag_kind = view.drag_kind.or(rows.skin.drag_kind);
-        let themed = mount.map_or(Ok(()), |mount| {
-            rows.pool.inherit_themes(tree, store, mount, host.content)
-        });
-        let initialized = if let Err(error) = themed {
-            Err(error.into())
-        } else if view.model.visible.is_empty() {
+        let initialized = if view.model.visible.is_empty() {
             rows.probe_empty(tree, store)
         } else {
             rows.sync(
@@ -861,7 +940,7 @@ impl BaseRuntime {
             )
         };
         if let Err(error) = initialized {
-            rows.unmount(tree, store);
+            *pool = Some(rows.unmount(tree, store));
             return Err(error);
         }
         self.retire_tree_view(tree, store, id);
@@ -875,13 +954,30 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        mount: Option<&MountedBlueprint>,
+        mount: &MountedBlueprint,
         id: ControlId,
         host: RowHost,
         skin: TreeViewSkin,
     ) {
+        let Some(view) = self.tree_view(id) else {
+            return;
+        };
+        let Ok(candidate) = PendingSkin::new(tree, store, mount, host, skin, view) else {
+            return;
+        };
+        self.try_pending_tree_skin(tree, store, id, Box::new(candidate), Some(mount));
+    }
+
+    fn try_pending_tree_skin(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        mut candidate: Box<PendingSkin>,
+        mount: Option<&MountedBlueprint>,
+    ) {
         if self
-            .install_tree_view_skin(tree, store, mount, id, host, skin.clone())
+            .install_tree_view_skin(tree, store, id, &mut candidate, mount)
             .is_ok()
         {
             return;
@@ -889,18 +985,18 @@ impl BaseRuntime {
         if self
             .tree_view(id)
             .and_then(|view| view.rows.as_ref())
-            .is_some_and(|rows| rows.host != host || tree.parent(rows.canvas) != Some(host.content))
+            .is_some_and(|rows| {
+                rows.host != candidate.host
+                    || tree.parent(rows.canvas) != Some(candidate.host.content)
+            })
         {
             self.retire_tree_view(tree, store, id);
         }
         if let Some(view) = self.tree_view_mut(id) {
             // Keep the last usable rows while the candidate waits for new geometry or capacity.
-            view.pending_skin = Some(PendingSkin {
-                host,
-                skin,
-                last_viewport: host.measure(tree, None, view.row_height),
-                last_row_height: view.row_height,
-            });
+            candidate.last_viewport = candidate.host.measure(tree, None, view.row_height);
+            candidate.row_revision = view.row_revision;
+            view.pending_skin = candidate.pool.is_some().then_some(candidate);
         }
     }
 
@@ -914,11 +1010,14 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return Err(TreeViewError::Unavailable);
         }
-        let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
-        if let Some(pending) = &view.pending_skin
-            && pending.should_retry(tree, view.row_height)
+        let view = self.tree_view_mut(id).ok_or(TreeViewError::Unavailable)?;
+        if view
+            .pending_skin
+            .as_ref()
+            .is_some_and(|pending| pending.should_retry(tree, view))
+            && let Some(pending) = view.pending_skin.take()
         {
-            self.try_tree_view_skin(tree, store, None, id, pending.host, pending.skin.clone());
+            self.try_pending_tree_skin(tree, store, id, pending, None);
         }
         let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
         let root = self.controls[id].root;
@@ -950,7 +1049,6 @@ impl BaseRuntime {
             if let Some(index) = reveal {
                 rows.pending_scroll = rows
                     .reveal_offset(tree, &view.model, &axis, view.row_height, index)
-                    .map(|(offset, _)| offset)
                     .or(previous_scroll);
             }
             let previous: SmallVec<[_; 32]> = rows.by_node.keys().copied().collect();
@@ -973,13 +1071,22 @@ impl BaseRuntime {
             ) {
                 rows.pending_scroll = previous_scroll;
                 rows.register_drop_targets(tree, &view.model);
-                if let TreeViewError::Pool(VirtualRowPoolError::Capacity(capacity)) = &error {
+                if let TreeViewError::Pool(
+                    VirtualRowPoolError::Capacity(_) | VirtualRowPoolError::Blueprint(_),
+                ) = &error
+                {
                     rows.failed_window = Some(FailedWindow {
                         viewport: rows.viewport(tree, view.row_height),
-                        capacity: *capacity,
-                        model_revision: rows.model_revision,
+                        row_revision: view.row_revision,
                         pinned: rows.pinned_indices(tree, &view.model, view.rename.as_ref()),
                         focus_sequence: focus.map(|request| request.sequence),
+                        // A rejected publication may become viable after data changes or another
+                        // mount releases its reserved resources.
+                        admission: matches!(
+                            &error,
+                            TreeViewError::Pool(VirtualRowPoolError::Blueprint(_))
+                        )
+                        .then(|| (store.value_revision(), tree.removal_cursor())),
                     });
                     if self.update_tree_hover(tree, id, None) {
                         self.project(tree, id);
@@ -998,7 +1105,8 @@ impl BaseRuntime {
                 self.owners.remove(&node);
             }
             rows.install_owners(tree, &view.model, &mut self.owners, root, id);
-            let (offset, extent, _) = rows.viewport(tree, view.row_height);
+            let viewport = rows.viewport(tree, view.row_height);
+            let (offset, extent) = viewport.visible(&axis, viewport.offset);
             let sticky = Rows::sticky_at(&view.model, &axis, offset);
             let mut terminal = SmallVec::<[_; 2]>::new();
             for request in view.focus_requests.iter() {
@@ -1079,7 +1187,7 @@ impl BaseRuntime {
             }) || view
                 .pending_skin
                 .as_ref()
-                .is_some_and(|pending| pending.should_retry(tree, view.row_height))
+                .is_some_and(|pending| pending.should_retry(tree, view))
                 || view.rows.as_ref().is_some_and(|rows| {
                     if rows.drags.iter().any(|drag| {
                         !drag.is_current(tree, &rows.pool)
@@ -1092,8 +1200,7 @@ impl BaseRuntime {
                     if let Some(failed) = &rows.failed_window {
                         // Keep dirty rows and queued reveals for the next viable window.
                         return failed.viewport != rows.viewport(tree, view.row_height)
-                            || rows.skin.capacity != Some(failed.capacity)
-                            || failed.model_revision != rows.model_revision
+                            || failed.row_revision != view.row_revision
                             || failed.focus_sequence != focus.map(|request| request.sequence)
                             || focus.is_some_and(|request| !request.is_current(tree, root))
                             || failed.pinned
@@ -1114,7 +1221,18 @@ impl BaseRuntime {
         let mut trees: SmallVec<[_; 4]> = self.tree_views.iter().copied().collect();
         trees.sort_unstable();
         for id in trees {
-            if self.tree_view_needs_layout(tree, id) {
+            let admission_changed = self
+                .tree_view_mut(id)
+                .and_then(|view| view.rows.as_mut())
+                .and_then(|rows| rows.failed_window.as_mut())
+                .and_then(|failed| failed.admission.as_mut())
+                .is_some_and(|(revision, removals)| {
+                    *revision != store.value_revision()
+                        || tree
+                            .drain_removals(removals)
+                            .map_or(true, |mut removed| removed.next().is_some())
+                });
+            if admission_changed || self.tree_view_needs_layout(tree, id) {
                 let _ = self.refresh_tree_view(tree, store, id);
             }
         }
@@ -1140,7 +1258,7 @@ impl BaseRuntime {
                 for node in rows.by_node.keys() {
                     self.owners.remove(node);
                 }
-                rows.unmount(tree, store);
+                let _ = rows.unmount(tree, store);
             }
         }
         self.timed.remove(&id);

@@ -418,6 +418,82 @@ fn invalid_candidates_preserve_the_previous_mount_focus_and_part_index() {
 }
 
 #[test]
+fn controlled_toggle_keeps_the_physical_pointer_seat_through_settlement() {
+    let mut ui = Harness::new(&skin(CONTROLLED), defaults());
+    let seat = SeatId(2);
+    let device = fret_core::InputDeviceId(9);
+    let root = ui.root();
+    let target = ui.node("reed");
+    let bounds = ui.tree.visual_bounds(target).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    ui.tree.set_pointer_device_seat(device, seat);
+    let _ = ui.tree.drain_actions().count();
+    for event in [
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        },
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        },
+    ] {
+        assert!(
+            ui.runtime
+                .dispatch_for_pointer(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    root,
+                    event,
+                    Default::default(),
+                    (Some(device), None),
+                )
+                .consumed
+        );
+    }
+    let edit = ui.state("relay").edit_key().expect("controlled proposal");
+    assert_eq!(edit.seat, seat);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
+    let [
+        action @ UiAction::Trigger {
+            payload: Some(UiValue::Bool(true)),
+            source_kind: ChangeSource::Mouse,
+            seat: owner,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected a single toggle proposal, got {actions:?}");
+    };
+    assert_eq!(*owner, seat);
+    assert_eq!(ui.runtime.edit_key_for_action(action), Some(edit));
+    let path = ui.state("relay").port().read_path().unwrap();
+    let accepted = WriteOutcome::Accepted {
+        canonical: UiValue::Bool(true),
+        revision: ui.store.revision(path).unwrap() + 1,
+    };
+    assert!(!ui.acknowledge(
+        EditKey {
+            seat: SeatId::PRIMARY,
+            ..edit
+        },
+        accepted.clone()
+    ));
+    assert!(ui.acknowledge(edit, accepted));
+    assert_eq!(ui.state("relay").accepted_value(), &UiValue::Bool(true));
+}
+
+#[test]
 fn null_bindings_keep_the_authored_mode_and_local_targets_commit_atomically() {
     for (ports, mode) in [
         (TWO_WAY, PortMode::TwoWay),

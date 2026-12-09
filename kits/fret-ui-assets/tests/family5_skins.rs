@@ -7,9 +7,11 @@ use fret_a11y::{
     Accessibility, ActionResult, GraftTarget,
     accesskit::{Action, ActionRequest, NodeId as AccessId, Role, Toggled, TreeId},
 };
+use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{
     EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
-    PointerButton, PointerId, SeatId, UiAction, input::PointerPhase, text::TextLayoutCache,
+    PointerButton, PointerId, PseudoState, SeatId, UiAction, input::PointerPhase,
+    text::TextLayoutCache,
 };
 use fret_data::{
     DataStore, UiValue,
@@ -18,7 +20,7 @@ use fret_data::{
         MemoryAssetProvider, load_blueprint,
     },
 };
-use fret_test::{FretTester, ddmin};
+use fret_test::{Finder, FretTester, ddmin};
 use fret_ui_assets::BuiltinAssetProvider;
 
 const OFFICIAL: &str = r##"
@@ -29,6 +31,7 @@ import "@fret-ui/app/components/accordion.fret"
 import "@fret-ui/app/components/button.fret"
 import "@fret-ui/app/components/checkbox.fret"
 import "@fret-ui/app/components/checkbox_group.fret"
+import "@fret-ui/app/components/command_palette.fret"
 import "@fret-ui/app/components/radio_group.fret"
 import "@fret-ui/app/components/switch.fret"
 import "@fret-ui/app/components/select.fret"
@@ -38,11 +41,30 @@ import "@fret-ui/app/components/toggle.fret"
 import "@fret-ui/studio/components/dock_tab_bar.fret" as dock
 import "@fret-ui/studio/components/icon_button.fret" as icon
 import "@fret-ui/studio/components/inspector_section.fret" as inspector
+import "@fret-ui/stories/app/_command_palette.fret" as gallery
 extern accordion_rows: List<AccordionItem>
 extern tab_rows: List<TabItem>
 extern choices: List<ChoiceItem>
 extern dock_rows: List<dock::DockTab>
 extern enabled: Bool
+extern palette_open: Bool = "test.palette_open"
+action palette_dismiss() = "test.palette.dismiss"
+template PaletteGalleryTest {
+    gallery::GalleryCommandPalette(show_trigger: true)
+}
+template WritablePalette {
+    param inout visible: Bool
+    CommandPalette(open <=> visible, show_close: true) {
+        on dismiss => emit palette_dismiss()
+    }
+}
+template PaletteHostTest {
+    WritablePalette(visible <=> palette_open)
+}
+template PaletteLocalTest {
+    state local_open: Bool = false
+    WritablePalette(visible <=> local_open)
+}
 template StudioTest {
     box @theme(apply: inspector_audit) {
         width: 320px
@@ -53,7 +75,7 @@ template StudioTest {
             value: "Before"
             height: 24px
         }
-        dock::DockTabBar(tabs: dock_rows, active: tab_selection) {
+        dock::DockTabBar(tabs: dock_rows, active <=> tab_selection) {
             on close(request) => emit close(request)
         }
         button &after {
@@ -591,6 +613,8 @@ fn mount(source: &str, template: &str) -> FretTester {
         ("initial_checks", vec!["a".into()].into()),
         ("enabled", false.into()),
         ("radio_selection", "a".into()),
+        ("showcase.palette_open", false.into()),
+        ("test.palette_open", false.into()),
     ] {
         let path = store.path(path);
         assert!(store.set(path, value));
@@ -990,6 +1014,186 @@ fn tabs_replay_shrinkable_close_credentials_and_focus_recovery() {
                 let minimal = ddmin(ops, |ops| tabs_replay(source, ops) == Err(failure)).unwrap();
                 panic!("{name}: {failure}; minimized operations: {minimal:?}");
             }
+        }
+    }
+}
+
+#[test]
+fn tabs_and_dock_tab_bar_replay_host_selection_receipts() {
+    for (source, template) in [
+        (OFFICIAL, "TabsTest"),
+        (INDEPENDENT, "TabsTest"),
+        (OFFICIAL, "StudioTest"),
+    ] {
+        let mut ui = mount(source, template);
+        let mut native = Replay::new(&ui);
+        let root = node(&ui, "tabs");
+        let before = node(&ui, "before");
+        let current = part(&ui, "tabs", "tab", "b");
+        let target = part(&ui, "tabs", "tab", "c");
+        let path = ui.store.find_path("tab_selection").unwrap();
+
+        for accept in [false, true] {
+            focus(&mut ui, before);
+            tab(&mut ui, false);
+            assert_eq!(ui.tree.focused(), Some(current), "{template}");
+            if accept {
+                assert!(native.deliver(&mut ui, target, Action::Click));
+            } else {
+                focus(&mut ui, target);
+                tap(&mut ui, KeyCode::Enter);
+            }
+            let actions = ui.take_output().actions;
+            assert!(
+                matches!(actions.as_slice(), [
+                    UiAction::SetPath { path: begun, phase: EditPhase::Begin, tx: begin, .. },
+                    UiAction::SetPath {
+                        source, path: written, mode: EditMode::Absolute(value), phase: EditPhase::Commit,
+                        seat: SeatId::PRIMARY, surface, tx, channel: None, ..
+                    }
+                ] if *source == root && *begun == path && *written == path && value.as_str() == Some("c")
+                    && *surface == ui.tree.surface_origin(ui.root()) && tx == begin && tx.0 != 0),
+                "{template}: {actions:?}"
+            );
+            native.update(&ui);
+            assert_eq!(native.node(current).data().is_selected(), Some(true));
+            assert_eq!(native.node(target).data().is_selected(), Some(false));
+            assert_eq!(ui.store.get(path).and_then(UiValue::as_str), Some("b"));
+
+            let outcome = if accept {
+                assert!(ui.store.set(path, "c".into()));
+                WriteOutcome::Accepted {
+                    canonical: "c".into(),
+                    revision: ui.store.revision(path).unwrap(),
+                }
+            } else {
+                WriteOutcome::Rejected(WriteRejection {
+                    code: "veto".into(),
+                    message: "Keep the current tab".into(),
+                })
+            };
+            assert!(
+                ui.acknowledge_base_write(&actions[1], outcome),
+                "{template}"
+            );
+            ui.pump(Duration::ZERO).unwrap();
+            native.update(&ui);
+            assert_eq!(native.node(current).data().is_selected(), Some(!accept));
+            assert_eq!(native.node(target).data().is_selected(), Some(accept));
+            focus(&mut ui, before);
+            tab(&mut ui, false);
+            assert_eq!(
+                ui.tree.focused(),
+                Some(if accept { target } else { current })
+            );
+            assert!(ui.take_output().actions.is_empty());
+        }
+    }
+}
+
+#[test]
+fn gallery_command_palette_waits_for_the_host_after_one_dismiss_per_close() {
+    let mut ui = mount(OFFICIAL, "PaletteGalleryTest");
+    let panel = node(&ui, "command_palette_panel");
+    let trigger = node(&ui, "button");
+    focus(&mut ui, trigger);
+    set(&mut ui, "showcase.palette_open", true);
+    ui.pump_until_settled().unwrap();
+    assert!(ui.tree.layers().contains(panel));
+
+    // The first request is vetoed by leaving the accepted value open.
+    for _ in 0..2 {
+        ui.click(&Finder::Key("command_palette_close"), true)
+            .unwrap();
+        let actions = ui.take_output().actions;
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger {
+                action, source, seat: SeatId::PRIMARY, surface, payload: None,
+                command_context: Some(_), ..
+            }] if *source == panel
+                && *surface == ui.tree.surface_origin(ui.root())
+                && ui.store.action_interner().resolve(*action) == Some("showcase.palette.dismiss")),
+            "{actions:?}"
+        );
+        ui.pump(Duration::from_millis(250)).unwrap();
+        assert!(ui.tree.layers().contains(panel));
+        assert!(!ui.tree.pseudo_state(panel).contains(PseudoState::EXITING));
+        assert!(ui.take_output().actions.is_empty());
+    }
+
+    set(&mut ui, "showcase.palette_open", false);
+    ui.pump_until_settled().unwrap();
+    assert!(!ui.tree.layers().contains(panel));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    assert!(ui.take_output().actions.is_empty());
+}
+
+#[test]
+fn command_palette_writable_close_commits_once() {
+    for (template, host) in [("PaletteHostTest", true), ("PaletteLocalTest", false)] {
+        for escape in [false, true] {
+            let mut ui = mount(OFFICIAL, template);
+            let panel = node(&ui, "command_palette_panel");
+            let trigger = node(&ui, "command_palette_trigger");
+            let close = node(&ui, "command_palette_close");
+            focus(&mut ui, trigger);
+            let path = if host {
+                ui.store.find_path("test.palette_open")
+            } else {
+                let mount = ui.mounted().unwrap();
+                mount.local_path(mount.root_instance(), "local_open")
+            }
+            .unwrap();
+            assert!(ui.store.set(path, true.into()));
+            ui.pump_until_settled().unwrap();
+            assert!(ui.tree.layers().contains(panel));
+
+            if escape {
+                ui.dispatch_raw(InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(KeyCode::Escape, Default::default()),
+                    repeat: false,
+                });
+            } else {
+                let rect = ui.tree.visual_bounds(close).unwrap();
+                let point = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
+                for phase in [
+                    PointerPhase::Down(PointerButton::Primary),
+                    PointerPhase::Up(PointerButton::Primary),
+                ] {
+                    ui.dispatch_raw(phase.at(PointerId::Mouse, point));
+                }
+            }
+            let is_commit = |action: &UiAction| {
+                matches!(action, UiAction::SetPath {
+                    path: target, mode: EditMode::Absolute(UiValue::Bool(false)),
+                    phase: EditPhase::Commit, seat: SeatId::PRIMARY, channel: None, ..
+                } if *target == path)
+            };
+            assert_eq!(
+                ui.tree
+                    .pending_actions()
+                    .iter()
+                    .filter(|a| is_commit(a))
+                    .count(),
+                1
+            );
+            let actions = ui.take_output().actions;
+            if host {
+                assert!(
+                    matches!(actions.as_slice(), [action] if is_commit(action)),
+                    "{actions:?}"
+                );
+                assert_eq!(ui.store.get(path), Some(&UiValue::Bool(true)));
+                assert!(ui.tree.layers().contains(panel));
+                assert!(ui.store.set(path, false.into()));
+            } else {
+                assert!(actions.is_empty(), "{actions:?}");
+                assert_eq!(ui.store.get(path), Some(&UiValue::Bool(false)));
+            }
+            ui.pump_until_settled().unwrap();
+            assert!(!ui.tree.layers().contains(panel));
+            assert_eq!(ui.tree.focused(), Some(trigger));
+            assert!(ui.take_output().actions.is_empty());
         }
     }
 }

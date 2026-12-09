@@ -82,6 +82,7 @@ pub(crate) enum NumberTextOutcome {
 /// State Base needs from immediately before a host dispatches an input event.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlInputSnapshot {
+    seat: SeatId,
     focus: Option<NodeId>,
     pin_paste: Option<PinPasteSnapshot>,
     composing: bool,
@@ -99,6 +100,7 @@ pub(super) struct RoutedInput<'a> {
     pub store: &'a mut DataStore,
     pub surface: NodeId,
     pub event: &'a InputEvent,
+    pub seat: SeatId,
     pub before: Option<NodeId>,
     pub target: Option<NodeId>,
     pub composing: bool,
@@ -324,7 +326,8 @@ impl BaseRuntime {
         origin: InputOrigin,
         device: InputDeviceId,
     ) -> ControlInputSnapshot {
-        let focus = tree.focused_for_seat(event.seat());
+        let seat = tree.seat_for_input(event, device);
+        let focus = tree.focused_for_seat(seat);
         let capture = match *event {
             InputEvent::PointerDown { id, .. }
             | InputEvent::PointerUp { id, .. }
@@ -334,6 +337,7 @@ impl BaseRuntime {
             _ => None,
         };
         ControlInputSnapshot {
+            seat,
             focus,
             pin_paste: self.capture_pin_paste(tree, event, focus),
             action_start: tree.pending_actions().len(),
@@ -770,7 +774,7 @@ impl BaseRuntime {
                 || self
                     .tree_view(id)
                     .is_some_and(|view| view.typeahead_active(now))
-                || self.menu_typeahead_active(tree, event.seat(), node, now);
+                || self.menu_typeahead_active(tree, snapshot.seat, node, now);
             tree.set_control_typeahead_space(node, active && !snapshot.composing);
         }
         if snapshot.composing
@@ -841,6 +845,7 @@ impl BaseRuntime {
         if response.suppressed || !self.owns(tree, store) {
             return;
         }
+        let seat = response.seat;
         if event.scroll_delta().is_some()
             && let Some(target) = tree.take_number_wheel_sample(surface)
         {
@@ -848,7 +853,7 @@ impl BaseRuntime {
             return;
         }
         if response.ime_owned {
-            self.project_focused_pin_slots(tree, event.seat(), snapshot.focus);
+            self.project_focused_pin_slots(tree, seat, snapshot.focus);
             if matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape)
                 && let Some(node) = snapshot.focus
                 && tree.marked_range_utf16(node).is_none()
@@ -863,11 +868,8 @@ impl BaseRuntime {
         }
         let gamepad_axis_for_ui = matches!(event, InputEvent::GamepadAxis { .. })
             && tree.window_has_focus(surface)
-            && tree.input_route_policy_for_seat(
-                surface,
-                event.seat(),
-                snapshot.focus.unwrap_or(surface),
-            ) != InputRoutePolicy::EngineOnly;
+            && tree.input_route_policy_for_seat(surface, seat, snapshot.focus.unwrap_or(surface))
+                != InputRoutePolicy::EngineOnly;
         let control_owned = match response.verdict {
             InputRoutingVerdict::ControlDefault | InputRoutingVerdict::ConsumedByUi => true,
             InputRoutingVerdict::PassToEngine if gamepad_axis_for_ui => true,
@@ -894,8 +896,8 @@ impl BaseRuntime {
             return;
         }
         self.hover_switch_menu(tree, store, surface, event, snapshot.pointer_device, filter);
-        let seat = event.seat();
         let ControlInputSnapshot {
+            seat: _,
             focus: before,
             pin_paste,
             composing,
@@ -991,7 +993,7 @@ impl BaseRuntime {
                 surface,
                 event,
                 response.target,
-                pointer_device,
+                (pointer_device, seat),
                 filter,
             );
         }
@@ -1000,6 +1002,7 @@ impl BaseRuntime {
             store,
             surface,
             event,
+            seat,
             before,
             target: response
                 .target
@@ -1147,6 +1150,7 @@ impl BaseRuntime {
             store,
             surface,
             event,
+            seat: snapshot.seat,
             before: snapshot.focus,
             target: None,
             composing: snapshot.composing,
@@ -1194,7 +1198,7 @@ impl BaseRuntime {
                     .map(|(id, _)| id)
                     .or_else(|| self.text_field_at(input.tree, node))
                 && let Some(draft) = self.controls[id].draft.as_ref()
-                && draft.key.seat == event.seat()
+                && draft.key.seat == snapshot.seat
                 && draft.phase == DraftPhase::Editing
             {
                 self.cancel_edit(input.tree, id, false, ChangeReason::Blur);
@@ -1231,7 +1235,7 @@ impl BaseRuntime {
         }
         self.settle_logical_focus(input.tree);
         super::carousel::Carousel::refresh_timers(self, input.tree);
-        self.project_focused_pin_slots(input.tree, event.seat(), snapshot.focus);
+        self.project_focused_pin_slots(input.tree, snapshot.seat, snapshot.focus);
         consumed
     }
 
@@ -1609,7 +1613,7 @@ impl BaseRuntime {
         surface: NodeId,
         event: &InputEvent,
         target: Option<NodeId>,
-        device: InputDeviceId,
+        (device, seat): (InputDeviceId, SeatId),
         filter: Option<&HitFilter<'_>>,
     ) -> bool {
         match *event {
@@ -1638,18 +1642,12 @@ impl BaseRuntime {
                 if !(control.part(HANDLE) == Some(target) || shared)
                     || number.pressed.is_some()
                     || self.scrubs.contains_key(&identity)
-                    || control.draft.is_some()
-                        && !self.can_replace_rejected_draft(id, SeatId::PRIMARY)
+                    || control.draft.is_some() && !self.can_replace_rejected_draft(id, seat)
                     || !control.writable()
                     || control.port.is_secret(store)
                     || !number.scrub_group.is_empty()
                         && control.writer_authority(store) == WriterAuthority::ReadOnly
-                    || !tree.can_interact_for_seat(
-                        surface,
-                        SeatId::PRIMARY,
-                        target,
-                        Interaction::Edit,
-                    )
+                    || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
                     || control
                         .part(INPUT)
                         .is_some_and(|input| tree.marked_range_utf16(input).is_some())
@@ -1658,7 +1656,8 @@ impl BaseRuntime {
                 }
                 if number.scrub_baseline(&control.accepted).is_none() {
                     let mods = tree.input_modifiers();
-                    if mods.ctrl
+                    if seat == SeatId::PRIMARY
+                        && mods.ctrl
                         && !mods.alt
                         && !mods.meta
                         && let Some(input) = control.part(INPUT)
@@ -1874,6 +1873,7 @@ impl BaseRuntime {
         let Some(leader) = draft.scrub else {
             return false;
         };
+        let seat = draft.key.seat;
         let tx = TransactionId(draft.key.tx);
         let modifiers = tree.input_modifiers();
         let mut crossed = SmallVec::<[_; 4]>::new();
@@ -1893,15 +1893,9 @@ impl BaseRuntime {
                     continue;
                 };
                 if number.pressed.is_some()
-                    || control.draft.is_some()
-                        && !self.can_replace_rejected_draft(id, SeatId::PRIMARY)
+                    || control.draft.is_some() && !self.can_replace_rejected_draft(id, seat)
                     || control.writer_authority(store) == WriterAuthority::ReadOnly
-                    || !tree.can_interact_for_seat(
-                        surface,
-                        SeatId::PRIMARY,
-                        target,
-                        Interaction::Edit,
-                    )
+                    || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
                     || control
                         .part(INPUT)
                         .is_some_and(|input| tree.marked_range_utf16(input).is_some())
@@ -2024,6 +2018,13 @@ impl BaseRuntime {
         press: drag_number::Pressed,
         join: Option<(TransactionId, drag_number::Scrub)>,
     ) -> bool {
+        let Some(seat) = tree
+            .gesture_arena()
+            .sequence(press.gesture)
+            .map(|sequence| sequence.seat)
+        else {
+            return false;
+        };
         let control = &self.controls[id];
         let Behavior::DragNumber(number) = &control.behavior else {
             return false;
@@ -2048,7 +2049,7 @@ impl BaseRuntime {
         {
             return false;
         }
-        if self.can_replace_rejected_draft(id, SeatId::PRIMARY) {
+        if self.can_replace_rejected_draft(id, seat) {
             self.cancel_edit(tree, id, false, ChangeReason::Drag);
         }
         if self
@@ -2058,7 +2059,7 @@ impl BaseRuntime {
                 EditOrigin {
                     target: press.target,
                     surface,
-                    seat: SeatId::PRIMARY,
+                    seat,
                     source: press.pointer.source(),
                 },
                 proposal.reason,
@@ -2211,7 +2212,7 @@ impl BaseRuntime {
             ControlInput {
                 target,
                 source: input.source(),
-                seat: input.event.seat(),
+                seat: input.seat,
                 event: ControlEvent::Commit(proposal.value),
             },
             proposal.reason,
@@ -2358,6 +2359,7 @@ impl BaseRuntime {
         {
             tree.cancel_gesture_candidate(press.gesture, press.candidate);
             if submit
+                && tree.pointer_device_seat(press.device) == SeatId::PRIMARY
                 && let Some(input) = self.controls[id].part(INPUT)
                 && tree.set_focus_for_seat(tree.interaction_root(input), SeatId::PRIMARY, input)
             {

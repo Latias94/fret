@@ -9,7 +9,7 @@ use fret_dockspace::{
     DockChromeState, DockInputController, DockPainter, PanePlacement, PointerClearance,
     PointerRoute, SolvedOpenPopup, SolvedSurface, TabLabelMeasurer, TabTextNodes,
     dockspace::{
-        DefaultMetrics, DockLayout, DockNode, DockPolicy, DockRoot, DockSurface, Dockspace,
+        Axis, DefaultMetrics, DockLayout, DockNode, DockPolicy, DockRoot, DockSurface, Dockspace,
         DragModifiers, FloatingId, FloatingSpec, ItemId, LayoutDirection, LogicalPoint,
         LogicalRect, RootId, SolvedFloating, SolvedOverlay, SolvedTabs, SurfaceId,
     },
@@ -244,6 +244,147 @@ fn clicking_background_contained_pane_raises_its_frame_while_delivering_the_pres
 }
 
 #[test]
+fn only_the_splitter_press_is_admitted_to_the_host_continuation_set() {
+    for scroll_first in [true, false] {
+        for cancel_second in [true, false] {
+            let split = DockNode::split(
+                Axis::Horizontal,
+                [
+                    (DockNode::tabs((1..=8).map(ItemId::new)), 0.5),
+                    (DockNode::pane(FLOAT), 0.5),
+                ],
+            )
+            .unwrap();
+            let layout = DockLayout::new([DockSurface::new(
+                SURFACE,
+                DockRoot::new(RootId::new(1), split),
+            )])
+            .unwrap();
+            let mut dock = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+            let mut chrome = DockChromeState::new();
+            let mut input = DockInputController::new();
+            let mut titles = TabTextNodes::new();
+            let mut text = TextLayoutCache::new();
+            for id in 1..=8 {
+                titles.set_title(ItemId::new(id), format!("Long Tab Title {id}"));
+            }
+            let frame = solve(&dock, &mut chrome, &mut titles, &mut text, 640.0);
+            let splitter = frame.layout().all_splitters().next().unwrap();
+            let start = center(splitter.hit_bounds);
+            let resized = LogicalPoint::new(start.x() + 60.0, start.y()).unwrap();
+            let scroll = center(
+                frame
+                    .strips()
+                    .values()
+                    .find_map(|s| s.scroll_forward)
+                    .unwrap(),
+            );
+            let down = |input: &mut DockInputController,
+                        dock: &mut Dockspace,
+                        chrome: &mut DockChromeState,
+                        point| {
+                input
+                    .pointer_down(
+                        dock,
+                        chrome,
+                        &frame,
+                        point,
+                        PointerButton::Primary,
+                        CLEAR,
+                        &DefaultMetrics,
+                    )
+                    .unwrap()
+            };
+            let move_to = |input: &mut DockInputController,
+                           dock: &mut Dockspace,
+                           chrome: &mut DockChromeState,
+                           point| {
+                input
+                    .pointer_move(
+                        dock,
+                        chrome,
+                        &frame,
+                        point,
+                        DragModifiers::default(),
+                        Duration::ZERO,
+                        &DefaultMetrics,
+                    )
+                    .unwrap()
+            };
+
+            let mut second = scroll_first.then(|| down(&mut input, &mut dock, &mut chrome, scroll));
+            let (route, owner) = down(&mut input, &mut dock, &mut chrome, start);
+            assert_eq!(route, PointerRoute::Dock);
+            assert!(owner.manipulating);
+            assert!(move_to(&mut input, &mut dock, &mut chrome, resized).repaint);
+            let (route, other) = second
+                .take()
+                .unwrap_or_else(|| down(&mut input, &mut dock, &mut chrome, scroll));
+            // The host records a continuation only for a primary down routed to Dock.
+            if route == PointerRoute::Dock {
+                move_to(&mut input, &mut dock, &mut chrome, scroll);
+                if cancel_second {
+                    input.cancel(&mut dock, &mut chrome);
+                } else {
+                    input
+                        .pointer_up(
+                            &mut dock,
+                            &mut chrome,
+                            &frame,
+                            scroll,
+                            PointerButton::Primary,
+                            &DefaultMetrics,
+                        )
+                        .unwrap();
+                }
+            }
+            assert!(dock.is_resizing(), "the competing press ended the resize");
+            assert_eq!(route, PointerRoute::Blocked);
+            assert_eq!(other.repaint, scroll_first);
+            assert!(!other.manipulating);
+            assert!(
+                input
+                    .pointer_up(
+                        &mut dock,
+                        &mut chrome,
+                        &frame,
+                        resized,
+                        PointerButton::Primary,
+                        &DefaultMetrics
+                    )
+                    .unwrap()
+                    .repaint
+            );
+            assert!(!input.has_active_gesture(&dock));
+            assert!(
+                !input
+                    .pointer_up(
+                        &mut dock,
+                        &mut chrome,
+                        &frame,
+                        resized,
+                        PointerButton::Primary,
+                        &DefaultMetrics
+                    )
+                    .unwrap()
+                    .repaint
+            );
+            let settled = solve(&dock, &mut chrome, &mut titles, &mut text, 640.0);
+            assert!(
+                settled
+                    .layout()
+                    .all_splitters()
+                    .next()
+                    .unwrap()
+                    .draw_bounds
+                    .x()
+                    > splitter.draw_bounds.x()
+            );
+        }
+    }
+}
+
+#[test]
 fn tab_drag_shows_overlay_and_cancel_restores_layout() {
     let mut dock = make_dock([]);
     let mut chrome = DockChromeState::new();
@@ -274,6 +415,20 @@ fn tab_drag_shows_overlay_and_cancel_restores_layout() {
         )
         .unwrap();
     assert_eq!(route, PointerRoute::Dock);
+
+    let (route, outcome) = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &initial,
+            start,
+            PointerButton::Primary,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(route, PointerRoute::Blocked);
+    assert!(!outcome.manipulating);
 
     let moved = LogicalPoint::new(320.0, 180.0).unwrap();
     let move_out = input

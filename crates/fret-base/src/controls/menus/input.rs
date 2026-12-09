@@ -205,7 +205,7 @@ impl BaseRuntime {
         if matches!(input.event, InputEvent::WindowFocus(false)) {
             self.cancel_blurred_menu_intents(input.tree, input.surface);
         }
-        let seat = input.event.seat();
+        let seat = input.seat;
         let source = input.source();
         if let Some(handled) = self.route_radial(input) {
             return handled;
@@ -474,7 +474,7 @@ impl BaseRuntime {
             let Behavior::Menus(menu) = &mut self.controls[popup].behavior else {
                 return false;
             };
-            let seat = input.event.seat();
+            let seat = input.seat;
             let index = menu
                 .typeahead
                 .iter()

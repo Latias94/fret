@@ -1,8 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use fret_core::{
-    ActiveInputDevice, CommitPolicy, InputEvent, InputResponse, NodeId, NodeKind, PointerButton,
-    PointerId, PseudoState, SeatId, UiTree, UiValue, WriteBinding,
+    ActiveInputDevice, CommitPolicy, InputDeviceId, InputEvent, InputResponse, NodeId, NodeKind,
+    PointerButton, PointerDispatchOptions, PointerId, PseudoState, SeatId, UiTree, UiValue,
+    WriteBinding,
     input::{DragKindId, DragPayload, KeyCode, KeyStroke, Modifiers, NavDirection, PointerPhase},
     layout::{LayoutPass, OverflowAnchor, Size, ViewportMetrics},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
@@ -143,9 +144,24 @@ impl Fixture {
     }
 
     fn resize_input(&mut self, event: InputEvent, start: bool) -> InputResponse {
-        let mut response =
-            self.tree
-                .dispatch(self.mounted.root(), event.clone(), Default::default());
+        self.resize_input_on(InputDeviceId::DEFAULT, event, start)
+    }
+
+    fn resize_input_on(
+        &mut self,
+        device: InputDeviceId,
+        event: InputEvent,
+        start: bool,
+    ) -> InputResponse {
+        let mut response = self.tree.dispatch_with_pointer_options(
+            self.mounted.root(),
+            event.clone(),
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(device),
+                ..Default::default()
+            },
+        );
         let table = self.tables.get_mut(self.id).unwrap();
         let divider = start.then_some((self.divider, "name"));
         table.handle_resize_input(&mut self.tree, divider, &event, &mut response);
@@ -159,6 +175,81 @@ impl Fixture {
             self.id,
         )
     }
+}
+
+#[test]
+fn table_resize_tracks_the_device_even_with_another_mouse_press() {
+    let mut ui = Fixture::new();
+    ui.tables
+        .get_mut(ui.id)
+        .unwrap()
+        .table
+        .set_columns(vec![ColumnDef::new("name", 40.0)])
+        .unwrap();
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([240.0, 120.0])));
+    let bounds = ui.tree.bounds(ui.divider).unwrap();
+    let [x, y] = [bounds.x + 2.0, bounds.y + 2.0];
+    let owner = InputDeviceId(11);
+    let other = InputDeviceId::DEFAULT;
+    let id = PointerId::Mouse;
+    let down = PointerPhase::Down(PointerButton::Primary).at(id, [x, y]);
+    let width = |ui: &Fixture| {
+        ui.tables
+            .get(ui.id)
+            .unwrap()
+            .table
+            .column("name")
+            .unwrap()
+            .size
+    };
+
+    assert!(ui.resize_input_on(owner, down.clone(), true).consumed);
+    assert_eq!(
+        ui.tree
+            .pointer_capture_for_device(owner, id)
+            .map(|capture| capture.target),
+        Some(ui.divider)
+    );
+    ui.resize_input_on(other, down.clone(), true);
+    ui.resize_input_on(
+        owner,
+        PointerPhase::Move([20.0, 0.0]).at(id, [x + 20.0, y]),
+        false,
+    );
+    assert_eq!(width(&ui), 60.0);
+    for event in [
+        PointerPhase::Move([60.0, 0.0]).at(id, [x + 60.0, y]),
+        PointerPhase::Up(PointerButton::Primary).at(id, [x + 60.0, y]),
+        InputEvent::PointerCancel { id },
+    ] {
+        ui.resize_input_on(other, event, false);
+        assert_eq!(width(&ui), 60.0);
+        assert!(ui.tree.pointer_capture_for_device(owner, id).is_some());
+    }
+    assert!(
+        ui.resize_input_on(
+            owner,
+            PointerPhase::Up(PointerButton::Primary).at(id, [x + 25.0, y]),
+            false
+        )
+        .consumed
+    );
+    assert_eq!(width(&ui), 65.0);
+    assert!(ui.tree.pointer_capture_for_device(owner, id).is_none());
+
+    assert!(ui.resize_input_on(owner, down, true).consumed);
+    ui.resize_input_on(
+        owner,
+        PointerPhase::Move([30.0, 0.0]).at(id, [x + 30.0, y]),
+        false,
+    );
+    assert_eq!(width(&ui), 95.0);
+    assert!(
+        ui.resize_input_on(owner, InputEvent::PointerCancel { id }, false)
+            .consumed
+    );
+    assert_eq!(width(&ui), 65.0);
 }
 
 #[test]

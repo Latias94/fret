@@ -1,5 +1,6 @@
 //! World marker projection, edge indicators, and screen-space clustering.
 
+use fret_core::input::ray_depth_occluded;
 use fret_render::Rect;
 use smallvec::SmallVec;
 
@@ -20,11 +21,7 @@ pub struct MarkerRayDepth {
 
 impl MarkerRayDepth {
     fn occluded(self) -> bool {
-        self.marker_t.is_finite()
-            && self.marker_t >= 0.0
-            && self.scene_t.is_some_and(|scene_t| {
-                scene_t.is_finite() && scene_t >= 0.0 && scene_t <= self.marker_t
-            })
+        ray_depth_occluded(self.marker_t, self.scene_t)
     }
 }
 

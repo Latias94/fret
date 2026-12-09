@@ -625,34 +625,52 @@ impl Tabs {
 
     fn restore_focus(&self, tree: &mut UiTree, root: NodeId) {
         for request in tree.take_logical_focus_restores(|owner| owner == root) {
-            if !request.is_current(tree) {
-                continue;
-            }
-            let topology = TabTopology::new(tree, &self.tabs, false);
-            let key = RowKey::from_focus_key(&request.key);
-            let target = key
-                .as_ref()
-                .and_then(|key| topology.selectable(key))
-                .map(|tab| {
-                    tab.close
-                        .filter(|&close| {
-                            request.previous_parent.as_deref() == Some(CLOSE.0)
-                                && tab.closable
-                                && tree.is_available(close)
-                        })
-                        .unwrap_or(tab.header)
-                })
-                .or_else(|| {
-                    key.as_ref()
-                        .and_then(|key| self.adjacent(key, &topology))
-                        .map(|tab| tab.header)
-                })
-                .or_else(|| self.selected_tab().map(|tab| tab.header));
-            if let Some(target) = target {
-                let _ = tree.set_focus_for_seat(request.surface, request.seat, target);
-            } else {
-                tree.clear_focus_for_seat(request.seat);
-            }
+            self.restore_focus_request(tree, request);
+        }
+    }
+
+    pub(crate) fn restore_focus_request(
+        &self,
+        tree: &mut UiTree,
+        request: fret_core::behaviors::LogicalFocusRestore,
+    ) {
+        if !request.is_current(tree) {
+            return;
+        }
+        let topology = TabTopology::new(tree, &self.tabs, self.group_disabled);
+        let key = RowKey::from_focus_key(&request.key);
+        let target = key
+            .as_ref()
+            .and_then(|key| topology.selectable(key))
+            .map(|tab| {
+                tab.close
+                    .filter(|&close| {
+                        request.previous_parent.as_deref() == Some(CLOSE.0)
+                            && tab.closable
+                            && tree.is_available(close)
+                    })
+                    .unwrap_or(tab.header)
+            })
+            .or_else(|| {
+                key.as_ref()
+                    .and_then(|key| self.adjacent(key, &topology))
+                    .map(|tab| tab.header)
+            })
+            .or_else(|| {
+                // The overlay can outlive later tab reconciliations. Use the captured
+                // position when the removed key has aged out of the previous order.
+                let index = request.previous_index.min(self.tabs.len());
+                self.tabs[index..]
+                    .iter()
+                    .chain(self.tabs[..index].iter().rev())
+                    .find(|tab| topology.can_select(tab))
+                    .map(|tab| tab.header)
+            })
+            .or_else(|| self.selected_tab().map(|tab| tab.header));
+        if let Some(target) = target {
+            let _ = tree.set_focus_for_seat(request.surface, request.seat, target);
+        } else {
+            tree.clear_focus_for_seat(request.seat);
         }
     }
 

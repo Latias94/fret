@@ -57,7 +57,7 @@ pub use trace::{
 };
 pub use world::{
     OverlayHostScope, PointerVerdict, Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace,
-    WorldUiHit, WorldUiPanel, WorldUiQuad,
+    WorldUiHit, WorldUiPanel, WorldUiQuad, ray_depth_occluded,
 };
 
 use std::{iter::successors, path::PathBuf, sync::Arc};
@@ -234,6 +234,10 @@ records! {
     pub struct InputResponse {
         /// The routing outcome for this event, including cleanup that did not execute a UI action.
         pub verdict: InputRoutingVerdict,
+        /// The seat resolved by the input router, including the physical pointer's owner.
+        pub seat: SeatId,
+        /// The physical device of a pointer event. Unstamped pointers use the default device.
+        pub pointer_device: InputDeviceId,
         pub consumed: bool,
         /// A focused editor received the key and can accept its native text as a follow-up event.
         pub accepts_text: bool,
@@ -1562,8 +1566,9 @@ impl UiTree {
         pub(crate) fn interactive_viewport(&self, id: NodeId) -> bool =
             matches!(self.kind(id), Some(NodeKind::Viewport { interactive: true, .. }));
         fn blur_pointer_focus(&mut self, root: NodeId) -> () = {
-            if self.focused().is_some_and(|id| self.can_interact_in(root, id, Interaction::Pointer)) {
-                self.focus_in(root, SeatId::PRIMARY, None, FocusCause::Pointer);
+            let seat = self.event_seat();
+            if self.focused_for_seat(seat).is_some_and(|id| self.can_interact_for_seat(root, seat, id, Interaction::Pointer)) {
+                self.focus_in(root, seat, None, FocusCause::Pointer);
             }
         };
         fn activation_owner(&self, path: &[NodeId]) -> Option<NodeId> = path.iter().copied()
@@ -1664,12 +1669,11 @@ impl UiTree {
             || self.suppress_emulated_input(&sample.event, sample.origin)
         {
             self.start_number_wheel_dispatch();
-            let seat = if sample.event.pointer_id().is_some() {
-                self.pointer_device_seat(pointer.device.unwrap_or_default())
-            } else {
-                sample.event.seat()
-            };
-            return self.finish_input_dispatch(root, seat, suppressed_input());
+            let device = pointer.device.unwrap_or_default();
+            let seat = self.seat_for_input(&sample.event, device);
+            let mut response = suppressed_input();
+            response.pointer_device = device;
+            return self.finish_input_dispatch(root, seat, response);
         }
         self.dispatch_classified_input_with(
             root,
@@ -1679,6 +1683,16 @@ impl UiTree {
             pointer,
             key,
         )
+    }
+
+    /// Resolves an event's seat with the same physical-device mapping as dispatch.
+    /// Callers capturing pre-dispatch state should supply the device they will dispatch with.
+    pub fn seat_for_input(&self, event: &InputEvent, device: InputDeviceId) -> SeatId {
+        if event.pointer_id().is_some() {
+            self.pointer_device_seat(device)
+        } else {
+            event.seat()
+        }
     }
 
     pub(crate) fn end_input_frame(&mut self) {
@@ -1725,15 +1739,12 @@ impl UiTree {
         }
         self.reap_mount_interaction_scopes();
         self.reap_portals();
-        let seat = if event.pointer_id().is_some() {
-            self.pointer_device_seat(pointer.device.unwrap_or_default())
-        } else {
-            event.seat()
-        };
+        let device = pointer.device.unwrap_or_default();
+        let seat = self.seat_for_input(&event, device);
         if event.pointer_id().is_none() {
             self.note_seat_surface(root, seat);
         }
-        let previous_device = self.set_legacy_wheel_device(pointer.device.unwrap_or_default());
+        let previous_device = self.set_legacy_wheel_device(device);
         let filters = InputFilters {
             drop: options.drop_allowed,
             hit: options.hit_filter,
@@ -1741,7 +1752,7 @@ impl UiTree {
             pointer,
             press,
         };
-        let response = self.with_input_origin(root, seat, |tree| {
+        let mut response = self.with_input_origin(root, seat, |tree| {
             if tree.is_routing_trace_enabled(root)
                 && let Some(kind) = RoutingEvent::of(&event)
             {
@@ -1752,6 +1763,7 @@ impl UiTree {
             tree.route_input::<false>(root, event, filters)
         });
         self.set_legacy_wheel_device(previous_device);
+        response.pointer_device = device;
         self.finish_input_dispatch(root, seat, response)
     }
 
@@ -1762,6 +1774,7 @@ impl UiTree {
         mut response: InputResponse,
     ) -> InputResponse {
         self.finish_number_wheel_dispatch();
+        response.seat = seat;
         if response.verdict == InputRoutingVerdict::PassToEngine && response.consumed {
             response.verdict = InputRoutingVerdict::ConsumedByUi;
         }
@@ -1783,8 +1796,9 @@ impl UiTree {
         let hit_filter = filters.hit;
         let device = filters.pointer.device.unwrap_or_default();
         self.track_observation(|stats| stats.input_events += 1);
-        let seat = event.seat();
+        let seat = self.event_seat();
         let primary = seat == SeatId::PRIMARY;
+        let physical_pointer = event.pointer_id().is_some();
         if primary {
             self.input.root = self.kind(root).is_some().then_some(root);
         }
@@ -1816,7 +1830,7 @@ impl UiTree {
                     | InputEvent::KeyDown { .. }
                     | InputEvent::Cancel { .. }
             );
-        if pressed_pointer.is_some() {
+        if pressed_pointer.is_some() && primary {
             self.finish_ime_key_sequence(root);
         }
         let mut response = if let Some(pointer) = pointer {
@@ -1927,7 +1941,7 @@ impl UiTree {
         } else if !window_blurred && (has_pointer || self.has_tooltip_work()) {
             let _ = self.tick_tooltips(root, 0.0);
         }
-        if primary {
+        if primary || physical_pointer {
             response.pointer_lock = self.take_pointer_lock_request();
         }
         response

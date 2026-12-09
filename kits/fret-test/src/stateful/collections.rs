@@ -14,7 +14,10 @@ use fret_data::{
     patch::{MountedBlueprint, SlotToken, VirtualRowPool},
 };
 
-use super::{FretTester, Observations, key, node};
+use super::{
+    FretTester, Observations, key, node,
+    runner::{FrameAudit, STORM_STEP},
+};
 use crate::{assert_mount_invariants, assert_virtual_pool_bounds};
 
 const LIST_HEIGHT: f64 = 55.0;
@@ -155,6 +158,7 @@ template ListRow {
         ui: &mut FretTester,
         mode: u8,
         observed: &mut Observations,
+        frames: &mut FrameAudit<'_>,
     ) {
         if self.model.is_empty() {
             let restored: Vec<Row> = (0..12)
@@ -220,8 +224,7 @@ template ListRow {
                 0,
                 "empty filtered list kept bound slots"
             );
-            ui.pump(std::time::Duration::from_millis(8)).unwrap();
-            ui.assert_surface_invariants();
+            frames.present(ui, STORM_STEP, "virtual filter empty");
 
             let subset: Vec<Row> = saved_model
                 .iter()
@@ -238,8 +241,7 @@ template ListRow {
             self.offset = 0.0;
             self.pin = saved_pin.filter(|id| self.model.iter().any(|row| row.id == *id));
             self.sync(ui, &b_frame);
-            ui.pump(std::time::Duration::from_millis(8)).unwrap();
-            ui.assert_surface_invariants();
+            frames.present(ui, STORM_STEP, "virtual filter subset");
 
             let full_sizes: Vec<f64> = saved_model.iter().map(|row| row.size).collect();
             let mut a_frame = self.axis.begin_frame(0.0, LIST_HEIGHT, ScrollAnchor::Start);

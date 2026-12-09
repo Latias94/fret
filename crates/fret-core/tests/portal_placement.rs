@@ -1,16 +1,17 @@
 use std::sync::Arc;
 
 use fret_core::behaviors::{
-    DismissReason, FocusScope, Layer, LayerKind, Placement, PlacementAdjustments, PortalClip,
-    PortalModal,
+    Animation, DismissReason, FocusScope, Layer, LayerKind, Placement, PlacementAdjustments,
+    PortalClip, PortalModal,
 };
 use fret_core::input::PointerPhase;
 use fret_core::layout::{FlexDirection, LayoutPass, Length, RootSizing, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    ActionId, ChangeSource, CommandDescriptor, FocusMode, NodeId, NodeKind, NodeStyle,
-    PointerButton, PointerId, SeatId, Transform2d, TreeError, UiTree, UiValue,
+    ActionId, ChangeSource, CommandDescriptor, EventKind, FocusMode, NodeId, NodeKind, NodeStyle,
+    PointerButton, PointerId, ScopeExtent, ScopeKind, SeatId, Transform2d, TreeError, UiTree,
+    UiValue,
 };
 use fret_render::{ClipShape, Color, DrawCmd, DrawList, Homography2d, Rect};
 
@@ -103,6 +104,166 @@ fn domain_anchor_uses_panel_geometry_and_revokes_command_receipts() {
     assert_ne!(tree.hit_test(surface, point), Some(portal));
     layout(&mut tree, surface, &mut text);
     assert_eq!(tree.layer_surface(portal), None);
+}
+
+#[test]
+fn cancelling_portal_exit_restores_local_modal_without_reusing_completion() {
+    let mut tree = UiTree::new();
+    let surface = rect(&mut tree, [240.0, 200.0]);
+    let panel = rect(&mut tree, [70.0, 60.0]);
+    let opener = rect(&mut tree, [70.0, 60.0]);
+    let outside = rect(&mut tree, [100.0, 60.0]);
+    let modal = rect(&mut tree, [20.0, 10.0]);
+    tree.node_mut(surface)
+        .unwrap()
+        .edit_style(|style| style.flex_direction = FlexDirection::Row)
+        .unwrap();
+    for node in [panel, outside, modal] {
+        tree.append_child(surface, node).unwrap();
+    }
+    tree.append_child(panel, opener).unwrap();
+    for node in [opener, outside, modal] {
+        tree.node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.focus_mode = FocusMode::All)
+            .unwrap();
+    }
+    let mut text = TextLayoutCache::new();
+    layout(&mut tree, surface, &mut text);
+    let seat = SeatId(7);
+    assert!(tree.set_focus_in(surface, outside));
+    assert!(tree.set_focus_for_seat(surface, seat, opener));
+    let host = tree
+        .capture_portal_host(surface, panel, PortalClip::Panel, PortalModal::Local)
+        .unwrap();
+    let registration = tree
+        .register_domain_hit(
+            host,
+            opener,
+            42_i64.into(),
+            3,
+            Rect::new(65.0, 0.0, 3.0, 4.0),
+        )
+        .unwrap();
+    let hit = registration.hit();
+    let layer = Layer::new(modal, LayerKind::Modal).with(|layer| {
+        layer.initial_focus = Some(modal);
+        layer.placement = Some(Placement {
+            adjustments: PlacementAdjustments::empty(),
+            ..Default::default()
+        });
+    });
+    tree.open_portal(host, layer, None, Some(&hit), seat)
+        .unwrap();
+    layout(&mut tree, surface, &mut text);
+    let inside = [67.0, 7.0];
+    let overhang = [77.0, 7.0];
+    assert_eq!(tree.hit_test(surface, inside), Some(modal));
+    assert_eq!(tree.hit_test(surface, overhang), Some(outside));
+    let placement = tree.layer_placement(modal).unwrap();
+    let generation = tree.layer_open_generation(modal).unwrap();
+    let old_context = Arc::clone(tree.layer_command_context(modal, seat).unwrap());
+    assert!(old_context.is_valid_in(&tree));
+
+    let handler = Arc::new(());
+    tree.set_authored_event_handlers(
+        modal,
+        &[(EventKind::AnimationEnd, 1)],
+        Arc::downgrade(&handler),
+    );
+    tree.set_exit_animation(modal, Some(Arc::new(Animation::default())));
+    // Keep the closing generation around after its timeline queues a completion.
+    tree.set_exit_transition(modal, true);
+    assert!(tree.retire_layer(modal));
+    let exit = tree.transition_epoch(modal).unwrap();
+    let _ = tree.tick_animations(1.1);
+    assert!(tree.has_transition_completion(modal, exit));
+    assert_eq!(tree.pointer_modal_shield_at(surface, inside), None);
+    assert_eq!(tree.focused_for_seat(seat), Some(opener));
+
+    tree.cancel_exit(modal);
+    assert_eq!(tree.portal_host(modal), Some(host));
+    layout(&mut tree, surface, &mut text);
+    let scope = tree.scope_tree().presentation_scope(modal).unwrap();
+    assert_eq!(scope.kind, ScopeKind::Portal);
+    assert_eq!(scope.scope_extent, ScopeExtent::LocalPanel);
+    assert_eq!(scope.opening_seat, Some(seat));
+    assert_eq!(tree.layer_logical_opener(modal), tree.occupant_id(opener));
+    assert_eq!(tree.layer_placement(modal).unwrap(), placement);
+    assert_eq!(tree.hit_test(surface, inside), Some(modal));
+    assert_eq!(tree.hit_test(surface, overhang), Some(outside));
+    assert_eq!(
+        tree.pointer_modal_shield_at(surface, inside).unwrap().root,
+        modal
+    );
+    assert_eq!(tree.pointer_modal_shield_at(surface, overhang), None);
+    assert_eq!(tree.focused_for_seat(seat), Some(modal));
+    assert_eq!(tree.focused(), Some(outside));
+    let context = tree.layer_command_context(modal, seat).unwrap();
+    assert_eq!(context.target(), opener);
+    assert_eq!(context.domain_hit(), Some(&hit));
+    assert!(context.is_valid_in(&tree));
+    assert!(!old_context.is_valid_in(&tree));
+    let reopened = tree.layer_open_generation(modal).unwrap();
+    assert_ne!(reopened, generation);
+    assert_eq!(tree.transition_epoch(modal), None);
+    assert!(!tree.has_transition_completion(modal, exit));
+    let _ = tree.tick_animations(1.1);
+    assert_eq!(tree.layer_open_generation(modal), Some(reopened));
+    assert!(tree.take_authored_events().is_empty());
+}
+
+#[test]
+fn cancelling_portal_exit_rejects_a_revoked_domain_hit_or_opener() {
+    for domain_hit in [false, true] {
+        let mut tree = UiTree::new();
+        let surface = rect(&mut tree, [240.0, 200.0]);
+        let panel = rect(&mut tree, [70.0, 60.0]);
+        let opener = rect(&mut tree, [20.0, 10.0]);
+        let modal = rect(&mut tree, [20.0, 10.0]);
+        tree.append_child(surface, panel).unwrap();
+        tree.append_child(panel, opener).unwrap();
+        tree.append_child(surface, modal).unwrap();
+        let mut text = TextLayoutCache::new();
+        layout(&mut tree, surface, &mut text);
+        let host = tree
+            .capture_portal_host(surface, panel, PortalClip::Panel, PortalModal::Local)
+            .unwrap();
+        let registration = domain_hit.then(|| {
+            tree.register_domain_hit(
+                host,
+                opener,
+                42_i64.into(),
+                3,
+                Rect::new(5.0, 0.0, 3.0, 4.0),
+            )
+            .unwrap()
+        });
+        tree.open_portal(
+            host,
+            Layer::new(modal, LayerKind::Modal),
+            (!domain_hit).then_some(opener),
+            registration
+                .as_ref()
+                .map(|registration| registration.hit())
+                .as_ref(),
+            SeatId(7),
+        )
+        .unwrap();
+        tree.set_exit_animation(modal, Some(Arc::new(Animation::default())));
+        assert!(tree.retire_layer(modal));
+        let isolated_owner = Arc::new(());
+        if domain_hit {
+            drop(registration);
+        } else {
+            tree.set_command_scope_owner(opener, Arc::downgrade(&isolated_owner));
+        }
+        assert_eq!(tree.layer_surface(modal), Some(surface));
+
+        tree.cancel_exit(modal);
+        assert_eq!(tree.layer_surface(modal), None, "domain_hit={domain_hit}");
+        assert_eq!(tree.transition_epoch(modal), None);
+    }
 }
 
 #[test]

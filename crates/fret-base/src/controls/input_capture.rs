@@ -510,7 +510,7 @@ impl InputCapture {
         if !arm_trigger {
             return false;
         }
-        let seat = input.event.seat();
+        let seat = input.seat;
         let surface = input.surface;
         Self::arm(runtime, input.tree, id, surface, seat)
     }

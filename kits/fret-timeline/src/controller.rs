@@ -113,6 +113,7 @@ type TrackBaselines = Vec<(usize, TrackState)>;
 enum EditKind {
     Keys {
         keys: Vec<DragKey>,
+        time_axis: TimeAxisTransform,
         transform: DragTransform,
     },
     Tangent {
@@ -145,7 +146,7 @@ enum DragTransform {
     Translate {
         anchor: [f64; 2],
         grab: f64,
-        value_grab: Option<(Rect, f64)>,
+        value_grab: Option<(Rect, ValueAxisTransform, f64)>,
     },
     Scale {
         anchor: f64,
@@ -546,14 +547,14 @@ impl TimelineController {
         if !value.is_finite() {
             return Err(TimelineError::InvalidPosition);
         }
-        self.begin_translation(anchor, pointer[0], Some((pane, value)))
+        self.begin_translation(anchor, pointer[0], Some((pane, self.value_axis, value)))
     }
 
     fn begin_translation(
         &mut self,
         id: TimelineSelectId,
         screen_x: f64,
-        value_grab: Option<(Rect, f64)>,
+        value_grab: Option<(Rect, ValueAxisTransform, f64)>,
     ) -> Result<TransactionId, TimelineError> {
         self.ensure_idle()?;
         let target = self.drag_key(id).ok_or(TimelineError::Uneditable)?;
@@ -609,16 +610,26 @@ impl TimelineController {
         self.motion.clear();
         self.motion.reserve(keys.len());
         self.begin(Gesture::Edit {
-            kind: EditKind::Keys { keys, transform },
+            kind: EditKind::Keys {
+                keys,
+                time_axis: self.time_axis,
+                transform,
+            },
             tracks,
         })
     }
 
-    /// Updates a drag or scale from Begin. An out-of-domain or colliding time retains the last
-    /// valid draft for every selected key. Translation snaps one anchor and preserves spacing.
+    /// Updates a drag or scale using the axes captured at Begin. An out-of-domain or colliding
+    /// time retains the last valid draft for every selected key. Translation snaps one anchor
+    /// and preserves spacing.
     pub fn drag_keys(&mut self, id: TransactionId, pointer: [f64; 2]) -> bool {
         let Some(Gesture::Edit {
-            kind: EditKind::Keys { keys, transform },
+            kind:
+                EditKind::Keys {
+                    keys,
+                    time_axis,
+                    transform,
+                },
             ..
         }) = self.session.baseline()
         else {
@@ -627,7 +638,7 @@ impl TimelineController {
         if self.session.active_tx() != Some(id) {
             return false;
         }
-        let time = self.time_axis.screen_to_time(pointer[0]);
+        let time = time_axis.screen_to_time(pointer[0]);
         let snap = |anchor, grab| {
             if time == grab {
                 anchor
@@ -644,8 +655,8 @@ impl TimelineController {
                 0.0,
                 1.0,
                 snap(anchor, grab) - anchor,
-                value_grab.map_or(0.0, |(pane, start)| {
-                    let current = self.value_axis.screen_to_value(pane, pointer[1]);
+                value_grab.map_or(0.0, |(pane, axis, start)| {
+                    let current = axis.screen_to_value(pane, pointer[1]);
                     if current == start {
                         0.0
                     } else {

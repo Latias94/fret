@@ -128,7 +128,7 @@ impl BaseRuntime {
             if let Some((id, _)) = input.before.and_then(|node| self.target(input.tree, node))
                 && self.controls[id].spec.kind == ControlKind::RadialMenu
             {
-                let seat = input.event.seat();
+                let seat = input.seat;
                 if input.key() == Some(KeyCode::Escape) {
                     self.clear_radial_aim(input.tree, id, input.surface, seat);
                     return Some(true);
@@ -248,7 +248,7 @@ impl BaseRuntime {
         };
         let root = control.root;
         let surface = input.surface;
-        let seat = input.event.seat();
+        let seat = input.seat;
         let release = matches!(
             input.event,
             InputEvent::PointerUp {

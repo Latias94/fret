@@ -15,8 +15,8 @@ use std::{
 
 use fret_base::{NodePool, NodeSlotToken, PoolChange, ScrollAlign, Typeahead, VirtualFocus};
 use fret_core::{
-    InputEvent, InputResponse, Modifiers, NodeId, NodeKind, NodeStyle, OccupantId, PointerButton,
-    PointerFilter, PointerId, PseudoState, SeatId, TreeError, UiTree,
+    InputDeviceId, InputEvent, InputResponse, Modifiers, NodeId, NodeKind, NodeStyle, OccupantId,
+    PointerButton, PointerFilter, PointerId, PseudoState, SeatId, TreeError, UiTree,
     behaviors::{
         CollectionTopology, Interaction, ItemEligibility, NavDelegate, selection::LinearNavDelegate,
     },
@@ -223,6 +223,7 @@ impl TableInteraction<'_> {
 
 #[derive(Debug)]
 struct Resize {
+    device: InputDeviceId,
     pointer: PointerId,
     divider: NodeId,
     column: ColumnKey,
@@ -238,6 +239,7 @@ struct Resize {
 
 #[derive(Debug)]
 struct ResizeClick {
+    device: InputDeviceId,
     pointer: PointerId,
     occupant: OccupantId,
     column: ColumnKey,
@@ -311,7 +313,15 @@ impl Resize {
     }
 
     fn captured(&self, tree: &UiTree) -> bool {
-        self.occupant.is_live_in(tree) && tree.pointer_capture(self.pointer) == Some(self.capture())
+        self.occupant.is_live_in(tree)
+            && tree.pointer_capture_for_device(self.device, self.pointer) == Some(self.capture())
+    }
+
+    fn release(&self, tree: &mut UiTree) {
+        if self.captured(tree) {
+            let _ =
+                tree.release_pointer_capture_for_device(self.device, self.pointer, self.divider);
+        }
     }
 
     fn update(&mut self, tree: &UiTree, table: &mut Table, root: NodeId, point: [f32; 2]) {
@@ -1994,7 +2004,9 @@ impl MountedTable {
         event: &InputEvent,
         response: &mut InputResponse,
     ) -> bool {
+        let device = response.pointer_device;
         if let Some(mut resize) = self.resize.take() {
+            let owns_pointer = resize.device == device && !response.suppressed;
             let live_column = self
                 .table
                 .column(&resize.column)
@@ -2006,8 +2018,8 @@ impl MountedTable {
                 self.resize = Some(resize);
                 self.cancel_resize(tree);
             } else if resize.captured(tree) {
-                let movement =
-                    matches!(*event, InputEvent::PointerMove { id, .. } if id == resize.pointer);
+                let movement = owns_pointer
+                    && matches!(*event, InputEvent::PointerMove { id, .. } if id == resize.pointer);
                 if movement && let InputEvent::PointerMove { point, .. } = *event {
                     resize.update(tree, &mut self.table, self.root, point);
                     response.consumed = true;
@@ -2016,8 +2028,10 @@ impl MountedTable {
                 return movement;
             } else {
                 let pointer = resize.pointer;
-                let commit = matches!(*event, InputEvent::PointerUp { id, button: PointerButton::Primary, .. }
-                    if id == pointer && response.target == Some(resize.divider) && tree.pointer_capture(id).is_none() && !response.suppressed);
+                let commit = owns_pointer
+                    && matches!(*event, InputEvent::PointerUp { id, button: PointerButton::Primary, .. }
+                    if id == pointer && response.target == Some(resize.divider)
+                        && tree.pointer_capture_for_device(device, id).is_none());
                 if commit && let InputEvent::PointerUp { point, .. } = *event {
                     resize.update(tree, &mut self.table, self.root, point);
                     if !resize.dragged {
@@ -2025,6 +2039,7 @@ impl MountedTable {
                             self.queue_auto_fit(tree, &resize.column, resize.divider);
                         } else {
                             self.last_resize_click = Some(ResizeClick {
+                                device,
                                 pointer,
                                 occupant: resize.occupant,
                                 column: resize.column,
@@ -2037,7 +2052,8 @@ impl MountedTable {
                     self.resize = Some(resize);
                     self.cancel_resize(tree);
                 }
-                let cancelled = matches!(*event, InputEvent::PointerCancel { id } if id == pointer);
+                let cancelled = owns_pointer
+                    && matches!(*event, InputEvent::PointerCancel { id } if id == pointer);
                 if commit || cancelled {
                     response.consumed = true;
                     return true;
@@ -2082,12 +2098,14 @@ impl MountedTable {
         };
         if !within(tree, target, divider)
             || !self.owns_divider(tree, divider)
-            || tree.pointer_capture(id).is_some_and(|capture| {
-                capture.target != target
-                    || capture.button != PointerButton::Primary
-                    || capture.cancel_on_escape
-                    || capture.pointer_lock
-            })
+            || tree
+                .pointer_capture_for_device(device, id)
+                .is_some_and(|capture| {
+                    capture.target != target
+                        || capture.button != PointerButton::Primary
+                        || capture.cancel_on_escape
+                        || capture.pointer_lock
+                })
         {
             return false;
         }
@@ -2095,13 +2113,15 @@ impl MountedTable {
             return false;
         };
         let double_click = previous_click.is_some_and(|click| {
-            click.pointer == id
+            click.device == device
+                && click.pointer == id
                 && click.occupant == occupant
                 && click.column == col.key
                 && (0.0..=0.5).contains(&(tree.input_time() - click.at))
                 && !beyond_slop(tree, id, click.point, point)
         });
         let resize = Resize {
+            device,
             pointer: id,
             occupant,
             pin: col.pin,
@@ -2118,7 +2138,7 @@ impl MountedTable {
                 1.0
             },
         };
-        if !tree.capture_edit_pointer(resize.capture()) {
+        if !tree.capture_edit_pointer_for_device(device, resize.capture()) {
             return false;
         }
         self.auto_fit = None;
@@ -2135,20 +2155,16 @@ impl MountedTable {
     }
 
     fn release_resize(&mut self, tree: &mut UiTree) {
-        if let Some(resize) = self.resize.take()
-            && resize.captured(tree)
-        {
-            tree.reset_interactive_state(resize.divider);
+        if let Some(resize) = self.resize.take() {
+            resize.release(tree);
         }
     }
 
     fn cancel_resize(&mut self, tree: &mut UiTree) {
         self.last_resize_click = None;
         self.auto_fit = None;
-        if let Some(resize) = self.rollback_resize()
-            && resize.captured(tree)
-        {
-            tree.reset_interactive_state(resize.divider);
+        if let Some(resize) = self.rollback_resize() {
+            resize.release(tree);
         }
     }
 

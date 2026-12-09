@@ -219,7 +219,7 @@ pub(in crate::runtime) fn route_swipe(
             *swipe = Some(Swipe {
                 device,
                 pointer: id,
-                seat: input.event.seat(),
+                seat: input.seat,
                 gesture,
                 capture: None,
                 owner: owner_occupant,
@@ -259,7 +259,7 @@ pub(in crate::runtime) fn route_swipe(
         input.gesture_before == Some(gesture.gesture)
     };
     let cancelled = matches!(input.event, InputEvent::WindowFocus(false))
-        || input.event.seat() == gesture.seat
+        || input.seat == gesture.seat
             && (matches!(input.event, InputEvent::Cancel { .. })
                 || matches!(input.event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape))
         || matches!(*input.event, InputEvent::PointerCancel { id } if (device, id) == (gesture.device, gesture.pointer) && matches_capture);

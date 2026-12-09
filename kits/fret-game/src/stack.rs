@@ -95,7 +95,6 @@ struct StackLayer {
 struct SeatStack {
     base_policy: InputRoutePolicy,
     layers: SmallVec<[StackLayer; 4]>,
-    owns_default_scope: bool,
     previous_default_scope: Option<OccupantId>,
     written_default_scope: Option<OccupantId>,
 }
@@ -105,7 +104,6 @@ impl SeatStack {
         Self {
             base_policy,
             layers: SmallVec::new(),
-            owns_default_scope: false,
             previous_default_scope: None,
             written_default_scope: None,
         }
@@ -218,7 +216,7 @@ impl ActivatableStack {
             stack.layers.is_empty()
         };
         if empty {
-            self.project_top_for_seat(tree, seat, None);
+            self.project_top_for_seat(tree, seat, None, false);
         }
         Ok(())
     }
@@ -262,7 +260,7 @@ impl ActivatableStack {
             .seats
             .get_mut(&seat)
             .and_then(|stack| stack.layers.pop());
-        self.project_top_for_seat(tree, seat, previous);
+        self.project_top_for_seat(tree, seat, previous, false);
         Ok(previous.map(|layer| layer.root.node))
     }
 
@@ -320,7 +318,7 @@ impl ActivatableStack {
                         && in_hud_scope(tree, self.hud.node, self.scope, layer.root.node)
                 });
             }
-            self.project_top_for_seat(tree, seat, previous);
+            self.project_top_for_seat(tree, seat, previous, false);
         }
         Ok(())
     }
@@ -338,8 +336,7 @@ impl ActivatableStack {
             {
                 set_pointer_filter(tree, top.root, PointerFilter::IgnoreTree);
             }
-            if stack.owns_default_scope
-                && stack.written_default_scope.is_some()
+            if stack.written_default_scope.is_some()
                 && tree.scope_tree().seat_default_scope(seat) == stack.written_default_scope
             {
                 let restore = stack
@@ -409,7 +406,7 @@ impl ActivatableStack {
                 policy,
                 active_pointer_filter,
             });
-        self.project_top_for_seat(tree, seat, previous);
+        self.project_top_for_seat(tree, seat, previous, true);
         Ok(())
     }
 
@@ -435,7 +432,7 @@ impl ActivatableStack {
         if let Some(stack) = self.seats.get_mut(&seat) {
             stack.layers.remove(index);
         }
-        self.project_top_for_seat(tree, seat, previous);
+        self.project_top_for_seat(tree, seat, previous, false);
         true
     }
 
@@ -469,6 +466,7 @@ impl ActivatableStack {
         tree: &mut UiTree,
         seat: SeatId,
         previous: Option<StackLayer>,
+        claim_default_scope: bool,
     ) {
         let top = self
             .seats
@@ -485,17 +483,23 @@ impl ActivatableStack {
         let seat_policy = self.input_route_policy_for_seat(seat);
         let _ =
             tree.set_active_stack_policy_for_seat(self.hud.node, seat, Some(seat_policy.into()));
-        let target_node = top.map_or(self.hud.node, |layer| layer.root.node);
-        let seat_stack = self
-            .seats
-            .entry(seat)
-            .or_insert_with(|| SeatStack::new(seat_policy));
-        if !seat_stack.owns_default_scope {
-            seat_stack.previous_default_scope = tree.scope_tree().seat_default_scope(seat);
-            seat_stack.owns_default_scope = true;
+        let Some(stack) = self.seats.get_mut(&seat) else {
+            return;
+        };
+        let current = tree.scope_tree().seat_default_scope(seat);
+        // Retiring the written occupant also removes its binding in Core.
+        let owns_default = stack.written_default_scope.is_some_and(|written| {
+            current == Some(written) || current.is_none() && !written.is_live_in(tree)
+        });
+        if !claim_default_scope && !(top != previous && owns_default) {
+            return;
         }
-        if tree.set_seat_default_scope(seat, Some(target_node)) {
-            seat_stack.written_default_scope = tree.occupant_id(target_node);
+        let target = top.map_or(self.hud, |layer| layer.root);
+        if tree.set_seat_default_scope(seat, Some(target.node)) {
+            if !owns_default {
+                stack.previous_default_scope = current;
+            }
+            stack.written_default_scope = Some(target);
         }
     }
 

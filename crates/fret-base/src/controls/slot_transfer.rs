@@ -231,7 +231,7 @@ impl SlotTransfer {
                                 InputEvent::PointerCancel { id: pointer, .. } => {
                                     pick.pointer == Some(*pointer)
                                 }
-                                _ => pick.seat == input.event.seat(),
+                                _ => pick.seat == input.seat,
                             }
                     }) =>
                 {
@@ -298,7 +298,7 @@ impl SlotTransfer {
         if !enabled {
             return false;
         }
-        let seat = input.event.seat();
+        let seat = input.seat;
         let surface = input.surface;
         match input.event {
             InputEvent::WindowFocus(false) => {

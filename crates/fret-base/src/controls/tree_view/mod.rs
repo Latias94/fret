@@ -381,9 +381,10 @@ pub struct StickyParent {
 #[derive(Debug)]
 pub struct TreeView {
     model: Model,
+    row_revision: u64,
     rows: Option<Rows>,
     skin_override: Option<TreeViewSkin>,
-    pending_skin: Option<PendingSkin>,
+    pending_skin: Option<Box<PendingSkin>>,
     row_height: f32,
     row_heights: FxHashMap<RowKey, f32>,
     variable_axis: OnceLock<Option<Arc<VirtualAxis>>>,
@@ -409,6 +410,7 @@ impl TreeView {
     pub(crate) fn new(_: ControlKind) -> Self {
         Self {
             model: Model::default(),
+            row_revision: 0,
             rows: None,
             skin_override: None,
             pending_skin: None,

@@ -360,7 +360,7 @@ impl Typewriter {
         if !trigger_advance {
             return false;
         }
-        let seat = input.event.seat();
+        let seat = input.seat;
         let source = match input.event {
             InputEvent::Confirm { device, .. } => device.source(),
             InputEvent::PointerUp { id, .. } => id.source(),

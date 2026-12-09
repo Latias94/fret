@@ -2766,7 +2766,7 @@ impl BaseRuntime {
             id,
             target,
             next,
-            input.event.seat(),
+            input.seat,
             source,
             value,
             match input.event {

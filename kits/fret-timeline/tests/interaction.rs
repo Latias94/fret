@@ -506,6 +506,75 @@ fn authoritative_snapshots_project_canonical_values_and_preserve_view_and_select
 }
 
 #[test]
+fn panning_and_zooming_keep_the_curve_drag_on_its_begin_axes() {
+    let (snapshot, [a, ..]) = snapshot();
+    let mut timeline = TimelineController::new(snapshot);
+    let mut document = Document::default();
+    let anchor = TimelineSelectId::Key(NUMERIC, a.into());
+    let before = [1.0, 0.0];
+    let at_key = |timeline: &TimelineController| {
+        [
+            timeline.time_axis().time_to_screen(before[0]),
+            timeline.value_axis().value_to_screen(CURVES, before[1]),
+        ]
+    };
+    let pan_and_zoom = |timeline: &mut TimelineController| {
+        assert!(timeline.time_axis_mut().pan_by(20.0));
+        assert!(timeline.value_axis_mut().pan_by(-16.0));
+        assert!(timeline.time_axis_mut().zoom_at(0.0, 2.0));
+        assert!(timeline.value_axis_mut().zoom_at(CURVES, 200.0, 2.0));
+    };
+
+    let down = at_key(&timeline);
+    let stationary = timeline.begin_curve_key_drag(anchor, down, CURVES).unwrap();
+    pan_and_zoom(&mut timeline);
+    assert!(timeline.drag_keys(stationary, down));
+    assert_eq!(position(timeline.snapshot(), NUMERIC, a), before);
+    assert_eq!(timeline.commit_edit(stationary, &mut document), Ok(None));
+    assert_eq!(document.attempts, 0);
+
+    for commit in [false, true] {
+        let down = at_key(&timeline);
+        let pointer = [
+            down[0] + timeline.time_axis().pixels_per_second() * 0.25,
+            timeline.value_axis().value_to_screen(CURVES, 0.5),
+        ];
+        let edit = timeline.begin_curve_key_drag(anchor, down, CURVES).unwrap();
+        pan_and_zoom(&mut timeline);
+        assert!(timeline.drag_keys(edit, pointer));
+        assert_eq!(position(timeline.snapshot(), NUMERIC, a), [1.25, 0.5]);
+        if !commit {
+            assert_eq!(
+                escape(&mut timeline),
+                TimelineKeyOutcome::Cancelled(TimelineCancel::Edit(edit))
+            );
+            assert_eq!(position(timeline.snapshot(), NUMERIC, a), before);
+            assert_eq!(timeline.commit_edit(edit, &mut document), Ok(None));
+        } else {
+            assert_eq!(timeline.commit_edit(edit, &mut document), Ok(Some(edit)));
+        }
+    }
+    assert_eq!(document.attempts, 1);
+    let [edit] = document.undo.as_slice() else {
+        panic!("expected a single committed drag");
+    };
+    let axes = (*timeline.time_axis(), *timeline.value_axis());
+    for (direction, expected) in [
+        (TimelineDirection::Reverse, before),
+        (TimelineDirection::Forward, [1.25, 0.5]),
+    ] {
+        timeline.apply_transaction(edit, direction).unwrap();
+        document
+            .snapshot
+            .apply_transaction(edit, direction)
+            .unwrap();
+        assert_eq!(position(timeline.snapshot(), NUMERIC, a), expected);
+        assert_eq!(position(&document.snapshot, NUMERIC, a), expected);
+        assert_eq!((*timeline.time_axis(), *timeline.value_axis()), axes);
+    }
+}
+
+#[test]
 fn box_scale_preserves_opposite_edge_and_rejects_crossing() {
     let (snapshot, [a, b, ..]) = snapshot();
     let mut timeline = TimelineController::new(snapshot);
@@ -517,6 +586,10 @@ fn box_scale_preserves_opposite_edge_and_rejects_crossing() {
         Modifiers::default(),
     );
     let edit = timeline.begin_key_scale(ScaleHandle::Start, 100.0).unwrap();
+    assert!(timeline.time_axis_mut().pan_by(20.0));
+    assert!(timeline.time_axis_mut().zoom_at(0.0, 2.0));
+    assert!(timeline.drag_keys(edit, [100.0, 0.0]));
+    assert_eq!(position(timeline.snapshot(), NUMERIC, a)[0], 1.0);
     assert!(timeline.drag_keys(edit, [50.0, 0.0]));
     assert_eq!(position(timeline.snapshot(), NUMERIC, a)[0], 0.5);
     assert_eq!(position(timeline.snapshot(), NUMERIC, b)[0], 2.0);

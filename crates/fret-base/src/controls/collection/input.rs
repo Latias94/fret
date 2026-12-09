@@ -113,7 +113,9 @@ impl BaseRuntime {
             })
         };
         if collection.parts.close == Some(target) && collection.open.presented {
-            *consumed_activate = click(tree);
+            if semantic || tree.input_activation() != Some(target) {
+                *consumed_activate = click(tree);
+            }
             self.close_collection(tree, id, source);
             return self.collection_event_key(id, seat);
         }
@@ -231,7 +233,7 @@ impl BaseRuntime {
         else {
             return false;
         };
-        let seat = input.event.seat();
+        let seat = input.seat;
         let source = input.source();
         if !input
             .tree
@@ -334,7 +336,7 @@ impl BaseRuntime {
             }
             _ => return false,
         };
-        let seat = input.event.seat();
+        let seat = input.seat;
         let Some((option, index)) = self.select_drag_option(input, id, point) else {
             return true;
         };
@@ -377,7 +379,7 @@ impl BaseRuntime {
             && collection.enabled_live(input.tree, index)
             && input.tree.can_interact_for_seat(
                 input.surface,
-                input.event.seat(),
+                input.seat,
                 option,
                 Interaction::Activate,
             )
@@ -408,7 +410,7 @@ impl BaseRuntime {
                         collection.editor_owner(&self.controls[id]) == Some(target)
                             && (collection.open.presented
                                 && (collection
-                                    .pending_focus_index_for_seat(input.tree, input.event.seat())
+                                    .pending_focus_index_for_seat(input.tree, input.seat)
                                     .is_some()
                                     || collection.active.is_some()
                                         && (collection.kind == ControlKind::Autocomplete
@@ -423,7 +425,7 @@ impl BaseRuntime {
     }
 
     pub(in crate::runtime) fn route_collection(&mut self, input: &mut RoutedInput<'_>) -> bool {
-        let seat = input.event.seat();
+        let seat = input.seat;
         for focus in [input.before, input.tree.focused_for_seat(seat)]
             .into_iter()
             .flatten()
@@ -965,7 +967,7 @@ impl BaseRuntime {
         owner: NodeId,
         text: &str,
     ) -> bool {
-        let seat = input.event.seat();
+        let seat = input.seat;
         let now = Typeahead::input_time(input.tree);
         let control = &mut self.controls[id];
         let Behavior::Collection(collection) = &mut control.behavior else {

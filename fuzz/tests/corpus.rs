@@ -1,6 +1,8 @@
 use fret_data::{SandboxLimit, ValidationKind};
 use fret_fuzz::{MAX_INPUT_BYTES, asset_uri, blueprint, expression, patch_batch, stateful_ui};
 
+mod vertical;
+
 #[test]
 fn blueprint_corpus() {
     for seed in [
@@ -265,4 +267,40 @@ fn accesskit_roundtrips_drive_focus_and_numeric_settlement() {
     );
     let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/accesskit-roundtrip"));
     assert_eq!(observed.accesskit_actions, 5, "{observed:?}");
+}
+
+#[test]
+fn caption_and_authored_controls_reach_their_committed_states() {
+    use fret_test::stateful::UiOp::*;
+
+    let (ops, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/authored-controls"));
+    assert_eq!(
+        ops,
+        [
+            WriteCaption(2),
+            PinInput(0),
+            Tabs(0),
+            HoldButton(0),
+            HoldButton(3)
+        ]
+    );
+    assert_eq!(observed.caption_updates, 1);
+    assert_eq!(observed.pin_submissions, 1);
+    assert_eq!(observed.tab_selections, 1);
+    assert_eq!(observed.hold_completions, 1);
+    assert_eq!(observed.hold_cancellations, 1);
+}
+
+#[test]
+fn virtual_accesskit_seed_checks_deadlines_and_reveals_a_live_row() {
+    let (ops, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/virtual-accesskit"));
+    assert_eq!(ops, [fret_test::stateful::UiOp::VirtualAccessKit(0)]);
+    assert_eq!(observed.virtual_accesskit_reveals, 1);
+}
+
+#[test]
+fn vertical_kit_corpus() {
+    for seed in [b"\x00\x08", b"\x01\xff", b"\x02\x01"] {
+        vertical::replay(seed);
+    }
 }

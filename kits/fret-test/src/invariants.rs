@@ -1,16 +1,19 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
+    time::Duration,
 };
 
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{
-    Accessibility, GraftTarget,
-    accesskit::{NodeId as AccessId, TreeId, Uuid},
+    A11yFrame, Accessibility, GraftTarget,
+    accesskit::{Live, Node, NodeId as AccessId, Role, TreeId, TreeUpdate, Uuid},
 };
 use fret_core::{
-    NodeEligibility, NodeId, OccupantId, SeatId, UiTree, behaviors::Interaction,
-    semantics::SemanticsFlags, text::TextLayoutCache,
+    NodeEligibility, NodeId, OccupantId, SeatId, UiTree,
+    behaviors::Interaction,
+    semantics::{A11yAnnouncementCursor, LiveAnnouncement, LiveRegion, SemanticsFlags},
+    text::TextLayoutCache,
 };
 use fret_data::patch::MountedBlueprint;
 
@@ -31,6 +34,8 @@ pub(super) struct SurfaceAudit {
     controls: HashSet<NodeId>,
     parts: HashSet<NodeId>,
     occupants: HashMap<NodeId, (OccupantId, u64)>,
+    clock: Duration,
+    announcements: Announcements,
 }
 
 impl Default for SurfaceAudit {
@@ -43,6 +48,8 @@ impl Default for SurfaceAudit {
             controls: HashSet::new(),
             parts: HashSet::new(),
             occupants: HashMap::new(),
+            clock: Duration::ZERO,
+            announcements: Announcements::default(),
         }
     }
 }
@@ -51,6 +58,47 @@ impl FretTester {
     /// Audits retained topology and references, then replays the current surface's AccessKit
     /// publication into a persistent consumer. Call after each operation's settled frame.
     pub fn assert_surface_invariants(&mut self) {
+        self.assert_surface_invariants_with_a11y(A11yFrame::default(), |_, _| {}, |_, _| {});
+    }
+
+    pub(crate) fn assert_surface_invariants_with_a11y(
+        &mut self,
+        mut frame: A11yFrame<'_>,
+        stage: impl Fn(&UiTree, &mut Accessibility),
+        expected_publication: impl FnOnce(&Accessibility, &mut [TreeUpdate]),
+    ) {
+        self.assert_retained_invariants();
+        let audit = self.surface_audit.as_mut().unwrap();
+        let target = GraftTarget {
+            tree_id: GRAFT,
+            scale: f64::from(self.scale_factor),
+        };
+        frame.dt = self.elapsed - audit.clock;
+        audit.clock = self.elapsed;
+        let announcement = audit
+            .announcements
+            .collect(&self.tree, self.root, audit.clock);
+
+        stage(&self.tree, &mut audit.bridge);
+        let updates =
+            audit
+                .bridge
+                .update_with_dt(&self.tree, self.root, &mut self.text, target, frame);
+        let mut reference = Accessibility::default();
+        reference.set_active(true);
+        stage(&self.tree, &mut reference);
+        let mut full = reference.update(&self.tree, self.root, &mut self.text, target);
+        audit.expect_unfocused_meters(&self.tree, self.root, &reference, &mut full, frame);
+        expected_publication(&reference, &mut full);
+        if let Some(message) = announcement {
+            append_announcement(&mut full, message);
+        }
+
+        audit.apply(updates);
+        audit.compare(&reference, full);
+    }
+
+    fn assert_retained_invariants(&mut self) {
         assert_retained_topology(&self.tree);
         let tree = &self.tree;
         live(tree, self.root, "surface root");
@@ -126,35 +174,71 @@ impl FretTester {
         audit.controls = controls;
         audit.parts = parts;
         audit.occupants = occupants;
-        audit.replay(tree, self.root, &mut self.text, self.scale_factor);
     }
 
-    #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
+    #[cfg(any(test, feature = "stateful"))]
+    pub(crate) fn surface_audit_node(&self, target: NodeId) -> Option<NodeRef<'_>> {
+        let audit = self.surface_audit.as_ref()?;
+        audit
+            .consumer
+            .as_ref()?
+            .state()
+            .node_by_tree_local_id(audit.bridge.published_id(target)?, GRAFT)
+    }
+
+    #[cfg(any(test, feature = "stateful"))]
     pub(crate) fn dispatch_surface_audit_accesskit_action(
         &mut self,
         target: NodeId,
         action: fret_a11y::accesskit::Action,
         data: Option<fret_a11y::accesskit::ActionData>,
     ) -> Option<bool> {
-        let audit = self.surface_audit.as_ref()?;
-        let target_node = audit.bridge.published_id(target)?;
-        let consumer = audit.consumer.as_ref()?;
-        consumer.state().node_by_tree_local_id(target_node, GRAFT)?;
-        let result = audit.bridge.action(
-            &mut self.tree,
-            fret_a11y::accesskit::ActionRequest {
-                action,
-                target_tree: GRAFT,
-                target_node,
-                data,
-            },
-        );
+        let (target_node, target_tree) = self.surface_audit_node(target)?.locate();
+        let result = self.replay_surface_audit_action(fret_a11y::accesskit::ActionRequest {
+            action,
+            target_tree,
+            target_node,
+            data,
+        });
         let handled = match result {
             fret_a11y::ActionResult::Widget(request) => self.run_semantic_action(request),
-            fret_a11y::ActionResult::Handled | fret_a11y::ActionResult::TextEdited(_) => true,
+            fret_a11y::ActionResult::Handled => true,
+            fret_a11y::ActionResult::TextEdited(target) => {
+                self.base.notify_text_edited(
+                    &mut self.tree,
+                    &mut self.store,
+                    self.root,
+                    target,
+                    fret_core::ChangeSource::Programmatic,
+                );
+                true
+            }
             _ => false,
         };
         Some(handled)
+    }
+
+    #[cfg(any(test, feature = "stateful"))]
+    pub(crate) fn replay_surface_audit_action(
+        &mut self,
+        request: fret_a11y::accesskit::ActionRequest,
+    ) -> fret_a11y::ActionResult {
+        self.surface_audit
+            .as_ref()
+            .expect("published AccessKit surface")
+            .bridge
+            .action(&mut self.tree, request)
+    }
+
+    #[cfg(any(test, feature = "stateful"))]
+    pub(crate) fn surface_audit_reveal_key(
+        &self,
+        reveal: fret_a11y::VirtualReveal,
+    ) -> Option<&str> {
+        self.surface_audit
+            .as_ref()?
+            .bridge
+            .virtual_reveal_key(&self.tree, reveal)
     }
 
     /// Compares local border boxes on the tested surface against a full Taffy solve
@@ -296,10 +380,14 @@ fn assert_interaction_refs(tree: &UiTree) {
         }
     }
     let mut captured = HashSet::new();
-    for (surface, capture) in tree.pointer_captures() {
+    for (device, surface, capture) in tree.pointer_captures_with_devices() {
         live(tree, surface, "capture surface");
         live(tree, capture.target, "pointer capture");
-        assert!(captured.insert(capture.id), "duplicate pointer capture");
+        assert!(
+            captured.insert((device, capture.id)),
+            "duplicate pointer capture for {device:?}, {:?}",
+            capture.id
+        );
     }
     assert_eq!(
         captured.len(),
@@ -342,13 +430,75 @@ impl TreeChangeHandler for IgnoreChanges {
     fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
 }
 
+#[derive(Debug, Default)]
+struct Announcements {
+    cursor: Option<(NodeId, A11yAnnouncementCursor)>,
+    occupant: Option<OccupantId>,
+    polite: Option<(Duration, LiveAnnouncement)>,
+    assertive: Option<(Duration, LiveAnnouncement)>,
+}
+
+impl Announcements {
+    fn collect(&mut self, tree: &UiTree, root: NodeId, now: Duration) -> Option<LiveAnnouncement> {
+        if self
+            .cursor
+            .as_ref()
+            .is_none_or(|(surface, _)| *surface != root)
+        {
+            self.cursor = Some((root, tree.subscribe_a11y_announcements(root)));
+        }
+        let occupant = tree.occupant_id(root);
+        let flags = tree.semantic_flags(root);
+        if self.occupant != occupant
+            || !NodeEligibility::projects_semantics(flags)
+            || flags.contains(SemanticsFlags::SECRET)
+        {
+            self.occupant = occupant;
+            self.polite = None;
+            self.assertive = None;
+        }
+        for message in self.cursor.as_mut().unwrap().1.pull(tree) {
+            let (lane, interval) = match message.priority {
+                LiveRegion::Polite => (&mut self.polite, Duration::from_secs(1)),
+                LiveRegion::Assertive => (&mut self.assertive, Duration::from_millis(400)),
+            };
+            let (due, _) = lane.get_or_insert_with(|| (now + interval, message.clone()));
+            *lane = Some((*due, message));
+        }
+        [&mut self.assertive, &mut self.polite]
+            .into_iter()
+            .find(|lane| lane.as_ref().is_some_and(|(due, _)| now >= *due))?
+            .take()
+            .map(|(_, message)| message)
+    }
+}
+
+fn append_announcement(updates: &mut [TreeUpdate], message: LiveAnnouncement) {
+    let (role, live) = match message.priority {
+        LiveRegion::Polite => (Role::Status, Live::Polite),
+        LiveRegion::Assertive => (Role::Alert, Live::Assertive),
+    };
+    let mut node = Node::new(role);
+    node.set_live(live);
+    node.set_live_atomic();
+    node.set_label(message.text.replace('\u{fffc}', ""));
+    let update = updates
+        .iter_mut()
+        .find(|update| update.tree_id == GRAFT)
+        .unwrap();
+    let id = AccessId(u64::MAX);
+    let (_, root) = update
+        .nodes
+        .iter_mut()
+        .find(|(id, _)| *id == ROOT_ACCESS_ID)
+        .unwrap();
+    root.push_child(id);
+    update.nodes.push((id, node));
+}
+
 impl SurfaceAudit {
-    fn replay(&mut self, tree: &UiTree, root: NodeId, text: &mut TextLayoutCache, scale: f32) {
-        let target = GraftTarget {
-            tree_id: GRAFT,
-            scale: f64::from(scale),
-        };
-        for update in self.bridge.update(tree, root, text, target) {
+    fn apply(&mut self, updates: Vec<TreeUpdate>) {
+        for update in updates {
             if let Some(consumer) = &mut self.consumer {
                 consumer.update_and_process_changes(update, &mut IgnoreChanges);
             } else {
@@ -356,131 +506,176 @@ impl SurfaceAudit {
             }
             assert_consumer(self.consumer.as_ref().unwrap());
         }
-        let consumer = self
+    }
+
+    fn expect_unfocused_meters(
+        &self,
+        tree: &UiTree,
+        root: NodeId,
+        reference: &Accessibility,
+        full: &mut [TreeUpdate],
+        frame: A11yFrame<'_>,
+    ) {
+        let Some(consumer) = &self.consumer else {
+            return;
+        };
+        let focus = tree.focused().filter(|_| {
+            tree.window_has_focus(root) && tree.focus_surface(SeatId::PRIMARY) == Some(root)
+        });
+        for update in full.iter_mut().filter(|update| update.tree_id == GRAFT) {
+            for (id, expected) in update
+                .nodes
+                .iter_mut()
+                .filter(|(_, node)| node.role() == Role::Meter)
+            {
+                let Some(node) = reference.published_node(GRAFT, *id) else {
+                    continue;
+                };
+                if focus == Some(node) || frame.values.iter().any(|(target, _)| *target == node) {
+                    continue;
+                }
+                let Some(previous) = self
+                    .bridge
+                    .published_id(node)
+                    .and_then(|id| consumer.state().node_by_tree_local_id(id, GRAFT))
+                else {
+                    continue;
+                };
+                let previous = previous.data();
+                if previous.role() == Role::Meter
+                    && previous.numeric_value().is_some() == expected.numeric_value().is_some()
+                    && previous.value().is_some() == expected.value().is_some()
+                    && previous.min_numeric_value() == expected.min_numeric_value()
+                    && previous.max_numeric_value() == expected.max_numeric_value()
+                {
+                    if let Some(value) = previous.numeric_value() {
+                        expected.set_numeric_value(value);
+                    }
+                    if let Some(value) = previous.value() {
+                        expected.set_value(value);
+                    }
+                }
+            }
+        }
+    }
+
+    fn compare(&self, reference: &Accessibility, full: Vec<TreeUpdate>) {
+        let mut expected = SurfaceAudit::default();
+        expected.apply(full);
+        let actual = self
             .consumer
             .as_ref()
-            .expect("initial AccessKit publication");
-        assert_consumer_focus(
-            consumer,
-            expected_focus(tree, root, text, target.scale, &self.bridge),
-        );
-        let state = consumer.state();
+            .expect("initial AccessKit publication")
+            .state();
+        let expected = expected.consumer.as_ref().unwrap().state();
         assert!(
-            state.subtree_root(GRAFT).is_some(),
-            "surface subtree was not published"
+            actual.subtree_root(GRAFT).is_some(),
+            "surface graft was not published"
         );
-        let mut pending = vec![state.root()];
-        while let Some(node) = pending.pop() {
-            let (id, tree_id) = state.locate_node(node.id()).unwrap();
-            if tree_id == GRAFT && (1..1 << 63).contains(&id.0) {
-                assert_projected_descendant(tree, &self.bridge, node, id, tree_id);
-            }
-            for child in node.children() {
-                pending.push(child);
-            }
+
+        let mut expected_ids = HashMap::new();
+        let mut pairs = Vec::new();
+        let mut pending = vec![(actual.root(), expected.root())];
+        while let Some((current, fresh)) = pending.pop() {
+            let (current_id, current_tree) = current.locate();
+            let (fresh_id, fresh_tree) = fresh.locate();
+            assert_eq!(
+                current_tree, fresh_tree,
+                "AccessKit graft differs from fresh projection"
+            );
+            assert_eq!(
+                self.bridge.published_node(current_tree, current_id),
+                reference.published_node(fresh_tree, fresh_id),
+                "AccessKit node owner differs from fresh projection at {current_id:?}",
+            );
+            assert_eq!(
+                current.role(),
+                fresh.role(),
+                "AccessKit node role at {current_id:?}"
+            );
+            assert_eq!(
+                current.child_ids().len(),
+                fresh.child_ids().len(),
+                "AccessKit child count at {current_id:?} ({:?})",
+                current.role()
+            );
+            assert!(
+                expected_ids
+                    .insert(fresh.locate(), current.locate())
+                    .is_none()
+            );
+            pending.extend(current.children().zip(fresh.children()));
+            pairs.push((current, fresh));
+        }
+        let address = |node: NodeRef<'_>| expected_ids[&node.locate()];
+        assert_eq!(
+            actual.focus_in_tree().locate(),
+            address(expected.focus_in_tree()),
+            "AccessKit keyboard focus differs from fresh projection",
+        );
+        assert_eq!(
+            actual.focus().map(|node| node.locate()),
+            expected.focus().map(address),
+            "AccessKit resolved focus differs from fresh projection",
+        );
+        for (current, fresh) in pairs {
+            let (_, tree) = fresh.locate();
+            let rebase = |id| expected_ids[&(id, tree)].0;
+            let data = rebase_node(fresh.data().clone(), rebase);
+            assert_eq!(
+                *current.data(),
+                data,
+                "AccessKit node payload differs from fresh projection at {:?} ({:?})",
+                current.locate(),
+                current.role(),
+            );
         }
     }
 }
 
-fn assert_projected_descendant(
-    tree: &UiTree,
-    bridge: &Accessibility,
-    owner: NodeRef<'_>,
-    id: AccessId,
-    graft: TreeId,
-) {
-    let source = bridge
-        .published_node(graft, id)
-        .unwrap_or_else(|| panic!("stale projected node {id:?}"));
-    live(tree, source, "retained semantic owner");
-    assert_eq!(bridge.published_id(source), Some(id));
-    let expected = tree
-        .semantic_node(source)
-        .and_then(|node| node.active_descendant)
-        .and_then(|target| {
-            live(tree, target, "retained active_descendant");
-            let flags = tree.semantic_flags(target);
-            let id = bridge.published_id(target)?;
-            (target != source
-                && NodeEligibility::semantics_allow_interaction(flags)
-                && !flags.contains(SemanticsFlags::SECRET)
-                && owner.tree_state.node_by_tree_local_id(id, graft).is_some())
-            .then_some(id)
-        });
-    assert_eq!(
-        owner.data().active_descendant(),
-        expected,
-        "AccessKit active_descendant differs from the current occupant"
-    );
-}
-
-fn expected_focus(
-    tree: &UiTree,
-    root: NodeId,
-    text: &mut TextLayoutCache,
-    scale: f64,
-    bridge: &Accessibility,
-) -> (TreeId, AccessId, AccessId) {
-    if !tree.window_has_focus(root) {
-        return (TreeId::ROOT, ROOT_ACCESS_ID, ROOT_ACCESS_ID);
+// AccessKit allocates node addresses independently for each bridge. Relations are local to
+// each graft, including the text positions stored in an editor's selection.
+fn rebase_node(mut node: Node, rebase: impl Fn(AccessId) -> AccessId) -> Node {
+    macro_rules! rebase_list {
+        ($($get:ident => $set:ident),* $(,)?) => {$(
+            if !node.$get().is_empty() {
+                node.$set(node.$get().iter().copied().map(&rebase).collect::<Vec<_>>());
+            }
+        )*};
     }
-    if tree.focused().is_none() || tree.focus_surface(SeatId::PRIMARY) != Some(root) {
-        return (GRAFT, ROOT_ACCESS_ID, ROOT_ACCESS_ID);
+    macro_rules! rebase_relation {
+        ($($get:ident => $set:ident),* $(,)?) => {$(
+            if let Some(id) = node.$get() {
+                node.$set(rebase(id));
+            }
+        )*};
     }
-    // A fresh projection of Fret's current focus and semantics applies the same visibility,
-    // disabled-ancestor and modal rules without reading the incremental bridge or consumer.
-    let mut reference = Accessibility::default();
-    reference.set_active(true);
-    let snapshot = reference
-        .update(
-            tree,
-            root,
-            text,
-            GraftTarget {
-                tree_id: TreeId::ROOT,
-                scale,
-            },
-        )
-        .pop()
-        .expect("fresh AccessKit projection");
-    let focus = snapshot.focus;
-    let resolved = snapshot
-        .nodes
-        .iter()
-        .find(|(id, _)| *id == focus)
-        .expect("focus in the fresh projection")
-        .1
-        .active_descendant()
-        .unwrap_or(focus);
-    let consumer_id = |id| {
-        if id == ROOT_ACCESS_ID {
-            return id;
-        }
-        let node = reference
-            .published_node(TreeId::ROOT, id)
-            .expect("retained node in the fresh projection");
-        bridge
-            .published_id(node)
-            .expect("node in the consumer projection")
-    };
-    (GRAFT, consumer_id(focus), consumer_id(resolved))
-}
-
-fn assert_consumer_focus(
-    consumer: &Tree,
-    (tree_id, focus, resolved): (TreeId, AccessId, AccessId),
-) {
-    let state = consumer.state();
-    assert_eq!(
-        state.locate_node(state.focus_id_in_tree()),
-        Some((focus, tree_id)),
-        "AccessKit keyboard focus differs from Fret's focus",
+    rebase_list!(
+        children => set_children,
+        controls => set_controls,
+        described_by => set_described_by,
+        details => set_details,
+        flow_to => set_flow_to,
+        labelled_by => set_labelled_by,
+        owns => set_owns,
+        radio_group => set_radio_group,
     );
-    assert_eq!(
-        state.focus().and_then(|node| state.locate_node(node.id())),
-        Some((resolved, tree_id)),
-        "AccessKit resolved focus differs from Fret's focus",
+    rebase_relation!(
+        active_descendant => set_active_descendant,
+        error_message => set_error_message,
+        in_page_link_target => set_in_page_link_target,
+        member_of => set_member_of,
+        next_on_line => set_next_on_line,
+        popup_for => set_popup_for,
+        previous_on_line => set_previous_on_line,
     );
+    if let Some(&selection) = node.text_selection() {
+        let mut selection = selection;
+        selection.anchor.node = rebase(selection.anchor.node);
+        selection.focus.node = rebase(selection.focus.node);
+        node.set_text_selection(selection);
+    }
+    node
 }
 
 fn assert_consumer(consumer: &Tree) {
@@ -534,15 +729,114 @@ fn assert_consumer(consumer: &Tree) {
 
 #[cfg(test)]
 mod tests {
-    use fret_a11y::accesskit::{Node, Role, TreeInfo, TreeUpdate};
+    use fret_a11y::accesskit::TreeInfo;
     use fret_core::{
-        NodeKind, NodeStyle,
+        ActionId, EventKind, FocusMode, InputDeviceId, InputEvent, NodeKind, NodeStyle,
+        PointerButton, PointerId, UiAction,
+        input::{PointerDispatchOptions, PointerPhase},
+        layout::{FlexDirection, Length},
         semantics::{SemanticsNode, SemanticsRole},
     };
     use fret_data::DataStore;
     use fret_data::parse_blueprint;
 
     use super::*;
+
+    #[test]
+    fn distinct_mice_can_capture_and_cancel_independently() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.flex_direction = FlexDirection::Row;
+            }),
+        );
+        let [left, right] = [1, 2].map(|id| {
+            let target = tree
+                .spawn_child(
+                    root,
+                    NodeKind::Box,
+                    NodeStyle::default().with(|style| {
+                        style.width = Length::Px(40.0);
+                        style.height = Length::Px(30.0);
+                        style.focus_mode = FocusMode::All;
+                    }),
+                )
+                .unwrap();
+            tree.set_event_actions(
+                target,
+                &[
+                    (EventKind::Click, ActionId(id)),
+                    (EventKind::Cancel, ActionId(id)),
+                ],
+            );
+            target
+        });
+        let mut ui = FretTester::new(tree, DataStore::new(), root, (90.0, 40.0));
+        ui.layout();
+        let mouse = PointerId::Mouse;
+        let devices = [InputDeviceId(1), InputDeviceId(2)];
+        let dispatch = |tree: &mut UiTree, device, event| {
+            tree.dispatch_with_pointer_options(
+                root,
+                event,
+                Default::default(),
+                PointerDispatchOptions {
+                    device: Some(device),
+                    ..Default::default()
+                },
+            )
+        };
+        for (index, (device, target)) in devices.into_iter().zip([left, right]).enumerate() {
+            let seat = SeatId(index as u32);
+            ui.tree.set_pointer_device_seat(device, seat);
+            let bounds = ui.tree.bounds(target).unwrap();
+            let point = [bounds.x + 10.0, bounds.y + 10.0];
+            let response = dispatch(
+                &mut ui.tree,
+                device,
+                PointerPhase::Down(PointerButton::Primary).at(mouse, point),
+            );
+            assert_eq!(
+                (response.target, response.seat, response.pointer_device),
+                (Some(target), seat, device)
+            );
+            assert_eq!(
+                ui.tree
+                    .pointer_capture_for_device(device, mouse)
+                    .unwrap()
+                    .target,
+                target
+            );
+        }
+        ui.assert_surface_invariants();
+        let response = dispatch(
+            &mut ui.tree,
+            devices[0],
+            InputEvent::PointerCancel { id: mouse },
+        );
+        assert_eq!(
+            (response.seat, response.pointer_device),
+            (SeatId::PRIMARY, devices[0])
+        );
+        assert!(
+            ui.tree
+                .pointer_capture_for_device(devices[0], mouse)
+                .is_none()
+        );
+        assert_eq!(
+            ui.tree
+                .pointer_capture_for_device(devices[1], mouse)
+                .unwrap()
+                .target,
+            right
+        );
+        let actions: Vec<_> = ui.tree.drain_actions().collect();
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger { source, action: ActionId(1), .. }] if *source == left)
+        );
+        ui.assert_surface_invariants();
+    }
 
     #[test]
     #[should_panic(expected = "occupant epoch and semantic ID must rotate together")]
@@ -565,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "AccessKit active_descendant differs from the current occupant")]
+    #[should_panic(expected = "AccessKit node payload differs from fresh projection")]
     fn consumer_rejects_a_stale_active_descendant_that_still_exists() {
         let mut tree = UiTree::new();
         let root = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -592,12 +886,7 @@ mod tests {
         ui.layout();
         ui.assert_surface_invariants();
         project(&mut ui.tree, new);
-        let audit = ui.surface_audit.as_ref().unwrap();
-        let consumer = audit.consumer.as_ref().unwrap();
-        assert_consumer(consumer);
-        let id = audit.bridge.published_id(owner).unwrap();
-        let projected = consumer.state().node_by_tree_local_id(id, GRAFT).unwrap();
-        assert_projected_descendant(&ui.tree, &audit.bridge, projected, id, GRAFT);
+        omit_accesskit_update(&mut ui, owner, false);
     }
 
     #[test]
@@ -623,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "AccessKit keyboard focus differs from Fret's focus")]
+    #[should_panic(expected = "AccessKit keyboard focus differs from fresh projection")]
     fn consumer_rejects_stale_but_live_focus_after_an_omitted_update() {
         let mut ui = FretTester::mount(
             parse_blueprint("@fret(1)\n\ntemplate Main {\n    box {\n        text_input { key: \"old\" }\n        text_input { key: \"new\" }\n    }\n}\n")
@@ -640,13 +929,163 @@ mod tests {
         assert!(ui.tree.set_focus_in(root, old));
         ui.assert_surface_invariants();
         assert!(ui.tree.set_focus_in(root, new));
-        let audit = ui.surface_audit.as_ref().unwrap();
-        let expected = expected_focus(&ui.tree, root, &mut ui.text, 1.0, &audit.bridge);
-        let new_id = audit.bridge.published_id(new).unwrap();
-        assert_eq!(expected, (GRAFT, new_id, new_id));
-        let consumer = audit.consumer.as_ref().unwrap();
-        assert_consumer(consumer);
-        assert_consumer_focus(consumer, expected);
+        compare_unmodified_consumer(&mut ui);
+    }
+
+    #[test]
+    #[should_panic(expected = "AccessKit node payload differs from fresh projection")]
+    fn consumer_rejects_stale_label() {
+        omit_payload_change(
+            |ui, node| {
+                let mut semantics = ui.tree.authored_semantics(node).unwrap().clone();
+                semantics.label = Some("Replacement label".into());
+                ui.tree
+                    .node_mut(node)
+                    .unwrap()
+                    .set_semantics(Some(semantics))
+                    .unwrap();
+            },
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "AccessKit node payload differs from fresh projection")]
+    fn consumer_rejects_stale_value() {
+        omit_payload_change(
+            |ui, node| {
+                let mut semantics = ui.tree.authored_semantics(node).unwrap().clone();
+                semantics.value = Some("Replacement value".into());
+                ui.tree
+                    .node_mut(node)
+                    .unwrap()
+                    .set_semantics(Some(semantics))
+                    .unwrap();
+            },
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "AccessKit node payload differs from fresh projection")]
+    fn consumer_rejects_stale_bounds() {
+        omit_payload_change(
+            |ui, node| {
+                ui.tree
+                    .node_mut(node)
+                    .unwrap()
+                    .edit_style(|style| style.width = Length::Px(100.0))
+                    .unwrap();
+            },
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "AccessKit node payload differs from fresh projection")]
+    fn consumer_rejects_stale_text_run() {
+        omit_payload_change(
+            |ui, node| {
+                ui.tree.node_mut(node).unwrap().set_text("New").unwrap();
+            },
+            true,
+        );
+    }
+
+    fn omit_payload_change(change: impl FnOnce(&mut FretTester, NodeId), text: bool) {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let kind = if text {
+            NodeKind::Text("Old".into())
+        } else {
+            NodeKind::Box
+        };
+        let node = tree
+            .spawn_child(
+                root,
+                kind,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(60.0);
+                    style.height = Length::Px(20.0);
+                }),
+            )
+            .unwrap();
+        if !text {
+            let semantic = SemanticsNode::new(SemanticsRole::Slider).with(|node| {
+                node.label = Some("Original label".into());
+                node.value = Some("Original value".into());
+            });
+            tree.node_mut(node)
+                .unwrap()
+                .set_semantics(Some(semantic))
+                .unwrap();
+        }
+        let mut ui = FretTester::new(tree, DataStore::new(), root, (120.0, 40.0));
+        ui.layout();
+        ui.assert_surface_invariants();
+        change(&mut ui, node);
+        ui.layout();
+        omit_accesskit_update(&mut ui, node, text);
+    }
+
+    fn omit_accesskit_update(ui: &mut FretTester, target: NodeId, text: bool) {
+        let audit = ui.surface_audit.as_mut().unwrap();
+        let id = audit.bridge.published_id(target).unwrap();
+        let target_id = if text {
+            let node = audit
+                .consumer
+                .as_ref()
+                .unwrap()
+                .state()
+                .node_by_tree_local_id(id, GRAFT)
+                .unwrap();
+            let run = node
+                .children()
+                .find(|node| node.role() == Role::TextRun)
+                .unwrap();
+            run.locate().0
+        } else {
+            id
+        };
+        let target = GraftTarget {
+            tree_id: GRAFT,
+            scale: 1.0,
+        };
+        let mut delta = audit.bridge.update_with_dt(
+            &ui.tree,
+            ui.root,
+            &mut ui.text,
+            target,
+            A11yFrame::default(),
+        );
+        let update = delta
+            .iter_mut()
+            .find(|update| update.tree_id == GRAFT)
+            .unwrap();
+        let count = update.nodes.len();
+        update.nodes.retain(|(id, _)| *id != target_id);
+        assert_eq!(
+            update.nodes.len() + 1,
+            count,
+            "fault must omit a real update for a still-live address"
+        );
+        audit.apply(delta);
+        compare_unmodified_consumer(ui);
+    }
+
+    fn compare_unmodified_consumer(ui: &mut FretTester) {
+        let mut fresh = Accessibility::default();
+        fresh.set_active(true);
+        let full = fresh.update(
+            &ui.tree,
+            ui.root,
+            &mut ui.text,
+            GraftTarget {
+                tree_id: GRAFT,
+                scale: 1.0,
+            },
+        );
+        ui.surface_audit.as_ref().unwrap().compare(&fresh, full);
     }
 
     #[test]
