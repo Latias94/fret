@@ -62,6 +62,8 @@ pub use invariants::{
 pub use layout_anomalies::{LayoutAnomaly, LayoutAnomalyKind};
 pub use reports::{Dt, FrameSteps, JUnitCase, WorkCounts, write_junit, write_junit_if_requested};
 pub use semantics::{Finder, check_a11y_invariants};
+#[cfg(feature = "surface-audit")]
+pub use semantics::{VisualRange, check_range_ratio_parity};
 #[cfg(feature = "cpu-golden")]
 pub use tape::{DeterministicTape, TapeDelta, TapeEntry, TapeError, TapeRecorder, TapeReplay};
 

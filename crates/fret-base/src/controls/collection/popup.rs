@@ -13,7 +13,7 @@ use super::*;
 
 #[derive(Debug)]
 pub(super) struct CollectionOpenRequest {
-    pub(super) origin: PendingIntent<Option<SelectOpenIntent>, TransactionId>,
+    pub(super) origin: PendingIntent<Option<CollectionOpenIntent>, TransactionId>,
     pub(super) open: bool,
     frame: u64,
     pub(super) root: OccupantId,
@@ -231,7 +231,7 @@ impl BaseRuntime {
         id: ControlId,
         seat: SeatId,
         source: ChangeSource,
-        intent: Option<SelectOpenIntent>,
+        intent: Option<CollectionOpenIntent>,
     ) -> bool {
         if self
             .collection(id)
@@ -474,8 +474,9 @@ impl BaseRuntime {
             .take_if(|(pending, _)| *pending == key);
         // An older selection receipt must leave an in-progress search composition usable.
         let close = collection.popup()
-            && (!collection.multiple
-                || collection.close_on_select && cursor.is_some() && !collection.composing(tree));
+            && collection.close_on_select
+            && (!collection.multiple || cursor.is_some())
+            && !collection.has_active_ime(tree);
         if let Some((_, cursor)) = cursor {
             collection.selection.set_cursor(key.seat, cursor);
         }
@@ -579,7 +580,7 @@ impl BaseRuntime {
         id: ControlId,
         (surface, seat, source): (NodeId, SeatId, ChangeSource),
         open: bool,
-        intent: Option<SelectOpenIntent>,
+        intent: Option<CollectionOpenIntent>,
     ) -> bool {
         let frame = self.frame;
         let root = self.controls[id].root;

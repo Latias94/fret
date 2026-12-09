@@ -153,10 +153,13 @@ fn skin_contracts<'a>(
     lint.progress_fractional_value();
     lint.expressions(types);
     if let Some(types) = types {
-        lint.enum_selector_variants(types);
+        lint.enum_selector_variants(types, index, tags);
     }
     for collision in index.collisions() {
         lint.state_override(collision);
+    }
+    for conflict in index.state_conflicts() {
+        lint.state_conflict(conflict);
     }
     let mut diagnostics = controls::check_controls(&mut lint, index, tags, resize_cursors);
     if types.is_some() {

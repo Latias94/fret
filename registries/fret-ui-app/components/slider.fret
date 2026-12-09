@@ -58,11 +58,14 @@ style (.app-slider-thumb) {
 style (.app-slider-thumb:hover) {
     bg: $(accent.subtle)
 }
-style (.app-slider-thumb:active) {
+style (.app-slider-thumb[data-active="true"]) {
     bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(surface.base) : $(accent.primary)
     border-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.subtle) : $(accent.primary)
     @transition(bg, 0.0ms, "linear")
     @transition(border-color, 0.0ms, "linear")
+}
+style (.app-slider-thumb:is(:invalid, .invalid):not(:disabled)) {
+    border-color: alpha($(status.danger), 0.8)
 }
 style (.app-slider-thumb:focus-visible:not(:disabled)) {
     border-color: $(border.focus)

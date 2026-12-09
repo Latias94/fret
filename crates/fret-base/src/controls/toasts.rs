@@ -3,9 +3,9 @@ use std::{
 };
 
 use fret_core::{
-    ActionId, ChangeSource, EditPhase, FocusMode, InputEvent, MotionSampleLease, NodeId, NodeKind,
-    NodeStyle, OccupantId, PointerButton, PseudoState as P, SeatId, TransactionId, UiAction,
-    UiTree,
+    ActionId, ChangeSource, EditPhase, FocusMode, InputEvent, KeyCode, MotionSampleLease, NodeId,
+    NodeKind, NodeStyle, OccupantId, PointerButton, PseudoState as P, SeatId, TransactionId,
+    UiAction, UiTree,
     behaviors::{FocusScope, Interaction, MotionProperty, MountTimer},
     input::ControlKeys,
     layout::Position,
@@ -339,7 +339,7 @@ pub(crate) struct Deck {
     timer_projection_dirty: bool,
     swipe: Option<Swipe>,
     release: Option<Swipe>,
-    swipe_direction: SwipeDirection,
+    swipe_direction: Option<SwipeDirection>,
     swipe_threshold: f32,
     swipe_motion: bool,
     swipe_config_changed: bool,
@@ -367,7 +367,7 @@ impl Default for Deck {
             timer_projection_dirty: false,
             swipe: None,
             release: None,
-            swipe_direction: SwipeDirection::Right,
+            swipe_direction: None,
             swipe_threshold: 48.0,
             swipe_motion: false,
             swipe_config_changed: false,
@@ -397,15 +397,14 @@ impl Deck {
         self.swipe_threshold = distance("swipe-threshold", 48.0).max(1.0);
         let motion = prop("swipe-motion").as_bool().unwrap_or(false);
         let direction = match prop("swipe-direction").as_str() {
-            Some("left") => SwipeDirection::Left,
-            Some("up") => SwipeDirection::Up,
-            Some("down") => SwipeDirection::Down,
-            _ => SwipeDirection::Right,
+            Some("left") => Some(SwipeDirection::Left),
+            Some("right") => Some(SwipeDirection::Right),
+            Some("up") => Some(SwipeDirection::Up),
+            Some("down") => Some(SwipeDirection::Down),
+            _ => None,
         };
         self.swipe_config_changed |= self.swipe.is_some()
-            && (self.swipe_motion != motion
-                || std::mem::discriminant(&self.swipe_direction)
-                    != std::mem::discriminant(&direction));
+            && (self.swipe_motion != motion || self.swipe_direction != direction);
         self.swipe_motion = motion;
         self.swipe_direction = direction;
     }
@@ -787,8 +786,8 @@ impl Deck {
         let node = swipe.owner();
         if self.swipe_translation.is_none() {
             let channel = match self.swipe_direction {
-                SwipeDirection::Up | SwipeDirection::Down => MotionProperty::TranslateY,
-                SwipeDirection::Left | SwipeDirection::Right => MotionProperty::TranslateX,
+                Some(SwipeDirection::Up | SwipeDirection::Down) => MotionProperty::TranslateY,
+                _ => MotionProperty::TranslateX,
             };
             self.swipe_translation =
                 tree.lease_motion_sample(node, channel)
@@ -931,6 +930,14 @@ impl Deck {
                         next.semantics.live_off = true;
                     }
                     tree.set_control_hidden(node, false);
+                    let fallback_focus = card.interactive
+                        && tree
+                            .style(node)
+                            .is_some_and(|style| style.focus_mode == FocusMode::None);
+                    tree.set_control_focus_mode(
+                        node,
+                        fallback_focus.then_some(FocusMode::Accessibility),
+                    );
                     tree.set_touch_drag(node, card.interactive);
                     next.semantics.inert = !card.interactive;
                     next.state = Some(if card.interactive { "visible" } else { "peek" });
@@ -1443,11 +1450,18 @@ impl BaseRuntime {
                     );
                 let mut restored = false;
                 for card in cards {
-                    let target = control.parts.iter().find(|binding| {
-                        binding.owner.part == TOAST_DISMISS && within(tree, binding.node, card.node)
-                    });
-                    if target
-                        .is_some_and(|target| tree.set_focus_for_seat(surface, seat, target.node))
+                    let parts = |part| {
+                        control.parts.iter().filter_map(move |binding| {
+                            (binding.owner.part == part).then_some(binding.node)
+                        })
+                    };
+                    if parts(TOAST_DISMISS)
+                        .chain(parts(TOAST_ACTION))
+                        .chain(std::iter::once(card.node))
+                        .any(|node| {
+                            within(tree, node, card.node)
+                                && tree.set_focus_for_seat(surface, seat, node)
+                        })
                     {
                         restored = true;
                         break;
@@ -1708,6 +1722,22 @@ impl BaseRuntime {
         super::carousel::Carousel::cancel_swipes_for_seat(self, input);
         let mut consumed = false;
         let now = self.timed.now(input.tree);
+        let escape = !input.cleanup_only
+            && !input.composing
+            && !input.confirmed_field_edit
+            && matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
+                if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
+        let focused_toast = if escape
+            && let Some(target) = input.before.filter(|&node| input.target == Some(node))
+        {
+            std::iter::successors(Some(target), |&node| input.tree.parent(node)).find_map(|node| {
+                let owner = self.part_owner(node).filter(|owner| owner.part == ITEM)?;
+                let card = self.toast_deck(owner.control)?.card(input.tree, node)?;
+                card.interactive.then_some((owner.control, target, card.id))
+            })
+        } else {
+            None
+        };
         let activation = match input.event {
             InputEvent::PointerUp {
                 button: PointerButton::Primary,
@@ -1754,11 +1784,18 @@ impl BaseRuntime {
             let mut swipe_changed = false;
             let mut dismissed = None;
             if let Some(node) = swipe_target {
+                let direction = deck.swipe_direction.unwrap_or_else(|| {
+                    if input.tree.resolved_layout_direction(root).is_rtl() {
+                        SwipeDirection::Left
+                    } else {
+                        SwipeDirection::Right
+                    }
+                });
                 let result = route_swipe(
                     input,
                     &mut deck.swipe,
                     node,
-                    deck.swipe_direction,
+                    direction,
                     deck.swipe_threshold,
                     false,
                     now,
@@ -1800,6 +1837,17 @@ impl BaseRuntime {
             {
                 self.project(input.tree, id);
             }
+        }
+        if let Some((id, target, toast)) = focused_toast {
+            if input.tree.focused_for_seat(input.seat) == Some(target)
+                && self
+                    .toast_deck(id)
+                    .and_then(|deck| deck.card(input.tree, target))
+                    .is_some_and(|card| card.interactive && card.id == toast)
+            {
+                let _ = self.dismiss_toast(input.tree, id, toast);
+            }
+            return true;
         }
         // Core has already accepted the release. A due timer can recycle its slot before
         // Base handles the activation, including the generic action path after this router.

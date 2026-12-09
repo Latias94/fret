@@ -7,8 +7,9 @@ use fret_base::{
     ProjectionSpec, WriteOutcome,
 };
 use fret_core::{
-    FocusMode, NodeId, NodeKind, OccupantId, PseudoState, TransactionId, UiTree,
-    input::ControlKeys,
+    FocusMode, KeyStroke, NodeId, NodeKind, OccupantId, PseudoState, TransactionId, UiTree,
+    behaviors::Interaction,
+    input::{ControlKeys, KeyCode, NavDirection},
     semantics::{
         ControlSemantics, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
     },
@@ -37,6 +38,9 @@ const DRILL_UP: PartId = PartId("drill-up");
 const YEAR: PartId = PartId("year");
 const MONTH: PartId = PartId("month");
 const DATE_DAY: PartId = PartId("date-day");
+const ERROR: PartId = PartId("error");
+const DATE_ERROR: PartId = PartId("date-error");
+const TIME_ERROR: PartId = PartId("time-error");
 const INPUT: PartId = PartId("input");
 const DIALOG: PartId = PartId("dialog");
 const TRIGGER: PartId = PartId("trigger");
@@ -77,6 +81,7 @@ const TEXT_KEYS: ControlKeys = ControlKeys::ALT_DOWN
     .union(ControlKeys::PRESERVE_SHIFT);
 const TIME_KEYS: ControlKeys = ControlKeys::HORIZONTAL
     .union(ControlKeys::VERTICAL)
+    .union(ControlKeys::EDGES)
     .union(ControlKeys::ENTER)
     .union(ControlKeys::TYPEAHEAD);
 
@@ -144,10 +149,11 @@ const CALENDAR_PARTS: [PartSpec; 8] = [
     optional_part(DRILL_UP),
 ];
 const GROUP_RULE: ProjectionSpec = rule(None, SemanticsRole::Group, PseudoState::INVALID, &[]);
-const DATE_FIELD_PARTS: [PartSpec; 3] = [
+const DATE_FIELD_PARTS: [PartSpec; 4] = [
     required_part(YEAR),
     required_part(MONTH),
     required_part(DATE_DAY),
+    optional_part(ERROR),
 ];
 const DATE_FIELD_RULES: [ProjectionSpec; 3] = [
     segment_rule(YEAR),
@@ -247,6 +253,8 @@ pub const DATE_TIME_PICKER_TAG: CustomTagSpec = CustomTagSpec::new("date_time_pi
         CALENDAR_PARTS[5],
         CALENDAR_PARTS[6],
         CALENDAR_PARTS[7],
+        optional_part(DATE_ERROR),
+        optional_part(TIME_ERROR),
     ])
     .with_control_metadata(&[], &DATE_TIME_PICKER_RULES)
     .with_control_behavior(ControlMetadata {
@@ -293,8 +301,8 @@ const fn segment_rule(part: PartId) -> ProjectionSpec {
     rule(
         Some(part),
         SemanticsRole::SpinButton,
-        PseudoState::empty(),
-        &["data-active"],
+        PseudoState::INVALID,
+        &["data-active", "data-invalid"],
     )
 }
 
@@ -1144,8 +1152,10 @@ impl DateTimeMount {
         if !self.live_binding(tree, DATE_FIELD_TAG) {
             return false;
         }
-        self.project_group(tree, "Date", state.validation().is_some());
-        self.project_date_segments(tree, state);
+        let invalid = state.validation().is_some();
+        let error = self.error_target(tree, ERROR);
+        self.project_group(tree, "Date", invalid);
+        self.project_date_segments(tree, state, invalid, error);
         true
     }
 
@@ -1162,10 +1172,31 @@ impl DateTimeMount {
         {
             return false;
         }
-        self.project_group(tree, "Date and time", state.validation().is_some());
-        self.project_date_segments(tree, state.date_field());
-        self.project_time_segments(tree, state.time_picker());
+        let validation = state.validation();
+        let date_invalid = matches!(validation, Some(DateTimePickerError::Date(_)));
+        let date_error = self.error_target(tree, DATE_ERROR);
+        let time_error = self.error_target(tree, TIME_ERROR);
+        self.project_group(tree, "Date and time", validation.is_some());
+        self.project_date_segments(tree, state.date_field(), date_invalid, date_error);
+        self.project_time_segments(
+            tree,
+            state.time_picker(),
+            validation.is_some() && !date_invalid,
+            time_error,
+        );
         true
+    }
+
+    fn error_target(&self, tree: &UiTree, part: PartId) -> Option<NodeId> {
+        self.parts
+            .part(part)
+            .filter(|&node| self.parts.owns(tree, node))
+            .or_else(|| {
+                tree.authored_semantics(self.parts.root())?
+                    .properties
+                    .as_ref()?
+                    .error_message
+            })
     }
 
     fn project_group(&self, tree: &mut UiTree, label: &'static str, invalid: bool) {
@@ -1185,7 +1216,13 @@ impl DateTimeMount {
         );
     }
 
-    fn project_date_segments(&self, tree: &mut UiTree, state: &DateFieldState) {
+    fn project_date_segments(
+        &self,
+        tree: &mut UiTree,
+        state: &DateFieldState,
+        invalid: bool,
+        error: Option<NodeId>,
+    ) {
         for (segment, part) in DATE_PARTS {
             let Some(node) = self.parts.part(part) else {
                 continue;
@@ -1195,6 +1232,9 @@ impl DateTimeMount {
                 state.placeholder_value(segment),
             );
             semantics.label = fallback_label(tree, node, &state.options().labels[segment as usize]);
+            if invalid && tree.focused() == Some(node) {
+                semantics::set_segment_error(&mut semantics, error);
+            }
             self.project_segment(
                 tree,
                 node,
@@ -1211,11 +1251,17 @@ impl DateTimeMount {
             return false;
         }
         self.project(tree, self.parts.root(), None, ControlSemantics::default());
-        self.project_time_segments(tree, state);
+        self.project_time_segments(tree, state, false, None);
         true
     }
 
-    fn project_time_segments(&self, tree: &mut UiTree, state: &TimePickerState) {
+    fn project_time_segments(
+        &self,
+        tree: &mut UiTree,
+        state: &TimePickerState,
+        invalid: bool,
+        error: Option<NodeId>,
+    ) {
         for (segment, part) in TIME_PARTS {
             let Some(node) = self.parts.part(part) else {
                 continue;
@@ -1227,6 +1273,9 @@ impl DateTimeMount {
             tree.set_control_hidden(node, false);
             let mut semantics = semantics::time_segment(&value);
             semantics.label = fallback_label(tree, node, segment.label());
+            if invalid && tree.focused() == Some(node) {
+                semantics::set_segment_error(&mut semantics, error);
+            }
             self.project_segment(
                 tree,
                 node,
@@ -1290,6 +1339,88 @@ impl DateTimeMount {
                 .then(|| self.parts.part(part))
                 .flatten()
         })
+    }
+
+    /// Routes a key stroke to the focused date segment of this live field.
+    pub fn date_field_key(
+        &self,
+        tree: &UiTree,
+        state: &mut DateFieldState,
+        node: NodeId,
+        stroke: &KeyStroke,
+        rtl: bool,
+    ) -> PickerUpdate<Option<Date>> {
+        if self.spec.tag == DATE_FIELD_TAG.tag
+            && self.segment_key_allowed(tree, node, state.edit_binding(), stroke)
+            && let Some(segment) = self.date_segment(tree, node)
+        {
+            state.set_active_segment(segment);
+            return state.handle_key(&stroke.key, stroke.modifiers, rtl);
+        }
+        PickerUpdate::ignored()
+    }
+
+    /// Routes a key stroke to the focused time segment of this live picker.
+    pub fn time_picker_key(
+        &self,
+        tree: &UiTree,
+        state: &mut TimePickerState,
+        node: NodeId,
+        stroke: &KeyStroke,
+        rtl: bool,
+    ) -> PickerUpdate<Time> {
+        if self.spec.tag == TIME_PICKER_TAG.tag
+            && self.segment_key_allowed(tree, node, state.edit_binding(), stroke)
+            && let Some(segment) = self.time_segment(tree, node)
+            && state.set_active_segment(segment)
+        {
+            return state.handle_key(&stroke.key, stroke.modifiers, rtl);
+        }
+        PickerUpdate::ignored()
+    }
+
+    /// Routes a segment key stroke through the composite's single edit session.
+    pub fn date_time_picker_key(
+        &self,
+        tree: &UiTree,
+        state: &mut DateTimePickerState,
+        node: NodeId,
+        stroke: &KeyStroke,
+        rtl: bool,
+    ) -> PickerUpdate<DateTime> {
+        if self.spec.tag != DATE_TIME_PICKER_TAG.tag
+            || !self.segment_key_allowed(tree, node, state.edit_binding(), stroke)
+        {
+            return PickerUpdate::ignored();
+        }
+        if let Some(segment) = self.date_segment(tree, node) {
+            state.set_active_date_segment(segment);
+            return state.handle_date_key(&stroke.key, stroke.modifiers, rtl);
+        }
+        if let Some(segment) = self.time_segment(tree, node)
+            && state.set_active_time_segment(segment)
+        {
+            return state.handle_time_key(&stroke.key, stroke.modifiers, rtl);
+        }
+        PickerUpdate::ignored()
+    }
+
+    fn segment_key_allowed(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+        binding: Option<TransactionId>,
+        stroke: &KeyStroke,
+    ) -> bool {
+        let intent = match stroke.key {
+            KeyCode::Arrow(NavDirection::Left | NavDirection::Right) | KeyCode::Escape => {
+                Interaction::Focus
+            }
+            _ => Interaction::Edit,
+        };
+        tree.focused() == Some(node)
+            && binding.is_none_or(|current| current == self.edit_binding)
+            && tree.can_interact_in(tree.interaction_root(node), node, intent)
     }
 
     /// Applies a live AccessKit or other semantic request to a DatePicker input or trigger.

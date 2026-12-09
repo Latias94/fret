@@ -59,6 +59,9 @@ pub(super) fn check_controls<'a>(
         for collision in local.collisions() {
             lint.state_override(collision);
         }
+        for conflict in local.state_conflicts() {
+            lint.state_conflict(conflict);
+        }
         if interactive_button(control, &local) {
             lint.icon_name(control, &local, index);
         }
@@ -77,7 +80,7 @@ pub(super) fn check_controls<'a>(
             );
         }
         lint.multiline_enter(control);
-        lint.degenerate_range(control);
+        lint.degenerate_range(control, tags);
         if control.tag == "accordion" {
             lint.accordion_headings(control, index, tags);
         }
@@ -331,7 +334,7 @@ pub(super) fn check_controls<'a>(
 }
 
 impl SkinLint<'_> {
-    fn degenerate_range(&mut self, node: &BlueprintNode) {
+    fn degenerate_range(&mut self, node: &BlueprintNode, tags: &[CustomTagSpec]) {
         if !matches!(node.tag.as_str(), "slider" | "drag_number" | "stepper") {
             return;
         }
@@ -359,6 +362,45 @@ impl SkinLint<'_> {
                 format!("`{}` has a nonpositive step", node.tag),
                 "set step to a positive number",
             );
+        }
+        if node.tag == "slider"
+            && let (Some(min), Some(max), Some(step), Some(gap)) = (
+                node.prop("min"),
+                node.prop("max"),
+                node.prop("step"),
+                node.prop("min-steps-between-values"),
+            )
+            && let (Some(lower), Some(upper), Some(increment), Some(gap_steps)) = (
+                numeric_literal(min),
+                numeric_literal(max),
+                numeric_literal(step),
+                numeric_literal(gap),
+            )
+            && lower <= upper
+            && increment > 0.0
+            && gap_steps >= 1.0
+            && let Some(thumbs) = static_thumb_count(&node.children, tags)
+            && thumbs >= 2
+        {
+            let required = increment * gap_steps.floor() * (thumbs - 1) as f64;
+            let available = upper - lower;
+            let rounding = available * (4.0 * f64::EPSILON);
+            if required - available > rounding {
+                let mut item = self.warning(
+                    gap.span,
+                    "W121_IMPOSSIBLE_THUMB_SPACING",
+                    format!(
+                        "spacing {thumbs} slider thumbs requires a range of {required}, but the declared range is {available}"
+                    ),
+                    "reduce min-steps-between-values, increase the range, or use fewer thumbs",
+                );
+                item.related_spans = vec![
+                    self.related(min.span, "The minimum bound is declared here"),
+                    self.related(max.span, "The maximum bound is declared here"),
+                    self.related(step.span, "The step size is declared here"),
+                ];
+                self.diagnostics.push(item);
+            }
         }
     }
 
@@ -495,6 +537,37 @@ fn numeric_literal(entry: &BlueprintEntry) -> Option<f64> {
         .as_f64()
         .or_else(|| value.as_i64().map(|value| value as f64))
         .filter(|value| value.is_finite())
+}
+
+fn static_thumb_count(nodes: &[BlueprintNode], tags: &[CustomTagSpec]) -> Option<usize> {
+    let mut count = 0;
+    for node in nodes {
+        if tags
+            .iter()
+            .any(|tag| tag.tag == node.tag && tag.is_part_boundary())
+        {
+            continue;
+        }
+        match node.tag.as_str() {
+            "if" if literal_bool(node.arg(0), false) => continue,
+            "if" if literal_bool(node.arg(0), true) => {}
+            "if" | "else-if" | "else" | "for" | "virtual-for" | "match" | "slot" | "use" => {
+                return None;
+            }
+            _ => {}
+        }
+        if let Some(when) = node.prop("when") {
+            if literal_bool(Some(when), false) {
+                continue;
+            }
+            if !literal_bool(Some(when), true) {
+                return None;
+            }
+        }
+        count += usize::from(text(node.prop("part")) == Some("thumb"));
+        count += static_thumb_count(&node.children, tags)?;
+    }
+    Some(count)
 }
 
 fn has_projection_rule(

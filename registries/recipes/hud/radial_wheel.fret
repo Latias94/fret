@@ -43,7 +43,11 @@ style (.hud-radial-item:selected) {
     border-color: $(hud.accent)
 }
 style (.hud-radial-item:disabled) {
-    opacity: $(hud.disabled-opacity)
+    opacity: $(env.high-contrast) == true ? 1 : $(hud.disabled-opacity)
+    bg: $(hud.track)
+    border-color: $(hud.muted)
+    border-style: "dashed"
+    color: $(hud.muted)
 }
 style (.hud-radial-cancel) {
     min-height: 32px

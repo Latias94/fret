@@ -4,7 +4,12 @@
 //! caller-captured observations with zero wall-clock, filesystem, or GPU dependencies.
 
 use fret_base::{BaseRuntime, ControlKind, PartId};
-use fret_core::{NodeId, PseudoState, UiTree, paint::PaintCache, semantics::SemanticsFlags};
+use fret_core::{
+    NodeId, OccupantId, PseudoState, SeatId, UiTree,
+    behaviors::{Interaction, LayerKind},
+    paint::PaintCache,
+    semantics::{SemanticsFlags, SemanticsRole},
+};
 use fret_render::{ClipPolygon, ClipShape, Color, DrawCmd, DrawList, Rect};
 
 use super::{
@@ -21,6 +26,7 @@ struct FocusPaintBand {
     quad_rect: Rect,
     strips: Vec<Rect>,
     inset: bool,
+    clipped: bool,
     imprecise: bool,
     occluded_translucent: bool,
 }
@@ -48,6 +54,66 @@ pub fn inspect_drawlist_focus(
     focused: &DrawList,
     paint: &PaintCache,
     backdrop: Color,
+) -> Option<OracleFinding> {
+    let target = tree.focused()?;
+    let in_overlay = std::iter::successors(Some(target), |&node| tree.parent(node))
+        .any(|node| tree.layer_surface(node) == Some(root));
+    inspect_focus_frame(
+        tree,
+        root,
+        surface,
+        (resting, focused),
+        paint,
+        backdrop,
+        in_overlay,
+    )
+}
+
+/// Checks a settled 2× overlay or inline list after moving keyboard focus.
+/// The resting frame should have the same scroll position and layout as the focused frame.
+pub fn inspect_text_scale_overlay_focus(
+    tree: &UiTree,
+    root: NodeId,
+    surface: Rect,
+    resting: &DrawList,
+    focused: &DrawList,
+    paint: &PaintCache,
+    backdrop: Color,
+) -> OracleFinding {
+    let mut finding = inspect_focus_frame(
+        tree,
+        root,
+        surface,
+        (resting, focused),
+        paint,
+        backdrop,
+        true,
+    )
+    .unwrap_or_else(|| {
+        OracleFinding::new(
+            "text-scale-2x-overlay-focus",
+            OracleVerdict::Fail,
+            OracleStatus::Enforced,
+            "The 2× overlay or list did not establish visible keyboard focus",
+            Measurements::Focus {
+                indicator_node_id: None,
+                visible_bounds: None,
+                contrast: None,
+            },
+        )
+    });
+    finding.rule_id = "text-scale-2x-overlay-focus".into();
+    finding
+}
+
+fn inspect_focus_frame(
+    tree: &UiTree,
+    root: NodeId,
+    surface: Rect,
+    (resting, focused): (&DrawList, &DrawList),
+    paint: &PaintCache,
+    backdrop: Color,
+    require_unclipped: bool,
 ) -> Option<OracleFinding> {
     let target = tree.focused()?;
     if tree.interaction_root(target) != root
@@ -86,6 +152,7 @@ pub fn inspect_drawlist_focus(
     let focused_bands = extract_paint_bands(focused, surface);
 
     let mut best: Option<(NodeId, Rect, Option<f32>, bool)> = None;
+    let mut clipped = None;
     for band in &focused_bands {
         let Some(visible) = band.visible() else {
             continue;
@@ -99,6 +166,10 @@ pub fn inspect_drawlist_focus(
         }) else {
             continue;
         };
+        if require_unclipped && band.clipped {
+            clipped.get_or_insert((owner, visible));
+            continue;
+        }
         let uncertain = band.imprecise || band.occluded_translucent;
         let contrast = background(tree, owner, band.inset, backdrop)
             .map(|bg| contrast_ratio(over(band.color, bg), bg));
@@ -118,7 +189,7 @@ pub fn inspect_drawlist_focus(
         Some((owner, visible, Some(ratio), false)) if ratio >= 3.0 => (
             OracleVerdict::Pass,
             OracleStatus::Enforced,
-            "Focused DrawList emits a visible, unclipped focus indicator meeting 3:1 contrast",
+            "Focused DrawList emits a visible focus indicator meeting 3:1 contrast",
             Measurements::Focus {
                 indicator_node_id: Some(owner),
                 visible_bounds: Some(visible),
@@ -158,6 +229,17 @@ pub fn inspect_drawlist_focus(
                 contrast: None,
             },
             Some(CoverageLimit::UnknownPaintBackdrop),
+        ),
+        None if clipped.is_some() => (
+            OracleVerdict::Fail,
+            OracleStatus::Enforced,
+            "The focused stroke is cut by the surface or an active clip",
+            Measurements::Focus {
+                indicator_node_id: clipped.map(|(owner, _)| owner),
+                visible_bounds: clipped.map(|(_, visible)| visible),
+                contrast: None,
+            },
+            None,
         ),
         None => (
             OracleVerdict::Fail,
@@ -428,7 +510,7 @@ pub fn inspect_long_overlay_scrollability(
 }
 
 /// Companion check for `FRT-RT-011`: after replaying keyboard `End` or wheel scroll, verifies
-/// that `last_item` intersects both the scroll container's visible viewport and `viewport`.
+/// that `last_item` can receive a hit in its visible area or is the visible keyboard target.
 pub fn inspect_overlay_tail_reachability(
     tree: &UiTree,
     viewport: Rect,
@@ -461,7 +543,33 @@ pub fn inspect_overlay_tail_reachability(
     let visible = item_bounds
         .intersection(scroll_clip)
         .and_then(|rect| rect.intersection(viewport));
-    if visible.is_none_or(|rect| rect.width <= EPS || rect.height <= EPS) {
+    let root = tree.interaction_root(scroller);
+    let within_item = |node| node == last_item || is_ancestor_of(tree, last_item, node);
+    let active_item = tree.focused().is_some_and(|focused| {
+        within_item(focused)
+            || tree
+                .semantic_node(focused)
+                .and_then(|node| node.active_descendant)
+                == Some(last_item)
+    });
+    let reachable = visible.is_some_and(|visible| {
+        visible.width > EPS
+            && visible.height > EPS
+            && tree.is_available(last_item)
+            && [0.5, 0.25, 0.75].into_iter().any(|x| {
+                [0.5, 0.25, 0.75].into_iter().any(|y| {
+                    let point = [
+                        visible.x + x * visible.width,
+                        visible.y + y * visible.height,
+                    ];
+                    tree.hit_test(root, point).is_some_and(within_item)
+                        || active_item
+                            && tree.can_interact_in(root, last_item, Interaction::Activate)
+                            && tree.inspect_hit_test(root, point).is_some_and(within_item)
+                })
+            })
+    });
+    if !reachable {
         guards.push("tail_item_not_in_visible_hit_area".into());
     }
     let (verdict, message) = if guards.is_empty() {
@@ -483,6 +591,316 @@ pub fn inspect_overlay_tail_reachability(
         Measurements::Constraints { guards },
     )
     .at(tree, last_item)
+}
+
+/// A target behind the modal which can receive focus and be picked at `point`
+/// once the modal closes. Use a surviving target if the opener is removed.
+#[derive(Debug, Clone, Copy)]
+pub struct ModalExitProbe {
+    pub seat: SeatId,
+    pub target: NodeId,
+    pub point: [f32; 2],
+}
+
+/// Checks a settled close or unmount against the live layer, hit, and focus routes.
+/// `modal` is the former layer root, even if it is no longer retained.
+pub fn inspect_stale_modal_backdrop(
+    tree: &UiTree,
+    surface: NodeId,
+    modal: NodeId,
+    probe: ModalExitProbe,
+) -> OracleFinding {
+    let mut guards = modal_exit_residue(tree, surface, modal);
+    if tree.kind(probe.target).is_none()
+        || tree.interaction_root(probe.target) != surface
+        || within_node(tree, probe.target, modal)
+        || !tree
+            .visual_bounds(probe.target)
+            .is_some_and(|bounds| bounds.contains(probe.point[0], probe.point[1]))
+    {
+        return if guards.is_empty() {
+            modal_exit_finding(
+                tree,
+                modal,
+                guards,
+                OracleVerdict::NeedsReview,
+                "The modal exit probe needs a visible target outside the closing modal",
+            )
+            .limited(CoverageLimit::HostFixtureIncomplete)
+        } else {
+            stale_modal_failure(tree, modal, guards)
+        };
+    }
+    if tree
+        .pointer_modal_shield_at(surface, probe.point)
+        .is_some_and(|layer| layer.root == modal)
+        || !tree
+            .hit_test(surface, probe.point)
+            .is_some_and(|hit| within_node(tree, hit, probe.target))
+    {
+        guards.push("backdrop_intercepts_pointer".into());
+    }
+    if !tree.can_interact_for_seat(surface, probe.seat, probe.target, Interaction::Focus) {
+        guards.push("focus_route_remains_blocked".into());
+    }
+    if !guards.is_empty() {
+        stale_modal_failure(tree, modal, guards)
+    } else if tree.layer_surface(modal) == Some(surface) && tree.is_exiting_subtree(modal) {
+        modal_exit_finding(
+            tree,
+            modal,
+            guards,
+            OracleVerdict::NeedsReview,
+            "The modal exit is still animating",
+        )
+        .limited(CoverageLimit::UnsettledMotion)
+    } else {
+        modal_exit_finding(
+            tree,
+            modal,
+            guards,
+            OracleVerdict::Pass,
+            "The modal released its backdrop, pointer route, and focus trap",
+        )
+    }
+}
+
+fn modal_exit_residue(tree: &UiTree, surface: NodeId, modal: NodeId) -> Vec<String> {
+    let mut guards = Vec::new();
+    if tree.layer_surface(modal) == Some(surface) && !tree.is_exiting_subtree(modal) {
+        guards.push("modal_layer_remains_presented".into());
+    }
+    if let Some(scope) = tree.scope_tree().presentation_scope(modal)
+        && scope.surface_root == Some(surface)
+        && scope.active
+    {
+        if scope.policy.pointer {
+            guards.push("modal_pointer_scope_remains_active".into());
+        }
+        if scope.policy.traps_tab {
+            guards.push("modal_focus_scope_remains_active".into());
+        }
+    }
+    if tree.focused_seats().any(|(seat, node)| {
+        tree.focus_surface(seat) == Some(surface) && within_node(tree, node, modal)
+    }) {
+        guards.push("focus_remains_inside_closed_modal".into());
+    }
+    guards
+}
+
+fn stale_modal_failure(tree: &UiTree, modal: NodeId, guards: Vec<String>) -> OracleFinding {
+    modal_exit_finding(
+        tree,
+        modal,
+        guards,
+        OracleVerdict::Fail,
+        "The closed modal still presents a layer or blocks input or focus",
+    )
+}
+
+fn modal_exit_finding(
+    tree: &UiTree,
+    modal: NodeId,
+    guards: Vec<String>,
+    verdict: OracleVerdict,
+    message: &str,
+) -> OracleFinding {
+    OracleFinding::new(
+        "stale-modal-backdrop",
+        verdict,
+        if verdict == OracleVerdict::NeedsReview {
+            OracleStatus::Measured
+        } else {
+            OracleStatus::Enforced
+        },
+        message,
+        Measurements::Constraints { guards },
+    )
+    .at(tree, modal)
+}
+
+/// Identifies the authored invalid-state cue whose visibility the scenario expects.
+#[derive(Debug, Clone, Copy)]
+pub enum ValidationCue {
+    /// A dedicated feedback node, such as error text, an icon, or an error badge.
+    Marker(NodeId),
+    /// A border, ring, or inset shadow of the given color on the named node.
+    Stroke { owner: NodeId, color: Color },
+}
+
+/// Captures one phase of validation from the retained tree and its painted frame.
+#[derive(Debug, Clone, Copy)]
+pub struct ValidationFrame {
+    target: Option<OccupantId>,
+    focused: bool,
+    invalid: Option<bool>,
+    error: Option<NodeId>,
+    visible_cue: Option<bool>,
+}
+
+impl ValidationFrame {
+    /// Supply a settled frame and its damage-tracked paint cache. The semantic
+    /// target is the field's focus owner, and the cue may be on a different node.
+    pub fn capture(
+        tree: &UiTree,
+        root: NodeId,
+        surface: Rect,
+        target: NodeId,
+        cue: ValidationCue,
+        draw: &DrawList,
+        paint: &PaintCache,
+    ) -> Self {
+        let exposed = |node| {
+            tree.interaction_root(node) == root
+                && tree.eligibility(node).is_a11y_projected()
+                && !tree
+                    .semantic_flags(node)
+                    .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DEBUG_OVERLAY)
+        };
+        let semantic = tree.semantic_node(target).filter(|_| exposed(target));
+        Self {
+            target: tree.occupant_id(target),
+            focused: tree.focused() == Some(target),
+            invalid: semantic
+                .as_ref()
+                .map(|node| node.flags.contains(SemanticsFlags::INVALID)),
+            error: semantic
+                .and_then(|node| node.properties?.error_message)
+                .filter(|&node| {
+                    node != target
+                        && exposed(node)
+                        && !tree.semantic_flags(node).contains(SemanticsFlags::SECRET)
+                }),
+            visible_cue: validation_cue_visible(tree, root, surface, cue, draw, paint),
+        }
+    }
+}
+
+fn validation_cue_visible(
+    tree: &UiTree,
+    root: NodeId,
+    surface: Rect,
+    cue: ValidationCue,
+    draw: &DrawList,
+    paint: &PaintCache,
+) -> Option<bool> {
+    let owner = match cue {
+        ValidationCue::Marker(node) | ValidationCue::Stroke { owner: node, .. } => node,
+    };
+    let mut records = paint.inspect_paint_bounds(tree.id(), root)?;
+    let painted = super::presents_public_text(tree, owner)
+        && !tree.is_exiting_subtree(owner)
+        && records.any(|(node, bounds)| {
+            node == owner && bounds.is_some_and(|bounds| surface.intersection(bounds).is_some())
+        });
+    let ValidationCue::Stroke { color, .. } = cue else {
+        return Some(painted);
+    };
+    let same_ink =
+        |ink: Color| ink.a > 0.0 && close_color(Color { a: 1.0, ..ink }, Color { a: 1.0, ..color });
+    let declares_ink = tree.style(owner).is_some_and(|style| {
+        same_ink(style.border_color)
+            || style.decoration.as_ref().is_some_and(|decoration| {
+                same_ink(decoration.ring_color)
+                    || decoration
+                        .shadows
+                        .iter()
+                        .any(|shadow| shadow.inset && same_ink(shadow.color))
+            })
+    });
+    Some(
+        painted
+            && declares_ink
+            && tree.visual_bounds(owner).is_some_and(|bounds| {
+                extract_paint_bands(draw, surface).iter().any(|band| {
+                    same_ink(band.color)
+                        && quad_rect_matches_owner(band.quad_rect, bounds)
+                        && band.visible().is_some_and(|visible| {
+                            paint_owner_matches(tree, paint, root, owner, visible)
+                        })
+                        && !band.imprecise
+                        && !band.occluded_translucent
+                })
+            }),
+    )
+}
+
+/// Checks `valid → invalid+focused → invalid+blurred → fixed` for one retained
+/// field. An optional expected error relation is required in both invalid frames.
+/// A relation observed in the focused frame must also survive blur.
+pub fn inspect_validation_persistence(
+    tree: &UiTree,
+    [valid, focused, blurred, fixed]: [ValidationFrame; 4],
+    expected_error: Option<NodeId>,
+) -> OracleFinding {
+    let expected_error = expected_error.or(focused.error);
+    let mut guards = Vec::new();
+    if valid.target.is_none()
+        || [focused, blurred, fixed]
+            .iter()
+            .any(|frame| frame.target != valid.target)
+        || !fixed.target.is_some_and(|target| target.is_live_in(tree))
+    {
+        guards.push("validation_target_changed".into());
+    }
+    if !focused.focused || blurred.focused {
+        guards.push("validation_focus_transition_missing".into());
+    }
+    let mut missing_paint = false;
+    for (name, frame, invalid) in [
+        ("valid", valid, false),
+        ("invalid_focused", focused, true),
+        ("invalid_blurred", blurred, true),
+        ("fixed", fixed, false),
+    ] {
+        if frame.invalid != Some(invalid) {
+            guards.push(format!("{name}_invalid_semantics_mismatch"));
+        }
+        if frame.error != expected_error.filter(|_| invalid) {
+            guards.push(format!("{name}_error_relation_mismatch"));
+        }
+        match frame.visible_cue {
+            Some(visible) if visible != invalid => {
+                guards.push(format!("{name}_invalid_paint_mismatch"))
+            }
+            None => missing_paint = true,
+            _ => {}
+        }
+    }
+    let (verdict, status, message) = if !guards.is_empty() {
+        (
+            OracleVerdict::Fail,
+            OracleStatus::Enforced,
+            "The field's invalid paint or accessibility did not track validation through blur and correction",
+        )
+    } else if missing_paint {
+        (
+            OracleVerdict::NeedsReview,
+            OracleStatus::Measured,
+            "The validation replay needs tracked paint in all four frames",
+        )
+    } else {
+        (
+            OracleVerdict::Pass,
+            OracleStatus::Enforced,
+            "The field retains invalid paint and accessibility on blur and clears both after correction",
+        )
+    };
+    let mut finding = OracleFinding::new(
+        "validation-persistence",
+        verdict,
+        status,
+        message,
+        Measurements::Constraints { guards },
+    );
+    if let Some(target) = fixed.target.filter(|target| target.is_live_in(tree)) {
+        finding = finding.at(tree, target.node);
+    }
+    if missing_paint {
+        finding.coverage_limit = Some(CoverageLimit::HostFixtureIncomplete);
+    }
+    finding
 }
 
 /// Live accessibility/appearance preference toggled while an overlay remains open (`FRT-RT-012`).
@@ -534,6 +952,34 @@ pub fn inspect_interactive_preference_replay(
     tree: Option<&UiTree>,
     node: Option<NodeId>,
 ) -> OracleFinding {
+    if replay.dismiss_exit_closed
+        && let (Some(tree), Some(control)) = (tree, node)
+    {
+        let surface = tree.interaction_root(control);
+        for candidate in tree.node_ids().filter(|&candidate| {
+            tree.scope_tree().presentation_scope(candidate).is_some()
+                && within_node(tree, candidate, control)
+                && (tree.state_attr(candidate, "data-state") == Some("closed")
+                    || !tree.is_painted(candidate))
+        }) {
+            let modal = tree
+                .layers()
+                .paint_order_in(surface)
+                .any(|layer| layer.root == candidate && layer.kind == LayerKind::Modal)
+                || tree.semantic_node(candidate).is_some_and(|node| {
+                    matches!(
+                        node.role,
+                        SemanticsRole::Dialog | SemanticsRole::AlertDialog
+                    )
+                });
+            if modal {
+                let residue = modal_exit_residue(tree, surface, candidate);
+                if !residue.is_empty() {
+                    return stale_modal_failure(tree, candidate, residue);
+                }
+            }
+        }
+    }
     let mut guards = Vec::new();
     if !replay.opened {
         guards.push("overlay_failed_to_open".into());
@@ -880,7 +1326,7 @@ fn extract_paint_bands(list: &DrawList, surface: Rect) -> Vec<FocusPaintBand> {
                         (bounds.height - widths[2] - widths[3]).max(0.0),
                     );
                     let inner = transform_rect(matrix, local_inner);
-                    let strips = visible_frame_strips(rect, inner, clip);
+                    let (strips, clipped) = visible_frame_strips(rect, inner, clip);
                     if !strips.is_empty() {
                         let imprecise = active_clip_state.has_non_rect
                             && !strips_proven_in_safe_clip(&strips, active_clip_state.safe_inner);
@@ -889,6 +1335,7 @@ fn extract_paint_bands(list: &DrawList, surface: Rect) -> Vec<FocusPaintBand> {
                             quad_rect: rect,
                             strips,
                             inset: true,
+                            clipped,
                             imprecise,
                             occluded_translucent: false,
                         });
@@ -902,7 +1349,7 @@ fn extract_paint_bands(list: &DrawList, surface: Rect) -> Vec<FocusPaintBand> {
                         let local_inner = inflate_rect(bounds, dec.ring_offset);
                         let outer = transform_rect(matrix, local_outer);
                         let inner = transform_rect(matrix, local_inner);
-                        let strips = visible_frame_strips(outer, inner, clip);
+                        let (strips, clipped) = visible_frame_strips(outer, inner, clip);
                         if !strips.is_empty() {
                             let imprecise = active_clip_state.has_non_rect
                                 && !strips_proven_in_safe_clip(
@@ -914,6 +1361,7 @@ fn extract_paint_bands(list: &DrawList, surface: Rect) -> Vec<FocusPaintBand> {
                                 quad_rect: rect,
                                 strips,
                                 inset: dec.ring_offset < 0.0,
+                                clipped,
                                 imprecise,
                                 occluded_translucent: false,
                             });
@@ -934,6 +1382,7 @@ fn extract_paint_bands(list: &DrawList, surface: Rect) -> Vec<FocusPaintBand> {
                                 quad_rect: rect,
                                 strips,
                                 inset: true,
+                                clipped: !close_rect(rect, visible),
                                 imprecise,
                                 occluded_translucent: false,
                             });
@@ -999,13 +1448,13 @@ fn subtract_rect_from_strips(strips: &[Rect], occluder: Rect) -> Vec<Rect> {
     next
 }
 
-fn surface_scroll_viewport(tree: &UiTree, scroller: NodeId) -> Option<Rect> {
+pub(super) fn surface_scroll_viewport(tree: &UiTree, scroller: NodeId) -> Option<Rect> {
     tree.scroll_viewport_rect(scroller)
         .and_then(|local| tree.visual_rect(scroller, local))
         .or_else(|| tree.visual_bounds(scroller))
 }
 
-fn is_ancestor_of(tree: &UiTree, ancestor: NodeId, mut node: NodeId) -> bool {
+pub(super) fn is_ancestor_of(tree: &UiTree, ancestor: NodeId, mut node: NodeId) -> bool {
     while let Some(parent) = tree.parent(node) {
         if parent == ancestor {
             return true;
@@ -1013,6 +1462,10 @@ fn is_ancestor_of(tree: &UiTree, ancestor: NodeId, mut node: NodeId) -> bool {
         node = parent;
     }
     false
+}
+
+fn within_node(tree: &UiTree, node: NodeId, ancestor: NodeId) -> bool {
+    node == ancestor || is_ancestor_of(tree, ancestor, node)
 }
 
 /// Finds the deepest vertical scroll container within `content` that presents all `items`.
@@ -1091,12 +1544,12 @@ fn inflate_rect(rect: Rect, pad: f32) -> Rect {
     )
 }
 
-fn visible_frame_strips(outer: Rect, inner: Rect, clip: Rect) -> Vec<Rect> {
+fn visible_frame_strips(outer: Rect, inner: Rect, clip: Rect) -> (Vec<Rect>, bool) {
     let right = outer.x + outer.width;
     let bottom = outer.y + outer.height;
     let inner_right = inner.x + inner.width;
     let inner_bottom = inner.y + inner.height;
-    [
+    let bands = [
         Rect::new(outer.x, outer.y, outer.width, (inner.y - outer.y).max(0.0)),
         Rect::new(
             outer.x,
@@ -1111,12 +1564,18 @@ fn visible_frame_strips(outer: Rect, inner: Rect, clip: Rect) -> Vec<Rect> {
             (right - inner_right).max(0.0),
             inner.height,
         ),
-    ]
-    .into_iter()
-    .filter(|band| band.width > 0.0 && band.height > 0.0)
-    .filter_map(|band| band.intersection(clip))
-    .filter(|band| band.width > 0.0 && band.height > 0.0)
-    .collect()
+    ];
+    let mut visible = Vec::new();
+    let mut clipped = false;
+    for band in bands
+        .into_iter()
+        .filter(|band| band.width > 0.0 && band.height > 0.0)
+    {
+        let hit = band.intersection(clip);
+        clipped |= hit.is_none_or(|hit| !close_rect(hit, band));
+        visible.extend(hit);
+    }
+    (visible, clipped)
 }
 
 fn identity_matrix() -> [[f32; 4]; 4] {

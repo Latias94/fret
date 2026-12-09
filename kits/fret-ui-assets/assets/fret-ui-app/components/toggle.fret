@@ -38,6 +38,9 @@ style (.app-toggle:checked:active:not(:disabled)) {
     border-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.info) : $(accent.primary)
     @transition(bg, 0.0ms, "linear")
 }
+style (.app-toggle:is(:invalid, .invalid):not(:disabled)) {
+    border-color: alpha($(status.danger), 0.8)
+}
 style (.app-toggle:focus-visible:not(:disabled)) {
     border-color: $(border.focus)
     box-shadow: "none"

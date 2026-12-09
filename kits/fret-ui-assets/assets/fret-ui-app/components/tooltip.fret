@@ -14,14 +14,11 @@ style (.app-tooltip-panel) {
     padding: $(space.sm)
     gap: 0px
     pointer-filter: "ignore-tree"
-    opacity: 0
-}
-style (.app-tooltip-panel[data-state="closed"]) {
-    opacity: 0
-}
-style (.app-tooltip-panel[data-state="open"]) {
     opacity: 1
     @transition(opacity, 100ms, "ease-out")
+}
+style (.app-tooltip-panel:is(:starting, :ending, [data-state="closed"])) {
+    opacity: 0
 }
 style (.app-tooltip-panel[data-instant="group"]) {
     @transition(opacity, 0ms, "linear")
@@ -31,8 +28,13 @@ style (.app-hover-card) {
     align-items: "start"
 }
 style (.app-hover-card-panel) {
-    gap: $(space.sm)
     padding: $(space.md)
+}
+style (.app-hover-card-body) {
+    min-height: 0px
+    flex-direction: "column"
+    gap: $(space.sm)
+    overscroll-behavior: "contain"
 }
 // A trigger slot accepts the caller's focusable control without creating another tab stop.
 export template Tooltip {
@@ -139,22 +141,28 @@ export template HoverCard {
             }
             box &hover_card_panel @part(content) {
                 class: "app-overlay-surface app-overlay-motion app-hover-card-panel"
-                width: min(272, $(env.vw) - 2 * $(space.lg))
+                width: min(272, max(0, $(env.vw) - 2 * $(space.lg)))
+                placement-size: "fit-available-main"
+                max-height: max(0, $(self.available-height) ?? ($(env.vh) - 2 * $(space.sm)))
                 labelled-by: "#hover_card_title"
-                described-by: "#hover_card_description"
-                text &hover_card_title {
-                    key: "hover_card_title"
-                    class: "app-overlay-title"
-                    value: title
-                }
-                if (description != "") {
-                    text &hover_card_description {
-                        key: "hover_card_description"
-                        class: "app-overlay-description"
-                        value: description
+                described-by: description != "" ? "#hover_card_description" : null
+                scroll_view &hover_card_body {
+                    class: "app-hover-card-body"
+                    scroll-axis: "vertical"
+                    text &hover_card_title {
+                        key: "hover_card_title"
+                        class: "app-overlay-title"
+                        value: title
                     }
+                    if (description != "") {
+                        text &hover_card_description {
+                            key: "hover_card_description"
+                            class: "app-overlay-description"
+                            value: description
+                        }
+                    }
+                    slot default
                 }
-                slot default
             }
         }
     }

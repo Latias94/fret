@@ -19,6 +19,9 @@ style (.hud-stick) {
     bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
     pointer-filter: "pass"
 }
+style (.hud-stick.held) {
+    bg: $(hud.local-row)
+}
 style (.hud-stick-thumb) {
     position: "absolute"
     width: 34px * $(view.scale)
@@ -28,6 +31,9 @@ style (.hud-stick-thumb) {
     border-color: $(hud.accent)
     bg: $(hud.local-row)
     pointer-filter: "ignore-tree"
+}
+style (.hud-stick-thumb.held) {
+    bg: $(hud.accent)
 }
 style (.hud-touch-actions) {
     flex-wrap: "wrap"
@@ -48,7 +54,13 @@ style (.hud-touch-action) {
     :hover:not(:disabled) { border-color: $(hud.accent) }
     :active:not(:disabled) { bg: $(hud.local-row) }
     :focus-visible { ring-width: $(hud.focus-width); ring-color: $(hud.accent) }
-    :disabled { opacity: $(hud.disabled-opacity); cursor: "auto" }
+    :disabled {
+        bg: $(hud.band)
+        border-color: $(hud.muted)
+        border-style: "dashed"
+        opacity: $(hud.disabled-opacity)
+        cursor: "auto"
+    }
 }
 
 export struct TouchAction {
@@ -58,7 +70,7 @@ export struct TouchAction {
 }
 
 /// Register VirtualStick on the stick part with a host radius matching the themed logical radius.
-/// The host publishes its unit movement vector and owns gesture collection and capture.
+/// The host publishes its unit movement vector and whether the stick owns a pointer.
 export template TouchControls {
     param label: String = "Touch controls"
     param stick_label: String = "Move"
@@ -67,6 +79,7 @@ export template TouchControls {
     param stick_x: Number = 0
     param stick_y: Number = 0
     param sprinting: Bool = false
+    param stick_held: Bool = false
     event activate(RowKey)
     forward root: Props<Layout, Paint, A11y>
 
@@ -76,7 +89,7 @@ export template TouchControls {
         class: "hud-touch-controls"
         role: "group"
         aria-label: label
-        box &stick export @part(stick) {
+        box &stick export @part(stick) @class(held, stick_held) {
             key: "hud-touch-stick"
             class: "hud-stick"
             width: 2 * zone_radius * 1px
@@ -84,8 +97,9 @@ export template TouchControls {
             radius: zone_radius
             role: "group"
             aria-label: stick_label
-            border-color: sprinting ? $(signal.warning) : $(hud.outline)
-            box &thumb {
+            border-color: sprinting ? $(signal.warning) : stick_held ? $(hud.accent) : $(hud.outline)
+            box &thumb @class(held, stick_held) {
+                key: "hud-touch-thumb"
                 class: "hud-stick-thumb"
                 inset-left: 50% - 17px * $(view.scale)
                 inset-top: 50% - 17px * $(view.scale)

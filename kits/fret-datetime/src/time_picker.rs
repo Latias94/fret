@@ -183,11 +183,11 @@ impl TimePickerState {
         }
         let time = self.displayed();
         let (min, max) = self.segment_limits(segment);
-        let (value, step) = match segment {
-            TimeSegment::Hour => (self.options.format.display_hour(time), 1),
-            TimeSegment::Minute => (time.minute(), self.options.step_minutes),
-            TimeSegment::Second => (time.second(), self.options.step_seconds),
-            TimeSegment::Meridiem => (i8::from(time.hour() >= 12), 1),
+        let value = self.segment_number(time, segment);
+        let step = match segment {
+            TimeSegment::Hour | TimeSegment::Meridiem => 1,
+            TimeSegment::Minute => self.options.step_minutes,
+            TimeSegment::Second => self.options.step_seconds,
         };
         let text = if segment == TimeSegment::Meridiem {
             SmolStr::new(self.options.labels.meridiem(value == 1))
@@ -210,7 +210,7 @@ impl TimePickerState {
         modifiers: Modifiers,
         rtl: bool,
     ) -> PickerUpdate<Time> {
-        use KeyCode::{Arrow, Character, Enter, Escape, NumpadEnter};
+        use KeyCode::{Arrow, Character, End, Enter, Escape, Home, NumpadEnter};
         use NavDirection::{Down, Left, Right, Up};
         if modifiers.alt || modifiers.ctrl || modifiers.meta {
             return PickerUpdate::ignored();
@@ -221,6 +221,7 @@ impl TimePickerState {
                 PickerUpdate::handled()
             }
             Arrow(Up | Down) => self.step(*key == Arrow(Up)),
+            Home | End => self.jump_to_segment_edge(*key == End),
             Enter | NumpadEnter => self.commit(),
             Escape => self.cancel(),
             Character(text) if text.eq_ignore_ascii_case("a") => {
@@ -445,6 +446,45 @@ impl TimePickerState {
         }
     }
 
+    fn segment_number(&self, time: Time, segment: TimeSegment) -> i8 {
+        match segment {
+            TimeSegment::Hour => self.options.format.display_hour(time),
+            TimeSegment::Minute => time.minute(),
+            TimeSegment::Second => time.second(),
+            TimeSegment::Meridiem => i8::from(time.hour() >= 12),
+        }
+    }
+
+    fn jump_to_segment_edge(&mut self, end: bool) -> PickerUpdate<Time> {
+        self.reset_digits();
+        let segment = self.active;
+        let time = self.displayed();
+        let (min, max) = self.bounds();
+        let (first, last) = self.segment_limits(segment);
+        // Search the segment in display order. At a time bound, smaller units
+        // may need to move while the chosen value and larger units stay fixed.
+        let next = (first..=last)
+            .map(|value| if end { first + last - value } else { value })
+            .find_map(|value| {
+                let candidate = self.with_segment(time, segment, value)?;
+                let bounded = candidate.clamp(min, max);
+                let same_larger_units = match segment {
+                    TimeSegment::Hour if self.options.format.hour_cycle == HourCycle::Hour12 => {
+                        bounded.hour() / 12 == candidate.hour() / 12
+                    }
+                    TimeSegment::Minute => bounded.hour() == candidate.hour(),
+                    TimeSegment::Second => {
+                        bounded.hour() == candidate.hour() && bounded.minute() == candidate.minute()
+                    }
+                    _ => true,
+                };
+                (same_larger_units && self.segment_number(bounded, segment) == value)
+                    .then_some(bounded)
+            })
+            .unwrap_or_else(|| time.clamp(min, max));
+        self.stage(next, false)
+    }
+
     fn bounds(&self) -> (Time, Time) {
         (
             self.options.min_time.unwrap_or(Time::MIN),
@@ -483,6 +523,21 @@ impl TimePickerState {
         value: i8,
         commit: bool,
     ) -> PickerUpdate<Time> {
+        let Some(time) = self.with_segment(time, segment, value) else {
+            return PickerUpdate::ignored();
+        };
+        let (min, max) = self.bounds();
+        // The composite owns validation and can present an out-of-range draft
+        // on its time segments before accepting a new civil date and time.
+        let draft = if self.edit.is_embedded() {
+            time
+        } else {
+            time.clamp(min, max)
+        };
+        self.stage(draft, commit)
+    }
+
+    fn with_segment(&self, time: Time, segment: TimeSegment, value: i8) -> Option<Time> {
         let edit = time.with();
         let edit = match segment {
             TimeSegment::Hour if self.options.format.hour_cycle == HourCycle::Hour12 => {
@@ -493,11 +548,7 @@ impl TimePickerState {
             TimeSegment::Second => edit.second(value),
             TimeSegment::Meridiem => edit.hour(to_24_hour(time.hour(), value == 1)),
         };
-        let (min, max) = self.bounds();
-        match edit.build() {
-            Ok(time) => self.stage(time.clamp(min, max), commit),
-            Err(_) => PickerUpdate::ignored(),
-        }
+        edit.build().ok()
     }
 
     fn stage(&mut self, time: Time, commit: bool) -> PickerUpdate<Time> {

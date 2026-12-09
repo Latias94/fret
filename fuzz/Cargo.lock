@@ -234,6 +234,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-cpu"
+version = "0.2.0"
+dependencies = [
+ "fret-render",
+ "rustc-hash",
+ "swash",
+]
+
+[[package]]
 name = "fret-data"
 version = "0.2.0"
 dependencies = [
@@ -278,12 +287,17 @@ dependencies = [
 name = "fret-fuzz"
 version = "0.0.0"
 dependencies = [
+ "fret-a11y",
  "fret-core",
+ "fret-cpu",
  "fret-data",
  "fret-datetime",
  "fret-game",
+ "fret-render",
+ "fret-syntax",
  "fret-table",
  "fret-test",
+ "fret-tooling",
  "libfuzzer-sys",
  "serde_json",
 ]

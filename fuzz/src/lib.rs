@@ -1,6 +1,16 @@
 //! Shared entry points for libFuzzer and deterministic corpus tests.
 
+mod a11y_actions;
+mod cpu_raster;
+mod data_patch;
+mod lsp_incremental;
+
 use std::sync::OnceLock;
+
+pub use a11y_actions::{A11yActionsReport, a11y_actions};
+pub use cpu_raster::{CpuRasterReport, cpu_raster};
+pub use data_patch::{DataPatchReport, data_patch};
+pub use lsp_incremental::{LspIncrementalReport, lsp_incremental};
 
 use fret_core::{
     ChangeSource, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeKind,
@@ -185,6 +195,87 @@ pub fn sample_fretsym() -> &'static [u8] {
     &reference_fretb().fretsym
 }
 
+const FRETB_HEADER_BYTES: usize = 20 + 64;
+
+fn repair_fretb_digest(bytes: &mut [u8]) {
+    if bytes.len() >= FRETB_HEADER_BYTES {
+        let payload = &bytes[FRETB_HEADER_BYTES..];
+        let raw = fret_data::sha256_digest(payload);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (i, &byte) in raw.iter().enumerate() {
+            bytes[20 + i * 2] = HEX[usize::from(byte >> 4)];
+            bytes[20 + i * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+        }
+    }
+}
+
+/// Builds deterministic layer-specific FRETB2 mutations whose outer container SHA-256 digest
+/// is recomputed (except for the digest corruption case), allowing corpus tests and fuzzers
+/// to penetrate past framing into proof, manifest pin, TOC, and record decoding.
+#[must_use]
+pub fn sample_fretb_layer_mutations() -> Vec<(&'static str, Vec<u8>)> {
+    let base = sample_fretb_v2();
+    let payload = &base[FRETB_HEADER_BYTES..];
+    let proof_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let manifest_offset = FRETB_HEADER_BYTES + 4 + proof_len;
+    let toc_len_offset = manifest_offset + 64;
+    let toc_len =
+        u32::from_le_bytes(base[toc_len_offset..toc_len_offset + 4].try_into().unwrap()) as usize;
+    let record_offset = toc_len_offset + 4 + toc_len;
+
+    // 1. Corrupt outer digest only -> FretbError::Digest.
+    let mut bad_digest = base.to_vec();
+    bad_digest[20] = if bad_digest[20] == b'0' { b'1' } else { b'0' };
+
+    // 2. Corrupt proof section + repair outer digest -> penetrates digest check into proof decode.
+    let mut bad_proof = base.to_vec();
+    if proof_len > 0 {
+        bad_proof[FRETB_HEADER_BYTES + 4] ^= 0xff;
+    }
+    repair_fretb_digest(&mut bad_proof);
+
+    // 3. Corrupt 64-byte manifest pin + repair outer digest -> penetrates digest & proof into manifest check.
+    let mut bad_manifest_pin = base.to_vec();
+    bad_manifest_pin[manifest_offset] = if bad_manifest_pin[manifest_offset] == b'0' {
+        b'f'
+    } else {
+        b'0'
+    };
+    repair_fretb_digest(&mut bad_manifest_pin);
+
+    // 4. Corrupt TOC span entry + repair outer digest -> penetrates digest & proof into TOC validation.
+    let mut bad_toc = base.to_vec();
+    if toc_len > 4 {
+        bad_toc[toc_len_offset + 4] ^= 0x01;
+    }
+    repair_fretb_digest(&mut bad_toc);
+
+    // 5. Corrupt template record bytes + repair outer digest -> penetrates TOC into template decode.
+    let mut bad_record = base.to_vec();
+    if record_offset + 8 < bad_record.len() {
+        let last = bad_record.len() - 1;
+        bad_record[last] ^= 0x7f;
+    }
+    repair_fretb_digest(&mut bad_record);
+
+    // 6. Corrupt FRETSYM binding digest & symbol table bytes.
+    let mut bad_fretsym = sample_fretsym().to_vec();
+    if bad_fretsym.len() > 24 {
+        bad_fretsym[20] ^= 0x33;
+        let last = bad_fretsym.len() - 1;
+        bad_fretsym[last] ^= 0x55;
+    }
+
+    vec![
+        ("bad_digest", bad_digest),
+        ("bad_proof", bad_proof),
+        ("bad_manifest_pin", bad_manifest_pin),
+        ("bad_toc_span", bad_toc),
+        ("bad_record", bad_record),
+        ("bad_fretsym", bad_fretsym),
+    ]
+}
+
 /// Exercises `.fretb` archive framing, template decoding, proof/digest admission,
 /// sandbox policy checks, and `.fretsym` debug map parsing against arbitrary bytes.
 pub fn decode_fretb(input: &[u8]) -> Option<Result<(), FretbError>> {
@@ -231,6 +322,8 @@ pub struct LayoutBidiReport {
     pub nodes: usize,
     pub editors: usize,
     pub layout_passes: usize,
+    pub ime_preedits: usize,
+    pub ime_commits: usize,
 }
 
 fn extreme_length(tag: u8, payload: u8) -> Length {
@@ -444,6 +537,9 @@ pub fn layout_bidi(input: &[u8]) -> Option<LayoutBidiReport> {
         tree.set_text_editing(editor, true);
     }
 
+    let mut ime_preedits = 0usize;
+    let mut ime_commits = 0usize;
+
     while cursor < input.len() && layout_passes < 12 {
         let op = input[cursor];
         cursor += 1;
@@ -460,13 +556,44 @@ pub fn layout_bidi(input: &[u8]) -> Option<LayoutBidiReport> {
                     },
                     Default::default(),
                 );
+                if editors
+                    .iter()
+                    .any(|&editor| tree.marked_range_utf16(editor).is_some())
+                {
+                    ime_preedits += 1;
+                }
             }
             1 => {
+                let before: Vec<String> = editors
+                    .iter()
+                    .map(|&editor| {
+                        tree.text_edit(editor)
+                            .map(|edit| edit.draft().to_owned())
+                            .unwrap_or_else(|| match tree.kind(editor) {
+                                Some(NodeKind::Text(text)) => text.to_string(),
+                                _ => String::new(),
+                            })
+                    })
+                    .collect();
                 let _ = tree.dispatch(
                     root,
                     InputEvent::TextCommit(sample_bidi_text(arg).into()),
                     Default::default(),
                 );
+                let changed = editors.iter().zip(&before).any(|(&editor, prev)| {
+                    let after = tree
+                        .text_edit(editor)
+                        .map(|edit| edit.draft())
+                        .or_else(|| match tree.kind(editor) {
+                            Some(NodeKind::Text(text)) => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("");
+                    after != prev.as_str()
+                });
+                if changed {
+                    ime_commits += 1;
+                }
             }
             2 => {
                 let _ = tree.dispatch(
@@ -587,5 +714,7 @@ pub fn layout_bidi(input: &[u8]) -> Option<LayoutBidiReport> {
         nodes: nodes.len(),
         editors: editors.len(),
         layout_passes,
+        ime_preedits,
+        ime_commits,
     })
 }

@@ -51,6 +51,7 @@ pub fn overlay_marks(findings: &[OracleFinding], size: [u32; 2], scale: f32) -> 
             Measurements::Text { .. }
             | Measurements::Contrast { .. }
             | Measurements::ConcentricRadius { .. }
+            | Measurements::GlyphCoverage { .. }
             | Measurements::GlyphDescender { .. } => finding.visual_bounds,
             Measurements::TextScalePair {
                 new_overlap: Some(bounds),

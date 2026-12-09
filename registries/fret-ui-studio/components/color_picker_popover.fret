@@ -105,7 +105,7 @@ layer components {
         width: 0px
         min-width: 0px
         flex-grow: 1
-        height: $(density.input)
+        min-height: max($(density.input) * 1px, $(font.size-sm) * 1.6 + 2px)
         padding-start: $(space.md)
         padding-end: $(space.md)
         bg: $(surface.input)
@@ -120,6 +120,7 @@ layer components {
         color: $(text.primary)
     }
     style (.studio-color-hex:invalid) {
+        bg: $(status.danger-tint)
         border-color: $(status.danger)
     }
     style (.studio-color-hex:hover:not(:invalid)) {

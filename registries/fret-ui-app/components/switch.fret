@@ -22,6 +22,9 @@ style (.app-switch:active:not(:disabled)) {
     bg: $(surface.pressed)
     @transition(bg, 0.0ms, "linear")
 }
+style (.app-switch:is(:invalid, .invalid):not(:disabled)) {
+    border-color: alpha($(status.danger), 0.8)
+}
 style (.app-switch:focus-visible:not(:disabled)) {
     border-color: $(border.focus)
     ring-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 3

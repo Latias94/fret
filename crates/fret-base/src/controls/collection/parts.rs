@@ -399,10 +399,7 @@ impl BaseRuntime {
         {
             collection.sync_selection(&control.value_state.accepted);
         }
-        if !collection.palette()
-            && !collection.querying
-            && !(collection.multi_combobox() && collection.composing(tree))
-        {
+        if !collection.palette() && !collection.querying && !collection.has_active_ime(tree) {
             collection.inline_input_value = if collection.editable()
                 && collection.parts.trigger.is_none()
                 && !collection.multi_combobox()
@@ -484,7 +481,7 @@ impl BaseRuntime {
                     .filter(|request| request.applied && Some(request.origin.key) == transaction)
                     .and_then(|request| request.origin.payload);
                 if let Some(intent) = intent {
-                    self.apply_select_open_intent(tree, surface, id, seat, intent);
+                    self.apply_collection_open_intent(tree, surface, id, seat, intent);
                 }
             }
         }

@@ -60,6 +60,9 @@ style (.app-segments-item:checked:disabled) {
     bg: $(surface.raised)
     border-color: $(border.strong)
 }
+style (.app-segments-item:is(:invalid, .invalid, [data-visual-invalid]):not(:disabled)) {
+    border-color: alpha($(status.danger), 0.8)
+}
 style (.app-segments-item:focus-visible:not(:disabled)) {
     border-color: $(border.focus)
     box-shadow: "none"

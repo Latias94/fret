@@ -38,7 +38,7 @@ use crate::{
 };
 
 use editor::QueryUpdate;
-use input::{SelectOpenIntent, SelectPress};
+use input::{CollectionOpenIntent, SelectPress};
 use parts::{CollectionParts, text_label};
 use popup::CollectionOpenRequest;
 pub(super) use selection::{
@@ -110,6 +110,7 @@ const SELECTION_PROPERTIES: &[PropSpec] = &[
     VALUE.value_properties()[1],
     PropSpec::new("multiple", PropType::Bool),
 ];
+const CLOSE_ON_SELECT: PropSpec = PropSpec::new("close-on-select", PropType::Bool);
 const LIST_PARTS: [ControlPartSpec; 4] = [
     ControlPartSpec::new(CONTENT.0, Count::ZeroOrOne),
     OPTION_PART,
@@ -241,6 +242,7 @@ pub(crate) const SELECT: ControlSpec = ControlSpec {
         SELECTION_PROPERTIES[2],
         PropSpec::new("open", PropType::Bool),
         PropSpec::new("placement-gap", PropType::Scalar),
+        CLOSE_ON_SELECT,
     ],
     focus_owner: Some(TRIGGER),
     active_descendant_target: Some(OPTION),
@@ -275,7 +277,7 @@ pub(crate) const COMBOBOX: ControlSpec = ControlSpec {
         EDITOR_PROPERTIES[2],
         EDITOR_PROPERTIES[3],
         SELECTION_PROPERTIES[2],
-        PropSpec::new("close-on-select", PropType::Bool),
+        CLOSE_ON_SELECT,
         PropSpec::new("loading", PropType::Bool),
         PropSpec::new("local-filter", PropType::Bool),
     ],
@@ -472,7 +474,7 @@ impl Collection {
             multiple: false,
             loading: false,
             filter_locally: true,
-            close_on_select: false,
+            close_on_select: kind != ControlKind::Listbox,
             chip_removals: FxHashMap::default(),
             external: false,
             authored_virtual: false,
@@ -544,8 +546,11 @@ impl Collection {
             self.kind,
             ControlKind::Listbox | ControlKind::Select | ControlKind::Combobox
         ) && prop("multiple") == UiValue::Bool(true);
-        self.close_on_select =
-            self.multi_combobox() && prop("close-on-select") == UiValue::Bool(true);
+        self.close_on_select = if self.kind == ControlKind::Select || self.multi_combobox() {
+            prop("close-on-select").as_bool().unwrap_or(!self.multiple)
+        } else {
+            self.popup() && !self.multiple
+        };
         let mode = if self.multiple {
             SelectionMode::Multiple
         } else {

@@ -15,7 +15,7 @@ pub(super) struct SelectPress {
 }
 
 #[derive(Debug)]
-pub(super) enum SelectOpenIntent {
+pub(super) enum CollectionOpenIntent {
     Typeahead(Typeahead),
     Navigate(KeyCode),
 }
@@ -39,6 +39,22 @@ impl Collection {
             keys |= ControlKeys::SELECT_ALL;
         }
         keys
+    }
+
+    fn open_navigation_index(
+        &self,
+        tree: &UiTree,
+        accepted: &UiValue,
+        key: &KeyCode,
+        seat: SeatId,
+    ) -> Option<usize> {
+        match key {
+            KeyCode::Arrow(NavDirection::Up) if self.selected_index(tree, accepted).is_none() => {
+                self.navigate(tree, None, &KeyCode::End)
+            }
+            KeyCode::Arrow(_) => self.active,
+            _ => self.move_active(tree, accepted, key, seat),
+        }
     }
 }
 
@@ -830,8 +846,10 @@ impl BaseRuntime {
                 let was_closed = popup && !open;
                 if was_closed
                     && self.collection(id).is_some_and(|collection| {
-                        collection.kind == ControlKind::Select
-                            && collection.authored_open == Some(false)
+                        collection.authored_open == Some(false)
+                            && (collection.kind == ControlKind::Select
+                                || collection.kind == ControlKind::Combobox
+                                    && matches!(key, KeyCode::Arrow(_)))
                     })
                 {
                     return self.request_collection_open_with_intent(
@@ -840,7 +858,7 @@ impl BaseRuntime {
                         id,
                         seat,
                         source,
-                        Some(SelectOpenIntent::Navigate(key.clone())),
+                        Some(CollectionOpenIntent::Navigate(key.clone())),
                     );
                 }
                 if was_closed
@@ -861,14 +879,8 @@ impl BaseRuntime {
                     return true;
                 }
                 let accepted = self.controls[id].accepted_value();
-                let next = if was_closed && matches!(key, KeyCode::Arrow(_)) {
-                    if matches!(key, KeyCode::Arrow(NavDirection::Up))
-                        && collection.selected_index(input.tree, accepted).is_none()
-                    {
-                        collection.move_active(input.tree, accepted, &KeyCode::End, seat)
-                    } else {
-                        collection.active
-                    }
+                let next = if was_closed {
+                    collection.open_navigation_index(input.tree, accepted, key, seat)
                 } else {
                     collection
                         .move_active(input.tree, accepted, key, seat)
@@ -1003,7 +1015,7 @@ impl BaseRuntime {
                     id,
                     seat,
                     input.source(),
-                    Some(SelectOpenIntent::Typeahead(typeahead)),
+                    Some(CollectionOpenIntent::Typeahead(typeahead)),
                 );
         }
         if !collection.typeahead.push_for(input.tree, owner, now, text) {
@@ -1030,30 +1042,27 @@ impl BaseRuntime {
         true
     }
 
-    pub(super) fn apply_select_open_intent(
+    pub(super) fn apply_collection_open_intent(
         &mut self,
         tree: &mut UiTree,
         surface: NodeId,
         id: ControlId,
         seat: SeatId,
-        intent: SelectOpenIntent,
+        intent: CollectionOpenIntent,
     ) {
         let control = &mut self.controls[id];
         let Behavior::Collection(collection) = &mut control.behavior else {
             return;
         };
         let accepted = &control.value_state.accepted;
-        let selected = collection.selected_index(tree, accepted);
         let index = match intent {
-            SelectOpenIntent::Typeahead(typeahead) => {
+            CollectionOpenIntent::Typeahead(typeahead) => {
                 collection.typeahead = typeahead;
-                collection.typeahead_match(tree, selected)
+                collection.typeahead_match(tree, collection.selected_index(tree, accepted))
             }
-            SelectOpenIntent::Navigate(KeyCode::Arrow(NavDirection::Up)) if selected.is_none() => {
-                collection.navigate(tree, None, &KeyCode::End)
+            CollectionOpenIntent::Navigate(key) => {
+                collection.open_navigation_index(tree, accepted, &key, seat)
             }
-            SelectOpenIntent::Navigate(KeyCode::Arrow(_)) => collection.active,
-            SelectOpenIntent::Navigate(key) => collection.move_active(tree, accepted, &key, seat),
         };
         if let Some(index) = index {
             self.suspend_collection_hover(id);

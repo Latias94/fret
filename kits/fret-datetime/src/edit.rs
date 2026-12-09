@@ -75,6 +75,10 @@ impl<T: Copy + PartialEq> PickerSession<T> {
         self.embedded = true;
     }
 
+    pub(crate) fn is_embedded(&self) -> bool {
+        self.embedded
+    }
+
     pub(crate) fn session(&self) -> &EditSession<T, T> {
         &self.session
     }

@@ -20,6 +20,10 @@ style (.game-aura) {
     bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
     border-width: $(hud.outline-width)
     radius: $(hud.radius)
+    .expired {
+        bg: $(hud.track)
+        border-style: "dashed"
+    }
 }
 style (.game-aura-stacks) {
     padding-x: $(hud.space-xs) * $(view.scale)
@@ -38,6 +42,8 @@ export struct AuraEffect {
     polarity: AuraPolarity = Buff
     stacks: Int = 1
     remaining_seconds: Number? = null
+    /// Host-projected urgency for a timed effect that still has time remaining.
+    expiring: Bool = false
 }
 
 export template AuraStrip {
@@ -45,6 +51,8 @@ export template AuraStrip {
     param label: String = "Active effects"
     param buff_label: String = "Buff"
     param debuff_label: String = "Debuff"
+    param expiring_label: String = "Expiring"
+    param expired_label: String = "Expired"
     forward root: Props<Layout, Paint, A11y>
 
     row &auras ...root export @part(root) {
@@ -53,15 +61,22 @@ export template AuraStrip {
         aria-label: label
         for aura in (effects) key (aura.id) {
             let debuff = aura.polarity == AuraPolarity::Debuff
-            let ink = debuff ? $(signal.danger) : $(resource.health)
             let stacks = aura.stacks ?? 1
             let seconds = aura.remaining_seconds
-            row &badge {
+            let remaining = max(0, seconds ?? 0)
+            let expired = seconds != null && remaining == 0
+            let expiring = seconds != null && !expired && aura.expiring == true
+            let ink = expired ? $(hud.muted) : debuff ? $(signal.danger) : $(resource.health)
+            let stack_label = stacks == 1 ? "stack" : "stacks"
+            let time_label = seconds == null ? "" : f", {remaining:.1} seconds remaining"
+            let state_label = expired ? expired_label : expiring ? expiring_label : ""
+            let state_suffix = state_label == "" ? "" : f", {state_label}"
+            row &badge @class(expired, expired) {
                 key: aura.id
                 class: "game-aura"
-                border-color: ink
+                border-color: expiring ? $(signal.warning) : ink
                 role: "listitem"
-                aria-label: f"{debuff ? debuff_label : buff_label}: {aura.label}"
+                aria-label: f"{debuff ? debuff_label : buff_label}: {aura.label}, {stacks} {stack_label}{time_label}{state_suffix}"
                 HudLabel(label: debuff ? "−" : "+", budget: 1) {
                     root { color: ink; font-weight: 700 }
                 }
@@ -73,8 +88,9 @@ export template AuraStrip {
                     }
                 }
                 if (seconds != null) {
-                    HudLabel(label: f"{max(0, seconds ?? 0):.1} s", budget: 10) {
-                        root { color: $(hud.muted); font-variant-numeric: "tabular" }
+                    let timer = expired ? expired_label : expiring ? f"{remaining:.1} s · {expiring_label}" : f"{remaining:.1} s"
+                    HudLabel(label: timer) {
+                        root { color: expiring ? $(signal.warning) : $(hud.muted); font-variant-numeric: "tabular" }
                     }
                 }
             }

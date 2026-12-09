@@ -1,6 +1,9 @@
 @fret(1)
 
 import "@fret-ui/icons/index.fret" as icons
+export style (.studio-outliner-header[data-visual-focus-within]) {
+    border-color: $(border.focus)
+}
 style (.studio-outliner-row) {
     width: 100%
     height: $(density.row)
@@ -28,17 +31,16 @@ style (.studio-outliner-row:selected) {
 style (.studio-outliner-row:selected:hover) {
     bg: mix($(surface.selected-secondary), $(surface.hover), 0.35)
 }
-style (.studio-outliner-row:selected[data-active="true"]) {
+style (.studio-outliner-row:selected:is(:focus, :focus-within)) {
     bg: $(accent.subtle)
     border-color: $(accent.text)
 }
-style (.studio-outliner-row:selected[data-active="true"]:hover) {
+style (.studio-outliner-row:selected:is(:focus, :focus-within):hover) {
     bg: mix($(accent.subtle), $(surface.hover), 0.35)
 }
-style (.studio-outliner-row[data-active="true"]:not(:focus-visible)) {
-    ring-width: 1
-    ring-offset: -1
-    ring-color: $(border.focus)
+style (.studio-outliner-row[data-active="true"]:not(:focus-visible, [data-drop-zone])) {
+    inset-shadow-color: $(border.strong)
+    inset-shadow-spread: 1px
 }
 style (.studio-outliner-row:focus-visible) {
     ring-width: 2

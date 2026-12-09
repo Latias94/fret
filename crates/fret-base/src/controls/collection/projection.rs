@@ -252,7 +252,7 @@ impl Collection {
                 tree.set_write_bindings(input, &[]);
             }
             activation(tree, input, FocusMode::All, self.keys());
-            if tree.marked_range_utf16(input).is_none() {
+            if !tree.text_commit_is_ime(input) {
                 set_text(tree, input, self.inline_input_value.as_str());
             }
             self.project_opener(projector, tree, control, input, INPUT, active);
@@ -358,8 +358,7 @@ impl Collection {
         let selected = if self.palette() {
             enabled && highlighted
         } else {
-            (enabled || self.multi_combobox())
-                && option.is_some_and(|item| self.selection.contains(&item.key))
+            option.is_some_and(|item| self.selection.contains(&item.key))
         };
         let mut projection = Projection {
             active: highlighted,

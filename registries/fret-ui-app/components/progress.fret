@@ -275,25 +275,28 @@ export template SparkBar {
     param show_value: Bool = true
     param value_text: String? = null
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    let fraction = max > 0 ? clamp(value / max, 0, 1) : 0
+    let reading = value_text ?? f"{fraction * 100:.0}%"
     row &sparkbar export @part(root) ...root {
         key: "sparkbar"
         class: "app-sparkbar"
         role: "meter"
-        aria-label: f"{label}: {value_text ?? f"{clamp((max > 0 ? (value / max) * 100 : 0), 0, 100):.0}%"}"
-        aria-valuenow: value
+        aria-label: label
+        aria-valuenow: fraction * 100
+        aria-valuetext: reading
         box &sparkbar_track @part(track) {
             class: "app-sparkbar-track"
             width: bar_width * 1px
             box &sparkbar_fill @part(fill) {
                 class: "app-sparkbar-fill"
                 bg: tone == "accent" ? $(accent.selection) : tone == "success" ? $(status.success-solid) : tone == "warning" ? $(status.warning-solid) : tone == "danger" ? $(status.danger-solid) : $(accent.primary)
-                scale-x: max > 0 ? clamp(value / max, 0, 1) : 0
+                scale-x: fraction
             }
         }
         if (show_value) {
             text &sparkbar_value @part(value) {
                 class: "app-sparkbar-value"
-                value: value_text ?? f"{clamp((max > 0 ? (value / max) * 100 : 0), 0, 100):.0}%"
+                value: reading
             }
         }
     }
@@ -309,12 +312,16 @@ export template CapacityMeter {
     param danger_at: Number = 0.9
     param show_value: Bool = true
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    let fraction = max > 0 ? clamp(value / max, 0, 1) : 0
+    let reading = value_text ?? f"{fraction * 100:.0}%"
+    let ink = fraction >= danger_at ? $(status.danger-solid) : fraction >= warn_at ? $(status.warning-solid) : $(status.success-solid)
     box &capacity_meter export @part(root) ...root {
         key: "capacity_meter"
         class: "app-progress"
         role: "meter"
-        aria-label: f"{label}: {value_text ?? f"{clamp((max > 0 ? (value / max) * 100 : 0), 0, 100):.0}%"}"
-        aria-valuenow: value
+        aria-label: label
+        aria-valuenow: fraction * 100
+        aria-valuetext: reading
         if (label != "" || show_value) {
             box &capacity_header {
                 class: "app-progress-header"
@@ -327,7 +334,7 @@ export template CapacityMeter {
                 if (show_value) {
                     text &capacity_value @part(value) {
                         class: "app-progress-reading"
-                        value: value_text ?? f"{clamp((max > 0 ? (value / max) * 100 : 0), 0, 100):.0}%"
+                        value: reading
                     }
                 }
             }
@@ -337,8 +344,8 @@ export template CapacityMeter {
             for tick in ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]) key (tick) @bounded(max: 20) {
                 box @part(tick) {
                     class: "app-capacity-tick"
-                    bg: tick <= (max > 0 ? clamp(value / max, 0, 1) : 0) * 20 ? ((max > 0 ? clamp(value / max, 0, 1) : 0) >= danger_at ? $(status.danger-solid) : (max > 0 ? clamp(value / max, 0, 1) : 0) >= warn_at ? $(status.warning-solid) : $(status.success-solid)) : $(surface.elevated)
-                    border-color: tick <= (max > 0 ? clamp(value / max, 0, 1) : 0) * 20 ? ((max > 0 ? clamp(value / max, 0, 1) : 0) >= danger_at ? $(status.danger-solid) : (max > 0 ? clamp(value / max, 0, 1) : 0) >= warn_at ? $(status.warning-solid) : $(status.success-solid)) : $(border.subtle)
+                    bg: tick <= fraction * 20 ? ink : $(surface.elevated)
+                    border-color: tick <= fraction * 20 ? ink : $(border.subtle)
                 }
             }
         }

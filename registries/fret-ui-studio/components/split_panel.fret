@@ -25,18 +25,21 @@ layer components {
         height: 1px
         border-top-width: 1px
     }
-    style (.studio-split-divider:hover:not(:active, :disabled)) {
+    style (.studio-split-divider:hover:not(:disabled, :active, [data-active="true"])) {
         border-color: $(accent.text)
         @transition(border-color, 90ms, "ease-out")
     }
-    style (.studio-split-divider:active) {
+    style (.studio-split-divider:is(:active, [data-active="true"]):not(:disabled)) {
         border-color: $(border.focus)
         @transition(border-color, 0ms, "linear")
     }
-    style (.studio-split-divider:focus-visible) {
+    style (.studio-split-divider:focus-visible:not(:disabled)) {
         ring-width: 2
         ring-offset: 1
         ring-color: $(border.focus)
+    }
+    style (.studio-split-divider:disabled) {
+        border-color: $(border.subtle)
     }
 }
 export template SplitPanel {

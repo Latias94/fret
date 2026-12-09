@@ -29,12 +29,14 @@ const PREVIOUS: PartId = PartId("previous");
 const NEXT: PartId = PartId("next");
 const DOT: PartId = PartId("dot");
 const STATUS: PartId = PartId("status");
-const PARTS: [ControlPartSpec; 5] = [
+const AUTOPLAY_TOGGLE: PartId = PartId("autoplay-toggle");
+const PARTS: [ControlPartSpec; 6] = [
     ControlPartSpec::new(SLIDE.0, Count::ZeroOrMore),
     ControlPartSpec::new(PREVIOUS.0, Count::ZeroOrOne),
     ControlPartSpec::new(NEXT.0, Count::ZeroOrOne),
     ControlPartSpec::new(DOT.0, Count::ZeroOrMore),
     ControlPartSpec::new(STATUS.0, Count::ZeroOrOne),
+    ControlPartSpec::new(AUTOPLAY_TOGGLE.0, Count::ZeroOrOne),
 ];
 const PAGE: ControlPortSpec = ControlPortSpec {
     name: "page",
@@ -67,6 +69,12 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
         project(Some(NEXT), Role::Button, P::DISABLED, BUTTON_ATTRS),
         project(Some(DOT), Role::Button, P::DISABLED, BUTTON_ATTRS),
         project(Some(STATUS), Role::Status, P::empty(), &[]),
+        project(
+            Some(AUTOPLAY_TOGGLE),
+            Role::Button,
+            P::DISABLED,
+            &["data-autoplay", "data-disabled"],
+        ),
     ],
     visual_outputs: ROOT_ATTRS,
     ..ControlSpec::leaf("carousel", ControlKind::Carousel)
@@ -121,6 +129,7 @@ pub(crate) struct Carousel {
     per_page: usize,
     looping: bool,
     autoplay: Duration,
+    autoplay_paused: bool,
     threshold: f32,
     deadline: Option<Duration>,
     swipe_enabled: bool,
@@ -142,6 +151,7 @@ impl Default for Carousel {
             per_page: 1,
             looping: false,
             autoplay: Duration::ZERO,
+            autoplay_paused: false,
             threshold: 36.0,
             deadline: None,
             swipe_enabled: true,
@@ -153,7 +163,8 @@ impl Default for Carousel {
 
 impl Carousel {
     fn live_status(&self) -> bool {
-        self.autoplay.is_zero() && self.last_page.is_none_or(|page| page.manual)
+        (self.autoplay.is_zero() || self.autoplay_paused)
+            && self.last_page.is_none_or(|page| page.manual)
     }
 
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
@@ -334,6 +345,27 @@ impl Carousel {
                     projection.active = current;
                     projection.semantics.actions = activatable(enabled && !current);
                 }
+                AUTOPLAY_TOGGLE => {
+                    let enabled = !self.autoplay.is_zero() && control.writable();
+                    activation(tree, node, FocusMode::All, keys);
+                    projection.pseudo.set(P::DISABLED, !enabled);
+                    projection.attr(
+                        "data-autoplay",
+                        if self.autoplay_paused {
+                            "paused"
+                        } else {
+                            "playing"
+                        },
+                    );
+                    projection.semantics.pressed = Some(self.autoplay_paused);
+                    projection.semantics.actions = activatable(enabled);
+                    if tree.authored_semantics(node).is_none_or(|semantics| {
+                        semantics.label.is_none()
+                            && semantics.labelled_by_targets().next().is_none()
+                    }) {
+                        projection.semantics.label = Some("Pause autoplay".into());
+                    }
+                }
                 STATUS if self.live_status() => {
                     projection.semantics.live = Some(LiveRegion::Polite)
                 }
@@ -386,10 +418,6 @@ impl Carousel {
         id: ControlId,
         origin: EditOrigin,
     ) -> Option<EditKey> {
-        let control = &runtime.controls[id];
-        let Behavior::Carousel(carousel) = &control.behavior else {
-            return None;
-        };
         if !tree.can_interact_for_seat(
             origin.surface,
             origin.seat,
@@ -398,7 +426,13 @@ impl Carousel {
         ) {
             return None;
         }
-        let movement = carousel.activation(control, origin.target)?;
+        if Self::activate_autoplay_toggle(runtime, tree, id, origin) {
+            return None;
+        }
+        let Behavior::Carousel(carousel) = &runtime.controls[id].behavior else {
+            return None;
+        };
+        let movement = carousel.activation(&runtime.controls[id], origin.target)?;
         Self::commit(
             runtime,
             tree,
@@ -408,6 +442,31 @@ impl Carousel {
             movement,
             ChangeReason::TriggerToggle,
         )
+    }
+
+    pub(super) fn activate_autoplay_toggle(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        origin: EditOrigin,
+    ) -> bool {
+        let control = &runtime.controls[id];
+        let Behavior::Carousel(carousel) = &control.behavior else {
+            return false;
+        };
+        if carousel.autoplay.is_zero()
+            || !control.writable()
+            || control.part(AUTOPLAY_TOGGLE) != Some(origin.target)
+            || !tree.can_interact_for_seat(
+                origin.surface,
+                origin.seat,
+                origin.target,
+                Interaction::Activate,
+            )
+        {
+            return false;
+        }
+        runtime.set_carousel_autoplay_paused(tree, id, !carousel.autoplay_paused)
     }
 
     fn commit(
@@ -445,6 +504,25 @@ impl Carousel {
         id: ControlId,
         input: &mut RoutedInput<'_>,
     ) -> bool {
+        if !input.composing
+            && !input.cleanup_only
+            && let Some(target) = input.tree.input_activation()
+            && !input.confirmed_field_edit
+            && !matches!(input.event, InputEvent::KeyDown { repeat: true, .. })
+            && Self::activate_autoplay_toggle(
+                runtime,
+                input.tree,
+                id,
+                EditOrigin {
+                    target,
+                    surface: input.surface,
+                    seat: input.seat,
+                    source: input.source(),
+                },
+            )
+        {
+            return true;
+        }
         let control = &runtime.controls[id];
         let root = control.root;
         let Behavior::Carousel(carousel) = &control.behavior else {
@@ -721,6 +799,7 @@ impl Carousel {
         );
         let has_status = control.part(STATUS).is_some();
         let running = !carousel.autoplay.is_zero()
+            && !carousel.autoplay_paused
             && !tree.reduced_motion()
             && (carousel.swipe.is_none() || stale_swipe)
             && !control.waiting_for_receipt()
@@ -790,7 +869,7 @@ impl Carousel {
 
     pub(super) fn autoplay(&self) -> bool {
         // The timer refresh also reconciles swipes when an event has no carousel target.
-        !self.autoplay.is_zero() || self.swipe.is_some()
+        !self.autoplay.is_zero() && !self.autoplay_paused || self.swipe.is_some()
     }
 
     pub(super) fn rebase_deadlines(&mut self, old: Duration, now: Duration) {
@@ -833,6 +912,42 @@ impl Carousel {
             ChangeReason::Programmatic,
         );
         Self::sync_timer(runtime, tree, id);
+    }
+}
+
+impl BaseRuntime {
+    /// Returns a carousel's explicit autoplay pause state, independent of temporary pauses.
+    pub fn carousel_autoplay_paused(&self, id: ControlId) -> Option<bool> {
+        match &self.controls.get(id)?.behavior {
+            Behavior::Carousel(carousel) => Some(carousel.autoplay_paused),
+            _ => None,
+        }
+    }
+
+    /// Sets a carousel's persistent autoplay pause and returns whether it changed.
+    /// Resuming starts a full interval once the carousel is eligible to rotate.
+    /// Supply the transition time with [`Self::sample_timer_time`] between clocked frames.
+    pub fn set_carousel_autoplay_paused(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        paused: bool,
+    ) -> bool {
+        if self.owner.is_none_or(|(owner, _)| owner != tree.id()) {
+            return false;
+        }
+        let Some(control) = self.controls.get_mut(id) else {
+            return false;
+        };
+        let Behavior::Carousel(carousel) = &mut control.behavior else {
+            return false;
+        };
+        if !tree.interaction_mount_live(control.root) || carousel.autoplay_paused == paused {
+            return false;
+        }
+        carousel.autoplay_paused = paused;
+        self.project(tree, id);
+        true
     }
 }
 

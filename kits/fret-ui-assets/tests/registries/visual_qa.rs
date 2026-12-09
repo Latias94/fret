@@ -1190,6 +1190,11 @@ fn visual_qa_rtl_presentation_and_mirroring() {
     let row_bounds = visual(&studio, row);
     let (_, border, paint) = quad(&studio, row_bounds);
     assert_eq!(border, BorderWidths([0.0, 2.0, 0.0, 0.0]));
+    assert_eq!(paint.unwrap().border_color, token(&studio, "$override.bar"));
+    assert!(studio.tree.set_accessibility_focus(studio.root(), row));
+    settle(&mut studio);
+    let (_, border, paint) = quad(&studio, row_bounds);
+    assert_eq!(border, BorderWidths([0.0, 2.0, 0.0, 0.0]));
     let accent = token(&studio, "$accent.text");
     assert_eq!(paint.unwrap().border_color, accent);
     let separator = keyed(&studio, "separator");
@@ -1844,6 +1849,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
         if kind == LayerKind::Tooltip {
             let _ = ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, [500.0, 370.0]));
             ui.pump(Duration::ZERO).unwrap();
+            ui.pump(Duration::from_millis(120)).unwrap();
             assert!(ui.tree.surface_layers(ui.root()).next().is_none());
             key(&mut ui, KeyCode::Tab, Modifiers::default());
             ui.pump(Duration::ZERO).unwrap();

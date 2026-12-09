@@ -57,6 +57,11 @@ style (.app-tab:selected) {
     background-clip: $(surface.clip)
     box-shadow: $(shadow.control)
 }
+style (.app-tab[data-state="pending"]:not(:disabled)) {
+    bg: $(status.info-tint)
+    border-color: $(status.info)
+    border-style: "dashed"
+}
 style (.app-tab:hover:not(:disabled)) {
     bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? mix($(surface.elevated), $(accent.primary), 0.055) : $(accent.subtle)
 }

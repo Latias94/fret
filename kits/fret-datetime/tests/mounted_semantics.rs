@@ -20,8 +20,9 @@ use fret_data::{
 use fret_datetime::{
     CalendarLocaleLabels, CalendarOptions, CalendarSelection, CalendarSelectionMode, CalendarState,
     CalendarView, Date, DateConstraint, DateFieldOptions, DateFieldState, DateFilter,
-    DateFormatSpec, DatePickerState, DateRange, DateSegment, DateTimePickerState, HourCycle,
-    PickerUpdate, Time, TimeFormatSpec, TimePickerOptions, TimePickerState, TimeSegment,
+    DateFormatSpec, DatePickerState, DateRange, DateSegment, DateTimePickerError,
+    DateTimePickerState, HourCycle, PickerUpdate, Time, TimeFormatSpec, TimePickerOptions,
+    TimePickerState, TimeSegment,
     mount::{
         CalendarTarget, DATETIME_TAGS, DateTimeMount, publish_calendar, publish_date_field,
         publish_date_picker, publish_date_time_picker, publish_time_picker,
@@ -29,7 +30,7 @@ use fret_datetime::{
 };
 use fret_test::FretTester;
 
-const SKIN: &str = r#"@fret(1)
+const SKIN: &str = r##"@fret(1)
 struct Day {
     date: String; column: Number; day: String; label: String;
     in_current_month: Bool; is_today: Bool; is_disabled: Bool; is_selected: Bool;
@@ -110,10 +111,14 @@ template SegmentedSkin {
         bg: #fff
         date_field {
             aria-label: "Start date"
+            aria-errormessage: field_data.invalid ? "#field_error" : null
             row {
                 box @part(date-day) { width: 40px; height: 24px; text(field_data.segments[0].text ?? "") }
                 box @part(month) { width: 40px; height: 24px }
                 box @part(year) { width: 40px; height: 24px }
+            }
+            if (field_data.invalid) {
+                text &field_error { key: "field-error"; role: "alert"; value: field_data.error ?? "" }
             }
         }
         date_time_picker {
@@ -123,6 +128,12 @@ template SegmentedSkin {
                 box @part(date-day) { width: 40px; height: 24px }
                 box @part(hour) { width: 40px; height: 24px }
                 box @part(minute) { width: 40px; height: 24px }
+            }
+            if (composite_data.date.invalid) {
+                text @part(date-error) { role: "alert"; value: composite_data.date.error ?? "" }
+            }
+            if (composite_data.invalid && !composite_data.date.invalid) {
+                text @part(time-error) { role: "alert"; value: composite_data.error ?? "" }
             }
             box @part(drill-up) { width: 110px; height: 24px; text(composite_data.calendar.label) }
             box @part(next-month) { width: 50px; height: 24px; text("Next") }
@@ -143,7 +154,7 @@ template SegmentedSkin {
     }
 }
 
-"#;
+"##;
 
 fn date(day: i8) -> Date {
     Date::new(2024, 2, day).unwrap()
@@ -1112,6 +1123,28 @@ fn atomic_commit<T: Copy + std::fmt::Debug + PartialEq>(
     commit
 }
 
+fn segment_edge<T: Copy>(
+    tester: &mut FretTester,
+    segment: NodeId,
+    key: KeyCode,
+    edit: impl FnOnce(&fret_core::UiTree, &KeyStroke) -> PickerUpdate<T>,
+) -> PickerUpdate<T> {
+    assert_eq!(tester.tree.focused(), Some(segment));
+    let stroke = KeyStroke::logical(key, Modifiers::default());
+    let response = tester.dispatch_raw(InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false,
+    });
+    assert_eq!(response.target, Some(segment));
+    assert!(response.consumed);
+    assert_eq!(tester.tree.input_control_key(), Some(segment));
+    let update = edit(&tester.tree, &stroke);
+    assert!(update.handled);
+    tester.dispatch_raw(InputEvent::KeyUp { stroke });
+    assert_eq!(tester.tree.focused(), Some(segment));
+    update
+}
+
 #[test]
 fn date_picker_leaves_layer_exit_and_reopen_to_presence() {
     let skin = r#"@fret(1)
@@ -1384,6 +1417,152 @@ fn mounted_date_segments_and_composite_drilldown_share_live_semantics_and_receip
             .invalid(),
         Some(Invalid::True)
     );
+    let error = tester
+        .tree
+        .find_by_key(tester.root(), "field-error")
+        .unwrap();
+    let error = lookup(&bridge, &live, error);
+    assert_eq!(error.role(), Role::Alert);
+    let error_id = error.locate().0;
+    let focused = live.state().focus().unwrap();
+    assert_eq!(focused.locate(), lookup(&bridge, &live, field_day).locate());
+    assert_eq!(focused.data().invalid(), Some(Invalid::True));
+    assert_eq!(focused.data().error_message(), Some(error_id));
+
+    let month = field_mount.date_segment_node(DateSegment::Month).unwrap();
+    assert!(tester.tree.set_focus_in(tester.root(), month));
+    assert!(field_mount.project_date_field(&mut tester.tree, &field));
+    apply(&mut tester, &mut bridge, &mut live);
+    let focused = live.state().focus().unwrap();
+    assert_eq!(focused.locate(), lookup(&bridge, &live, month).locate());
+    assert_eq!(focused.data().invalid(), Some(Invalid::True));
+    assert_eq!(focused.data().error_message(), Some(error_id));
+    let day = lookup(&bridge, &live, field_day);
+    assert_eq!(day.data().invalid(), None);
+    assert_eq!(day.data().error_message(), None);
+
+    assert!(tester.tree.set_focus_in(tester.root(), field_day));
+    let [home]: [_; 1] = segment_edge(&mut tester, field_day, KeyCode::Home, |tree, stroke| {
+        field_mount.date_field_key(tree, &mut field, field_day, stroke, false)
+    })
+    .edits()
+    .collect::<Vec<_>>()
+    .try_into()
+    .unwrap();
+    assert_eq!((home.phase, home.value), (EditPhase::Live, Some(date(1))));
+    assert_eq!(field.value(), Some(date(29)));
+    project(
+        &mut tester,
+        &mut field_mount,
+        &mut composite_mount,
+        &field,
+        &composite,
+    );
+    apply(&mut tester, &mut bridge, &mut live);
+    for node in [field_day, month, field_mount.parts().root()] {
+        let node = lookup(&bridge, &live, node);
+        assert_eq!(node.data().invalid(), None);
+        assert_eq!(node.data().error_message(), None);
+    }
+    assert!(
+        live.state()
+            .node_by_tree_local_id(error_id, TreeId::ROOT)
+            .is_none()
+    );
+    let home_commit = field.commit().edits().next().unwrap();
+    assert_eq!(
+        (home_commit.tx, home_commit.key, home_commit.phase),
+        (home.tx, home.key, EditPhase::Commit)
+    );
+    assert!(
+        field_mount
+            .settle_date_field(
+                &tester.tree,
+                &mut field,
+                home_commit.key.unwrap(),
+                WriteOutcome::Accepted {
+                    canonical: Some(date(1)),
+                    revision: 2
+                },
+            )
+            .unwrap()
+    );
+
+    for (revision, baseline, end) in [
+        (2, date(1), date(29)),
+        (
+            4,
+            Date::new(2025, 2, 1).unwrap(),
+            Date::new(2025, 2, 28).unwrap(),
+        ),
+    ] {
+        assert!(
+            field_mount
+                .observe_date_field(&tester.tree, &mut field, Some(baseline), revision)
+                .unwrap()
+        );
+        let [begin, live_edit]: [_; 2] =
+            segment_edge(&mut tester, field_day, KeyCode::End, |tree, stroke| {
+                field_mount.date_field_key(tree, &mut field, field_day, stroke, false)
+            })
+            .edits()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            (begin.phase, begin.baseline),
+            (EditPhase::Begin, Some(baseline))
+        );
+        assert_eq!(
+            (live_edit.tx, live_edit.phase, live_edit.value),
+            (begin.tx, EditPhase::Live, Some(end))
+        );
+        assert_eq!(field.value(), Some(baseline));
+        assert!(field_mount.project_date_field(&mut tester.tree, &field));
+        apply(&mut tester, &mut bridge, &mut live);
+        let spin = live.state().focus().unwrap();
+        assert_eq!(spin.data().numeric_value(), Some(f64::from(end.day())));
+        assert_eq!(spin.data().max_numeric_value(), Some(f64::from(end.day())));
+        let commit = field.commit().edits().next().unwrap();
+        assert_eq!(
+            (commit.tx, commit.key, commit.phase, commit.value),
+            (begin.tx, begin.key, EditPhase::Commit, Some(end))
+        );
+        assert!(
+            field_mount
+                .settle_date_field(
+                    &tester.tree,
+                    &mut field,
+                    commit.key.unwrap(),
+                    WriteOutcome::Accepted {
+                        canonical: Some(end),
+                        revision: revision + 1
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(field.value(), Some(end));
+    }
+    let accepted = field.value();
+    let field_root = field_mount.parts().root();
+    tester
+        .tree
+        .set_pseudo_state(field_root, PseudoState::READ_ONLY, true);
+    assert!(field_mount.project_date_field(&mut tester.tree, &field));
+    let stroke = KeyStroke::logical(KeyCode::Home, Modifiers::default());
+    let response = tester.dispatch_raw(InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false,
+    });
+    assert_eq!(response.target, Some(field_day));
+    let update = field_mount.date_field_key(&tester.tree, &mut field, field_day, &stroke, false);
+    assert!(!update.handled);
+    assert_eq!(update.edits().count(), 0);
+    assert_eq!(field.displayed(), accepted);
+    tester.dispatch_raw(InputEvent::KeyUp { stroke });
+    tester
+        .tree
+        .set_pseudo_state(field_root, PseudoState::READ_ONLY, false);
 
     let grid = composite_mount.parts().part(PartId("grid")).unwrap();
     let drill_up = composite_mount.parts().part(PartId("drill-up")).unwrap();
@@ -1575,4 +1754,391 @@ fn mounted_date_segments_and_composite_drilldown_share_live_semantics_and_receip
         lookup(&bridge, &live, minute).data().numeric_value(),
         Some(20.0)
     );
+}
+
+#[test]
+fn mounted_composite_routes_date_and_time_errors_to_the_focused_subfield() {
+    let clock = |minute| Time::new(9, minute, 0, 0).unwrap();
+    let baseline = date(20).to_datetime(clock(30));
+    let mut state = DateTimePickerState::new(
+        baseline,
+        DateFieldOptions::default(),
+        CalendarOptions::default(),
+        TimePickerOptions {
+            min_time: Some(clock(15)),
+            max_time: Some(clock(45)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let labels = CalendarLocaleLabels::default();
+    let field = DateFieldState::new(None, date(1), DateFieldOptions::default()).unwrap();
+    let mut store = DataStore::new();
+    let field_path = store.path("datetime.field");
+    let path = store.path("datetime.composite");
+    assert!(publish_date_field(&mut store, field_path, &field));
+    assert!(publish_date_time_picker(&mut store, path, &state, &labels));
+    let mut tester = FretTester::mount_with_options(
+        parse_blueprint(SKIN).unwrap(),
+        "SegmentedSkin",
+        (560.0, 520.0),
+        DATETIME_TAGS,
+        store,
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut mounted = tester
+        .with_mount(|tree, _, _, mount| {
+            let root = mount
+                .live_nodes()
+                .find(|&node| mount.tag(node) == Some("date_time_picker"))
+                .unwrap();
+            DateTimeMount::bind(tree, mount, root).unwrap()
+        })
+        .unwrap();
+    assert_eq!(
+        mounted
+            .bind_date_time_picker_edits(&tester.tree, &mut state)
+            .unwrap()
+            .edits()
+            .count(),
+        0
+    );
+    let day = mounted.date_segment_node(DateSegment::Day).unwrap();
+    let minute = mounted.time_segment_node(TimeSegment::Minute).unwrap();
+    let project =
+        |tester: &mut FretTester, mounted: &mut DateTimeMount, state: &DateTimePickerState| {
+            publish_date_time_picker(&mut tester.store, path, state, &labels);
+            tester
+                .with_mount(|tree, store, base, mount| {
+                    base.flush_with_mount_deltas(tree, store, mount, |tree, _, mount, delta| {
+                        mounted.sync(tree, mount, delta);
+                    })
+                    .unwrap();
+                    assert!(mounted.project_date_time_picker(tree, store, mount, state, &labels));
+                })
+                .unwrap();
+        };
+    project(&mut tester, &mut mounted, &state);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let [initial]: [_; 1] = updates(&mut tester, &mut bridge).try_into().unwrap();
+    let mut live = Tree::new(initial, true);
+    let root = tester.root();
+    let key = |tester: &mut FretTester,
+               mounted: &DateTimeMount,
+               state: &mut DateTimePickerState,
+               node,
+               key| {
+        let stroke = KeyStroke::logical(key, Modifiers::default());
+        let response = tester.dispatch_raw(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        });
+        assert_eq!(response.target, Some(node));
+        let update = mounted.date_time_picker_key(&tester.tree, state, node, &stroke, false);
+        assert!(update.handled);
+        tester.dispatch_raw(InputEvent::KeyUp { stroke });
+        update
+    };
+    let check = |bridge: &Accessibility,
+                 live: &Tree,
+                 segment,
+                 error: Option<fret_a11y::accesskit::NodeId>| {
+        let spin = lookup(bridge, live, segment);
+        assert_eq!(spin.role(), Role::SpinButton);
+        assert_eq!(spin.data().invalid(), error.map(|_| Invalid::True));
+        assert_eq!(spin.data().error_message(), error);
+    };
+
+    assert!(tester.tree.set_focus_in(root, day));
+    let update = key(&mut tester, &mounted, &mut state, day, KeyCode::Backspace);
+    let [begin]: [_; 1] = update.edits().collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!((begin.phase, begin.baseline), (EditPhase::Begin, baseline));
+    assert_eq!(
+        key(&mut tester, &mounted, &mut state, day, KeyCode::Enter)
+            .edits()
+            .count(),
+        0
+    );
+    assert!(matches!(
+        state.validation(),
+        Some(DateTimePickerError::Date(_))
+    ));
+    project(&mut tester, &mut mounted, &state);
+    apply(&mut tester, &mut bridge, &mut live);
+    let date_error = lookup(
+        &bridge,
+        &live,
+        mounted.parts().part(PartId("date-error")).unwrap(),
+    );
+    assert_eq!(date_error.role(), Role::Alert);
+    let date_error_id = date_error.locate().0;
+    check(&bridge, &live, day, Some(date_error_id));
+    check(&bridge, &live, minute, None);
+
+    assert!(tester.tree.set_focus_in(root, minute));
+    project(&mut tester, &mut mounted, &state);
+    apply(&mut tester, &mut bridge, &mut live);
+    check(&bridge, &live, day, None);
+    check(&bridge, &live, minute, None);
+
+    assert!(tester.tree.set_focus_in(root, day));
+    let [end]: [_; 1] = segment_edge(&mut tester, day, KeyCode::End, |tree, stroke| {
+        mounted.date_time_picker_key(tree, &mut state, day, stroke, false)
+    })
+    .edits()
+    .collect::<Vec<_>>()
+    .try_into()
+    .unwrap();
+    let leap_day = date(29).to_datetime(clock(30));
+    assert_eq!(
+        (end.tx, end.phase, end.value),
+        (begin.tx, EditPhase::Live, leap_day)
+    );
+    project(&mut tester, &mut mounted, &state);
+    apply(&mut tester, &mut bridge, &mut live);
+    check(&bridge, &live, day, None);
+    assert!(
+        live.state()
+            .node_by_tree_local_id(date_error_id, TreeId::ROOT)
+            .is_none()
+    );
+
+    assert!(tester.tree.set_focus_in(root, minute));
+    let set = request(
+        lookup(&bridge, &live, minute),
+        Action::SetValue,
+        Some(ActionData::NumericValue(10.0)),
+    );
+    let set = widget(bridge.action(&mut tester.tree, set));
+    let update = tester
+        .with_mount(|tree, store, _, mount| {
+            mounted.date_time_picker_action(tree, store, mount, &mut state, set)
+        })
+        .unwrap();
+    assert!(update.handled);
+    assert_eq!(update.edits().count(), 0);
+    assert_eq!(state.displayed(), Some(date(29).to_datetime(clock(10))));
+    assert_eq!(
+        state.validation(),
+        Some(DateTimePickerError::TimeOutOfRange)
+    );
+    assert_eq!(
+        key(&mut tester, &mounted, &mut state, minute, KeyCode::Enter)
+            .edits()
+            .count(),
+        0
+    );
+    assert_eq!(state.value(), baseline);
+    project(&mut tester, &mut mounted, &state);
+    apply(&mut tester, &mut bridge, &mut live);
+    let time_error = lookup(
+        &bridge,
+        &live,
+        mounted.parts().part(PartId("time-error")).unwrap(),
+    );
+    assert_eq!(time_error.role(), Role::Alert);
+    let time_error_id = time_error.locate().0;
+    check(&bridge, &live, minute, Some(time_error_id));
+    check(&bridge, &live, day, None);
+
+    let [home]: [_; 1] = segment_edge(&mut tester, minute, KeyCode::Home, |tree, stroke| {
+        mounted.date_time_picker_key(tree, &mut state, minute, stroke, false)
+    })
+    .edits()
+    .collect::<Vec<_>>()
+    .try_into()
+    .unwrap();
+    assert_eq!(
+        (home.tx, home.phase, home.value),
+        (begin.tx, EditPhase::Live, date(29).to_datetime(clock(15)))
+    );
+    project(&mut tester, &mut mounted, &state);
+    apply(&mut tester, &mut bridge, &mut live);
+    check(&bridge, &live, minute, None);
+    check(&bridge, &live, day, None);
+    assert!(
+        live.state()
+            .node_by_tree_local_id(time_error_id, TreeId::ROOT)
+            .is_none()
+    );
+    let [commit]: [_; 1] = key(&mut tester, &mounted, &mut state, minute, KeyCode::Enter)
+        .edits()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        (commit.tx, commit.key, commit.phase, commit.value),
+        (begin.tx, begin.key, EditPhase::Commit, home.value)
+    );
+    assert_eq!(state.value(), baseline);
+    assert!(
+        mounted
+            .settle_date_time_picker(
+                &tester.tree,
+                &mut state,
+                commit.key.unwrap(),
+                WriteOutcome::Accepted {
+                    canonical: commit.value,
+                    revision: 1
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(state.value(), home.value);
+}
+
+#[test]
+fn mounted_time_picker_jumps_to_segment_bounds_and_honors_edit_eligibility() {
+    let clock = |minute| Time::new(9, minute, 20, 0).unwrap();
+    let mut state = TimePickerState::new(
+        clock(30),
+        TimePickerOptions {
+            format: TimeFormatSpec {
+                hour_cycle: HourCycle::Hour24,
+                show_seconds: true,
+            },
+            min_time: Some(Time::new(9, 15, 5, 0).unwrap()),
+            max_time: Some(Time::new(9, 45, 50, 0).unwrap()),
+            step_minutes: 7,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let skin = r#"@fret(1)
+template Clock {
+    time_picker {
+        row {
+            box @part(hour) { width: 40px; height: 24px }
+            box @part(minute) { width: 40px; height: 24px }
+            box @part(second) { width: 40px; height: 24px }
+        }
+    }
+}
+"#;
+    let mut tester = FretTester::mount(
+        parse_blueprint(skin).unwrap(),
+        "Clock",
+        (200.0, 80.0),
+        DATETIME_TAGS,
+    )
+    .unwrap();
+    let mounted = tester
+        .with_mount(|tree, _, _, mount| {
+            let root = mount
+                .live_nodes()
+                .find(|&node| mount.tag(node) == Some("time_picker"))
+                .unwrap();
+            DateTimeMount::bind(tree, mount, root).unwrap()
+        })
+        .unwrap();
+    assert_eq!(
+        mounted
+            .bind_time_picker_edits(&tester.tree, &mut state)
+            .unwrap()
+            .edits()
+            .count(),
+        0
+    );
+    assert!(mounted.project_time_picker(&mut tester.tree, &state));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let [initial]: [_; 1] = updates(&mut tester, &mut bridge).try_into().unwrap();
+    let mut live = Tree::new(initial, true);
+    let minute = mounted.time_segment_node(TimeSegment::Minute).unwrap();
+    let root = tester.root();
+    assert!(tester.tree.set_focus_in(root, minute));
+    let [begin, home]: [_; 2] = segment_edge(&mut tester, minute, KeyCode::Home, |tree, stroke| {
+        mounted.time_picker_key(tree, &mut state, minute, stroke, false)
+    })
+    .edits()
+    .collect::<Vec<_>>()
+    .try_into()
+    .unwrap();
+    assert_eq!((begin.phase, begin.baseline), (EditPhase::Begin, clock(30)));
+    assert_eq!(
+        (home.tx, home.phase, home.value),
+        (begin.tx, EditPhase::Live, clock(15))
+    );
+    let [end]: [_; 1] = segment_edge(&mut tester, minute, KeyCode::End, |tree, stroke| {
+        mounted.time_picker_key(tree, &mut state, minute, stroke, false)
+    })
+    .edits()
+    .collect::<Vec<_>>()
+    .try_into()
+    .unwrap();
+    assert_eq!(
+        (end.tx, end.phase, end.value),
+        (begin.tx, EditPhase::Live, clock(45))
+    );
+    assert_eq!(state.value(), clock(30));
+    assert!(mounted.project_time_picker(&mut tester.tree, &state));
+    apply(&mut tester, &mut bridge, &mut live);
+    assert_eq!(
+        live.state().focus().unwrap().data().numeric_value(),
+        Some(45.0)
+    );
+
+    let [commit]: [_; 1] = state
+        .commit()
+        .edits()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        (commit.tx, commit.key, commit.phase, commit.value),
+        (begin.tx, begin.key, EditPhase::Commit, clock(45))
+    );
+    assert!(mounted.settle_time_picker(
+        &tester.tree,
+        &mut state,
+        commit.key.unwrap(),
+        WriteOutcome::Accepted {
+            canonical: clock(42),
+            revision: 1,
+        }
+    ));
+    assert_eq!(state.value(), clock(42));
+    assert_eq!(state.displayed(), clock(42));
+    assert!(mounted.project_time_picker(&mut tester.tree, &state));
+    apply(&mut tester, &mut bridge, &mut live);
+    let before = lookup(&bridge, &live, minute);
+    assert_eq!(before.data().numeric_value(), Some(42.0));
+    let increment = request(before, Action::Increment, None);
+
+    for (node, state_flag, retains_focus) in [
+        (mounted.parts().root(), PseudoState::READ_ONLY, true),
+        (minute, PseudoState::DISABLED, false),
+    ] {
+        assert!(tester.tree.set_focus_in(root, minute) || tester.tree.focused() == Some(minute));
+        tester.tree.set_pseudo_state(node, state_flag, true);
+        assert!(mounted.project_time_picker(&mut tester.tree, &state));
+        apply(&mut tester, &mut bridge, &mut live);
+        let segment = lookup(&bridge, &live, minute);
+        assert_eq!(segment.is_disabled(), !retains_focus);
+        assert!(!segment.data().supports_action(Action::Increment));
+        assert_eq!(
+            bridge.action(&mut tester.tree, increment.clone()),
+            ActionResult::Ignored
+        );
+        for key in [KeyCode::Home, KeyCode::End] {
+            let stroke = KeyStroke::logical(key, Modifiers::default());
+            let response = tester.dispatch_raw(InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false,
+            });
+            assert_eq!(response.target == Some(minute), retains_focus);
+            let update = mounted.time_picker_key(&tester.tree, &mut state, minute, &stroke, false);
+            assert!(!update.handled);
+            assert_eq!(update.edits().count(), 0);
+            tester.dispatch_raw(InputEvent::KeyUp { stroke });
+        }
+        assert!(!state.edit_session().is_active());
+        assert_eq!(state.displayed(), clock(42));
+        tester.tree.set_pseudo_state(node, state_flag, false);
+    }
 }

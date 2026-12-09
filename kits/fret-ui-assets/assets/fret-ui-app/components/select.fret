@@ -101,7 +101,7 @@ style (.app-select-rows) {
 }
 style (.app-select-option) {
     width: 100%
-    height: $(control.row-height) ?? 28
+    min-height: $(control.row-height)
     flex-shrink: 0
     align-items: "center"
     justify-content: "space-between"
