@@ -203,6 +203,7 @@ impl BaseRuntime {
                 menu.closing = true;
                 menu.hover = None;
                 menu.hover_leave = None;
+                menu.branch_hovers.clear();
                 menu.corridor_hovers.clear();
                 menu.context_hold = None;
                 self.timed.remove(&step.id);
@@ -296,9 +297,12 @@ impl BaseRuntime {
             return None;
         }
         let Some(step) = close.steps.get(close.settled).copied() else {
-            if !matches!(close.after, Some(MenuAfter::Tab(_)))
-                && tree.focus_intent_revision_for_seat(close.seat) != close.focus_intent_revision
-            {
+            let current = match &close.after {
+                Some(MenuAfter::Tab(_)) => true,
+                Some(MenuAfter::Context(invocation)) => invocation.is_current(tree),
+                _ => tree.focus_intent_revision_for_seat(close.seat) == close.focus_intent_revision,
+            };
+            if !current {
                 close.after = None;
             }
             let focus_revision = tree.focus_revision_for_seat(close.seat);
@@ -394,34 +398,11 @@ impl BaseRuntime {
                 Some(MenuAfter::FocusHovered(hover)) if self.valid_menu_hover(tree, hover) => {
                     let _ = tree.set_focus_for_seat(close.surface, close.seat, hover.target);
                 }
-                Some(MenuAfter::Reposition {
-                    menu,
-                    opening,
-                    identity,
-                }) => {
-                    if tree.semantics_id(opening.target) == identity {
-                        self.reposition_context_menu(tree, menu, opening);
-                    }
-                }
-                Some(MenuAfter::Context {
-                    menu,
-                    target,
-                    identity,
-                    point,
-                }) if tree.semantics_id(target) == identity
-                    && self.context_menu_at(tree, target) == Some(menu)
-                    && visible_menu_bounds(tree, close.surface, target)
-                        .is_some_and(|bounds| bounds.contains(point[0], point[1])) =>
+                Some(MenuAfter::Context(invocation))
+                    if self.context_menu_at(tree, invocation.origin.target)
+                        == Some(invocation.menu) =>
                 {
-                    self.invoke_context_menu(
-                        tree,
-                        store,
-                        close.surface,
-                        close.seat,
-                        close.source,
-                        target,
-                        Some(point),
-                    );
+                    self.invoke_context_menu(tree, store, invocation.origin, invocation.point);
                 }
                 Some(MenuAfter::Tab(tab)) => {
                     self.continue_menu_tab(tree, close.surface, close.seat, tab, focus_revision)
@@ -685,17 +666,7 @@ pub(super) enum MenuAfter {
         contact: Option<PointerContact>,
     },
     Tab(MenuTab),
-    Reposition {
-        menu: ControlId,
-        opening: MenuOpening,
-        identity: u64,
-    },
-    Context {
-        menu: ControlId,
-        target: NodeId,
-        identity: u64,
-        point: [f32; 2],
-    },
+    Context(ContextInvocation),
 }
 
 #[derive(Debug)]

@@ -223,6 +223,33 @@ pub(super) struct HoverCorridor {
 }
 
 impl UiTree {
+    /// Returns the last tracked position of a physical hover contact on this surface.
+    pub fn pointer_position_in_for_device(
+        &self,
+        surface: NodeId,
+        device: InputDeviceId,
+        id: PointerId,
+    ) -> Option<[f32; 2]> {
+        self.pointer_point_for(HoverKey {
+            root: surface,
+            device,
+            id,
+        })
+    }
+
+    /// Enumerates physical contacts with a tracked hover position on the surface.
+    pub fn pointer_contacts_in(
+        &self,
+        surface: NodeId,
+    ) -> impl Iterator<Item = (InputDeviceId, PointerId)> + '_ {
+        self.input
+            .pointer_positions
+            .iter()
+            .filter_map(move |position| {
+                (position.root == surface).then_some((position.device, position.id))
+            })
+    }
+
     /// Sets the stall deadline for subsequently entered safe corridors.
     pub fn set_safe_corridor_stall(&mut self, stall: Duration) {
         self.input.safe_corridor_stall = Some(stall);
@@ -254,7 +281,12 @@ impl UiTree {
                 && position.corridor.is_some_and(|hover| {
                     hover.geometry.is_active() && self.layers.is_menu_anchor(hover.layer, anchor)
                 })
-        }) && self.can_interact_in(key.root, anchor, Interaction::Activate)
+        }) && self.can_interact_for_seat(
+            key.root,
+            self.pointer_device_seat(key.device),
+            anchor,
+            Interaction::Activate,
+        )
     }
 
     fn corridor_target(
@@ -348,6 +380,7 @@ impl UiTree {
             .find(|position| position.key() == key)?;
         let mut hover = position.corridor?;
         if self.layers.menu_group(hover.layer) != Some(group)
+            || hover.deadline.is_due(self.input_clock())
             || !self.safe_corridor_valid(position, hover)
             || self.interactive_layers(key.root).any(|layer| {
                 self.layers.menu_group(layer.root) == Some(group)
@@ -362,7 +395,13 @@ impl UiTree {
         let (anchor, bounds, side) = self.corridor_target(self.layers.layer(hover.layer)?, None)?;
         hover
             .geometry
-            .advance(bounds, side, position.point, point)
+            .advance_from_anchor(
+                self.visible_anchor_bounds(key.root, anchor),
+                bounds,
+                side,
+                position.point,
+                point,
+            )
             .then_some((anchor, hover.layer))
     }
 
@@ -428,7 +467,12 @@ impl UiTree {
         }
         let group = self.layers.menu_group(menu)?;
         let anchor = self.layers.layer(group)?.anchor?;
-        if !self.can_interact_in(surface, anchor, Interaction::Activate) {
+        if !self.can_interact_for_seat(
+            surface,
+            self.pointer_device_seat(key.device),
+            anchor,
+            Interaction::Activate,
+        ) {
             return None;
         }
         let branch = if self.is_within(anchor, surface) {

@@ -33,12 +33,13 @@ use crate::{
     ControlSpec, ControlState, EditKey, EditOrigin, EditProposal, OverlayOpenState,
     PartCardinality as Count, PartId, PortDelta, PortKind, PortMode, Typeahead,
     controls::{Behavior, drag_number::scalar},
+    hover::HoverTracker,
     projector::{Projection, activation},
     registry::{CONTENT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
     runtime::PointerContact,
 };
 
-use context_menu::{ContextHold, visible_menu_bounds};
+use context_menu::{ContextHold, ContextInvocation};
 pub(super) use dismissal::MenuSwitch;
 use dismissal::{MenuAfter, MenuClose, MenuCloseResult, MenuSelection, MenuTab};
 pub(super) use hover::MenuPointerFocus;
@@ -243,11 +244,13 @@ pub(crate) struct Menus {
     presentation: u64,
     closing: bool,
     opening: Option<MenuOpening>,
+    direction: fret_core::layout::LayoutDirection,
     close_on_select: Option<bool>,
     selected_close: Option<(EditKey, bool, MenuSelection)>,
     active_child: Option<ControlId>,
     hover: Option<MenuHover>,
     hover_leave: Option<MenuLeave>,
+    branch_hovers: HoverTracker,
     corridor_hovers: Vec<MenuCorridorHover>,
     context_hold: Option<ContextHold>,
     parent: Option<ControlId>,
@@ -287,11 +290,13 @@ impl Menus {
             presentation: 0,
             closing: false,
             opening: None,
+            direction: fret_core::layout::LayoutDirection::Inherit,
             close_on_select: None,
             selected_close: None,
             active_child: None,
             hover: None,
             hover_leave: None,
+            branch_hovers: HoverTracker::default(),
             corridor_hovers: Vec::new(),
             context_hold: None,
             parent: None,

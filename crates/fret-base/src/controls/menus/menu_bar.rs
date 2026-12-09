@@ -126,9 +126,12 @@ impl BaseRuntime {
                 };
                 if !eligible
                     || self.controls[id].part(TRIGGER) != Some(trigger)
-                    || !input
-                        .tree
-                        .can_interact_in(input.surface, trigger, Interaction::Activate)
+                    || !input.tree.can_interact_for_seat(
+                        input.surface,
+                        input.seat,
+                        trigger,
+                        Interaction::Activate,
+                    )
                     || !input.tree.capture_pointer_for_device(
                         device,
                         PointerCapture {
