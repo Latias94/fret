@@ -3,8 +3,16 @@
 
 @story("studio.tools")
 
-import "@fret-ui/studio/index.fret"
+import "@fret-ui/studio/components/breadcrumb.fret"
+import "@fret-ui/studio/components/canvas_editors.fret"
+import "@fret-ui/studio/components/command_palette.fret"
+import "@fret-ui/studio/components/context_menu.fret"
 import "@fret-ui/studio/components/devtools.fret"
+import "@fret-ui/studio/components/icon_button.fret"
+import "@fret-ui/studio/components/log_console.fret"
+import "@fret-ui/studio/components/menu_bar.fret"
+import "@fret-ui/studio/components/split_panel.fret"
+import "@fret-ui/studio/components/toggle_button.fret"
 import "@fret-ui/studio/themes/dark.fret"
 import "@fret-ui/icons/index.fret" as icons
 
