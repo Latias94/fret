@@ -169,7 +169,7 @@ impl DateFieldState {
         modifiers: Modifiers,
         rtl: bool,
     ) -> PickerUpdate<Option<Date>> {
-        use KeyCode::{Arrow, Backspace, Character, Enter, Escape, NumpadEnter};
+        use KeyCode::{Arrow, Backspace, Character, End, Enter, Escape, Home, NumpadEnter};
         use NavDirection::{Down, Left, Right, Up};
         if modifiers.alt || modifiers.ctrl || modifiers.meta {
             return PickerUpdate::ignored();
@@ -180,6 +180,10 @@ impl DateFieldState {
                 PickerUpdate::handled()
             }
             Arrow(Up | Down) => self.step_segment(self.active, *key == Arrow(Up), false),
+            Home | End => {
+                let (min, max) = self.limits(self.active);
+                self.set_segment_value(self.active, if *key == Home { min } else { max })
+            }
             Backspace => self.clear_segment(),
             Enter | NumpadEnter => self.commit(),
             Escape => self.revert(),

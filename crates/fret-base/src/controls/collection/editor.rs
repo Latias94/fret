@@ -36,6 +36,16 @@ impl Collection {
             .is_some_and(|input| tree.marked_range_utf16(input).is_some())
     }
 
+    pub(super) fn has_active_ime(&self, tree: &UiTree) -> bool {
+        self.parts
+            .input
+            .is_some_and(|input| tree.text_commit_is_ime(input))
+    }
+
+    pub(in crate::runtime) fn preserves_editor_on_accept(&self, tree: &UiTree) -> bool {
+        self.multi_combobox() || self.has_active_ime(tree)
+    }
+
     pub(super) fn filter_options(&mut self) {
         self.positions.clear();
         self.visible = (self.filter_locally && !self.filter_query.is_empty()).then(|| {

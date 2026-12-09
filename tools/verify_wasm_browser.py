@@ -38,19 +38,75 @@ HARNESS_HTML = r"""<!doctype html>
   <canvas id="stage" width="400" height="260"></canvas>
   <textarea id="ime-proxy" aria-label="IME Proxy"></textarea>
   <script type="module">
-    import init, { WebPlayer, CpuPresenter } from './pkg/fret_web_player.js';
+    import init, { WebPlayer, CpuPresenter, GpuPresenter } from './pkg/fret_web_player.js';
 
-    const report = { ok: false, checks: [], error: null, userAgent: navigator.userAgent };
+    const report = {
+      ok: false,
+      checks: [],
+      error: null,
+      userAgent: navigator.userAgent,
+      browser_errors: [],
+      gpu_errors: [],
+    };
+    const browserErrors = report.browser_errors;
+    const gpuErrors = report.gpu_errors;
+    const originalConsoleError = console.error.bind(console);
+    let observedGpuDevice = null;
+
+    function errorText(value) {
+      if (value?.stack) return String(value.stack);
+      if (value?.message) return String(value.message);
+      try {
+        const json = JSON.stringify(value);
+        return json === undefined ? String(value) : json;
+      } catch (_) {
+        return String(value);
+      }
+    }
+
+    function recordError(target, source, value) {
+      const detail = errorText(value);
+      if (!target.some((entry) => entry.source === source && entry.detail === detail)) {
+        target.push({ source, detail });
+      }
+    }
+
+    function consoleErrorText(args) {
+      return args.map((value) => typeof value === 'string' ? value : errorText(value)).join(' ');
+    }
+
+    console.error = (...args) => {
+      recordError(browserErrors, 'console.error', consoleErrorText(args));
+      originalConsoleError(...args);
+    };
+    window.addEventListener('error', (event) => {
+      const location = event.filename
+        ? ` at ${event.filename}:${event.lineno}:${event.colno}`
+        : '';
+      recordError(browserErrors, 'window.error', `${event.message || errorText(event.error)}${location}`);
+    });
+    window.addEventListener('unhandledrejection', (event) => {
+      recordError(browserErrors, 'unhandledrejection', event.reason);
+    });
+
+    function addSkippedCheck(name, detail) {
+      report.checks.push({ name, status: 'skipped', ms: 0, detail });
+    }
+
+    function skipped(detail) {
+      return { skipped: true, detail };
+    }
 
     async function runCheck(name, fn) {
       const t0 = performance.now();
       try {
         const detail = await fn();
+        const isSkipped = detail?.skipped === true;
         report.checks.push({
           name,
-          status: 'pass',
+          status: isSkipped ? 'skipped' : 'pass',
           ms: Math.round((performance.now() - t0) * 100) / 100,
-          detail: detail ?? '',
+          detail: isSkipped ? detail.detail : (detail ?? ''),
         });
       } catch (err) {
         report.checks.push({
@@ -65,6 +121,87 @@ HARNESS_HTML = r"""<!doctype html>
 
     function assert(cond, msg) {
       if (!cond) throw new Error(msg || 'assertion failed');
+    }
+
+    function recordGpuError(source, value) {
+      recordError(gpuErrors, source, value);
+    }
+
+    function observeGpuDevice(canvas) {
+      const context = canvas.getContext('webgpu');
+      const configuration = context?.getConfiguration?.();
+      const device = configuration?.device;
+      if (!device || device === observedGpuDevice) return device || observedGpuDevice;
+      observedGpuDevice = device;
+      device.addEventListener?.('uncapturederror', (event) => {
+        event.preventDefault?.();
+        const error = event.error;
+        recordGpuError('uncapturederror', `${error?.name || 'GPUError'}: ${error?.message || errorText(error)}`);
+      });
+      device.lost?.then?.((info) => {
+        recordGpuError('device.lost', `${info?.reason || 'unknown'}: ${info?.message || 'device lost'}`);
+      }, (error) => {
+        recordGpuError('device.lost', error);
+      });
+      return device;
+    }
+
+    async function presentGpuFrame(presenter, player, canvas) {
+      const device = observeGpuDevice(canvas);
+      let validationScope = false;
+      if (device?.pushErrorScope && device?.popErrorScope) {
+        device.pushErrorScope('validation');
+        validationScope = true;
+      }
+      try {
+        const draw = presenter.present(player);
+        assert(draw && draw.draw_calls > 0, 'GpuPresenter submitted no draw calls');
+        // The current WebGPU canvas texture expires at the next rendering opportunity.
+        // Copy it synchronously before awaiting validation or queue completion.
+        const copy = document.createElement('canvas');
+        copy.width = 2;
+        copy.height = 1;
+        const ctx = copy.getContext('2d');
+        ctx.drawImage(canvas, 8, 8, 1, 1, 0, 0, 1, 1);
+        ctx.drawImage(canvas, canvas.width - 8, canvas.height - 8, 1, 1, 1, 0, 1, 1);
+        const pixels = Array.from(ctx.getImageData(0, 0, 2, 1).data);
+        const drawCalls = draw.draw_calls;
+        draw.free?.();
+        return { pixels, drawCalls, size: `${canvas.width}x${canvas.height}` };
+      } finally {
+        observeGpuDevice(canvas);
+        if (validationScope) {
+          try {
+            await device.queue?.onSubmittedWorkDone?.();
+          } catch (error) {
+            recordGpuError('queue', error);
+          }
+          const validationError = await device.popErrorScope();
+          if (validationError) {
+            recordGpuError(
+              'validation',
+              `${validationError.name || 'GPUValidationError'}: ${validationError.message || errorText(validationError)}`,
+            );
+          }
+        }
+      }
+    }
+
+    async function settleGpuWork() {
+      const device = observedGpuDevice;
+      if (device?.queue?.onSubmittedWorkDone) {
+        await device.queue.onSubmittedWorkDone();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    function assertNoNewErrors(browserStart, gpuStart) {
+      const newBrowserErrors = browserErrors.slice(browserStart);
+      const newGpuErrors = gpuErrors.slice(gpuStart);
+      assert(newBrowserErrors.length === 0,
+        `browser console/page errors: ${JSON.stringify(newBrowserErrors)}`);
+      assert(newGpuErrors.length === 0,
+        `GPU validation/device errors: ${JSON.stringify(newGpuErrors)}`);
     }
 
     const SCENE_V1 = `@fret(1)
@@ -245,6 +382,74 @@ template Demo {
         return `bg=rgb(${beforePx.slice(0, 3).join(',')})->rgb(${afterPx.slice(0, 3).join(',')})`;
       });
 
+      let webgpuAdapter = null;
+      await runCheck('webgpu_adapter_probe', async () => {
+        if (!navigator.gpu || typeof navigator.gpu.requestAdapter !== 'function') {
+          return skipped('SKIPPED (no WebGPU adapter)');
+        }
+        webgpuAdapter = await navigator.gpu.requestAdapter();
+        if (!webgpuAdapter) {
+          return skipped('SKIPPED (no WebGPU adapter)');
+        }
+        const info = webgpuAdapter.info || {};
+        return `adapter=${info.vendor || 'unknown'} ${info.architecture || 'unknown'}`;
+      });
+
+      if (!webgpuAdapter) {
+        addSkippedCheck('webgpu_gpu_presenter_render_resize', 'SKIPPED (no WebGPU adapter)');
+      } else {
+        await runCheck('webgpu_gpu_presenter_render_resize', async () => {
+          const browserErrorStart = browserErrors.length;
+          const gpuErrorStart = gpuErrors.length;
+          const gpuCanvas = document.createElement('canvas');
+          gpuCanvas.setAttribute('aria-hidden', 'true');
+          document.body.appendChild(gpuCanvas);
+          try {
+            const gpuPlayer = new WebPlayer(
+              new Uint8Array(uiFontBuf),
+              new Uint8Array(monoFontBuf),
+              'playground',
+              false,
+            );
+            gpuPlayer.window_focus(true);
+            gpuPlayer.resize(400, 260, 1.5);
+            const responsiveScene = SCENE_V1.replace(
+              'width: 400px\n        height: 260px', 'width: 100vw\n        height: 100vh');
+            const reload = gpuPlayer.reload(responsiveScene, true);
+            assert(Array.isArray(reload.diagnostics) && reload.diagnostics.length === 0,
+              `WebGPU scene diagnostics: ${JSON.stringify(reload.diagnostics)}`);
+            const gpuPresenter = await GpuPresenter.create(gpuCanvas);
+            let gpuTs = 0.0;
+
+            const render = async (width, height, dpr) => {
+              gpuPlayer.resize(width, height, dpr);
+              gpuTs += 16.0;
+              const sample = gpuPlayer.frame(gpuTs);
+              assert(sample.repainted === true,
+                `resize frame did not repaint at ${width}x${height}@${dpr}`);
+              const evidence = await presentGpuFrame(gpuPresenter, gpuPlayer, gpuCanvas);
+              const expectedSize = `${width * dpr}x${height * dpr}`;
+              assert(evidence.size === expectedSize,
+                `expected GPU surface ${expectedSize}, got ${evidence.size}`);
+              const expected = [0x14, 0x18, 0x20, 255];
+              assert(evidence.pixels.every((byte, index) => Math.abs(byte - expected[index % 4]) <= 1),
+                `expected opaque scene background at both GPU canvas corners, got ${evidence.pixels}`);
+              return evidence;
+            };
+
+            const first = await render(400, 260, 1.5);
+            assert(observedGpuDevice, 'GpuPresenter did not expose a configured GPU device');
+            await settleGpuWork();
+            const resized = await render(280, 180, 2.0);
+            await settleGpuWork();
+            assertNoNewErrors(browserErrorStart, gpuErrorStart);
+            return `first=${first.size}/${first.drawCalls} resized=${resized.size}/${resized.drawCalls} corners=rgba(${resized.pixels.slice(0, 4)})`;
+          } finally {
+            gpuCanvas.remove();
+          }
+        });
+      }
+
       await runCheck('wasm_malformed_blueprint_diagnostic_recovery', async () => {
         const res = player.reload(SCENE_BROKEN, true);
         assert(Array.isArray(res.diagnostics) && res.diagnostics.length > 0,
@@ -254,7 +459,9 @@ template Demo {
         return `diagnostics=${res.diagnostics.length}`;
       });
 
-      report.ok = report.checks.every((c) => c.status === 'pass');
+      report.ok = report.checks.every((c) => c.status === 'pass' || c.status === 'skipped')
+        && browserErrors.length === 0
+        && gpuErrors.length === 0;
     }
 
     main()
@@ -408,7 +615,7 @@ def run_browser_e2e(pkg_dir: Path, browser: str, timeout_s: float) -> dict:
     chrome_cmd = [
         browser,
         "--headless=new",
-        "--disable-gpu",
+        "--enable-unsafe-webgpu",
         "--no-sandbox",
         "--disable-dev-shm-usage",
         "--disable-extensions",
@@ -481,15 +688,25 @@ def main() -> int:
 
     print(f"[wasm-e2e] browser={report.get('userAgent', 'unknown')} ({elapsed:.2f}s)")
     for check in report.get("checks", []):
-        tag = "PASS" if check["status"] == "pass" else "FAIL"
+        tag = {"pass": "PASS", "skipped": "SKIPPED", "fail": "FAIL"}.get(
+            check["status"], check["status"].upper()
+        )
         print(f"  [{tag}] {check['name']} ({check['ms']}ms) {check.get('detail', '')}")
 
     if not report.get("ok"):
+        for category in ("browser_errors", "gpu_errors"):
+            errors = report.get(category) or []
+            if errors:
+                print(f"[wasm-e2e] {category}: {json.dumps(errors, ensure_ascii=False)}", file=sys.stderr)
         if report.get("error"):
             print(f"[wasm-e2e] ERROR: {report['error']}", file=sys.stderr)
         return 1
 
-    print(f"[wasm-e2e] all {len(report.get('checks', []))} real browser WASM E2E checks passed.")
+    checks = report.get("checks", [])
+    skipped = sum(check["status"] == "skipped" for check in checks)
+    passed = len(checks) - skipped
+    suffix = f" ({skipped} skipped)" if skipped else ""
+    print(f"[wasm-e2e] all {passed} real browser WASM E2E checks passed{suffix}.")
     return 0
 
 

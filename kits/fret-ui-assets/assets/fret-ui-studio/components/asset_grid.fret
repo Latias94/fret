@@ -41,28 +41,48 @@ style (.studio-asset-card) {
     @transition(bg, 80.0ms, "ease-out")
     @transition(border-color, 80.0ms, "ease-out")
 }
-style (.studio-asset-card:hover) {
+style (.studio-asset-card:hover:not(.lifting, .drop-rejected, :drag-over)) {
     bg: $(surface.hover)
     border-color: $(border.strong)
 }
-style (.studio-asset-card:active) {
+style (.studio-asset-card:active:not(.lifting, .drop-rejected, :drag-over)) {
     bg: $(surface.pressed)
     @transition(bg, 0.0ms, "linear")
     @transition(border-color, 0.0ms, "linear")
 }
-style (.studio-asset-card:selected) {
+style (.studio-asset-card:selected:not(.lifting, .drop-rejected, :drag-over)) {
     bg: $(accent.subtle)
     border-color: $(accent.text)
 }
-style (.studio-asset-card:selected:hover) {
+style (.studio-asset-card:selected:hover:not(.lifting, .drop-rejected, :drag-over)) {
     bg: mix($(accent.subtle), $(surface.hover), 0.35)
     border-color: $(accent.text)
 }
-style (.studio-asset-card:selected:active) {
+style (.studio-asset-card:selected:active:not(.lifting, .drop-rejected, :drag-over)) {
     bg: mix($(accent.subtle), $(surface.pressed), 0.6)
     border-color: $(accent.text)
 }
-style (.studio-asset-card:is(:focus-visible, [data-active="true"])) {
+style (.studio-asset-card.lifting:not(.drop-rejected, :drag-over)) {
+    bg: $(accent.subtle)
+    border-color: $(accent.text)
+    border-style: "dashed"
+}
+style (.studio-asset-card.drop-rejected:not(:drag-over)) {
+    bg: $(status.danger-tint)
+    border-color: $(status.danger)
+    border-style: "dashed"
+}
+style (.studio-asset-card:drag-over) {
+    bg: $(status.success-tint)
+    border-color: $(status.success)
+    @transition(bg, 0.0ms, "linear")
+    @transition(border-color, 0.0ms, "linear")
+}
+style (.studio-asset-card[data-active="true"]:not(:focus-visible)) {
+    inset-shadow-color: $(border.strong)
+    inset-shadow-spread: 1px
+}
+style (.studio-asset-card:focus-visible) {
     inset-shadow-color: $(border.focus)
     inset-shadow-spread: 2px
 }
@@ -200,9 +220,12 @@ export template AssetTile {
     param drag_handle: RowKey? = null
     param drag_effect: "move" | "copy" | "link" = "move"
     param drag_preview: String? = null
+    /// Host drop validation can mark a hovered tile that rejected the current transfer.
+    param drop_rejected: Bool = false
     event select(RowKey)
     forward root: Props<Layout, Paint, A11y>
-    button &tile @part(option) ...root {
+    state lifting: Bool = false
+    button &tile @part(option) @class(lifting, lifting) @class(drop-rejected, drop_rejected) ...root {
         key: "tile"
         item-key: asset_key
         class: "studio-asset-card"
@@ -215,6 +238,9 @@ export template AssetTile {
         drag-preview: drag_preview
         aria-label: label
         on click => emit self::select(asset_key)
+        on drag_start => set lifting = true
+        on drag_end => set lifting = false
+        on drag_cancel => set lifting = false
         box &preview export @part(preview) {
             key: "preview"
             class: "studio-asset-preview"

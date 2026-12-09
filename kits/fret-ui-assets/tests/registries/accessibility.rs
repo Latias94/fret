@@ -429,6 +429,12 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
     let dialog = published(&update, &a11y, panel);
     assert_eq!(dialog.role(), Role::AlertDialog);
     assert!(dialog.is_modal());
+    assert!(dialog.described_by().is_empty());
+    assert!(
+        Finder::Key("dialog_description")
+            .find(&ui.snapshot())
+            .is_empty()
+    );
     assert_eq!(ui.tree.focused(), Some(cancel));
     ui.click(&Finder::Key("confirm_dialog_cancel"), true)
         .unwrap();
@@ -447,6 +453,75 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
             .surface_layers(ui.root())
             .all(|layer| layer.root != panel)
     );
+}
+
+#[test]
+fn alert_dialog_omits_redundant_description_and_keeps_distinct_copy() {
+    for (description, expected) in [
+        ("", false),
+        ("Clear notes?", false),
+        ("This removes all notes.", true),
+    ] {
+        let mut store = DataStore::new();
+        let open = store.path("open");
+        assert!(store.set(open, true.into()));
+        let ui = mount(
+            store,
+            &format!(
+                r#"AlertDialog(open <=> dialog_open, title: "Clear notes?", description: {description:?})"#
+            ),
+        );
+        let panel = one(&ui, Finder::Role(SemanticsRole::AlertDialog));
+        let mut a11y = bridge();
+        let update = project(&mut a11y, &ui);
+        let dialog = published(&update, &a11y, panel);
+        assert_eq!(dialog.labelled_by().len(), 1);
+        assert_eq!(dialog.described_by().len(), usize::from(expected));
+        assert_eq!(
+            Finder::Key("alert_dialog_description")
+                .find(&ui.snapshot())
+                .len(),
+            usize::from(expected)
+        );
+    }
+}
+
+#[test]
+fn spark_and_capacity_meters_publish_normalized_percentages() {
+    let mut ui = mount(
+        DataStore::new(),
+        r#"
+        col {
+            SparkBar(label: "Throughput", value: 50, max: 50)
+            CapacityMeter(label: "Storage", value: 50, max: 50)
+            CapacityMeter(label: "Partial", value: 10, max: 50)
+            SparkBar(label: "Unavailable", value: 50, max: 0, value_text: "No capacity")
+        }
+        "#,
+    );
+    settle(&mut ui);
+    let mut a11y = bridge();
+    let update = project(&mut a11y, &ui);
+    for (label, percent, reading) in [
+        ("Throughput", 100.0, "100%"),
+        ("Storage", 100.0, "100%"),
+        ("Partial", 20.0, "20%"),
+        ("Unavailable", 0.0, "No capacity"),
+    ] {
+        let id = one(
+            &ui,
+            Finder::Label(label).and(Finder::Role(SemanticsRole::Meter)),
+        );
+        let meter = published(&update, &a11y, id);
+        assert_eq!(meter.numeric_value(), Some(percent));
+        assert_eq!(meter.min_numeric_value(), Some(0.0));
+        assert_eq!(meter.max_numeric_value(), Some(100.0));
+        assert_eq!(meter.value(), Some(reading));
+        assert!(ui.snapshot().nodes.iter().any(|node| matches!(
+            ui.tree.kind(node.id),
+            Some(fret_core::NodeKind::Text(value)) if value == reading
+        )));
+    }
 }
 
 #[test]

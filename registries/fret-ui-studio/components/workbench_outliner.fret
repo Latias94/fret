@@ -112,8 +112,8 @@ export template WorkbenchOutliner {
         on rename(request) => emit self::rename(request)
         on delete(request) => emit editor_delete(request)
         on drop(request) => emit editor_drop(request)
-        box {
-            class: "studio-panel-header"
+        box @visual-from(&outline, focus-within) {
+            class: "studio-panel-header studio-outliner-header"
             text {
                 value: "Outliner"
                 class: "studio-panel-title"

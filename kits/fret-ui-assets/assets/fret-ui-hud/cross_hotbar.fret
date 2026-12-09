@@ -1,6 +1,7 @@
 @fret(1)
 
 import "@fret-ui/game/tokens.fret"
+import { slot_activation } from "@fret-ui/game/components/slot_activation.fret"
 import { HudLabel, HudProgress } from "@fret-ui/game/components/primitives.fret"
 
 style (.hud-cross-hotbar) {
@@ -38,6 +39,7 @@ style (.hud-cross-cell) {
     :active:not(:disabled) { bg: $(hud.local-row) }
     :focus-visible { ring-width: $(hud.focus-width); ring-color: $(hud.accent) }
     :disabled { cursor: "auto" }
+    .activation-cooldown { border-color: $(signal.warning) }
 }
 
 export enum CrossTrigger { Left, Right }
@@ -48,6 +50,7 @@ export struct CrossHotbarAction {
     /// Remaining cooldown as a fraction of the full cooldown.
     cooldown: Number = 0
     disabled: Bool = false
+    insufficient_resource: Bool = false
 }
 
 export struct CrossHotbarSet {
@@ -64,16 +67,19 @@ template FaceAction {
     param column_index: Int
     param cooldown_label: String
     param empty_label: String
+    param allow_cooldown_queue: Bool
     event activate(RowKey)
 
     let cooldown = clamp(ability.cooldown ?? 0, 0, 1)
     let label = ability.label ?? empty_label
-    let enabled = ability != null && ability.disabled != true && cooldown == 0
-    button &cell {
+    let activation = slot_activation(ability.disabled == true, ability.insufficient_resource == true, cooldown, allow_cooldown_queue, cooldown_label)
+    let enabled = ability != null && activation.enabled
+    let cooling_down = activation.reason == "cooldown"
+    button &cell @class(activation-cooldown, cooling_down) {
         class: "hud-cross-cell"
         grid-row: row_index
         grid-column: column_index
-        aria-label: f"{glyph}, {label}{cooldown > 0 ? f", {cooldown_label}" : ""}"
+        aria-label: f"{glyph}, {label}{activation.label != "" ? f", {activation.label}" : ""}"
         disabled: !enabled
         on click => {
             if (enabled) { emit self::activate(ability.id ?? "") }
@@ -82,8 +88,13 @@ template FaceAction {
             root { color: enabled ? $(hud.accent) : $(hud.muted); text-align: "center"; font-weight: 700 }
         }
         HudLabel(label: label, budget: 7) { root { text-align: "center" } }
-        if (cooldown > 0) {
-            HudProgress(label: cooldown_label, progress: cooldown, ink: $(signal.warning))
+        if (cooling_down) {
+            HudProgress(label: activation.badge, progress: cooldown, ink: $(signal.warning))
+        } else if (activation.badge != "") {
+            text(activation.badge) @class(activation-resource, activation.reason == "resource") {
+                class: "game-slot-activation-status"
+                text-align: "center"
+            }
         }
     }
 }
@@ -102,6 +113,8 @@ export template CrossHotbar {
     param south_glyph: String = "A"
     param cooldown_label: String = "Cooldown"
     param empty_label: String = "Empty"
+    /// Emit an activation intent during cooldown when the host can queue it.
+    param allow_cooldown_queue: Bool = false
     event activate(trigger: CrossTrigger, ability: RowKey)
     forward root: Props<Layout, Paint, A11y>
 
@@ -127,16 +140,16 @@ export template CrossHotbar {
                     columns: [62px * $(view.scale), 62px * $(view.scale), 62px * $(view.scale)]
                     rows: [54px * $(view.scale), 54px * $(view.scale), 54px * $(view.scale)]
                     gap: $(hud.space-xs) * $(view.scale)
-                    FaceAction(ability: actions.north, glyph: north_glyph, row_index: 1, column_index: 2, cooldown_label: cooldown_label, empty_label: empty_label) {
+                    FaceAction(ability: actions.north, glyph: north_glyph, row_index: 1, column_index: 2, cooldown_label: cooldown_label, empty_label: empty_label, allow_cooldown_queue: allow_cooldown_queue) {
                         on activate(id) => emit self::activate(trigger: trigger, ability: id)
                     }
-                    FaceAction(ability: actions.west, glyph: west_glyph, row_index: 2, column_index: 1, cooldown_label: cooldown_label, empty_label: empty_label) {
+                    FaceAction(ability: actions.west, glyph: west_glyph, row_index: 2, column_index: 1, cooldown_label: cooldown_label, empty_label: empty_label, allow_cooldown_queue: allow_cooldown_queue) {
                         on activate(id) => emit self::activate(trigger: trigger, ability: id)
                     }
-                    FaceAction(ability: actions.east, glyph: east_glyph, row_index: 2, column_index: 3, cooldown_label: cooldown_label, empty_label: empty_label) {
+                    FaceAction(ability: actions.east, glyph: east_glyph, row_index: 2, column_index: 3, cooldown_label: cooldown_label, empty_label: empty_label, allow_cooldown_queue: allow_cooldown_queue) {
                         on activate(id) => emit self::activate(trigger: trigger, ability: id)
                     }
-                    FaceAction(ability: actions.south, glyph: south_glyph, row_index: 3, column_index: 2, cooldown_label: cooldown_label, empty_label: empty_label) {
+                    FaceAction(ability: actions.south, glyph: south_glyph, row_index: 3, column_index: 2, cooldown_label: cooldown_label, empty_label: empty_label, allow_cooldown_queue: allow_cooldown_queue) {
                         on activate(id) => emit self::activate(trigger: trigger, ability: id)
                     }
                 }

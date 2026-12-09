@@ -17,17 +17,22 @@ pub use contrast::{TextContrastInput, inspect_text_contrast};
 pub use descenders::{DescenderCheck, inspect_glyph_descenders};
 pub use geometry::inspect_geometry;
 pub use interactive::{
-    InteractiveOverlayReplay, MixedChannelScrubObservation, PreferenceKind, PreferenceSnapshot,
-    find_overlay_vertical_scroller, inspect_drawlist_focus, inspect_interactive_preference_replay,
+    InteractiveOverlayReplay, MixedChannelScrubObservation, ModalExitProbe, PreferenceKind,
+    PreferenceSnapshot, ValidationCue, ValidationFrame, find_overlay_vertical_scroller,
+    inspect_drawlist_focus, inspect_interactive_preference_replay,
     inspect_long_overlay_scrollability, inspect_mixed_channel_scrub,
-    inspect_overlay_tail_reachability,
+    inspect_overlay_tail_reachability, inspect_stale_modal_backdrop,
+    inspect_text_scale_overlay_focus, inspect_validation_persistence,
 };
 pub use layout::{
     LayoutInput, LayoutInspection, LayoutIssue, LayoutIssueKind, LayoutNode, LayoutPolicy,
     LayoutPosition, LayoutSource, inspect_layout, inspect_layout_in_viewport,
 };
 pub use renderer::{RestingQuads, inspect_resting_quads, inspect_zero_ink, warmed_upload_finding};
-pub use text_scale::{TextScaleSample, inspect_text_scale};
+pub use text_scale::{
+    TextScaleSample, inspect_text_scale, inspect_text_scale_glyph_coverage,
+    inspect_text_scale_overlay_tail_glyphs,
+};
 pub use visual::{FocusBaseline, inspect_focus, inspect_resting_border};
 pub use wake::{WakeAttribution, WakeObservation, inspect_idle, inspect_wake_pair, wake_finding};
 
@@ -135,6 +140,11 @@ pub enum Measurements {
         expected_sizes: usize,
         new_overlap: Option<Rect>,
         layout_failures: usize,
+    },
+    GlyphCoverage {
+        sampled_glyphs: usize,
+        clipped_glyphs: usize,
+        baseline_clipped_glyphs: Option<usize>,
     },
     QuadFastPath {
         eligible_quads: usize,

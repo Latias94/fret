@@ -106,14 +106,6 @@ impl PortValueState {
         (value, revision)
     }
 
-    pub(crate) fn set_draft_absolute(&mut self, value: UiValue) {
-        if let Some(draft) = &mut self.draft {
-            draft.mode = DraftMode::Absolute;
-            draft.text = None;
-            self.value.stage_draft(value);
-        }
-    }
-
     pub(crate) fn set_draft_proposal(&mut self, proposal: &EditProposal) {
         if let Some(draft) = &mut self.draft {
             draft.mode = DraftMode::from(proposal.mode());
@@ -2214,7 +2206,7 @@ impl BaseRuntime {
         if !pin
             && !self
                 .collection(key.control)
-                .is_some_and(|combo| combo.multi_combobox())
+                .is_some_and(|collection| collection.preserves_editor_on_accept(tree))
             && let Some(input) = control.part(INPUT)
         {
             let _ = tree.cancel_text_editing(input);

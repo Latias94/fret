@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use fret_core::{
-    ChangeReason, EditPhase, FocusMode, FocusOnPointer, NodeId, NodeKind, PointerId, PseudoState,
-    SeatId, UiTree,
+    ChangeReason, EditMode, EditPhase, FocusMode, FocusOnPointer, NodeId, NodeKind, PointerId,
+    PseudoState, SeatId, UiTree,
     behaviors::Interaction,
     input::{ArenaCandidateId, ControlKeys, GestureId, Modifiers, PointerButton, PointerCapture},
     layout::Length,
@@ -136,14 +136,11 @@ pub(crate) struct Scrub {
     anchor: f64,
     travel: f64,
     snapped: bool,
-    scale_speed: Option<f64>,
+    pub scale_speed: Option<f64>,
 }
 
 impl Scrub {
     pub fn inherit_travel(&mut self, leader: Self, modifiers: Modifiers) {
-        if self.scale_speed.is_some() {
-            self.scale_speed = leader.scale_speed.or(self.scale_speed);
-        }
         if !leader.snapped || modifiers.ctrl {
             self.travel = leader.travel;
         }
@@ -162,7 +159,10 @@ pub(crate) enum Event<'a> {
         phase: EditPhase,
         reason: ChangeReason,
     },
-    Press(Pressed),
+    Press {
+        press: Pressed,
+        group_scale_speed: Option<f64>,
+    },
     Move {
         scrub: Scrub,
         delta: f64,
@@ -179,39 +179,30 @@ pub(crate) fn step(
     if !view.writable {
         return output;
     }
-    let (value, phase, reason) = match event {
-        Event::Step(steps) => (
-            state.step_value(view.displayed, steps),
-            EditPhase::Commit,
-            ChangeReason::StepKey,
-        ),
-        Event::Endpoint(upper) => (
-            state.endpoint(upper),
-            EditPhase::Commit,
-            ChangeReason::StepKey,
-        ),
-        Event::Wheel { steps, modifiers } => (
-            state.wheel_value(view.accepted, steps, modifiers),
-            EditPhase::Commit,
-            ChangeReason::Wheel,
-        ),
+    output.proposal = match event {
+        Event::Step(steps) => state.step_proposal(view.displayed, steps),
+        Event::Endpoint(upper) => state
+            .endpoint(upper)
+            .map(|value| EditProposal::absolute(value, EditPhase::Commit, ChangeReason::StepKey)),
+        Event::Wheel { steps, modifiers } => state.wheel_proposal(view.accepted, steps, modifiers),
         Event::Text {
             text,
             phase,
             reason,
+        } => state.text_proposal(text, view.accepted, phase, reason),
+        Event::Press {
+            press,
+            group_scale_speed,
         } => {
-            output.proposal = state.text_proposal(text, view.accepted, phase, reason);
-            return output;
-        }
-        Event::Press(press) => {
             if let Some(baseline) = state.scrub_baseline(view.accepted) {
+                let scale_speed = group_scale_speed.or(state.proportional.then_some(state.speed));
                 output.changes = Some(Scrub {
                     press,
                     baseline,
                     anchor: baseline,
                     travel: 0.0,
                     snapped: false,
-                    scale_speed: state.proportional.then_some(state.speed),
+                    scale_speed,
                 });
                 output.effects.push(EffectOp::Capture(PointerCapture {
                     id: press.pointer,
@@ -222,7 +213,7 @@ pub(crate) fn step(
                 }));
                 let value = view.accepted.clone();
                 output.proposal = if state.relative
-                    && (state.proportional || state.logarithmic && baseline > 0.0)
+                    && (scale_speed.is_some() || state.logarithmic && baseline > 0.0)
                 {
                     EditProposal::scale_ratio(
                         UiValue::F64(baseline),
@@ -271,7 +262,13 @@ pub(crate) fn step(
                 let ratio = (scrub.travel * speed).clamp(-1022.0, 1023.0).exp2();
                 let value = state.gesture_value(scrub.baseline, scrub.anchor * ratio, false);
                 output.proposal = value.and_then(|value| {
-                    if state.relative {
+                    // Keep the bounded preview when applying the raw ratio would exceed
+                    // this axis's range. A mixed value leaves the baselines to the host.
+                    if state.relative
+                        && (*view.accepted == UiValue::Null
+                            || EditMode::ScaleRatio(ratio).apply_to(view.accepted).as_ref()
+                                == Some(&value))
+                    {
                         EditProposal::scale_ratio(value, ratio, EditPhase::Live, ChangeReason::Drag)
                     } else {
                         Some(EditProposal::absolute(
@@ -311,9 +308,6 @@ pub(crate) fn step(
             return output;
         }
     };
-    if let Some(value) = value {
-        output.proposal = Some(EditProposal::absolute(value, phase, reason));
-    }
     output
 }
 
@@ -598,14 +592,22 @@ impl DragNumber {
         self.gesture_value(baseline, value, snap)
     }
 
-    fn wheel_value(&self, current: &UiValue, steps: f64, modifiers: Modifiers) -> Option<UiValue> {
+    fn wheel_proposal(
+        &self,
+        current: &UiValue,
+        steps: f64,
+        modifiers: Modifiers,
+    ) -> Option<EditProposal> {
         let baseline = self.scrub_baseline(current)?;
         if !steps.is_finite() || steps == 0.0 {
             return None;
         }
         let travel = ((steps * step_factor(modifiers)) * self.step).clamp(-f64::MAX, f64::MAX);
-        self.scrub_value(baseline, baseline, travel, modifiers.ctrl)
-            .filter(|value| scalar(value) != scalar(current))
+        let value = self.scrub_value(baseline, baseline, travel, modifiers.ctrl)?;
+        if scalar(&value) == scalar(current) {
+            return None;
+        }
+        self.adjustment(current, value, travel, ChangeReason::Wheel)
     }
 
     fn gesture_value(&self, baseline: f64, value: f64, snap: bool) -> Option<UiValue> {
@@ -656,10 +658,29 @@ impl DragNumber {
         (self.valid() && endpoint.abs() < f64::MAX).then(|| self.value(endpoint))
     }
 
-    fn step_value(&self, current: &UiValue, steps: f64) -> Option<UiValue> {
+    fn step_proposal(&self, current: &UiValue, steps: f64) -> Option<EditProposal> {
         let baseline = self.scrub_baseline(current)?;
-        let value = self.value(baseline + self.step * steps);
-        (*current == UiValue::Null || scalar(&value) != Some(baseline)).then_some(value)
+        let delta = (self.step * steps).clamp(-f64::MAX, f64::MAX);
+        let value = self.value(baseline + delta);
+        if *current != UiValue::Null && scalar(&value) == Some(baseline) {
+            return None;
+        }
+        self.adjustment(current, value, delta, ChangeReason::StepKey)
+    }
+
+    fn adjustment(
+        &self,
+        current: &UiValue,
+        value: UiValue,
+        delta: f64,
+        reason: ChangeReason,
+    ) -> Option<EditProposal> {
+        if *current == UiValue::Null && self.relative && !self.wrap_around {
+            // A dummy display baseline cannot bound or quantize edits across real baselines.
+            EditProposal::relative(value, delta, EditPhase::Commit, reason)
+        } else {
+            Some(EditProposal::absolute(value, EditPhase::Commit, reason))
+        }
     }
 
     pub fn can_step(&self, control: &ControlState) -> bool {
@@ -716,24 +737,55 @@ impl DragNumber {
         }
     }
 
-    pub fn semantic_value(
+    pub fn semantic_proposal(
         &self,
         accepted: &UiValue,
         request: SemanticActionRequest,
-    ) -> Option<UiValue> {
+    ) -> Option<EditProposal> {
         let numeric = self.numeric(accepted);
-        let value = match (request.action, request.numeric) {
+        let (value, reason) = match (request.action, request.numeric) {
             (SemanticsActions::SET_VALUE, Some(value)) => {
                 let value = numeric.set_value_input(value)?;
-                self.in_domain(value).then_some(value)?
+                (
+                    self.in_domain(value).then_some(value)?,
+                    ChangeReason::Typing,
+                )
             }
-            (SemanticsActions::INCREMENT | SemanticsActions::DECREMENT, Some(value)) => {
-                numeric.action_value(SemanticsActions::SET_VALUE, Some(value))?
+            (action @ (SemanticsActions::INCREMENT | SemanticsActions::DECREMENT), value)
+                if *accepted == UiValue::Null && self.relative && !self.wrap_around =>
+            {
+                let value = if let Some(value) = value {
+                    numeric.action_value(SemanticsActions::SET_VALUE, Some(value))?
+                } else {
+                    numeric.action_value(action, None)?
+                };
+                let steps = if action == SemanticsActions::INCREMENT {
+                    1.0
+                } else {
+                    -1.0
+                };
+                return self.adjustment(
+                    accepted,
+                    self.value(value),
+                    self.step * steps,
+                    ChangeReason::Programmatic,
+                );
             }
-            (action, None) => numeric.action_value(action, None)?,
+            (SemanticsActions::INCREMENT | SemanticsActions::DECREMENT, Some(value)) => (
+                numeric.action_value(SemanticsActions::SET_VALUE, Some(value))?,
+                ChangeReason::Programmatic,
+            ),
+            (action, None) => (
+                numeric.action_value(action, None)?,
+                ChangeReason::Programmatic,
+            ),
             _ => return None,
         };
-        Some(self.value(value))
+        Some(EditProposal::absolute(
+            self.value(value),
+            EditPhase::Commit,
+            reason,
+        ))
     }
 
     pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
@@ -781,7 +833,9 @@ impl DragNumber {
                 }
                 let mut projection = number_projection(pseudo, state, scrubbing);
                 if self.can_step(control)
-                    && self.step_value(control.displayed_value(), steps).is_some()
+                    && self
+                        .step_proposal(control.displayed_value(), steps)
+                        .is_some()
                 {
                     projection.semantics.actions = SemanticsActions::ACTIVATE;
                 } else {

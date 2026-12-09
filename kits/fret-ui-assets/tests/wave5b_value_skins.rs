@@ -179,6 +179,47 @@ fn slider_track_contrasts_on_all_surfaces_and_pressed_hc_thumb_keeps_its_edge() 
 }
 
 #[test]
+fn range_and_scroll_skins_highlight_the_controller_capture_target() {
+    let mut ui = mount(
+        "dark",
+        "state bounds: List<Number> = [30, 40]",
+        r#"
+        RangeSlider(value <=> bounds, collision: "swap")
+        ScrollArea(visibility: "always") {
+            root { height: 120px }
+            box { height: 360px; flex-shrink: 0 }
+        }
+        "#,
+        DataStore::new(),
+    );
+    let lower = keyed(&ui, "slider_thumb");
+    let upper = keyed(&ui, "slider_upper_thumb");
+    let track = ui.tree.visual_bounds(keyed(&ui, "slider_track")).unwrap();
+    let start = [track.x + track.width * 0.15, center(track)[1]];
+    let end = [track.x + track.width * 0.75, start[1]];
+    let accent = token(&ui, "$accent.primary");
+    ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, start));
+    settle(&mut ui);
+    assert_eq!(ui.tree.state_attr(lower, "data-active"), Some("true"));
+    assert_eq!(style(&ui, lower).background, accent);
+    ui.dispatch(PointerPhase::Move([end[0] - start[0], 0.0]).at(PointerId::Mouse, end));
+    settle(&mut ui);
+    assert_ne!(ui.tree.state_attr(lower, "data-active"), Some("true"));
+    assert_eq!(ui.tree.state_attr(upper, "data-active"), Some("true"));
+    assert_ne!(style(&ui, lower).background, accent);
+    assert_eq!(style(&ui, upper).background, accent);
+    release(&mut ui, end);
+
+    let scrollbar = keyed(&ui, "scroll_area_track");
+    let [thumb] = ui.tree.children(scrollbar).try_into().unwrap();
+    let point = press(&mut ui, scrollbar);
+    assert_eq!(ui.tree.state_attr(thumb, "data-active"), Some("true"));
+    assert_eq!(style(&ui, thumb).background, token(&ui, "$text.primary"));
+    release(&mut ui, point);
+    assert_ne!(ui.tree.state_attr(thumb, "data-active"), Some("true"));
+}
+
+#[test]
 fn selected_segments_and_checked_toggles_stay_distinct_through_pointer_feedback() {
     for palette in PALETTES {
         let mut ui = mount(

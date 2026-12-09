@@ -1,4 +1,4 @@
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 
 use fret_data::{
     asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint},
@@ -14,6 +14,7 @@ const SCROLL_HEIGHT: &str = "W132_VERTICAL_SCROLL_CHILD_HEIGHT";
 const CHROME: &str = "W133_FIXED_CHROME_FLEX_SHRINK";
 const IMPORT: &str = "W134_UNUSED_IMPORT";
 const STYLE: &str = "W135_DEAD_PRIVATE_STYLE";
+const STATE_CONFLICT: &str = "W150_STATE_INDICATOR_OVERRIDE";
 
 fn check_source(source: &str) -> Vec<Diagnostic> {
     let blueprint = parse_blueprint(source).unwrap();
@@ -367,9 +368,21 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
     }
     entries.sort_unstable();
     let tags = standard_tags();
-    let warnings: Vec<_> = entries
+    let diagnostics: Vec<_> = entries
         .iter()
         .flat_map(|uri| check_assets(&mut provider, uri, &tags))
+        .collect();
+    let conflicts: BTreeSet<_> = warnings(&diagnostics, STATE_CONFLICT)
+        .into_iter()
+        .map(Diagnostic::compact)
+        .collect();
+    assert!(
+        conflicts.is_empty(),
+        "official registries emitted unexpected W150 state-indicator overrides:\n{}",
+        conflicts.into_iter().collect::<Vec<_>>().join("\n"),
+    );
+    let warnings: Vec<_> = diagnostics
+        .iter()
         .filter(|item| {
             matches!(
                 item.code,

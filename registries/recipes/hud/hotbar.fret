@@ -1,6 +1,7 @@
 @fret(1)
 
 import "@fret-ui/game/tokens.fret"
+import { slot_activation } from "@fret-ui/game/components/slot_activation.fret"
 import "cue_profiles.fret"
 
 @layer(components)
@@ -28,7 +29,7 @@ style (.hud-hotbar-slot:selected) {
     border-width: $(hud.focus-width)
     border-color: $(hud.accent)
 }
-style (.hud-hotbar-slot:hover) {
+style (.hud-hotbar-slot:hover:not(:disabled)) {
     border-color: $(hud.ink)
 }
 style (.hud-hotbar-slot:focus-visible) {
@@ -37,8 +38,10 @@ style (.hud-hotbar-slot:focus-visible) {
     ring-offset: 1
 }
 style (.hud-hotbar-slot:disabled) {
-    opacity: $(hud.disabled-opacity)
     cursor: "auto"
+}
+style (.hud-hotbar-slot.activation-disabled) {
+    opacity: $(hud.disabled-opacity)
 }
 style (.hud-hotbar-label) {
     min-width: 0px
@@ -85,7 +88,7 @@ style (.hud-hotbar-cooldown) {
     width: 100%
     height: 3px * $(view.scale)
     origin-x: 0
-    bg: $(hud.accent)
+    bg: $(signal.warning)
 }
 
 export struct HotbarSlot {
@@ -96,6 +99,7 @@ export struct HotbarSlot {
     binding: String? = null
     cooldown_text: String? = null
     count: Int? = null
+    insufficient_resource: Bool = false
 }
 
 export template Hotbar {
@@ -103,6 +107,8 @@ export template Hotbar {
     param current: RowKey? = null
     param label: String = "Hotbar"
     param cue: "hud-cue-click"? = null
+    /// Emit an activation intent during cooldown when the host can queue it.
+    param allow_cooldown_queue: Bool = false
     event activate(RowKey)
     forward root: Props<Layout, Paint, A11y>
     row &hotbar ...root export @part(root) {
@@ -111,12 +117,20 @@ export template Hotbar {
         aria-label: label
         for item in (slots) key (item.id) {
             let cooldown = clamp(item.cooldown ?? 0, 0, 1)
-            button &hotbar_slot {
+            let activation = slot_activation(item.disabled == true, item.insufficient_resource == true, cooldown, allow_cooldown_queue, "Cooldown")
+            let cooling_down = activation.reason == "cooldown"
+            let cooldown_text = item.cooldown_text ?? ""
+            let show_cooldown_text = cooldown_text != "" && (cooling_down || activation.reason == "ready")
+            let status = cooling_down && show_cooldown_text ? "" : activation.badge
+            let cooldown_detail = cooling_down && show_cooldown_text ? f", {cooldown_text}" : ""
+            button &hotbar_slot @class(activation-disabled, activation.reason == "disabled") {
                 class: f"hud-hotbar-slot {cue ?? ""}"
-                aria-label: item.label
+                aria-label: activation.label == "" ? item.label : f"{item.label}, {activation.label}{cooldown_detail}"
                 selected: item.id == current
-                disabled: item.disabled
-                on click => emit self::activate(item.id)
+                disabled: !activation.enabled
+                on click => {
+                    if (activation.enabled) { emit self::activate(item.id) }
+                }
                 slot content(item: item) {
                     text &hotbar_label {
                         class: "hud-hotbar-label"
@@ -124,7 +138,7 @@ export template Hotbar {
                         pointer-filter: "ignore-tree"
                     }
                 }
-                if ((item.binding != null && item.binding != "") || (item.cooldown_text != null && item.cooldown_text != "") || item.count != null) {
+                if ((item.binding != null && item.binding != "") || show_cooldown_text || item.count != null) {
                     row &hotbar_meta {
                         class: "hud-hotbar-meta"
                         if (item.binding != null && item.binding != "") {
@@ -133,10 +147,10 @@ export template Hotbar {
                                 value: item.binding ?? ""
                             }
                         }
-                        if (item.cooldown_text != null && item.cooldown_text != "") {
+                        if (show_cooldown_text) {
                             text &hotbar_cd_text {
                                 class: "hud-hotbar-stat"
-                                value: item.cooldown_text ?? ""
+                                value: cooldown_text
                             }
                         } else if (item.count != null) {
                             text &hotbar_count {
@@ -146,15 +160,20 @@ export template Hotbar {
                         }
                     }
                 }
+                if (status != "") {
+                    text(status) @class(activation-cooldown, cooling_down) @class(activation-resource, activation.reason == "resource") {
+                        class: "game-slot-activation-status"
+                    }
+                }
                 box &cooldown_track {
                     class: "hud-hotbar-track"
-                    role: "progressbar"
-                    aria-label: "Cooldown"
-                    aria-valuenow: cooldown * 100
+                    role: cooling_down ? "progressbar" : "box"
+                    aria-label: cooling_down ? "Cooldown" : null
+                    aria-valuenow: cooling_down ? cooldown * 100 : null
                     pointer-filter: "ignore-tree"
                     box &cooldown_fill {
                         class: "hud-hotbar-cooldown"
-                        scale-x: cooldown
+                        scale-x: cooling_down ? cooldown : 0
                     }
                 }
             }

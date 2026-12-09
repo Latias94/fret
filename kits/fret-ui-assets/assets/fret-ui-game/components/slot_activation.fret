@@ -1,0 +1,45 @@
+@fret(1)
+
+import "../tokens.fret"
+
+export struct SlotActivation {
+    reason: "ready" | "disabled" | "resource" | "cooldown"
+    enabled: Bool
+    label: String
+    badge: String
+}
+
+// Match the visible reason, accessible label and intent eligibility.
+export fn slot_activation(
+    disabled: Bool,
+    insufficient_resource: Bool,
+    cooldown: Number,
+    allow_cooldown_queue: Bool,
+    cooldown_label: String,
+) -> SlotActivation {
+    let reason: "ready" | "disabled" | "resource" | "cooldown" =
+        disabled ? "disabled" : insufficient_resource ? "resource" : cooldown > 0 ? "cooldown" : "ready"
+    let queueable = reason == "cooldown" && allow_cooldown_queue
+    let badge = match (reason) {
+        "disabled" => "Disabled",
+        "resource" => "OOM",
+        "cooldown" => cooldown_label == "" ? "Cooldown" : cooldown_label,
+        "ready" => "",
+    }
+    let label = reason == "resource" ? "Insufficient resource" : queueable ? f"{badge}, queue available" : badge
+    { reason, enabled: reason == "ready" || queueable, label, badge }
+}
+
+export style (.game-slot-activation-status) {
+    min-width: 0px
+    color: $(hud.muted)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale) * $(hud.fit-floor)
+    font-weight: 600
+    line-height: "1x"
+    wrap: false
+    text-overflow: "ellipsis"
+    pointer-filter: "ignore-tree"
+    .activation-cooldown { color: $(signal.warning) }
+    .activation-resource { color: $(signal.danger) }
+}

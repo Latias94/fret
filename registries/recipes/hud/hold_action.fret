@@ -9,16 +9,19 @@ style (.hud-hold-btn) {
     min-height: 40px * $(view.scale)
     padding-start: $(hud.space-md) * $(view.scale)
     padding-end: $(hud.space-md) * $(view.scale)
-    justify-content: "center"
-    align-items: "center"
+    text-align: "center"
+    vertical-align: "center"
     bg: $(hud.panel)
     border-width: $(hud.outline-width)
     border-color: $(hud.outline)
     radius: $(hud.radius)
     color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
     cursor: "pointer"
 }
-style (.hud-hold-btn:focus-visible) {
+style (.hud-hold-btn:is(:focus-visible, [data-state="ready"])) {
     ring-width: $(hud.focus-width)
     ring-color: $(hud.accent)
     ring-offset: 1
@@ -27,12 +30,9 @@ style (.hud-hold-btn[data-state="holding"]) {
     bg: $(hud.band)
     border-color: $(hud.accent)
 }
-style (.hud-hold-label) {
-    color: $(hud.ink)
-    font-family: $(hud.font)
-    font-size: $(hud.label-size) * $(view.scale)
-    font-weight: 600
-    pointer-filter: "ignore-tree"
+style (.hud-hold-btn:is([data-state="ready"], [data-state="complete"])) {
+    bg: $(hud.local-row)
+    border-color: $(hud.accent)
 }
 
 export template HoldAction {
@@ -40,18 +40,47 @@ export template HoldAction {
     param hold_ms: Int = 600
     param decay_rate: Number = 1.5
     param hold_key: String? = null
+    /// Read back the controller's data-progress attribute as a fraction after input and ticks.
+    param progress: Number? = null
     event press()
     forward root: Props<Layout, Paint, A11y>
+
+    let fraction = clamp(progress ?? 0, 0, 1)
     hold_button &hold ...root export @part(root) {
         hold-ms: hold_ms
         decay-rate: decay_rate
         hold-key: hold_key
         on press => emit self::press()
-        box @part(trigger) {
+        button @part(trigger) {
             key: "hold-trigger"
             class: "hud-hold-btn"
-            aria-label: label
-            text(label) { class: "hud-hold-label" }
+            style {
+                value: label
+                aria-label: label
+                [data-state="holding"] {
+                    border-style: progress == null ? "dashed" : "solid"
+                    gradient: fraction > 0 ? linear_gradient(
+                        0deg,
+                        [$(hud.local-row), 0],
+                        [$(hud.local-row), fraction],
+                        [$(hud.band), fraction],
+                        [$(hud.band), 1],
+                    ) : "none"
+                    :rtl {
+                        gradient: fraction > 0 ? linear_gradient(
+                            0deg,
+                            [$(hud.band), 0],
+                            [$(hud.band), 1 - fraction],
+                            [$(hud.local-row), 1 - fraction],
+                            [$(hud.local-row), 1],
+                        ) : "none"
+                    }
+                }
+                [data-state="ready"] {
+                    value: "Confirm again"
+                    aria-label: f"Confirm again. {label}"
+                }
+            }
         }
     }
 }

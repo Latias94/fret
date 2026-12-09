@@ -47,7 +47,7 @@ style (.app-scroll-area-thumb) {
 style (.app-scroll-area-thumb:hover) {
     bg: $(text.secondary)
 }
-style (.app-scroll-area-thumb:active) {
+style (.app-scroll-area-thumb[data-active="true"]) {
     bg: $(text.primary)
     @transition(bg, 0.0ms, "linear")
 }

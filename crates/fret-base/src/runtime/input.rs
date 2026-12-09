@@ -7,7 +7,7 @@ use fret_core::{
         GestureEvents, GestureId, GestureSpec, HitFilter, InputDeviceId, InputOrigin,
         InputResponse, InputRoutingVerdict, InputSample, KeyCode, Modifiers, OwnerStamp,
         PointerButton, PointerCapture, PointerDispatchOptions, PointerLockCursor,
-        PointerSequenceKey,
+        PointerSequenceKey, arena::PointerSequence,
     },
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
 };
@@ -474,15 +474,17 @@ impl BaseRuntime {
                         control.read_view(),
                     )
                     .proposal?;
-                    return self.handle_with_reason(
+                    return self.commit_value_proposal(
                         tree,
                         store,
-                        surface,
-                        ControlInput {
-                            event: ControlEvent::Commit(proposal.value),
-                            ..input
+                        id,
+                        EditOrigin {
+                            target,
+                            surface,
+                            seat,
+                            source,
                         },
-                        proposal.reason,
+                        proposal,
                     );
                 }
                 Behavior::Choices(_) => {
@@ -535,88 +537,119 @@ impl BaseRuntime {
         if attached.is_some() {
             return attached;
         }
-        control.spec.value_port()?;
-        if !control.writable()
-            || control.port.is_secret(store)
-            || control.spec.kind == ControlKind::PinInput && self.pin_input_has_private_editor(id)
-            || control.spec.kind == ControlKind::Field
-                && (self.text_field_at(tree, target) != Some(id)
-                    || tree.semantic_flags(target).contains(SemanticsFlags::SECRET))
-            || !tree.can_interact_for_seat(surface, input.seat, target, Interaction::Edit)
-            || control
-                .part(INPUT)
-                .is_some_and(|node| tree.marked_range_utf16(node).is_some())
-        {
-            return None;
-        }
-        let (value, submit, reason) = match input.event {
+        let origin = EditOrigin {
+            target,
+            surface,
+            seat: input.seat,
+            source: input.source,
+        };
+        let value = match input.event {
             ControlEvent::Activate => {
                 let proposal = control.behavior.activation(target, control.read_view())?;
-                (Some(proposal.value), true, proposal.reason)
+                return self.commit_value_proposal(tree, store, id, origin, proposal);
             }
-            ControlEvent::Commit(value) => (Some(value), true, reason),
-            ControlEvent::Preview(value) => (Some(value), false, reason),
-            ControlEvent::Begin => (None, false, reason),
+            ControlEvent::Commit(value) => {
+                let proposal = EditProposal::absolute(value, EditPhase::Commit, reason);
+                return self.commit_value_proposal(tree, store, id, origin, proposal);
+            }
+            ControlEvent::Preview(value) => Some(value),
+            ControlEvent::Begin => None,
             ControlEvent::Cancel => return None,
         };
-        if value
-            .as_ref()
-            .is_some_and(|value| !control.accepts_edit(value))
-        {
+        if !self.value_edit_allowed(tree, store, id, origin, value.as_ref()) {
             return None;
         }
-        let field_changed = control.spec.kind == ControlKind::Field
-            && value.as_ref().is_some_and(|value| {
+        let field_changed = self.field_proposal_changed(id, value.as_ref());
+        let key = self.begin_edit(tree, id, origin, reason)?;
+        if field_changed {
+            self.invalidate_field_validation(id);
+        }
+        self.start_host_edit(tree, store, id);
+        if let Some(value) = value {
+            self.preview_edit(
+                tree,
+                id,
+                EditProposal::absolute(value, EditPhase::Live, reason),
+            )?;
+        }
+        self.project(tree, id);
+        Some(key)
+    }
+
+    fn value_edit_allowed(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        id: ControlId,
+        origin: EditOrigin,
+        value: Option<&UiValue>,
+    ) -> bool {
+        let control = &self.controls[id];
+        control.spec.value_port().is_some()
+            && control.writable()
+            && !control.port.is_secret(store)
+            && !(control.spec.kind == ControlKind::PinInput
+                && self.pin_input_has_private_editor(id))
+            && (control.spec.kind != ControlKind::Field
+                || (self.text_field_at(tree, origin.target) == Some(id)
+                    && !tree
+                        .semantic_flags(origin.target)
+                        .contains(SemanticsFlags::SECRET)))
+            && tree.can_interact_for_seat(
+                origin.surface,
+                origin.seat,
+                origin.target,
+                Interaction::Edit,
+            )
+            && control
+                .part(INPUT)
+                .is_none_or(|node| tree.marked_range_utf16(node).is_none())
+            && value.is_none_or(|value| control.accepts_edit(value))
+    }
+
+    fn field_proposal_changed(&self, id: ControlId, value: Option<&UiValue>) -> bool {
+        let control = &self.controls[id];
+        control.spec.kind == ControlKind::Field
+            && value.is_some_and(|value| {
                 value
                     != control
                         .value_state
                         .logical_draft()
                         .unwrap_or_else(|| control.accepted_value())
-            });
-        let key = self.begin_edit(
-            tree,
-            id,
-            EditOrigin {
-                target,
-                surface,
-                seat: input.seat,
-                source: input.source,
-            },
-            reason,
-        )?;
+            })
+    }
+
+    fn commit_value_proposal(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        origin: EditOrigin,
+        mut proposal: EditProposal,
+    ) -> Option<EditKey> {
+        if !self.value_edit_allowed(tree, store, id, origin, Some(&proposal.value)) {
+            return None;
+        }
+        let control = &self.controls[id];
+        if control.accepted == UiValue::Null && control.port.writes_locally(store) {
+            // A mounted nullable scalar has no numeric baseline for relative edits.
+            proposal = EditProposal::absolute(proposal.value, proposal.phase, proposal.reason);
+        }
+        let field_changed = self.field_proposal_changed(id, Some(&proposal.value));
+        self.begin_edit(tree, id, origin, proposal.reason)?;
         if field_changed {
             self.invalidate_field_validation(id);
         }
-        let reason = if submit
-            && reason == ChangeReason::Typing
+        if proposal.reason == ChangeReason::Typing
             && self.controls[id]
                 .draft
                 .as_ref()
                 .is_some_and(|draft| draft.reason == ChangeReason::ImeCommit)
         {
-            ChangeReason::ImeCommit
-        } else {
-            reason
-        };
-        if submit {
-            if let Some(value) = value {
-                let state = &mut self.controls[id].value_state;
-                state.set_draft_absolute(value);
-                state.draft.as_mut()?.reason = reason;
-            }
-            self.submit(tree, store, id)
-        } else {
-            self.start_host_edit(tree, store, id);
-            if let Some(value) = value {
-                self.preview_edit(
-                    tree,
-                    id,
-                    EditProposal::absolute(value, EditPhase::Live, reason),
-                )?;
-            }
-            self.project(tree, id);
-            Some(key)
+            proposal.reason = ChangeReason::ImeCommit;
         }
+        self.preview_edit(tree, id, proposal)?;
+        self.submit(tree, store, id)
     }
 
     /// Routes input through the core before handling activation, roving focus and numeric edits.
@@ -1384,6 +1417,25 @@ impl BaseRuntime {
                 };
             }
             match (request.action, self.controls[id].spec.kind) {
+                (SemanticsActions::ACTIVATE, ControlKind::Carousel)
+                    if super::carousel::Carousel::activate_autoplay_toggle(
+                        self,
+                        tree,
+                        id,
+                        EditOrigin {
+                            target: owner,
+                            surface,
+                            seat,
+                            source: ChangeSource::Programmatic,
+                        },
+                    ) =>
+                {
+                    return SemanticDispatch {
+                        handled: true,
+                        consumed_activate: true,
+                        edit_key: None,
+                    };
+                }
                 (SemanticsActions::ACTIVATE, ControlKind::Typewriter) => {
                     let handled = super::typewriter::Typewriter::activate_semantic(
                         self, tree, id, surface, target, seat,
@@ -1477,7 +1529,6 @@ impl BaseRuntime {
         request: SemanticActionRequest,
     ) -> Option<EditKey> {
         let target = request.target;
-        let mut reason = ChangeReason::Programmatic;
         let event = match request.action {
             SemanticsActions::ACTIVATE | SemanticsActions::EXPAND | SemanticsActions::COLLAPSE => {
                 ControlEvent::Activate
@@ -1489,10 +1540,19 @@ impl BaseRuntime {
                 let control = &self.controls[id];
                 match &control.behavior {
                     Behavior::DragNumber(number) if self.number_input(target).is_some() => {
-                        if request.action == SemanticsActions::SET_VALUE {
-                            reason = ChangeReason::Typing;
-                        }
-                        ControlEvent::Commit(number.semantic_value(&control.accepted, request)?)
+                        let proposal = number.semantic_proposal(&control.accepted, request)?;
+                        return self.commit_value_proposal(
+                            tree,
+                            store,
+                            id,
+                            EditOrigin {
+                                target,
+                                surface,
+                                seat,
+                                source: ChangeSource::Programmatic,
+                            },
+                            proposal,
+                        );
                     }
                     Behavior::Range(_) => {
                         return self.semantic_range(tree, store, surface, seat, request);
@@ -1512,7 +1572,7 @@ impl BaseRuntime {
                 seat,
                 event,
             },
-            reason,
+            ChangeReason::Programmatic,
         )
     }
 
@@ -1843,11 +1903,10 @@ impl BaseRuntime {
                         return self.move_scrub_group(
                             tree,
                             store,
-                            surface,
                             active,
-                            sequence.last,
-                            delta,
+                            (sequence, delta),
                             filter,
+                            press.is_some(),
                         );
                     }
                 }
@@ -1896,17 +1955,17 @@ impl BaseRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn move_scrub_group(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        surface: NodeId,
         press: drag_number::Pressed,
-        point: [f32; 2],
-        delta: f32,
+        (sequence, delta): (PointerSequence, f32),
         filter: Option<&HitFilter<'_>>,
+        starting: bool,
     ) -> bool {
+        let surface = sequence.surface;
+        let point = sequence.last;
         let identity = (press.device, press.pointer);
         let group = &self.scrub_groups[&identity];
         if !self.valid_scrub_group(tree, surface, group) {
@@ -1921,8 +1980,13 @@ impl BaseRuntime {
         let seat = draft.key.seat;
         let tx = TransactionId(draft.key.tx);
         let modifiers = tree.input_modifiers();
+        let linked = leader.scale_speed.is_some();
         let mut crossed = SmallVec::<[_; 4]>::new();
-        if point[1] != group.last[1] {
+        if if linked {
+            starting
+        } else {
+            point[1] != group.last[1]
+        } {
             for &root in tree.children(group.parent) {
                 let Some(id) = self.control(root).filter(|id| !group.members.contains(id)) else {
                     continue;
@@ -1941,13 +2005,16 @@ impl BaseRuntime {
                     || control.draft.is_some() && !self.can_replace_rejected_draft(id, seat)
                     || control.writer_authority(store) == WriterAuthority::ReadOnly
                     || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
-                    || control
-                        .part(INPUT)
-                        .is_some_and(|input| tree.marked_range_utf16(input).is_some())
+                    || control.part(INPUT).is_some_and(|input| {
+                        tree.marked_range_utf16(input).is_some()
+                            || !tree.can_interact_for_seat(surface, seat, input, Interaction::Edit)
+                    })
                 {
                     continue;
                 }
-                if let Some(bounds) = tree.visual_bounds(root)
+                if linked {
+                    crossed.push((0.0, id, target));
+                } else if let Some(bounds) = tree.visual_bounds(root)
                     && let Some((entry, inside)) =
                         pointer_segment_crossing(bounds, group.last, point)
                     && tree
@@ -1959,7 +2026,9 @@ impl BaseRuntime {
                 }
             }
         }
-        crossed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        if !linked {
+            crossed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
         for (_, id, target) in crossed {
             let member = drag_number::Pressed { target, ..press };
             if self.start_scrub(tree, store, surface, id, member, Some((tx, leader))) {
@@ -2076,7 +2145,10 @@ impl BaseRuntime {
         };
         let step = drag_number::step(
             number,
-            drag_number::Event::Press(press),
+            drag_number::Event::Press {
+                press,
+                group_scale_speed: join.and_then(|(_, leader)| leader.scale_speed),
+            },
             control.read_view(),
         );
         let (Some(mut scrub), Some(proposal), [EffectOp::Capture(capture)]) =
@@ -2250,17 +2322,17 @@ impl BaseRuntime {
         let Some(proposal) = drag_number::step(number, event, control.read_view()).proposal else {
             return false;
         };
-        self.handle_with_reason(
+        self.commit_value_proposal(
             input.tree,
             input.store,
-            input.surface,
-            ControlInput {
+            id,
+            EditOrigin {
                 target,
+                surface: input.surface,
                 source: input.source(),
                 seat: input.seat,
-                event: ControlEvent::Commit(proposal.value),
             },
-            proposal.reason,
+            proposal,
         )
         .is_some()
     }
@@ -2305,7 +2377,7 @@ impl BaseRuntime {
         seat: SeatId,
         event: &InputEvent,
         target: NodeId,
-    ) -> Option<EditProposal> {
+    ) -> Option<(ControlId, EditProposal)> {
         let modifiers = match *event {
             InputEvent::Wheel { modifiers, .. } | InputEvent::TrackpadScroll { modifiers, .. } => {
                 modifiers
@@ -2343,6 +2415,7 @@ impl BaseRuntime {
         drag_number::step(number, wheel, control.read_view())
             .proposal
             .filter(|proposal| control.accepts_edit(&proposal.value))
+            .map(|proposal| (id, proposal))
     }
 
     fn commit_number_wheel(
@@ -2354,22 +2427,23 @@ impl BaseRuntime {
         event: &InputEvent,
         target: NodeId,
     ) {
-        let Some(proposal) = self.number_wheel_proposal(tree, store, surface, seat, event, target)
+        let Some((id, proposal)) =
+            self.number_wheel_proposal(tree, store, surface, seat, event, target)
         else {
             return;
         };
         let source = input_source(tree, seat, event);
-        self.handle_with_reason(
+        self.commit_value_proposal(
             tree,
             store,
-            surface,
-            ControlInput {
+            id,
+            EditOrigin {
                 target,
+                surface,
                 source,
                 seat,
-                event: ControlEvent::Commit(proposal.value),
             },
-            proposal.reason,
+            proposal,
         );
     }
 

@@ -815,7 +815,21 @@ def main() -> int:
     for manifest, allowed in (
         ("Cargo.toml", ALLOWED_INTERNAL_DEPS),
         ("kits/Cargo.toml", KIT_DEPS),
-        ("fuzz/Cargo.toml", {"fret-fuzz": {"fret-core", "fret-data", "fret-test"}}),
+        (
+            "fuzz/Cargo.toml",
+            {
+                "fret-fuzz": {
+                    "fret-a11y",
+                    "fret-core",
+                    "fret-cpu",
+                    "fret-data",
+                    "fret-render",
+                    "fret-syntax",
+                    "fret-test",
+                    "fret-tooling",
+                }
+            },
+        ),
     ):
         try:
             check_workspace(cargo, manifest, allowed, errors)

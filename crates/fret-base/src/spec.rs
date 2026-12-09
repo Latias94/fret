@@ -371,6 +371,7 @@ impl ControlSpec {
             ControlKind::SlotTransfer => tag.with_value_events(&[
                 ("transfer", "Object"),
                 ("pickup", "RowKey"),
+                ("preview", "Object"),
                 ("cancel", "RowKey"),
             ]),
             _ => tag,

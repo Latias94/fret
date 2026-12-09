@@ -48,9 +48,9 @@ export template TreeOutliner {
         class: "studio-outliner"
         height: fill ? 0px : null
         flex-grow: fill ? 1 : 0
-        box &header @part(header) {
+        box &header @part(header) @visual-from(&outline, focus-within) {
             key: "header"
-            class: "studio-panel-header"
+            class: "studio-panel-header studio-outliner-header"
             text &title @part(title) {
                 key: "title"
                 class: "studio-panel-title"

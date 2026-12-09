@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use fret_core::{NodeStyle, layout::Length};
 use fret_data::{
     BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, ValueKind,
+    patch::CustomTagSpec,
     schema::{Members, Type, TypeGraph},
 };
 use fret_syntax::{SyntaxKind as K, decode_string_literal};
@@ -14,7 +15,7 @@ use crate::{
 
 use super::{
     SkinLint,
-    cascade::{Collision, NodeStyles, StyleIndex},
+    cascade::{Collision, NodeStyles, StyleIndex, unique_projection_target},
     descendants, literal_bool, text,
 };
 
@@ -60,6 +61,24 @@ impl<'a> SkinLint<'a> {
             ),
             self.related(collision.later.span, "This rule wins by source order"),
         ];
+        self.diagnostics.push(item);
+    }
+
+    pub(super) fn state_conflict(&mut self, conflict: Collision<'_>) {
+        let properties = conflict.properties.join("`, `");
+        let mut item = self.warning(
+            conflict.later.span,
+            "W150_STATE_INDICATOR_OVERRIDE",
+            format!(
+                "this interactive rule masks the coexisting `{}` indicator (`{properties}`)",
+                conflict.state
+            ),
+            "guard this selector against the protected state or add a later combined-state rule",
+        );
+        item.related_spans.push(self.related(
+            conflict.earlier.span,
+            "The coexisting indicator is declared here",
+        ));
         self.diagnostics.push(item);
     }
 
@@ -325,11 +344,6 @@ impl<'a> SkinLint<'a> {
         self.diagnostics.push(item);
     }
 
-    /// W136: Style selector attribute equality predicates (`[attr=val]` / `[attr="val"]`) targeting
-    /// a closed domain — either a `@style-facts` enum/union/bool or a standard closed-domain
-    /// runtime `data-*` attribute (`data-side`, `data-align`, `data-edge`, `data-orientation`,
-    /// `data-drop-zone`, boolean `data-*` flags) — must match a valid value (catching typos and
-    /// wrong-case values that would otherwise compile silently and never match at runtime).
     /// W139: `text` and `rich_text` nodes do not inherit `color` from parent containers in Fret.
     /// When a container (`button`, `box`, `row`, `col`, `stack`, `grid`, `scroll_view`) authors
     /// `color` (inline or via a matching style) while a descendant `text` node inside the same
@@ -777,9 +791,19 @@ impl<'a> SkinLint<'a> {
         }
     }
 
-    pub(super) fn enum_selector_variants(&mut self, types: &TypeGraph) {
+    /// W136 checks equality predicates against typed facts and closed runtime domains.
+    pub(super) fn enum_selector_variants(
+        &mut self,
+        types: &TypeGraph,
+        index: &StyleIndex<'a>,
+        tags: &[CustomTagSpec],
+    ) {
+        let mut scopes = SelectorScopes::default();
+        scopes.collect(&self.blueprint.declarations, tags, None, None);
         for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
             let file_id = style.span.file_id;
+            let owner = scopes.local_styles.get(&style.span).copied();
+            let mut target = None;
             for entry in style.entries.iter().filter(|entry| {
                 entry.name.is_none() || entry.name.as_deref() == Some("@predicates")
             }) {
@@ -810,10 +834,22 @@ impl<'a> SkinLint<'a> {
                         .map(|item| item.text().to_owned())
                         .collect::<String>();
                     let expected = decode_string_literal(&raw).unwrap_or(raw);
-                    let domain = types
-                        .style_fact_type(file_id, &attr_name)
-                        .and_then(|ty| closed_type_domain(types, ty, &attr_name))
-                        .or_else(|| known_runtime_data_domain(&attr_name));
+                    let domain = if let Some(ty) = types.style_fact_type(file_id, &attr_name) {
+                        closed_type_domain(types, ty, &attr_name)
+                    } else {
+                        if !attr_name.starts_with("data-") {
+                            continue;
+                        }
+                        let node = *target
+                            .get_or_insert_with(|| unique_projection_target(style, owner, index));
+                        if node.is_some_and(|node| {
+                            node.prop(&attr_name).is_some() || node.prop("visual-from").is_some()
+                        }) {
+                            continue;
+                        }
+                        node.and_then(|node| scopes.projected_domain(node, &attr_name))
+                            .or_else(|| known_runtime_data_domain(&attr_name))
+                    };
                     let Some((type_label, allowed, nullable)) = domain else {
                         continue;
                     };
@@ -849,6 +885,79 @@ impl<'a> SkinLint<'a> {
 }
 
 type ClosedDomain = (String, Vec<String>, bool);
+
+#[derive(Default)]
+struct SelectorScopes<'a, 'tags> {
+    controllers: HashMap<SourceSpan, (&'tags CustomTagSpec, Option<&'a str>)>,
+    local_styles: HashMap<SourceSpan, &'a BlueprintNode>,
+}
+
+impl<'a, 'tags> SelectorScopes<'a, 'tags> {
+    fn collect(
+        &mut self,
+        nodes: &'a [BlueprintNode],
+        tags: &'tags [CustomTagSpec],
+        parent: Option<&'a BlueprintNode>,
+        controller: Option<&'tags CustomTagSpec>,
+    ) {
+        for node in nodes {
+            if node.tag == "style" {
+                if let Some(owner) = parent.filter(|owner| owner.tag != "theme") {
+                    self.local_styles.insert(node.span, owner);
+                }
+                continue;
+            }
+            let own = tags
+                .iter()
+                .find(|tag| tag.tag == node.tag && tag.is_part_boundary());
+            let projected = own.map(|tag| (tag, None)).or_else(|| {
+                controller
+                    .zip(text(node.prop("part")))
+                    .map(|(tag, part)| (tag, Some(part)))
+            });
+            if node.tag != "use"
+                && let Some(projected) = projected
+            {
+                self.controllers.insert(node.span, projected);
+            }
+            let controller = if node.tag == "use" {
+                None
+            } else {
+                own.or(controller)
+            };
+            self.collect(&node.children, tags, Some(node), controller);
+        }
+    }
+
+    fn projected_domain(&self, node: &BlueprintNode, attr: &str) -> Option<ClosedDomain> {
+        if forwards_dynamic_style(node) || forwards_props(node) {
+            return None;
+        }
+        let (controller, part) = self.controllers.get(&node.span)?;
+        if !controller.projections().iter().any(|projection| {
+            projection.part.map(|part| part.0) == *part && projection.state_attrs.contains(&attr)
+        }) {
+            return None;
+        }
+        // These domains come from the controller's Projection and StateProjector.
+        let values: &[&str] = match (controller.tag, attr) {
+            ("switch", "data-state") => &["off", "on"],
+            ("drag_number", "data-state") => &["idle", "editing", "scrubbing"],
+            ("drag_number", "data-scrubbing") => &["true"],
+            (_, "data-member-edge") => &["only", "first", "middle", "last"],
+            _ => return None,
+        };
+        Some(runtime_domain(attr, values))
+    }
+}
+
+fn runtime_domain(attr: &str, values: &[&str]) -> ClosedDomain {
+    (
+        attr.to_owned(),
+        values.iter().map(|value| (*value).to_owned()).collect(),
+        false,
+    )
+}
 
 fn known_runtime_data_domain(attr: &str) -> Option<ClosedDomain> {
     let values: &[&str] = match attr {
@@ -887,11 +996,7 @@ fn known_runtime_data_domain(attr: &str) -> Option<ClosedDomain> {
         | "data-preview" => &["true", "false"],
         _ => return None,
     };
-    Some((
-        attr.to_owned(),
-        values.iter().map(|v| (*v).to_owned()).collect(),
-        false,
-    ))
+    Some(runtime_domain(attr, values))
 }
 
 fn closed_type_domain(
@@ -1012,7 +1117,7 @@ fn is_static_empty_text(node: &BlueprintNode) -> bool {
     }
 }
 
-fn forwards_dynamic_style(node: &BlueprintNode) -> bool {
+pub(super) fn forwards_dynamic_style(node: &BlueprintNode) -> bool {
     node.entries.iter().any(|entry| {
         (entry.name.is_none() && entry.as_str() == Some("...rest"))
             || entry
@@ -1022,6 +1127,15 @@ fn forwards_dynamic_style(node: &BlueprintNode) -> bool {
     }) || node
         .prop("class")
         .is_some_and(|entry| !matches!(entry.value, PropExpr::Literal(_)))
+}
+
+pub(super) fn forwards_props(node: &BlueprintNode) -> bool {
+    node.entries.iter().any(|entry| {
+        entry
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("@forward:"))
+    })
 }
 
 fn uri_package_scope(uri: &str) -> &str {

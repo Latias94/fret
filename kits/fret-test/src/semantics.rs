@@ -210,3 +210,129 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
         Err(errors)
     }
 }
+
+/// Rendered evidence for a numeric progress or meter control.
+#[cfg(feature = "surface-audit")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VisualRange {
+    Determinate {
+        fill_fraction: f64,
+        /// A displayed whole percentage, if the control renders one.
+        displayed_percent: Option<f64>,
+    },
+    Indeterminate,
+}
+
+/// Compares an AccessKit range with the rendered fill and optional percentage.
+///
+/// Use `fill_tolerance` to account for pixel quantization of a measured fraction.
+/// Percentages allow half a percentage point of rounding. Indeterminate paint
+/// requires that AccessKit omit the current numeric value.
+#[cfg(feature = "surface-audit")]
+pub fn check_range_ratio_parity(
+    node: &fret_a11y::accesskit::Node,
+    visual: VisualRange,
+    fill_tolerance: f64,
+) -> Result<(), String> {
+    let VisualRange::Determinate {
+        fill_fraction,
+        displayed_percent,
+    } = visual
+    else {
+        return match node.numeric_value() {
+            None => Ok(()),
+            Some(value) => Err(format!(
+                "indeterminate control exposes AccessKit valuenow {value}"
+            )),
+        };
+    };
+    let (Some(min), Some(max), Some(value)) = (
+        node.min_numeric_value(),
+        node.max_numeric_value(),
+        node.numeric_value(),
+    ) else {
+        return Err("determinate control is missing its AccessKit bounds or value".into());
+    };
+    let extent = max - min;
+    if !extent.is_finite() || extent <= 0.0 || !(min..=max).contains(&value) {
+        return Err(format!(
+            "invalid AccessKit range {min}..={max} with value {value}"
+        ));
+    }
+    let expected = (value - min) / extent;
+    if !(0.0..=1.0).contains(&fill_tolerance) {
+        return Err(format!("invalid rendered fill tolerance {fill_tolerance}"));
+    }
+    if !(0.0..=1.0).contains(&fill_fraction) || (expected - fill_fraction).abs() > fill_tolerance {
+        return Err(format!(
+            "AccessKit fraction {expected} differs from rendered fill {fill_fraction}"
+        ));
+    }
+    if let Some(percent) = displayed_percent
+        && (!(0.0..=100.0).contains(&percent) || (expected * 100.0 - percent).abs() > 0.5)
+    {
+        return Err(format!(
+            "AccessKit percentage {} differs from displayed {percent}%",
+            expected * 100.0
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "surface-audit"))]
+mod range_tests {
+    use fret_a11y::accesskit::{Node, Role};
+
+    use super::{VisualRange, check_range_ratio_parity};
+
+    fn range(min: f64, max: f64, value: f64) -> Node {
+        let mut node = Node::new(Role::ProgressIndicator);
+        node.set_min_numeric_value(min);
+        node.set_max_numeric_value(max);
+        node.set_numeric_value(value);
+        node
+    }
+
+    #[test]
+    fn a_semantic_fifty_of_fifty_must_not_render_half_full() {
+        let visual = VisualRange::Determinate {
+            fill_fraction: 0.5,
+            displayed_percent: Some(50.0),
+        };
+        assert!(
+            check_range_ratio_parity(&range(0.0, 50.0, 50.0), visual, 0.0)
+                .unwrap_err()
+                .contains("fraction 1")
+        );
+        check_range_ratio_parity(&range(0.0, 100.0, 50.0), visual, 0.0).unwrap();
+    }
+
+    #[test]
+    fn range_normalizes_from_min_and_checks_the_displayed_percentage() {
+        let node = range(20.0, 80.0, 40.0);
+        let visual = |percent| VisualRange::Determinate {
+            fill_fraction: 0.333,
+            displayed_percent: Some(percent),
+        };
+        check_range_ratio_parity(&node, visual(33.0), 0.001).unwrap();
+        assert!(
+            check_range_ratio_parity(&node, visual(50.0), 0.001)
+                .unwrap_err()
+                .contains("displayed 50%")
+        );
+        assert!(check_range_ratio_parity(&range(40.0, 40.0, 40.0), visual(0.0), 0.001).is_err());
+    }
+
+    #[test]
+    fn indeterminate_progress_has_no_valuenow() {
+        let mut node = range(0.0, 100.0, 0.0);
+        assert!(check_range_ratio_parity(&node, VisualRange::Indeterminate, 0.0).is_err());
+        node.clear_numeric_value();
+        check_range_ratio_parity(&node, VisualRange::Indeterminate, 0.0).unwrap();
+        let determinate = VisualRange::Determinate {
+            fill_fraction: 0.0,
+            displayed_percent: None,
+        };
+        assert!(check_range_ratio_parity(&node, determinate, 0.0).is_err());
+    }
+}

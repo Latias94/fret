@@ -151,10 +151,10 @@ layer components {
         justify-content: "center"
         bg: $(surface.input)
     }
-    style (.studio-hdr-swatch:hover) {
+    style (.studio-hdr-swatch:hover:not(:disabled)) {
         border-color: $(border.strong)
     }
-    style (.studio-hdr-swatch:focus-visible) {
+    style (.studio-hdr-swatch:focus-visible:not(:disabled)) {
         border-color: $(border.focus)
         ring-width: 1
         ring-color: $(border.focus)
@@ -176,6 +176,7 @@ template HdrText {
     param name: "red-number" | "green-number" | "blue-number" | "alpha-number"
     param inout target: String
     param invalid: String?
+    param error_ref: NodeRef?
     box {
         class: "studio-hdr-line"
         width: 0px
@@ -192,6 +193,7 @@ template HdrText {
             flex-grow: 1
             aria-label: name
             aria-invalid: invalid == name
+            aria-errormessage: invalid == name ? error_ref : null
             value <=>? target using enter
         }
     }
@@ -220,8 +222,11 @@ export template WorkbenchColorPicker {
         row &tint_anchor export @part(trigger) {
             if (has_slot("trigger")) {
                 box {
+                    disabled: read_only
                     aria-expanded: popup_open
-                    on click => emit editor_inspector_color_show(row)
+                    on click => {
+                        if (!read_only) { emit editor_inspector_color_show(row) }
+                    }
                     slot trigger
                 }
             } else {
@@ -428,6 +433,7 @@ export template WorkbenchColorPicker {
                         width: 62px
                         aria-label: "Exposure in stops"
                         aria-invalid: picker_view.invalid_part == "exposure-number"
+                        aria-errormessage: picker_view.invalid_part == "exposure-number" ? &picker_error : null
                         value <=> exposure using enter
                     }
                 }
@@ -466,24 +472,28 @@ export template WorkbenchColorPicker {
                         name: "red-number",
                         target <=> red,
                         invalid: picker_view.invalid_part,
+                        error_ref: &picker_error,
                     )
                     HdrText &green(
                         title: "G",
                         name: "green-number",
                         target <=> green,
                         invalid: picker_view.invalid_part,
+                        error_ref: &picker_error,
                     )
                     HdrText &blue(
                         title: "B",
                         name: "blue-number",
                         target <=> blue,
                         invalid: picker_view.invalid_part,
+                        error_ref: &picker_error,
                     )
                     HdrText &alpha(
                         title: "A",
                         name: "alpha-number",
                         target <=> opacity,
                         invalid: picker_view.invalid_part,
+                        error_ref: &picker_error,
                     )
                 }
                 box {
@@ -496,10 +506,13 @@ export template WorkbenchColorPicker {
                     text_input &color_picker_hex @part(hex) {
                         class: "studio-inspector-input studio-hdr-text"
                         width: 0px
+                        height: auto
                         min-width: 0px
+                        min-height: max($(density.input) * 1px, $(font.size-sm) * 1.6 + 2px)
                         flex-grow: 1
                         aria-label: "Hex color"
                         aria-invalid: picker_view.invalid_part == "hex"
+                        aria-errormessage: picker_view.invalid_part == "hex" ? &picker_error : null
                         value <=> hex using enter
                     }
                 }
@@ -510,7 +523,8 @@ export template WorkbenchColorPicker {
                     }
                 }
                 if (picker_view.invalid_part != null && picker_view.invalid_part != "") {
-                    text {
+                    text &picker_error {
+                        key: "color-picker-error"
                         class: "studio-hdr-error"
                         selectable: true
                         value: picker_view.invalid_part == "hex" ? "Enter an sRGB hex color." : "Enter a finite value in range."

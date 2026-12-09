@@ -203,6 +203,7 @@ impl ControlState {
             Behavior::Disclosure(disclosure) if self.spec.kind == crate::ControlKind::Accordion => {
                 disclosure.keys.get(&node)?.as_str()
             }
+            Behavior::SlotTransfer(transfer) => transfer.keys.get(&node)?.as_str(),
             _ => self.keys.get(&node).map(SmolStr::as_str),
         }
     }
@@ -787,7 +788,11 @@ impl BaseRuntime {
         }
         for &node in &delta.sessions_reset {
             if let Some(owner) = self.part_owner(node)
-                && owner.part == collection::OPTION
+                && (owner.part == collection::OPTION
+                    || matches!(
+                        self.controls[owner.control].behavior,
+                        Behavior::SlotTransfer(_)
+                    ))
                 && self.control_owned_by(owner.control, instance)
             {
                 affected.push(owner.control);
@@ -952,6 +957,7 @@ impl BaseRuntime {
                 Behavior::Collection(_) => self.configure_collection_parts(tree, store, mount, id),
                 Behavior::Layers(_) => self.configure_layer_parts(tree, store, mount, id),
                 Behavior::TreeView(_) => self.reconcile_tree_view(tree, store, mount, id),
+                Behavior::SlotTransfer(_) => slot_transfer::SlotTransfer::reconcile(control, tree),
                 _ => {}
             }
             self.sync_port(tree, store, mount, id, delta.sessions_reset.contains(&root));
@@ -1049,6 +1055,8 @@ impl BaseRuntime {
             choices.keys.remove(&node);
         } else if let Behavior::Disclosure(disclosure) = &mut control.behavior {
             disclosure.keys.remove(&node);
+        } else if let Behavior::SlotTransfer(transfer) = &mut control.behavior {
+            transfer.keys.remove(&node);
         }
         self.owners.remove(&node);
         if let Some(projector) = &self.projector {
@@ -1158,11 +1166,12 @@ impl BaseRuntime {
                 true
             }
             Behavior::Typewriter(_) => true,
-            Behavior::SlotTransfer(_) => {
+            Behavior::SlotTransfer(transfer) => {
                 if reset {
                     tree.suspend_input(root);
+                    transfer.reset();
                 }
-                true
+                false
             }
             Behavior::InputCapture(_) => {
                 self.armed_captures.retain(|_, owner| *owner != id);
@@ -1280,6 +1289,7 @@ impl BaseRuntime {
             {
                 Some(&mut disclosure.keys)
             }
+            Behavior::SlotTransfer(transfer) => Some(&mut transfer.keys),
             _ => None,
         };
         if let Some(keys) = typed_keys {
