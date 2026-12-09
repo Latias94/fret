@@ -3,6 +3,7 @@ members = [
     "crates/fret-a11y",
     "crates/fret-base",
     "crates/fret-canvas",
+    "crates/fret-compiler",
     "crates/fret-core",
     "crates/fret-cpu",
     "crates/fret-data",
@@ -51,11 +52,13 @@ smol_str = "0.3"
 swash = { version = "0.2", default-features = false, features = ["std"] }
 taffy = { version = "=0.16.1", default-features = false, features = ["std", "flexbox", "grid", "calc"] }
 thiserror = "2"
+toml = "1.2"
 ttf-noto-sans = "0.1"
 wgpu = "30.0.2"
 winit = "0.31.0-beta.4"
 
 fret-syntax = { version = "0.2.0", path = "crates/fret-syntax" }
+fret-loader = { version = "0.2.0", path = "crates/fret-loader" }
 fret-render = { version = "0.2.0", path = "crates/fret-render" }
 fret-core = { version = "0.2.0", path = "crates/fret-core" }
 fret-cpu = { version = "0.2.0", path = "crates/fret-cpu" }

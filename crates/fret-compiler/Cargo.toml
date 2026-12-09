@@ -1,0 +1,22 @@
+[package]
+name = "fret-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "Hostless Route Omega @fret(1) package manifest, lint engine, semantic linker, and deterministic .fretb/.fretpak emitter"
+exclude = ["/tests/"]
+
+[lints]
+workspace = true
+
+[dependencies]
+fret-loader = { workspace = true }
+fret-syntax = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
