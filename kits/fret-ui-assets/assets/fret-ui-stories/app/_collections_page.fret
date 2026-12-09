@@ -1,6 +1,12 @@
 @fret(1)
 
-import "@fret-ui/app/index.fret"
+import "@fret-ui/app/components/button.fret"
+import "@fret-ui/app/components/card.fret"
+import "@fret-ui/app/components/data_grid.fret"
+import "@fret-ui/app/components/data_table.fret"
+import "@fret-ui/app/components/empty_state.fret"
+import "@fret-ui/app/components/pagination.fret"
+import "@fret-ui/app/components/toolbar.fret"
 import "_page_styles.fret"
 
 extern readonly export_columns: List<DataTableColumn>? = "gallery.export_columns"

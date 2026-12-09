@@ -1,6 +1,8 @@
 @fret(1)
 
-import "@fret-ui/app/index.fret"
+import "@fret-ui/app/components/button.fret"
+import "@fret-ui/app/components/command_palette.fret"
+import "@fret-ui/app/components/kbd.fret"
 import "@fret-ui/icons/index.fret" as icons
 import "_page_styles.fret"
 

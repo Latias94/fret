@@ -1,6 +1,17 @@
 @fret(1)
 
-import "@fret-ui/app/index.fret"
+import "@fret-ui/app/components/accordion.fret"
+import "@fret-ui/app/components/alert.fret"
+import "@fret-ui/app/components/badge.fret"
+import "@fret-ui/app/components/button.fret"
+import "@fret-ui/app/components/card.fret"
+import "@fret-ui/app/components/edge_overlays.fret"
+import "@fret-ui/app/components/menu.fret"
+import "@fret-ui/app/components/popover.fret"
+import "@fret-ui/app/components/progress.fret"
+import "@fret-ui/app/components/switch.fret"
+import "@fret-ui/app/components/tabs.fret"
+import "@fret-ui/app/components/tooltip.fret"
 import "_page_styles.fret"
 
 extern readonly workspace_tab_items: List<TabItem>? = "gallery.tabs"

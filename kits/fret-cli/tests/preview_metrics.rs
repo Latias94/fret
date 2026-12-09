@@ -153,6 +153,53 @@ export template Main {
 }
 
 #[test]
+fn zero_ink_oracle_fails_on_aria_hidden_surface_and_passes_painted_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("quads.fret"), QUADS).unwrap();
+    let painted = report(
+        dir.path(),
+        &["preview", "quads.fret", "--check", "--format=json"],
+        true,
+    );
+    assert!(
+        !painted["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["rule_id"] == "FRT-RT-013"),
+        "{painted}"
+    );
+
+    fs::write(
+        dir.path().join("hidden.fret"),
+        r#"@fret(1)
+export template Main {
+    box {
+        width: 120px; height: 48px
+        bg: #446688
+        aria-hidden: true
+        text("Invisible") { color: #ffffff }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let hidden = report(
+        dir.path(),
+        &["preview", "hidden.fret", "--check", "--format=json"],
+        false,
+    );
+    assert!(
+        hidden["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["rule_id"] == "FRT-RT-013" && finding["verdict"] == "fail"),
+        "{hidden}"
+    );
+}
+
+#[test]
 fn trace_reports_real_frame_deltas_and_cpu_commands() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("quads.fret"), QUADS).unwrap();

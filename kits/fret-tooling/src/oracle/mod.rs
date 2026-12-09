@@ -26,7 +26,7 @@ pub use layout::{
     LayoutInput, LayoutInspection, LayoutIssue, LayoutIssueKind, LayoutNode, LayoutPolicy,
     LayoutPosition, LayoutSource, inspect_layout, inspect_layout_in_viewport,
 };
-pub use renderer::{RestingQuads, inspect_resting_quads, warmed_upload_finding};
+pub use renderer::{RestingQuads, inspect_resting_quads, inspect_zero_ink, warmed_upload_finding};
 pub use text_scale::{TextScaleSample, inspect_text_scale};
 pub use visual::{FocusBaseline, inspect_focus, inspect_resting_border};
 pub use wake::{WakeAttribution, WakeObservation, inspect_idle, inspect_wake_pair, wake_finding};
@@ -150,6 +150,11 @@ pub enum Measurements {
     RendererUpload {
         instance_bytes: u64,
         atlas_bytes: u64,
+    },
+    PaintCoverage {
+        laid_out_nodes: usize,
+        emitted_primitives: usize,
+        aria_hidden_nodes: usize,
     },
     Constraints {
         guards: Vec<String>,

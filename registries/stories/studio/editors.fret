@@ -3,7 +3,12 @@
 
 @story("studio.editors")
 
-import "@fret-ui/studio/index.fret"
+import "@fret-ui/studio/components/asset_picker_popover.fret"
+import "@fret-ui/studio/components/color_picker_popover.fret"
+import "@fret-ui/studio/components/data_table.fret"
+import "@fret-ui/studio/components/outliner_row.fret"
+import "@fret-ui/studio/components/property_row.fret"
+import "@fret-ui/studio/components/tree_outliner.fret"
 import "@fret-ui/studio/components/workbench_color_picker.fret"
 import "@fret-ui/studio/components/workbench_inspector.fret"
 import "@fret-ui/studio/components/workbench_outliner.fret"
