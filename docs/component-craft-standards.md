@@ -88,7 +88,7 @@ Rather than relying solely on broad repository sweeps, every official component 
 
 ## 4. Official Component Craft Sign-Off Tracker
 
-Ordered by interaction complexity and user-visible impact (executed incrementally under [Plan 14a-hardening](plans/14-component-library-expansion-vertical-suites-catalog-and-dx.md#track-14a-hardening--post-cutover-ui-visual-interaction--fret-base-fsm-hardening-gate)):
+Ordered by interaction complexity and user-visible impact (executed incrementally under archived Plan 14a-hardening; see [Plan Index](plans/README.md)):
 
 | Order | Component Group | Primary Skin(s) & Controller(s) | Status | Key Known Focus Areas |
 | --- | --- | --- | --- | --- |
@@ -110,7 +110,7 @@ Ordered by interaction complexity and user-visible impact (executed incrementall
 
 ## 5. Dogfooding-Driven DSL Lint & Preview Oracle Candidate Ledger
 
-Whenever an official component audit or visual bug hunt uncovers a recurring styling, layout, interaction, or `.fret` authoring trap (per [the component craft skill](../skills/fret-component-craft/SKILL.md)), log it here so it feeds directly back into `fret check`, `fret-lsp`, `fret preview --check`, and `fret skin check` (tracked in Plan `14b`, Plan `14d`, and [Plan 21b](plans/21-dx-extension-cookbook-and-doc-hygiene.md)):
+Whenever an official component audit or visual bug hunt uncovers a recurring styling, layout, interaction, or `.fret` authoring trap (per [the component craft skill](../skills/fret-component-craft/SKILL.md)), log it here so it feeds directly back into `fret check`, `fret-lsp`, `fret preview --check`, and `fret skin check` (see [Plan Index](plans/README.md)):
 
 | Rule ID | Target Tool | Status | Trigger Condition | Observed Dogfooding Examples | Suggested Hint / Auto-Fix |
 | --- | --- | --- | --- | --- | --- |

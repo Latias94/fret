@@ -4,9 +4,7 @@ The **Grayscale Proof Workbench** ran as a standalone Cargo package outside the 
 workspace against `0e44f35f7d4aa0aad1be6b729c6c4cb00b5d9b62`. It renders eight keyed
 tone samples, edits the proof through numeric controls, compares it with the source,
 and keeps Undo and Redo on the document. The application was written for this trial
-and uses public Rust APIs through local path dependencies. Volunteer or published
-third-party adoption under Plan 19c still needs its own evidence.
-[Plan 19, downstream trial](plans/19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md#track-19c--non-wgpu-c-abi-fret-ffi--external-downstream-ecosystem-bridges)
+and uses public Rust APIs through local path dependencies. Volunteer or published third-party adoption under archived Plan 19c still needs its own evidence ([Plan Index](plans/README.md)).
 
 ## Embed and driver
 
@@ -47,7 +45,7 @@ A relative drag delivered `Begin`, two `Live` samples and `Commit`, moved Exposu
 `0.50` to `0.76`, and produced one Undo entry. Undo restored `0.50`. A subsequent drag
 cancel restored `0.50` with Undo and Redo depths still at `(1, 1)`. Native windows,
 OS accessibility and pointer delivery, and GPU rendering require a separate run.
-[Driver implementation](../kits/fret-test/src/driver.rs) · [Plan 16, CLI protocol](plans/16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md#track-16a--fret-drive--cua-driver-inspired-unified-observation--action-protocol)
+[Driver implementation](../kits/fret-test/src/driver.rs) · [Plan Index](plans/README.md)
 
 For hot reload the harness rewrote the installed `ramp.fret` on disk. The host refreshed
 actual file bytes into `MemoryAssetProvider` and explicitly signaled the changed URI.

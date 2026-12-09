@@ -79,7 +79,7 @@ Inspired by Blender 4.x, Godot 4 Editor, Dear ImGui, and Rerun:
   - Automated WCAG contrast guardrails for custom accent tokens in `fret tokens`.
 - **`[PLANNED]` Native OS Multi-Viewport Plumbing & Multi-Monitor HiDPI Polish (`fret-host` + `dockspace`)**
   - The desktop host uses `dockspace` and `fret-dockspace` for contained floating in the primary window. Independent application windows and popups use stock `winit` 0.30.
-  - [Plan 17b](plans/17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md) covers native pane tear-out and docking across windows, cross-window occlusion, pointer passthrough, live window moves, mixed-DPI cursor tracking, Wayland fractional-scale sync, and IME candidate positioning after a move.
+  - Archived Plan 17b ([Plan Index](plans/README.md)) covers native pane tear-out and docking across windows, cross-window occlusion, pointer passthrough, live window moves, mixed-DPI cursor tracking, Wayland fractional-scale sync, and IME candidate positioning after a move.
 - **`[PLANNED]` Keyed Table Scroll Anchors**
   - Add an explicit `TableRowKey` anchor policy to `fret-table` that preserves the first visible
     row and its intra-row offset across prepend, sort, and grouping changes. Define and test a
@@ -106,7 +106,7 @@ Addressing the real-world "last 10%" runtime gaps highlighted by Unity UI Toolki
     translucent surfaces before adjusting grayscale gamma or contrast.
   - Track upstream `parley` vertical-writing (`writing-mode: vertical-rl`) support for CJK diegetic banners and visual-novel layouts without forking text shaping.
 - **`[PLANNED]` Controller and Click-Through HUD Recipes**
-  - Owned by [Plan 14](plans/14-component-library-expansion-vertical-suites-catalog-and-dx.md) (`14a`/`14b`): ship copyable wireframe recipes (`Hotbar`, `RadialWheel`, `DialogBox`, `QuestTracker`, `InventoryGrid`) plus an alpha-threshold click-through helper verifying transparent edges pass rays to the 3D scene.
+  - Completed under archived Plan 14 (`14a`/`14b`): ship copyable wireframe recipes (`Hotbar`, `RadialWheel`, `DialogBox`, `QuestTracker`, `InventoryGrid`) plus an alpha-threshold click-through helper verifying transparent edges pass rays to the 3D scene.
 - **`[PLANNED]` Resource Producers and Incremental Asset Bundles**
   - Supply example producers for `asset://` compressed textures, `rt://` or `scene://` resolved
     render targets, `ninepatch://`, and optional async banners. Build verifiable incremental
@@ -155,12 +155,12 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
     The App, Studio, and Icons registries support embedded import, filesystem overlay, and
     direct source copy. [Editor support](../editors/README.md) · [Registry guide](../registries/README.md)
 - **`[DONE]` Local Authoring Loop**
-  - Completed in [Plan 11](plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md): `fret-lsp`, shared CLI/MCP diagnostics and preview, transactional source writeback, and open `fret add`.
+  - Completed in archived Plan 11: `fret-lsp`, shared CLI/MCP diagnostics and preview, transactional source writeback, and open `fret add`.
 - **`[PLANNED]` Offscreen Driver and Layout Diagnostics (`fret drive` / `.fret-test`)**
-  - Owned by [Plan 16](plans/16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md) (`16a`): unified hostless observation/action driver informed by `cua-driver` (`get_surface_state` bundling semantic tree + `element_token` + pixels + single-use `capture_id`, verifiable Action Ladder, startup-locked capability manifests) shared across `fret drive`, `.fret-test`, `kits/fret-test`, and `fret mcp` with zero runtime overhead in core.
+  - Completed under archived Plan 16 (`16a`): unified hostless observation/action driver informed by `cua-driver` (`get_surface_state` bundling semantic tree + `element_token` + pixels + single-use `capture_id`, verifiable Action Ladder, startup-locked capability manifests) shared across `fret drive`, `.fret-test`, `kits/fret-test`, and `fret mcp` with zero runtime overhead in core.
   - Structured input-routing telemetry (`blockedBy`, `moved_target`, `clipped_target`), motion settlement reports (`settled`, `reasons`), and deterministic work-count budgets for layout, text shaping, and atlas rasterization.
 - **`[PLANNED]` Interactive Catalog, Browser Playground, Theme DX & Transactional `fret upgrade`**
-  - Owned by [Plan 14](plans/14-component-library-expansion-vertical-suites-catalog-and-dx.md) (`14a`/`14b`/`14d`): single-source standalone `.fret` stories powering native Gallery, WebGPU/Canvas2D Browser Playground, `fret theme init`, `fret tokens check`, `fret skin check --suite l1-l2`, and `fret diff`/`fret upgrade`.
+  - Completed under archived Plan 14 (`14a`/`14b`/`14d`): single-source standalone `.fret` stories powering native Gallery, WebGPU/Canvas2D Browser Playground, `fret theme init`, `fret tokens check`, `fret skin check --suite l1-l2`, and `fret diff`/`fret upgrade`.
   - Expand the reproducible cross-framework benchmark matrix to include `egui` with and without
     AccessKit and `bevy_ui`.
 - **`[PLANNED]` Optional Named Action Payload Schemas & Additive `@fret(1)` Ergonomics**
@@ -172,8 +172,8 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
 ## Track 6 — Adversarial Quality Gate, Ecosystem Stability & Adjacent GPU Verticals
 
 - **`[PLANNED]` Full-Stack Adversarial Cross-Audit & Fearless Refactoring Gate**
-  - Owned by [Plan 18](plans/18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md): mandatory pre-freeze second-pass cross-audit of `fret-base`, all official skins, all `kits/*`, and core architectural blind spots / negative findings from ecosystem research, with root-cause fearless refactoring and expanded stateful oracle fuzzing before Plan 19.
+  - Completed under archived Plan 18: mandatory pre-freeze second-pass cross-audit of `fret-base`, all official skins, all `kits/*`, and core architectural blind spots / negative findings from ecosystem research, with root-cause fearless refactoring and expanded stateful oracle fuzzing before Plan 19.
 - **`[PLANNED]` Public Line-by-Line Core Audit Sign-Off, API Hardening & Downstream Bridges**
-  - Owned by [Plan 19](plans/19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md): public API surface audit + `compile_fail` boundary guards, manual line-by-line audit for safe Rust, `@fret(1)` grammar and `DrawList` ABI freeze, optional typed Action Payload Schemas in `fret-bindgen`, separate-repo `fret-bevy` bridge, and a reproducible public downstream integration/upgrade receipt.
+  - Completed under archived Plan 19: public API surface audit + `compile_fail` boundary guards, manual line-by-line audit for safe Rust, `@fret(1)` grammar and `DrawList` ABI freeze, optional typed Action Payload Schemas in `fret-bindgen`, separate-repo `fret-bevy` bridge, and a reproducible public downstream integration/upgrade receipt.
 - **`[EXPLORATORY]` Adjacent Hostless GPU Verticals**
   - Audio plugin UIs (`nih-plug` / `baseview` alternative with rock-solid HiDPI & drag handling), CAD / robotics / scientific 3D visualization workbenches, and evaluating Linebender `subduction` OS compositor integration.
