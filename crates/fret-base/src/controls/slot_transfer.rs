@@ -1,12 +1,17 @@
 //! Unified inventory/hotbar `slot_transfer` controller supporting mouse drag-drop and
 //! gamepad/keyboard pick-move-swap-cancel in a single headless state machine.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use fret_core::{
-    ChangeSource, FocusMode, InputEvent, NodeId, PointerId, PseudoState as P, SeatId, UiTree,
+    ChangeSource, EventKind, FocusMode, InputEvent, NodeId, PointerId, PseudoState as P, SeatId,
+    TransactionId, UiTree,
     behaviors::Interaction,
-    input::{ControlKeys, KeyCode, NavDirection, PointerButton},
+    input::{AuthoredEventInput, ControlKeys, KeyCode, NavDirection, PointerButton},
     semantics::SemanticsRole as R,
 };
 use fret_data::{
@@ -61,11 +66,41 @@ struct ActivePick {
     hover_node: Option<NodeId>,
 }
 
+impl ActivePick {
+    fn emit_cancel(self, tree: &mut UiTree, control: &ControlState, source: ChangeSource) {
+        let Some((owner, route)) = [self.source_node, control.root]
+            .into_iter()
+            .find_map(|node| Some((node, *control.actions.get(&("cancel", node))?)))
+        else {
+            return;
+        };
+        let command_context =
+            std::iter::successors(Some(self.source_node), |&node| tree.parent(node))
+                .find_map(|node| tree.layer_command_context(node, self.seat).cloned());
+        route.dispatch(
+            tree,
+            owner,
+            self.source_node,
+            &EventKind::named("cancel"),
+            AuthoredEventInput {
+                payload: Some(UiValue::Str(self.source_key.as_str().into())),
+                source_kind: source,
+                seat: self.seat,
+                surface: tree.surface_origin(self.surface),
+                tx: TransactionId::allocate(),
+                point: None,
+                command_context,
+            },
+        );
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SlotTransfer {
     enabled: bool,
     wrap: bool,
     active: Option<ActivePick>,
+    pending_disable_cancel: Mutex<Option<ActivePick>>,
 }
 
 impl Default for SlotTransfer {
@@ -74,6 +109,7 @@ impl Default for SlotTransfer {
             enabled: true,
             wrap: true,
             active: None,
+            pending_disable_cancel: Mutex::new(None),
         }
     }
 }
@@ -82,8 +118,14 @@ impl SlotTransfer {
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         self.enabled = prop("enabled").as_bool().unwrap_or(true);
         self.wrap = prop("wrap").as_bool().unwrap_or(true);
-        if !self.enabled {
-            self.active = None;
+        if !self.enabled
+            && let Some(pick) = self.active.take()
+        {
+            // Reconciliation projects the cancellation once the action route can be dispatched.
+            *self
+                .pending_disable_cancel
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner) = Some(pick);
         }
     }
 
@@ -101,6 +143,16 @@ impl SlotTransfer {
         tree: &mut UiTree,
         control: &ControlState,
     ) {
+        if !self.enabled {
+            let cancelled = self
+                .pending_disable_cancel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(pick) = cancelled {
+                pick.emit_cancel(tree, control, ChangeSource::Programmatic);
+            }
+        }
         let transfer_active = self.active.is_some();
         let mut root_proj = Projection {
             state: Some(if transfer_active { "active" } else { "idle" }),
@@ -189,18 +241,7 @@ impl SlotTransfer {
         let Some(pick) = cancelled else {
             return false;
         };
-        let _ = runtime.emit_control_action(
-            tree,
-            id,
-            EditOrigin {
-                target: pick.source_node,
-                surface: pick.surface,
-                seat: pick.seat,
-                source,
-            },
-            "cancel",
-            Some(UiValue::Str(pick.source_key.as_str().into())),
-        );
+        pick.emit_cancel(tree, &runtime.controls[id], source);
         runtime.project(tree, id);
         true
     }
@@ -459,18 +500,7 @@ impl SlotTransfer {
                         pointer.source(),
                     );
                 } else {
-                    let _ = runtime.emit_control_action(
-                        input.tree,
-                        id,
-                        EditOrigin {
-                            target: pick.source_node,
-                            surface,
-                            seat,
-                            source: pointer.source(),
-                        },
-                        "cancel",
-                        Some(UiValue::Str(pick.source_key.as_str().into())),
-                    );
+                    pick.emit_cancel(input.tree, &runtime.controls[id], pointer.source());
                     runtime.project(input.tree, id);
                 }
                 true
@@ -571,18 +601,7 @@ impl SlotTransfer {
         };
         if let Some(pick) = existing {
             if pick.source_node == slot_node {
-                let _ = runtime.emit_control_action(
-                    tree,
-                    id,
-                    EditOrigin {
-                        target: pick.source_node,
-                        surface,
-                        seat,
-                        source,
-                    },
-                    "cancel",
-                    Some(UiValue::Str(pick.source_key.as_str().into())),
-                );
+                pick.emit_cancel(tree, &runtime.controls[id], source);
                 runtime.project(tree, id);
             } else {
                 Self::commit_transfer(runtime, tree, id, pick, slot_node, slot_key, source);
