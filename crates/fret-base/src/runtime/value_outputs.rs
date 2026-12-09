@@ -299,12 +299,15 @@ impl MountPublication for BasePublication<'_> {
         } else {
             let mut behavior = Behavior::new(spec.kind);
             let properties = candidate.evaluated_properties(store);
-            behavior.configure(|key| {
-                properties
-                    .iter()
-                    .rfind(|(name, _)| *name == key)
-                    .map_or(UiValue::Null, |(_, value)| value.clone())
-            });
+            behavior.configure(
+                |key| {
+                    properties
+                        .iter()
+                        .rfind(|(name, _)| *name == key)
+                        .map_or(UiValue::Null, |(_, value)| value.clone())
+                },
+                controls.timed.now(tree),
+            );
             behavior.default_value()
         };
         edits.value(port.name, value);

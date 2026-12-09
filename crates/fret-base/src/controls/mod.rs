@@ -104,10 +104,10 @@ impl Behavior {
         }
     }
 
-    pub fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
+    pub fn configure(&mut self, prop: impl Fn(&str) -> UiValue, now: std::time::Duration) {
         match self {
             Self::Toggle => {}
-            Self::Typewriter(tw) => tw.configure(prop),
+            Self::Typewriter(tw) => tw.configure(prop, now),
             Self::SlotTransfer(st) => st.configure(prop),
             Self::InputCapture(cap) => cap.configure(prop),
             Self::Tabs(tabs) => tabs.configure(prop),

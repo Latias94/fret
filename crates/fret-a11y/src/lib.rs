@@ -20,12 +20,13 @@ use std::{
 };
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Affine, Node, NodeId as AccessId, Role, Toggled, TreeId,
-    TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, Affine, Node, NodeId as AccessId, Role, ScrollHint, Toggled,
+    TreeId, TreeInfo, TreeUpdate,
 };
 use fret_core::{
     NodeEligibility, NodeId, OccupantId, ScopeKind, SeatId, UiTree,
     behaviors::{Interaction, LayerKind},
+    layout::RevealAlignment,
     semantics::{
         A11yAnnouncementCursor, A11yChange, A11yCursor, AriaCurrent, LiveRegion,
         SemanticActionRequest, SemanticScroll, SemanticsActions as A, SemanticsFlags as F,
@@ -1575,19 +1576,22 @@ impl Accessibility {
         if let Some(target) = self.virtual_targets.get(&request.target_node)
             && matches!(request.action, Action::Focus | Action::ScrollIntoView)
         {
+            let alignment = match (request.action, request.data) {
+                (_, None) => reveal_alignment(None),
+                (Action::ScrollIntoView, Some(ActionData::ScrollHint(hint))) => {
+                    reveal_alignment(Some(hint))
+                }
+                _ => return ActionResult::Ignored,
+            };
             let reveal = VirtualReveal {
                 container: target.container,
                 action: request.action,
+                alignment,
                 address: request.target_node,
-            };
-            let data_valid = match request.action {
-                Action::Focus => request.data.is_none(),
-                _ => matches!(request.data, None | Some(ActionData::ScrollHint(_))),
             };
             return if self
                 .scope
                 .is_some_and(|(_, tree)| tree == request.target_tree)
-                && data_valid
                 && self.virtual_reveal_key(tree, reveal).is_some()
             {
                 ActionResult::RevealVirtual(reveal)
@@ -1780,14 +1784,34 @@ impl Accessibility {
                 .then_some(SemanticScroll::Item);
                 tree.run_semantic_navigation(root, id, capability, scroll)
             }
-            (Action::ScrollIntoView, None | Some(ActionData::ScrollHint(_)))
-            | (
-                Action::ShowContextMenu | Action::Blur | Action::ShowTooltip | Action::HideTooltip,
+            (Action::ScrollIntoView, Some(ActionData::ScrollHint(hint))) => {
+                tree.run_semantic_reveal(root, id, reveal_alignment(Some(hint)))
+            }
+            (
+                Action::ScrollIntoView
+                | Action::ShowContextMenu
+                | Action::Blur
+                | Action::ShowTooltip
+                | Action::HideTooltip,
                 None,
             ) => tree.run_semantic_navigation(root, id, capability, None),
             _ => return None,
         };
         handled.then_some(ActionResult::Handled)
+    }
+}
+
+fn reveal_alignment(hint: Option<ScrollHint>) -> [RevealAlignment; 2] {
+    use RevealAlignment::{End, Nearest, Start};
+
+    match hint {
+        None => [Nearest, Nearest],
+        Some(ScrollHint::TopLeft) => [Start, Start],
+        Some(ScrollHint::BottomRight) => [End, End],
+        Some(ScrollHint::TopEdge) => [Nearest, Start],
+        Some(ScrollHint::BottomEdge) => [Nearest, End],
+        Some(ScrollHint::LeftEdge) => [Start, Nearest],
+        Some(ScrollHint::RightEdge) => [End, Nearest],
     }
 }
 

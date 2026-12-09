@@ -909,9 +909,10 @@ impl BaseRuntime {
                         }),
                 );
             }
-            control
-                .behavior
-                .configure(|prop| mount.active_prop(store, root, prop).unwrap_or_default());
+            control.behavior.configure(
+                |prop| mount.active_prop(store, root, prop).unwrap_or_default(),
+                self.timed.now(tree),
+            );
             if let Behavior::Tabs(tabs) = &mut control.behavior {
                 tabs.sync_parts(tree, root, mount, store, &control.parts);
                 self.tab_close_presses.retain(|_, press| {

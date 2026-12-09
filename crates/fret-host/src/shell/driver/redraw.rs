@@ -341,12 +341,14 @@ fn control_timer_redraw<'a>(
     }
 }
 
+type ActiveSurface<'ui> = Option<(SurfaceId, &'ui mut HostedSurface)>;
+
 fn flush_active_semantics<'ui>(
-    active: Option<(SurfaceId, &'ui mut HostedSurface)>,
+    active: ActiveSurface<'ui>,
     pending: &mut bool,
     app: &mut impl HostApp,
     text: &mut TextLayoutCache,
-) -> Result<(Option<&'ui mut HostedSurface>, bool), HostError> {
+) -> Result<(ActiveSurface<'ui>, bool), HostError> {
     let Some((surface, ui)) = active else {
         return Ok((None, false));
     };
@@ -357,7 +359,7 @@ fn flush_active_semantics<'ui>(
     } else {
         false
     };
-    Ok((Some(ui), redraw))
+    Ok((Some((surface, ui)), redraw))
 }
 
 fn flush_window_semantics(
@@ -379,7 +381,7 @@ fn flush_window_semantics(
     if redraw {
         window.request_redraw();
     }
-    window.publish_accessibility(ui, text, now)
+    window.publish_accessibility(ui, app, text, now)
 }
 
 pub(super) fn finish_presentation<H>(
@@ -1270,7 +1272,7 @@ impl<A: HostApp> Driver<A> {
             &panes,
             window.active.filter(|_| window.has_focus()),
             window.input_mapping(),
-            (&mut host.surfaces, &mut host.text),
+            (&mut host.surfaces, &mut host.text, &mut self.app),
             now,
             |update| window.accesskit.update_if_active(|| update),
         );
@@ -1336,10 +1338,8 @@ impl<A: HostApp> Driver<A> {
             && let Some(window) = live_window(&mut self.session.windows, id)
         {
             window.semantic_flush = false;
-            let ui = window
-                .active_surface(&mut self.session.surfaces)
-                .map(|(_, ui)| ui);
-            window.publish_accessibility(ui, &mut self.session.text, Instant::now());
+            let ui = window.active_surface(&mut self.session.surfaces);
+            window.publish_accessibility(ui, &mut self.app, &mut self.session.text, Instant::now());
         }
         self.sync_popups(event_loop, id);
         #[cfg(any(feature = "backend-cpu", feature = "backend-wgpu"))]

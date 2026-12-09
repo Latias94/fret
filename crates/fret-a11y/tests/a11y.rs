@@ -1287,6 +1287,67 @@ fn scrollbar_relative_actions_and_projection_follow_the_live_viewport() {
 }
 
 #[test]
+fn scroll_into_view_hints_align_only_the_requested_physical_edges() {
+    use fret_a11y::accesskit::ScrollHint;
+    use fret_core::layout::{LayoutPass, Length, Overflow, Position, ViewportMetrics};
+
+    let sized = |size| {
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(size);
+            style.height = Length::Px(size);
+            style.flex_shrink = 0.0;
+        })
+    };
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        sized(100.0).with(|style| {
+            style.overflow_x = Overflow::Scroll;
+            style.overflow_y = Overflow::Scroll;
+        }),
+    );
+    let content = tree.spawn_child(root, NodeKind::Box, sized(300.0)).unwrap();
+    let target = tree
+        .spawn_child(
+            content,
+            NodeKind::Box,
+            sized(20.0).with(|style| {
+                style.position = Position::Absolute;
+                style.inset.left = Some(Length::Px(120.0));
+                style.inset.top = Length::Px(140.0);
+            }),
+        )
+        .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0; 2])));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let _ = update(&mut bridge, &tree, root, &mut TextLayoutCache::new());
+    for (hint, expected) in [
+        (ScrollHint::TopLeft, [120.0, 140.0]),
+        (ScrollHint::BottomRight, [40.0, 60.0]),
+        (ScrollHint::TopEdge, [80.0, 140.0]),
+        (ScrollHint::BottomEdge, [80.0, 60.0]),
+        (ScrollHint::LeftEdge, [120.0, 80.0]),
+        (ScrollHint::RightEdge, [40.0, 80.0]),
+    ] {
+        assert!(tree.set_scroll_offset(root, [80.0; 2]));
+        assert_eq!(
+            bridge.action(
+                &mut tree,
+                request(
+                    &bridge,
+                    target,
+                    Action::ScrollIntoView,
+                    Some(ActionData::ScrollHint(hint))
+                )
+            ),
+            ActionResult::Handled,
+        );
+        assert_eq!(tree.scroll_offset(root), expected, "{hint:?}");
+    }
+}
+
+#[test]
 fn descendant_actions_follow_ancestor_context_bindings_and_scroll_policy() {
     use fret_core::EventKind;
     use fret_core::layout::Overflow;

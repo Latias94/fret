@@ -331,17 +331,23 @@ impl BaseRuntime {
             return false;
         };
         let bar = self.menu_bar_for(input.tree, id);
-        let right_to_left = is_rtl(input.tree, target);
-        let (horizontal, forward) = match key {
-            KeyCode::Arrow(direction) => (
-                inline_step(direction, right_to_left).is_some(),
-                is_inline_forward(direction, right_to_left),
-            ),
-            _ => (false, false),
+        let horizontal = match key {
+            KeyCode::Arrow(direction @ (NavDirection::Left | NavDirection::Right)) => {
+                Some(direction)
+            }
+            _ => None,
         };
-        let submenu_trigger = on_trigger && parent.is_some() && parent != bar;
+        let submenu_parent = parent.filter(|parent| on_trigger && Some(*parent) != bar);
+        let popup_direction = |id: ControlId| {
+            let owner = &self.controls[id];
+            is_rtl(input.tree, owner.part(CONTENT).unwrap_or(owner.root))
+        };
         let vertical = matches!(key, KeyCode::Arrow(NavDirection::Up | NavDirection::Down));
-        if submenu_trigger && horizontal && forward || on_trigger && !submenu_trigger && vertical {
+        if horizontal
+            .zip(submenu_parent)
+            .is_some_and(|(direction, id)| is_inline_forward(direction, popup_direction(id)))
+            || on_trigger && submenu_parent.is_none() && vertical
+        {
             if !input
                 .tree
                 .can_interact_for_seat(input.surface, seat, target, Interaction::Activate)
@@ -376,9 +382,9 @@ impl BaseRuntime {
             }
             return true;
         }
-        if horizontal
-            && !forward
+        if let Some(direction) = horizontal
             && let Some(popup) = popup
+            && !is_inline_forward(direction, popup_direction(popup))
             && self.open_menu_content(input.tree, popup).is_some()
             && self
                 .enclosing_menu(input.tree, self.controls[popup].root)
@@ -400,7 +406,8 @@ impl BaseRuntime {
                 .handled();
         }
         if let Some(bar) = bar
-            && (horizontal || (popup == Some(bar) && matches!(key, KeyCode::Home | KeyCode::End)))
+            && (horizontal.is_some()
+                || (popup == Some(bar) && matches!(key, KeyCode::Home | KeyCode::End)))
         {
             let previous = self.bar_popup(input.tree, bar);
             let current = previous
@@ -426,9 +433,10 @@ impl BaseRuntime {
             let next = match key {
                 KeyCode::Home => order.first().copied(),
                 KeyCode::End => order.last().copied(),
-                _ => {
+                _ => horizontal.and_then(|direction| {
+                    let step = inline_step(direction, is_rtl(input.tree, self.controls[bar].root))?;
                     let step = fret_core::behaviors::FocusStep {
-                        direction: if forward {
+                        direction: if step > 0 {
                             fret_core::behaviors::FocusDirection::Forward
                         } else {
                             fret_core::behaviors::FocusDirection::Backward
@@ -436,7 +444,7 @@ impl BaseRuntime {
                         wrap: true,
                     };
                     fret_core::behaviors::RovingFocus::step(&order, current, step)
-                }
+                }),
             };
             if let Some(next) = next {
                 self.switch_bar_menu(input, bar, previous, next);

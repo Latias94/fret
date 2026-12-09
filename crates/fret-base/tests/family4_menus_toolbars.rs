@@ -2425,6 +2425,90 @@ fn keyboard_uses_current_rtl_panel_and_tab_leaves_the_bar() {
 }
 
 #[test]
+fn menubar_arrows_follow_the_bar_when_the_focused_trigger_is_ltr() {
+    let source = SOURCE
+        .replace("key: \"bar\"", "key: \"bar\"; direction: \"rtl\"")
+        .replace(
+            "key: \"first_trigger\"",
+            "key: \"first_trigger\"; direction: \"ltr\"",
+        )
+        .replace(
+            "        }\n        button &after",
+            r#"
+            menu_item @part(entry) { key: "last_entry"; width: 88px; height: 32px }
+        }
+        button &after"#,
+        );
+    let mut ui = Ui::new(&source);
+    let first = ui.node("first_trigger");
+    assert!(ui.tree.set_focus_in(ui.root(), first));
+    ui.key(KeyCode::Arrow(NavDirection::Left));
+    assert_eq!(ui.tree.focused(), Some(ui.node("edit_trigger")));
+    ui.key(KeyCode::Arrow(NavDirection::Right));
+    assert_eq!(ui.tree.focused(), Some(first));
+    ui.key(KeyCode::Arrow(NavDirection::Right));
+    assert_eq!(ui.tree.focused(), Some(ui.node("last_entry")));
+}
+
+#[test]
+fn submenu_arrows_follow_the_owning_panel_when_a_focused_item_overrides_direction() {
+    for (overridden, closing_arrow) in [
+        ("second_trigger", NavDirection::Left),
+        ("other", NavDirection::Right),
+    ] {
+        let source = SOURCE
+            .replace("key: \"bar\"", "key: \"bar\"; direction: \"rtl\"")
+            .replace(
+                &format!("key: \"{overridden}\""),
+                &format!("key: \"{overridden}\"; direction: \"ltr\""),
+            );
+        let mut ui = Ui::new(&source);
+        ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+        ui.pump(0);
+        assert_eq!(ui.tree.focused(), Some(ui.node("second_trigger")));
+        ui.key(KeyCode::Arrow(NavDirection::Left));
+        assert!(ui.open("second_panel"));
+        assert!(ui.tree.set_focus_in(ui.root(), ui.node("other")));
+        ui.key(KeyCode::Arrow(closing_arrow));
+        assert!(!ui.open("second_panel"));
+        assert!(ui.open("first_panel"));
+    }
+}
+
+#[test]
+fn an_open_top_level_menu_resyncs_its_direction_and_placement_in_place() {
+    use fret_core::layout::LayoutDirection;
+
+    let mut ui =
+        Ui::new(&SOURCE.replace("key: \"surface\"", "key: \"surface\"; padding-left: 200px"));
+    let opener = ui.node("first_trigger");
+    let panel = ui.node("first_panel");
+    ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    let opening = ui.tree.layer_open_generation(panel).unwrap();
+    let focus = ui.tree.focused().unwrap();
+    assert_eq!(
+        ui.tree.style(panel).unwrap().direction,
+        LayoutDirection::Ltr
+    );
+    let _ = ui
+        .tree
+        .node_mut(opener)
+        .unwrap()
+        .edit_style(|style| style.direction = LayoutDirection::Rtl);
+    ui.pump(0);
+    ui.pump(0);
+    assert_eq!(ui.tree.layer_open_generation(panel), Some(opening));
+    assert_eq!(ui.tree.focused(), Some(focus));
+    assert_eq!(
+        ui.tree.style(panel).unwrap().direction,
+        LayoutDirection::Rtl
+    );
+    let [anchor, popup] = [opener, panel].map(|node| ui.tree.visual_bounds(node).unwrap());
+    assert_eq!(popup.x + popup.width, anchor.x + anchor.width);
+}
+
+#[test]
 fn tab_waits_for_menu_close_receipt_and_does_not_override_new_focus() {
     let source = SOURCE.replace(
         "menu &first @part(entry) {",

@@ -82,7 +82,7 @@ use self::gpu::GpuOwnership;
 #[cfg(feature = "devtools")]
 use self::inspector::HostInspector;
 use self::window::{NativeWindow, Windows, live_window};
-use crate::a11y::{Accessibility, ActionResult};
+use crate::a11y::{Accessibility, ActionResult, VirtualReveal};
 use crate::driver_core::{DriverClockSample, EditLeases, HostSessionDriver, SurfaceClock};
 use crate::{HostWindowId, SurfaceId, accessors, records};
 use docking::DockContainer;
@@ -268,44 +268,64 @@ impl HostedSurface {
         #[must_use]
         pub fn accessibility_action(&mut self, surface: SurfaceId, app: &mut impl HostApp,
             bridge: &Accessibility, request: accesskit::ActionRequest) -> bool = {
-            let set_value = request.action == accesskit::Action::SetValue;
-            let editor = matches!((request.action, request.data.as_ref()), (
+            self.accessibility_action_at(surface, app, bridge, request, Instant::now())
+        };
+    }
+
+    pub(super) fn accessibility_action_at(
+        &mut self,
+        surface: SurfaceId,
+        app: &mut impl HostApp,
+        bridge: &Accessibility,
+        request: accesskit::ActionRequest,
+        now: Instant,
+    ) -> bool {
+        self.sample_control_clock(now);
+        let set_value = request.action == accesskit::Action::SetValue;
+        let editor = matches!(
+            (request.action, request.data.as_ref()),
+            (
                 accesskit::Action::SetValue | accesskit::Action::ReplaceSelectedText,
                 Some(accesskit::ActionData::Value(_)),
-            ))
-                .then(|| bridge.published_node(request.target_tree, request.target_node))
-                .flatten()
-                .and_then(|node| Some((node, self.tree.text_edit(node)?.content_revision())));
-            let notify = |ui: &mut Self, target| {
-                if let Some((node, revision)) = editor.filter(|&(node, _)| node == target) {
-                    // SetValue also commits a draft whose bytes already match the requested value.
-                    ui.notify_text_change(node, (!set_value).then_some(revision), ChangeSource::Programmatic);
-                }
-            };
-            if request.action == accesskit::Action::Focus {
-                self.sample_control_clock(Instant::now());
-            }
-            match bridge.action(&mut self.tree, request) {
-                ActionResult::Ignored => false,
-                ActionResult::Handled => {
-                    if let Some((target, _)) = editor {
-                        notify(self, target);
-                    }
-                    true
-                }
-                ActionResult::TextEdited(target) => {
-                    notify(self, target);
-                    true
-                }
-                ActionResult::Widget(request) => {
-                    if request.action == SemanticsActions::EDIT_TEXT {
-                        notify(self, request.target);
-                    }
-                    app.handle_semantic_action(surface, self, request) || self.run_semantic_action(request)
-                }
-                _ => false,
+            )
+        )
+        .then(|| bridge.published_node(request.target_tree, request.target_node))
+        .flatten()
+        .and_then(|node| Some((node, self.tree.text_edit(node)?.content_revision())));
+        let notify = |ui: &mut Self, target| {
+            if let Some((node, revision)) = editor.filter(|&(node, _)| node == target) {
+                // SetValue also commits a draft whose bytes already match the requested value.
+                ui.notify_text_change(
+                    node,
+                    (!set_value).then_some(revision),
+                    ChangeSource::Programmatic,
+                );
             }
         };
+        match bridge.action(&mut self.tree, request) {
+            ActionResult::Ignored => false,
+            ActionResult::Handled => {
+                if let Some((target, _)) = editor {
+                    notify(self, target);
+                }
+                true
+            }
+            ActionResult::TextEdited(target) => {
+                notify(self, target);
+                true
+            }
+            ActionResult::Widget(request) => {
+                if request.action == SemanticsActions::EDIT_TEXT {
+                    notify(self, request.target);
+                }
+                app.handle_semantic_action(surface, self, request)
+                    || self.run_semantic_action(request)
+            }
+            ActionResult::RevealVirtual(reveal) => bridge
+                .virtual_reveal_key(&self.tree, reveal)
+                .is_some_and(|key| app.reveal_virtual_item(surface, self, reveal, key)),
+            _ => false,
+        }
     }
 
     fn notify_text_change(&mut self, editor: NodeId, revision: Option<u64>, source: ChangeSource) {
@@ -1037,6 +1057,29 @@ pub trait HostApp {
     /// Borrows a resolver for coordinate-dependent widget cursors on this surface.
     fn cursor_resolver(&self, _id: SurfaceId) -> Option<&CursorResolver<'_>> {
         None
+    }
+
+    /// Stages committed virtual collection windows before native accessibility publication.
+    /// Clear a window with [`Accessibility::clear_virtual_viewport`] when its collection retires.
+    fn publish_virtual_viewports(
+        &mut self,
+        _id: SurfaceId,
+        _ui: &HostedSurface,
+        _bridge: &mut Accessibility,
+    ) {
+    }
+
+    /// Handles a native reveal for a published virtual item. Resolve the key against the
+    /// current collection, reveal the item with the requested alignment, and settle focus
+    /// when requested. Return true if the owner accepted the request.
+    fn reveal_virtual_item(
+        &mut self,
+        _id: SurfaceId,
+        _ui: &mut HostedSurface,
+        _reveal: VirtualReveal,
+        _key: &str,
+    ) -> bool {
+        false
     }
 
     /// Returns the intrinsic content size of a non-text leaf in logical pixels.

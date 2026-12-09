@@ -202,7 +202,7 @@ impl BaseRuntime {
                 super::carousel::Carousel::advance(self, tree, store, id, elapsed)
             }
             crate::controls::Behavior::Typewriter(_) => {
-                super::typewriter::Typewriter::advance(self, tree, store, id, elapsed)
+                super::typewriter::Typewriter::advance(self, tree, id)
             }
             crate::controls::Behavior::SlotTransfer(_) => {
                 super::slot_transfer::SlotTransfer::advance(self, tree, store, id, elapsed)
@@ -272,9 +272,11 @@ impl BaseRuntime {
                 | crate::controls::Behavior::Collection(_)
                 | crate::controls::Behavior::Disclosure(_)
                 | crate::controls::Behavior::TreeView(_)
-                | crate::controls::Behavior::Typewriter(_)
                 | crate::controls::Behavior::SlotTransfer(_)
                 | crate::controls::Behavior::InputCapture(_) => {}
+                crate::controls::Behavior::Typewriter(_) => {
+                    self.rebase_typewriter_control(tree, id, old, now);
+                }
                 crate::controls::Behavior::Feedback(_) => {
                     self.rebase_toast_control(tree, id, old, now);
                 }

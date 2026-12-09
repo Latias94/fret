@@ -394,6 +394,9 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
+        if let Some(swipe) = &mut layers.swipe {
+            swipe.rebase_sample(old, now);
+        }
         if !layers.hover_kind() {
             return;
         }

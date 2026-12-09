@@ -148,27 +148,27 @@ impl BaseRuntime {
         self.sync_menu(tree, id, true);
     }
 
-    pub(super) fn sync_open_submenus(&mut self, tree: &mut UiTree) {
-        let submenus: SmallVec<[_; 4]> = self
+    pub(super) fn sync_open_menus(&mut self, tree: &mut UiTree) {
+        let menus: SmallVec<[_; 4]> = self
             .anchored_overlays
             .iter()
             .filter_map(|&id| {
                 let panel = self.open_menu_content(tree, id)?;
                 let surface = tree.layer_surface(panel)?;
-                tree.surface_layers(surface)
-                    .find(|layer| layer.root == panel)?
-                    .parent_layer?;
-                Some((id, surface, panel))
+                let layer = tree
+                    .surface_layers(surface)
+                    .find(|layer| layer.root == panel)?;
+                Some((id, surface, layer))
             })
             .collect();
-        for (id, surface, panel) in submenus {
+        for (id, surface, layer) in menus {
             let control = &self.controls[id];
             if matches!(&control.behavior, Behavior::Menus(menu)
-                if menu.direction != invoker_direction(tree, control, menu))
+                if menu.direction != invoker_direction(tree, control.root, layer.anchor))
             {
                 self.project(tree, id);
-            } else {
-                self.sync_submenu_hover(tree, id, surface, panel);
+            } else if layer.parent_layer.is_some() {
+                self.sync_submenu_hover(tree, id, surface, layer.root);
             }
         }
     }
@@ -286,7 +286,7 @@ impl BaseRuntime {
             tree.surface_layers(surface)
                 .any(|layer| layer.root == parent && layer.occlude)
         });
-        let direction = invoker_direction(tree, control, menu);
+        let direction = invoker_direction(tree, root, anchor);
         let side = if parent.is_none() {
             PlacementSide::Below
         } else if direction == LayoutDirection::Rtl {
@@ -1037,23 +1037,9 @@ impl BaseRuntime {
     }
 }
 
-fn invoker_direction(tree: &UiTree, control: &ControlState, menu: &Menus) -> LayoutDirection {
-    let source = menu
-        .opening
-        .as_ref()
-        .map(|opening| opening.target)
-        .or_else(|| control.part(TRIGGER))
-        .or_else(|| {
-            menu.context_anchor
-                .flatten()
-                .filter(|&anchor| tree.kind(anchor).is_some())
-        })
-        .unwrap_or(control.root);
-    if is_rtl(tree, source) {
-        LayoutDirection::Rtl
-    } else {
-        LayoutDirection::Ltr
-    }
+fn invoker_direction(tree: &UiTree, root: NodeId, anchor: Option<NodeId>) -> LayoutDirection {
+    tree.resolved_layout_direction(anchor.unwrap_or(root))
+        .into()
 }
 
 pub(super) struct MenuIntent {

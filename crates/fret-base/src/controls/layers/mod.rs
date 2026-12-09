@@ -433,14 +433,6 @@ impl BaseRuntime {
             return;
         };
         let surface = layers.surface(tree, control.root);
-        if layers
-            .swipe
-            .is_some_and(|swipe| !swipe.has_capture(tree) && !swipe.scroll_capture(tree))
-        {
-            let previous = layers.swipe;
-            cancel_swipe(tree, &mut layers.swipe);
-            layers.recover_swipe(tree, previous);
-        }
         if let Some(spring) = &mut layers.recovery {
             spring.advance(elapsed.as_secs_f32(), 0.32, 1.0);
             if tree.reduced_motion() || spring.pos.abs() < 0.1 && spring.vel.abs() < 0.5 {
