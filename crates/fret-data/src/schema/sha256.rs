@@ -21,7 +21,8 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     output
 }
 
-fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
+/// Computes the raw SHA-256 digest of an exact byte sequence.
+pub fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hash = [
         0x6a09e667_u32,
         0xbb67ae85,

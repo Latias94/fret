@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// An end-exclusive range in the UTF-8 bytes of a source revision.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -181,7 +180,7 @@ impl Source {
 /// Lowercase SHA-256 of an exact byte sequence.
 pub fn sha256(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    let digest = Sha256::digest(bytes);
+    let digest = fret_data::sha256_digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
         let _ = write!(out, "{byte:02x}");
@@ -192,6 +191,25 @@ pub fn sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_versions_match_sha256_across_block_boundaries() {
+        use sha2::{Digest, Sha256};
+
+        let bytes = [0x5a; 120];
+        for len in [0, 3, 55, 56, 63, 64, 65, bytes.len()] {
+            let input = &bytes[..len];
+            let expected: String = Sha256::digest(input)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(sha256(input), expected, "{len} input bytes");
+            assert_eq!(
+                Source::new("untitled", str::from_utf8(input).unwrap()).version(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn round_trips_utf16_and_rejects_split_characters_and_crlf() {

@@ -53,6 +53,7 @@ pub use sandbox::{
     NodeAddress, PatchOp, SandboxLimit, SandboxLimits, SandboxPolicy, SandboxTags, ValidationIssue,
     ValidationKind,
 };
+pub use schema::sha256::digest_bytes as sha256_digest;
 pub use store::{DataSnapshot, DataStore};
 pub use value::{
     MountId, PathId, PathInterner, PathKey, PathOrigin, PathPrivacy, UiValue, UiValueCodec,
