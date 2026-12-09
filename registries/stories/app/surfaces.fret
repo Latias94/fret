@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "app.surfaces", "title": "App surfaces and feedback", "symbols": ["Breadcrumb", "Avatar", "Tag", "StatusIcon", "Kbd", "Carousel", "FileDropzone", "Progress", "Skeleton", "ScrollArea", "Empty"], "viewport": [720, 760]}
+// fret-story {"schema": 1, "id": "app.surfaces", "title": "App surfaces and feedback", "symbols": ["Breadcrumb", "Avatar", "Tag", "StatusIcon", "Kbd", "Carousel", "FileDropzone", "Progress", "SparkBar", "CapacityMeter", "Skeleton", "ScrollArea", "Empty"], "viewport": [720, 760]}
 @fret(1)
 
 @story("app.surfaces")
@@ -38,12 +38,33 @@ export template Story {
             page <=> page,
             slides: [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }],
         )
-        FileDropzone
-        Progress(value: 55, label: "Importing assets")
+        FileDropzone(
+            label: "Drag and drop workspace assets here, or browse",
+            hint: "Supports .toml, .json, .png, up to 200 MB",
+            show_browse: true,
+        )
+        Progress(value: 68, label: "Compiling assets")
+        CapacityMeter(
+            value: 7.2,
+            max: 16.0,
+            label: "Inline capacity meter",
+            value_text: "7.2 GB / 16.0 GB (45%)",
+        )
+        row {
+            align-items: "center"
+            gap: 16px
+            SparkBar(value: 65, label: "Render pipeline", tone: "accent")
+            SparkBar(value: 85, label: "GPU allocator", tone: "warning")
+        }
         Skeleton
         ScrollArea {
-            root { height: 128px }
-            Empty(title: "No recent files")
+            root { height: 176px }
+            Empty(
+                title: "No recent files",
+                description: "Create a new scene or drop assets above to start.",
+                compact: true,
+                shortcut: "Ctrl+N",
+            )
         }
     }
 }

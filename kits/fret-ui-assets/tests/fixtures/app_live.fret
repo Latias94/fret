@@ -52,6 +52,8 @@ template Fixture {
         Input(label: "Filter", value: search_text)
         Autocomplete(label: "Export", items: choices, value: selected_tool)
         Progress(label: "Processing", value: 40)
+        SparkBar(label: "Throughput", value: 65, tone: "accent")
+        CapacityMeter(label: "Storage", value: 7.2, max: 16.0)
         Empty(title: "No archived exports")
         AlertDialog(open: confirm_open)
         ContextMenu(items: menu_items, label: "Export actions")

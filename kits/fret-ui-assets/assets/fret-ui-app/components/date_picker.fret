@@ -63,6 +63,8 @@ style (.app-date-picker-dialog) {
     radius: $(radius.xl)
 }
 style (.app-date-picker-scroll) {
+    flex-direction: "column"
+    gap: $(space.sm)
     padding: $(space.md)
     min-height: 0px
     overscroll-behavior: "contain"
@@ -141,7 +143,19 @@ export template DatePicker {
                 class: "app-date-picker-scroll"
                 focusable: false
                 scroll-axis: "vertical"
+                if (has_slot("presets")) {
+                    row &date_picker_presets @part(presets) {
+                        class: "app-calendar-presets"
+                        slot presets
+                    }
+                }
                 Calendar(view: calendar_view, embedded: true)
+                if (has_slot("footer")) {
+                    row &date_picker_footer @part(footer) {
+                        class: "app-calendar-footer"
+                        slot footer
+                    }
+                }
             }
         }
     }

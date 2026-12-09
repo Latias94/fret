@@ -12,6 +12,8 @@
 // Use variant=card when the surrounding card already supplies the outer border.
 @fret(1)
 
+import "skeleton.fret"
+
 export enum DataTableVariant { Default, Card }
 
 export struct DataTableColumn {
@@ -111,8 +113,8 @@ export style (.app-data-table-cell:not(.app-data-table-column):hover:not(:select
     bg: alpha($(surface.elevated), 0.62)
 }
 export style (.app-data-table-row:selected, .app-data-table-cell:selected) {
-    bg: mix($(surface.elevated), $(accent.primary), 0.14)
-    inset-shadow-color: $(accent.primary)
+    bg: $(accent.selection-subtle)
+    inset-shadow-color: $(status.info)
     inset-shadow-spread: 1px
 }
 export style (.app-data-table-row:focus-visible, .app-data-table-cell:focus-visible, .app-data-table-sort-header:focus-visible) {
@@ -135,6 +137,7 @@ export template DataTable {
     param columns: List<DataTableColumn>? = null
     param rows: List<DataTableRow>? = null
     param selected: RowKey? = null
+    param loading: Bool = false
     param empty: Bool = false
     param empty_label: String = "No rows"
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
@@ -216,28 +219,41 @@ export template DataTable {
             role: "box"
             row-height: row_height
             height: viewport_height
-            if (empty == true ||(rows != null && len(rows) == 0 && !has_slot("row"))) {
+            if (loading) {
+                slot loading {
+                    col &data_table_loading @part(loading) {
+                        width: 100%
+                        padding: $(space.sm)
+                        gap: $(space.xs)
+                        aria-busy: true
+                        Skeleton { root { width: 100%; height: 18px } }
+                        Skeleton { root { width: 86%; height: 18px } }
+                        Skeleton { root { width: 72%; height: 18px } }
+                    }
+                }
+            } else if (empty == true ||(rows != null && len(rows) == 0 && !has_slot("row"))) {
                 slot empty {
                     text &data_table_empty @part(empty) {
                         class: "app-data-table-empty"
                         value: empty_label
                     }
                 }
-            }
-            slot row {
-                for row, index in (rows) key (row.id) {
-                    box &data_table_row @part(row) @class(last-row, index + 1 == len(rows)) {
-                        key: "data_table_row"
-                        class: "app-data-table-row"
-                        role: "row"
-                        height: row_height
-                        selected: row.id == selected
-                        slot cell(row: row) {
-                            for cell in (row.cells) key (cell.id) {
-                                text &data_table_cell @part(cell) {
-                                    class: "app-data-table-cell"
-                                    role: "cell"
-                                    value: cell.label
+            } else {
+                slot row {
+                    for row, index in (rows) key (row.id) {
+                        box &data_table_row @part(row) @class(last-row, index + 1 == len(rows)) {
+                            key: "data_table_row"
+                            class: "app-data-table-row"
+                            role: "row"
+                            height: row_height
+                            selected: row.id == selected
+                            slot cell(row: row) {
+                                for cell in (row.cells) key (cell.id) {
+                                    text &data_table_cell @part(cell) {
+                                        class: "app-data-table-cell"
+                                        role: "cell"
+                                        value: cell.label
+                                    }
                                 }
                             }
                         }
