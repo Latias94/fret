@@ -3,14 +3,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 
-pub mod blake3;
 pub mod diagnostics;
 pub mod fmt;
 pub mod manifest;
 
-pub use blake3::{
-    Blake3Hasher, DOMAIN_PKGID, blake3_64, blake3_128, blake3_128_domain, blake3_hash,
-};
 pub use diagnostics::{
     CompilerDiagnostic, LintGroup, LintLevel, LintRuleSpec, LintSetting, ROUTE_OMEGA_LINT_RULES,
     ResolvedLintConfig, Severity, find_lint_rule, is_hard_error_code,
@@ -18,6 +14,10 @@ pub use diagnostics::{
 pub use fmt::{
     FormatError, FormatOptions, MAX_INDENT_WIDTH, TextEdit, format_edits,
     format_edits_with_options, format_source, format_source_with_options,
+};
+pub use fret_loader::blake3;
+pub use fret_loader::blake3::{
+    Blake3Hasher, DOMAIN_PKGID, blake3_64, blake3_128, blake3_128_domain, blake3_hash,
 };
 pub use manifest::{
     CursorAssetSpec, DependencySpec, FontFamilySpec, I18nSpec, LOCKFILE_FILENAME,

@@ -9,6 +9,7 @@
 )]
 
 pub mod admission;
+pub mod blake3;
 pub mod container;
 pub mod error;
 pub mod expr_dag;
@@ -17,6 +18,7 @@ pub mod ink_and_text;
 pub mod type_table;
 
 pub use admission::*;
+pub use blake3::*;
 pub use container::*;
 pub use error::*;
 pub use expr_dag::*;
