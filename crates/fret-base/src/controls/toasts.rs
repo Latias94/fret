@@ -3,9 +3,10 @@ use std::{
 };
 
 use fret_core::{
-    ActionId, ChangeSource, EditPhase, FocusMode, InputEvent, NodeId, NodeKind, NodeStyle,
-    OccupantId, PointerButton, PseudoState as P, SeatId, TransactionId, UiAction, UiTree,
-    behaviors::{Interaction, MountTimer},
+    ActionId, ChangeSource, EditPhase, FocusMode, InputEvent, MotionSampleLease, NodeId, NodeKind,
+    NodeStyle, OccupantId, PointerButton, PseudoState as P, SeatId, TransactionId, UiAction,
+    UiTree,
+    behaviors::{FocusScope, Interaction, MotionProperty, MountTimer},
     input::ControlKeys,
     layout::Position,
     semantics::{
@@ -26,6 +27,7 @@ use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
     ControlState, EditKey, EditProposal, PartCardinality as Count, PartId, PortKind,
     controls::{Behavior, drag_number::scalar},
+    hover::{HoverEntry, HoverTracker},
     projector::{Projection, activatable, activation},
     registry::{ITEM, TRIGGER, project, schema_parts, value_ports},
     runtime::PointerContact,
@@ -244,25 +246,10 @@ enum ToastDeadline {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ViewportHover {
-    surface: OccupantId,
-    root: OccupantId,
-    contact: PointerContact,
-    point: [f32; 2],
-}
-
-impl ViewportHover {
-    fn contains(self, tree: &UiTree) -> bool {
-        self.surface.is_live_in(tree)
-            && self.root.is_live_in(tree)
-            && tree.interaction_root(self.root.node) == self.surface.node
-            && tree.window_has_focus(self.surface.node)
-            && tree.pointer_hover_eligible(self.contact.1)
-            && tree.can_interact_in(self.surface.node, self.root.node, Interaction::Pointer)
-            && tree
-                .overlay_anchor_bounds(self.surface.node, self.root.node)
-                .is_some_and(|bounds| bounds.contains(self.point[0], self.point[1]))
-    }
+struct Slot {
+    node: NodeId,
+    toast: ToastId,
+    index: usize,
 }
 
 #[derive(Debug)]
@@ -271,6 +258,7 @@ struct RetainedSlot {
     exiting: bool,
     deferred_by: Option<PointerContact>,
     authored_opacity: Option<f32>,
+    translation: Option<MotionSampleLease>,
 }
 
 impl RetainedSlot {
@@ -293,6 +281,9 @@ impl RetainedSlot {
 
     fn restore(&self, tree: &mut UiTree) {
         let node = self.owner.node;
+        if let Some(lease) = self.translation {
+            let _ = tree.release_motion_sample(lease);
+        }
         let Some(opacity) = self
             .authored_opacity
             .filter(|_| self.owner.is_live_in(tree))
@@ -307,9 +298,9 @@ impl RetainedSlot {
         tree.set_transitions_suspended(node, false);
     }
 
-    fn sync(&mut self, tree: &mut UiTree, contact: Option<PointerContact>) -> bool {
+    fn sync(&mut self, tree: &mut UiTree, deferred: bool) -> bool {
         let node = self.owner.node;
-        if self.deferred_by != contact {
+        if !deferred {
             self.deferred_by = None;
         }
         if self.exiting && !tree.animation_running(node) {
@@ -324,12 +315,19 @@ impl RetainedSlot {
 }
 
 #[derive(Debug)]
+struct SwipeTranslation {
+    node: NodeId,
+    lease: MotionSampleLease,
+    resting: f32,
+}
+
+#[derive(Debug)]
 pub(crate) struct Deck {
     queue: VecDeque<Entry>,
-    slots: SmallVec<[(NodeId, ToastId); 3]>,
+    slots: SmallVec<[Slot; 3]>,
     retained: SmallVec<[RetainedSlot; 3]>,
-    pointer_dismissed: Option<ToastId>,
-    hover: Option<ViewportHover>,
+    pointer_dismissed: Option<(ToastId, PointerContact)>,
+    hover: HoverTracker<Option<OccupantId>>,
     capacity: usize,
     visible_count: usize,
     peek_size: f32,
@@ -338,11 +336,15 @@ pub(crate) struct Deck {
     suspended: bool,
     manually_suspended: bool,
     timer_time: Duration,
+    timer_projection_dirty: bool,
     swipe: Option<Swipe>,
     release: Option<Swipe>,
     swipe_direction: SwipeDirection,
     swipe_threshold: f32,
     swipe_motion: bool,
+    swipe_config_changed: bool,
+    swipe_translation: Option<SwipeTranslation>,
+    tab_order: SmallVec<[NodeId; 8]>,
     prior_focus: SmallVec<[(SeatId, NodeId, u64); 1]>,
 }
 
@@ -353,7 +355,7 @@ impl Default for Deck {
             slots: SmallVec::new(),
             retained: SmallVec::new(),
             pointer_dismissed: None,
-            hover: None,
+            hover: HoverTracker::default(),
             capacity: 32,
             visible_count: 3,
             peek_size: 8.0,
@@ -362,11 +364,15 @@ impl Default for Deck {
             suspended: false,
             manually_suspended: false,
             timer_time: Duration::ZERO,
+            timer_projection_dirty: false,
             swipe: None,
             release: None,
             swipe_direction: SwipeDirection::Right,
             swipe_threshold: 48.0,
             swipe_motion: false,
+            swipe_config_changed: false,
+            swipe_translation: None,
+            tab_order: SmallVec::new(),
             prior_focus: SmallVec::new(),
         }
     }
@@ -389,13 +395,19 @@ impl Deck {
         self.visible_count = count("visible-count", 3).min(self.capacity);
         self.peek_size = distance("peek-size", 8.0);
         self.swipe_threshold = distance("swipe-threshold", 48.0).max(1.0);
-        self.swipe_motion = prop("swipe-motion").as_bool().unwrap_or(false);
-        self.swipe_direction = match prop("swipe-direction").as_str() {
+        let motion = prop("swipe-motion").as_bool().unwrap_or(false);
+        let direction = match prop("swipe-direction").as_str() {
             Some("left") => SwipeDirection::Left,
             Some("up") => SwipeDirection::Up,
             Some("down") => SwipeDirection::Down,
             _ => SwipeDirection::Right,
         };
+        self.swipe_config_changed |= self.swipe.is_some()
+            && (self.swipe_motion != motion
+                || std::mem::discriminant(&self.swipe_direction)
+                    != std::mem::discriminant(&direction));
+        self.swipe_motion = motion;
+        self.swipe_direction = direction;
     }
 
     fn remove(&mut self, tree: &mut UiTree, id: ToastId) -> bool {
@@ -445,16 +457,17 @@ impl Deck {
     }
 
     fn entry_at(&self, tree: &UiTree, node: NodeId) -> Option<(usize, &Entry)> {
-        self.queue
+        let slot = self
+            .slots
             .iter()
-            .take(self.slots.len())
-            .enumerate()
-            .find_map(|(index, entry)| {
-                entry
-                    .node
-                    .filter(|&card| within(tree, node, card))
-                    .map(|_| (index, entry))
-            })
+            .find(|slot| within(tree, node, slot.node))?;
+        Some((slot.index, self.queue.get(slot.index)?))
+    }
+
+    fn interactive_slots(&self) -> impl DoubleEndedIterator<Item = &Slot> + Clone + '_ {
+        self.slots
+            .iter()
+            .filter(|slot| self.expanded || slot.index == 0)
     }
 
     fn card(&self, tree: &UiTree, node: NodeId) -> Option<ToastPresentation<'_>> {
@@ -464,8 +477,12 @@ impl Deck {
 
     fn should_pause(&self, tree: &UiTree, root: NodeId) -> bool {
         tree.pseudo_state(root).contains(P::HOVERED)
-            || self.hover.is_some_and(|hover| hover.contains(tree))
-            || self.swipe.is_some()
+            || self.hover.iter().any(|entry| {
+                entry
+                    .live_position(tree)
+                    .is_some_and(|point| Self::hover_contains(tree, root, entry, point))
+            })
+            || self.swipe.is_some_and(|swipe| swipe.has_capture(tree))
             || tree
                 .focused_seats()
                 .any(|(_, focus)| within(tree, focus, root))
@@ -479,50 +496,100 @@ impl Deck {
                 .intersects(Flags::HIDDEN | Flags::DISABLED)
     }
 
+    fn pause_state_changed(&self, tree: &UiTree, root: NodeId) -> bool {
+        self.suspended != self.should_suspend(tree, root)
+            || self.paused != self.should_pause(tree, root)
+    }
+
+    fn observe_timer_state(&mut self, tree: &UiTree, root: NodeId, now: Duration) -> bool {
+        let paused = self.should_pause(tree, root);
+        let suspended = self.should_suspend(tree, root);
+        if (self.paused, self.suspended) == (paused, suspended) {
+            return false;
+        }
+        self.paused = paused;
+        self.suspended = suspended;
+        self.sync_timers(now);
+        true
+    }
+
     fn has_exits(&self) -> bool {
         self.retained.iter().any(|slot| slot.exiting)
     }
 
+    fn hover_contains(
+        tree: &UiTree,
+        root: NodeId,
+        entry: &HoverEntry<Option<OccupantId>>,
+        point: [f32; 2],
+    ) -> bool {
+        entry
+            .metadata
+            .is_some_and(|owner| owner.node == root && owner.is_live_in(tree))
+            && Self::in_viewport(tree, root, entry.surface.node, entry.seat.seat, point)
+    }
+
+    fn in_viewport(
+        tree: &UiTree,
+        root: NodeId,
+        surface: NodeId,
+        seat: SeatId,
+        point: [f32; 2],
+    ) -> bool {
+        tree.interaction_root(root) == surface
+            && tree.can_interact_for_seat(surface, seat, root, Interaction::Pointer)
+            && tree
+                .overlay_anchor_bounds(surface, root)
+                .is_some_and(|bounds| bounds.contains(point[0], point[1]))
+    }
+
+    fn retain_hover(&mut self, tree: &UiTree, root: NodeId) -> bool {
+        self.hover.retain_live(tree, |entry, point| {
+            Self::hover_contains(tree, root, entry, point)
+        })
+    }
+
     fn update_hover(&mut self, input: &RoutedInput<'_>, root: NodeId) -> bool {
-        let previous = self.hover.map(|hover| hover.contact);
-        match *input.event {
-            InputEvent::PointerMove { id, point, .. }
-            | InputEvent::PointerDown { id, point, .. }
-            | InputEvent::PointerUp { id, point, .. }
-                if input.physical_pointer && input.tree.pointer_hover_eligible(id) =>
+        let changed = match *input.event {
+            InputEvent::PointerMove { id, .. }
+            | InputEvent::PointerDown { id, .. }
+            | InputEvent::PointerUp { id, .. }
+                if input.physical_pointer =>
             {
                 let contact = (input.pointer_device, id);
-                let current = input
-                    .tree
-                    .occupant_id(root)
-                    .zip(input.tree.occupant_id(input.surface))
-                    .map(|(root, surface)| ViewportHover {
-                        root,
-                        surface,
-                        contact,
-                        point,
+                let tree = &*input.tree;
+                if tree
+                    .pointer_position_in_for_device(input.surface, contact.0, id)
+                    .is_some_and(|point| {
+                        Self::in_viewport(tree, root, input.surface, input.seat, point)
                     })
-                    .filter(|hover| hover.contains(input.tree));
-                if current.is_some() || previous == Some(contact) {
-                    self.hover = current;
+                {
+                    self.hover
+                        .insert(tree, input.surface, contact, tree.occupant_id(root))
+                } else {
+                    self.hover.remove(contact)
                 }
             }
             InputEvent::PointerLeave { id } | InputEvent::PointerCancel { id }
-                if previous == Some((input.pointer_device, id)) =>
+                if input.physical_pointer =>
             {
-                self.hover = None;
+                self.hover.remove((input.pointer_device, id))
             }
-            InputEvent::WindowFocus(false) => self.hover = None,
-            _ => {}
-        }
-        self.hover = self.hover.filter(|hover| hover.contains(input.tree));
-        previous != self.hover.map(|hover| hover.contact)
+            InputEvent::WindowFocus(false) => self.hover.clear_surface(input.surface),
+            _ => false,
+        };
+        self.retain_hover(input.tree, root) || changed
     }
 
     fn needs_geometry_sync(&self, tree: &UiTree, root: NodeId) -> bool {
-        self.hover.is_some_and(|hover| !hover.contains(tree))
+        self.timer_projection_dirty
+            || self.pause_state_changed(tree, root)
+            || self.hover.iter().any(|entry| {
+                entry
+                    .live_position(tree)
+                    .is_none_or(|point| !Self::hover_contains(tree, root, entry, point))
+            })
             || self.swipe.is_some_and(|swipe| !swipe.has_capture(tree))
-            || self.paused && !self.should_pause(tree, root)
             || self.retained.iter().any(|slot| {
                 !slot.owner.is_live_in(tree)
                     || slot.authored_opacity.is_some()
@@ -533,10 +600,10 @@ impl Deck {
     }
 
     fn countdowns(&self) -> impl Iterator<Item = ToastDeadline> + '_ {
-        let count = if self.expanded { self.visible_count } else { 1 };
-        self.queue.iter().take(count).filter_map(|entry| {
-            entry.node?;
-            entry.deadline
+        self.queue.iter().enumerate().filter_map(|(index, entry)| {
+            (entry.node.is_some() && (self.expanded || index == 0))
+                .then_some(entry.deadline)
+                .flatten()
         })
     }
 
@@ -557,17 +624,16 @@ impl Deck {
         reset_reflow: bool,
     ) {
         let mut recycled = SmallVec::<[NodeId; 3]>::new();
-        self.hover = self.hover.filter(|hover| hover.contains(tree));
-        let pointer = self
-            .hover
-            .filter(|_| !reset_reflow)
-            .map(|hover| hover.contact);
+        self.retain_hover(tree, root);
+        let hover = &self.hover;
+        let holds_slot = |contact| !reset_reflow && hover.contains(contact);
         self.retained.retain_mut(|slot| {
             if !slot.owner.is_live_in(tree) {
                 return false;
             }
             let node = slot.owner.node;
-            if nodes.contains(&node) && slot.sync(tree, pointer) {
+            let deferred = slot.deferred_by.is_some_and(holds_slot);
+            if nodes.contains(&node) && slot.sync(tree, deferred) {
                 return true;
             }
             if slot.exiting {
@@ -578,20 +644,30 @@ impl Deck {
             false
         });
         let pointer_dismissed = self.pointer_dismissed.take();
-        for &(node, toast) in &self.slots {
+        for &Slot { node, toast, .. } in &self.slots {
             if nodes.contains(&node)
                 && !self.queue.iter().any(|entry| entry.id == toast)
                 && let Some(owner) = tree.occupant_id(node)
             {
                 let exiting = tree.start_exit(node);
-                let deferred_by =
-                    pointer.filter(|_| self.expanded && pointer_dismissed == Some(toast));
+                let deferred_by = pointer_dismissed
+                    .filter(|&(dismissed, contact)| {
+                        dismissed == toast && self.expanded && holds_slot(contact)
+                    })
+                    .map(|(_, contact)| contact);
                 if exiting || deferred_by.is_some() {
+                    let translation = self
+                        .swipe_translation
+                        .take_if(|translation| {
+                            exiting && self.swipe.is_none() && translation.node == node
+                        })
+                        .map(|translation| translation.lease);
                     let mut slot = RetainedSlot {
                         owner,
                         exiting,
                         deferred_by,
                         authored_opacity: None,
+                        translation,
                     };
                     if deferred_by.is_some() {
                         // Inert slots retain layout while ending paint and interaction independently.
@@ -642,13 +718,25 @@ impl Deck {
             .queue
             .iter()
             .take(visible)
-            .filter_map(|entry| Some((entry.node?, entry.id)))
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                Some(Slot {
+                    node: entry.node?,
+                    toast: entry.id,
+                    index,
+                })
+            })
             .collect();
         recycled.extend(
             self.slots
                 .iter()
-                .filter(|old| !next.contains(old) && !held(old.0))
-                .map(|&(node, _)| node),
+                .filter(|old| {
+                    !next
+                        .iter()
+                        .any(|slot| slot.node == old.node && slot.toast == old.toast)
+                        && !held(old.node)
+                })
+                .map(|slot| slot.node),
         );
         if !recycled.is_empty() {
             tree.reset_interactive_subtrees(recycled.iter().copied());
@@ -657,20 +745,56 @@ impl Deck {
             }
         }
         self.slots = next;
-        let interactive_slots = if self.expanded {
-            self.slots.len()
-        } else {
-            self.slots.len().min(1)
-        };
         if self.swipe.is_some_and(|swipe| {
             !swipe.has_capture(tree)
-                || !self.slots[..interactive_slots]
-                    .iter()
-                    .any(|&(node, _)| node == swipe.owner())
+                || !self
+                    .interactive_slots()
+                    .any(|slot| slot.node == swipe.owner())
         }) {
             cancel_swipe(tree, &mut self.swipe);
         }
-        self.suspended = self.should_suspend(tree, root);
+    }
+
+    fn clear_swipe_translation(&mut self, tree: &mut UiTree) {
+        if let Some(translation) = self.swipe_translation.take() {
+            let _ = tree.release_motion_sample(translation.lease);
+        }
+    }
+
+    fn sync_swipe_translation(&mut self, tree: &mut UiTree) {
+        let swipe = self
+            .swipe
+            .or(self.release)
+            .filter(|swipe| self.swipe_motion && swipe.claimed);
+        if self.swipe_translation.as_ref().is_some_and(|translation| {
+            swipe.is_none_or(|swipe| swipe.owner() != translation.node)
+                || !tree.motion_sample_lease_live(translation.lease)
+        }) {
+            self.clear_swipe_translation(tree);
+        }
+        let Some(swipe) = swipe else {
+            return;
+        };
+        let node = swipe.owner();
+        if self.swipe_translation.is_none() {
+            let channel = match self.swipe_direction {
+                SwipeDirection::Up | SwipeDirection::Down => MotionProperty::TranslateY,
+                SwipeDirection::Left | SwipeDirection::Right => MotionProperty::TranslateX,
+            };
+            self.swipe_translation =
+                tree.lease_motion_sample(node, channel)
+                    .map(|lease| SwipeTranslation {
+                        node,
+                        lease,
+                        resting: tree.motion_sample(node, channel).unwrap_or_default()[0],
+                    });
+        }
+        if let Some(translation) = &self.swipe_translation {
+            let _ = tree.write_leased_motion_sample(
+                translation.lease,
+                Some([translation.resting + swipe.offset, 0.0, 0.0, 0.0]),
+            );
+        }
     }
 
     fn sync_timers(&mut self, now: Duration) {
@@ -683,11 +807,58 @@ impl Deck {
                 (true, Some(ToastDeadline::Remaining(remaining))) => {
                     entry.deadline = Some(ToastDeadline::Running(now.saturating_add(remaining)));
                 }
-                (false, Some(ToastDeadline::Running(deadline))) => {
-                    entry.deadline = Some(ToastDeadline::Remaining(deadline.saturating_sub(now)));
+                (false, Some(ToastDeadline::Running(deadline))) if deadline > now => {
+                    entry.deadline = Some(ToastDeadline::Remaining(deadline - now));
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn sync_tab_order(&mut self, tree: &mut UiTree, root: NodeId, nodes: &[NodeId]) {
+        let mut order = SmallVec::<[NodeId; 8]>::new();
+        {
+            let logical = self.interactive_slots().map(|slot| slot.node);
+            let authored = nodes
+                .iter()
+                .copied()
+                .filter(|node| logical.clone().any(|card| card == *node));
+            if !logical.clone().eq(authored) {
+                let mut cards = logical.clone();
+                let mut pending = SmallVec::<[NodeId; 8]>::new();
+                pending.push(root);
+                while let Some(mut node) = pending.pop() {
+                    if nodes.contains(&node) {
+                        if !logical.clone().any(|card| card == node) {
+                            continue;
+                        }
+                        node = cards
+                            .next()
+                            .expect("one traversal position per interactive card");
+                    }
+                    if node != root && tree.layers().is_layer_root(node) {
+                        continue;
+                    }
+                    if tree.focus_mode(node) == FocusMode::All
+                        && tree
+                            .style(node)
+                            .is_some_and(|style| style.tab_index.unwrap_or_default() >= 0)
+                    {
+                        order.push(node);
+                    }
+                    pending.extend(tree.children(node).iter().rev().copied());
+                }
+            }
+        }
+        if self.tab_order != order {
+            tree.set_focus_scope(
+                root,
+                (!order.is_empty()).then(|| FocusScope {
+                    tab_order: order.to_vec(),
+                    ..Default::default()
+                }),
+            );
+            self.tab_order = order;
         }
     }
 
@@ -711,7 +882,7 @@ impl Deck {
             next.semantics.actions = activatable(control.writable() && !self.queue.is_empty());
             next.semantics
                 .controls
-                .extend(self.slots.iter().map(|(node, _)| *node));
+                .extend(self.slots.iter().map(|slot| slot.node));
             projector.project(tree, control.spec, trigger, Some(TRIGGER), next);
         }
         let mut held_depths: SmallVec<[usize; 3]> = self
@@ -786,23 +957,6 @@ impl Deck {
                     if let Some(swipe) = swipe {
                         next.attr("data-swiping", "true");
                         next.attr("data-swipe-offset", swipe.offset.to_string());
-                    }
-                    if self.swipe_motion
-                        && let Ok(mut item) = tree.node_mut(node)
-                    {
-                        let offset = swipe.map_or(0.0, |swipe| f64::from(swipe.offset));
-                        let vertical = matches!(
-                            self.swipe_direction,
-                            SwipeDirection::Up | SwipeDirection::Down
-                        );
-                        let _ = item.apply_property(
-                            "translate-x",
-                            &UiValue::F64(if vertical { 0.0 } else { offset }),
-                        );
-                        let _ = item.apply_property(
-                            "translate-y",
-                            &UiValue::F64(if vertical { offset } else { 0.0 }),
-                        );
                     }
                     next.semantics.label = Some(card.toast.message.clone());
                 }
@@ -1177,6 +1331,10 @@ impl BaseRuntime {
 
     pub(super) fn sync_feedback(&mut self, tree: &mut UiTree, id: ControlId) {
         let now = self.timed.now(tree);
+        let root = self.controls[id].root;
+        if let Some(deck) = self.toast_deck_mut(id) {
+            deck.observe_timer_state(tree, root, now);
+        }
         while let Some(deadline) = self
             .toast_deck(id)
             .and_then(Deck::next_deadline)
@@ -1210,6 +1368,10 @@ impl BaseRuntime {
         let Feedback::Toast(deck) = feedback.as_mut() else {
             return;
         };
+        if std::mem::take(&mut deck.swipe_config_changed) {
+            cancel_swipe(tree, &mut deck.swipe);
+            deck.clear_swipe_translation(tree);
+        }
         tree.set_outside_dismiss_exempt(root, true);
         let mut nodes: SmallVec<[_; 3]> = control
             .parts
@@ -1224,18 +1386,22 @@ impl BaseRuntime {
         let displaced: SmallVec<[_; 2]> = tree
             .focused_seats()
             .filter_map(|(seat, focused)| {
-                let index = deck
+                let slot = deck
                     .slots
                     .iter()
-                    .position(|&(card, _)| within(tree, focused, card))?;
-                Some((seat, focused, index, deck.slots[index]))
+                    .find(|slot| within(tree, focused, slot.node))?;
+                Some((seat, focused, *slot))
             })
             .collect();
         deck.sync_slots(tree, root, &nodes, reset_reflow);
+        deck.sync_swipe_translation(tree);
+        deck.sync_tab_order(tree, root, &nodes);
         let displaced: SmallVec<[_; 2]> = displaced
             .into_iter()
-            .filter(|&(_, _, index, slot)| {
-                !deck.slots.contains(&slot) || !deck.expanded && index > 0
+            .filter(|(_, _, old)| {
+                !deck
+                    .interactive_slots()
+                    .any(|slot| slot.node == old.node && slot.toast == old.toast)
             })
             .collect();
         if !displaced.is_empty()
@@ -1249,20 +1415,19 @@ impl BaseRuntime {
                 return;
             };
             let surface = tree.interaction_root(root);
-            for (seat, old_focus, index, _) in displaced {
-                let count = if deck.expanded {
-                    deck.slots.len()
-                } else {
-                    deck.slots.len().min(1)
-                };
-                let split = index.min(count);
-                let cards = deck.slots[split..count]
-                    .iter()
-                    .chain(deck.slots[..split].iter().rev());
+            for (seat, old_focus, old) in displaced {
+                let cards = deck
+                    .interactive_slots()
+                    .filter(|slot| slot.index >= old.index)
+                    .chain(
+                        deck.interactive_slots()
+                            .rev()
+                            .filter(|slot| slot.index < old.index),
+                    );
                 let mut restored = false;
-                for &(card, _) in cards {
+                for card in cards {
                     let target = control.parts.iter().find(|binding| {
-                        binding.owner.part == TOAST_DISMISS && within(tree, binding.node, card)
+                        binding.owner.part == TOAST_DISMISS && within(tree, binding.node, card.node)
                     });
                     if target
                         .is_some_and(|target| tree.set_focus_for_seat(surface, seat, target.node))
@@ -1299,10 +1464,12 @@ impl BaseRuntime {
             return;
         };
         deck.paused = deck.should_pause(tree, root);
+        deck.suspended = deck.should_suspend(tree, root);
+        deck.timer_projection_dirty = false;
         deck.sync_timers(now);
-        if deck.hover.is_some()
+        if deck.hover.is_hovered()
             || deck.swipe.is_some()
-            || deck.paused && !deck.suspended && deck.countdowns().next().is_some()
+            || (deck.paused || deck.suspended) && deck.countdowns().next().is_some()
         {
             self.paused_toasts.insert(id);
         } else {
@@ -1351,32 +1518,62 @@ impl BaseRuntime {
         }
     }
 
+    fn toast_lifecycle_decks(&self) -> impl Iterator<Item = ControlId> + '_ {
+        self.timed.toast_decks().chain(
+            self.paused_toasts
+                .iter()
+                .copied()
+                .filter(|id| !self.timed.contains(id)),
+        )
+    }
+
+    pub(super) fn sample_toast_timer_transitions(&mut self, tree: &UiTree, now: Duration) {
+        let decks: SmallVec<[_; 4]> = self.toast_lifecycle_decks().collect();
+        for id in decks {
+            let root = self.controls[id].root;
+            let Some(deck) = self.toast_deck_mut(id) else {
+                continue;
+            };
+            if deck.observe_timer_state(tree, root, now) {
+                deck.timer_projection_dirty = true;
+                let deadline = deck.next_deadline();
+                let exiting = deck.has_exits();
+                self.paused_toasts.insert(id);
+                self.timed
+                    .schedule_toast_deck(tree, id, root, deadline, exiting);
+            }
+        }
+    }
+
     pub(super) fn sync_paused_toasts(&mut self, tree: &mut UiTree) {
-        let mut resumed: SmallVec<[_; 4]> = self
-            .paused_toasts
-            .iter()
-            .copied()
+        let mut changed: SmallVec<[_; 4]> = self
+            .toast_lifecycle_decks()
             .filter(|&id| {
                 self.toast_deck(id)
                     .is_some_and(|deck| deck.needs_geometry_sync(tree, self.controls[id].root))
             })
             .collect();
-        resumed.sort_unstable();
-        for id in resumed {
+        changed.sort_unstable();
+        for id in changed {
             self.project(tree, id);
         }
     }
 
     pub(super) fn retire_feedback(&mut self, tree: &mut UiTree, id: ControlId) {
         self.paused_toasts.remove(&id);
-        tree.set_outside_dismiss_exempt(self.controls[id].root, false);
+        let root = self.controls[id].root;
+        tree.set_outside_dismiss_exempt(root, false);
         if let Some(deck) = self.toast_deck_mut(id) {
             cancel_swipe(tree, &mut deck.swipe);
+            deck.clear_swipe_translation(tree);
+            if !deck.tab_order.is_empty() {
+                tree.set_focus_scope(root, None);
+            }
             for node in deck.queue.iter().filter_map(|entry| entry.announcement) {
                 let _ = tree.remove_subtree(node);
             }
-            for &(node, _) in &deck.slots {
-                tree.set_touch_drag(node, false);
+            for slot in &deck.slots {
+                tree.set_touch_drag(slot.node, false);
             }
             for slot in &deck.retained {
                 if slot.owner.is_live_in(tree) {
@@ -1471,9 +1668,11 @@ impl BaseRuntime {
             .iter()
             .copied()
             .filter(|&id| {
-                self.toast_deck(id)
-                    .and_then(|deck| deck.hover)
-                    .is_some_and(|hover| hover.surface.node == input.surface)
+                self.toast_deck(id).is_some_and(|deck| {
+                    deck.hover
+                        .iter()
+                        .any(|entry| entry.surface.node == input.surface)
+                })
             })
             .collect();
         for id in tracked {
@@ -1615,15 +1814,13 @@ impl BaseRuntime {
                 Interaction::Activate,
             )
             && let Some(deck) = self.toast_deck_mut(owner.control)
-            && deck
-                .hover
-                .is_some_and(|hover| hover.contact == (input.pointer_device, pointer))
+            && deck.hover.contains((input.pointer_device, pointer))
             && let Some(card) = deck
                 .card(input.tree, target)
                 .filter(|card| card.interactive)
         {
             let toast = card.id;
-            deck.pointer_dismissed = Some(toast);
+            deck.pointer_dismissed = Some((toast, (input.pointer_device, pointer)));
             if deck.remove(input.tree, toast) {
                 self.project(input.tree, owner.control);
                 consumed = true;

@@ -230,9 +230,13 @@ impl BaseRuntime {
         }
         let time = Duration::from_nanos(monotonic_ns);
         if self.timed.clock.injected {
+            // Direct focus and availability changes made between samples belong to the
+            // preceding input sample. Settle them before advancing past any deadline.
+            self.sample_toast_timer_transitions(tree, self.timed.clock.now);
             self.timed.clock.now = self.timed.clock.now.max(time);
         } else {
             let old = self.timed.now(tree);
+            self.sample_toast_timer_transitions(tree, old);
             self.timed.clock.now = time;
             self.timed.clock.injected = true;
             self.rebase_toast_deadlines(tree, old, time);

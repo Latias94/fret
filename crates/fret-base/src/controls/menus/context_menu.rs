@@ -1,4 +1,4 @@
-use fret_core::PointerId;
+use fret_core::{OccupantId, PointerId, SeatStamp, TransactionId, input::GestureId};
 
 use super::*;
 
@@ -53,10 +53,12 @@ impl BaseRuntime {
             && self.invoke_context_menu(
                 tree,
                 store,
-                surface,
-                seat,
-                ChangeSource::Programmatic,
-                request.target,
+                EditOrigin {
+                    target: request.target,
+                    surface,
+                    seat,
+                    source: ChangeSource::Programmatic,
+                },
                 None,
             )
     }
@@ -66,6 +68,10 @@ impl BaseRuntime {
         input: &mut RoutedInput<'_>,
         point: [f32; 2],
     ) -> bool {
+        let Some(contact) = input.pointer_contact() else {
+            return false;
+        };
+        let source = input.source();
         let tree = &mut *input.tree;
         let surface = input.surface;
         let seat = input.seat;
@@ -101,12 +107,8 @@ impl BaseRuntime {
         }) {
             return true;
         }
-        let source = input
-            .event
-            .pointer_id()
-            .map_or(ChangeSource::Programmatic, PointerId::source);
         let next = tree
-            .menu_bar_hit_test(surface, top.root, point, input.hit_filter)
+            .menu_bar_hit_test_for_device(surface, top.root, contact, point, input.hit_filter)
             .and_then(|target| {
                 let menu = self.context_menu_at(tree, target)?;
                 (self.controls[menu].writable()
@@ -115,37 +117,30 @@ impl BaseRuntime {
                     && visible_menu_bounds(tree, surface, target)
                         .is_some_and(|bounds| bounds.contains(point[0], point[1])))
                 .then_some((menu, target))
+            })
+            .and_then(|(menu, target)| {
+                ContextInvocation::new(
+                    tree,
+                    menu,
+                    EditOrigin {
+                        surface,
+                        seat,
+                        source,
+                        target,
+                    },
+                    Some(point),
+                )
             });
-        if let Some((menu, target)) = next
-            && menu == previous
-        {
+        if self.retarget_context_close(surface, previous, next) {
+            return true;
+        }
+        if let Some(invocation) = next.filter(|invocation| invocation.menu == previous) {
             return self.invoke_context_menu(
                 tree,
                 input.store,
-                surface,
-                seat,
-                source,
-                target,
-                Some(point),
+                invocation.origin,
+                invocation.point,
             );
-        }
-        let after = next.map(|(menu, target)| MenuAfter::Context {
-            menu,
-            target,
-            identity: tree.semantics_id(target),
-            point,
-        });
-        for id in self.active_edits.iter().copied() {
-            if let Behavior::Menus(menu) = &mut self.controls[id].behavior
-                && let Some((_, close)) = &mut menu.completion
-                && close.surface == surface
-                && close.steps.last().is_some_and(|step| step.id == previous)
-                && (matches!(close.after, Some(MenuAfter::Context { .. }))
-                    || close.reason == ChangeReason::OutsidePress)
-            {
-                close.after = after;
-                return true;
-            }
         }
         self.close_menu(
             tree,
@@ -156,24 +151,52 @@ impl BaseRuntime {
                 seat,
                 source,
                 reason: ChangeReason::OutsidePress,
-                after,
+                after: next.map(MenuAfter::Context),
                 ..MenuClose::default()
             },
         );
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn retarget_context_close(
+        &mut self,
+        surface: NodeId,
+        previous: ControlId,
+        invocation: Option<ContextInvocation>,
+    ) -> bool {
+        for id in self.active_edits.iter().copied() {
+            let control = &mut self.controls[id];
+            if control.waiting_for_receipt()
+                && let Some(edit) = control.edit_key()
+                && let Behavior::Menus(menu) = &mut control.behavior
+                && let Some((key, close)) = &mut menu.completion
+                && *key == edit
+                && close.surface == surface
+                && close.steps.last().is_some_and(|step| step.id == previous)
+                && (invocation.is_some()
+                    || matches!(close.after, Some(MenuAfter::Context(_)))
+                    || close.reason == ChangeReason::OutsidePress)
+            {
+                close.after = invocation.map(MenuAfter::Context);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn invoke_context_menu(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        surface: NodeId,
-        seat: SeatId,
-        source: ChangeSource,
-        target: NodeId,
+        origin: EditOrigin,
         point: Option<[f32; 2]>,
     ) -> bool {
+        let EditOrigin {
+            surface,
+            seat,
+            source,
+            target,
+        } = origin;
         let Some(id) = self.context_menu_at(tree, target) else {
             return false;
         };
@@ -194,7 +217,7 @@ impl BaseRuntime {
         {
             return false;
         }
-        let Some(point) = point
+        let Some(placement_point) = point
             .filter(|point| point.iter().all(|value| value.is_finite()))
             .or_else(|| {
                 let bounds = visible_menu_bounds(tree, surface, target)?;
@@ -211,11 +234,35 @@ impl BaseRuntime {
             return false;
         };
         if open.is_some() {
+            let Some(invocation) = ContextInvocation::new(tree, id, origin, point) else {
+                return false;
+            };
+            if self.retarget_context_close(surface, id, Some(invocation)) {
+                return true;
+            }
+            if let Some(child) = self.open_child_menu(tree, surface, id) {
+                if !self.retarget_context_close(surface, child, Some(invocation)) {
+                    self.close_menu(
+                        tree,
+                        store,
+                        child,
+                        MenuClose {
+                            surface,
+                            seat,
+                            source,
+                            reason: ChangeReason::TriggerToggle,
+                            after: Some(MenuAfter::Context(invocation)),
+                            ..MenuClose::default()
+                        },
+                    );
+                }
+                return true;
+            }
             let opening = MenuOpening {
                 surface,
                 seat,
                 target,
-                point: Some(point),
+                point: Some(placement_point),
                 context: tree
                     .capture_command_context(surface, seat, Some(target))
                     .map(Arc::new),
@@ -223,26 +270,6 @@ impl BaseRuntime {
                 instant: false,
                 hovered: false,
             };
-            if let Some(child) = self.open_child_menu(tree, surface, id) {
-                self.close_menu(
-                    tree,
-                    store,
-                    child,
-                    MenuClose {
-                        surface,
-                        seat,
-                        source,
-                        reason: ChangeReason::TriggerToggle,
-                        after: Some(MenuAfter::Reposition {
-                            menu: id,
-                            opening,
-                            identity: tree.semantics_id(target),
-                        }),
-                        ..MenuClose::default()
-                    },
-                );
-                return true;
-            }
             return self.reposition_context_menu(tree, id, opening);
         }
         self.open_menu(
@@ -254,7 +281,7 @@ impl BaseRuntime {
                 target,
                 seat,
                 source,
-                point: Some(point),
+                point: Some(placement_point),
                 open: true,
                 completion: None,
                 hover: None,
@@ -265,7 +292,7 @@ impl BaseRuntime {
         .is_some()
     }
 
-    pub(super) fn reposition_context_menu(
+    fn reposition_context_menu(
         &mut self,
         tree: &mut UiTree,
         id: ControlId,
@@ -328,13 +355,15 @@ impl BaseRuntime {
                 let Some(hold) = menu.context_hold else {
                     return false;
                 };
-                if hold.surface != input.surface {
+                if hold.origin.surface != input.surface {
                     return false;
                 }
                 match *input.event {
                     InputEvent::PointerDown { .. } if input.pointer_device == hold.contact.0 => {
                         let same_mount = input.target.is_some_and(|target| {
-                            input.tree.same_interaction_mount(hold.target, target)
+                            input
+                                .tree
+                                .same_interaction_mount(hold.origin.target, target)
                         });
                         busy |= same_mount;
                         same_mount
@@ -369,19 +398,40 @@ impl BaseRuntime {
             return;
         }
         if let (Some(contact @ (device, pointer)), Some(target)) = (contact, input.target)
-            && input
-                .tree
-                .can_interact_in(input.surface, target, Interaction::Activate)
+            && input.tree.can_interact_for_seat(
+                input.surface,
+                input.seat,
+                target,
+                Interaction::Activate,
+            )
             && let Some(id) = self.context_menu_at(input.tree, target)
+            && let Some(occupant) = input.tree.occupant_id(target)
+            && let Some(capture) = input.tree.pointer_capture_for_device(device, pointer)
+            && let Some(owner) = input
+                .tree
+                .controller_capture_token_for_device(device, pointer)
+                .map(ContextHoldOwner::Controller)
+                .or_else(|| {
+                    input
+                        .tree
+                        .pointer_gesture_for_device(input.surface, device, pointer, capture.button)
+                        .map(ContextHoldOwner::Gesture)
+                })
             && let Behavior::Menus(menu) = &mut self.controls[id].behavior
             && menu.context_hold.is_none()
         {
             menu.context_hold = Some(ContextHold {
-                surface: input.surface,
+                origin: EditOrigin {
+                    surface: input.surface,
+                    seat: input.seat,
+                    source: pointer.source(),
+                    target,
+                },
                 contact,
-                target,
-                identity: input.tree.semantics_id(target),
-                capture: input.tree.pointer_capture_for_device(device, pointer),
+                occupant,
+                seat: input.tree.seat_stamp(input.seat),
+                capture,
+                owner,
                 point,
                 deadline: self
                     .timed
@@ -395,13 +445,90 @@ impl BaseRuntime {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ContextHold {
-    pub(super) surface: NodeId,
+    pub(super) origin: EditOrigin,
     pub(super) contact: PointerContact,
-    pub(super) target: NodeId,
-    pub(super) identity: u64,
-    pub(super) capture: Option<PointerCapture>,
+    occupant: OccupantId,
+    seat: SeatStamp,
+    pub(super) capture: PointerCapture,
+    owner: ContextHoldOwner,
     pub(super) point: [f32; 2],
     pub(super) deadline: Duration,
+}
+
+impl ContextHold {
+    pub(super) fn owns_capture(self, tree: &UiTree) -> bool {
+        let (device, pointer) = self.contact;
+        self.occupant.is_live_in(tree)
+            && tree.window_has_focus(self.origin.surface)
+            && tree.is_seat_stamp_live(self.seat)
+            && tree.pointer_device_seat(device) == self.seat.seat
+            && tree.can_interact_for_seat(
+                self.origin.surface,
+                self.seat.seat,
+                self.origin.target,
+                Interaction::Pointer,
+            )
+            && tree.pointer_capture_for_device(device, pointer) == Some(self.capture)
+            && match self.owner {
+                ContextHoldOwner::Controller(token) => {
+                    tree.controller_capture_token_for_device(device, pointer) == Some(token)
+                }
+                ContextHoldOwner::Gesture(gesture) => {
+                    tree.controller_capture_token_for_device(device, pointer)
+                        .is_none()
+                        && tree.pointer_gesture_for_device(
+                            self.origin.surface,
+                            device,
+                            pointer,
+                            self.capture.button,
+                        ) == Some(gesture)
+                }
+            }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ContextHoldOwner {
+    Controller(TransactionId),
+    Gesture(GestureId),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ContextInvocation {
+    pub(super) menu: ControlId,
+    pub(super) origin: EditOrigin,
+    pub(super) point: Option<[f32; 2]>,
+    target: OccupantId,
+    seat: SeatStamp,
+    focus_intent_revision: u64,
+}
+
+impl ContextInvocation {
+    fn new(
+        tree: &UiTree,
+        menu: ControlId,
+        origin: EditOrigin,
+        point: Option<[f32; 2]>,
+    ) -> Option<Self> {
+        Some(Self {
+            menu,
+            origin,
+            point,
+            target: tree.occupant_id(origin.target)?,
+            seat: tree.seat_stamp(origin.seat),
+            focus_intent_revision: tree.focus_intent_revision_for_seat(origin.seat),
+        })
+    }
+
+    pub(super) fn is_current(self, tree: &UiTree) -> bool {
+        self.target.is_live_in(tree)
+            && tree.is_seat_stamp_live(self.seat)
+            && tree.focus_intent_revision_for_seat(self.origin.seat) == self.focus_intent_revision
+            && self.point.is_none_or(|point| {
+                visible_menu_bounds(tree, self.origin.surface, self.origin.target)
+                    .is_some_and(|bounds| bounds.contains(point[0], point[1]))
+            })
+    }
 }
 
 pub(super) fn visible_menu_bounds(

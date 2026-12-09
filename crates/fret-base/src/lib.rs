@@ -4,6 +4,7 @@
 
 mod controls;
 mod fuzzy;
+pub(crate) mod hover;
 mod mounted_parts;
 mod overlay;
 mod port;

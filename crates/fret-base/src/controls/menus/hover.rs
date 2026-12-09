@@ -1,5 +1,7 @@
 use fret_core::{OccupantId, WakeReason, input::InputDeviceId};
 
+use crate::hover::HoverEntry;
+
 use super::*;
 
 const SUBMENU_DELAY: Duration = Duration::from_millis(160);
@@ -89,6 +91,15 @@ impl BaseRuntime {
             }
             _ => None,
         };
+        if matches!(
+            event,
+            InputEvent::PointerMove { .. }
+                | InputEvent::PointerLeave { .. }
+                | InputEvent::PointerCancel { .. }
+                | InputEvent::WindowFocus(false)
+        ) {
+            self.sync_menu_branch_hovers(tree, surface);
+        }
         if let Some((id, point)) = motion {
             let hit = if tree.pointer_capture_for_device(device, id).is_none() {
                 tree.pointer_hit_in_for_device(surface, device, id)
@@ -105,10 +116,12 @@ impl BaseRuntime {
                 | InputEvent::WindowFocus(false)
         ) {
             self.cancel_menu_hover(tree, surface, contact, None);
-            if let InputEvent::PointerLeave { id } = *event
-                && tree.pointer_hover_eligible_for_device(device, id)
+            if matches!(
+                event,
+                InputEvent::PointerLeave { .. } | InputEvent::PointerCancel { .. }
+            ) && let Some(contact) = contact
             {
-                self.update_menu_hover(tree, surface, (device, id), None);
+                self.update_menu_hover(tree, surface, contact, None);
             }
         }
         if !matches!(
@@ -346,6 +359,7 @@ impl BaseRuntime {
             ) {
                 menu.hover = None;
                 menu.hover_leave = None;
+                menu.branch_hovers.clear();
                 menu.context_hold = None;
                 menu.corridor_hovers.clear();
             }
@@ -394,7 +408,6 @@ impl BaseRuntime {
             self.menu_pointer_focus = None;
         }
         let (device, pointer) = contact;
-        self.schedule_menu_hover_leaves(tree, surface, contact, hit);
         let raw_hit = hit;
         let hit = hit.and_then(|hit| self.current_menu_item(tree, hit));
         self.cancel_menu_hover(tree, surface, Some(contact), hit);
@@ -403,6 +416,9 @@ impl BaseRuntime {
         };
         let child = self.open_child_menu(tree, surface, parent);
         let next = self.submenu_hover_target(tree, surface, parent, target);
+        if next != child && child.is_some_and(|child| self.submenu_hover_is_held(child)) {
+            return;
+        }
         let protected = next.is_none()
             && child
                 .and_then(|child| self.controls[child].part(TRIGGER))
@@ -446,13 +462,7 @@ impl BaseRuntime {
         self.sync_menu_deadline(tree, parent);
     }
 
-    fn schedule_menu_hover_leaves(
-        &mut self,
-        tree: &mut UiTree,
-        surface: NodeId,
-        contact: PointerContact,
-        hit: Option<NodeId>,
-    ) {
+    fn sync_menu_branch_hovers(&mut self, tree: &UiTree, surface: NodeId) {
         let panels: SmallVec<[_; 4]> = tree
             .surface_layers(surface)
             .filter(|layer| {
@@ -466,38 +476,82 @@ impl BaseRuntime {
             })
             .collect();
         for (id, panel) in panels {
-            let keep_open = self.hit_in_hovered_branch(tree, id, surface, panel, hit);
-            let control = &mut self.controls[id];
-            let Behavior::Menus(menu) = &mut control.behavior else {
-                continue;
-            };
-            if !menu.opening.as_ref().is_some_and(|opening| opening.hovered) || menu.closing {
-                continue;
-            }
-            if keep_open {
-                if menu.hover_leave.take().is_none() {
-                    continue;
-                }
-            } else if menu.hover_leave.is_none() {
-                menu.hover_leave = Some(MenuLeave {
-                    surface,
-                    contact,
-                    presentation: menu.presentation,
-                    deadline: self.timed.now(tree).saturating_add(SUBMENU_DELAY),
-                });
-            } else {
-                continue;
-            }
-            self.sync_menu_deadline(tree, id);
+            self.sync_submenu_hover(tree, id, surface, panel);
         }
     }
 
-    fn hit_in_hovered_branch(
-        &self,
+    pub(super) fn sync_submenu_hover(
+        &mut self,
         tree: &UiTree,
         id: ControlId,
         surface: NodeId,
         panel: NodeId,
+    ) {
+        let control = &mut self.controls[id];
+        let trigger = control.part(TRIGGER);
+        let Behavior::Menus(menu) = &mut control.behavior else {
+            return;
+        };
+        if !menu.opening.as_ref().is_some_and(|opening| opening.hovered) || menu.closing {
+            return;
+        }
+        let focused = tree.window_has_focus(surface);
+        // A departing contact can still own the leave after Core drops its position.
+        let previous = menu
+            .branch_hovers
+            .iter()
+            .copied()
+            .filter(|entry| entry.surface.node == surface && entry.is_eligible_in(tree))
+            .last();
+        if !focused {
+            menu.branch_hovers.clear_surface(surface);
+        } else {
+            let in_branch = |(device, pointer)| {
+                Self::hit_in_hovered_branch(
+                    tree,
+                    surface,
+                    panel,
+                    trigger,
+                    tree.pointer_hit_in_for_device(surface, device, pointer),
+                )
+            };
+            menu.branch_hovers.retain_live(tree, |entry, _| {
+                entry.surface.node == surface && in_branch(entry.contact)
+            });
+            for contact in tree
+                .pointer_contacts_in(surface)
+                .filter(|&contact| in_branch(contact))
+            {
+                if !menu.branch_hovers.contains(contact) {
+                    menu.branch_hovers.insert(tree, surface, contact, ());
+                }
+            }
+        }
+        if menu.branch_hovers.is_hovered() || !focused {
+            if menu.hover_leave.take().is_some() {
+                self.sync_menu_deadline(tree, id);
+            }
+        } else if let Some(hover) = previous
+            && menu.hover_leave.is_none()
+        {
+            menu.hover_leave = Some(MenuLeave {
+                hover,
+                presentation: menu.presentation,
+                deadline: self.timed.now(tree).saturating_add(SUBMENU_DELAY),
+            });
+            self.sync_menu_deadline(tree, id);
+        }
+    }
+
+    fn submenu_hover_is_held(&self, id: ControlId) -> bool {
+        matches!(&self.controls[id].behavior, Behavior::Menus(menu) if menu.branch_hovers.is_hovered())
+    }
+
+    fn hit_in_hovered_branch(
+        tree: &UiTree,
+        surface: NodeId,
+        panel: NodeId,
+        trigger: Option<NodeId>,
         hit: Option<NodeId>,
     ) -> bool {
         hit.is_some_and(|hit| {
@@ -505,7 +559,7 @@ impl BaseRuntime {
                 std::iter::successors(Some(hit), |&node| tree.parent(node))
                     .any(|node| node == ancestor)
             };
-            if within(panel) || self.controls[id].part(TRIGGER).is_some_and(within) {
+            if within(panel) || trigger.is_some_and(within) {
                 return true;
             }
             let mut root = tree
@@ -570,6 +624,7 @@ impl BaseRuntime {
     }
 
     pub(in crate::runtime) fn reconcile_menu_pointer_focus(&mut self, tree: &mut UiTree) {
+        self.sync_open_submenus(tree);
         let Some(owner) = self.menu_pointer_focus else {
             return;
         };
@@ -591,6 +646,7 @@ impl BaseRuntime {
 
     pub(in crate::runtime) fn advance_menu_corridors(&mut self, tree: &mut UiTree) {
         while let Some((surface, contact, hit)) = tree.take_rested_submenu_pointer_hover() {
+            self.sync_menu_branch_hovers(tree, surface);
             self.update_menu_hover(tree, surface, contact, hit);
             let menus: SmallVec<[_; 2]> = tree
                 .surface_layers(surface)
@@ -623,6 +679,11 @@ impl BaseRuntime {
         _elapsed: Duration,
     ) {
         let now = self.timed.now(tree);
+        if let Some(panel) = self.open_menu_content(tree, id)
+            && let Some(surface) = tree.layer_surface(panel)
+        {
+            self.sync_submenu_hover(tree, id, surface, panel);
+        }
         let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
             return;
         };
@@ -673,57 +734,30 @@ impl BaseRuntime {
             );
         }
 
-        if let Some(hold) = hold {
+        if let Some(hold) = hold.filter(|hold| hold.owns_capture(tree)) {
             let (device, pointer) = hold.contact;
-            if tree.window_has_focus(hold.surface)
-                && tree.semantics_id(hold.target) == hold.identity
-                && tree.can_interact_in(hold.surface, hold.target, Interaction::Pointer)
-                && tree.pointer_capture_for_device(device, pointer) == hold.capture
-            {
-                if let Some(capture) = hold.capture {
-                    let _ =
-                        tree.release_pointer_capture_for_device(device, pointer, capture.target);
-                }
-                self.invoke_context_menu(
-                    tree,
-                    store,
-                    hold.surface,
-                    tree.pointer_device_seat(device),
-                    pointer.source(),
-                    hold.target,
-                    Some(hold.point),
-                );
-                return;
-            }
+            let _ = tree.release_pointer_capture_for_device(device, pointer, hold.capture.target);
+            self.invoke_context_menu(tree, store, hold.origin, Some(hold.point));
+            return;
         }
-        if let Some(leave) = leave {
-            let (device, pointer) = leave.contact;
-            if let Some(panel) = self.open_menu_content(tree, id)
-                && matches!(&self.controls[id].behavior, Behavior::Menus(menu)
-                    if menu.presentation == leave.presentation && !menu.closing)
-                && tree.window_has_focus(leave.surface)
-                && tree.pointer_hover_eligible_for_device(device, pointer)
-                && !self.hit_in_hovered_branch(
-                    tree,
-                    id,
-                    leave.surface,
-                    panel,
-                    tree.pointer_hit_in_for_device(leave.surface, device, pointer),
-                )
-            {
-                self.close_menu(
-                    tree,
-                    store,
-                    id,
-                    MenuClose {
-                        surface: leave.surface,
-                        seat: tree.pointer_device_seat(device),
-                        source: pointer.source(),
-                        reason: ChangeReason::Blur,
-                        ..MenuClose::default()
-                    },
-                );
-            }
+        if let Some(leave) = leave
+            && self.open_menu_content(tree, id).is_some()
+            && matches!(&self.controls[id].behavior, Behavior::Menus(menu)
+                if menu.presentation == leave.presentation && !menu.closing && menu.branch_hovers.is_empty())
+            && leave.hover.is_eligible_in(tree)
+        {
+            self.close_menu(
+                tree,
+                store,
+                id,
+                MenuClose {
+                    surface: leave.hover.surface.node,
+                    seat: leave.hover.seat.seat,
+                    source: leave.hover.contact.1.source(),
+                    reason: ChangeReason::Blur,
+                    ..MenuClose::default()
+                },
+            );
         }
         let Some(hover) = hover.filter(|&hover| self.valid_menu_hover(tree, hover)) else {
             return;
@@ -732,6 +766,15 @@ impl BaseRuntime {
         let target = hover.target;
         let next = self.submenu_hover_target(tree, surface, id, target);
         let child = self.open_child_menu(tree, surface, id);
+        if let Some(child) = child {
+            let panel = self
+                .open_menu_content(tree, child)
+                .expect("open child menu");
+            self.sync_submenu_hover(tree, child, surface, panel);
+            if self.submenu_hover_is_held(child) {
+                return;
+            }
+        }
         let seat = tree.pointer_device_seat(hover.contact.0);
         let source = hover.contact.1.source();
         if let Some(next) = next {
@@ -933,8 +976,7 @@ pub(super) struct MenuCorridorHover {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MenuLeave {
-    surface: NodeId,
-    contact: PointerContact,
+    hover: HoverEntry<()>,
     presentation: u64,
     deadline: Duration,
 }

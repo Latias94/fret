@@ -148,6 +148,31 @@ impl BaseRuntime {
         self.sync_menu(tree, id, true);
     }
 
+    pub(super) fn sync_open_submenus(&mut self, tree: &mut UiTree) {
+        let submenus: SmallVec<[_; 4]> = self
+            .anchored_overlays
+            .iter()
+            .filter_map(|&id| {
+                let panel = self.open_menu_content(tree, id)?;
+                let surface = tree.layer_surface(panel)?;
+                tree.surface_layers(surface)
+                    .find(|layer| layer.root == panel)?
+                    .parent_layer?;
+                Some((id, surface, panel))
+            })
+            .collect();
+        for (id, surface, panel) in submenus {
+            let control = &self.controls[id];
+            if matches!(&control.behavior, Behavior::Menus(menu)
+                if menu.direction != invoker_direction(tree, control, menu))
+            {
+                self.project(tree, id);
+            } else {
+                self.sync_submenu_hover(tree, id, surface, panel);
+            }
+        }
+    }
+
     fn sync_menu(&mut self, tree: &mut UiTree, id: ControlId, retire_children: bool) {
         if self.controls[id].spec.kind == ControlKind::MenuItemRadio {
             self.retire_stale_menu_radio_group(tree, id);
@@ -261,21 +286,19 @@ impl BaseRuntime {
             tree.surface_layers(surface)
                 .any(|layer| layer.root == parent && layer.occlude)
         });
-        let direction_source = opening
-            .map(|entry| entry.target)
-            .or(trigger)
-            .or(anchor)
-            .unwrap_or(root);
-        let rtl = rtl(tree, direction_source);
-        if should_open && let Some(content) = content {
-            let direction = if rtl {
-                LayoutDirection::Rtl
-            } else {
-                LayoutDirection::Ltr
-            };
-            if let Ok(mut node) = tree.node_mut(content) {
-                let _ = node.edit_style(|style| style.direction = direction);
-            }
+        let direction = invoker_direction(tree, control, menu);
+        let side = if parent.is_none() {
+            PlacementSide::Below
+        } else if direction == LayoutDirection::Rtl {
+            PlacementSide::Left
+        } else {
+            PlacementSide::Right
+        };
+        if should_open
+            && let Some(content) = content
+            && let Ok(mut node) = tree.node_mut(content)
+        {
+            let _ = node.edit_style(|style| style.direction = direction);
         }
         let held: SmallVec<[_; 1]> = self
             .menu_bar_presses
@@ -326,6 +349,7 @@ impl BaseRuntime {
             menu.typeahead.clear();
             menu.hover = None;
             menu.hover_leave = None;
+            menu.branch_hovers.clear();
             menu.corridor_hovers.clear();
             menu.context_hold = None;
             self.timed.remove(&id);
@@ -351,6 +375,7 @@ impl BaseRuntime {
                 menu.typeahead.clear();
                 menu.hover = None;
                 menu.hover_leave = None;
+                menu.branch_hovers.clear();
                 menu.corridor_hovers.clear();
                 if menu.context_hold.is_none() || was_open {
                     menu.context_hold = None;
@@ -400,15 +425,7 @@ impl BaseRuntime {
                         };
                         layer.placement =
                             (anchor.is_some() || point.is_some()).then(|| Placement {
-                                side: if parent.is_some() {
-                                    if rtl {
-                                        PlacementSide::Left
-                                    } else {
-                                        PlacementSide::Right
-                                    }
-                                } else {
-                                    PlacementSide::Below
-                                },
+                                side,
                                 ..Default::default()
                             });
                         layer.placement_target = point.map(PlacementTarget::Point);
@@ -438,6 +455,12 @@ impl BaseRuntime {
                             layer.placement = (anchor.is_some() || point.is_some())
                                 .then_some(layer.placement.unwrap_or_default());
                         }
+                        if parent.is_some()
+                            && menu.direction != direction
+                            && let Some(placement) = &mut layer.placement
+                        {
+                            placement.side = side;
+                        }
                         layer.occlude = occlude;
                         layer.safe_corridor = parent.is_some() || from_bar;
                         layer.dismiss_on_escape = occlude;
@@ -449,6 +472,13 @@ impl BaseRuntime {
             }
         }
         let presented = menu.open.presented;
+        menu.direction = direction;
+        if presented
+            && parent.is_some()
+            && let Some(content) = content
+        {
+            self.sync_submenu_hover(tree, id, surface, content);
+        }
         if presented
             && let Some(owner) = owner
             && let Behavior::Menus(parent) = &mut self.controls[owner].behavior
@@ -994,6 +1024,25 @@ impl BaseRuntime {
             && menu
                 .layer
                 .is_some_and(|layer| !tree.layers().contains(layer))
+    }
+}
+
+fn invoker_direction(tree: &UiTree, control: &ControlState, menu: &Menus) -> LayoutDirection {
+    let source = menu
+        .opening
+        .as_ref()
+        .map(|opening| opening.target)
+        .or_else(|| control.part(TRIGGER))
+        .or_else(|| {
+            menu.context_anchor
+                .flatten()
+                .filter(|&anchor| tree.kind(anchor).is_some())
+        })
+        .unwrap_or(control.root);
+    if rtl(tree, source) {
+        LayoutDirection::Rtl
+    } else {
+        LayoutDirection::Ltr
     }
 }
 
