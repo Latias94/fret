@@ -67,6 +67,9 @@ layer components {
     style (.studio-property-status) {
         wrap: false
     }
+    export style (.studio-property-status.mixed) {
+        font-style: "italic"
+    }
     style (.studio-property-reason) {
         white-space: "pre-wrap"
         overflow-wrap: "anywhere"
@@ -384,6 +387,7 @@ layer components {
     }
     export style (.studio-inspector-number-input:indeterminate) {
         color: $(text.secondary)
+        font-style: "italic"
     }
     export style (.studio-inspector-number-input:disabled) {
         color: $(text.disabled)
@@ -559,14 +563,14 @@ export template PropertyRow {
                 align-items: "center"
                 justify-content: "center"
                 if (can_keyframe || driven) {
-                    button &keyframe @part(keyframe) @visual-from(
+                    button &keyframe @part(keyframe) @class(row-action, !driven && !animated) @visual-from(
                         &property,
                         hover,
                         focus-visible-within,
                         selected
                     ) {
                         key: "keyframe"
-                        class: "studio-property-action row-action"
+                        class: "studio-property-action"
                         disabled: read_only || !can_keyframe
                         aria-label: f"{keyframe_action} {label}"
                         tooltip: match (keyframe_state) {
@@ -588,6 +592,17 @@ export template PropertyRow {
                             pointer-filter: "ignore-tree"
                         }
                     }
+                } else if (animated) {
+                    icon @fact(keyframe-state, keyframe_state) {
+                        class: "studio-keyframe-icon"
+                        path: match (keyframe_state) {
+                            Animated => "M12 4 20 12 12 20 4 12Z M12 6.5 6.5 12 12 17.5 17.5 12Z",
+                            _ => "M12 3 21 12 12 21 3 12Z",
+                        }
+                        width: 13px
+                        height: 13px
+                        pointer-filter: "ignore-tree"
+                    }
                 }
             }
         }
@@ -597,7 +612,7 @@ export template PropertyRow {
                 if (mixed) {
                     text &mixed @part(mixed) {
                         key: "mixed"
-                        class: "studio-property-status"
+                        class: "studio-property-status mixed"
                         value: "Mixed"
                         role: "status"
                         aria-label: f"{label}: Mixed values"
@@ -673,11 +688,29 @@ layer components {
     export style (.studio-property-choice:disabled) {
         color: $(text.disabled)
     }
+    export style (.studio-color-badge) {
+        flex-shrink: 0
+        padding-start: $(space.xs)
+        padding-end: $(space.xs)
+        bg: $(surface.section)
+        border-width: 1
+        border-color: $(border.subtle)
+        radius: $(radius.xs)
+        color: $(text.secondary)
+        font-family: $(font.mono)
+        font-size: $(font.size-sm)
+        font-variant-numeric: "tabular"
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+        pointer-filter: "ignore-tree"
+    }
 }
 export template ColorField {
     param label: String = "Color"
     param swatch: Color = $(accent.primary)
     param caption: String = "Edit color"
+    param hdr: Bool = false
+    param exposure: String? = null
     param label_ref: NodeRef? = null
     param reason_ref: NodeRef? = null
     event activate()
@@ -703,6 +736,18 @@ export template ColorField {
             class: "studio-property-choice"
             value: caption
             pointer-filter: "ignore-tree"
+        }
+        if (hdr) {
+            text &hdr_badge {
+                class: "studio-color-badge"
+                value: "HDR"
+            }
+        }
+        if (exposure != null && exposure != "") {
+            text &exposure_badge {
+                class: "studio-color-badge"
+                value: exposure
+            }
         }
     }
 }
