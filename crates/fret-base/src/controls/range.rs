@@ -488,12 +488,21 @@ impl Slider {
         Some((self.encode(values, previous), active))
     }
 
-    fn edge(&self, previous: &UiValue, node: NodeId, end: bool) -> Option<UiValue> {
+    fn edge(&self, previous: &UiValue, node: NodeId, end: bool) -> Option<(NodeId, UiValue)> {
         let index = self.thumbs.iter().position(|&thumb| thumb == node)?;
+        if !matches!(self.collision, Collision::None) {
+            let boundary = if end {
+                self.domain.max
+            } else {
+                self.domain.min
+            };
+            let (next, active) = self.adjust(previous, index, boundary)?;
+            return Some((self.thumbs[active], next));
+        }
         let mut values = self.values(previous);
         let domain = self.neighbor_domain(&values, index);
         values[index] = if end { domain.max } else { domain.min };
-        Some(self.encode(values, previous))
+        Some((node, self.encode(values, previous)))
     }
 }
 
@@ -1638,8 +1647,7 @@ impl Range {
         if let Model::Slider(slider) = &self.model
             && matches!(key, Home | End)
         {
-            let value = slider.edge(control.displayed_value(), target.node, *key == End)?;
-            return Some((target.node, value));
+            return slider.edge(control.displayed_value(), target.node, *key == End);
         }
         if let Model::Split(split) = &self.model
             && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)

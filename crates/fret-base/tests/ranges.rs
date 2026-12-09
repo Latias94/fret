@@ -706,6 +706,65 @@ fn slider_home_and_end_use_off_grid_sibling_limits_without_changing_the_sibling(
 }
 
 #[test]
+fn slider_home_and_end_respect_push_and_swap_collision_modes() {
+    let initial = values(&[20.0, 50.0, 80.0]);
+
+    // Collision::Push: End on peg-a pushes peers to [80, 90, 100]; Home on peg-c pushes to [0, 10, 20].
+    let mut push = Surface::new(
+        &SLIDER.replace("@COLLISION@", "push"),
+        &[("channels", initial.clone())],
+    );
+    push.focus("peg-a");
+    assert!(push.key(KeyCode::End, Modifiers::default()));
+    let push_end = values(&[80.0, 90.0, 100.0]);
+    assert_eq!(push.state("beam").draft_value(), Some(&push_end));
+    let key = push.state("beam").edit_key().unwrap();
+    assert!(push.runtime.acknowledge_write(
+        &mut push.tree,
+        &mut push.store,
+        key,
+        WriteOutcome::Accepted {
+            canonical: push_end,
+            revision: 2,
+        },
+    ));
+    assert_eq!(push.tree.focused(), Some(push.node("peg-a")));
+    push.focus("peg-c");
+    assert!(push.key(KeyCode::Home, Modifiers::default()));
+    assert_eq!(
+        push.state("beam").draft_value(),
+        Some(&values(&[0.0, 10.0, 20.0]))
+    );
+
+    // Collision::Swap: End on peg-a jumps past peers to [50, 80, 100] and transfers focus to peg-c on settlement.
+    let mut swap = Surface::new(
+        &SLIDER.replace("@COLLISION@", "swap"),
+        &[("channels", initial)],
+    );
+    swap.focus("peg-a");
+    assert!(swap.key(KeyCode::End, Modifiers::default()));
+    let swap_end = values(&[50.0, 80.0, 100.0]);
+    assert_eq!(swap.state("beam").draft_value(), Some(&swap_end));
+    assert_eq!(swap.tree.focused(), Some(swap.node("peg-a")));
+    let key = swap.state("beam").edit_key().unwrap();
+    assert!(swap.runtime.acknowledge_write(
+        &mut swap.tree,
+        &mut swap.store,
+        key,
+        WriteOutcome::Accepted {
+            canonical: swap_end,
+            revision: 3,
+        },
+    ));
+    assert_eq!(swap.tree.focused(), Some(swap.node("peg-c")));
+    assert!(swap.key(KeyCode::Home, Modifiers::default()));
+    assert_eq!(
+        swap.state("beam").draft_value(),
+        Some(&values(&[0.0, 50.0, 80.0]))
+    );
+}
+
+#[test]
 fn slider_page_step_with_huge_finite_step_still_reaches_the_endpoint() {
     let source = SLIDER
         .replace("@COLLISION@", "none")
