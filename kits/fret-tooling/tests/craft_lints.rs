@@ -372,15 +372,15 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
         .iter()
         .flat_map(|uri| check_assets(&mut provider, uri, &tags))
         .collect();
-    // W150 stays advisory while the official state rules are being corrected.
-    // Print each source location once when this test runs with output enabled.
     let conflicts: BTreeSet<_> = warnings(&diagnostics, STATE_CONFLICT)
         .into_iter()
         .map(Diagnostic::compact)
         .collect();
-    for conflict in conflicts {
-        println!("{conflict}");
-    }
+    assert!(
+        conflicts.is_empty(),
+        "official registries emitted unexpected W150 state-indicator overrides:\n{}",
+        conflicts.into_iter().collect::<Vec<_>>().join("\n"),
+    );
     let warnings: Vec<_> = diagnostics
         .iter()
         .filter(|item| {

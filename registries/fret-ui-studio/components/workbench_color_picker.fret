@@ -151,10 +151,10 @@ layer components {
         justify-content: "center"
         bg: $(surface.input)
     }
-    style (.studio-hdr-swatch:hover) {
+    style (.studio-hdr-swatch:hover:not(:disabled)) {
         border-color: $(border.strong)
     }
-    style (.studio-hdr-swatch:focus-visible) {
+    style (.studio-hdr-swatch:focus-visible:not(:disabled)) {
         border-color: $(border.focus)
         ring-width: 1
         ring-color: $(border.focus)
