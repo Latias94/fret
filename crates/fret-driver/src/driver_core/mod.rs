@@ -55,11 +55,17 @@ pub struct DriverClockSample {
 
 /// A presentation receipt containing only timing and numeric host counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BlackboxFrame {
+    /// Elapsed monotonic time since recording started.
     pub since_start: Duration,
+    /// Native window that presented the frame.
     pub window: HostWindowId,
+    /// Retained UI surface presented in the window.
     pub surface: SurfaceId,
+    /// Input events since the preceding recorded frame.
     pub input_events: u32,
+    /// Pointer samples since the preceding recorded frame, before coalescing.
     pub pointer_samples: u32,
 }
 

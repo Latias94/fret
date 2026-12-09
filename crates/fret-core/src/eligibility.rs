@@ -24,6 +24,7 @@ impl NodeEligibility {
         !self.presentation.contains(Flags::HIDDEN)
     }
 
+    /// Checks node-local eligibility for focus. Focus mode and surface scope are checked separately.
     pub fn is_focus_eligible(self) -> bool {
         !self.boxless && self.is_interaction_branch()
     }
@@ -45,6 +46,7 @@ impl NodeEligibility {
             )
     }
 
+    /// Checks whether the node's branch can participate in cursor hit testing.
     pub fn is_cursor_visible(self) -> bool {
         self.is_pointer_branch()
     }
@@ -54,6 +56,7 @@ impl NodeEligibility {
         self.is_pointer_branch()
     }
 
+    /// Checks whether these flags admit this node to accessibility projection.
     pub fn is_a11y_projected(self) -> bool {
         Self::projects_semantics(self.semantic_flags())
     }
@@ -119,6 +122,7 @@ impl UiTree {
             .all(|id| self.eligibility(id).is_painted())
     }
 
+    /// Evaluates node-local presentation, pointer policy, and interaction eligibility.
     pub fn eligibility(&self, id: NodeId) -> NodeEligibility {
         let mut presentation = self
             .authored_semantics(id)

@@ -4,12 +4,16 @@ use smol_str::{SmolStr, format_smolstr};
 /// A logical row or part identity. Numeric keys do not alias string keys.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum RowKey {
+    /// A text key, including digit strings.
     String(SmolStr),
+    /// A signed integer identity.
     Int(i64),
+    /// An unsigned integer identity, distinct from its signed counterpart.
     Uint(u64),
 }
 
 impl RowKey {
+    /// Reads a key from a text, signed integer, or unsigned integer value.
     pub fn from_value(value: &UiValue) -> Option<Self> {
         match value {
             UiValue::Str(value) => Some(Self::from(value.as_ref())),
@@ -19,6 +23,7 @@ impl RowKey {
         }
     }
 
+    /// Converts the key to an authored value while preserving its kind.
     pub fn to_value(&self) -> UiValue {
         match self {
             Self::String(value) => UiValue::from(value.as_str()),
@@ -27,6 +32,7 @@ impl RowKey {
         }
     }
 
+    /// Borrows a text key. Numeric keys return `None`.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(value) => Some(value.as_str()),

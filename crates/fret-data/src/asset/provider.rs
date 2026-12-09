@@ -14,6 +14,7 @@ pub struct MemoryAssetProvider {
 }
 
 impl MemoryAssetProvider {
+    /// Creates an empty in-memory provider with the given package roots.
     pub fn new(roots: PackageRoots) -> Self {
         Self {
             roots,
@@ -34,6 +35,7 @@ impl MemoryAssetProvider {
         Ok(self.revision)
     }
 
+    /// Removes the normalized URI and reports whether the provider held it.
     pub fn remove(&mut self, uri: &str) -> Result<bool, InvalidAssetUri> {
         Ok(self.assets.remove(&self.roots.resolve(uri)?).is_some())
     }
@@ -180,10 +182,12 @@ impl<A: AssetProvider, B: AssetProvider> CompositeAssetProvider<A, B> {
         })
     }
 
+    /// Returns mutable access to the provider consulted first.
     pub fn primary_mut(&mut self) -> &mut A {
         &mut self.primary
     }
 
+    /// Returns mutable access to the provider consulted after a primary miss.
     pub fn fallback_mut(&mut self) -> &mut B {
         &mut self.fallback
     }

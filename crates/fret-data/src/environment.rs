@@ -8,8 +8,11 @@ use fret_core::{
 use crate::{UiValue, expr::ExprType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The host's preferred palette for the presenting surface.
 pub enum ColorScheme {
+    /// Prefer the light palette.
     Light,
+    /// Prefer the dark palette.
     Dark,
 }
 
@@ -17,9 +20,13 @@ pub enum ColorScheme {
 /// Widths below `sm` fall in the smallest bucket.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Breakpoints {
+    /// Minimum logical width for `sm`, also used below this threshold.
     pub sm: f32,
+    /// Minimum logical width for `md`.
     pub md: f32,
+    /// Minimum logical width for `lg`.
     pub lg: f32,
+    /// Minimum logical width for `xl`.
     pub xl: f32,
 }
 
@@ -46,20 +53,29 @@ impl Breakpoints {
 /// Window or engine values published to the tokens for one presenting root.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceEnvironment {
+    /// Logical viewport geometry and safe area.
     pub viewport: ViewportMetrics,
+    /// Physical pixels per inch reported by the host.
     pub dpi: f32,
+    /// Physical pixels per logical unit for the presenting surface.
     pub scale: f32,
     /// Occlusion measured upward from the viewport's bottom edge in logical pixels.
     pub keyboard_inset_bottom: f32,
     /// Whether the host reports a coarse primary pointing device on this surface.
     pub pointer_coarse: bool,
+    /// Explicit light or dark palette preference, if supplied.
     pub color_scheme: Option<ColorScheme>,
+    /// Whether the host requests increased contrast.
     pub high_contrast: bool,
+    /// Whether the host requests reduced translucency.
     pub reduced_transparency: bool,
+    /// Explicit motion preference, if supplied.
     pub reduced_motion: Option<bool>,
     /// Accessible text size multiplier, independent of DPI and UI zoom.
     pub font_scale: f32,
+    /// Display peak luminance relative to SDR white.
     pub hdr_headroom: f32,
+    /// Logical width thresholds for responsive queries.
     pub breakpoints: Breakpoints,
 }
 
@@ -94,6 +110,7 @@ impl SurfaceEnvironment {
         NAMES.contains(&name)
     }
 
+    /// Creates an environment from viewport metrics and host scaling.
     pub fn new(viewport: ViewportMetrics, dpi: f32, scale: f32) -> Self {
         Self {
             viewport,
@@ -111,6 +128,7 @@ impl SurfaceEnvironment {
         }
     }
 
+    /// Derives the environment from a presenting surface's mapping.
     pub fn for_mapping(mapping: SurfaceMapping) -> Self {
         Self::new(mapping.into(), mapping.dpi(), mapping.scale())
     }

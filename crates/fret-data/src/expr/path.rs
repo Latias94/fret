@@ -7,11 +7,14 @@ pub use fret_core::value::VectorChannel;
 /// A whole path or a component of its vector value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PathAccess<P> {
+    /// Path identifying the whole source value.
     pub base: P,
+    /// Selected component, if the access narrows a vector or color.
     pub channel: Option<VectorChannel>,
 }
 
 impl<P> PathAccess<P> {
+    /// Creates an access to the entire value.
     pub const fn whole(base: P) -> Self {
         Self {
             base,
@@ -19,6 +22,7 @@ impl<P> PathAccess<P> {
         }
     }
 
+    /// Converts the path identifier while preserving its channel projection.
     pub fn map_base<Q>(self, map: impl FnOnce(P) -> Q) -> PathAccess<Q> {
         PathAccess {
             base: map(self.base),
@@ -105,8 +109,11 @@ pub fn resolve_path_access<'a>(
 /// A path or its vector component could not be resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathAccessError {
+    /// The path is empty or contains an invalid segment.
     InvalidPath,
+    /// The requested channel belongs to a scalar value.
     NotVector,
+    /// The vector or color has no such channel.
     ChannelOutOfRange,
 }
 

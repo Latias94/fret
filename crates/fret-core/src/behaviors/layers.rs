@@ -26,15 +26,49 @@ use crate::{
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum LayerKind { Persistent, Popover, HoverCard, Menu, Modal, Tooltip, }
+    /// Presentation category that selects a layer's paint order and interaction policy.
+    pub enum LayerKind {
+        /// Independently presented content without transient outside-press dismissal.
+        Persistent,
+        /// Transient popup that can be anchored to another node.
+        Popover,
+        /// Popover associated with hover on its anchor or content.
+        HoverCard,
+        /// Menu that normally shields input and traps focus. Can opt out with `Layer::occlude`.
+        Menu,
+        /// Dialog that confines interaction and can paint a scrim over its backdrop.
+        Modal,
+        /// Tooltip painted above other layer categories.
+        Tooltip,
+    }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
-    pub enum OutsidePressPolicy { #[default] Intentional, Sloppy }
+    /// When a pointer press outside an eligible layer requests dismissal.
+    pub enum OutsidePressPolicy {
+        /// Wait for a qualifying outside release for mouse or pen. Touch dismisses on down.
+        #[default]
+        Intentional,
+        /// Request dismissal on the initial outside press.
+        Sloppy,
+    }
     #[derive(Clone, Copy, PartialEq)]
+    /// Configuration for opening or updating a retained layer on a surface.
     #[non_exhaustive]
     pub struct Layer {
-        pub root: NodeId, pub kind: LayerKind, pub anchor: Option<NodeId>,
-        pub parent_layer: Option<NodeId>, pub placement: Option<Placement>,
-        pub placement_target: Option<PlacementTarget>, pub placement_size: PlacementSize,
+        /// Root of the retained content to present.
+        pub root: NodeId,
+        /// Presentation category used for paint, focus, and dismissal.
+        pub kind: LayerKind,
+        /// Invoking or anchoring node, if any.
+        pub anchor: Option<NodeId>,
+        /// Owning layer for nested presentation and dismissal.
+        pub parent_layer: Option<NodeId>,
+        /// Optional automatic placement rule for the layer's border box.
+        pub placement: Option<Placement>,
+        /// Explicit placement reference, which can differ from the invoking node.
+        pub placement_target: Option<PlacementTarget>,
+        /// Constraints applied when measuring independently placed content.
+        pub placement_size: PlacementSize,
+        /// Suppresses presentation when its anchor or placement reference detaches.
         pub hide_when_detached: bool,
         /// A menu with occlusion disabled is presented without input shielding or focus trapping.
         pub occlude: bool,
@@ -42,16 +76,29 @@ records! {
         pub safe_corridor: bool,
         /// Allows a dropdown menu trigger to toggle its layer through the menu shield.
         pub toggle_opener: bool,
-        pub scrim_color: Color, pub backdrop_blur: f32,
+        /// Color painted over the modal backdrop.
+        pub scrim_color: Color,
+        /// Blur radius for content behind the modal, in logical pixels.
+        pub backdrop_blur: f32,
         /// Multiplier for the animated modal scrim presence.
         pub scrim_opacity: f32,
-        pub dismiss_on_escape: bool, pub dismiss_on_backdrop: bool, pub dismiss_on_blur: bool,
-        pub outside_press: OutsidePressPolicy, pub dismiss_on_wheel: bool,
+        /// Allows Escape to dismiss this layer when its category accepts it.
+        pub dismiss_on_escape: bool,
+        /// Allows a press outside the layer to dismiss it, subject to its outside-press policy.
+        pub dismiss_on_backdrop: bool,
+        /// Allows eligible non-modal layers to dismiss when the presenting window loses focus.
+        pub dismiss_on_blur: bool,
+        /// Determines which phase of an outside pointer press requests dismissal.
+        pub outside_press: OutsidePressPolicy,
+        /// Allows an outside wheel event to dismiss an eligible overlay.
+        pub dismiss_on_wheel: bool,
+        /// Allows focus leaving a menu, popover, or hover card to dismiss it.
         pub dismiss_on_focus_outside: bool,
         /// Waits for a dismissal receipt before closing a non-modal overlay.
         pub managed_dismissal: bool,
         /// Optional owner of the authored `open` binding for direct dismissal receipts.
         pub dismiss_open_target: Option<NodeId>,
+        /// Lets an outside dismissal also reach eligible content below the layer when routing permits it.
         pub click_through_dismiss: bool,
         /// Optional first focus target within a popover, menu, or modal.
         pub initial_focus: Option<NodeId>,
@@ -59,17 +106,44 @@ records! {
         pub initial_focus_or_root: bool,
         /// For menus, restore focus to the live invoking anchor before the pre-open target.
         pub prefer_anchor_focus_on_close: bool,
-        pub block_shortcuts: bool, pub hide_on_close: bool,
+        /// Blocks shortcut lookup outside the layer while its scope is active.
+        pub block_shortcuts: bool,
+        /// Sets the retained root's display to `None` when the layer closes.
+        pub hide_on_close: bool,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum DismissReason { Backdrop, PointerDownOutside, Escape, Blur, FocusOutside, Wheel }
+    /// Trigger reported with a managed layer dismissal request.
+    pub enum DismissReason {
+        /// A pointer interaction on the modal backdrop qualified for dismissal.
+        Backdrop,
+        /// An outside pointer press qualified under a non-modal layer's press policy.
+        PointerDownOutside,
+        /// The Escape shortcut requested dismissal.
+        Escape,
+        /// The host reported loss of window focus.
+        Blur,
+        /// Seat focus moved from the layer to an outside target or was cleared.
+        FocusOutside,
+        /// Wheel input outside the layer requested dismissal.
+        Wheel,
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     /// A host decision requested by a layer. Each request can be resolved once.
     pub struct DismissAttempt {
-        pub root: NodeId, pub surface: NodeId, pub seat: SeatId, pub reason: DismissReason,
-        pub source: ChangeSource, serial: u64,
+        /// Root of the layer whose current opening requested dismissal.
+        pub root: NodeId,
+        /// Surface presenting the layer.
+        pub surface: NodeId,
+        /// Seat that originated the request.
+        pub seat: SeatId,
+        /// Event that qualified for dismissal.
+        pub reason: DismissReason,
+        /// Provenance of the input that requested dismissal.
+        pub source: ChangeSource,
+        serial: u64,
     }
     #[derive(Default)]
+    /// Retained registry and paint order of layers across a tree's surfaces.
     pub struct LayerStack {
         // Persistent layers follow overlays in paint order.
         open: Vec<OpenLayer>,
@@ -138,6 +212,7 @@ struct LayerRecovery {
 type LayerRecoveries = SmallVec<[LayerRecovery; 1]>;
 
 impl Layer {
+    /// Creates a layer with kind-specific input occlusion and opt-in dismissal and placement.
     pub fn new(root: NodeId, kind: LayerKind) -> Self {
         Self {
             root,
@@ -171,6 +246,7 @@ impl Layer {
         }
     }
 
+    /// Edits the configuration before it is opened or submitted as an update.
     pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
         edit(&mut self);
         self
@@ -267,18 +343,26 @@ impl LayerStack {
         pub(crate) fn is_menu_anchor(&self, menu: NodeId, id: NodeId) -> bool = self.menu_group(menu).is_some_and(|group| {
             self.open.iter().any(|entry| entry.layer.kind == LayerKind::Menu && entry.menu_group == group && entry.layer.anchor == Some(id))
         });
+        /// Iterates open layers across all surfaces in paint order.
         pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = Layer> + '_ = self.open.iter().map(|entry| entry.layer);
+        /// Iterates open layers for the specified surface in paint order.
         pub fn paint_order_in(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ =
             self.open.iter().filter(move |entry| entry.surface == surface).map(|entry| entry.layer);
+        /// Reports whether this root is registered with a presenting surface.
         pub fn contains(&self, root: NodeId) -> bool = self.surface(root).is_some();
+        /// Counts the currently open direct child layers of this layer.
         pub fn open_child_layers(&self, root: NodeId) -> usize = self.links.get(&root).map_or(0, |link| link.open_child_layers);
+        /// Reports whether descendant-layer interaction keeps this layer active.
         pub fn active_descendant_lock(&self, root: NodeId) -> bool = self.links.get(&root).is_some_and(|link| link.active_descendant_lock != 0);
         pub(crate) fn surface(&self, root: NodeId) -> Option<NodeId> = self.roots.get(&root).copied().flatten();
         pub(crate) fn roots_on(&self, surface: NodeId) -> &[NodeId] = self.by_surface.get(&surface).map_or(&[], |roots| roots.as_slice());
+        /// Reports whether the node is registered as a layer boundary, including parked layers.
         pub fn is_layer_root(&self, root: NodeId) -> bool = self.roots.contains_key(&root);
         pub(crate) fn is_closed(&self, root: NodeId) -> bool = self.roots.get(&root) == Some(&None);
         pub(crate) fn separates_layout(&self, root: NodeId) -> bool =
             self.is_closed(root) || self.placement(root).is_some();
+        /// Returns the last painted transient overlay on a surface among popovers, hover cards,
+        /// menus, and modals.
         pub fn top_overlay(&self, surface: NodeId) -> Option<Layer> = self.overlay(surface, |_| true);
         fn overlay(&self, surface: NodeId, matches: impl Fn(Layer) -> bool) -> Option<Layer> =
             self.paint_order_in(surface).rfind(|l| l.kind.paint_rank() == 0 && matches(*l));
@@ -324,6 +408,7 @@ impl UiTree {
         Ok(())
     }
 
+    /// Returns the surface's configured overlay boundary, defaulting to surface scope.
     pub fn overlay_host_scope(&self, surface: NodeId) -> OverlayHostScope {
         if self.layers.world_overlay_hosts.contains(&surface) {
             OverlayHostScope::WorldSpace3D
@@ -437,6 +522,7 @@ impl UiTree {
     }
 
     accessors! {
+        /// Returns the tree's retained layer registry for inspection.
         pub fn layers(&self) -> &LayerStack = &self.layers;
         /// Returns the surface that presents an open layer root.
         pub fn layer_surface(&self, root: NodeId) -> Option<NodeId> = self.layers.surface(root);
@@ -1042,6 +1128,8 @@ impl UiTree {
             self.layers_changed(root);
         }
     }
+    /// Closes the layer and its descendant layers immediately, recovering affected focus.
+    /// Returns `false` if the layer is already closed.
     #[must_use]
     pub fn close_layer(&mut self, root: NodeId) -> bool {
         self.close_layer_with(root, LayerClose::Blur)

@@ -40,6 +40,7 @@ pub struct VirtualFieldSource {
 }
 
 impl VirtualFieldSource {
+    /// Creates a source descriptor for a writable field in a virtual row.
     pub fn new(
         store: &DataStore,
         field: impl Into<SmolStr>,
@@ -69,14 +70,17 @@ impl VirtualFieldSource {
         Ok(source)
     }
 
+    /// Returns the relative field path supplied by the adapter.
     pub fn field(&self) -> &str {
         &self.field
     }
 
+    /// Returns the source provider generation.
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
+    /// Returns the writable path and optional channel projection.
     pub fn target(&self) -> PathAccess<PathId> {
         self.target
     }
@@ -236,18 +240,22 @@ impl GuardedVirtualDrop {
 }
 
 impl VirtualWriteScope {
+    /// Returns the stable key of the virtual item.
     pub fn key(&self) -> &VirtualItemKey {
         &self.key
     }
 
+    /// Returns the adapter's declared field source.
     pub fn source(&self) -> &VirtualFieldSource {
         &self.source
     }
 
+    /// Returns the lease identifying the current live occupant.
     pub fn lease(&self) -> VirtualRowLease {
         self.lease
     }
 
+    /// Returns the path through which the row projects the field.
     pub fn path(&self) -> PathId {
         self.path
     }
@@ -309,6 +317,7 @@ pub struct SlotId {
 /// The logical identity of a pooled row at the time an operation was captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotToken {
+    /// Slot that owns the current row occupant.
     pub slot: SlotId,
     /// The owning tree's occupant epoch for this slot.
     pub generation: OccupantEpoch,
@@ -317,6 +326,7 @@ pub struct SlotToken {
 }
 
 impl SlotToken {
+    /// Returns the generation-sensitive identity of the row's root node.
     pub fn occupant(self) -> OccupantId {
         OccupantId {
             tree: self.tree,
@@ -334,30 +344,44 @@ pub struct GuardedRowAction {
 }
 
 #[derive(Debug, Error)]
+/// A virtual row pool could not admit an operation.
+#[non_exhaustive]
 pub enum VirtualRowPoolError {
     #[error("row pool belongs to a different tree, store, or container")]
+    /// The tree or store differs from the one that owns this pool.
     ForeignOwner,
     #[error("a resident row mount was removed or detached")]
+    /// The pool or its attachment point has been removed.
     Detached,
     #[error("row window exceeds the pool's capacity of {0}")]
+    /// The requested window exceeds the pool capacity.
     Capacity(usize),
     #[error("row window contains a duplicate key")]
+    /// The requested window repeats a row key.
     DuplicateKey,
     #[error("row window requires {0} values per row")]
+    /// The number of supplied values differs from the row schema.
     ValueCount(usize),
     #[error("`{0}` must name a writable local row field")]
+    /// The adapter named a field outside the row schema.
     UnknownField(SmolStr),
     #[error("invalid value for row field `{0}`")]
+    /// An adapter value violates the declared field kind.
     InvalidValue(SmolStr),
     #[error("a pooled row template must have a fixed structure")]
+    /// The template can change its retained topology at runtime.
     DynamicTemplate,
     #[error("the module change cannot preserve the resident row templates")]
+    /// The replacement template does not fit the retained row structure.
     IncompatibleTemplate,
     #[error("a row pool reload must be prepared during publication staging")]
+    /// The requested operation is invalid at the current publication stage.
     PublicationStage,
     #[error(transparent)]
+    /// The compiled row blueprint failed validation or mounting.
     Blueprint(#[from] BlueprintError),
     #[error(transparent)]
+    /// The retained tree could not apply the row change.
     Tree(#[from] TreeError),
 }
 
@@ -457,6 +481,7 @@ pub struct RowPoolTemplate {
 }
 
 impl RowPoolTemplate {
+    /// Creates a row pool restricted to the supplied slot capacity and schema.
     pub fn new(
         template: impl Into<SmolStr>,
         capacity: usize,
@@ -606,6 +631,7 @@ impl PreparedRowPoolReload {
 }
 
 impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
+    /// Creates a persistent row pool under a retained parent.
     pub fn new(
         module: Arc<CompiledModule>,
         template: impl Into<SmolStr>,
@@ -736,6 +762,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             .map(|slot| (slot.current_key.as_ref(), &slot.mount))
     }
 
+    /// Returns the live blueprint mount currently serving the key.
     pub fn row_mount(&self, key: &K) -> Option<&MountedBlueprint> {
         Some(&self.slots[*self.live.get(key)?].mount)
     }
@@ -765,10 +792,12 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             .is_none_or(|&path| store.can_set_value(path, value))
     }
 
+    /// Returns a token for the active slot currently serving the key.
     pub fn slot_token(&self, key: &K) -> Option<SlotToken> {
         Some(self.token(*self.live.get(key)?))
     }
 
+    /// Reports whether the token still identifies a live slot assignment.
     pub fn accepts_slot_token(&self, token: SlotToken) -> bool {
         token.slot.pool == self.id
             && self.slots.get(token.slot.index).is_some_and(|slot| {
@@ -1778,6 +1807,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         Ok(())
     }
 
+    /// Removes retained rows and releases the paths owned by this pool.
     pub fn unmount(
         &mut self,
         tree: &mut UiTree,

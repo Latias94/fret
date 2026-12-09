@@ -15,6 +15,7 @@ pub use driver_core::{
 pub struct SurfaceId(pub u64);
 
 impl SurfaceId {
+    /// Reserved ID of the session's root surface.
     pub const ROOT: Self = Self(1);
 }
 
@@ -23,5 +24,6 @@ impl SurfaceId {
 pub struct HostWindowId(pub u64);
 
 impl HostWindowId {
+    /// Reserved ID of the session's primary native window.
     pub const PRIMARY: Self = Self(1);
 }

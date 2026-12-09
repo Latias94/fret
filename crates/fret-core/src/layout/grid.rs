@@ -16,40 +16,56 @@ const AUTHORED_TRACK_LIMIT: usize = 1024;
 /// Smallest size of a grid track.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GridMin {
+    /// Resolves a fixed, relative, or automatic minimum.
     Length(Length),
+    /// Uses the content's smallest intrinsic contribution.
     MinContent,
+    /// Uses the content's largest intrinsic contribution.
     MaxContent,
 }
 
 /// Largest size of a grid track.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GridMax {
+    /// Resolves a fixed, relative, or automatic maximum.
     Length(Length),
+    /// Takes a weighted fraction of remaining track space.
     Fraction(f32),
+    /// Caps the track at its min-content contribution.
     MinContent,
+    /// Caps the track at its max-content contribution.
     MaxContent,
+    /// Fits max-content up to a limit, with an automatic minimum.
     FitContent(Length),
 }
 
 /// A single column or row's sizing rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackSize {
+    /// Minimum sizing function for the track.
     pub min: GridMin,
+    /// Maximum sizing function for the track.
     pub max: GridMax,
 }
 
 /// One size or a repeated sequence in a grid template.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GridTrack {
+    /// A single track with its own minimum and maximum.
     Single(TrackSize),
+    /// Repeats a group of track sizes and grid line names.
     Repeat {
+        /// Explicit count or automatic repetition rule.
         count: RepetitionCount,
+        /// Track sizes in one repetition, in template order.
         tracks: Vec<TrackSize>,
+        /// Names for all boundaries of the repeated group, including its first and last lines.
         line_names: Vec<Vec<String>>,
     },
 }
 
 impl GridTrack {
+    /// Creates a track using the same length for its minimum and maximum.
     pub const fn length(length: Length) -> Self {
         Self::Single(TrackSize {
             min: GridMin::Length(length),
@@ -57,6 +73,7 @@ impl GridTrack {
         })
     }
 
+    /// Creates a track with an automatic minimum and a fractional maximum.
     pub const fn fr(weight: f32) -> Self {
         Self::Single(TrackSize {
             min: GridMin::Length(Length::Auto),

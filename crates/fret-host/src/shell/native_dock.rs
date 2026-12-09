@@ -1,6 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 
-use dockspace::{DockEffect, MonitorWorkArea, PhysicalPoint, PhysicalRect, ScaleFactor, SurfaceId};
+use dockspace::{
+    DockEffect, MonitorWorkArea, PhysicalPoint, PhysicalRect, ScaleFactor, SurfaceId,
+    ViewportCoordinateSpace, ViewportPlacement,
+};
 use winit::{
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size},
     window::{Window, WindowAttributes},
@@ -287,6 +290,55 @@ pub fn move_preview(window: &dyn Window, bounds: PhysicalRect) {
     }
 }
 
+fn scale_rect(rect: PhysicalRect, factor: f64) -> Option<PhysicalRect> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return None;
+    }
+    PhysicalRect::new(
+        rect.x() * factor,
+        rect.y() * factor,
+        rect.width() * factor,
+        rect.height() * factor,
+    )
+    .ok()
+}
+
+pub fn platform_coordinate_space() -> ViewportCoordinateSpace {
+    if cfg!(target_os = "macos") {
+        ViewportCoordinateSpace::Logical
+    } else {
+        ViewportCoordinateSpace::Physical
+    }
+}
+
+/// Converts a saved `ViewportPlacement` into the current platform's desktop coordinates
+/// (logical points on AppKit, physical pixels on Win32/X11).
+pub fn placement_desktop_bounds(
+    placement: ViewportPlacement,
+    target_scale: f64,
+) -> Option<PhysicalRect> {
+    match (placement.coordinate_space, platform_coordinate_space()) {
+        (saved, current) if saved == current => Some(placement.bounds),
+        (ViewportCoordinateSpace::Physical, ViewportCoordinateSpace::Logical) => {
+            scale_rect(placement.bounds, 1.0 / placement.scale_factor)
+        }
+        (ViewportCoordinateSpace::Logical, ViewportCoordinateSpace::Physical) => {
+            scale_rect(placement.bounds, target_scale)
+        }
+        _ => Some(placement.bounds),
+    }
+}
+
+/// Converts a saved `ViewportPlacement` into logical pixels for unpositioned platforms (e.g. Wayland).
+pub fn placement_logical_bounds(placement: ViewportPlacement) -> Option<PhysicalRect> {
+    match placement.coordinate_space {
+        ViewportCoordinateSpace::Logical => Some(placement.bounds),
+        ViewportCoordinateSpace::Physical => {
+            scale_rect(placement.bounds, 1.0 / placement.scale_factor)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +362,30 @@ mod tests {
         assert!(binding.admit(painted));
         assert!(!binding.admit(painted));
         assert!(native.route_is_live(host));
+    }
+
+    #[test]
+    fn placement_bounds_convert_between_physical_and_logical_spaces() {
+        let phys = PhysicalRect::new(300.0, 150.0, 900.0, 600.0).unwrap();
+        let saved_phys = ViewportPlacement::physical(phys)
+            .with_scale_factor(1.5)
+            .unwrap();
+        assert_eq!(
+            placement_logical_bounds(saved_phys),
+            Some(PhysicalRect::new(200.0, 100.0, 600.0, 400.0).unwrap())
+        );
+
+        let logical = PhysicalRect::new(200.0, 100.0, 600.0, 400.0).unwrap();
+        let saved_logical = ViewportPlacement::logical(logical, 2.0).unwrap();
+        assert_eq!(placement_logical_bounds(saved_logical), Some(logical));
+        let expected_desktop = if cfg!(target_os = "macos") {
+            logical
+        } else {
+            PhysicalRect::new(400.0, 200.0, 1200.0, 800.0).unwrap()
+        };
+        assert_eq!(
+            placement_desktop_bounds(saved_logical, 2.0),
+            Some(expected_desktop)
+        );
     }
 }

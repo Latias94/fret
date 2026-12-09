@@ -19,6 +19,7 @@ pub struct AlphaMaskHitFilter<'a> {
 }
 
 impl<'a> AlphaMaskHitFilter<'a> {
+    /// Applies the alpha mask only when testing the specified node.
     pub fn new(node: NodeId, mask: &'a AlphaHitMask) -> Self {
         Self { node, mask }
     }
@@ -44,6 +45,7 @@ impl UiTree {
     accessors! {
         /// Hit-tests the tree in reverse paint order, resolving overlapping expanded targets by distance.
         pub fn hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.hit_test_with(root, point, None);
+        /// Hit-tests a surface-local logical point with an optional refinement of candidate nodes.
         pub fn hit_test_with(&self, root: NodeId, point: [f32; 2], filter: Option<&HitFilter<'_>>) -> Option<NodeId> =
             self.layer_hit::<false>(root, point, filter).0;
         /// Picks the frontmost visible node, including visual-only nodes.

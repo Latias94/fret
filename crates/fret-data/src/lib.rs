@@ -1,5 +1,9 @@
 //! Reactive data, declarative blueprints, and reflection for Fret.
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+#[allow(missing_docs, reason = "owned by the action wire API track")]
 mod action_wire;
 pub mod asset;
 #[cfg(feature = "atlas")]
@@ -17,10 +21,13 @@ mod macros;
 mod motion;
 pub mod patch;
 pub mod reflect;
+/// Admission policies and resource quotas for mounted UI.
+#[allow(missing_docs, reason = "owned by the mount profile API track")]
 pub mod sandbox;
 pub mod schema;
 pub mod store;
 pub mod value;
+pub mod wire;
 pub use action_wire::{ActionWireEnvelope, ActionWireError, ActionWirePayload};
 pub use asset::{ResourceStatus, SymbolKind, TextureResolution, VisibleBinding};
 pub use blueprint::{
@@ -59,3 +66,21 @@ pub use value::{
     MountId, PathId, PathInterner, PathKey, PathOrigin, PathPrivacy, UiValue, UiValueCodec,
     ValueKey, ValueKeyError, ValueKind,
 };
+
+#[doc(hidden)]
+mod public_boundary_contracts {
+    //! Mounting and patching enter through the public admission APIs.
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_data::patch::mount_internal;
+    //! ```
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_data::patch::MountChanges;
+    //! ```
+    //!
+    //! ```compile_fail,E0624
+    //! let mut store = fret_data::DataStore::new();
+    //! let _ = store.replace_computed_internal(std::iter::empty());
+    //! ```
+}

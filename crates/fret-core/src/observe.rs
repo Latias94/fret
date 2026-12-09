@@ -19,36 +19,98 @@ use crate::{
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum InvalidationCause { Mutation, Topology, Property, Interaction, Transform, Semantics, }
+    /// Cause of a change recorded for a node by the frame observer.
+    pub enum InvalidationCause {
+        /// An explicit node mutation or manual invalidation.
+        Mutation,
+        /// A node was added, removed, reordered, or reparented.
+        Topology,
+        /// An authored property changed.
+        Property,
+        /// Input or controller state changed.
+        Interaction,
+        /// A visual transform changed.
+        Transform,
+        /// The node's semantic state changed.
+        Semantics,
+    }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     #[non_exhaustive]
+    /// Counters and fingerprints from a frame observed by the caller.
     pub struct CoreFrameStats {
-        pub live_nodes: usize, pub spawned: usize, pub removed: usize, pub invalidations: usize,
-        pub layout_passes: usize, pub affine_refreshes: usize, pub input_events: usize,
+        /// Retained node count when the frame was reported.
+        pub live_nodes: usize,
+        /// Nodes inserted since the last reported frame.
+        pub spawned: usize,
+        /// Nodes removed since the last reported frame.
+        pub removed: usize,
+        /// Invalidation events counted for this frame.
+        pub invalidations: usize,
+        /// Layout passes executed for this frame.
+        pub layout_passes: usize,
+        /// Refreshes of retained affine geometry.
+        pub affine_refreshes: usize,
+        /// Input dispatches observed since the last report.
+        pub input_events: usize,
+        /// Node visits during hit testing.
         pub hit_visits: usize,
+        /// Node visits to prune or reject strict tap candidates.
         pub strict_tap_prune_visits: usize,
-        pub draw_commands: usize, pub glyphs: usize,
-        pub semantics_fingerprint: u64, pub draw_list_fingerprint: u64,
+        /// Commands present in the reported draw list.
+        pub draw_commands: usize,
+        /// Glyph instances present in the reported draw list.
+        pub glyphs: usize,
+        /// Hash of the public semantic snapshot when requested, otherwise zero.
+        pub semantics_fingerprint: u64,
+        /// Hash of the reported draw stream, or zero if paint is kept private.
+        pub draw_list_fingerprint: u64,
     }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
-    pub enum SnapshotMode { #[default] Public, Inspector, }
+    /// Exposure policy for a semantic snapshot.
+    pub enum SnapshotMode {
+        /// Excludes debug overlays and agent-hidden nodes.
+        #[default]
+        Public,
+        /// Includes exposed inspector-only nodes while retaining value redaction.
+        Inspector,
+    }
     #[derive(Clone, PartialEq)]
+    /// Node and its effective semantics copied into a snapshot.
     pub struct SnapshotNode {
-        pub id: NodeId, pub parent: Option<NodeId>, pub key: Option<SmolStr>,
-        pub bounds: Rect, pub state: PseudoState, pub semantics: SemanticsNode,
+        /// Retained node ID in the source tree.
+        pub id: NodeId,
+        /// Parent in snapshot traversal, if present.
+        pub parent: Option<NodeId>,
+        /// Optional retained lookup key.
+        pub key: Option<SmolStr>,
+        /// Resolved visual bounds in logical pixels.
+        pub bounds: Rect,
+        /// Effective state used by runtime selectors.
+        pub state: PseudoState,
+        /// Projected semantics subject to the snapshot's exposure and privacy rules.
+        pub semantics: SemanticsNode,
     }
     #[derive(Clone, Default, PartialEq)]
-    pub struct UiSnapshot { pub nodes: Vec<SnapshotNode>, pub focused: Option<NodeId> }
+    /// Detached semantic and visual observation of the retained tree.
+    pub struct UiSnapshot {
+        /// Exposed nodes in the tree's snapshot traversal order.
+        pub nodes: Vec<SnapshotNode>,
+        /// Primary focus when the focused node is included in the snapshot.
+        pub focused: Option<NodeId>,
+    }
 }
 
 impl CoreFrameStats {
+    /// Edits counters in a value before handing it to an observer or comparing frames.
     pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
         edit(&mut self);
         self
     }
 }
 
+/// Observer of retained invalidation, occupant retirement and completed frames.
 pub trait UiObserver: Send + Sync {
+    /// Receives the completed frame's counts and fingerprints at the reporting boundary.
     fn on_frame(&self, stats: CoreFrameStats);
 
     /// Receives an invalidation at a settled stage or frame boundary.
@@ -106,6 +168,7 @@ impl Drop for ObserverDeferral<'_> {
 }
 
 impl UiSnapshot {
+    /// Hashes the exposed nodes in traversal order and includes the projected focus.
     pub fn fingerprint(&self) -> u64 {
         let mut hash = FxHasher::default();
         self.focused.hash(&mut hash);
@@ -137,10 +200,12 @@ impl UiTree {
                 observer, private_paint, ..Observation::default()
             });
         };
+        /// Borrows the observer currently installed on this tree.
         pub fn observer(&self) -> Option<&Arc<dyn UiObserver>> =
             self.observation.as_ref().and_then(|observation| observation.observer.as_ref());
     }
 
+    /// Copies resolved visual and semantic state using the requested exposure policy.
     pub fn snapshot(&self, mode: SnapshotMode) -> UiSnapshot {
         use SemanticsFlags as F;
         let roots = self

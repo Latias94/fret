@@ -753,7 +753,7 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
     project_calendar(&mut ui, popup, date.calendar(), &labels);
     assert!(center(&ui, trigger)[0] < center(&ui, input)[0]);
     assert!(
-        center(&ui, part(&time_mount, "hour"))[0] > center(&ui, part(&time_mount, "minute"))[0]
+        center(&ui, part(&time_mount, "hour"))[0] < center(&ui, part(&time_mount, "minute"))[0]
     );
     let live = LiveAccess::new(&mut ui);
     assert_eq!(

@@ -2,7 +2,8 @@ use std::time::Instant;
 
 use dockspace::{
     DesktopDragInput, DockEffect, LogicalPoint, LogicalRect, PhysicalRect, ScaleFactor,
-    SurfaceId as DockSurfaceId, SurfaceKind, ViewportSnapshot,
+    SurfaceId as DockSurfaceId, SurfaceKind, ViewportCoordinateSpace, ViewportPlacement,
+    ViewportSnapshot, ViewportWindowState,
 };
 use fret_core::InputResponse;
 use fret_dockspace::native::{fit_to_monitors, native_pane, standalone_item};
@@ -15,7 +16,8 @@ use super::super::docking::{
     DOCK_SURFACE,
     native_dock::{
         DockWindowBinding, apply_bounds, client_bounds, desktop_cursor, monitors, move_preview,
-        outer_bounds, restore_bounds,
+        outer_bounds, placement_desktop_bounds, placement_logical_bounds,
+        platform_coordinate_space, restore_bounds,
     },
 };
 use super::super::window::{WindowOptions, live_window, native_drop_target, window_attributes};
@@ -29,9 +31,13 @@ impl<A: HostApp> Driver<A> {
             return;
         };
         for surface in dock.dock.to_layout().surfaces.into_iter().skip(1) {
-            if let Err(error) =
-                self.open_dock_window(event_loop, surface.id, surface.viewport_hint, None, false)
-            {
+            if let Err(error) = self.open_dock_window(
+                event_loop,
+                surface.id,
+                surface.viewport_placement,
+                None,
+                false,
+            ) {
                 self.recover_dock_window(event_loop, surface.id, error);
             }
         }
@@ -74,7 +80,7 @@ impl<A: HostApp> Driver<A> {
         &mut self,
         event_loop: &dyn ActiveEventLoop,
         dock_surface: DockSurfaceId,
-        bounds: Option<PhysicalRect>,
+        placement: Option<ViewportPlacement>,
         title: Option<&str>,
         activate: bool,
     ) -> Result<(), HostError> {
@@ -105,9 +111,12 @@ impl<A: HostApp> Driver<A> {
             .get(&HostWindowId::PRIMARY)
             .ok_or(HostError::WindowUnavailable(HostWindowId::PRIMARY))?;
         let work_areas = monitors(primary.window.as_ref());
-        let positioned = bounds.and_then(|bounds| {
+        let target_scale = primary.window.scale_factor();
+        let positioned = placement.and_then(|placement| {
+            let bounds = placement_desktop_bounds(placement, target_scale)?;
             fit_to_monitors(bounds, work_areas.iter().map(|monitor| monitor.work_area))
         });
+        let fallback_bounds = placement.and_then(placement_logical_bounds);
         let mut config = host.config.clone();
         config.title = title
             .or_else(|| self.app.pane_title(surface))
@@ -115,7 +124,7 @@ impl<A: HostApp> Driver<A> {
             .into();
         config.position = None;
         let mut attributes = window_attributes(&config).with_active(false);
-        if let Some(bounds) = positioned.or(bounds) {
+        if let Some(bounds) = positioned.or(fallback_bounds) {
             attributes = apply_bounds(attributes, bounds, positioned.is_some());
         }
         let id = HostWindowId(host.next_window);
@@ -127,6 +136,9 @@ impl<A: HostApp> Driver<A> {
             .ok_or(HostError::WindowUnavailable(id))?;
         if let Some(bounds) = positioned {
             restore_bounds(window.window.as_ref(), bounds);
+        }
+        if placement.is_some_and(|placement| placement.state == ViewportWindowState::Maximized) {
+            window.window.set_maximized(true);
         }
         window.pending = Some(surface);
         let mut binding = DockWindowBinding::staging(
@@ -317,12 +329,16 @@ impl<A: HostApp> Driver<A> {
             match effect {
                 DockEffect::OpenSurface {
                     surface,
-                    bounds,
+                    placement,
                     title,
                 } => {
-                    if let Err(error) =
-                        self.open_dock_window(event_loop, surface, bounds, title.as_deref(), true)
-                    {
+                    if let Err(error) = self.open_dock_window(
+                        event_loop,
+                        surface,
+                        placement,
+                        title.as_deref(),
+                        true,
+                    ) {
                         self.recover_dock_window(event_loop, surface, error);
                     }
                 }
@@ -405,6 +421,53 @@ impl<A: HostApp> Driver<A> {
                                 winit::dpi::LogicalSize::new(bounds.width(), bounds.height())
                                     .into(),
                             );
+                        }
+                    }
+                }
+                DockEffect::UpdateSurfacePlacement { surface, placement } => {
+                    let id = self
+                        .session
+                        .dock
+                        .as_ref()
+                        .expect("installed dock workspace")
+                        .native
+                        .window(surface);
+                    if let Some(id) = id {
+                        let work_areas = self
+                            .session
+                            .windows
+                            .get(&HostWindowId::PRIMARY)
+                            .map(|primary| monitors(primary.window.as_ref()))
+                            .unwrap_or_default();
+                        if let Some(window) = live_window(&mut self.session.windows, id) {
+                            let target_scale = window.window.scale_factor();
+                            let maximized = placement.state == ViewportWindowState::Maximized;
+                            if !maximized && window.window.is_maximized() {
+                                window.window.set_maximized(false);
+                            }
+                            if window.window.outer_position().is_ok() {
+                                if let Some(bounds) =
+                                    placement_desktop_bounds(placement, target_scale).and_then(
+                                        |bounds| {
+                                            fit_to_monitors(
+                                                bounds,
+                                                work_areas.iter().map(|monitor| monitor.work_area),
+                                            )
+                                            .or(Some(bounds))
+                                        },
+                                    )
+                                {
+                                    restore_bounds(window.window.as_ref(), bounds);
+                                }
+                            } else if let Some(bounds) = placement_logical_bounds(placement) {
+                                let _ = window.window.request_surface_size(
+                                    winit::dpi::LogicalSize::new(bounds.width(), bounds.height())
+                                        .into(),
+                                );
+                            }
+                            if maximized {
+                                window.window.set_maximized(true);
+                            }
                         }
                     }
                 }
@@ -510,22 +573,41 @@ impl HostSession {
             return;
         };
         let window = window.window.as_ref();
-        if window.is_minimized() == Some(true)
-            || window.is_maximized()
-            || window.fullscreen().is_some()
-        {
+        if window.is_minimized() == Some(true) || window.fullscreen().is_some() {
             return;
         }
-        let bounds = outer_bounds(window).or_else(|| {
-            let size = window
-                .surface_size()
-                .to_logical::<f64>(window.scale_factor());
-            PhysicalRect::new(0.0, 0.0, size.width, size.height).ok()
-        });
-        if let Some(bounds) =
-            bounds.filter(|bounds| bounds.width() >= 1.0 && bounds.height() >= 1.0)
+        if window.is_maximized() {
+            if let Some(mut existing) = dock.dock.surface_viewport_placement(binding.surface) {
+                existing.state = ViewportWindowState::Maximized;
+                let _ = dock
+                    .dock
+                    .record_viewport_placement(binding.surface, existing);
+            }
+            return;
+        }
+        let scale_factor = window.scale_factor();
+        let (bounds, coordinate_space) = match outer_bounds(window) {
+            Some(bounds) => (bounds, platform_coordinate_space()),
+            None => {
+                let size = window.surface_size().to_logical::<f64>(scale_factor);
+                let Ok(bounds) = PhysicalRect::new(0.0, 0.0, size.width, size.height) else {
+                    return;
+                };
+                (bounds, ViewportCoordinateSpace::Logical)
+            }
+        };
+        if bounds.width() >= 1.0
+            && bounds.height() >= 1.0
+            && let Ok(placement) = ViewportPlacement::new(
+                bounds,
+                coordinate_space,
+                scale_factor,
+                ViewportWindowState::Normal,
+            )
         {
-            let _ = dock.dock.record_viewport_bounds(binding.surface, bounds);
+            let _ = dock
+                .dock
+                .record_viewport_placement(binding.surface, placement);
         }
     }
 
@@ -549,6 +631,7 @@ impl HostSession {
             hovered_surface: hovered.map(|_| DOCK_SURFACE),
             hovered_local_pos: hovered,
             over_foreign_window: hit.is_none() && client.contains(cursor),
+            over_own_chrome: hit.is_some() && hovered.is_none(),
             monitors: monitors(window.window.as_ref()),
             viewports: vec![ViewportSnapshot {
                 surface: DOCK_SURFACE,

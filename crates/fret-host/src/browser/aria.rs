@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 use std::{cell::Cell, rc::Rc};
 
 use fret_core::{
@@ -12,29 +14,42 @@ use super::BrowserCoordinates;
 /// The stable key for a shadow element. A recycled slot takes the new item's key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AriaId {
+    /// Identity derived from a retained node's semantic ID.
     Node {
+        /// Tree namespace for the semantic ID.
         tree: TreeId,
+        /// Stable semantic ID of the node within its tree.
         semantics_id: u64,
     },
+    /// Identity for an item rendered in a recyclable slot.
     VirtualItem {
+        /// Live occupant of the list or grid containing the item.
         container: OccupantId,
+        /// Data key of the item in that container.
         key: VirtualItemKey,
     },
+    /// The existing input proxy for the focused text editor.
     ImeProxy,
 }
 
+/// A semantic node positioned in browser CSS pixels.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct AriaNode {
+    /// Stable identity for shadow element reconciliation.
     pub id: AriaId,
+    /// Shadow parent, or `None` for a root-level element.
     pub parent: Option<AriaId>,
+    /// Live UI occupant that handles browser accessibility events.
     pub target: OccupantId,
+    /// Role, state, and label projected from the retained UI.
     pub semantics: SemanticsNode,
+    /// Bounds relative to the browser viewport in CSS pixels.
     pub rect_css: Rect,
 }
 
 impl AriaNode {
-    pub const POINTER_EVENTS: &str = "none";
-
+    /// CSS translation placing the shadow element at the projected top-left position.
     pub fn css_transform(&self) -> String {
         format!(
             "translate3d({}px, {}px, 0)",
@@ -45,12 +60,17 @@ impl AriaNode {
 
 /// Reconcile nodes by ID inside the shadow root. Apply `ime_proxy` to the existing textarea.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct AriaProjection {
+    /// Visible semantic nodes in tree order.
     pub nodes: Vec<AriaNode>,
+    /// Semantic attributes for the focused text editor's input proxy.
     pub ime_proxy: Option<AriaNode>,
+    /// Shadow element that should receive accessibility focus.
     pub focus: Option<AriaId>,
 }
 
+/// Projects retained semantics for one browser surface and manages DOM focus reconciliation.
 #[derive(Debug, Default)]
 pub struct AriaProjector {
     active: bool,
@@ -63,11 +83,12 @@ impl AriaProjector {
         self.active = true;
     }
 
+    /// Whether the surface has enabled its assistive projection.
     pub fn is_active(&self) -> bool {
         self.active
     }
 
-    pub fn is_reconciling_focus(&self) -> bool {
+    fn is_reconciling_focus(&self) -> bool {
         self.is_reconciling_focus.get()
     }
 

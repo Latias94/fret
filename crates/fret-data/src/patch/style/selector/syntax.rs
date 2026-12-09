@@ -9,11 +9,10 @@ use crate::blueprint::{BlueprintError, SourceSpan};
 use crate::lowering::types::{Members, Type};
 use crate::patch::CompiledModule;
 use crate::schema::{PropType, property_kind};
-use crate::value::UiValue;
 #[cfg(feature = "source")]
 use {
     super::{class_bit, pseudo},
-    crate::patch::canonical_property,
+    crate::{patch::canonical_property, value::UiValue},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,9 +184,11 @@ impl Selector {
             for (name, expected) in attrs {
                 if let Some((id, ty)) = program.type_tables.fact(span.file_id, &name) {
                     let valid = match &expected {
+                        #[cfg(feature = "source")]
                         Some(AttributeValue::Value(value)) => {
                             program.type_tables.check_fact_selector(ty, value, false)
                         }
+                        #[cfg(feature = "source")]
                         Some(AttributeValue::Label(label)) => program
                             .type_tables
                             .check_fact_selector(ty, &UiValue::from(label.as_str()), true),
@@ -216,7 +217,7 @@ impl Selector {
                 } else {
                     let kind = property_kind(tag, &name, &program.custom_tags);
                     if let (Some(PropType::Enum(values)), Some(value)) = (kind, expected.as_ref())
-                        && !attribute_label(value).is_some_and(|label| values.contains(&label))
+                        && !value.label().is_some_and(|label| values.contains(&label))
                     {
                         return Err(selector_domain_error(
                             program, span, tag, &name, value, values, false,
@@ -280,13 +281,6 @@ impl Selector {
     }
 }
 
-fn attribute_label(value: &AttributeValue) -> Option<&str> {
-    match value {
-        AttributeValue::Label(label) => Some(label),
-        AttributeValue::Value(value) => value.as_str(),
-    }
-}
-
 fn selector_domain_error(
     #[cfg_attr(not(feature = "source"), allow(unused_variables))] program: &CompiledModule,
     span: SourceSpan,
@@ -298,7 +292,7 @@ fn selector_domain_error(
 ) -> BlueprintError {
     #[cfg(feature = "source")]
     let span = selector_value_span(program, span, tag, name, value).unwrap_or(span);
-    let Some(label) = attribute_label(value).filter(|_| !variants.is_empty()) else {
+    let Some(label) = value.label().filter(|_| !variants.is_empty()) else {
         return BlueprintError::new(
             span,
             format!("selector value does not match the domain of `{name}`"),
@@ -659,6 +653,7 @@ fn number(text: &str) -> Option<UiValue> {
     value.is_finite().then_some(UiValue::F64(value))
 }
 
+#[cfg(feature = "source")]
 pub(super) fn scalar_eq(left: &UiValue, right: &UiValue) -> bool {
     match (left, right) {
         (UiValue::I64(signed), UiValue::U64(unsigned))
@@ -667,6 +662,7 @@ pub(super) fn scalar_eq(left: &UiValue, right: &UiValue) -> bool {
     }
 }
 
+#[cfg(feature = "source")]
 pub(super) fn runtime_value<'a>(name: &str, value: &'a UiValue) -> Option<&'a str> {
     let visual_bit = matches!(
         name,

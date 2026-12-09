@@ -1,5 +1,8 @@
 //! Projects retained Fret semantics into AccessKit updates and routes semantic actions.
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 pub use accesskit;
 pub use scheduler::{A11yFrame, A11yScrollFrame, A11yValueUpdate};
 pub use virtual_viewport::{VirtualItem, VirtualReveal, VirtualViewport};
@@ -375,10 +378,13 @@ impl ProjectionWork {
     }
 }
 
+/// The result of routing an AccessKit action against the current projection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum ActionResult {
+    /// The request had no eligible target or supported action.
     Ignored,
+    /// The bridge applied the request directly to the retained tree.
     Handled,
     /// A native replacement was applied. Notify a controller that owns the edited node.
     TextEdited(NodeId),

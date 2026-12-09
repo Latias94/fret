@@ -703,12 +703,7 @@ impl<A: HostApp> Driver<A> {
                 .with_validation(&gpu.device, &mut validation),
         )?;
         ui.request_publication_after(revision);
-        gpu.textures.sync(
-            &host.rendering.uploads,
-            &gpu.device,
-            &gpu.queue,
-            &mut gpu.renderer,
-        )?;
+        gpu.sync_uploads(&host.rendering.uploads)?;
         #[cfg(feature = "vello")]
         let mut registry = gpu.renderer.texture_transaction();
         #[cfg(feature = "vello")]
@@ -1052,12 +1047,7 @@ impl<A: HostApp> Driver<A> {
             if gpu.errors.is_lost() {
                 return Ok(None);
             }
-            gpu.textures.sync(
-                &host.rendering.uploads,
-                &gpu.device,
-                &gpu.queue,
-                &mut gpu.renderer,
-            )?;
+            gpu.sync_uploads(&host.rendering.uploads)?;
             #[cfg(feature = "vello")]
             let mut registry = gpu.renderer.texture_transaction();
             #[cfg(feature = "vello")]

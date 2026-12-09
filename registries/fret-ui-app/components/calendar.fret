@@ -259,7 +259,7 @@ export template Calendar {
     calendar &calendar @class(embedded, embedded) ...root {
         class: "app-calendar"
         if (has_slot("presets")) {
-            row &calendar_presets @part(presets) {
+            row &calendar_presets export @part(presets) {
                 class: "app-calendar-presets"
                 slot presets
             }
@@ -268,7 +268,7 @@ export template Calendar {
             export @part(grid = grid, styles: [paint])
         }
         if (has_slot("footer")) {
-            row &calendar_footer @part(footer) {
+            row &calendar_footer export @part(footer) {
                 class: "app-calendar-footer"
                 slot footer
             }

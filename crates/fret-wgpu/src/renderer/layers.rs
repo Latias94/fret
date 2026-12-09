@@ -642,6 +642,7 @@ impl LayerPrepass<'_> {
         self.state
     }
 
+    /// Confirms submission of the prepass so its cached attachment can be reused.
     pub fn submitted(mut self, _submission: &wgpu::SubmissionIndex) {
         if let Some(extent) = self.candidate
             && let Some(layers) = &mut self.state.layers

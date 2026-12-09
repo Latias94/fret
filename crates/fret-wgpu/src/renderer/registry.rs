@@ -139,6 +139,7 @@ impl WgpuUiRenderer {
         self.textures.remove(&id).is_some()
     }
 
+    /// Returns the number of texture IDs in this renderer's registry.
     pub fn external_texture_count(&self) -> usize {
         self.textures.len()
     }
@@ -228,6 +229,7 @@ impl WgpuUiRenderer {
         true
     }
 
+    /// Removes all target pipelines for a material ID. Returns whether the ID was registered.
     #[must_use]
     pub fn unregister_material(&mut self, id: MaterialId) -> bool {
         let count = self.materials.len();

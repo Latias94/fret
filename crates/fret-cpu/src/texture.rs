@@ -7,24 +7,34 @@ use crate::pixel::{Pixel, lerp, linear_to_srgb, premultiply, quantize, srgb_to_l
 
 static SRGB_DECODING: OnceLock<[f32; 256]> = OnceLock::new();
 
+/// How texels contribute to a sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CpuTextureFilter {
+    /// Selects the nearest texel.
     Nearest,
+    /// Interpolates the four surrounding texels in linear light.
     #[default]
     Linear,
 }
 
+/// How one texture axis is sampled beyond the unit interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CpuTextureAddress {
+    /// Extends the edge texel beyond each boundary.
     #[default]
     ClampToEdge,
+    /// Wraps coordinates to repeat the texture.
     Repeat,
+    /// Alternates forward and reflected copies of the texture.
     MirrorRepeat,
 }
 
+/// Software texture sampling options. Defaults to linear filtering and clamped edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CpuSampler {
+    /// Texel filter used for each sample.
     pub filter: CpuTextureFilter,
+    /// Addressing modes for the U and V axes, respectively.
     pub address: [CpuTextureAddress; 2],
 }
 
@@ -69,12 +79,14 @@ impl CpuTexture {
         })
     }
 
+    /// Selects the sampler used when drawing this texture.
     #[must_use]
     pub fn with_sampler(mut self, sampler: CpuSampler) -> Self {
         self.sampler = sampler;
         self
     }
 
+    /// Returns the width and height in texels.
     pub fn size(&self) -> [u32; 2] {
         self.size
     }

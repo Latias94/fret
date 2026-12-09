@@ -18,6 +18,12 @@ use crate::ValueKind;
 pub use crate::patch::TagSpec;
 use crate::sandbox::SandboxTags;
 
+/// Returns the canonical `.fret` type spelling for a runtime value kind.
+/// Specialized types such as `Angle` and nominal enums keep their own spelling.
+pub const fn author_type_name(kind: ValueKind) -> &'static str {
+    kind.author_type_name()
+}
+
 /// Core state outputs available to a node's `@visual-from` projection.
 pub const VISUAL_PROJECTION_STATES: [(&str, PseudoState); 8] = [
     ("hover", PseudoState::HOVERED),
@@ -31,15 +37,25 @@ pub const VISUAL_PROJECTION_STATES: [(&str, PseudoState); 8] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The runtime value domain expected by an authored property.
 pub enum PropType {
+    /// Accepts any admitted runtime value.
     Any,
+    /// Accepts a boolean.
     Bool,
+    /// Accepts literal or bound text.
     Text,
+    /// Accepts a color, including a supported authored color literal.
     Color,
+    /// Accepts a logical layout length.
     Length,
+    /// Accepts a numeric scalar or a supported scalar literal.
     Scalar,
+    /// Accepts an asset reference.
     Asset,
+    /// Accepts one of a closed set of string spellings.
     Enum(&'static [&'static str]),
+    /// Accepts the specified runtime value kind.
     Value(ValueKind),
 }
 
@@ -62,42 +78,63 @@ impl PropType {
 /// An authored property and the kind of value consumed by its implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PropSpec {
+    /// Canonical property spelling.
     pub name: &'static str,
+    /// Value domain consumed by the property.
     pub kind: PropType,
+    /// Whether the author must supply a value.
     pub required: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Stable name of a part in a control contract.
 pub struct PartId(pub &'static str);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Value domain of a control's read or write port.
 pub enum PortKind {
+    /// A scalar control value.
     Scalar,
+    /// A boolean control value.
     Bool,
+    /// A UTF-8 text value.
     String,
+    /// A numeric value.
     Number,
+    /// A dynamically typed value.
     Value,
+    /// A named action route.
     Action,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
+/// Stage in which a port participates in the control protocol.
 pub enum PortPhase {
     #[serde(rename = "payload")]
+    /// The payload write phase.
     Value,
+    /// The presence or visibility phase.
     Presence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Declared input, default, and request route of a control port.
 pub struct ControlPortSpec {
+    /// Stage of the write protocol that owns the port.
     pub phase: PortPhase,
+    /// Property supplying the port's live input.
     pub name: &'static str,
+    /// Accepted runtime value domain.
     pub kind: PortKind,
+    /// Optional property supplying the initial uncontrolled value.
     pub default_prop: Option<&'static str>,
+    /// Optional action raised when the host must settle a request.
     pub request_action: Option<&'static str>,
 }
 
 impl ControlPortSpec {
+    /// Creates the conventional value port with default and change request names.
     pub const fn value(kind: PortKind) -> Self {
         Self {
             name: "value",
@@ -108,6 +145,9 @@ impl ControlPortSpec {
         }
     }
 
+    /// Returns property entries for the live and default values.
+    /// # Panics
+    /// Panics when the port has no default property.
     pub const fn value_properties(self) -> [PropSpec; 2] {
         let Some(default) = self.default_prop else {
             panic!("missing default property")
@@ -123,10 +163,15 @@ impl ControlPortSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Visual state and semantic role projected onto a controller endpoint.
 pub struct ProjectionSpec {
+    /// Target part, or the control root when omitted.
     pub part: Option<PartId>,
+    /// Accessibility role of the projection target.
     pub role: SemanticsRole,
+    /// Pseudo-state bits owned by the projection.
     pub pseudo_states: PseudoState,
+    /// State attributes owned by the projection.
     pub state_attrs: &'static [&'static str],
 }
 
@@ -146,6 +191,7 @@ pub struct ControlMetadata {
 }
 
 impl ControlMetadata {
+    /// Empty metadata for a control without special attachments or projections.
     pub const EMPTY: Self = Self {
         focus_owner: None,
         active_descendant_target: None,
@@ -160,6 +206,7 @@ pub(crate) fn is_identity_property(name: &str) -> bool {
 }
 
 impl PropSpec {
+    /// Creates an optional property with the supplied value domain.
     pub const fn new(name: &'static str, kind: PropType) -> Self {
         Self {
             name,
@@ -173,7 +220,9 @@ impl PropSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PropertyCoercion {
+    /// Converts an authored duration to runtime milliseconds.
     DurationToMs,
+    /// Converts an authored pixel length to a numeric runtime value.
     LengthPxToF64,
 }
 
@@ -207,13 +256,18 @@ impl PropertyCoercion {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Schema entry for a conversion at an authored property boundary.
 pub struct PropertyCoercionSpec {
+    /// Property spelling used in source.
     pub property: &'static str,
+    /// Property spelling consumed by the runtime implementation.
     pub runtime: &'static str,
+    /// Conversion from the authored domain to the runtime domain.
     pub conversion: PropertyCoercion,
 }
 
 impl PropertyCoercionSpec {
+    /// Creates a conversion from the authored property to its runtime property.
     pub const fn new(
         property: &'static str,
         runtime: &'static str,
@@ -231,13 +285,18 @@ impl PropertyCoercionSpec {
 /// A RowKey port uses `PortKind::Value` for its runtime representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortDomainSpec {
+    /// Port whose accepted domain this entry refines.
     pub port: &'static str,
+    /// Whether the port accepts stable collection keys.
     pub row_key: bool,
+    /// Property that switches the port to an integer domain.
     pub integer_prop: Option<&'static str>,
+    /// Property that permits null values on the port.
     pub nullable_prop: Option<&'static str>,
 }
 
 impl PortDomainSpec {
+    /// Creates a domain refinement for a port with no optional overrides.
     pub const fn new(port: &'static str) -> Self {
         Self {
             port,
@@ -247,16 +306,19 @@ impl PortDomainSpec {
         }
     }
 
+    /// Allows stable row-key values on this port.
     pub const fn with_row_key(mut self) -> Self {
         self.row_key = true;
         self
     }
 
+    /// Uses the named property to choose the integer domain.
     pub const fn with_integer_prop(mut self, property: &'static str) -> Self {
         self.integer_prop = Some(property);
         self
     }
 
+    /// Uses the named property to choose whether the port accepts null.
     pub const fn with_nullable_prop(mut self, property: &'static str) -> Self {
         self.nullable_prop = Some(property);
         self
@@ -267,11 +329,14 @@ impl PortDomainSpec {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum VirtualSourcePolicy {
     #[default]
+    /// The source must come from a registered virtual adapter.
     Adapter,
     /// An explicitly supplied slot (including an empty one) wins over a non-null
     /// list in the lexical scope. The adapter is used only when both are absent.
     SlotThenRows {
+        /// Slot that holds the inline row values.
         slot: &'static str,
+        /// Property defining the rows of the inline source.
         rows: &'static str,
     },
 }
@@ -297,17 +362,22 @@ impl FocusScopePolicy {
 /// A static reset proof published by a controller registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResetSpec {
+    /// Identifier of the reset contract in the descriptor.
     pub id: &'static str,
+    /// Transient capabilities revoked when an occupant retires.
     pub revoke: &'static [&'static str],
+    /// State restored when a new occupant enters.
     pub restore: &'static [&'static str],
 }
 
 /// The allowed parent of a part within its owning controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PartPlacement {
+    /// The part may appear anywhere under the control root.
     Descendant,
     /// Any descendant of the named part within the same controller.
     DescendantOf(&'static str),
+    /// The part must be an immediate child of the control root.
     DirectChild,
     /// The controller itself or a direct child carrying the supplied part name.
     DirectChildOrChildOf(&'static str),
@@ -316,26 +386,38 @@ pub enum PartPlacement {
 /// A named part's cardinality and placement within its owning controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartSpec {
+    /// Stable authored part name.
     pub name: &'static str,
+    /// Minimum number of live parts.
     pub min_count: usize,
+    /// Maximum number of live parts, if bounded.
     pub max_count: Option<usize>,
+    /// Property enabling the minimum cardinality requirement.
     pub required_when: Option<&'static str>,
+    /// Required containment relative to the owning control.
     pub placement: PartPlacement,
+    /// Whether the part can carry live bindings.
     pub live_bindings: bool,
+    /// Other part whose occurrence must share the same logical key.
     pub paired_key: Option<&'static str>,
+    /// Interaction attachment role of this part.
     pub role: PartRole,
+    /// Secondary routes this part may claim.
     pub routes: &'static [&'static str],
 }
 
 impl PartSpec {
+    /// Creates an optional descendant part.
     pub const fn optional(name: &'static str) -> Self {
         Self::at_least(name, 0)
     }
 
+    /// Creates a required descendant part.
     pub const fn required(name: &'static str) -> Self {
         Self::at_least(name, 1)
     }
 
+    /// Creates a descendant part with the supplied minimum occurrence count.
     pub const fn at_least(name: &'static str, min_count: usize) -> Self {
         Self {
             name,
@@ -358,11 +440,13 @@ impl PartSpec {
         }
     }
 
+    /// Restricts where the part may be authored.
     pub const fn with_placement(mut self, placement: PartPlacement) -> Self {
         self.placement = placement;
         self
     }
 
+    /// Sets the greatest allowed number of matching parts.
     pub const fn with_max_count(mut self, max_count: usize) -> Self {
         self.max_count = Some(max_count);
         self
@@ -374,16 +458,19 @@ impl PartSpec {
         self
     }
 
+    /// Requires a matching logical key on the named counterpart part.
     pub const fn with_paired_key(mut self, counterpart: &'static str) -> Self {
         self.paired_key = Some(counterpart);
         self
     }
 
+    /// Sets the controller attachment role of the part.
     pub const fn with_role(mut self, role: PartRole) -> Self {
         self.role = role;
         self
     }
 
+    /// Defines the secondary routes the part may own.
     pub const fn with_routes(mut self, routes: &'static [&'static str]) -> Self {
         self.routes = routes;
         self
@@ -393,18 +480,40 @@ impl PartSpec {
 /// A rejected control anatomy, reported before the candidate reaches the retained tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlAttachError {
+    /// Tag of the controller that could not attach.
     pub tag: &'static str,
+    /// Name of the part involved in the failure.
     pub part: &'static str,
+    /// Source location associated with the invalid attachment.
     pub span: crate::SourceSpan,
+    /// Structured explanation of the failed attachment.
     pub kind: ControlAttachErrorKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A tagged controller attachment requirement was not met.
 pub enum ControlAttachErrorKind {
-    Missing { minimum: usize, actual: usize },
-    Duplicate { maximum: usize, actual: usize },
+    /// Too few live parts satisfy the contract.
+    Missing {
+        /// Minimum required count.
+        minimum: usize,
+        /// Number of matching parts.
+        actual: usize,
+    },
+    /// Too many live parts satisfy the contract.
+    Duplicate {
+        /// Maximum permitted count.
+        maximum: usize,
+        /// Number of matching parts.
+        actual: usize,
+    },
+    /// The part is outside its required containment boundary.
     Misplaced(PartPlacement),
-    ProjectionConflict { controller: &'static str },
+    /// Two controllers claim the same projection or primary authority.
+    ProjectionConflict {
+        /// Tag of the other controller claiming the target.
+        controller: &'static str,
+    },
 }
 
 impl std::fmt::Display for ControlAttachError {
@@ -615,7 +724,7 @@ pub const BUILTIN_TAGS: &[TagSpec] = &[
     TagSpec::new("host_slot", &[])
         .with_sandbox_tag(SandboxTags::NONE)
         .with_properties(&[PropSpec {
-            name: "id",
+            name: "key",
             kind: Text,
             required: true,
         }]),
@@ -704,6 +813,9 @@ pub(crate) fn context_slot_key(name: &str) -> Option<&str> {
 /// An empty tag looks up properties shared by possible matches of a class or part selector.
 pub fn property_kind(tag: &str, name: &str, registered: &[TagSpec]) -> Option<PropType> {
     let name = canonical_property(tag, name);
+    if tag == "host_slot" && name == "id" {
+        return None;
+    }
     if material::UniformField::from_key(name).is_some() {
         return Some(Any);
     }
@@ -749,13 +861,18 @@ fn patterned_kind(name: &str) -> Option<PropType> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The resolved domain and optional edge expansion of one property.
 pub struct PropSchema<'a> {
+    /// Canonical name used after resolving aliases.
     pub name: &'a str,
+    /// Domain admitted by this property.
     pub kind: PropType,
+    /// Physical edge and logical alternatives for an edge shorthand.
     pub edge: Option<(&'a str, &'static [&'static str; 6])>,
 }
 
 impl<'a> PropSchema<'a> {
+    /// Looks up the canonical domain and edge expansion for a property on a tag.
     pub fn lookup(tag: &str, name: &'a str) -> Self {
         let name = canonical_property(tag, name);
         let edge = edges(name);

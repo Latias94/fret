@@ -339,6 +339,7 @@ impl NativeWindow {
                 self.set_lock(LockOwner::None);
             }
             PlatformEffect::RequestRedraw => self.request_redraw(),
+            _ => {}
         }
     }
 

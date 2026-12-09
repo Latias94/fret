@@ -11,6 +11,7 @@ pub enum TextModifierUnit {
     /// Extended grapheme clusters. A ligature samples its leading cluster.
     #[default]
     Char,
+    /// Unicode words in logical reading order.
     Word,
     /// Lines after wrapping, including explicit line breaks.
     Line,
@@ -21,10 +22,15 @@ pub enum TextModifierUnit {
 /// width of the alpha ramp in that same space. Units outside `[start, end]` are unaffected.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextModifierRange {
+    /// Starting position of the affected interval in normalized text coordinates.
     pub start: f32,
+    /// Ending position of the affected interval in normalized text coordinates.
     pub end: f32,
+    /// Width of the fading edge in the same normalized coordinate space.
     pub falloff: f32,
+    /// Reveal progress, from fully hidden at zero to fully visible at one.
     pub progress: f32,
+    /// Unit used to locate glyphs within the normalized interval.
     pub unit: TextModifierUnit,
 }
 
@@ -63,31 +69,50 @@ impl TextModifierRange {
 /// Displacements are in logical pixels. Wave and rainbow frequencies are cycles per glyph.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TextEffect {
+    /// Vertically oscillates glyphs with a phase that varies across the run.
     Wave {
+        /// Maximum vertical displacement in logical pixels.
         amplitude: f32,
+        /// Phase change in cycles per glyph.
         frequency: f32,
+        /// Motion rate in cycles per second.
         speed: f32,
     },
+    /// Oscillates glyphs on both axes, using a faster oscillation vertically.
     Shake {
+        /// Maximum displacement per axis in logical pixels.
         amplitude: f32,
+        /// Phase change in cycles per glyph for the horizontal component.
         frequency: f32,
+        /// Horizontal oscillation rate in cycles per second.
         speed: f32,
     },
+    /// Oscillates the opacity of the entire run.
     Pulse {
+        /// Lowest opacity multiplier, clamped to `0..=1`.
         min_alpha: f32,
+        /// Pulse rate in cycles per second.
         speed: f32,
     },
     /// A repeating fade-in sweep. Speed is glyphs per second, and `span_chars` controls its ramp.
     Fade {
+        /// Travel in glyphs per second. Negative values reverse the sweep.
         speed: f32,
+        /// Positive width of the alpha ramp in glyphs.
         span_chars: f32,
     },
+    /// Cycles glyph ink through the hue wheel while preserving its alpha.
     Rainbow {
+        /// Time-dependent hue shift in cycles per second.
         speed: f32,
+        /// Hue shift between glyphs in cycles per glyph.
         frequency: f32,
     },
+    /// Picks deterministic pseudo-random offsets at discrete time steps.
     Jitter {
+        /// Maximum displacement per axis in logical pixels.
         amplitude: f32,
+        /// Number of new offset samples per second.
         rate_hz: f32,
     },
 }

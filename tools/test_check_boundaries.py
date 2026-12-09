@@ -1,6 +1,8 @@
-"""Regression checks for per-crate dependency diagnostics."""
+"""Regression checks for boundary diagnostics and Cargo resolution."""
 
 import json
+import os
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,12 +21,16 @@ class BoundaryReportTests(unittest.TestCase):
         "fuzz/Cargo.toml": {"fret-fuzz": set()},
     }
 
-    def report(self, dependencies=None, resolved=None, manifests=None, package_paths=None, trees=None):
+    def report(
+        self, dependencies=None, resolved=None, manifests=None, package_paths=None, trees=None,
+        *, offline="false", cargo_errors=None,
+    ):
         dependencies = dependencies or {}
         resolved = resolved or {}
         manifests = manifests or {}
         package_paths = package_paths or {}
         trees = trees or {}
+        cargo_errors = cargo_errors or {}
         commands = []
 
         def package(name, manifest):
@@ -47,6 +53,8 @@ class BoundaryReportTests(unittest.TestCase):
             if command == ["rustc", "--print", "target-list"]:
                 return "riscv64gc-unknown-linux-gnu\nx86_64-pc-windows-msvc\nx86_64-unknown-linux-gnu\n"
             manifest = command[command.index("--manifest-path") + 1]
+            if diagnostic := cargo_errors.get((command[1], manifest, "--offline" in command)):
+                raise subprocess.CalledProcessError(101, command, stderr=diagnostic)
             if command[1] == "tree":
                 self.assertIn("--locked", command)
                 self.assertEqual(command[command.index("--edges") + 1], "normal,build")
@@ -71,6 +79,12 @@ class BoundaryReportTests(unittest.TestCase):
                 ]}
             return json.dumps(result)
 
+        def run(command, **_kwargs):
+            try:
+                return subprocess.CompletedProcess(command, 0, check_output(command), "")
+            except subprocess.CalledProcessError as error:
+                return subprocess.CompletedProcess(command, error.returncode, "", error.stderr)
+
         def read_manifest(path):
             relative = path.relative_to(check_boundaries.ROOT).as_posix()
             return manifests.get(relative, {
@@ -80,7 +94,9 @@ class BoundaryReportTests(unittest.TestCase):
 
         stdout, stderr = StringIO(), StringIO()
         with (
+            patch.dict(os.environ, {"CARGO_NET_OFFLINE": offline}),
             patch.object(check_boundaries.subprocess, "check_output", side_effect=check_output),
+            patch.object(check_boundaries.subprocess, "run", side_effect=run),
             patch.object(check_boundaries, "read_manifest", side_effect=read_manifest),
             redirect_stdout(stdout), redirect_stderr(stderr),
         ):
@@ -272,6 +288,58 @@ class BoundaryReportTests(unittest.TestCase):
              and "--all-features" in command and "--no-deps" not in command and "--locked" in command],
             ["Cargo.toml", "kits/Cargo.toml", "fuzz/Cargo.toml"],
         )
+
+    def test_explicit_offline_covers_metadata_and_dependency_trees(self):
+        status, _, stderr, commands = self.report(offline="true")
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual({command[1] for command in commands}, {"metadata", "tree"})
+        self.assertTrue(all("--offline" in command for command in commands))
+
+    def test_network_failure_retries_the_same_query_offline(self):
+        for query, diagnostic in (
+            ("metadata", "error: failed to get a dependency\n\nCaused by:\n  [6] Could not resolve hostname"),
+            ("tree", "error: failed to download a package\n\nCaused by:\n  [28] Timeout was reached"),
+            ("metadata", "fatal: unable to access 'https://example.com/': Could not resolve host: example.com\n"),
+        ):
+            with self.subTest(query=query, diagnostic=diagnostic):
+                status, _, stderr, commands = self.report(cargo_errors={
+                    (query, "Cargo.toml", False): diagnostic,
+                })
+                self.assertEqual(status, 0, stderr)
+                retry_index = next(index for index, command in enumerate(commands) if "--offline" in command)
+                initial = commands[retry_index - 1]
+                retry = commands[retry_index]
+                self.assertEqual(initial[:2], ["cargo", query])
+                self.assertEqual(initial, [argument for argument in retry if argument != "--offline"])
+                self.assertTrue(all("--offline" in command for command in commands[retry_index:]))
+
+    def test_metadata_errors_remain_fatal_without_an_offline_retry(self):
+        for diagnostic in (
+            "error: cannot update the lock file because --locked was passed",
+            "warning: spurious network error (3 tries remaining): [6] Could not resolve hostname\n"
+            "error: failed to parse manifest",
+            "error: failed to select a version for the requirement `foo = \"^1\"`",
+            "error: failed to get `foo` as a dependency\n\nCaused by:\n  revision abc not found",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                status, _, stderr, commands = self.report(cargo_errors={
+                    ("metadata", "Cargo.toml", False): diagnostic,
+                })
+                self.assertEqual(status, 1)
+                self.assertIn(diagnostic, stderr)
+                self.assertFalse(any("--offline" in command for command in commands))
+
+    def test_cold_offline_cache_fails_the_boundary_check(self):
+        status, _, stderr, commands = self.report(cargo_errors={
+            ("metadata", "Cargo.toml", False): "error: failed to get a dependency\n  [7] Could not connect to server",
+            ("metadata", "Cargo.toml", True): "error: no matching package named `foo` found in offline mode",
+        })
+        self.assertEqual(status, 1)
+        self.assertIn("no matching package named `foo` found in offline mode", stderr)
+        self.assertEqual(len([
+            command for command in commands
+            if command[:2] == ["cargo", "metadata"] and command[-1] == "Cargo.toml"
+        ]), 2)
 
     @staticmethod
     def edge(package, kind=None, *, alias=None, target=None):

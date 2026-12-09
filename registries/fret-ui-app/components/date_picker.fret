@@ -144,14 +144,14 @@ export template DatePicker {
                 focusable: false
                 scroll-axis: "vertical"
                 if (has_slot("presets")) {
-                    row &date_picker_presets @part(presets) {
+                    row &date_picker_presets export @part(presets) {
                         class: "app-calendar-presets"
                         slot presets
                     }
                 }
                 Calendar(view: calendar_view, embedded: true)
                 if (has_slot("footer")) {
-                    row &date_picker_footer @part(footer) {
+                    row &date_picker_footer export @part(footer) {
                         class: "app-calendar-footer"
                         slot footer
                     }

@@ -103,6 +103,7 @@ pub struct AssetLoader<'a> {
 }
 
 impl<'a> AssetLoader<'a> {
+    /// Creates a loader over an injected provider and source snapshot cache.
     pub fn new(provider: &'a mut dyn AssetProvider, sources: &'a mut SourceStore) -> Self {
         Self {
             provider,

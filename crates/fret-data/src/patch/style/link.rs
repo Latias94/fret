@@ -71,8 +71,10 @@ enum Relation {
     Eq,
     Ne,
     Lt,
+    #[cfg(feature = "source")]
     Le,
     Gt,
+    #[cfg(feature = "source")]
     Ge,
 }
 
@@ -105,9 +107,23 @@ impl Relation {
             Self::Eq => Some(crate::expr::values_equal(value, bound)),
             Self::Ne => Some(!crate::expr::values_equal(value, bound)),
             Self::Lt => Some(value_order(value, bound)? == Ordering::Less),
+            #[cfg(feature = "source")]
             Self::Le => Some(value_order(value, bound)? != Ordering::Greater),
             Self::Gt => Some(value_order(value, bound)? == Ordering::Greater),
+            #[cfg(feature = "source")]
             Self::Ge => Some(value_order(value, bound)? != Ordering::Less),
+        }
+    }
+
+    fn bound(self) -> Option<Ordering> {
+        match self {
+            Self::Lt => Some(Ordering::Less),
+            Self::Gt => Some(Ordering::Greater),
+            #[cfg(feature = "source")]
+            Self::Le => Some(Ordering::Less),
+            #[cfg(feature = "source")]
+            Self::Ge => Some(Ordering::Greater),
+            _ => None,
         }
     }
 }
@@ -131,8 +147,8 @@ impl Choice {
             return self.relation.accepts(&other.value, &self.value) == Some(false);
         }
         for (lower, upper) in [(self, other), (other, self)] {
-            if matches!(lower.relation, Relation::Gt | Relation::Ge)
-                && matches!(upper.relation, Relation::Lt | Relation::Le)
+            if lower.relation.bound() == Some(Ordering::Greater)
+                && upper.relation.bound() == Some(Ordering::Less)
             {
                 return match value_order(&lower.value, &upper.value) {
                     Some(Ordering::Greater) => true,
@@ -1739,15 +1755,17 @@ impl<'a> CascadeLink<'a> {
         &self,
         scope: &StyleSite<'_>,
         entry: &Entry,
+        #[cfg_attr(not(feature = "source"), allow(unused_variables))]
         id: crate::lowering::types::FactId,
         ty: TypeId,
-        selectors: [&Selector; 2],
+        #[cfg_attr(not(feature = "source"), allow(unused_variables))] selectors: [&Selector; 2],
     ) -> Option<Domain> {
         let graph = &self.program.type_tables;
         if let Some(values) = self.type_values(ty) {
             return Some(conditioned(scope.frame, expression_identity(entry), values));
         }
         let mut values = Vec::new();
+        #[cfg(feature = "source")]
         for value in selectors
             .into_iter()
             .flat_map(|selector| selector.fact_values(id))
@@ -1865,14 +1883,15 @@ fn combine_values(
 fn attribute_values(
     frame: usize,
     subject: SmolStr,
-    name: &str,
+    #[cfg_attr(not(feature = "source"), allow(unused_variables))] name: &str,
     ty: Option<ExprType>,
-    selectors: [&Selector; 2],
+    #[cfg_attr(not(feature = "source"), allow(unused_variables))] selectors: [&Selector; 2],
 ) -> Domain {
     let mut values = Vec::new();
     if ty.is_none_or(|ty| ty.nullable || ty.kind == ValueKind::Null) {
         values.push(Null);
     }
+    #[cfg(feature = "source")]
     for (_, expected) in selectors
         .into_iter()
         .flat_map(Selector::attributes)

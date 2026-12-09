@@ -36,6 +36,7 @@ struct TextureChange {
 }
 
 impl WgpuUiRenderer {
+    /// Opens a scoped texture registry for staging and publishing a batch of changes.
     pub fn texture_transaction(&mut self) -> TextureTransaction<'_> {
         TextureTransaction {
             renderer: self,

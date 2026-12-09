@@ -105,6 +105,16 @@ fn render_wire(out: &mut String, actions: &[ActionHandle]) {
         out,
         r#"
 {DEAD_CODE}impl Action {{
+    /// Reads the original JSON with the linked schema, then dispatches the typed action.
+    pub fn from_json(source: &str, module: &::fret_data::patch::CompiledModule) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {{
+        Self::from_envelope(&::fret_data::ActionWireEnvelope::from_json_with_schema(source, module)?)
+    }}
+
+    /// Applies the JavaScript safe integer limit before typed dispatch.
+    pub fn from_js_safe_json(source: &str, module: &::fret_data::patch::CompiledModule) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {{
+        Self::from_envelope(&::fret_data::ActionWireEnvelope::from_js_safe_json_with_schema(source, module)?)
+    }}
+
     /// Decodes a known host action with its declared payload contract.
     pub fn from_envelope(envelope: &::fret_data::ActionWireEnvelope) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {{
 "#

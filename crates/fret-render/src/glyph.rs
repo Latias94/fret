@@ -2,15 +2,20 @@
 
 use crate::{Color, ColorTransfer};
 
+/// Default display transfer for grayscale glyph coverage.
 pub const DEFAULT_GLYPH_DISPLAY_TRANSFER: ColorTransfer = ColorTransfer::Srgb;
 
 /// The low two bits of the final glyph instance word select the mask channels.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlyphMaskKind {
+    /// Grayscale text coverage eligible for display calibration.
     MonochromeText = 0,
+    /// A bitmap with color and alpha supplied by the glyph raster.
     ColorBitmap = 1,
+    /// Linear coverage for a vector icon.
     LinearIcon = 2,
+    /// A color glyph's alpha used as a silhouette for the run tint.
     ColorTintMask = 3,
 }
 
@@ -24,6 +29,7 @@ impl GlyphMaskMeta {
     const STRENGTH_SHIFT: u32 = 8;
     const STRENGTH_MASK: u32 = 255;
 
+    /// Packs sampling metadata. Monochrome calibration strength tapers from 18 to 36 ppem.
     pub fn new(kind: GlyphMaskKind, size_px_q4: u16, exact_texel: bool) -> Self {
         const FULL: u16 = 18 * 16;
         const END: u16 = 36 * 16;
@@ -40,10 +46,12 @@ impl GlyphMaskMeta {
         Self(bits)
     }
 
+    /// Returns the packed word used by the glyph shader.
     pub fn bits(self) -> u32 {
         self.0
     }
 
+    /// Returns the mask's sampling mode.
     pub fn kind(self) -> GlyphMaskKind {
         match self.0 & Self::KIND_MASK {
             0 => GlyphMaskKind::MonochromeText,
@@ -53,10 +61,12 @@ impl GlyphMaskMeta {
         }
     }
 
+    /// Reports whether monochrome coverage can be loaded at exact texel centers.
     pub fn exact_texel(self) -> bool {
         self.0 & Self::EXACT_TEXEL != 0
     }
 
+    /// Returns the monochrome calibration weight from zero to one.
     pub fn strength(self) -> f32 {
         glyph_strength(self.0)
     }
@@ -65,8 +75,11 @@ impl GlyphMaskMeta {
 /// DirectWrite-derived GPUI calibration coefficients. `Default` is neutral.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GammaParams {
+    /// Display gamma used to choose the calibration coefficients.
     pub gamma: f32,
+    /// Non-negative contrast boost for dark text.
     pub contrast: f32,
+    /// Bias slope, bias intercept, gain slope, and gain intercept, in that order.
     pub gamma_ratios: [f32; 4],
 }
 
@@ -136,6 +149,7 @@ impl GammaParams {
         }
     }
 
+    /// Reports whether the calibration parameters are finite and in range.
     pub fn is_valid(self) -> bool {
         self.gamma.is_finite()
             && self.gamma > 0.0
@@ -144,6 +158,7 @@ impl GammaParams {
             && self.gamma_ratios.into_iter().all(f32::is_finite)
     }
 
+    /// Reports whether contrast or gamma coefficients enable calibration.
     pub fn is_tuned(self) -> bool {
         self.gamma_ratios != [0.0; 4] || self.contrast != 0.0
     }
@@ -157,6 +172,7 @@ pub struct GlyphCoverage {
 }
 
 impl GlyphCoverage {
+    /// Precomputes coverage correction for a straight linear run color and display transfer.
     pub fn new(color: Color, gamma: GammaParams, transfer: ColorTransfer) -> Self {
         let [r, g, b, _] = color.to_array();
         let correction = gamma.is_tuned().then(|| {
@@ -175,6 +191,7 @@ impl GlyphCoverage {
         }
     }
 
+    /// Applies stem calibration at the given strength, followed by display transfer correction.
     pub fn apply(self, mask: f32, strength: f32) -> f32 {
         if mask == 0.0 || mask == 1.0 {
             return mask;

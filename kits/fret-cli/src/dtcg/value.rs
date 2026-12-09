@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use fret_render::oklab_to_linear_srgb;
 
+use crate::color::hex;
+
 use super::json::{self, Number, Value};
 use super::{Error, Object, invalid, join, object};
 
@@ -457,9 +459,6 @@ pub(super) fn read_family(mut text: &str, array: bool, path: &str) -> Result<Val
 }
 
 pub(super) fn rgba(value: &Value, path: &str) -> Result<[u8; 4], Error> {
-    if let Some(hex) = value.as_str() {
-        return parse_hex(hex).ok_or_else(|| invalid(path, "expected #rrggbb or #rrggbbaa"));
-    }
     let fields = object(value, path, "expected a structured color")?;
     let space = match fields.get("colorSpace").and_then(Value::as_str) {
         Some(space @ ("srgb" | "srgb-linear" | "display-p3" | "oklch")) => space,
@@ -686,7 +685,7 @@ pub(super) fn edited_color(rgba: [u8; 4], previous: [u8; 4], original: &Value) -
     Value::Object(fields)
 }
 
-fn parse_hex(hex: &str) -> Option<[u8; 4]> {
+pub(super) fn parse_hex(hex: &str) -> Option<[u8; 4]> {
     let digits = hex.strip_prefix('#')?;
     if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
@@ -697,14 +696,6 @@ fn parse_hex(hex: &str) -> Option<[u8; 4]> {
         8 => value.to_be_bytes(),
         _ => return None,
     })
-}
-
-pub(super) fn hex([r, g, b, a]: [u8; 4]) -> String {
-    if a == 255 {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-    }
 }
 
 pub(super) fn byte_channel(component: f64) -> u8 {

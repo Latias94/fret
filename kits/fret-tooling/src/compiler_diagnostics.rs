@@ -670,6 +670,7 @@ fn check_blueprint_diagnostics<'a>(
         .map_or("<source>", |uri| uri.as_str());
     let mut skin_contracts = |palettes: &Palettes, types| {
         let mut diagnostics = skins.check(blueprint, uri, tags, palettes, types);
+        diagnostics.extend(story_identity_conflicts(blueprint, uri));
         pin_related_sources(blueprint, &mut diagnostics);
         diagnostics
     };
@@ -742,6 +743,38 @@ fn check_blueprint_diagnostics<'a>(
             ))
     });
     (Some(compiled), diagnostics)
+}
+
+fn story_identity_conflicts(
+    blueprint: &UiBlueprint,
+    uri: &str,
+) -> impl Iterator<Item = Diagnostic> {
+    use crate::stories::{StoryError, parse_story_header};
+
+    blueprint
+        .source_snapshots
+        .iter()
+        .enumerate()
+        .filter_map(move |(file_id, snapshot)| {
+            let source = std::str::from_utf8(snapshot.bytes()).ok()?;
+            let Err(error @ StoryError::ConflictingId { span, .. }) = parse_story_header(source)
+            else {
+                return None;
+            };
+            let mut issue = Diagnostic::warning_at(
+                Some(snapshot),
+                SourceSpan {
+                    file_id: file_id as u32,
+                    ..span
+                },
+                uri,
+                "E043_STORY_ID_CONFLICT",
+                error.to_string(),
+                "Remove the legacy header's `id` field or make it match `@story`".into(),
+            );
+            issue.severity = Severity::Error;
+            Some(issue)
+        })
 }
 
 fn pin_related_sources(blueprint: &UiBlueprint, diagnostics: &mut [Diagnostic]) {

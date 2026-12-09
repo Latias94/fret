@@ -27,7 +27,9 @@ pub(super) const ROOT_CAPTURE_USAGE: Usage = Usage::RENDER_ATTACHMENT
 /// The background below the first UI command, in the destination texture format.
 /// It must match the initial contents of the destination supplied to the main UI pass.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum BackdropSource<'a> {
+    /// The color used to clear the destination attachment.
     Clear(wgpu::Color),
     /// Resolved scene color in a single-sampled 2D texture with `COPY_SRC`.
     /// Its extent and stored color encoding must match the destination attachment. The

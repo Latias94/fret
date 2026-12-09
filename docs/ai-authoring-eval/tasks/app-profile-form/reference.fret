@@ -1,0 +1,27 @@
+@fret(1)
+
+import { Input } from "@fret-ui/app/components/field.fret"
+import { Switch } from "@fret-ui/app/components/switch.fret"
+import "@fret-ui/app/themes/dark.fret"
+
+extern draft_name: String = "profile.draft_name"
+extern draft_digest: Bool = "profile.draft_digest"
+action save_profile(display_name: String, weekly_digest: Bool) = "profile.save"
+
+export template ProfileForm {
+    col {
+        width: 320px
+        padding: 12px
+        gap: 12px
+        Input(label: "Display name", value <=> draft_name)
+        Switch(label: "Send a weekly digest", checked <=> draft_digest)
+        button("Save changes") {
+            height: 36px
+            bg: $(accent.primary)
+            color: $(text.on-accent)
+            radius: $(radius.md)
+            disabled: trim(draft_name) == ""
+            on click => emit save_profile(display_name: trim(draft_name), weekly_digest: draft_digest)
+        }
+    }
+}

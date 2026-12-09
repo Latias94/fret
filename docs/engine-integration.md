@@ -140,6 +140,10 @@ core text editor. [External widget tests](../kits/fret-test/tests/external_widge
 
 For engine Undo, group edits by their originating `(SeatId, SurfaceId, TransactionId)`. Start a transaction on `EditPhase::Begin`, apply cumulative `Live` updates without growing the undo stack, and commit one original/final value pair on `Commit`. On `Cancel`, restore the original value and discard that transaction. Multi-field host edits inside one bounded `.fret` handler share one `TransactionId` so the host records a single Undo entry. Store Undo history on the document and replay by captured target entity ID independently of the current selection. For `PasswordInput`, claim the authorized one-shot submit receipt and revalidate its draft, occupant, privacy generation and transaction before reading. Public actions and observations redact the draft. [Editor](../crates/fret-host/examples/editor/mod.rs)
 
+Supply an explicit `ChangeReason` on every `UiAction::SetPath`, including in recorded or serialized
+actions. When an authored handler forwards an `EditProposal`, its settlement preserves the phase,
+reason, and relative or absolute mode. The authored event retains its declared payload shape.
+
 `SetPath.mode` is `EditMode::Absolute(value)` for a replacement or `EditMode::RelativeDelta(delta)`
 for a cumulative numeric change. Snapshot each selected object's value on `Begin` and apply
 every `Live` or `Commit` delta to that snapshot. Apply domain bounds per object and restore each
@@ -441,7 +445,9 @@ constructing its format result.
 | `RadialMenu` | Compose focus, sectors, and a modal or dismissible overlay. Map a hit angle to an action, including gamepad navigation. |
 
 Attach Rust-owned children to a trusted `host_slot` or a container registered through
-`CustomTagSpec`. To receive controller deltas, compile with `UiBlueprint::compile(&tags)` and set
+`CustomTagSpec`. Give each `host_slot` a nonempty string literal such as `key: "scene-tools"` and
+look it up with `MountedBlueprint::host_slot`. Use the numeric `id` on `render_slot` to identify
+an in-pass rendering hook. To receive controller deltas, compile with `UiBlueprint::compile(&tags)` and set
 `MountOptions::track_changes` when mounting the compiled module. Use `MountedBlueprint::check_ownership`
 to find attachments to ordinary blueprint nodes. After each reconciliation, use `take_delta`, `tag`,
 and `active_prop` to initialize and update controllers. Cancel transient edits, drags, scroll, and

@@ -1,5 +1,7 @@
 //! Retained RGBA8 uploads shared by a session's renderers.
 
+#![warn(missing_docs)]
+
 use std::{collections::HashMap, fmt};
 
 use fret_render::{DrawCmd, DrawList, TextureId};
@@ -15,27 +17,48 @@ use std::collections::hash_map::Entry;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TextureUploadError {
+    /// The pending-texture sentinel cannot be assigned pixel data.
     #[error("texture ID zero is reserved for pending textures")]
     PendingTextureId,
+    /// A zero dimension or an extent too large for the byte count.
     #[error("invalid RGBA8 texture extent {width} × {height}")]
-    InvalidExtent { width: u32, height: u32 },
+    InvalidExtent {
+        /// Requested width in pixels.
+        width: u32,
+        /// Requested height in pixels.
+        height: u32,
+    },
+    /// The slice does not match the tightly packed RGBA8 extent.
     #[error("expected {expected} tightly packed RGBA8 bytes, received {actual}")]
-    ByteLength { expected: usize, actual: usize },
+    ByteLength {
+        /// Byte count required by the dimensions.
+        expected: usize,
+        /// Length of the supplied slice.
+        actual: usize,
+    },
+    /// The registry cannot allocate another revision number.
     #[error("texture upload revisions exhausted")]
     RevisionExhausted,
+    /// The CPU renderer rejected the retained texture.
     #[cfg(feature = "backend-cpu")]
     #[error(transparent)]
     Cpu(#[from] fret_cpu::CpuRenderError),
+    /// The retained texture exceeds the current device's maximum 2D extent.
     #[cfg(feature = "backend-wgpu")]
     #[error(
         "texture {id:?} extent {width} × {height} exceeds the GPU's 2D texture limit of {limit}"
     )]
     GpuExtent {
+        /// ID of the retained upload.
         id: TextureId,
+        /// Requested width in pixels.
         width: u32,
+        /// Requested height in pixels.
         height: u32,
+        /// Maximum dimension in pixels on this device.
         limit: u32,
     },
+    /// The GPU renderer rejected the texture registration.
     #[cfg(feature = "backend-wgpu")]
     #[error(transparent)]
     Gpu(#[from] fret_wgpu::RenderError),
@@ -112,6 +135,7 @@ impl TextureUploads {
         self.revision
     }
 
+    /// Whether a sprite or external texture in `list` references pixels uploaded since `since`.
     pub fn has_updates_for(&self, list: &DrawList, since: u64) -> bool {
         self.revision != since
             && list.commands().iter().any(|command| match *command {
@@ -151,7 +175,7 @@ impl TextureUploads {
 /// Create a fresh cache alongside each new renderer to replay the retained uploads.
 #[cfg(feature = "backend-wgpu")]
 #[derive(Debug, Default)]
-pub struct GpuTextureCache {
+pub(super) struct GpuTextureCache {
     entries: HashMap<TextureId, GpuTexture>,
     applied_revision: u64,
     encoded: Vec<u8>,
@@ -169,7 +193,7 @@ impl GpuTextureCache {
     /// Publishes new views before frame preparation and queues changed content for submission.
     /// The device and queue must belong to the renderer. A dimension change replaces the
     /// registered view with the same sample mode, which also updates prepared draws.
-    pub fn sync(
+    pub(super) fn sync(
         &mut self,
         uploads: &TextureUploads,
         device: &wgpu::Device,

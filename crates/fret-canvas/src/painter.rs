@@ -10,21 +10,23 @@ use fret_render::{
 use super::{
     VectorPath,
     geometry::{Bounds, Point, lerp, narrow, tolerance_or_default},
-    path::{arc_steps, visit_cubic},
+    path::{arc_steps, flatten_arc, flatten_cubic, visit_cubic},
 };
 
 mod geometry;
 mod stroke;
-pub use super::path::{flatten_arc, flatten_cubic};
 use geometry::{
     Segment, bounds, circle_point, dashed, grid_axis, point_bounds, polygon_outline,
     polygon_triangles, turn, valid_rect,
 };
 use stroke::joined_triangles;
 
+/// Stroke width and tint for vector paint commands.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stroke {
+    /// Width of the stroke in logical pixels.
     pub width: f32,
+    /// Linear RGBA tint.
     pub color: Color,
 }
 
@@ -34,74 +36,122 @@ impl Stroke {
     }
 }
 
+/// A recorded paint operation in surface-local logical pixels.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum CanvasCmd {
+    /// Connected straight segments with bevel joins.
     Polyline {
+        /// Vertices in traversal order.
         points: Vec<Point>,
+        /// Full width of the centered stroke.
         stroke_width: f32,
+        /// Straight linear RGBA tint.
         color: Color,
+        /// Connects the last vertex back to the first.
         closed: bool,
     },
+    /// A single cubic Bézier stroke.
     CubicBezier {
+        /// Start of the curve.
         p0: Point,
+        /// Interior control point nearest the start.
         p1: Point,
+        /// Interior control point nearest the end.
         p2: Point,
+        /// End of the curve.
         p3: Point,
+        /// Full width of the centered stroke.
         stroke_width: f32,
+        /// Straight linear RGBA tint.
         color: Color,
     },
     /// A shared path stroked with the stock painter's bevel joins and butt caps.
     Path {
+        /// Centerline, possibly containing multiple subpaths.
         path: VectorPath,
+        /// Full width of the centered stroke.
         stroke_width: f32,
+        /// Straight linear RGBA tint.
         color: Color,
     },
     /// A simple polygon in either winding, optionally with a centered outline.
     Polygon {
+        /// Boundary vertices. The painter closes the final edge.
         points: Vec<Point>,
+        /// Straight linear RGBA used inside the boundary.
         fill_color: Color,
+        /// Optional outline drawn over the fill.
         stroke: Option<Stroke>,
     },
+    /// An axis-aligned grid restricted to a rectangle.
     Grid {
+        /// Extent of the grid in surface coordinates.
         rect: Rect,
+        /// Distance between vertical lines.
         spacing_x: f32,
+        /// Distance between horizontal lines.
         spacing_y: f32,
+        /// Reference intersection from which all steps are counted.
         origin: Point,
         /// A major line every N steps, anchored at `origin`. Zero disables major lines.
         major_every: u32,
+        /// Tint for ordinary grid lines.
         minor_color: Color,
+        /// Tint for every major line.
         major_color: Color,
+        /// Width shared by major and minor lines.
         line_width: f32,
     },
+    /// An open polyline with a repeating dash pattern.
     DashedStroke {
+        /// Vertices in the order along which the dash phase advances.
         points: Vec<Point>,
+        /// Length of the on portion of each repeat.
         dash_len: f32,
+        /// Length of the off portion of each repeat.
         gap_len: f32,
         /// Distance already traversed in the pattern at the first point.
         phase: f32,
+        /// Full width of each dash.
         stroke_width: f32,
+        /// Straight linear RGBA tint.
         color: Color,
     },
+    /// A circular centerline with a starting angle and signed sweep.
     Arc {
+        /// Center of the circle containing the arc.
         center: Point,
+        /// Distance from the center to the line of the stroke.
         radius: f32,
+        /// Starting angle in radians from the positive X axis.
         start_angle: f32,
         /// Radians, clockwise when positive. Sweep is clamped to one revolution.
         sweep_angle: f32,
+        /// Full width of the centered arc stroke.
         stroke_width: f32,
+        /// Straight linear RGBA tint.
         color: Color,
     },
+    /// A filled circle with an optional centered outline.
     Circle {
+        /// Center of the circle.
         center: Point,
+        /// Radius of the filled region, before stroking.
         radius: f32,
+        /// Straight linear RGBA fill.
         fill_color: Color,
+        /// Optional outline centered on the circle edge.
         stroke: Option<Stroke>,
     },
 }
 
+/// A tessellated triangle in clockwise surface-space order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CanvasTriangle {
+    /// Vertex positions in logical pixels.
     pub points: [Point; 3],
+    /// Straight linear RGBA shared by all three vertices.
     pub color: Color,
 }
 
@@ -135,18 +185,22 @@ enum Shape<'points> {
 }
 
 impl Painter2D {
+    /// Creates an empty command recorder.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Appends a command at the end of the current paint order.
     pub fn push(&mut self, command: CanvasCmd) {
         self.commands.push(command);
     }
 
+    /// Recorded commands in paint order.
     pub fn commands(&self) -> &[CanvasCmd] {
         &self.commands
     }
 
+    /// Removes all commands while retaining the recorder's allocation.
     pub fn clear(&mut self) {
         self.commands.clear();
     }

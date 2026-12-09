@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import gzip
+import json
 import posixpath
 import re
 import sys
@@ -25,6 +27,9 @@ REQUIRED_FILES = (
     "demos/sandbox/index.html",
     "demos/playground/index.html",
     "demos/gallery/index.html",
+    "demos/phantom-hud/index.html",
+    "demos/three-kingdoms/index.html",
+    "demos/studio/index.html",
     "assets/style.css",
     "assets/fret-icon.svg",
     "assets/site-build.js",
@@ -49,15 +54,25 @@ REQUIRED_FILES = (
     "demos/playground/presets/virtual-list.fret",
     "demos/gallery/stories/app.fret",
     "demos/gallery/stories/studio.fret",
+    "demos/phantom-hud/phantom_hud.fret",
+    "demos/three-kingdoms/three_kingdoms_menu.fret",
+    "demos/three-kingdoms/fonts/NotoSansSC-Menu.ttf",
+    "demos/three-kingdoms/fonts/OFL.txt",
     *CORE_DOCS,
     "llms.txt",
     "llms-full.txt",
 )
 
-WASM_BUNDLES = (
-    "demos/sandbox/pkg/embedded_3d_sandbox",
-    "demos/playground/pkg/fret_web_player",
-)
+# Gzip byte ceilings for the optimized release binaries, allowing roughly 10%
+# growth over the measured Phase 2 baseline. Sandbox, Playground and the game
+# demos include the source compiler. Playground also serves the Gallery.
+WASM_BUNDLES = {
+    "demos/sandbox/pkg/embedded_3d_sandbox": 5_800_000,
+    "demos/playground/pkg/fret_web_player": 4_650_000,
+    "demos/phantom-hud/pkg/phantom_hud_web": 3_750_000,
+    "demos/three-kingdoms/pkg/three_kingdoms_web": 3_800_000,
+    "demos/studio/pkg/studio_web": 430_000,
+}
 BUILD_FLAG = {b"export const hasWasm = false;\n": False, b"export const hasWasm = true;\n": True}
 WASM_HEADER = b"\0asm\x01\x00\x00\x00"
 INDEX_LINK = re.compile(r"^\s*[-+*]\s+\[[^\]]+\]\(\s*(?:<([^>]+)>|([^()\s]+))\s*\)")
@@ -129,7 +144,7 @@ def verify_wasm(files: dict[str, Path], require_wasm: bool, errors: list[str]) -
 
     bundle_files = set()
     if require_wasm or has_wasm:
-        for bundle in WASM_BUNDLES:
+        for bundle, max_gzip in WASM_BUNDLES.items():
             glue_name, wasm_name = f"{bundle}.js", f"{bundle}_bg.wasm"
             bundle_files.update((glue_name, wasm_name))
             if glue_name not in files:
@@ -139,13 +154,50 @@ def verify_wasm(files: dict[str, Path], require_wasm: bool, errors: list[str]) -
             if wasm_name not in files:
                 errors.append(f"missing WASM binary {wasm_name}")
             else:
-                with files[wasm_name].open("rb") as binary:
-                    if binary.read(8) != WASM_HEADER or not binary.read(1):
-                        errors.append(f"invalid WASM binary {wasm_name}")
+                binary = files[wasm_name].read_bytes()
+                if not binary.startswith(WASM_HEADER) or len(binary) == len(WASM_HEADER):
+                    errors.append(f"invalid WASM binary {wasm_name}")
+                else:
+                    size = len(gzip.compress(binary, mtime=0))
+                    if size > max_gzip:
+                        errors.append(f"{wasm_name} exceeds its gzip budget ({size:,} B > {max_gzip:,} B)")
 
     for name in files:
         if (name.lower().endswith(".wasm") or "pkg" in name.split("/")) and name not in bundle_files:
             errors.append(f"unexpected WASM package file {name}")
+    if require_wasm or has_wasm:
+        verify_sprites(files, errors)
+
+
+def verify_sprites(files: dict[str, Path], errors: list[str]) -> None:
+    directory = "demos/three-kingdoms/sprites/"
+    name = directory + "index.json"
+    if name not in files:
+        errors.append(f"missing sprite manifest {name}")
+        return
+    manifest = json.loads(files[name].read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not manifest:
+        errors.append(f"invalid sprite manifest {name}")
+        return
+    listed = set()
+    for key, value in manifest.items():
+        if not re.fullmatch(r"[0-9]+", key) or not isinstance(value, str) or not re.fullmatch(r"[a-z0-9_]+\.webp", value):
+            errors.append(f"invalid texture entry {key!r} in {name}")
+            continue
+        path = directory + value
+        if path in listed:
+            errors.append(f"multiple texture IDs reference {path}")
+        listed.add(path)
+        if path not in files:
+            errors.append(f"missing WebP sprite {path}")
+            continue
+        with files[path].open("rb") as sprite:
+            header = sprite.read(12)
+        if header[:4] != b"RIFF" or header[8:12] != b"WEBP":
+            errors.append(f"invalid WebP sprite {path}")
+    for path in files:
+        if path.startswith(directory) and path != name and path not in listed:
+            errors.append(f"unexpected sprite asset {path}")
 
 
 def verify(dist: Path, require_wasm: bool) -> list[str]:
@@ -201,7 +253,7 @@ def verify(dist: Path, require_wasm: bool) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", required=True, type=Path, help="Path to the assembled site")
-    parser.add_argument("--require-wasm", action="store_true", help="Require both WASM demo bundles")
+    parser.add_argument("--require-wasm", action="store_true", help="Require the WASM demo bundles and their assets")
     args = parser.parse_args()
 
     try:

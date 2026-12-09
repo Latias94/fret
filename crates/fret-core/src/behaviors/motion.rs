@@ -106,13 +106,32 @@ pub use spring::SpringState;
 
 records! {
     #[derive(Clone, Copy, PartialEq)]
-    pub enum Curve { Linear, CubicBezier(f32, f32, f32, f32), Spring { response: f32, damping: f32 }, Steps(u16, bool), }
+    /// Maps normalized segment time to interpolation progress.
+    pub enum Curve {
+        /// Interpolates at a constant rate.
+        Linear,
+        /// Cubic Bézier control points `(x1, y1, x2, y2)` between `(0, 0)` and `(1, 1)`.
+        CubicBezier(f32, f32, f32, f32),
+        /// Samples a damped oscillator over the segment duration.
+        Spring {
+            /// Undamped period in seconds.
+            response: f32,
+            /// Ratio to critical damping, where `1` is critically damped.
+            damping: f32,
+        },
+        /// A nonzero step count and whether the first jump occurs at the start.
+        Steps(u16, bool),
+    }
     #[derive(Clone, Copy, PartialEq)]
+    /// Timing for an implicit property transition or one sampled segment.
     pub struct TransitionSpec {
         /// Duration in seconds.
-        pub duration: f32, pub curve: Curve,
+        pub duration: f32,
+        /// Easing applied between the old and new values.
+        pub curve: Curve,
     }
     #[derive(Clone, PartialEq)]
+    /// Validated keyframes for one paint property, with optional per-stop easing.
     pub struct KeyframeTrack {
         property: MotionProperty,
         /// Ordered offsets in `0..=1`, with paint-only values.
@@ -120,19 +139,61 @@ records! {
         stop_curves: Option<Box<[Option<Curve>]>>,
     }
     #[derive(Clone, PartialEq)]
+    /// Playback configuration for a set of paint-only keyframes.
     pub struct Animation {
-        pub duration: f32, pub delay: f32, pub curve: Curve, pub fill: AnimationFill,
-        pub iterations: AnimationIterations, pub direction: AnimationDirection,
-        pub essential: bool, pub tracks: Vec<KeyframeTrack>,
+        /// Duration of one iteration in seconds.
+        pub duration: f32,
+        /// Delay before playback in seconds. A negative value starts partway through playback.
+        pub delay: f32,
+        /// Default easing for segments without a per-stop override.
+        pub curve: Curve,
+        /// Whether to apply endpoint samples during the delay or after playback.
+        pub fill: AnimationFill,
+        /// Number of times to play the keyframes.
+        pub iterations: AnimationIterations,
+        /// Direction of playback for each iteration.
+        pub direction: AnimationDirection,
+        /// Allows playback when reduced motion is enabled.
+        pub essential: bool,
+        /// Property tracks sampled by the shared playhead.
+        pub tracks: Vec<KeyframeTrack>,
         /// Markers ordered by offset, with source order preserved at equal offsets.
         pub markers: Vec<AnimationMarker>,
     }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
-    pub enum AnimationFill { #[default] None, Forwards, Backwards, Both }
+    /// Controls when a timeline contributes an endpoint sample outside active playback.
+    pub enum AnimationFill {
+        /// Applies the animation sample only during playback.
+        #[default]
+        None,
+        /// Retains the last sampled endpoint after playback finishes.
+        Forwards,
+        /// Applies the first sampled endpoint during the delay.
+        Backwards,
+        /// Applies the first endpoint during the delay and retains the last one after playback.
+        Both,
+    }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
-    pub enum AnimationDirection { #[default] Normal, Alternate, Reverse, AlternateReverse }
+    /// Direction of progress through keyframes over successive iterations.
+    pub enum AnimationDirection {
+        /// Plays from offset zero to one on every iteration.
+        #[default]
+        Normal,
+        /// Alternates directions, starting at offset zero.
+        Alternate,
+        /// Plays from offset one to zero on every iteration.
+        Reverse,
+        /// Alternates directions, starting at offset one.
+        AlternateReverse,
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum AnimationIterations { Count(NonZeroU32), Infinite }
+    /// Finite or indefinite repeat count of a timeline.
+    pub enum AnimationIterations {
+        /// Plays the specified nonzero number of iterations.
+        Count(NonZeroU32),
+        /// Repeats until replaced or stopped by the runtime.
+        Infinite,
+    }
     #[derive()]
     struct TransitionTrack {
         occupant: OccupantId,
@@ -229,20 +290,26 @@ impl Default for Animation {
     }
 }
 
+/// Validation failure when constructing a track or assigning per-stop easing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum KeyframeError {
+    /// The track is empty or its offsets are unordered, non-finite, or out of range.
     #[error("keyframes require finite, strictly increasing offsets in 0..=1")]
     InvalidOffsets,
+    /// A custom material value is incompatible with its parameter's type.
     #[error("keyframe value does not match the material parameter type")]
     InvalidMaterialValue,
+    /// The offset supplied for a curve override has no stop.
     #[error("no keyframe exists at the given offset")]
     MissingStop,
+    /// A curve has invalid control points, spring coefficients, or step count.
     #[error("invalid keyframe curve")]
     InvalidCurve,
 }
 
 impl Curve {
+    /// Checks that easing parameters are valid for an authored keyframe segment.
     pub fn is_valid(self) -> bool {
         match self {
             Self::Linear => true,
@@ -258,6 +325,7 @@ impl Curve {
         }
     }
 
+    /// Samples normalized progress using a one-second segment.
     pub fn sample(self, progress: f32) -> f32 {
         self.sample_with_duration(progress, 1.0)
     }
@@ -448,13 +516,23 @@ accessors! {
 }
 
 macro_rules! motion_properties {
-    (colors { $($color:ident : $rgb:ident => $names:pat,)* }
-     spatial { $($spatial:ident : $axis:ident $([$index:literal])? => $name:literal,)* }
-     shadows { $($shadow:ident : $field:ident, $inset:literal => $shadow_name:literal,)* }) => {
+    (colors { $($(#[$color_doc:meta])* $color:ident : $rgb:ident => $names:pat,)* }
+     spatial { $($(#[$spatial_doc:meta])* $spatial:ident : $axis:ident $([$index:literal])? => $name:literal,)* }
+     shadows { $($(#[$shadow_doc:meta])* $shadow:ident : $field:ident, $inset:literal => $shadow_name:literal,)* }) => {
+        /// Paint or transform channel supported by transitions and keyframes.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        pub enum MotionProperty { $($color,)* Opacity, $($spatial,)* $($shadow,)* MaterialParam(MaterialParam) }
+        pub enum MotionProperty {
+            $($(#[$color_doc])* $color,)*
+            /// Overall node opacity as a fraction.
+            Opacity,
+            $($(#[$spatial_doc])* $spatial,)*
+            $($(#[$shadow_doc])* $shadow,)*
+            /// Typed field of a custom material's parameter payload.
+            MaterialParam(MaterialParam),
+        }
 
         impl MotionProperty {
+            /// Resolves an authored property name, including typed custom material parameters.
             pub fn from_name(name: &str) -> Option<Self> {
                 Some(match name {
                     $($names => Self::$color,)*
@@ -520,37 +598,65 @@ macro_rules! motion_properties {
 
 motion_properties! {
     colors {
+        /// Background fill color.
         Background: background => "background" | "bg",
+        /// Border stroke color.
         BorderColor: border_color => "border-color",
+        /// Default text foreground color.
         TextColor: text_color => "color" | "text-color",
+        /// Tint color applied to content such as images.
         Tint: tint => "tint",
     }
     spatial {
+        /// Horizontal paint translation in logical pixels.
         TranslateX: translate[0] => "translate-x",
+        /// Vertical paint translation in logical pixels.
         TranslateY: translate[1] => "translate-y",
+        /// Depth translation for projected transforms.
         TranslateZ: translate_z => "translate-z",
+        /// Horizontal scale about the transform origin.
         ScaleX: scale[0] => "scale-x",
+        /// Vertical scale about the transform origin.
         ScaleY: scale[1] => "scale-y",
+        /// In-plane rotation in radians.
         Rotation: rotation => "rotation",
+        /// Horizontal shear angle in radians.
         SkewX: skew[0] => "skew-x",
+        /// Vertical shear angle in radians.
         SkewY: skew[1] => "skew-y",
+        /// Projected rotation about the horizontal axis, in radians.
         RotateX: rotate_x => "rotate-x",
+        /// Projected rotation about the vertical axis, in radians.
         RotateY: rotate_y => "rotate-y",
+        /// Perspective distance in logical pixels.
         Perspective: perspective => "perspective",
+        /// Horizontal fraction of the border box used as the transform origin.
         OriginX: origin[0] => "origin-x",
+        /// Vertical fraction of the border box used as the transform origin.
         OriginY: origin[1] => "origin-y",
     }
     shadows {
+        /// Both offset components of the primary outer shadow.
         ShadowOffset: Offset, false => "shadow-offset",
+        /// Horizontal offset of the primary outer shadow.
         ShadowOffsetX: OffsetX, false => "shadow-offset-x",
+        /// Vertical offset of the primary outer shadow.
         ShadowOffsetY: OffsetY, false => "shadow-offset-y",
+        /// Blur radius of the primary outer shadow.
         ShadowBlur: Blur, false => "shadow-blur",
+        /// Spread of the primary outer shadow.
         ShadowSpread: Spread, false => "shadow-spread",
+        /// Color of the primary outer shadow.
         ShadowColor: Color, false => "shadow-color",
+        /// Horizontal offset of the primary inset shadow.
         InsetShadowOffsetX: OffsetX, true => "inset-shadow-offset-x",
+        /// Vertical offset of the primary inset shadow.
         InsetShadowOffsetY: OffsetY, true => "inset-shadow-offset-y",
+        /// Blur radius of the primary inset shadow.
         InsetShadowBlur: Blur, true => "inset-shadow-blur",
+        /// Spread of the primary inset shadow.
         InsetShadowSpread: Spread, true => "inset-shadow-spread",
+        /// Color of the primary inset shadow.
         InsetShadowColor: Color, true => "inset-shadow-color",
     }
 }
@@ -1600,11 +1706,13 @@ impl UiTree {
 
 impl UiTree {
     accessors! {
+        /// Returns the runtime's current reduced-motion preference.
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
         /// Monotonic real time accumulated from the caller's accepted animation ticks.
         pub fn motion_time(&self) -> Duration = self.motion_time_in(ClockDomain::Real);
         /// Elapsed seconds sampled by text effects. Time advances while visible effects are active.
         pub fn text_effect_time(&self) -> f32 = self.motion.text_effect_time.as_secs_f32();
+        /// Changes when the runtime's reduced-motion preference changes.
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
         /// Reports retained work that needs frame ticks, including caller-driven shortcut timeouts.
         /// Infinite animations only wake while their branch is eligible for paint.
@@ -1619,6 +1727,7 @@ impl UiTree {
             !node.frozen && (node.exit_phase.is_some() || node.transitions_need_tick()
                 || node.player.as_ref().is_some_and(|player| player.waking_timelines(self, id).next().is_some()))
         });
+        /// Applies the host's reduced-motion preference and resamples motion at the current clock time.
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
             if update(&mut self.motion.reduced, reduced) {
                 self.motion.preference_revision = crate::tree::next_identity();
@@ -1709,6 +1818,7 @@ impl UiTree {
             self.set_pseudo_state(id, PseudoState::STARTING, true);
         }
     }
+    /// Replaces implicit transitions on a live node, ignoring invalid durations and leased channels.
     pub fn set_transitions(&mut self, id: NodeId, specs: &[(MotionProperty, TransitionSpec)]) {
         let Some(occupant) = self.occupant_id(id) else {
             return;
@@ -1821,6 +1931,7 @@ impl UiTree {
         removed
     }
 
+    /// Sets the default timeline with the current input origin, or clears it with `None`.
     pub fn set_animation(&mut self, id: NodeId, animation: Option<Animation>) {
         let (source_kind, seat) = self.cue_origin();
         self.set_animation_for_seat(id, animation, source_kind, seat);
@@ -2158,6 +2269,7 @@ impl UiTree {
         })
     }
 
+    /// Checks that the occupant and its exclusive sample lease are still current.
     pub fn motion_sample_lease_live(&self, lease: MotionSampleLease) -> bool {
         lease.owner.is_live_in(self)
             && self
@@ -2465,6 +2577,7 @@ impl UiTree {
         self.set_pseudo_state(id, PseudoState::ENDING | PseudoState::EXITING, false);
     }
 
+    /// Returns the stamp used to correlate this node's exit with its completion.
     pub fn transition_epoch(&self, id: NodeId) -> Option<u64> {
         self.motion.transition_epochs.get(&id).copied()
     }
@@ -2483,6 +2596,7 @@ impl UiTree {
         });
     }
 
+    /// Reports whether an exit or timeline remains active, including paused or delayed playback.
     pub fn animation_running(&self, id: NodeId) -> bool {
         self.motion.nodes.get(&id).is_some_and(|node| {
             node.exit_phase.is_some()
@@ -2548,6 +2662,8 @@ impl UiTree {
         self.start_exit_for_seat(id, source_kind, seat)
     }
 
+    /// Starts the configured exit with explicit input provenance. Returns `true` while
+    /// the node must remain mounted for exit paint.
     #[must_use]
     pub fn start_exit_for_seat(
         &mut self,
@@ -2638,6 +2754,8 @@ impl UiTree {
         running
     }
 
+    /// Cancels an exit and attempts to reopen a retiring layer. Closes a layer whose
+    /// presentation can no longer be reopened.
     pub fn cancel_exit(&mut self, id: NodeId) {
         if self.pseudo_state(id).contains(PseudoState::EXITING)
             && let Some(surface) = self.layer_surface(id)
@@ -2968,6 +3086,12 @@ impl UiTree {
 }
 
 impl KeyframeTrack {
+    /// Builds a track from one or more strictly increasing offsets in `0..=1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KeyframeError::InvalidOffsets`] for malformed stops or
+    /// [`KeyframeError::InvalidMaterialValue`] for an incompatible material value.
     pub fn new(
         property: MotionProperty,
         frames: Vec<(f32, UiValue)>,
@@ -2992,10 +3116,12 @@ impl KeyframeTrack {
         })
     }
 
+    /// Returns the channel affected by these keyframes.
     pub fn property(&self) -> MotionProperty {
         self.property
     }
 
+    /// Borrows the normalized stops and authored values in playback order.
     pub fn frames(&self) -> &[(f32, UiValue)] {
         &self.frames
     }

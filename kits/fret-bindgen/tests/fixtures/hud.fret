@@ -44,7 +44,7 @@ export template Hud {
     text {
         value: host.hint
     }
-    host_slot { id: "hud_tools"; }
+    host_slot { key: "hud_tools"; }
     slot footer
     custom {
         @material("fx/glow.wgsl")

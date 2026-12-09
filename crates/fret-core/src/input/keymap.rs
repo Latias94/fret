@@ -24,7 +24,9 @@ const CHORD_TIMEOUT: Duration = Duration::from_secs(1);
 /// A key stroke with an optional runtime primary modifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutStroke {
+    /// Stroke and explicit modifiers before applying the platform's primary modifier.
     pub stroke: KeyStroke,
+    /// Adds Command on macOS or Control on other platforms when resolving the stroke.
     pub primary: bool,
 }
 
@@ -43,18 +45,22 @@ impl From<KeyStroke> for ShortcutStroke {
 pub struct KeyChord(Box<[ShortcutStroke]>);
 
 impl KeyChord {
+    /// Collects ordered strokes, returning `None` for an empty sequence.
     pub fn new(strokes: impl IntoIterator<Item = ShortcutStroke>) -> Option<Self> {
         Self::try_from(strokes.into_iter().collect::<Box<_>>()).ok()
     }
 
+    /// Creates a shortcut that is complete after one stroke.
     pub fn single(stroke: impl Into<ShortcutStroke>) -> Self {
         Self(Box::new([stroke.into()]))
     }
 
+    /// Borrows strokes in the order they must be entered.
     pub fn strokes(&self) -> &[ShortcutStroke] {
         &self.0
     }
 
+    /// Resolves platform modifiers and formats the sequence for display.
     pub fn label(&self, platform: ShortcutPlatform) -> String {
         super::keys::shortcut_label(
             self.0.iter().map(|stroke| stroke.resolved(platform)),
@@ -76,28 +82,41 @@ impl TryFrom<Box<[ShortcutStroke]>> for KeyChord {
 /// A context-sensitive shortcut with optional binding-specific arguments.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeyBinding {
+    /// Ordered input sequence required by this binding.
     pub chord: KeyChord,
+    /// Required context tag on the resolved route, or `None` for an unrestricted tag.
     pub context: Option<ContextTag>,
+    /// Optional predicate compiled in the owning [`Keymap`].
     #[serde(default)]
     pub when: Option<WhenExprId>,
+    /// Action to invoke once the binding matches.
     pub action: ActionId,
+    /// Binding-specific arguments that take precedence over command defaults and resolution.
     pub args: Option<UiValue>,
+    /// Match priority, with higher layers taking precedence over lower layers.
     pub layer: i32,
+    /// Permits this binding while the current target is editing text.
     pub allow_in_text_input: bool,
+    /// Accepts repeated key-down events for this single-stroke binding.
     pub repeat: bool,
+    /// Determines which input route supplies command context.
     #[serde(default)]
     pub route: KeyRoutePolicy,
 }
 
+/// Route lookup policy for a shortcut binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KeyRoutePolicy {
+    /// Resolves the shortcut against the seat's focus route.
     #[default]
     Focus,
+    /// Gives the current hover route the first opportunity to match before focus lookup.
     HoverThenFocus,
 }
 
 impl KeyBinding {
+    /// Creates a focus-route binding with default priority and no context restrictions.
     pub fn new(chord: KeyChord, action: ActionId) -> Self {
         Self {
             chord,
@@ -147,21 +166,28 @@ type ChordCandidates = SmallVec<[BindingId; 2]>;
 /// A prefix waiting for another stroke or for its shorter command to time out.
 #[derive(Debug, Clone, Copy)]
 pub struct PendingKeyChord<'a> {
+    /// Surface on which the prefix was captured.
     pub surface: NodeId,
+    /// Seat that entered the prefix.
     pub seat: SeatId,
+    /// Domain resolved from the prefix's captured command context.
     pub domain: Option<&'a ContextDomain>,
+    /// Strokes already entered, with modifiers resolved.
     pub strokes: &'a [KeyStroke],
     /// The latest complete prefix, if one is waiting for its timeout.
     pub fallback_action: Option<ActionId>,
+    /// Remaining time before the prefix expires or its shorter command runs.
     pub remaining_seconds: f32,
 }
 
 impl PendingKeyChord<'_> {
+    /// Formats the entered strokes for platform-specific shortcut prompts.
     pub fn label(self, platform: ShortcutPlatform) -> String {
         super::keys::shortcut_label(self.strokes.iter().cloned(), platform)
     }
 }
 
+/// Retained host and mount shortcuts, compiled conditions, and pending chord state.
 #[derive(Debug, Default)]
 pub struct Keymap {
     pub(super) commands: CommandRegistry,
@@ -231,6 +257,7 @@ impl Keymap {
         Ok(id)
     }
 
+    /// Removes a compiled predicate. Bindings that still reference it cannot match.
     pub fn remove_when(&mut self, id: WhenExprId) -> bool {
         self.when_exprs.remove(&id).is_some()
     }
@@ -356,9 +383,11 @@ impl ShortcutProbe {
 }
 
 impl UiTree {
+    /// Borrows the tree's shortcut map.
     pub fn keymap(&self) -> &Keymap {
         &self.input.keymap
     }
+    /// Cancels pending chords before granting mutable access to the shortcut map.
     pub fn keymap_mut(&mut self) -> &mut Keymap {
         self.reset_key_chord();
         &mut self.input.keymap
@@ -423,6 +452,8 @@ impl UiTree {
         true
     }
 
+    /// Removes a mount's shortcut bindings and prunes their pending chord candidates.
+    /// Returns whether the mount had an installed map.
     pub fn uninstall_keymap(&mut self, mount_root: NodeId) -> bool {
         let keymap = &mut self.input.keymap;
         let Some(removed) = keymap.mounts.remove(&mount_root) else {

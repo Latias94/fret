@@ -2,10 +2,14 @@ use crate::{NodeId, OccupantId, SeatId, UiTree, behaviors::Interaction, text::Do
 
 use super::{ChangeSource, InputResponse, KeyStroke};
 
+/// Clipboard operation requested by a focused editor's keyboard shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardIntent {
+    /// Writes the selected text to the host clipboard.
     Copy,
+    /// Writes the selected text to the host clipboard and removes the selection.
     Cut,
+    /// Reads the host clipboard and inserts its text into the editor.
     Paste,
 }
 
@@ -20,10 +24,12 @@ pub struct ClipboardRequest {
 }
 
 impl ClipboardRequest {
+    /// Returns the clipboard operation for the host to service.
     pub fn intent(self) -> ClipboardIntent {
         self.intent
     }
 
+    /// Returns the node that issued the request. Settlement validates its captured revision.
     pub fn target(self) -> NodeId {
         self.occupant.node
     }

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Phantom HUD · Fret</title>
+  <meta name="description" content="Orbit the Cinder Vault, open a radial skill menu, and charge the Phantom HUD cut-in in WebGPU.">
+  <link rel="icon" href="../../assets/fret-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="stylesheet" href="../../assets/flagship.css">
+  <noscript><style>#fallback[hidden] { display: block !important; }</style></noscript>
+  <script type="module" src="./phantom.js"></script>
+</head>
+<body class="site-page">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="../../"><img src="../../assets/fret-icon.svg" alt=""><span>Fret</span></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Demos</a>
+        <a href="./" aria-current="page">Phantom HUD</a>
+        <a class="hide-sm" href="./phantom_hud.fret">HUD source</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap flagship flagship-phantom" id="main" tabindex="-1">
+    <header class="flagship-head">
+      <h1>Phantom // Rift</h1>
+      <p>Orbit the Reverse-Z Cinder Vault arena, choose a radial skill, and hold Ultimate to trigger the backdrop-blur cut-in.</p>
+    </header>
+    <section class="flagship-frame" aria-label="Phantom HUD showcase">
+      <div class="flagship-status" role="status">
+        <span id="capability" class="badge badge-amber">WebGPU required</span>
+        <span id="status">The live HUD requires JavaScript and a WebGPU adapter.</span>
+      </div>
+      <figure class="flagship-capture" id="fallback" hidden>
+        <img src="../../media/phantom_hud_showcase.gif" width="720" height="440" loading="lazy" alt="Phantom Rift HUD over the 3D Cinder Vault with radial skill selection and an Ultimate cut-in">
+        <figcaption>Phantom // Rift · Native GPU capture</figcaption>
+      </figure>
+      <div class="flagship-canvas" id="surface" tabindex="0" aria-label="Interactive Cinder Vault arena and HUD" aria-describedby="keys" hidden></div>
+      <div class="flagship-toolbar" id="controls" hidden>
+        <div class="control-group" role="group" aria-label="HUD controls">
+          <button type="button" class="btn btn-sm" data-control="strike">Strike</button>
+          <button type="button" class="btn btn-sm" data-control="skills">Radial skills</button>
+          <button type="button" class="btn btn-sm" data-control="relay">Relay</button>
+          <button type="button" class="btn btn-sm" data-control="pause">Pause / resume</button>
+          <button type="button" class="btn btn-sm" id="ultimate">Hold Ultimate</button>
+        </div>
+        <output id="battle-state" aria-live="off"></output>
+      </div>
+      <p class="flagship-hint" id="keys" hidden>Drag the arena to orbit. Use <kbd>Tab</kbd> to focus HUD controls, hold <kbd>Space</kbd> for Ultimate, or press <kbd>R</kbd> for the relay.</p>
+    </section>
+  </main>
+</body>
+</html>

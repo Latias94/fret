@@ -8,20 +8,27 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReadbackError {
+    /// The current target cannot perform blocking readback.
     #[error("blocking RGBA8 readback requires a native target")]
     UnsupportedPlatform,
+    /// The requested extent or staging buffer size exceeds the supported range.
     #[error("invalid RGBA8 readback size {0:?}")]
     Size([u32; 2]),
+    /// The source does not match the required texture properties or the validated extent.
     #[error(
         "expected a single-layer, single-sample 2D RGBA8 texture of size {0:?} with COPY_SRC usage"
     )]
     SourceTexture([u32; 2]),
+    /// The device failed while polling for completion.
     #[error(transparent)]
     Poll(#[from] wgpu::PollError),
+    /// Mapping the readback buffer failed.
     #[error(transparent)]
     Map(#[from] wgpu::BufferAsyncError),
+    /// The mapping callback timed out or disconnected.
     #[error(transparent)]
     Callback(#[from] mpsc::RecvTimeoutError),
+    /// The mapped pixel range could not be read.
     #[error(transparent)]
     ReadPixels(#[from] wgpu::MapRangeError),
 }

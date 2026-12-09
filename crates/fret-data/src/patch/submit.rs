@@ -13,14 +13,20 @@ use super::{
 use crate::{DataStore, PathId, PathPrivacy, UiValue, store::StoreId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// An authorized submit receipt could not be issued or consumed.
+#[non_exhaustive]
 pub enum SubmitReceiptError {
     #[error("submit route or host grant expired")]
+    /// The receipt no longer identifies the latest live draft.
     Expired,
     #[error("submit receipt belongs to a different recipient or transaction")]
+    /// The expected identity or transaction differs from the receipt.
     Mismatch,
     #[error("submit transaction was already issued or the receipt was already claimed")]
+    /// The receipt has already been consumed.
     Used,
     #[error("too many active grants for this submit route")]
+    /// The outstanding submit limit has been reached.
     Capacity,
 }
 
@@ -229,14 +235,17 @@ impl MountedBlueprint {
 }
 
 impl SubmitGrant {
+    /// Returns the editor and revisions recorded by this submit receipt.
     pub fn editor_provenance(&self) -> Option<EditorSubmitProvenance> {
         self.permit.as_ref()?.editor
     }
 
+    /// Revokes the receipt so it can no longer authorize consumption.
     pub fn revoke(&mut self) {
         self.permit = None;
     }
 
+    /// Issues an authorized one-shot receipt for the current submit proposal.
     pub fn issue(
         &mut self,
         mount: &MountedBlueprint,
@@ -255,6 +264,7 @@ impl SubmitGrant {
         })
     }
 
+    /// Consumes the receipt and returns the protected value if provenance still matches.
     pub fn consume<'store>(
         &self,
         receipt: &mut SubmitReceipt,
@@ -313,6 +323,7 @@ impl SubmitGrant {
 }
 
 impl SubmitReceipt {
+    /// Returns the editor provenance associated with this guarded submit.
     pub fn editor_provenance(&self) -> Option<EditorSubmitProvenance> {
         self.stamp.editor
     }

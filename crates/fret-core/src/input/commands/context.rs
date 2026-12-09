@@ -10,6 +10,7 @@ use crate::{
     tree::next_identity,
 };
 
+/// Name used to resolve a command-context slot along the captured route.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ContextKey(pub SmolStr);
@@ -20,17 +21,25 @@ impl<Str: Into<SmolStr>> From<Str> for ContextKey {
     }
 }
 
+/// Value or explicit shadowing instruction registered for a context key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ContextSlotValue {
+    /// Binds a value, including an explicit [`UiValue::Null`].
     Value(UiValue),
+    /// Blocks lookup of the key in more distant scopes and fallback layers.
     Mask,
 }
 
+/// Outcome of reading a key from a captured command context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextLookup<Value> {
+    /// A value resolved, and a typed projection succeeded if requested.
     Found(Value),
+    /// No route slot or live fallback supplied this key.
     Missing,
+    /// The nearest matching slot explicitly blocked further lookup.
     Masked,
+    /// A value resolved, but the requested typed projection failed.
     TypeMismatch,
 }
 
@@ -46,25 +55,37 @@ enum SlotDomain {
     Shared,
 }
 
+/// Input route used to capture a command context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CommandRoute {
+    /// Uses the seat's focused route or its default target.
     #[default]
     Focus,
+    /// Uses the current pointer hover route.
     Hover,
 }
 
+/// Opaque identifier for a fallback layer installed on a tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FallbackLayerId(u64);
 
+/// Provenance of the resolved slot value or mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContextOrigin {
+    /// A slot supplied by a node along the command route.
     Node {
+        /// Presenting tree and surface at capture.
         surface: SurfaceOrigin,
+        /// Node that provided the value or mask.
         node: NodeId,
+        /// Identity stamp of the captured occupant.
         identity: u64,
     },
+    /// A value supplied by a host fallback layer.
     Fallback {
+        /// Installed fallback that provided the value.
         layer: FallbackLayerId,
+        /// Host-supplied origin, when the fallback was bound to a surface.
         surface: Option<SurfaceOrigin>,
     },
 }
@@ -79,6 +100,7 @@ pub struct ContextFallback {
 }
 
 impl ContextFallback {
+    /// Creates an untagged fallback without a surface origin or lifetime owner.
     pub fn new<Key: Into<ContextKey>>(values: impl IntoIterator<Item = (Key, UiValue)>) -> Self {
         Self {
             values: values
@@ -91,6 +113,7 @@ impl ContextFallback {
         }
     }
 
+    /// Restricts the supplied values to the named command domain.
     pub fn with_domain(mut self, domain: ContextDomain) -> Self {
         self.domain = SlotDomain::Scoped(domain);
         self
@@ -102,6 +125,7 @@ impl ContextFallback {
         self
     }
 
+    /// Stamps the values with a source surface. Foreign origins also require a live owner.
     pub fn with_origin(mut self, origin: SurfaceOrigin) -> Self {
         self.origin = Some(origin);
         self
@@ -330,10 +354,12 @@ impl CommandContext {
         self
     }
 
+    /// Returns the presenting surface's node ID in the captured tree.
     pub fn surface(&self) -> NodeId {
         self.surface
     }
 
+    /// Returns the captured surface together with its tree identity.
     pub fn surface_origin(&self) -> SurfaceOrigin {
         SurfaceOrigin {
             tree: self.tree,
@@ -341,14 +367,17 @@ impl CommandContext {
         }
     }
 
+    /// Returns the seat for which this route was captured.
     pub fn seat(&self) -> SeatId {
         self.seat
     }
 
+    /// Returns the seat's captured focus target, if any.
     pub fn focus(&self) -> Option<NodeId> {
         self.focus.map(|(node, _)| node)
     }
 
+    /// Returns the node from which context resolution began.
     pub fn target(&self) -> NodeId {
         self.target
     }
@@ -364,14 +393,17 @@ impl CommandContext {
         .flatten()
     }
 
+    /// Returns whether the command captured its focus or hover route.
     pub fn route(&self) -> CommandRoute {
         self.route
     }
 
+    /// Borrows the context inherited from an overlay's opening, if present.
     pub fn opener(&self) -> Option<&Self> {
         self.opener.as_deref()
     }
 
+    /// Returns the resolved value of the canonical `entity` slot, if present.
     pub fn entity(&self) -> Option<&UiValue> {
         match self.slot("entity") {
             ContextLookup::Found(value) => Some(value),
@@ -379,6 +411,7 @@ impl CommandContext {
         }
     }
 
+    /// Reads a resolved slot, preserving the distinction between a mask and an absent key.
     pub fn slot(&self, key: &str) -> ContextLookup<&UiValue> {
         match self.resolved_slot(key).map(|slot| &slot.value) {
             Some(ContextSlotValue::Value(value)) => ContextLookup::Found(value),
@@ -387,6 +420,8 @@ impl CommandContext {
         }
     }
 
+    /// Projects a resolved value to a caller-supplied type. `None` from `project`
+    /// produces [`ContextLookup::TypeMismatch`].
     pub fn slot_typed<'context, Value>(
         &'context self,
         key: &str,
@@ -402,10 +437,12 @@ impl CommandContext {
         }
     }
 
+    /// Returns where the captured value or mask for `key` came from.
     pub fn slot_origin(&self, key: &str) -> Option<ContextOrigin> {
         self.resolved_slot(key).map(|slot| slot.origin)
     }
 
+    /// Returns a scoped slot's domain. Shared, untagged, and absent slots return `None`.
     pub fn slot_domain(&self, key: &str) -> Option<&ContextDomain> {
         match &self.resolved_slot(key)?.domain {
             SlotDomain::Scoped(domain) => Some(domain),
@@ -571,6 +608,8 @@ impl UiTree {
         }
     }
 
+    /// Sets a host-owned slot on a live node. `None` removes the slot and lets lookup
+    /// continue along the route or into fallbacks.
     pub fn set_command_context_slot(
         &mut self,
         node: NodeId,
@@ -608,10 +647,12 @@ impl UiTree {
         self.command_slots_changed(node);
     }
 
+    /// Installs an explicit mask that stops lookup of `key` beyond this node.
     pub fn mask_command_context_slot(&mut self, node: NodeId, key: impl Into<ContextKey>) {
         self.set_command_context_slot(node, key, Some(ContextSlotValue::Mask));
     }
 
+    /// Clears all context slots on a node and invalidates snapshots depending on them.
     pub fn clear_command_context_slots(&mut self, node: NodeId) {
         if let Some(slots) = self.input.keymap.commands.context_slots.get_mut(node)
             && !slots.entries.is_empty()
@@ -723,6 +764,7 @@ impl UiTree {
         id
     }
 
+    /// Updates a fallback in place, retaining its priority. Returns `false` for an unknown ID.
     pub fn set_context_fallback(&mut self, id: FallbackLayerId, fallback: ContextFallback) -> bool {
         let local_origin = self.fallback_origin_scope(&fallback);
         let Some(current) = self
@@ -747,6 +789,7 @@ impl UiTree {
         true
     }
 
+    /// Removes a fallback and invalidates dependent snapshots. Returns whether it was installed.
     pub fn remove_context_fallback(&mut self, id: FallbackLayerId) -> bool {
         let layers = &mut self.input.keymap.commands.fallbacks;
         let Some(index) = layers.iter().position(|layer| layer.id == id) else {

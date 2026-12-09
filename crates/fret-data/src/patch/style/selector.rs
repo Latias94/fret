@@ -15,18 +15,35 @@ type Attribute = (SmolStr, Option<AttributeValue>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AttributeValue {
+    #[cfg(feature = "source")]
     Value(UiValue),
+    #[cfg(feature = "source")]
     Label(SmolStr),
+}
+
+impl AttributeValue {
+    pub(super) fn label(&self) -> Option<&str> {
+        match *self {
+            #[cfg(feature = "source")]
+            Self::Value(ref value) => value.as_str(),
+            #[cfg(feature = "source")]
+            Self::Label(ref label) => Some(label),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+/// Specificity tier within a source and cascade layer.
 pub enum CascadeTier {
+    /// The unrefined selector tier.
     Base,
+    /// The tier for a selector refined by an additional predicate.
     Refined,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// A compiled single-node selector and its matched alternatives.
 pub struct Selector {
     pub(super) positive: Compound,
     excluded: Vec<Compound>,
@@ -228,6 +245,7 @@ impl Selector {
         self.compounds().flat_map(|compound| &compound.attrs)
     }
 
+    #[cfg(feature = "source")]
     pub(super) fn fact_values(
         &self,
         id: crate::lowering::types::FactId,
@@ -380,20 +398,26 @@ pub(super) fn runtime_attr(name: &str) -> bool {
 }
 
 pub(super) fn runtime_attribute_value<'a>(
-    name: &str,
+    _name: &str,
     expected: &'a AttributeValue,
 ) -> Option<&'a str> {
-    match expected {
-        AttributeValue::Value(value) => syntax::runtime_value(name, value),
-        AttributeValue::Label(label) => Some(label),
+    match *expected {
+        #[cfg(feature = "source")]
+        AttributeValue::Value(ref value) => syntax::runtime_value(_name, value),
+        #[cfg(feature = "source")]
+        AttributeValue::Label(ref label) => Some(label),
     }
 }
 
-fn attr_matches(value: &UiValue, expected: Option<&AttributeValue>) -> bool {
-    match expected {
-        None => true,
-        Some(AttributeValue::Value(expected)) => syntax::scalar_eq(value, expected),
-        Some(AttributeValue::Label(label)) => match value {
+fn attr_matches(_value: &UiValue, expected: Option<&AttributeValue>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    match *expected {
+        #[cfg(feature = "source")]
+        AttributeValue::Value(ref expected) => syntax::scalar_eq(_value, expected),
+        #[cfg(feature = "source")]
+        AttributeValue::Label(ref label) => match _value {
             UiValue::Str(value) => value.as_ref() == label.as_str(),
             UiValue::Object(fields) => fields.len() == 1 && fields.contains_key(label.as_str()),
             _ => false,
@@ -405,6 +429,7 @@ pub(super) fn class_bit(name: &str) -> u64 {
     1 << (FxBuildHasher.hash_one(name) & 63)
 }
 
+#[cfg(feature = "source")]
 fn pseudo(name: &str) -> Option<PseudoState> {
     use PseudoState as P;
     Some(match name {

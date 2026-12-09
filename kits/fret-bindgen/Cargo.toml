@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
-description = "Generate Rust path and action handles from a .fret manifest."
+description = "Generate Rust bindings and native POD declarations from a .fret manifest."
 exclude = ["/tests/"]
 
 [lints]
@@ -13,8 +13,6 @@ workspace = true
 
 [dependencies]
 fret-data = { workspace = true }
-quote = { workspace = true }
-syn = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -1,0 +1,9 @@
+@fret(1)
+
+action rename(asset: RowKey, title: String) = "assets.rename"
+
+export template RenameAsset {
+    button("Rename intro") {
+        on click => emit rename(asset: "intro", label: "Intro")
+    }
+}

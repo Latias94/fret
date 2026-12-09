@@ -5,10 +5,10 @@ use serde_json::Value;
 
 use super::{
     Rule,
-    color::{CssColor, Oklch, hex},
+    color::{CssColor, Oklch},
     contrast,
 };
-use crate::CliResult;
+use crate::{CliResult, color::hex};
 
 type Palette = BTreeMap<&'static str, String>;
 

@@ -87,7 +87,7 @@ fn check_sandbox_reports_capabilities_and_top_module_contributions() {
             "main.fret",
             r#"@fret(1)
 import "panel.fret"
-template Main { col { Panel; host_slot { id: "foreign" }; box { width: 32px; height: 32px; backdrop-blur: 4px } } }
+template Main { col { Panel; host_slot { key: "foreign" }; box { width: 32px; height: 32px; backdrop-blur: 4px } } }
 "#,
         ),
         (
@@ -275,7 +275,7 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
         ("class:*", "bool"),
         ("cue-*", "asset"),
         ("material-param.float.*", "scalar"),
-        ("material-param.vec4.*", "vec4"),
+        ("material-param.vec4.*", "Vec4"),
     ] {
         assert_eq!(named("patterned_props", pattern)["kind"], kind);
     }
@@ -516,8 +516,15 @@ fn check_exports_the_w2a_compositing_schema() {
     }
     let tag = |name| named(&schema["tags"], name);
     let slot = named(&tag("render_slot")["properties"], "id");
-    assert_eq!(slot["kind"], "i64");
+    assert_eq!(slot["kind"], "Int");
     assert_eq!(slot["required"], true);
+    let host_slot = tag("host_slot")["properties"].as_array().unwrap();
+    assert!(
+        host_slot
+            .iter()
+            .any(|prop| prop["name"] == "key" && prop["required"] == true)
+    );
+    assert!(host_slot.iter().all(|prop| prop["name"] != "id"));
     assert_eq!(
         named(&tag("viewport")["properties"], "fit")["enum_values"],
         serde_json::json!(["fill", "contain", "cover"])

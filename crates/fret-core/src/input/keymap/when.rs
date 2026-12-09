@@ -10,6 +10,7 @@ const MAX_OPS: usize = 64;
 const MAX_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Identity of a compiled condition in the tree that allocated it.
 pub struct WhenExprId(u64);
 
 impl WhenExprId {
@@ -22,28 +23,45 @@ impl WhenExprId {
 /// type at evaluation time; numeric types are never silently coerced.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WhenOperand {
+    /// Resolves a named slot from the captured command context.
     Slot(ContextKey),
+    /// Compares against a literal scalar value.
     Value(UiValue),
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Predicate tree compiled into a bounded program for keymap conditions.
 pub enum WhenExpr {
+    /// Tests whether lookup yields a value for the named slot.
     Defined(ContextKey),
+    /// Inverts the result of the inner predicate.
     Not(Box<Self>),
+    /// Requires both predicates to hold.
     And(Box<Self>, Box<Self>),
+    /// Requires either predicate to hold.
     Or(Box<Self>, Box<Self>),
+    /// Tests equality between operands of the same scalar type.
     Eq(WhenOperand, WhenOperand),
+    /// Tests inequality between operands of the same scalar type.
     Ne(WhenOperand, WhenOperand),
+    /// Tests strict ascending order between orderable operands.
     Lt(WhenOperand, WhenOperand),
+    /// Tests ascending order or equality.
     Le(WhenOperand, WhenOperand),
+    /// Tests strict descending order between orderable operands.
     Gt(WhenOperand, WhenOperand),
+    /// Tests descending order or equality.
     Ge(WhenOperand, WhenOperand),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// Condition rejected during compilation by [`crate::Keymap::compile_when`].
+#[non_exhaustive]
 pub enum WhenCompileError {
+    /// The compiled predicate exceeded the operation or nesting limit.
     #[error("when expression exceeds its size or depth limit")]
     Limit,
+    /// A literal operand is outside the supported scalar comparison types.
     #[error("invalid comparison operand")]
     Operand,
 }

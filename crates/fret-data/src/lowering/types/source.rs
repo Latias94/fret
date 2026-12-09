@@ -55,7 +55,8 @@ pub(in crate::lowering) fn entry_body(entry: &Entry) -> Parsed<(SyntaxNode, u32)
 }
 
 impl TypeGraph {
-    pub(crate) fn constant(&self, file: u32, name: &str) -> Option<&UiValue> {
+    /// Borrows the evaluated value of a module constant visible by name from `file`.
+    pub fn constant(&self, file: u32, name: &str) -> Option<&UiValue> {
         visible_symbol(
             &self.constants,
             &self.module_scopes,
@@ -519,15 +520,17 @@ impl Linker {
 
     fn token_type(&mut self, file: u32, path: &str, scope: &Locals) -> Option<TypeId> {
         if let Some(ty) = crate::environment::system_type(path) {
-            let name = match ty.kind {
-                ValueKind::Bool => "Bool",
-                ValueKind::Str => "String",
-                ValueKind::I64 => "Int",
-                ValueKind::F64 => "Number",
-                ValueKind::Vec4 => "Vec4",
-                _ => return None,
-            };
-            let id = self.scalar_type(name)?;
+            if !matches!(
+                ty.kind,
+                ValueKind::Bool
+                    | ValueKind::Str
+                    | ValueKind::I64
+                    | ValueKind::F64
+                    | ValueKind::Vec4
+            ) {
+                return None;
+            }
+            let id = self.scalar_type(ty.kind.author_type_name())?;
             return Some(if ty.nullable { self.nullable(id) } else { id });
         }
         let _ = path.strip_prefix('$')?;
@@ -2903,18 +2906,19 @@ impl Linker {
             return Some(self.intern(Type::Auto));
         }
         let kind = crate::expr::value_kind(&value);
-        let name = match kind {
-            ValueKind::Bool => "Bool",
-            ValueKind::Str => "String",
-            ValueKind::I64 => "Int",
-            ValueKind::U64 => "u64",
-            ValueKind::F64 => "Number",
-            ValueKind::Length => "Length",
-            ValueKind::Color => "Color",
-            ValueKind::Null => "Null",
-            _ => return None,
-        };
-        Some(self.intern(Type::Scalar(name.into(), kind)))
+        match kind {
+            ValueKind::Bool
+            | ValueKind::Str
+            | ValueKind::I64
+            | ValueKind::U64
+            | ValueKind::F64
+            | ValueKind::Length
+            | ValueKind::Color
+            | ValueKind::Null => {
+                Some(self.intern(Type::Scalar(kind.author_type_name().into(), kind)))
+            }
+            _ => None,
+        }
     }
 
     fn infer_expr(

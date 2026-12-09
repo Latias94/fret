@@ -495,19 +495,23 @@ impl LinkIndex {
     }
 
     fn resolve_targets(&self, tree: &UiTree, id: NodeId, value: &UiValue) -> SmallVec<[NodeId; 4]> {
-        if let Some(target) = self.resolve_relation(tree, id, value) {
-            return smallvec::smallvec![target];
-        }
-        let Some(text) = value.as_str() else {
-            return SmallVec::new();
-        };
-        let terms = text.split_ascii_whitespace();
-        if terms.clone().all(|term| term.starts_with('#')) {
-            terms
-                .filter_map(|term| self.resolve_name(tree, id, &term[1..], |_| true))
-                .collect()
-        } else {
-            SmallVec::new()
+        match value.as_str() {
+            // Registry migration support. Split only an explicit sequence of `#name` tokens.
+            Some(text) if text.starts_with('#') && !text.ends_with(char::is_whitespace) => {
+                let terms = text.split_ascii_whitespace();
+                if terms
+                    .clone()
+                    .all(|term| legacy_relation_name(term).is_some())
+                {
+                    terms
+                        .filter_map(legacy_relation_name)
+                        .filter_map(|name| self.resolve_name(tree, id, name, |_| true))
+                        .collect()
+                } else {
+                    SmallVec::new()
+                }
+            }
+            _ => self.resolve_relation(tree, id, value).into_iter().collect(),
         }
     }
 
@@ -517,8 +521,8 @@ impl LinkIndex {
     }
 
     fn resolve_relation(&self, tree: &UiTree, id: NodeId, value: &UiValue) -> Option<NodeId> {
-        if let Some((scope, name)) = self.lexical_target(value) {
-            return self.resolve_lexical_target(tree, id, scope, name);
+        if let Some(text) = value.as_str() {
+            return self.resolve_name(tree, id, legacy_relation_name(text)?, |_| true);
         }
         self.resolve(tree, id, Some(value))
     }
@@ -584,6 +588,12 @@ impl LinkIndex {
         let target = matches.next()?;
         (target != id && matches.next().is_none()).then_some(target)
     }
+}
+
+fn legacy_relation_name(term: &str) -> Option<&str> {
+    term.strip_prefix('#').filter(|name| {
+        !name.is_empty() && !name.contains('#') && !name.contains(char::is_whitespace)
+    })
 }
 
 pub(super) fn apply(

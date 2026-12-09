@@ -94,8 +94,16 @@ fn checks_official_registry_directories_with_their_palette_contract() {
         "registries/fret-ui-icons",
     ] {
         let (status, diagnostics) = check(&root, &[registry, "--builtin"]);
+        let migration_warnings_only = diagnostics.iter().all(|issue| {
+            issue["severity"] == "warning"
+                && issue["code"] == "W149_LEGACY_STRING_SEMANTIC_RELATION"
+                && matches!(
+                    registry,
+                    "registries/fret-ui-app" | "registries/fret-ui-studio"
+                )
+        });
         assert!(
-            status == 0 && diagnostics.is_empty(),
+            status == 0 && migration_warnings_only,
             "{registry}: exit {status}, diagnostics {diagnostics:?}"
         );
     }
@@ -528,7 +536,7 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .filter(|(name, _)| !matches!(name.as_str(), "icons" | "select"))
         .map(|(_, group)| count(group))
         .sum();
-    assert_eq!(app_theme, 85);
+    assert_eq!(app_theme, 94);
     assert_eq!(app["slider"]["track"]["$value"]["hex"], "#6c6c6c");
     assert!(app["control"]["height-sm"].get("$value").is_some());
     assert!(app["status"]["danger-solid"].get("$value").is_some());
@@ -538,7 +546,7 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .filter(|(name, _)| name.as_str() != "icons")
         .map(|(_, group)| count(group))
         .sum();
-    assert_eq!(palette, 84);
+    assert_eq!(palette, 89);
     assert_eq!(studio["scrub"]["fill"]["$value"]["hex"], "#252f3e");
     assert_eq!(studio["axis"]["x"]["base"]["$value"]["hex"], "#ef7676");
     assert_eq!(studio["axis"]["x"]["ink"]["$value"]["hex"], "#fe8786");

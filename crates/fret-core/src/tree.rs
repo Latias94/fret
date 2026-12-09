@@ -64,11 +64,17 @@ bitflags! {
     /// Fine-grained invalidation bits per node.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct DirtyFlags: u8 {
+        /// Authored or derived style needs recomputing.
         const STYLE  = 1 << 0;
+        /// Geometry may have changed and requires layout.
         const LAYOUT = 1 << 1;
+        /// Paint extraction must refresh the node's draw output.
         const PAINT  = 1 << 2;
+        /// Hit testing must refresh its geometry or routing state.
         const HIT    = 1 << 3;
+        /// Semantic consumers need to refresh the node's projection.
         const A11Y   = 1 << 4;
+        /// All currently defined invalidations.
         const ALL    = Self::STYLE.bits() | Self::LAYOUT.bits() | Self::PAINT.bits() | Self::HIT.bits() | Self::A11Y.bits();
     }
 }
@@ -84,13 +90,26 @@ const TEXT_LAYOUT: Dirty = Dirty::LAYOUT.union(Dirty::PAINT);
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     #[repr(u8)]
+    /// Governs the routes that may move focus to a node.
     pub enum FocusMode {
-        #[default] None, Click, All, Accessibility,
+        /// Excludes the node from focus.
+        #[default]
+        None,
+        /// Admits pointer focus outside sequential navigation.
+        Click,
+        /// Admits pointer, keyboard, gamepad, and accessibility focus.
+        All,
+        /// Reserves focus for accessibility and explicit focus requests.
+        Accessibility,
     }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    /// Picking and propagation policy for pointer routes through a node.
     pub enum PointerFilter {
+        /// Allows normal picking and propagation.
         #[default] Pass,
+        /// Omits the node from picking while allowing its descendants to be picked.
         IgnoreSelf,
+        /// Omits the node and its descendants from picking.
         IgnoreTree,
         /// Stops non-scroll pointer input from bubbling to outer nodes.
         Stop,
@@ -100,16 +119,46 @@ records! {
     #[derive(Clone, PartialEq)]
     /// Compact node kind distinguishing rendering and interaction semantics.
     pub enum NodeKind {
+        /// Layout and decoration primitive without an intrinsic payload.
         Box,
+        /// Plain UTF-8 text.
         Text(SmolStr),
+        /// Text with styling spans and optional in-flow inline boxes.
         RichText(Arc<RichText>),
         /// A monochrome vector icon fitted to the content box and painted with `color`.
         Icon(Icon),
-        Sprite { texture: TextureId, uv: UvRect, nine_slice: Option<NineSliceInsets> },
-        Viewport { texture: Option<TextureId>, uv: UvRect, interactive: bool, fit: TextureFit },
+        /// Texture image with optional nine-slice scaling.
+        Sprite {
+            /// Host-resolved texture handle.
+            texture: TextureId,
+            /// Subrectangle sampled from the texture.
+            uv: UvRect,
+            /// Slice boundaries used to preserve edges when the image is resized.
+            nine_slice: Option<NineSliceInsets>,
+        },
+        /// Region for externally produced imagery and optional content-local input.
+        Viewport {
+            /// Current content texture, if one has been supplied.
+            texture: Option<TextureId>,
+            /// Subrectangle sampled from the assigned texture.
+            uv: UvRect,
+            /// Enables viewport hit reports for admitted pointer input.
+            interactive: bool,
+            /// Mapping of content into the viewport's box.
+            fit: TextureFit,
+        },
         /// An insertion point for caller-owned draws in the active render pass.
-        RenderSlot { id: u32 },
-        Custom { material: MaterialId, vertex_count: u32 },
+        RenderSlot {
+            /// Numeric slot token interpreted by the presenter.
+            id: u32,
+        },
+        /// Draw using a host-registered material.
+        Custom {
+            /// Material requested by this node.
+            material: MaterialId,
+            /// Number of vertices to draw. Zero skips extraction.
+            vertex_count: u32,
+        },
     }
 }
 
@@ -153,6 +202,7 @@ impl NodeKind {
         /// Applies a property to a compatible primitive.
         #[must_use]
         pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool = self.update_property(name, value).is_some();
+        /// Borrows the payload of a plain or rich text primitive.
         pub fn text_content(&self) -> Option<TextContent<'_>> = match self {
             Self::Text(text) => Some(TextContent::Plain(text)),
             Self::RichText(text) => Some(TextContent::Rich(text)),
@@ -373,21 +423,37 @@ records! {
     #[non_exhaustive]
     /// Errors produced by tree mutations.
     pub enum TreeError {
+        /// A layer could not resolve its anchor, parent, or presenting surface.
         #[error("invalid layer anchor, parent, or surface")] InvalidLayer,
+        /// The mount reached the supplied maximum number of overlays.
         #[error("mount overlay limit of {0} exceeded")] MountOverlayLimit(usize),
+        /// The mount reached the supplied maximum number of timers.
         #[error("mount timer limit of {0} exceeded")] MountTimerLimit(usize),
+        /// The mount's interaction scope no longer admits new work.
         #[error("mount interaction scope has retired")] MountRetired,
+        /// An operation received a registry associated with another tree.
         #[error("widget registry belongs to a different tree")] ForeignTree,
+        /// A supplied node ID does not identify a live retained node.
         #[error("node does not exist")] MissingNode,
+        /// Reparenting would create a cycle.
         #[error("cannot reparent a node beneath itself or its descendant")] CycleDetected,
+        /// The proposed ordering does not contain exactly the current children.
         #[error("children must be a permutation of the existing child list")] InvalidChildOrder,
+        /// A material parameter block exceeds the inline payload capacity.
         #[error("material parameters exceed 64 bytes")] MaterialParametersTooLarge,
+        /// The requested operation requires a custom material primitive.
         #[error("node does not use a custom material")] NotCustomMaterial,
+        /// The requested operation requires a sprite primitive.
         #[error("node is not a sprite")] NotSprite,
+        /// A packed atlas region failed validation.
         #[error("invalid packed atlas region")] InvalidAtlasRegion,
+        /// The requested operation requires a viewport primitive.
         #[error("node is not a viewport")] NotViewport,
+        /// The supplied color matrix contains a non-finite coefficient.
         #[error("color matrix coefficients must be finite")] InvalidColorMatrix,
+        /// Coordinates were non-finite or the viewport's content extent was non-positive.
         #[error("node geometry must be finite and viewport extents must be positive")] InvalidGeometry,
+        /// The operation requires the editor to settle or cancel its IME composition first.
         #[error("text is composing")] TextComposing,
     }
 }
@@ -564,11 +630,15 @@ pub(crate) use records;
 macro_rules! tree_columns {
     (
         maps { $($map_vis:vis $map:ident: $value:ty
-            $(=> $get:ident -> $out:ty $([$($method:ident),+])?)?,)* }
+            $(=> $doc:literal $get:ident -> $out:ty $([$($method:ident),+])?)?,)* }
         sets { $($set_vis:vis $set:ident,)* }
         fields { $($field_vis:vis $field:ident: $ty:ty,)* }
         groups { $($group_vis:vis $group:ident: $group_ty:ty,)* }
     ) => {
+        /// Retained nodes and interaction state for one hostless UI tree.
+        ///
+        /// Use [`NodeMut`] to edit live nodes and [`UiTree::dispatch`] to route input on
+        /// a presenting root. The caller supplies layout constraints, assets, and time.
         #[derive(Debug)]
         pub struct UiTree {
             id: TreeId,
@@ -589,7 +659,7 @@ macro_rules! tree_columns {
             }
         }
         impl UiTree {
-            $($(pub fn $get(&self, id: NodeId) -> $out { self.$map.get(id)$($(.$method())+)? })?)*
+            $($(#[doc = $doc] pub fn $get(&self, id: NodeId) -> $out { self.$map.get(id)$($(.$method())+)? })?)*
             fn clear_columns(&mut self, id: NodeId) {
                 self.styles.remove(id);
                 $(self.$map.remove(id);)*
@@ -615,27 +685,35 @@ tree_columns! {
         pub(crate) kinds: KindColumn,
         keys: SparseSecondaryMap<NodeId, SmolStr>,
         child_lists: SparseSecondaryMap<NodeId, SmallVec<[NodeId; 4]>>,
-        pub(crate) text_styles: SparseSecondaryMap<NodeId, TextStyle> => text_style -> Option<&TextStyle>,
+        pub(crate) text_styles: SparseSecondaryMap<NodeId, TextStyle>
+            => "Borrows the node's explicit text style, when one is set." text_style -> Option<&TextStyle>,
         pub(crate) text_alignments: SparseSecondaryMap<NodeId, TextVerticalAlign>,
         pub(crate) material_parameters: SparseSecondaryMap<NodeId, MaterialParameters>,
         pub(crate) material_paint_leases: SparseSecondaryMap<NodeId, crate::MaterialPaintLease>,
-        pub(crate) pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
+        pub(crate) pseudo: NodeMap<PseudoState>
+            => "Returns the node's effective pseudo state, including inherited state." pseudo_state -> PseudoState [copied, unwrap_or_default],
         pub(crate) local_pseudo: SparseSecondaryMap<NodeId, PseudoState>,
         pub(crate) pseudo_watches: SparseSecondaryMap<NodeId, crate::state::PseudoWatch>,
         pub(crate) state_attrs: SparseSecondaryMap<NodeId, crate::state::StateAttrs>,
         pub(crate) state_attr_watches: SparseSecondaryMap<NodeId, crate::state::StateAttrWatch>,
         pub(crate) focus_within: SparseSecondaryMap<NodeId, crate::state::FocusWithin>,
-        pub(crate) transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
+        pub(crate) transforms: SparseSecondaryMap<NodeId, Transform2d>
+            => "Returns the current retained visual transform, when present." transform -> Option<Transform2d> [copied],
         transform_origin_sources: SparseSecondaryMap<NodeId, TransformOriginSources>,
         pub(crate) layer_projections: SparseSecondaryMap<NodeId, LayerProjection>,
         nonzero_z_children: SparseSecondaryMap<NodeId, usize>,
-        pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
+        pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]>
+            => "Returns the horizontal and vertical scroll offsets in logical pixels, defaulting to zero." scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: SparseSecondaryMap<NodeId, [f32; 2]>,
         viewport_shrink: SparseSecondaryMap<NodeId, f32>,
-        sprite_fits: SparseSecondaryMap<NodeId, TextureFit> => sprite_fit -> TextureFit [copied, unwrap_or_default],
-        nine_slice_styles: SparseSecondaryMap<NodeId, NineSliceStyle> => nine_slice_style -> NineSliceStyle [copied, unwrap_or_default],
-        sprite_radial_fills: SparseSecondaryMap<NodeId, SpriteRadialFill> => sprite_radial_fill -> Option<SpriteRadialFill> [copied],
-        pub(crate) color_matrices: SparseSecondaryMap<NodeId, ColorMatrix> => color_matrix -> Option<&ColorMatrix>,
+        sprite_fits: SparseSecondaryMap<NodeId, TextureFit>
+            => "Returns the sprite fit, or the default fit when no override is stored." sprite_fit -> TextureFit [copied, unwrap_or_default],
+        nine_slice_styles: SparseSecondaryMap<NodeId, NineSliceStyle>
+            => "Returns the sprite's nine-slice painting policy or its default." nine_slice_style -> NineSliceStyle [copied, unwrap_or_default],
+        sprite_radial_fills: SparseSecondaryMap<NodeId, SpriteRadialFill>
+            => "Returns the optional radial mask used to paint the sprite." sprite_radial_fill -> Option<SpriteRadialFill> [copied],
+        pub(crate) color_matrices: SparseSecondaryMap<NodeId, ColorMatrix>
+            => "Borrows the node's explicit color filter, when one is installed." color_matrix -> Option<&ColorMatrix>,
         backdrop_saturations: SparseSecondaryMap<NodeId, f32>,
         pub(crate) texture_resources: SparseSecondaryMap<NodeId, crate::TextureResource>,
         pub(crate) atlas_regions: SparseSecondaryMap<NodeId, crate::resource::SpriteAtlasBinding>,
@@ -777,14 +855,21 @@ impl UiTree {
     }
 
     accessors! {
+        /// Creates an empty retained tree with a fresh identity.
         pub fn new() -> Self = Self::default();
+        /// Returns the identity used to qualify this tree's node IDs.
         pub fn id(&self) -> TreeId = self.id;
+        /// Borrows the logical tree of input, focus, and overlay scopes.
         pub fn scope_tree(&self) -> &ScopeTree = &self.scope_tree;
+        /// Counts all live nodes, including detached roots and parked rows.
         pub fn len(&self) -> usize = self.links.len();
+        /// Reports whether the tree contains any live nodes.
         pub fn is_empty(&self) -> bool = self.links.is_empty();
         /// Enumerates retained nodes, including detached roots and parked rows.
         pub fn node_ids(&self) -> impl Iterator<Item = NodeId> + '_ = self.links.keys();
+        /// Borrows the logical children in sibling order. A missing node yields an empty slice.
         pub fn children(&self, id: NodeId) -> &[NodeId] = self.child_lists.get(id).map_or(&[], SmallVec::as_slice);
+        /// Returns a live node's logical parent, if any.
         pub fn parent(&self, id: NodeId) -> Option<NodeId> = self.links.get(id).and_then(|l| l.parent);
         /// Returns the node's parent for layout. Placed layers solve as independent roots.
         pub fn layout_parent(&self, id: NodeId) -> Option<NodeId> = self.layout.parent(id);
@@ -793,6 +878,7 @@ impl UiTree {
         /// Returns the authored layout direction before inheritance.
         pub fn authored_layout_direction(&self, id: NodeId) -> Option<LayoutDirection> =
             self.links.contains_key(id).then(|| self.styles.layout[id].direction);
+        /// Borrows the key stored on this node, if a key was assigned.
         pub fn key(&self, id: NodeId) -> Option<&str> = self.keys.get(id).map(SmolStr::as_str);
         /// Copies an authored style value from the retained columns.
         pub fn style(&self, id: NodeId) -> Option<NodeStyle> = {
@@ -800,9 +886,13 @@ impl UiTree {
             if let Some(&display) = self.control_display.get(id) { style.display = display; }
             Some(style)
         };
+        /// Returns the default layout direction inherited by presenting roots.
         pub fn root_direction(&self) -> Direction = self.root_direction;
+        /// Returns the default locale used to resolve inherited text language.
         pub fn root_locale(&self) -> Option<&str> = self.root_locale.as_deref();
+        /// Borrows the nodes with pending invalidation since the last [`Self::clear_dirty`].
         pub fn dirty_nodes(&self) -> &[NodeId] = &self.dirty_queue;
+        /// Returns pending invalidation bits. A missing node yields empty flags.
         pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags =
             if self.links.contains_key(id) { self.dirty[id].0 } else { DirtyFlags::default() };
         /// Reports whether the draw list needs rebuilding since the last `clear_dirty`.
@@ -811,8 +901,11 @@ impl UiTree {
             self.a11y_changes.record(id, A11yChange::Full);
         pub(crate) fn mark_semantic_geometry(&mut self, id: NodeId) -> () =
             self.a11y_changes.record(id, A11yChange::Transform);
+        /// Borrows the retained editor state associated with the node, when present.
         pub fn text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edits.get(id);
+        /// Reports whether the current occupant has an active edit.
         pub fn is_text_editing(&self, id: NodeId) -> bool = self.current_text_edit(id).is_some_and(TextEditState::is_editing);
+        /// Drains the matching nodes with pending pseudo-state changes.
         pub fn drain_pseudo_dirty(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
             self.drain_pseudo_changes(matches).map(|(id, _)| id);
         /// Reports whether the supplied owner has pending pseudo or attribute matches.
@@ -854,6 +947,7 @@ impl UiTree {
                 pending.extend_from_slice(self.children(id));
             }
         };
+        /// Adds invalidation for a live node and updates the affected retained caches.
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
         pub(crate) fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_text_authoritative(id, text);
         /// Replaces a node's text and retires its current composition and undo branch,
@@ -955,10 +1049,12 @@ impl UiTree {
             for id in self.dirty_queue.drain(..) { self.dirty[id].0 = Dirty::empty(); }
         };
     }
+    /// Inserts a node without a logical parent, eligible to be laid out as a root.
     pub fn spawn(&mut self, kind: NodeKind, style: NodeStyle) -> NodeId {
         self.insert_node(None, kind, style)
     }
 
+    /// Borrows the primitive payload of a live node. A stale ID yields `None`.
     pub fn kind(&self, id: NodeId) -> Option<&NodeKind> {
         self.links.get(id)?;
         Some(&self.kinds[id])
@@ -1020,6 +1116,7 @@ impl UiTree {
         }
         Ok(())
     }
+    /// Reparents a live node to the end of `parent`'s child list, rejecting cycles.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), TreeError> {
         self.links.get(parent).ok_or(TreeError::MissingNode)?;
         let old = self.links.get(child).ok_or(TreeError::MissingNode)?.parent;
@@ -1078,6 +1175,8 @@ impl UiTree {
     }
 
     #[must_use]
+    /// Retires a node and its descendants, invalidating their IDs and recording removals.
+    /// Returns `false` when `id` is no longer live.
     pub fn remove_subtree(&mut self, id: NodeId) -> bool {
         if !self.links.contains_key(id) {
             return false;
@@ -1380,6 +1479,7 @@ impl UiTree {
         }
         Ok(changed)
     }
+    /// Sets the shared inherited layout direction and default text locale.
     pub fn set_root_language(&mut self, direction: Direction, locale: Option<SmolStr>) {
         let mut dirty = SmallVec::<[_; 4]>::new();
         if update(&mut self.root_direction, direction) {
@@ -1715,10 +1815,13 @@ bitflags! {
 }
 
 fields_with_defaults! {
-    /// A paint-only transform around a normalized origin within the node's layout rectangle.
+    /// A visual transform around a normalized origin within the node's layout rectangle.
+    /// Paint and hit geometry follow the transform without reflowing the layout.
     #[derive(Debug, Clone, Copy, PartialEq)]
     Transform2d {
+        /// Displacement on the x and y axes in logical pixels.
         translate: [f32; 2] = [0.0; 2],
+        /// Horizontal and vertical scale factors about the origin.
         scale: [f32; 2] = [1.0; 2],
         /// Clockwise radians in the logical Y-down plane.
         rotation: f32 = 0.0,
@@ -1732,6 +1835,7 @@ fields_with_defaults! {
         translate_z: f32 = 0.0,
         /// Camera distance in logical pixels. A non-positive value disables perspective.
         perspective: f32 = 0.0,
+        /// Pivot expressed as fractions of the box width and height.
         origin: [f32; 2] = [0.5; 2],
     }
 }

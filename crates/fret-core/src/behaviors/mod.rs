@@ -55,13 +55,38 @@ use crate::tree::{accessors, records};
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub enum KeepLifecycle { #[default] Keep, Release, Destroy, }
+    /// Retention policy for an inactive tab panel.
+    pub enum KeepLifecycle {
+        /// Keep the panel mounted with its bindings active.
+        #[default]
+        Keep,
+        /// Retain the panel while suspending inactive bindings.
+        Release,
+        /// Unmount an inactive panel and rebuild it on demand.
+        Destroy,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub enum SelectionMode { #[default] Single, Multiple, }
+    /// Number of items a collection permits in its selection.
+    pub enum SelectionMode {
+        /// At most one item can be selected.
+        #[default]
+        Single,
+        /// More than one item can be selected.
+        Multiple,
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum SelectionOp { Replace, Toggle, Extend, }
+    /// Requested change to the selection of a collection.
+    pub enum SelectionOp {
+        /// Select the target in place of the current selection.
+        Replace,
+        /// Invert whether the target is selected.
+        Toggle,
+        /// Select an ordered range from the seat's selection anchor to the target.
+        Extend,
+    }
 }
 
+/// Stable logical key of a row, independent of its retained node or current index.
 pub type RowKey = SmolStr;
 
 accessors! {

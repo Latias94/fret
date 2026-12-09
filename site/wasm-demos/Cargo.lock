@@ -170,6 +170,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dockspace"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3697b1345766166c80debf8f66e2cbb3b80657b6a72a0b1203b0cd246bbdc945"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "dockspace_chrome"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dad10e5414550ec7781f0ed837ef3cea5541a328bcc5d58bf84ab3ad56e13e59"
+dependencies = [
+ "dockspace",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -246,6 +264,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-canvas"
+version = "0.2.0"
+dependencies = [
+ "fret-core",
+ "fret-render",
+]
+
+[[package]]
 name = "fret-core"
 version = "0.2.0"
 dependencies = [
@@ -289,6 +315,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-dockspace"
+version = "0.2.0"
+dependencies = [
+ "dockspace",
+ "dockspace_chrome",
+ "fret-base",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+]
+
+[[package]]
+name = "fret-inspector"
+version = "0.2.0"
+dependencies = [
+ "fret-base",
+ "fret-canvas",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "smol_str",
+ "thiserror",
+]
+
+[[package]]
 name = "fret-render"
 version = "0.2.0"
 dependencies = [
@@ -315,10 +366,13 @@ dependencies = [
 name = "fret-web-player"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "fret-base",
  "fret-core",
  "fret-cpu",
  "fret-data",
+ "fret-dockspace",
+ "fret-inspector",
  "fret-render",
  "fret-syntax",
  "fret-ui-assets",

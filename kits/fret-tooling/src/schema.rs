@@ -8,7 +8,7 @@ use fret_data::{
     patch::CustomTagSpec,
     schema::{
         BUILTIN_TAGS, GENERAL_PROPS, PATTERNED_PROPS, PartPlacement, PropSpec, PropType,
-        canonical_property, property_aliases, selector_variants,
+        author_type_name, canonical_property, property_aliases, selector_variants,
     },
 };
 use serde::Serialize;
@@ -703,7 +703,7 @@ pub(crate) fn property_type(kind: PropType) -> (String, &'static [&'static str])
         PropType::Length => ("length".to_owned(), &[][..]),
         PropType::Scalar => ("scalar".to_owned(), &[][..]),
         PropType::Asset => ("asset".to_owned(), &[][..]),
-        PropType::Value(kind) => (format!("{kind:?}").to_ascii_lowercase(), &[][..]),
+        PropType::Value(kind) => (author_type_name(kind).to_owned(), &[][..]),
         PropType::Enum(values) => ("enum".to_owned(), values),
     }
 }
@@ -739,12 +739,10 @@ fn template_entry(
 fn collect_slots<'a>(nodes: &'a [BlueprintNode], slots: &mut BTreeSet<&'a str>) {
     for node in nodes {
         if let Some(name) = match node.tag.as_str() {
-            "slot" => node.arg(0),
-            "host_slot" => node.prop("key"),
+            "slot" => node.arg(0).and_then(BlueprintEntry::as_str),
+            "host_slot" => node.host_slot_key(),
             _ => None,
-        }
-        .and_then(BlueprintEntry::as_str)
-        {
+        } {
             slots.insert(name);
         }
         if node.tag == "use" {

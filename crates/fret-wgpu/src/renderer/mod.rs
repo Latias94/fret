@@ -74,7 +74,9 @@ type Matrix = [[f32; 4]; 4];
 /// Pipeline and batching contract for one target of a named custom material.
 #[derive(Debug)]
 pub struct MaterialDesc<'a> {
+    /// Attachment formats and raster state for which this pipeline was built.
     pub target: PassTargetKey,
+    /// Caller-created pipeline using Fret's material layout for group 0.
     pub pipeline: wgpu::RenderPipeline,
     /// The fragment shader applies `fret_clip_coverage`. Required for shaped clips and world space.
     pub shader_clipped: bool,
@@ -88,124 +90,180 @@ pub struct MaterialDesc<'a> {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RenderError {
+    /// The renderer has no implementation for a command in the draw list.
     #[error("unsupported draw command")]
     UnsupportedDrawCommand,
+    /// Clip, transform, or layer scopes are unbalanced or cross one another.
     #[error("draw list contains unbalanced or crossing clip, transform, or layer scopes")]
     UnbalancedDrawList,
+    /// A draw references an unregistered texture ID.
     #[error("texture {0:?} is not registered")]
     MissingTexture(TextureId),
+    /// An external texture's properties are incompatible with sampling by the renderer.
     #[error("external texture {id:?}: {reason}")]
-    InvalidExternalTexture { id: TextureId, reason: &'static str },
+    InvalidExternalTexture {
+        /// ID being registered or replaced.
+        id: TextureId,
+        /// Which texture requirement failed.
+        reason: &'static str,
+    },
+    /// wgpu rejected a view or bind group during external texture registration.
     #[error(
         "cannot bind external texture {id:?}. Supply a live, filterable 2D view from the renderer's device with TEXTURE_BINDING usage. {error}"
     )]
     ExternalTextureBinding {
+        /// ID being registered or replaced.
         id: TextureId,
+        /// wgpu error captured during registration.
         #[source]
         error: wgpu::Error,
     },
+    /// The backend requires the asynchronous texture registration or staging API.
     #[error(
         "external texture validation is asynchronous on this backend. Use the async texture API"
     )]
     AsyncTextureValidation,
+    /// A staging failure rolled back the texture transaction.
     #[error("texture transaction was rolled back after a staging error")]
     TextureTransactionAborted,
+    /// A prepared pass references a staged texture that was rolled back or superseded.
     #[error(
         "a staged texture used by this pass was rolled back or superseded. Prepare the pass again"
     )]
     InvalidatedTextureCandidate,
+    /// The material ID has no pipeline registered for the required target.
     #[error("custom material {0:?} is not registered for this pass target")]
     MissingMaterial(MaterialId),
+    /// A required caller bind group is absent. Carries the material ID and group index.
     #[error("custom material {0:?} requires a bind group at group {1}")]
     MissingMaterialBindGroup(MaterialId, u32),
+    /// A world-space draw uses a material without shader clipping.
     #[error("world-space material {0:?} must apply shader clipping")]
     WorldMaterialRequiresShaderClip(MaterialId),
+    /// A shaped clip contains a draw whose material lacks shader clipping.
     #[error("material {0:?} must apply shader clipping inside a shaped clip")]
     ShapedMaterialRequiresShaderClip(MaterialId),
+    /// A glyph run references an out-of-bounds glyph range.
     #[error("glyph run is outside the draw list glyph buffer")]
     InvalidGlyphRange,
+    /// A quad references an absent decoration.
     #[error("quad decoration is outside the draw list decoration buffer")]
     InvalidDecoration,
+    /// A command references a missing frame-local payload.
     #[error("draw command references data outside its draw list side table")]
     InvalidDrawPayload,
+    /// The font resolver did not supply the requested local font ID.
     #[error("font {0} could not be resolved for glyph rasterization")]
     MissingFont(u32),
+    /// The supplied face for a local font ID could not be loaded.
     #[error("font {0} contains invalid face data")]
     InvalidFont(u32),
+    /// A glyph tile could not fit within the atlas budget with live pages pinned.
     #[error("glyph atlas budget cannot accommodate the tile while live pages are pinned")]
     GlyphAtlasFull,
+    /// The frame exceeds the device's storage binding limit for instance data.
     #[error("the frame's instance data exceeds the device storage binding limit")]
     InstanceBufferFull,
+    /// The frame exceeds a device limit for uniform storage or dynamic offsets.
     #[error("the frame uniforms exceed the device buffer or dynamic offset limit")]
     UniformBufferFull,
+    /// The queue could not provide writable staging memory for the instance upload.
     #[error("the queue could not stage the instance upload")]
     InstanceUploadFailed,
+    /// Recording requires acknowledgement of the prepared state's outstanding staging upload.
     #[error("the staging upload must be submitted before drawing this pass state")]
     StagingUploadNotSubmitted,
+    /// The logical surface extent or scale is not finite and positive.
     #[error("surface size and scale must be finite and positive")]
     InvalidSurface,
+    /// The physical attachment extent is zero or exceeds the device's 2D texture limit.
     #[error("attachment extent must be nonzero and within the device's 2D texture limit")]
     InvalidAttachmentExtent,
+    /// Preparing the pass would exceed a configured GPU budget.
     #[error("GPU admission exceeded for {resource:?}: requested {requested}, limit {limit}")]
     GpuAdmissionExceeded {
+        /// Resource or operation being limited.
         resource: GpuAdmissionResource,
+        /// Amount of work or storage requested in the resource's units.
         requested: u64,
+        /// Limit in the same units as `requested`.
         limit: u64,
     },
+    /// Computing the attachment sample count overflowed.
     #[error("GPU attachment sample accounting overflowed")]
     GpuAdmissionOverflow,
+    /// The color format lacks required blending support on this device.
     #[error("color format {0:?} does not support premultiplied blending on this device")]
     UnsupportedColorFormat(wgpu::TextureFormat),
+    /// The requested sample count is unavailable for at least one attachment.
     #[error(
         "sample count {0} is unavailable for the pass attachments (Fret supports 1, 2, 4, and 8)"
     )]
     UnsupportedSampleCount(u32),
+    /// The depth or stencil options are unsupported for the attachment format.
     #[error("unsupported depth/stencil format or options")]
     InvalidDepthStencil,
+    /// The adapter or device lacks the renderer's required bindings or limits.
     #[error("adapter or device lacks the storage and dynamic uniform bindings required by Fret")]
     UnsupportedDevice,
+    /// The device has no suitable compositing target for isolated layers.
     #[error("no supported blendable and filterable color target for isolated layers")]
     UnsupportedLayerTarget,
+    /// The pass state was created by another renderer.
     #[error("pass state belongs to a different renderer")]
     ForeignPassState,
+    /// The target format or device cannot support backdrop capture and filtering.
     #[error(
         "screen backdrop blur requires a filterable scene color format and a supported blur target"
     )]
     UnsupportedBackdropTarget,
+    /// The pass's depth or stencil state is incompatible with backdrop replay.
     #[error("a backdrop prefix cannot replay depth- or stencil-masked HUD draws")]
     UnsupportedBackdropDepthStencil,
+    /// A material's backdrop pipeline differs from its main pass clipping or batching contract.
     #[error("backdrop material {0:?} must match the main pass clipping and batching modes")]
     IncompatibleBackdropMaterial(MaterialId),
+    /// The supplied scene color texture is incompatible with the backdrop capture.
     #[error(
         "backdrop source must be a copyable single-sampled 2D texture matching the pass extent and format"
     )]
     InvalidBackdropSource,
+    /// Backdrop blur was requested for a viewport other than the full attachment and depth range.
     #[error(
         "backdrop blur requires a full attachment viewport with depth range 0..1. Render each sub-viewport to a separate target, then composite it into the larger attachment"
     )]
     UnsupportedBackdropViewport,
+    /// The prepared surface's physical extent differs from the backdrop attachment size.
     #[error(
         "the prepared surface's logical extent times its scale must match the backdrop attachment size. Prepare the surface for that physical extent or use a separate target"
     )]
     BackdropExtentMismatch,
+    /// The backdrop pass used a projection other than the prepared screen projection.
     #[error("backdrop blur requires the prepared surface's screen projection. Use render_screen")]
     UnsupportedBackdropProjection,
+    /// The backdrop scissor extends outside the attachment.
     #[error("backdrop scissor must fit within the attachment")]
     InvalidBackdropScissor,
+    /// The recording scissor and backdrop prepass scissor differ.
     #[error(
         "backdrop scissor differs from the prepass. Supply the same scissor to prepare_layers_with_viewport and UiRenderPass::with_scissor"
     )]
     BackdropScissorMismatch,
+    /// Layer or backdrop commands require a successful prepass before recording.
     #[error("record prepare_layers before rendering a frame with isolated layers or backdrop blur")]
     LayersNotPrepared,
+    /// Recording a world-space surface requires an explicit projection.
     #[error("a world-space surface requires an explicit projection")]
     ProjectionRequired,
+    /// A render slot was found inside an isolated layer instead of the caller's root pass.
     #[error("render slots are only supported in the root render pass")]
     RenderSlotInIsolatedLayer,
+    /// The sandbox pass changed its prepared extent or required screen projection.
     #[error(
         "a sandbox pass requires its prepared attachment extent and, for screen UI, its normal projection"
     )]
     SandboxProjection,
+    /// A sandbox pass requested a host render slot or custom GPU pipeline.
     #[error("sandbox passes cannot invoke host render slots or custom GPU pipelines")]
     SandboxHostDraw,
 }
@@ -214,12 +272,19 @@ pub enum RenderError {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameStats {
+    /// Quad instances prepared for built-in drawing pipelines.
     pub quad_instances: u32,
+    /// Sprite instances prepared for atlas sampling.
     pub sprite_instances: u32,
+    /// Text glyph and vector icon instances prepared for atlas sampling.
     pub glyph_instances: u32,
+    /// Prepared draws sampling external texture views.
     pub external_textures: u32,
+    /// Prepared instances using registered material pipelines.
     pub custom_materials: u32,
+    /// Clip pushes and pops processed during preparation.
     pub clip_changes: u32,
+    /// Draw calls represented by the prepared batches and their composites.
     pub draw_calls: u32,
     /// Counts grouped by the reason for each draw boundary.
     pub batch_breaks: BatchBreakCounts,
@@ -244,6 +309,7 @@ pub struct FrameStats {
 }
 
 impl FrameStats {
+    /// Edits the fields of a statistics value and returns the updated value.
     pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
         edit(&mut self);
         self
@@ -441,6 +507,7 @@ impl UiPassState {
             .map_or(0, |_| self.geometry.layers.active_count)
     }
 
+    /// Returns the latest preparation statistics, including any recorded prepass work.
     pub fn last_stats(&self) -> FrameStats {
         self.last_stats
     }
@@ -567,6 +634,7 @@ impl WgpuUiRenderer {
         self.admission_limits = limits;
     }
 
+    /// Creates a reusable preparation state for one independently rendered surface.
     pub fn create_pass_state(&self) -> UiPassState {
         UiPassState {
             renderer_id: Arc::clone(&self.id),

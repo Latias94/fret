@@ -7,7 +7,9 @@ use smol_str::SmolStr;
 
 use crate::expr::EvalError;
 use crate::i18n::{LocalizedPart, Localizer};
-use crate::value::{UiObject, UiValue, ValueKind};
+#[cfg(feature = "source")]
+use crate::value::ValueKind;
+use crate::value::{UiObject, UiValue};
 
 const PLACEHOLDER: char = RichToken::PLACEHOLDER;
 const WORD_JOINER: &str = "\u{2060}";
@@ -37,6 +39,7 @@ impl SpanStyle {
         })
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn accepts(self, kind: ValueKind) -> bool {
         match self {
             Self::Color => kind == ValueKind::Color,

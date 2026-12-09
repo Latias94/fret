@@ -1194,6 +1194,190 @@ template Main {
 }
 
 #[test]
+fn w138_qualifies_button_size_comparisons_at_the_authored_name() {
+    let source = r#"enum ButtonSize { Md, Icon }
+enum OtherSize { Icon, OtherOnly }
+template Main {
+    param size: ButtonSize = Md
+    if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
+        text("caption")
+    }
+    if ((IcOn) == size) { box }
+    if (size != ButtonSize::Icon || size == otheronly) { box }
+    box {
+        let icon: ButtonSize = ButtonSize::Icon
+        if (size != icon) { text("local") }
+    }
+    box {
+        let icon = host_size
+        if (size != icon) { text("inferred local") }
+    }
+}"#;
+    let diagnostics = warnings(source, "W138");
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    let source = crate::Source::new("<source>", format!("@fret(1)\n{source}"));
+    for (issue, authored) in diagnostics.iter().zip(["icon", "IcOn"]) {
+        assert_eq!(&source.text()[issue.span.start..issue.span.end], authored);
+        assert_eq!(
+            issue.applicability,
+            Some(crate::Applicability::MachineApplicable)
+        );
+        assert_eq!(issue.edits.len(), 1);
+        assert_eq!(issue.edits[0].replacement, "ButtonSize::Icon");
+    }
+    let fixed = crate::apply_fixes(&source, &diagnostics).unwrap();
+    assert!(fixed.text().contains("if ((ButtonSize::Icon) == size)"));
+    count(fixed.text().strip_prefix("@fret(1)\n").unwrap(), "W138", 0);
+}
+
+#[test]
+fn w138_fix_uses_the_visible_import_spelling_for_the_linked_enum() {
+    use fret_data::asset::{AssetBytes, AssetUri, LoadOutcome, load_blueprint};
+    use std::sync::Arc;
+
+    let check = |source: &str| {
+        let mut provider = MemoryAssetProvider::default();
+        provider
+            .insert(
+                "sizes.fret",
+                AssetBytes::Static(b"@fret(1)\nexport enum ButtonSize { Md, Icon }"),
+            )
+            .unwrap();
+        let uri = AssetUri::new("entry.fret").unwrap();
+        provider
+            .insert(
+                uri.as_str(),
+                AssetBytes::Shared(Arc::from(source.as_bytes())),
+            )
+            .unwrap();
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut provider, &uri).unwrap() else {
+            panic!("entry should load");
+        };
+        let (compiled, diagnostics) = check_blueprint(&blueprint, &mut provider, &standard_tags());
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        assert!(
+            diagnostics
+                .iter()
+                .all(|item| item.severity != Severity::Error),
+            "{diagnostics:?}"
+        );
+        diagnostics
+            .into_iter()
+            .filter(|item| item.code.starts_with("W138"))
+            .collect::<Vec<_>>()
+    };
+    for (import, spelling) in [
+        (
+            r#"import { ButtonSize as SizeChoice } from "sizes.fret""#,
+            "SizeChoice",
+        ),
+        (r#"import "sizes.fret" as sizes"#, "sizes::ButtonSize"),
+    ] {
+        let source = crate::Source::new(
+            "entry.fret",
+            format!(
+                "@fret(1)\n{import}\nenum ButtonSize {{ Md, Other }}\n\
+                 template Main {{ param size: {spelling} = Md; if (size != icon) {{ box }} }}"
+            ),
+        );
+        let issues = check(source.text());
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].edits.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].edits[0].replacement, format!("{spelling}::Icon"));
+        let fixed = crate::apply_fixes(&source, &issues).unwrap();
+        assert_ne!(source.text(), fixed.text());
+        assert!(check(fixed.text()).is_empty());
+    }
+}
+
+#[test]
+fn w148_reports_statically_faulting_arithmetic_with_dynamic_values() {
+    let source = r#"fn advance(value: Int) -> Int = value + 3
+const high: Int = advance(2)
+const low: Int = 1
+template Main {
+    param value: Number = 5.0
+    param whole: Int = 5
+    param limit: Number = 10.0
+    param width: Length = 12px
+    let divisor = value / (-0.0)
+    let remainder = whole % 0
+    let bounded = clamp(value, (2 + 3), -1.0)
+    let exact = clamp(whole, 9_007_199_254_740_993, 9_007_199_254_740_992)
+    let named = clamp(whole, high, low)
+    let dynamic = value / limit
+    let ranged = clamp(value, limit, 1.0)
+    let ordered = clamp(value, -1.0, 1.0)
+    let equal = clamp(value, 1.0, 1.0)
+    box { width: clamp(24px, width, 12px) }
+    box { width: clamp(2rem, width, 24px) }
+    box {
+        let high = whole
+        text(f"{clamp(whole, high, low)}")
+    }
+    text(f"{divisor} {remainder} {bounded} {exact} {named} {dynamic} {ranged} {ordered} {equal}")
+}"#;
+    let issues = warnings(source, "W148");
+    assert_eq!(issues.len(), 6, "{issues:?}");
+    assert!(issues.iter().all(|issue| issue.edits.is_empty()));
+    assert!(issues[0].message.contains("division"), "{issues:?}");
+    assert!(issues[1].message.contains("remainder"), "{issues:?}");
+    assert!(
+        issues[2..]
+            .iter()
+            .all(|issue| issue.message.contains("clamp"))
+    );
+}
+
+#[test]
+fn w148_ignores_a_user_defined_clamp() {
+    count(
+        r#"fn clamp(value: Int, _low: Int, _high: Int) -> Int = value
+template Main {
+    let value = clamp(3, 2, 1)
+    text(f"{value}")
+}"#,
+        "W148",
+        0,
+    );
+}
+
+#[test]
+fn w149_detects_legacy_string_relation_values_and_ternary_branches() {
+    let source = r##"template Main {
+    param invalid: Bool = false
+    param labels: NodeRef? = null
+    col {
+        text &title("Title")
+        text &hint("Hint")
+        text &error("Error")
+        box {
+            labelled-by: "#title #hint"
+            described-by: invalid ? &hint : ("#title")
+            aria-errormessage: invalid ? "#error" : null
+        }
+        box {
+            labelled-by: labels ?? &title
+            described-by: invalid ? &hint : null
+            aria-errormessage: "#error" == "#hint" ? &error : null
+            aria-label: "#title"
+        }
+    }
+}"##;
+    let issues = warnings(source, "W149");
+    assert_eq!(issues.len(), 3, "{issues:?}");
+    let source = format!("@fret(1)\n{source}");
+    for (issue, literal) in
+        issues
+            .iter()
+            .zip([r##""#title #hint""##, r##""#title""##, r##""#error""##])
+    {
+        assert_eq!(&source[issue.span.start..issue.span.end], literal);
+        assert!(issue.edits.is_empty());
+    }
+}
+
+#[test]
 fn w139_parent_text_color_not_inherited_flags_unstyled_descendant_text() {
     // 1. Inline parent color + nested unstyled text -> W139 = 1 with related parent span.
     let diags = warnings(

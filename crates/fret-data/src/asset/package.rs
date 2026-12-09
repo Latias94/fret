@@ -22,12 +22,15 @@ pub struct PackageRoots {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
+/// A package root violates the asset URI rules.
 pub enum PackageRootError {
     #[error("invalid package root `{0}`: expected `@org/pkg`")]
+    /// Invalid package root spelling.
     Invalid(SmolStr),
 }
 
 impl PackageRoots {
+    /// Creates an empty package-root table.
     pub const fn new() -> Self {
         Self {
             roots: BTreeSet::new(),
@@ -58,6 +61,7 @@ impl PackageRoots {
         self.roots.contains(package)
     }
 
+    /// Iterates over the registered package identifiers.
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.roots.iter().map(SmolStr::as_str)
     }

@@ -14,197 +14,614 @@ use super::{
 };
 use super::{canonical_json as json, effective};
 
+/// Current JSON revision of the tag descriptor format.
 pub const DESCRIPTOR_SCHEMA: u32 = 1;
 pub(crate) const MAX_NAMED_PAYLOAD_FIELDS: usize = 1024;
 
 macro_rules! record {
-    ($(pub struct $name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? $(; $private:ident: $private_ty:ty)? })*) => {
-        $(#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    ($($(#[$doc:meta])* pub struct $name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? $(; $private:ident: $private_ty:ty)? })*) => {
+        $($(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct $name { $($(#[$attr])* pub $field: $ty,)* $(#[serde(skip)] $private: $private_ty)? })*
     };
 }
 
 macro_rules! closed_enum {
-    ($name:ident { $($variant:ident),+ }) => {
+    ($(#[$doc:meta])* $name:ident { $($(#[$attr:meta])* $variant:ident),+ $(,)? }) => {
+        $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "kebab-case")]
-        pub enum $name { $($variant),+ }
+        pub enum $name { $($(#[$attr])* $variant),+ }
     };
 }
 
-closed_enum!(BindingMode { Fixed, Read, Write });
-closed_enum!(CommitPolicy {
-    Change,
-    Blur,
-    Enter
-});
-closed_enum!(Placement {
-    Root,
-    Child,
-    Descendant,
-    DescendantOf,
-    ChildOrChildOf
-});
-closed_enum!(PropertyEffect {
-    A11y,
-    Control,
-    Hit,
-    Identity,
-    Layout,
-    Match,
-    Paint,
-    Privacy
-});
-closed_enum!(OutputOwner { Controller, Core });
-closed_enum!(OutputVisibility { Public, Secret });
-closed_enum!(OutputUse {
-    Value,
-    Paint,
-    PresenceBit,
-    Attribute,
-    Semantics,
-    Input,
-    Layout
-});
-closed_enum!(PublicCardinality { One, Optional });
-closed_enum!(AdapterTopology { Fixed, Bounded });
-closed_enum!(PartRole { Primary, Decorator });
-closed_enum!(VariantKind { Enum, Tagged });
-closed_enum!(SlotMode {
-    Fragment,
-    Anchor,
-    Relay
-});
-closed_enum!(UniformType {
-    Float,
-    Vec2,
-    Vec3,
-    Vec4,
-    U32
-});
-closed_enum!(UniformSemantic { LinearRgba });
+closed_enum! {
+    /// How an authored value is supplied to a property.
+    BindingMode {
+        /// A fixed value supplied at the declaration.
+        Fixed,
+        /// A read-only binding evaluated by the runtime.
+        Read,
+        /// A binding with a writable settlement route.
+        Write,
+    }
+}
+closed_enum! {
+    /// Event that commits a pending value edit.
+    CommitPolicy {
+        /// Commit when the value changes.
+        Change,
+        /// Commit when the editor loses focus.
+        Blur,
+        /// Commit when the user submits with Enter.
+        Enter,
+    }
+}
+closed_enum! {
+    /// Required relationship between a part and its declared owner.
+    Placement {
+        /// The part is the control root.
+        Root,
+        /// The part is a direct child of the root.
+        Child,
+        /// The part is any descendant of the root.
+        Descendant,
+        /// The part is a descendant of the named parent part.
+        DescendantOf,
+        /// The part is a direct child of the root or of the named parent part.
+        ChildOrChildOf,
+    }
+}
+closed_enum! {
+    /// Runtime phases or capabilities affected by a property.
+    PropertyEffect {
+        /// Accessibility and semantic projection.
+        A11y,
+        /// Controller state and edit behavior.
+        Control,
+        /// Hit testing and input routing.
+        Hit,
+        /// Retained or public identity.
+        Identity,
+        /// Layout and measurement.
+        Layout,
+        /// Selector matching.
+        Match,
+        /// Draw command extraction and rendering.
+        Paint,
+        /// Visibility of protected state.
+        Privacy,
+    }
+}
+closed_enum! {
+    /// Runtime layer publishing an output.
+    OutputOwner {
+        /// The attached controller owns the output.
+        Controller,
+        /// The retained core owns the output.
+        Core,
+    }
+}
+closed_enum! {
+    /// Visibility of an output to authoring and observation surfaces.
+    OutputVisibility {
+        /// Public consumers may observe the output.
+        Public,
+        /// The output is protected by the privacy boundary.
+        Secret,
+    }
+}
+closed_enum! {
+    /// Admitted consumer of a projected runtime output.
+    OutputUse {
+        /// Typed data binding.
+        Value,
+        /// Paint-only projection.
+        Paint,
+        /// Logical presence bit.
+        PresenceBit,
+        /// Runtime state attribute.
+        Attribute,
+        /// Semantic or accessibility projection.
+        Semantics,
+        /// Input routing state.
+        Input,
+        /// Layout projection.
+        Layout,
+    }
+}
+closed_enum! {
+    /// Maximum and minimum cardinality of a public styling endpoint.
+    PublicCardinality {
+        /// Exactly one live endpoint.
+        One,
+        /// Zero or one live endpoint.
+        Optional,
+    }
+}
+closed_enum! {
+    /// Topology promised by rows supplied to a virtual adapter.
+    AdapterTopology {
+        /// All occupants have the same fixed retained topology.
+        Fixed,
+        /// Occupant topology may vary within admitted bounds.
+        Bounded,
+    }
+}
+closed_enum! {
+    /// Controller attachment role of a part.
+    PartRole {
+        /// Owns the primary interaction.
+        Primary,
+        /// Attaches to an existing primary interaction.
+        Decorator,
+    }
+}
+closed_enum! {
+    /// Representation of a closed choice among authored cases.
+    VariantKind {
+        /// Nominal enum with case-specific payloads.
+        Enum,
+        /// Record union with an explicit tag field.
+        Tagged,
+    }
+}
+closed_enum! {
+    /// How a slot inserts or forwards caller content.
+    SlotMode {
+        /// Inserts caller content at the slot.
+        Fragment,
+        /// Inserts content under a retained anchor.
+        Anchor,
+        /// Forwards caller content to a nested slot.
+        Relay,
+    }
+}
+closed_enum! {
+    /// Portable scalar or vector type of a material uniform field.
+    UniformType {
+        /// A 32-bit floating-point scalar.
+        Float,
+        /// Two 32-bit floating-point components.
+        Vec2,
+        /// Three 32-bit floating-point components.
+        Vec3,
+        /// Four 32-bit floating-point components.
+        Vec4,
+        /// A 32-bit unsigned integer.
+        U32,
+    }
+}
+closed_enum! {
+    /// Additional authoring interpretation of a material uniform.
+    UniformSemantic {
+        /// Four components representing a linear RGBA color.
+        LinearRgba,
+    }
+}
 
 record! {
+    /// Authoring schema of a native or host-registered tag.
     pub struct TagDescriptor {
-        schema: u32, package: String, key: String, contract: u32, behavior: String,
-        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] capabilities: BTreeSet<String>,
+        /// Revision of the descriptor JSON format.
+        schema: u32,
+        /// Package providing the behavior.
+        package: String,
+        /// Stable authored tag key within the package.
+        key: String,
+        /// Revision of the runtime behavior contract.
+        contract: u32,
+        /// Runtime behavior registration used for this descriptor.
+        behavior: String,
+        /// Capabilities needed to use this tag.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        capabilities: BTreeSet<String>,
+        /// Local property contracts declared by the tag.
         properties: Vec<PropertyDescriptor>,
-        #[serde(deserialize_with = "required_nullable")] positional: Option<String>,
-        forward_groups: Vec<GroupDescriptor>, variants: Vec<VariantDescriptor>, slots: Vec<SlotDescriptor>,
-        ports: Vec<PortDescriptor>, parts: Vec<PartDescriptor>, events: Vec<EventDescriptor>,
-        outputs: Vec<OutputDescriptor>, focus: FocusDescriptor,
-        #[serde(deserialize_with = "required_nullable")] active_descendant: Option<String>,
-        public_parts: Vec<PublicPartDescriptor>, adapters: Vec<AdapterDescriptor>,
-        #[serde(deserialize_with = "required_nullable")] reset_contract: Option<ResetDescriptor>,
-        material_uniforms: Vec<UniformDescriptor>, types: Vec<TypeDescriptor>,
-        assets: Vec<AssetDescriptor>, directives: Vec<DirectiveDescriptor>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")] property_coercions: Vec<PropertyCoercionDescriptor>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")] port_domains: Vec<PortDomainDescriptor>,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] template_ref_props: BTreeSet<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] virtual_source: Option<VirtualSourceDescriptor>;
+        /// Property taking the positional argument, when supported.
+        #[serde(deserialize_with = "required_nullable")]
+        positional: Option<String>,
+        /// Property groups exposed to the caller's root overrides.
+        forward_groups: Vec<GroupDescriptor>,
+        /// Named choices used by properties and payloads.
+        variants: Vec<VariantDescriptor>,
+        /// Content and relay slots exposed to the caller.
+        slots: Vec<SlotDescriptor>,
+        /// Editable value and presence ports.
+        ports: Vec<PortDescriptor>,
+        /// Requirements for authored controller attachments.
+        parts: Vec<PartDescriptor>,
+        /// Events available to handlers on the tag.
+        events: Vec<EventDescriptor>,
+        /// Projected values and capabilities supplied by the tag.
+        outputs: Vec<OutputDescriptor>,
+        /// Keyboard focus ownership contract.
+        focus: FocusDescriptor,
+        /// Part providing the active-descendant target.
+        #[serde(deserialize_with = "required_nullable")]
+        active_descendant: Option<String>,
+        /// Part endpoints exposed for external styling.
+        public_parts: Vec<PublicPartDescriptor>,
+        /// Virtual data adapters accepted by the tag.
+        adapters: Vec<AdapterDescriptor>,
+        /// Lifecycle resets applied on occupant replacement.
+        #[serde(deserialize_with = "required_nullable")]
+        reset_contract: Option<ResetDescriptor>,
+        /// Reflected fields in the tag's material uniforms.
+        material_uniforms: Vec<UniformDescriptor>,
+        /// Named payload and property types referenced by the descriptor.
+        types: Vec<TypeDescriptor>,
+        /// Asset formats required by the tag.
+        assets: Vec<AssetDescriptor>,
+        /// Authoring directives available on the tag.
+        directives: Vec<DirectiveDescriptor>,
+        /// Conversions from authored to runtime properties.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        property_coercions: Vec<PropertyCoercionDescriptor>,
+        /// Value-domain refinements for edit ports.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        port_domains: Vec<PortDomainDescriptor>,
+        /// Properties that name a checked template.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        template_ref_props: BTreeSet<String>,
+        /// Admitted data origin of virtual rows.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        virtual_source: Option<VirtualSourceDescriptor>;
         canonical_input: CanonicalInput
     }
-    pub struct PropertyCoercionDescriptor { property: String, runtime: String, conversion: PropertyCoercion }
+    /// Conversion from an authored property to one used by the runtime.
+    pub struct PropertyCoercionDescriptor {
+        /// Property supplied by the author.
+        property: String,
+        /// Property consumed by the runtime implementation.
+        runtime: String,
+        /// Conversion applied before using the value.
+        conversion: PropertyCoercion,
+    }
+    /// Constraints refining the authored type of an edit port.
     pub struct PortDomainDescriptor {
+        /// Identifier of the constrained port.
         port: String,
-        #[serde(default, skip_serializing_if = "is_false")] row_key: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] integer_prop: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] nullable_prop: Option<String>,
+        /// Whether the port accepts a stable collection key.
+        #[serde(default, skip_serializing_if = "is_false")]
+        row_key: bool,
+        /// Property that selects the integer value domain.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        integer_prop: Option<String>,
+        /// Property that permits null on the port.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        nullable_prop: Option<String>,
     }
-    pub struct VirtualSourceDescriptor { slot: String, rows: String }
+    /// Authoring contract for an inline virtual row source.
+    pub struct VirtualSourceDescriptor {
+        /// Slot owning the inline source.
+        slot: String,
+        /// Property supplying the slot's row values.
+        rows: String,
+    }
+    /// Type, binding, and effect contract of one authored property.
     pub struct PropertyDescriptor {
-        key: String, #[serde(rename = "type")] kind: String, nullable: bool,
-        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] modes: BTreeSet<BindingMode>, forward: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] port: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] aliases: BTreeSet<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] codec: Option<String>,
-        #[serde(default, skip_serializing_if = "is_false")] required: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")] default: Option<WireValue>,
-        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] effects: BTreeSet<PropertyEffect>,
+        /// Canonical authored name.
+        key: String,
+        /// Author type accepted by the property.
+        #[serde(rename = "type")]
+        kind: String,
+        /// Whether the value may be null.
+        nullable: bool,
+        /// Admitted binding modes.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        modes: BTreeSet<BindingMode>,
+        /// Whether callers can forward this property as a root override.
+        forward: bool,
+        /// Value or presence port associated with the property.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        port: Option<String>,
+        /// Alternative spellings accepted by the descriptor.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        aliases: BTreeSet<String>,
+        /// Codec used for the value, when specialized.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        codec: Option<String>,
+        /// Whether the author must supply a value.
+        #[serde(default, skip_serializing_if = "is_false")]
+        required: bool,
+        /// Default used when the property is omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
+        default: Option<WireValue>,
+        /// Runtime effects associated with this property.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        effects: BTreeSet<PropertyEffect>,
     }
+    /// Named group of properties exposed for forwarding.
     pub struct GroupDescriptor {
+        /// Stable name of the style group.
         id: String,
-        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] properties: BTreeSet<String>,
+        /// Canonical names of the properties in the group.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        properties: BTreeSet<String>,
     }
+    /// Named declaration of a closed choice among variants.
     pub struct VariantDescriptor {
-        id: String, kind: VariantKind, cases: Vec<VariantCaseDescriptor>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] tag_field: Option<String>,
-    }
-    pub struct VariantCaseDescriptor {
-        name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] payload: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] fields: Option<Vec<NamedPayloadField>>,
-    }
-    pub struct SlotDescriptor {
-        id: String, mode: SlotMode, exports: Vec<SlotExportDescriptor>, required: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] part: Option<String>,
-    }
-    pub struct SlotExportDescriptor {
-        name: String, #[serde(rename = "type")] kind: String, nullable: bool,
-    }
-    pub struct PortDescriptor {
-        id: String, property: String,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] default: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] request: Option<String>,
-        phase: PortPhase, commit: Vec<CommitPolicy>,
-    }
-    pub struct PartDescriptor {
-        id: String, role: PartRole, placement: Placement, min: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] parent: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] required_when: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] max: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] key: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] pair: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] routes: BTreeSet<String>,
-    }
-    pub struct EventDescriptor { key: String, owner: String, payload: PayloadDescriptor }
-    pub struct NamedPayloadField {
-        name: String, #[serde(rename = "type")] kind: String, nullable: bool,
-    }
-    pub struct OutputDescriptor { key: String, source: String, owner: OutputOwner,
-        #[serde(rename = "type")] kind: String, visibility: OutputVisibility, #[serde(rename = "use")] usage: OutputUse }
-    pub struct FocusDescriptor { owner: String, parked_input: bool }
-    pub struct PublicPartDescriptor { key: String, part: String, cardinality: PublicCardinality, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] style_groups: BTreeSet<String> }
-    pub struct AdapterDescriptor {
-        id: String, viewport: String, topology: AdapterTopology, dimensions: u32,
-        capacity: u32, reset: String, lease: String,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] row_type: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] cell_type: Option<String>,
-        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] writable_fields: BTreeSet<String>,
-    }
-    pub struct ResetDescriptor {
+        /// Name of the variant type.
         id: String,
-        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] revoke: BTreeSet<String>,
-        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] restore: BTreeSet<String>,
+        /// Representation of the choice on the wire.
+        kind: VariantKind,
+        /// Cases admitted by the variant type.
+        cases: Vec<VariantCaseDescriptor>,
+        /// Discriminant field for a tagged variant type.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        tag_field: Option<String>,
     }
+    /// One case of a declared variant type.
+    pub struct VariantCaseDescriptor {
+        /// Unqualified case name.
+        name: String,
+        /// Authored type of the case's single payload.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        payload: Option<String>,
+        /// Named fields of a record payload.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        fields: Option<Vec<NamedPayloadField>>,
+    }
+    /// Content supply and projection contract of a slot.
+    pub struct SlotDescriptor {
+        /// Authored slot name.
+        id: String,
+        /// How supplied content is inserted or forwarded.
+        mode: SlotMode,
+        /// Values made visible to the slot content.
+        exports: Vec<SlotExportDescriptor>,
+        /// Whether the caller must supply this slot.
+        required: bool,
+        /// Retained anchor part associated with the slot.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        part: Option<String>,
+    }
+    /// A typed value exposed to content supplied through a slot.
+    pub struct SlotExportDescriptor {
+        /// Name visible to the supplied content.
+        name: String,
+        /// Author type of the projected value.
+        #[serde(rename = "type")]
+        kind: String,
+        /// Whether the projected value may be null.
+        nullable: bool,
+    }
+    /// Authoring contract for an editable controller port.
+    pub struct PortDescriptor {
+        /// Stable port identifier.
+        id: String,
+        /// Property supplying the live port value.
+        property: String,
+        /// Property supplying the port's default value.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        default: Option<String>,
+        /// Event used to propose a change to the host.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        request: Option<String>,
+        /// Settlement phase of the port.
+        phase: PortPhase,
+        /// Commit policies accepted by the port.
+        commit: Vec<CommitPolicy>,
+    }
+    /// Attachment requirements for one authored controller part.
+    pub struct PartDescriptor {
+        /// Name used by the part annotation.
+        id: String,
+        /// Interaction role of the attached controller.
+        role: PartRole,
+        /// Required placement relative to the owner.
+        placement: Placement,
+        /// Minimum number of occurrences.
+        min: u32,
+        /// Parent part named by a relative placement rule.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        parent: Option<String>,
+        /// Property activating the minimum occurrence count.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        required_when: Option<String>,
+        /// Maximum occurrence count, when bounded.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        max: Option<u32>,
+        /// Property used as a logical key for repeated parts.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        key: Option<String>,
+        /// Other part paired by the logical key.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        pair: Option<String>,
+        /// Secondary interaction routes claimed by the part.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        routes: BTreeSet<String>,
+    }
+    /// An authored event and its payload contract.
+    pub struct EventDescriptor {
+        /// Name used by a handler.
+        key: String,
+        /// Owning runtime behavior or event source.
+        owner: String,
+        /// Shape of the event's inputs.
+        payload: PayloadDescriptor,
+    }
+    /// A member of a structured event or variant payload.
+    pub struct NamedPayloadField {
+        /// Name bound by an authored handler or pattern.
+        name: String,
+        /// Author type of the field.
+        #[serde(rename = "type")]
+        kind: String,
+        /// Whether the field may contain null.
+        nullable: bool,
+    }
+    /// A runtime value or presentation state published by a tag.
+    pub struct OutputDescriptor {
+        /// Public output name.
+        key: String,
+        /// Runtime channel supplying the output.
+        source: String,
+        /// Runtime layer that owns the output.
+        owner: OutputOwner,
+        /// Author type of the output value.
+        #[serde(rename = "type")]
+        kind: String,
+        /// Observation and privacy contract of the output.
+        visibility: OutputVisibility,
+        /// Consumer class admitted for this output.
+        #[serde(rename = "use")]
+        usage: OutputUse,
+    }
+    /// Focus and parked-input behavior of a tag.
+    pub struct FocusDescriptor {
+        /// Root or part owning input focus.
+        owner: String,
+        /// Whether a parked owner may keep its input session alive.
+        parked_input: bool,
+    }
+    /// A part exposed to other modules as a styling endpoint.
+    pub struct PublicPartDescriptor {
+        /// Public endpoint name.
+        key: String,
+        /// Declared part serving the endpoint.
+        part: String,
+        /// Number of live parts allowed for the endpoint.
+        cardinality: PublicCardinality,
+        /// Style groups that callers are allowed to apply.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        style_groups: BTreeSet<String>,
+    }
+    /// A virtualized layout adapter accepted by a tag.
+    pub struct AdapterDescriptor {
+        /// Stable identifier used by authored virtual declarations.
+        id: String,
+        /// Part providing the visible bounds.
+        viewport: String,
+        /// Topology permitted for a live occupant.
+        topology: AdapterTopology,
+        /// Number of logical axes.
+        dimensions: u32,
+        /// Maximum number of admitted live occupants.
+        capacity: u32,
+        /// Reset contract applied when a slot is recycled.
+        reset: String,
+        /// Lease contract used to validate occupant identity.
+        lease: String,
+        /// Type supplied by a row adapter.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        row_type: Option<String>,
+        /// Type supplied by a cell adapter.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        cell_type: Option<String>,
+        /// Fields whose adapters may offer a write route.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        writable_fields: BTreeSet<String>,
+    }
+    /// Changes required when a retained slot acquires a new occupant.
+    pub struct ResetDescriptor {
+        /// Stable identifier for the reset contract.
+        id: String,
+        /// Transient capabilities invalidated for the previous occupant.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        revoke: BTreeSet<String>,
+        /// Values or policies restored before reuse.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        restore: BTreeSet<String>,
+    }
+    /// Reflected material field available to authoring.
     pub struct UniformDescriptor {
-        name: String, #[serde(rename = "type")] kind: UniformType, offset: u32, required: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] semantic: Option<UniformSemantic>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")] default: Option<WireValue>,
+        /// Authored field name.
+        name: String,
+        /// Storage type of the uniform field.
+        #[serde(rename = "type")]
+        kind: UniformType,
+        /// Byte offset within the registered uniform layout.
+        offset: u32,
+        /// Whether a declaration must supply the field.
+        required: bool,
+        /// Additional interpretation applied to the stored components.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        semantic: Option<UniformSemantic>,
+        /// Canonical default value of the field, when supplied.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
+        default: Option<WireValue>,
     }
-    pub struct TypeDescriptor { id: String, codec: String, fields: Vec<FieldDescriptor> }
-    pub struct FieldDescriptor { key: String, #[serde(rename = "type")] kind: String, nullable: bool, required: bool, writable: bool }
-    pub struct AssetDescriptor { id: String, codec: String, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] capabilities: BTreeSet<String> }
-    pub struct DirectiveDescriptor { key: String, payload: String, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] owners: BTreeSet<String>, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] capabilities: BTreeSet<String>, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] dependencies: BTreeSet<String> }
+    /// A named data type exposed by a tag descriptor.
+    pub struct TypeDescriptor {
+        /// Name used in authored type references.
+        id: String,
+        /// Registered wire codec identifier.
+        codec: String,
+        /// Declared fields of the type.
+        fields: Vec<FieldDescriptor>,
+    }
+    /// One field of a named data type.
+    pub struct FieldDescriptor {
+        /// Canonical field name.
+        key: String,
+        /// Author type of the field.
+        #[serde(rename = "type")]
+        kind: String,
+        /// Whether the field admits null.
+        nullable: bool,
+        /// Whether the field must be present.
+        required: bool,
+        /// Whether a host adapter can expose a writer for the field.
+        writable: bool,
+    }
+    /// An asset kind consumed by a tag.
+    pub struct AssetDescriptor {
+        /// Identifier of the asset kind.
+        id: String,
+        /// Registered codec for asset references of this kind.
+        codec: String,
+        /// Capabilities required to resolve or use the asset.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        capabilities: BTreeSet<String>,
+    }
+    /// A tag-specific authoring directive.
+    pub struct DirectiveDescriptor {
+        /// Name used in source.
+        key: String,
+        /// Authoring contract of the directive payload.
+        payload: String,
+        /// Node or declaration kinds that may own the directive.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        owners: BTreeSet<String>,
+        /// Capabilities required by the directive.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        capabilities: BTreeSet<String>,
+        /// Other declarations or interfaces required by the directive.
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")]
+        dependencies: BTreeSet<String>,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+/// Contract for the payload of one authored event.
 pub enum PayloadDescriptor {
+    /// The event takes no payload.
     None {},
+    /// The event takes one typed value.
     Value {
         #[serde(rename = "type")]
+        /// Canonical type of the value.
         kind: String,
+        /// Whether the value admits null.
         nullable: bool,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "present"
         )]
+        /// Optional codec identifier for the value representation.
         codec: Option<String>,
     },
+    /// The event takes a record of named fields.
     Fields {
+        /// Declared fields of the payload record.
         fields: Vec<NamedPayloadField>,
     },
 }
@@ -221,7 +638,7 @@ where
         if key.is_empty()
             || previous
                 .as_ref()
-                .is_some_and(|prev| prev.encode_utf16().cmp(key.encode_utf16()).is_ge())
+                .is_some_and(|prev| json::compare_keys(prev, &key).is_ge())
         {
             return Err(serde::de::Error::custom(
                 "set must contain unique, nonempty members in UTF-16 order",
@@ -242,7 +659,7 @@ fn serialize_set<S: serde::Serializer, T: Serialize>(
         .map(|value| json::set_key(value).map(|key| (key, value)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(serde::ser::Error::custom)?;
-    entries.sort_unstable_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+    entries.sort_unstable_by(|(left, _), (right, _)| json::compare_keys(left, right));
     serializer.collect_seq(entries.into_iter().map(|(_, value)| value))
 }
 
@@ -282,6 +699,7 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("invalid tag descriptor: {0}")]
+/// A descriptor or engine schema fails parsing or semantic validation.
 pub struct DescriptorError(pub String);
 
 fn require(condition: bool, message: impl Into<String>) -> Result<(), DescriptorError> {
@@ -335,42 +753,30 @@ fn valid_kind_at_depth(kind: &str, descriptor: &TagDescriptor, depth: usize) -> 
 }
 
 fn builtin_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "Null"
-            | "Bool"
-            | "String"
-            | "Int"
-            | "I64"
-            | "u64"
-            | "U64"
-            | "Number"
-            | "F64"
-            | "Any"
-            | "Value"
-            | "RowKey"
-            | "Scalar"
-            | "Color"
-            | "Length"
-            | "Size"
-            | "TrackSize"
-            | "Duration"
-            | "Angle"
-            | "Vec2"
-            | "Vec3"
-            | "Vec4"
-            | "Asset"
-            | "NodeRef"
-            | "Texture"
-            | "Material"
-            | "Object"
-            | "List"
-            | "Filter"
-            | "Action"
-            | "Role"
-            | "PartName"
-            | "RichText"
-    )
+    crate::ValueKind::from_author_type_name(kind).is_some()
+        || matches!(
+            kind,
+            "I64"
+                | "U64"
+                | "F64"
+                | "Any"
+                | "Value"
+                | "RowKey"
+                | "Scalar"
+                | "Size"
+                | "TrackSize"
+                | "Duration"
+                | "Angle"
+                | "Asset"
+                | "NodeRef"
+                | "Material"
+                | "List"
+                | "Filter"
+                | "Action"
+                | "Role"
+                | "PartName"
+                | "RichText"
+        )
 }
 
 fn valid_separate_nullable(kind: &str, d: &TagDescriptor) -> bool {
@@ -620,6 +1026,7 @@ fn finite_f32(value: &WireValue) -> bool {
     matches!(value, WireValue::Number(number) if (number.get() as f32).is_finite())
 }
 
+/// Validates internal consistency and all references in a tag descriptor.
 pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorError> {
     let d = descriptor;
     require(
@@ -1195,6 +1602,7 @@ impl AdapterDescriptor {
 }
 
 impl TagDescriptor {
+    /// Parses a strict descriptor JSON document and validates its contract.
     pub fn from_json(source: &str) -> Result<Self, DescriptorError> {
         Self::from_json_value(json::parse_descriptor_json(source).map_err(json_error)?)
     }
@@ -1227,6 +1635,7 @@ impl TagDescriptor {
         }
     }
 
+    /// Returns the SHA-256 digest of the canonical descriptor.
     pub fn digest(&self) -> String {
         super::sha256::digest(self.canonical_json().as_bytes())
     }
@@ -1248,6 +1657,7 @@ impl TagDescriptor {
             })
     }
 
+    /// Returns the tag's effective properties, including inherited common properties.
     pub fn effective_properties(&self) -> Vec<Cow<'_, PropertyDescriptor>> {
         let keys = self
             .properties
@@ -1265,6 +1675,7 @@ impl TagDescriptor {
             .collect()
     }
 
+    /// Reports whether the requested property may be forwarded in this style group and binding mode.
     pub fn allows_forward(&self, name: &str, group: StyleGroup, mode: BindingMode) -> bool {
         self.effective_property(name).is_some_and(|property| {
             property.forward
@@ -1277,10 +1688,12 @@ impl TagDescriptor {
         })
     }
 
+    /// Finds a declared component part by ID.
     pub fn part(&self, id: &str) -> Option<&PartDescriptor> {
         self.parts.iter().find(|part| part.id == id)
     }
 
+    /// Finds a declared value output by its public name.
     pub fn value_output(&self, name: &str) -> Option<&OutputDescriptor> {
         self.outputs.iter().find(|output| {
             output.key == name
@@ -1317,6 +1730,7 @@ impl<'de> Deserialize<'de> for DescriptorCatalog {
 }
 
 impl DescriptorCatalog {
+    /// Parses and validates the descriptors in a catalog document.
     pub fn from_json(source: &str) -> Result<Self, DescriptorError> {
         let json::JsonValue::Array(values) =
             json::parse_descriptor_json(source).map_err(json_error)?
@@ -1331,6 +1745,7 @@ impl DescriptorCatalog {
         }
         Ok(catalog)
     }
+    /// Validates and adds a tag descriptor to the catalog.
     pub fn register(&mut self, descriptor: TagDescriptor) -> Result<(), DescriptorError> {
         validate_descriptor(&descriptor)?;
         let id = (descriptor.package.clone(), descriptor.key.clone());
@@ -1341,9 +1756,11 @@ impl DescriptorCatalog {
         self.tags.insert(id, descriptor);
         Ok(())
     }
+    /// Finds the descriptor for a package and stable tag key.
     pub fn get(&self, package: &str, key: &str) -> Option<&TagDescriptor> {
         self.tags.get(&(package.into(), key.into()))
     }
+    /// Iterates through the registered descriptors.
     pub fn iter(&self) -> impl Iterator<Item = &TagDescriptor> {
         self.tags.values()
     }
@@ -1429,6 +1846,7 @@ impl DescriptorCatalog {
         self.validate_behavior(package, registration.tag, &actual.digest())
     }
 
+    /// Checks that the registered descriptor matches the runtime behavior contract.
     pub fn validate_behavior(
         &self,
         package: &str,
@@ -1443,15 +1861,12 @@ impl DescriptorCatalog {
 }
 
 fn property_kind(kind: PropType) -> String {
-    use crate::ValueKind;
+    use crate::{ValueKind, schema::author_type_name};
     match kind {
         PropType::Any => "Value".into(),
-        PropType::Scalar | PropType::Value(ValueKind::F64) => "Number".into(),
-        PropType::Value(ValueKind::I64) => "Int".into(),
-        PropType::Value(ValueKind::U64) => "u64".into(),
-        PropType::Value(ValueKind::List) => "List<Value?>".into(),
-        PropType::Value(ValueKind::Str) | PropType::Text | PropType::Enum(_) => "String".into(),
-        PropType::Value(kind) => format!("{kind:?}"),
+        PropType::Scalar => author_type_name(ValueKind::F64).into(),
+        PropType::Text | PropType::Enum(_) => author_type_name(ValueKind::Str).into(),
+        PropType::Value(kind) => author_type_name(kind).into(),
         kind => format!("{kind:?}"),
     }
 }
@@ -1468,7 +1883,11 @@ fn project_property(tag: &str, prop: PropSpec) -> PropertyDescriptor {
         key: prop.name.into(),
         kind,
         nullable,
-        modes: [BindingMode::Fixed, BindingMode::Read].into(),
+        modes: if tag == "host_slot" && prop.name == "key" {
+            [BindingMode::Fixed].into()
+        } else {
+            [BindingMode::Fixed, BindingMode::Read].into()
+        },
         forward: !groups.is_empty(),
         port: None,
         aliases: super::property_aliases(tag, prop.name)

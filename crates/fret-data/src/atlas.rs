@@ -26,28 +26,37 @@ const MAX_SPRITES: usize = 65_536;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
+/// An atlas or sprite failed parsing or validation.
 pub enum AtlasError {
     #[error("invalid atlas JSON: {0}")]
+    /// The atlas metadata is not valid JSON.
     Json(#[from] serde_json::Error),
     #[error("invalid atlas: {0}")]
+    /// The metadata violates a resource map invariant.
     Invalid(String),
 }
 
 /// An atlas image whose texture registration is owned by the caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtlasPage {
+    /// Asset URI of the packed image.
     pub image: AssetUri,
+    /// Dimensions of the packed page in pixels.
     pub size: [u32; 2],
 }
 
 /// An integer rectangle in packed atlas pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtlasRect {
+    /// Left edge of the rectangle in pixels.
     pub x: u32,
+    /// Top edge of the rectangle in pixels.
     pub y: u32,
     #[serde(rename = "w")]
+    /// Horizontal extent in pixels.
     pub width: u32,
     #[serde(rename = "h")]
+    /// Vertical extent in pixels.
     pub height: u32,
 }
 
@@ -87,18 +96,29 @@ impl AtlasRect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AtlasSlice {
+    /// Three horizontal slices with a stretchable center.
     Horizontal {
+        /// Width of the left cap in pixels.
         left: u32,
+        /// Width of the right cap in pixels.
         right: u32,
     },
+    /// Three vertical slices with a stretchable center.
     Vertical {
+        /// Height of the top cap in pixels.
         top: u32,
+        /// Height of the bottom cap in pixels.
         bottom: u32,
     },
+    /// Nine slices with fixed corner caps.
     Nine {
+        /// Width of the left cap in pixels.
         left: u32,
+        /// Height of the top cap in pixels.
         top: u32,
+        /// Width of the right cap in pixels.
         right: u32,
+        /// Height of the bottom cap in pixels.
         bottom: u32,
     },
 }
@@ -143,7 +163,9 @@ impl AtlasSlice {
 /// A named sprite's offline metadata, without a runtime texture ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtlasSprite {
+    /// Page index in the resource map.
     pub page: u16,
+    /// Rectangle of the packed sprite on its page.
     pub frame: AtlasRect,
     /// Original, unrotated image size before trimming.
     pub source_size: [u32; 2],
@@ -151,14 +173,17 @@ pub struct AtlasSprite {
     pub trim_offset: [u32; 2],
     /// The packer stored the visible pixels rotated 90 degrees clockwise.
     pub rotated: bool,
+    /// Optional authored slice borders for scaled rendering.
     pub slice: Option<AtlasSlice>,
 }
 
 impl AtlasSprite {
+    /// Returns the dimensions of the visible content before packing rotation.
     pub const fn visible_size(self) -> [u32; 2] {
         self.frame.visible_size(self.rotated)
     }
 
+    /// Reports whether the packed frame omits part of the original sprite rectangle.
     pub fn is_trimmed(self) -> bool {
         self.trim_offset != [0, 0] || self.visible_size() != self.source_size
     }
@@ -178,8 +203,13 @@ impl AtlasSprite {
 /// Block compression of a page. The host selects the transfer and alpha modes at registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtlasCompression {
+    /// BC7-compressed texture blocks.
     Bc7,
-    Astc { block: [u32; 2] },
+    /// ASTC-compressed texture blocks.
+    Astc {
+        /// Width and height of an ASTC block in pixels.
+        block: [u32; 2],
+    },
 }
 
 impl AtlasCompression {
@@ -210,14 +240,17 @@ pub struct AtlasTextureDescriptor<'asset> {
 }
 
 impl<'asset> AtlasTextureDescriptor<'asset> {
+    /// Returns the URI of the packed page image.
     pub fn uri(&self) -> &'asset AssetUri {
         self.uri
     }
 
+    /// Returns the metadata of the sprite's page.
     pub fn page(&self) -> &'asset AtlasPage {
         self.page
     }
 
+    /// Returns the resolved sampling region on the packed page.
     pub fn region(&self) -> AtlasRegion {
         self.region
     }
@@ -252,11 +285,13 @@ impl<'asset> AtlasTextureDescriptor<'asset> {
 /// Placement for a sprite draw, with the page index left for the caller to resolve.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AtlasPlacement {
+    /// Page index containing the sampled region.
     pub page: u16,
     /// Draw bounds in the coordinate space of `transform`.
     pub bounds: Rect,
     /// Map draw bounds into the requested destination. Identity for unrotated sprites.
     pub transform: Affine2d,
+    /// Normalized UV bounds of the region.
     pub uv: UvRect,
     /// Packed-axis insets for the existing nine-slice draw path, including three-slice caps.
     pub nine_slice: Option<NineSliceInsets>,
@@ -271,6 +306,7 @@ pub struct ResourceMap {
 }
 
 impl ResourceMap {
+    /// Creates a builder for validated pages and sprites.
     pub fn builder() -> ResourceMapBuilder {
         ResourceMapBuilder::default()
     }
@@ -338,10 +374,12 @@ impl ResourceMap {
         builder.build()
     }
 
+    /// Returns the packed pages in index order.
     pub fn pages(&self) -> &[AtlasPage] {
         &self.pages
     }
 
+    /// Looks up a packed sprite by its authored key.
     pub fn sprite(&self, key: &str) -> Option<AtlasSprite> {
         self.sprites.get(key).copied()
     }
@@ -482,6 +520,7 @@ impl ResourceMapBuilder {
         Ok(index)
     }
 
+    /// Adds a named sprite, validating its page and geometry.
     pub fn add_sprite(
         &mut self,
         key: impl Into<String>,
@@ -533,6 +572,7 @@ impl ResourceMapBuilder {
         Ok(())
     }
 
+    /// Validates the accumulated map and returns immutable lookup tables.
     pub fn build(self) -> Result<ResourceMap, AtlasError> {
         if self.pages.is_empty() {
             return Err(AtlasError::Invalid("atlas has no pages".into()));

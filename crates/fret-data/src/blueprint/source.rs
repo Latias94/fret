@@ -14,6 +14,7 @@ pub struct SourceSnapshot {
 }
 
 impl SourceSnapshot {
+    #[cfg(feature = "source")]
     pub(crate) fn anonymous(text: &str) -> Self {
         Self {
             asset: None,
@@ -22,14 +23,17 @@ impl SourceSnapshot {
         }
     }
 
+    /// Returns the asset URI if the source was loaded through a provider.
     pub fn uri(&self) -> Option<&AssetUri> {
         self.asset.as_ref().map(|(uri, _)| uri)
     }
 
+    /// Returns the revision assigned by the source provider, when known.
     pub fn revision(&self) -> Option<u64> {
         self.asset.as_ref().map(|(_, revision)| *revision)
     }
 
+    /// Returns the exact source bytes used for parsing.
     pub fn bytes(&self) -> &[u8] {
         self.bytes.as_ref()
     }
@@ -96,14 +100,17 @@ pub struct SourceStore {
 }
 
 impl SourceStore {
+    /// Finds the cached snapshot for a specific URI and provider revision.
     pub fn get(&self, uri: &AssetUri, revision: u64) -> Option<Arc<SourceSnapshot>> {
         self.revisions.get(&(uri.clone(), revision))?.upgrade()
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn prune(&mut self) {
         self.revisions.retain(|_, source| source.strong_count() > 0);
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn retain_revision(
         &mut self,
         uri: &AssetUri,

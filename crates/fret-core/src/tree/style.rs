@@ -130,18 +130,23 @@ macro_rules! style_columns {
         #[derive(Debug, Clone, PartialEq)]
         #[non_exhaustive]
         pub struct NodeStyle {
+            /// Authored focus admission policy. A control may override it while mounted.
             pub focus_mode: FocusMode,
             $($(#[$bdoc])* pub $bfield: bool,)+
             $($($(#[$doc])* pub $field: $ty,)+)+
             $($(#[$sdoc])* pub $sfield: $sty,)+
             $($(#[$odoc])* pub $ofield: Option<$oty>,)+
+            /// Explicit grid row tracks in declaration order.
             pub grid_template_rows: Vec<GridTrack>,
+            /// Explicit grid column tracks in declaration order.
             pub grid_template_columns: Vec<GridTrack>,
+            /// Repeating sizing pattern for implicit rows.
             pub grid_auto_rows: Vec<TrackSize>,
+            /// Repeating sizing pattern for implicit columns.
             pub grid_auto_columns: Vec<TrackSize>,
+            /// Cursor override consulted during pointer routing.
             pub cursor: Option<CursorIcon>,
-            #[doc(hidden)]
-            pub calcs: CalcLengths,
+            pub(crate) calcs: CalcLengths,
         }
 
         impl Default for NodeStyle {
@@ -603,23 +608,33 @@ fn read_focus_mode(value: &UiValue) -> Option<FocusMode> {
 style_columns! {
     v, read_length;
     flags {
+        /// Clips descendants to the node's box on both axes.
         clip_children: CLIP [Dirty::ALL] => "clip-children",
         /// Nominates a default focus target when an enclosing modal opens.
         autofocus: AUTOFOCUS [PAINT_A11Y] => "autofocus",
+        /// Stops non-scroll pointer propagation at the node.
         stop_propagation: STOP_PROPAGATION [Dirty::HIT.union(Dirty::A11Y)] => "stop-propagation" || stops_passive_pointer,
+        /// Stops wheel and trackpad propagation at the node.
         stop_scroll: STOP_SCROLL [Dirty::HIT] => "stop-scroll",
     }
     dense {
       flags: NodeFlags as NodeMap [bits] {
+        /// Determines whether the node generates a box and how it lays out children.
         display: Display [Dirty::ALL] = Display::default() => "display" =>
             parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid, "contents" => Contents),
+        /// Clipping and scrolling policy along the horizontal axis.
         overflow_x: Overflow [Dirty::ALL] = Overflow::Visible => "overflow-x" => read_overflow(v)?,
+        /// Clipping and scrolling policy along the vertical axis.
         overflow_y: Overflow [Dirty::ALL] = Overflow::Visible => "overflow-y" => read_overflow(v)?,
+        /// Policy for picking the node and propagating input along its route.
         pointer_filter: PointerFilter [PAINT_HIT.union(Dirty::A11Y)] = PointerFilter::Pass => "pointer-filter" =>
             parse_enum!(v, PointerFilter, "pass" => Pass, "stop" => Stop, "stop-scroll" => StopScroll,
                 "ignore-self" => IgnoreSelf, "ignore-tree" => IgnoreTree),
+        /// Stacking order among siblings. Equal values retain tree order.
         z_index: i32 [PAINT_HIT] = 0 => "z-index" => v.pixel_scalar()? as i32,
+        /// Visual alpha multiplier, where one is fully opaque.
         opacity: f32 [Dirty::PAINT] = 1.0 => "opacity" => v.pixel_scalar()?.clamp(0.0, 1.0),
+        /// Whether residual scroll can travel beyond a scroll boundary.
         overscroll_behavior: OverscrollBehavior [Dirty::HIT] = OverscrollBehavior::Auto => "overscroll-behavior" =>
             parse_enum!(v, OverscrollBehavior, "auto" => Auto, "contain" => Contain),
         /// Controls whether this node and its inline descendants paint into a separate layer.
@@ -636,39 +651,61 @@ style_columns! {
                 "subtract" => Subtract, "dst-in" => DstIn),
       }
       layout: LayoutStyle as DenseColumn {
+        /// Preferred horizontal size before layout constraints.
         width: Length [STYLE_LAYOUT] = Length::Auto => "width" => read_length()?,
+        /// Preferred vertical size before layout constraints.
         height: Length [STYLE_LAYOUT] = Length::Auto => "height" => read_length()?,
+        /// Lower bound on the resolved width.
         min_width: Length [STYLE_LAYOUT] = Length::Auto => "min-width" => read_length()?,
+        /// Lower bound on the resolved height.
         min_height: Length [STYLE_LAYOUT] = Length::Auto => "min-height" => read_length()?,
+        /// Upper bound on the resolved width.
         max_width: Length [STYLE_LAYOUT] = Length::Auto => "max-width" => read_length()?,
+        /// Upper bound on the resolved height.
         max_height: Length [STYLE_LAYOUT] = Length::Auto => "max-height" => read_length()?,
+        /// Authored direction for layout and logical horizontal edges.
         direction: LayoutDirection [STYLE_LAYOUT | PAINT_HIT] = LayoutDirection::Inherit => "direction" =>
             parse_enum!(v, LayoutDirection, "ltr" => Ltr, "rtl" => Rtl, "inherit" => Inherit),
+        /// Main axis and ordering of flex items.
         flex_direction: FlexDirection [STYLE_LAYOUT] = FlexDirection::default() => "flex-direction" =>
             parse_enum!(v, FlexDirection, "row" => Row, "column" => Column,
                 "row-reverse" => RowReverse, "column-reverse" => ColumnReverse),
+        /// Share of extra main-axis space the flex item can take.
         flex_grow: f32 [STYLE_LAYOUT] = 0.0 => "flex-grow" => v.pixel_scalar()?,
+        /// Weight for contracting the flex item when main-axis space is short.
         flex_shrink: f32 [STYLE_LAYOUT] = 1.0 => "flex-shrink" => v.pixel_scalar()?,
+        /// Whether and in which direction items wrap onto additional flex lines.
         flex_wrap: FlexWrap [STYLE_LAYOUT] = FlexWrap::default() => "flex-wrap" =>
             parse_enum!(v, FlexWrap, "wrap" => Wrap, "nowrap" => NoWrap, "wrap-reverse" => WrapReverse),
+        /// Default cross-axis alignment for children in flex or block-axis alignment in grid.
         align_items: AlignItems [STYLE_LAYOUT] = AlignItems::default() => "align-items" | "align" =>
             parse_enum!(v, AlignItems, "start" => START, "center" => CENTER,
                 "end" => END, "stretch" => STRETCH, "baseline" => BASELINE),
+        /// Overrides this item's alignment within its parent.
         align_self: Option<AlignSelf> [STYLE_LAYOUT] = None => "align-self" => read_align_self(v)?,
+        /// Distribution of spare space along the flex main axis or grid inline axis.
         justify_content: JustifyContent [STYLE_LAYOUT] = JustifyContent::default() => "justify-content" =>
             parse_enum!(v, JustifyContent, "start" => START, "center" => CENTER, "end" => END, "stretch" => STRETCH,
                 "space-between" => SPACE_BETWEEN, "space-around" => SPACE_AROUND,
                 "space-evenly" => SPACE_EVENLY),
+        /// Controls whether the node participates in normal flow and how insets apply.
         position: Position [STYLE_LAYOUT] = Position::default() => "position" =>
             parse_enum!(v, Position, "relative" => Relative, "absolute" => Absolute, "sticky" => Sticky),
+        /// Default spacing between items or tracks when an axis-specific gap is absent.
         gap: Length [STYLE_LAYOUT] = Length::Px(0.0) => "gap" => read_length()?,
       }
       visual: VisualStyle as DenseColumn {
+        /// Fill color behind the node's content.
         background: Color [Dirty::PAINT] = Color::TRANSPARENT => "background" | "bg" => typed_value!(v, Color)?,
+        /// Default stroke color for the box border.
         border_color: Color [Dirty::PAINT] = Color::TRANSPARENT => "border-color" => typed_value!(v, Color)?,
+        /// Default text and vector icon foreground color.
         text_color: Color [Dirty::PAINT] = Color::BLACK => "color" | "text-color" => typed_value!(v, Color)?,
+        /// Color multiplier for sampled texture content.
         tint: Color [Dirty::PAINT] = Color::WHITE => "tint" => typed_value!(v, Color)?,
+        /// Physical corner radii before logical overrides are applied.
         corners: Corners [PAINT_HIT] = Corners::default(),
+        /// Uniform border width used by layout, in logical pixels.
         border_width: f32 [STYLE_LAYOUT] = 0.0 => "border-width" => optional_pixels(v)?.unwrap_or_default(),
       }
     }
@@ -676,11 +713,15 @@ style_columns! {
         /// Finger panning policy for the node's hit route.
         touch_action in touch_actions: TouchAction [Dirty::HIT] = TouchAction::Auto => "touch-action" =>
             parse_enum!(v, TouchAction, "auto" => Auto, "none" => None, "pan-x" => PanX, "pan-y" => PanY, "manipulation" => Manipulation),
+        /// Initial main-axis extent before flex growth or contraction.
         flex_basis in flex_bases: Length [STYLE_LAYOUT] = Length::Auto => "flex-basis" => read_length()?,
+        /// Traversal and packing rule for automatic grid placement.
         grid_auto_flow in grid_auto_flows: GridAutoFlow [STYLE_LAYOUT] = GridAutoFlow::Row => "grid-auto-flow" =>
             parse_enum!(v, GridAutoFlow, "row" => Row, "column" => Column, "row dense" => RowDense, "column dense" => ColumnDense),
+        /// Controls scroll availability and reservation of scrollbar space.
         scroll_mode in scroll_modes: ScrollMode [Dirty::ALL] = ScrollMode::Auto => "scroll-mode" =>
             parse_enum!(v, ScrollMode, "auto" => Auto, "always" => Always, "never" => Never, "reserve" => Reserve),
+        /// Controls preservation of a visible content anchor during relayout.
         overflow_anchor in overflow_anchors: OverflowAnchor [STYLE_LAYOUT] = OverflowAnchor::Auto => "overflow-anchor" =>
             parse_enum!(v, OverflowAnchor, "auto" => Auto, "none" => None),
         /// Paints sprite and icon content horizontally reflected in a right-to-left layout.
@@ -694,22 +735,33 @@ style_columns! {
         logical_corners in logical_corners: [Option<f32>; 4] [PAINT_HIT] = [None; 4],
         /// Cascade precedence mask (per top/bottom row) where physical corner radii beat logical ones.
         corner_physical_wins in corner_physical_wins: [u8; 2] [PAINT_HIT] = [0; 2],
+        /// Offsets used for positioned layout or sticky geometry.
         inset in inset: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::default(),
+        /// Space inside the border and outside the content box.
         padding in padding: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
+        /// Space outside the border box.
         margin in margin: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
         /// Cascade precedence for the horizontal edges of padding, margin, inset, and border, respectively.
         inline_edge_precedence in edge_precedence: [InlineEdgePrecedence; 4] [STYLE_LAYOUT] = [InlineEdgePrecedence::default(); 4],
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
         hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO => "hit-slop" => EdgeInsets::all(read_length()?),
+        /// Insets the scroll target region used when revealing content.
         scroll_padding in scroll_paddings: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO,
+        /// Expands this node's area when revealing it within a scroll viewport.
         scroll_margin in scroll_margins: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO,
+        /// Blur radius in logical pixels for content behind the node.
         backdrop_blur in backdrop_blurs: f32 [Dirty::PAINT] = 0.0 => "backdrop-blur" => v.pixel_scalar()?,
     }
     optional {
+        /// Row start and end placement in the parent grid.
         grid_row in grid_rows: Line<GridPlacement<String>> [STYLE_LAYOUT] => "grid-row" => read_grid_placement(v)?,
+        /// Column start and end placement in the parent grid.
         grid_column in grid_columns: Line<GridPlacement<String>> [STYLE_LAYOUT] => "grid-column" => read_grid_placement(v)?,
+        /// Default inline alignment of children within grid cells.
         justify_items in justify_items: JustifyItems [STYLE_LAYOUT] => "justify-items" => read_align_self(v)?,
+        /// Overrides the item's inline alignment within its grid cell.
         justify_self in justify_selfs: JustifySelf [STYLE_LAYOUT] => "justify-self" => read_align_self(v)?,
+        /// Distribution of spare space between flex lines or grid rows.
         align_content in align_contents: AlignContent [STYLE_LAYOUT] => "align-content" => read_align_content(v)?,
         /// Fraction of the natural vertical extent exposed by layout and paint.
         reveal_height in reveal_heights: f32 [Dirty::ALL] => "reveal-height" => Some(v.pixel_scalar()?.clamp(0.0, 1.0)),
@@ -721,11 +773,14 @@ style_columns! {
         row_gap in row_gaps: Length [STYLE_LAYOUT] => "row-gap" => Some(read_length()?),
         /// Horizontal spacing between columns. Falls back to `gap`.
         column_gap in column_gaps: Length [STYLE_LAYOUT] => "column-gap" => Some(read_length()?),
+        /// Preferred width-to-height ratio used when layout can infer a dimension.
         aspect_ratio in aspect_ratio: f32 [STYLE_LAYOUT] => "aspect-ratio" => read_aspect_ratio(v)?,
+        /// Sequential focus order override. Negative values exclude the node from that traversal.
         tab_index in tab_indices: i32 [PAINT_A11Y] => "tab-index" =>
             if *v == UiValue::Null { None } else { Some(v.pixel_scalar()? as i32) },
         /// Paint-only border widths. Layout uses `border_width` and `border_width_overrides`.
         paint_border in paint_borders: BorderWidths [Dirty::PAINT | Dirty::HIT],
+        /// Additional box paint such as gradients, shadows, or background layers.
         decoration in decorations: QuadDecoration [Dirty::PAINT],
     }
 }
@@ -737,6 +792,7 @@ impl NodeStyle {
         self
     }
 
+    /// Reports whether explicit clipping, reveal, or overflow clips inline descendants.
     pub fn clips_children(&self) -> bool {
         self.display != Display::Contents
             && (self.reveal_width.is_some()
@@ -745,6 +801,7 @@ impl NodeStyle {
                     .contains(&true))
     }
 
+    /// Reports whether this style admits routed scrolling on either axis.
     pub fn scrolls(&self) -> bool {
         self.display != Display::Contents
             && self.scroll_mode != ScrollMode::Never

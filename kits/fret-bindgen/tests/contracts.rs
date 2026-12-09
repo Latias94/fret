@@ -22,6 +22,8 @@ mod generated {
     include!("fixtures/contracts.rs");
 }
 
+mod support;
+
 const SOURCE: &str = include_str!("fixtures/contracts.fret");
 
 fn contracts_blueprint() -> UiBlueprint {
@@ -56,10 +58,7 @@ fn contracts_blueprint() -> UiBlueprint {
 #[test]
 fn generic_bindings_compile_and_keep_authored_attributes() {
     let generated = generate(&contracts_blueprint(), &Options::default()).unwrap();
-    assert_eq!(
-        generated.code,
-        include_str!("fixtures/contracts.rs").replace("\r\n", "\n")
-    );
+    support::assert_fixture("contracts.rs", &generated);
     for fragment in [
         "/// A typed item.\n/// Its value and optional size are supplied by the host.",
         "/// The host updates this collection.",
@@ -397,6 +396,21 @@ fn single_fields_named_value_keep_their_payload_wrapper() {
         assert!(matches!(
             Action::from_envelope(&envelope),
             Err(ActionWireError::InvalidValue)
+        ));
+    }
+}
+
+#[test]
+fn typed_json_dispatch_enforces_the_js_integer_range_when_requested() {
+    let module = contracts_blueprint().compile(&[]).unwrap();
+    for json in [
+        r#"{"action":"named","payload":{"fields":{"value":9007199254740992}}}"#,
+        r#"{"action":"positional","payload":{"value":{"value":9007199254740992}}}"#,
+    ] {
+        assert!(Action::from_json(json, &module).is_ok());
+        assert!(matches!(
+            Action::from_js_safe_json(json, &module),
+            Err(ActionWireError::UnsafeJsInteger),
         ));
     }
 }

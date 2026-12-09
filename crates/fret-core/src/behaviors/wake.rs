@@ -79,40 +79,69 @@ pub struct WakeLeaseId(TreeId, WakeSlot);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
+/// Category of retained work that may require a frame or timer deadline.
 pub enum WakeReason {
+    /// Keyframe playback.
     Animation,
+    /// Property transition toward a new authored value.
     Transition,
+    /// Motion bringing a retained node into presentation.
     Entrance,
+    /// Motion preserving a retired node for its exit presentation.
     Exit,
+    /// Layout transition sampled as a visual transform.
     Flip,
+    /// Inertial or programmatic scrolling.
     Scroll,
+    /// Timer for a transient notification.
     Toast,
+    /// Tooltip delay or related tooltip scheduling.
     Tooltip,
+    /// Deadline for submenu hover containment.
     SafeCorridor,
+    /// Deferred activation of a drag hover target.
     SpringLoad,
+    /// Repeating directional navigation from a gamepad.
     GamepadRepeat,
+    /// Scheduled text caret visibility change.
     Caret,
+    /// Deadline for a partially matched shortcut chord.
     ShortcutChord,
+    /// Pending pointer cleanup or route update.
     PointerWork,
+    /// Clocked glyph motion or coloring.
     TextEffect,
+    /// Autoscroll for a text selection extending past its viewport.
     TextSelectionScroll,
+    /// Explicit paint frame requested by the caller.
     ExternalFrameRequest,
+    /// Deferred cleanup of a revoked pointer transfer.
     TransferRevocation,
+    /// Work scheduled by a mounted controller.
     Controller,
+    /// Caller-defined reason reported under a stable static name.
     Custom(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Retained scheduling demand attributed to one surface and optional occupant.
 pub struct WakeLease {
+    /// Presenting root whose host schedule receives this demand.
     pub surface_root: NodeId,
+    /// Optional occupant whose retirement revokes this lease.
     pub owner: Option<OccupantId>,
+    /// Producer category exposed to scheduling diagnostics.
     pub reason: WakeReason,
+    /// Requested frame cadence or deadline.
     pub demand: WakeDemand,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Copy of a live wake registration for inspection.
 pub struct WakeLeaseSnapshot {
+    /// Generational ID of the registration in its owning tree.
     pub id: WakeLeaseId,
+    /// Scheduling payload effective at the time of observation.
     pub lease: WakeLease,
 }
 
@@ -326,6 +355,7 @@ impl UiTree {
         WakeLeaseId(self.id(), slot)
     }
 
+    /// Replaces a registered demand. Returns `false` for a foreign or stale lease ID.
     pub fn update_wake_lease(&mut self, lease: WakeLeaseId, demand: WakeDemand) -> bool {
         if lease.0 == self.id()
             && let Some(mut leases) = self.wake_registry.leases()
@@ -339,6 +369,7 @@ impl UiTree {
         }
     }
 
+    /// Removes a wake registration. Returns whether it was present in this tree.
     pub fn release_wake_lease(&mut self, lease: WakeLeaseId) -> bool {
         lease.0 == self.id()
             && self

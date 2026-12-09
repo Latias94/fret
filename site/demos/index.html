@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Live Demos · Fret</title>
-  <meta name="description" content="Try Fret in your browser. Edit retained UI, explore App and Studio controls, or interact with a WebGPU world-space panel.">
+  <meta name="description" content="Try Fret in your browser. Play a game HUD, explore a docked 3D workbench, or edit retained UI live.">
   <link rel="icon" href="../assets/fret-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
 </head>
@@ -28,7 +28,7 @@
   <main id="main" class="wrap showcase" tabindex="-1">
     <div class="showcase-head">
       <h1>Live demos</h1>
-      <p>Playground and Gallery use WebGPU when available and fall back to Canvas2D. The 3D Sandbox requires WebGPU and includes a recorded fallback.</p>
+      <p>Playground, Gallery, and Three Kingdoms can run on Canvas2D. The 3D demos use WebGPU and include native GPU captures.</p>
     </div>
     <div class="filter-bar" id="demo-filter" hidden>
       <div class="filter-options">
@@ -39,16 +39,79 @@
           <button class="pill" type="button" data-filter="webgpu" aria-pressed="false" aria-controls="demo-grid">WebGPU</button>
         </div>
       </div>
-      <p class="filter-count" id="filter-count" role="status">3 demos</p>
+      <p class="filter-count" id="filter-count" role="status">6 demos</p>
     </div>
 
     <div class="grid-3" id="demo-grid">
+      <article class="demo-card" data-backend="webgpu">
+        <figure class="demo-preview">
+          <div class="demo-thumb">
+            <img src="../media/phantom_hud_showcase.gif" width="720" height="440" loading="lazy" alt="A game HUD over the Cinder Vault with an Ultimate cut-in" data-still-capture>
+          </div>
+          <figcaption>Native capture · Phantom // Rift</figcaption>
+        </figure>
+        <div class="demo-body">
+          <div class="demo-meta">
+            <span class="badge badge-cyan">WebGPU</span>
+            <span class="badge badge-amber">Recorded fallback</span>
+          </div>
+          <h2>Phantom HUD</h2>
+          <p>Orbit a Reverse-Z arena, choose a skill from the radial menu, and hold Ultimate for a backdrop-blur cut-in.</p>
+          <div class="demo-foot">
+            <a class="btn btn-primary btn-sm" href="./phantom-hud/">Open Phantom HUD <span aria-hidden="true">→</span></a>
+            <a href="./phantom-hud/phantom_hud.fret">HUD source</a>
+          </div>
+        </div>
+      </article>
+
       <article class="demo-card" data-backend="both">
         <figure class="demo-preview">
           <div class="demo-thumb">
-            <img src="../media/three_kingdoms_showcase.gif" width="720" height="405" alt="Red stylized RPG party menu with Chinese type and Zhao Yun character art" data-still-capture>
+            <img src="../media/three_kingdoms_showcase.gif" width="720" height="405" loading="lazy" alt="Zhao Yun character art and a crimson party menu" data-still-capture>
           </div>
           <figcaption>Native capture · Three Kingdoms</figcaption>
+        </figure>
+        <div class="demo-body">
+          <div class="demo-meta">
+            <span class="badge badge-cyan">WebGPU</span>
+            <span class="badge badge-blue">Canvas2D</span>
+          </div>
+          <h2>Three Kingdoms</h2>
+          <p>Switch heroes, equip weapons, and try skills and supplies in the animated party menu.</p>
+          <div class="demo-foot">
+            <a class="btn btn-primary btn-sm" href="./three-kingdoms/">Open party menu <span aria-hidden="true">→</span></a>
+            <a href="./three-kingdoms/three_kingdoms_menu.fret">Menu source</a>
+          </div>
+        </div>
+      </article>
+
+      <article class="demo-card" data-backend="webgpu">
+        <figure class="demo-preview">
+          <div class="demo-thumb">
+            <img src="../media/studio_workbench_showcase.gif" width="760" height="451" loading="lazy" alt="3D Studio viewport beside the hierarchy and reflected property inspector" data-still-capture>
+          </div>
+          <figcaption>Native capture · Studio Workbench</figcaption>
+        </figure>
+        <div class="demo-body">
+          <div class="demo-meta">
+            <span class="badge badge-cyan">WebGPU viewport</span>
+            <span class="badge badge-amber">Recorded viewport fallback</span>
+          </div>
+          <h2>Studio Workbench</h2>
+          <p>Dock and float panels, scroll through 10,000 scene objects, and edit the selection in the reflected inspector.</p>
+          <div class="demo-foot">
+            <a class="btn btn-primary btn-sm" href="./studio/">Open workbench <span aria-hidden="true">→</span></a>
+            <a href="https://github.com/fret-ui/fret/tree/main/crates/fret-host/examples/editor">Editor source</a>
+          </div>
+        </div>
+      </article>
+
+      <article class="demo-card" data-backend="both">
+        <figure class="demo-preview">
+          <div class="demo-thumb">
+            <img src="../media/dual-dark.png" width="888" height="648" loading="lazy" alt="A Fret settings dialog over a blurred Studio workspace">
+          </div>
+          <figcaption>Render fixture · Backdrop blur</figcaption>
         </figure>
         <div class="demo-body">
           <div class="demo-meta">
@@ -67,7 +130,7 @@
       <article class="demo-card" data-backend="both">
         <figure class="demo-preview">
           <div class="demo-thumb">
-            <img src="../media/dual-dark.png" width="888" height="648" alt="An App settings dialog over a blurred Studio workspace">
+            <img src="../media/dual-dark.png" width="888" height="648" loading="lazy" alt="An App settings dialog over a blurred Studio workspace">
           </div>
           <figcaption>Render fixture · App + Studio</figcaption>
         </figure>
@@ -88,7 +151,7 @@
       <article class="demo-card" data-backend="webgpu">
         <figure class="demo-preview">
           <div class="demo-thumb">
-            <img src="../media/phantom_hud_showcase.gif" width="720" height="440" alt="A game HUD over the Phantom Rift 3D arena" data-still-capture>
+            <img src="../media/phantom_hud_showcase.gif" width="720" height="440" loading="lazy" alt="A game HUD over the Phantom Rift 3D arena" data-still-capture>
           </div>
           <figcaption>Native capture · Phantom // Rift</figcaption>
         </figure>

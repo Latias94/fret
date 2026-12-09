@@ -13,14 +13,20 @@ const WARM_GRACE_SECONDS: f32 = 0.4;
 /// A retained content subtree and its hover timing in seconds and logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tooltip {
+    /// Retained root presented when the tooltip is shown.
     pub content: NodeId,
+    /// Hover time in seconds before a cold tooltip appears.
     pub dwell_seconds: f32,
+    /// Pointer travel in logical pixels allowed during the hover dwell.
     pub jitter: f32,
+    /// Positioning relative to the tooltip anchor.
     pub placement: Placement,
+    /// Lets pointer input reach the tooltip and preserves hover during travel from the anchor.
     pub interactive: bool,
 }
 
 impl Tooltip {
+    /// Creates a passive tooltip with a 0.45-second dwell and five logical pixels of hover tolerance.
     pub fn new(content: NodeId) -> Self {
         Self {
             content,

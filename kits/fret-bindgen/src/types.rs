@@ -104,12 +104,18 @@ impl<'a> Codecs<'a> {
             "ReadPath",
             "ReadSchemaPath",
             "Schema",
+            "SchemaHash",
             "SchemaLocalPath",
+            "SchemaMismatch",
             "SchemaPath",
             "Size",
             "Slots",
             "Templates",
             "Themes",
+            "ViewModel",
+            "ViewModelState",
+            "ViewModelSyncError",
+            "VirtualSliceOracle",
         ]
         .into_iter()
         .chain(helper_groups)

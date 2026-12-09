@@ -14,13 +14,17 @@ use crate::{ControlId, ControlPortSpec};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalSlotId(pub(crate) ControlId);
 
+/// Source supplying the accepted value of an authored port.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReadPort {
+    /// The mount supplies the authored property without a read binding.
     Literal,
+    /// The mount evaluates this expression for the port's value.
     Binding(BindingExpr),
 }
 
 impl ReadPort {
+    /// Returns the path for a direct binding. A computed expression or literal returns `None`.
     pub fn path(&self) -> Option<PathId> {
         match self {
             Self::Literal => None,
@@ -29,27 +33,44 @@ impl ReadPort {
     }
 }
 
+/// Resolved value source and edit routing mode for a mounted control.
+///
+/// Inspect this through [`crate::ControlState::port`] or [`crate::ControlledPort::port`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValuePort {
+    /// The control owns its accepted value in a local slot.
     Local(LocalSlotId),
+    /// The authored source supplies the value and has no live request route.
     Controlled {
+        /// Source of the accepted value.
         read: ReadPort,
     },
+    /// The authored source owns the value and admits edit requests.
     AuthoredControlled {
+        /// Source of the accepted value.
         read: ReadPort,
+        /// Authored event that receives the edit proposal.
         request: &'static str,
+        /// Generation of the event route at the time it was resolved.
         generation: u64,
     },
+    /// Edits use an authored write binding, whose destination may be local or host-owned.
     TwoWay {
+        /// Source used to observe the accepted value.
         read: ReadPort,
+        /// Binding that receives edits.
         write: WriteBinding,
     },
 }
 
+/// Ownership mode of a value port, independent of its current binding address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortMode {
+    /// The controller stores its own accepted value.
     Local,
+    /// An external source supplies the value, optionally accepting requests.
     Controlled,
+    /// An authored write binding supplies the write route.
     TwoWay,
 }
 
@@ -65,6 +86,7 @@ pub(crate) enum WriteRoute {
 }
 
 impl ValuePort {
+    /// Returns the ownership mode, grouping both controlled routes together.
     pub fn mode(&self) -> PortMode {
         match self {
             Self::Local(_) => PortMode::Local,
@@ -73,6 +95,7 @@ impl ValuePort {
         }
     }
 
+    /// Returns the direct path for reading the value, if the port has one.
     pub fn read_path(&self) -> Option<PathId> {
         match self {
             Self::Local(_) => None,
@@ -120,7 +143,7 @@ impl ValuePort {
         })
     }
 
-    pub fn resolve(
+    fn resolve(
         mount: &MountedBlueprint,
         root: fret_core::NodeId,
         control: ControlId,
@@ -211,27 +234,46 @@ impl WriteRoute {
     }
 }
 
+/// A binding or accepted-value change reported by [`crate::BaseRuntime::take_delta`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum PortDelta {
+    /// The port changed between local, controlled, and two-way ownership.
     ModeChanged {
+        /// Control whose port was rebound.
         control: ControlId,
+        /// Name of the port in its control specification.
         port: &'static str,
+        /// Ownership mode before rebinding.
         previous: PortMode,
+        /// Ownership mode after rebinding.
         current: PortMode,
     },
+    /// The resolved binding or request route changed within the same ownership mode.
     PathChanged {
+        /// Control whose port was rebound.
         control: ControlId,
+        /// Name of the port in its control specification.
         port: &'static str,
+        /// Binding that was replaced.
         previous: ValuePort,
+        /// Binding now used by the control.
         current: ValuePort,
     },
+    /// The accepted value changed through a write or an external update.
     ValueChanged {
+        /// Control that observed the change.
         control: ControlId,
+        /// Name of the port in its control specification.
         port: &'static str,
+        /// Last accepted value before this update.
         previous: UiValue,
+        /// Value accepted for this update.
         current: UiValue,
+        /// Revision associated with `current`.
         revision: u64,
+        /// Input or programmatic source attributed to the update.
         source: ChangeSource,
+        /// Reason attributed to the update.
         reason: ChangeReason,
     },
 }

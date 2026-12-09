@@ -1,7 +1,7 @@
 # Plan 20: Official Website & Interactive WASM Showcase (GitHub Pages)
 
 - **Priority**: P2 (runs in parallel alongside Plans 15–17; zero runtime-kernel or workspace dependency coupling)
-- **Status**: In Progress ([execution index](README.md#plan-index-by-priority))
+- **Status**: Done ([execution index](README.md#plan-index-by-priority))
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0021](../adr/0021-shared-drawlist.md), [ADR-0022](../adr/0022-caller-owned-gpu-pass.md)
 - **Paths**: `site/`, `.github/workflows/pages.yml`, `docs/media/`
 

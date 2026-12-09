@@ -24,47 +24,67 @@ use std::{slice, sync::Arc};
 const MAX_MATCH_ARITY: usize = 8;
 const MAX_MATCH_ALTERNATIVES: usize = 1024;
 const MAX_PATTERN_DEPTH: usize = 128;
+#[cfg(feature = "source")]
 const MAX_PATTERN_WORK: usize = 1024 * 1024;
 const MAX_MATRIX_WORK: usize = 16 * 1024 * 1024;
 const ALTERNATIVE_LIMIT: &str = "Match alternative limit exceeded";
 const MATCH_ARITY: &str = "match requires one to eight scrutinees";
 const NON_EXHAUSTIVE: &str = "Match requires an exhaustive set of patterns";
+#[cfg(feature = "source")]
 const OR_BINDINGS: &str = "OR patterns must bind identical names and types";
 
 /// A linked enum case and its optional single payload type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumCase {
+    /// Unqualified case name within its enum.
     pub name: SmolStr,
+    /// Optional runtime value type of the case payload.
     pub payload: Option<ExprType>,
 }
 
 /// Coverage and constructor information projected from the linked type graph.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatchDomain {
+    /// An enum with at most one scalar payload per case.
     Enum {
+        /// Nominal enum name.
         name: SmolStr,
+        /// Cases available to the pattern matcher.
         cases: Vec<EnumCase>,
+        /// Whether null belongs to the domain.
         nullable: bool,
     },
+    /// A closed set of literal values.
     Literals {
+        /// All non-null values admitted by the domain.
         values: Vec<UiValue>,
+        /// Whether null belongs to the domain.
         nullable: bool,
     },
+    /// An open domain whose values are checked by kind.
     Open {
+        /// Expected operand type, if known.
         kind: Option<ExprType>,
+        /// Whether null belongs to the domain.
         nullable: bool,
     },
+    /// An enum with linked payload domains.
     TypedEnum {
+        /// Nominal enum name.
         name: SmolStr,
+        /// Case names and their corresponding payload shapes.
         cases: Vec<(SmolStr, CasePayload)>,
+        /// Whether null belongs to the domain.
         nullable: bool,
     },
     /// Carries the linked type of a whole scrutinee, including for an open domain.
     Linked(Box<PatternType>),
+    /// A shared domain referenced by more than one pattern position.
     Shared(Arc<MatchDomain>),
 }
 
 impl MatchDomain {
+    #[cfg(feature = "source")]
     pub(super) fn from_type(ty: ExprType) -> Option<Self> {
         let values = match ty.kind {
             ValueKind::Bool => vec![UiValue::Bool(true), UiValue::Bool(false)],
@@ -82,24 +102,33 @@ impl MatchDomain {
 /// The declared shape of a nominal enum constructor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CasePayload {
+    /// A unit case.
     None,
+    /// One payload with a linked pattern type.
     Value(Box<PatternType>),
+    /// A record payload with named, typed fields.
     Fields(Vec<(SmolStr, PatternType)>),
 }
 
 /// A type at one pattern position. Its optional domain refines the storage type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatternType {
+    /// Runtime representation and nullability.
     pub ty: ExprType,
+    /// Optional identifier in the linked type graph.
     pub id: Option<TypeId>,
+    /// Optional closed match domain for exhaustiveness checking.
     pub domain: Option<MatchDomain>,
 }
 
 /// A lexical binding common to all alternatives of an arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternBinding {
+    /// Name visible to the selected arm's expression.
     pub name: SmolStr,
+    /// Runtime type of the bound value.
     pub ty: ExprType,
+    /// Optional identifier in the linked type graph.
     pub id: Option<TypeId>,
 }
 
@@ -108,20 +137,32 @@ pub struct PatternBinding {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum PatternCase {
+    /// Matches any value in the scrutinee domain.
     Wildcard,
+    /// Matches an exact scalar literal.
     Scalar(UiValue),
+    /// Matches a named case by its payload presence.
     Variant {
+        /// Unqualified case name.
         name: SmolStr,
+        /// Whether the case must carry a payload.
         payload: bool,
     },
+    /// Matches a named case and tests its single payload.
     VariantValue {
+        /// Unqualified case name.
         name: SmolStr,
+        /// Pattern applied to the payload.
         value: Arc<PatternCase>,
     },
+    /// Matches a case with a named record payload.
     VariantFields {
+        /// Unqualified case name.
         name: SmolStr,
+        /// Field names and the patterns applied to their values.
         fields: Arc<[(SmolStr, PatternCase)]>,
     },
+    /// Matches one pattern per scrutinee in order.
     Product(Arc<[PatternCase]>),
 }
 
@@ -216,18 +257,23 @@ fn portable_name(name: &str, max_bytes: usize) -> bool {
 /// The alternative and borrowed payload selected from a single scrutinee.
 #[derive(Debug, Clone, Copy)]
 pub struct PatternSelection<'p, 'v> {
+    /// The matching arm alternative.
     pub alternative: &'p PatternCase,
+    /// The case payload when the alternative extracts one.
     pub payload: Option<&'v UiValue>,
 }
 
 /// The matched discriminants and borrowed values in [`TypedPattern::bindings`] order.
 #[derive(Debug, Clone)]
 pub struct ProductSelection<'p, 'v> {
+    /// The matching product alternative.
     pub alternative: &'p PatternCase,
+    /// Bound values in the order declared by the pattern.
     pub values: SmallVec<[&'v UiValue; MAX_MATCH_ARITY]>,
 }
 
 impl TypedPattern {
+    #[cfg(feature = "source")]
     pub(crate) fn binding_projections(&self) -> impl Iterator<Item = (&str, String)> {
         self.bindings.iter().enumerate().map(|(index, binding)| {
             let mut paths: SmallVec<[_; 4]> =
@@ -391,6 +437,7 @@ impl TypedPattern {
         })
     }
 
+    /// Returns the alternatives accepted by this pattern.
     pub fn alternatives(&self) -> &[PatternCase] {
         &self.alternatives
     }
@@ -408,6 +455,7 @@ impl TypedPattern {
         tests.saturating_add(captures.max().unwrap_or(0))
     }
 
+    /// Returns the declared bindings in evaluation order.
     pub fn bindings(&self) -> &[PatternBinding] {
         &self.bindings
     }
@@ -419,6 +467,7 @@ impl TypedPattern {
         })
     }
 
+    /// Returns the name and type when the pattern exposes a single binding.
     pub fn binding(&self) -> Option<(&str, ExprType)> {
         let [binding] = self.bindings() else {
             return None;
@@ -426,6 +475,7 @@ impl TypedPattern {
         Some((binding.name.as_str(), binding.ty))
     }
 
+    /// Returns the first alternative matching the supplied scrutinee.
     pub fn select<'p, 'v>(&'p self, value: &'v UiValue) -> Option<PatternSelection<'p, 'v>> {
         let selection = self.select_product(slice::from_ref(value))?;
         let payload = match selection.values.as_slice() {
@@ -545,6 +595,7 @@ impl PatternCase {
         }
     }
 
+    #[cfg(feature = "source")]
     fn overlaps(&self, other: &Self, budget: &mut Budget) -> Result<bool, &'static str> {
         use PatternCase::*;
         budget.charge(1)?;
@@ -1168,6 +1219,7 @@ struct Column<'a> {
     ty: Option<ExprType>,
     id: Option<TypeId>,
     // Legacy compiled expressions allowed open-domain literal comparisons at any kind.
+    #[cfg(feature = "source")]
     loose_literals: bool,
 }
 
@@ -1185,6 +1237,7 @@ impl<'a> Column<'a> {
             domain: ty.domain.as_ref(),
             ty: Some(ty.ty),
             id: ty.id,
+            #[cfg(feature = "source")]
             loose_literals: false,
         }
         .unlinked()
@@ -1225,6 +1278,7 @@ impl<'a> Column<'a> {
         }
     }
 
+    #[cfg(feature = "source")]
     fn binding_type(self) -> Option<ExprType> {
         if let Some(ty) = self.ty {
             return Some(ty);
@@ -1251,6 +1305,7 @@ impl<'a> Column<'a> {
         }
     }
 
+    #[cfg(feature = "source")]
     fn enum_name(self) -> Option<&'a str> {
         match self.domain {
             Some(MatchDomain::Enum { name, .. } | MatchDomain::TypedEnum { name, .. }) => {
@@ -1274,6 +1329,7 @@ impl<'a> Column<'a> {
         }
     }
 
+    #[cfg(feature = "source")]
     fn accepts_literal(self, value: &UiValue) -> bool {
         if self.loose_literals {
             return true;
@@ -1295,6 +1351,7 @@ impl<'a> Column<'a> {
     }
 }
 
+#[cfg(feature = "source")]
 fn enum_type(unit_only: bool, nullable: bool) -> ExprType {
     ExprType::new(
         if unit_only {

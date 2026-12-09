@@ -6,13 +6,25 @@ use crate::{ExternalTextureDesc, TextureSamplerDesc};
 
 /// An invalid static sprite extent, mip count, or RGBA8 payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SpriteUploadError {
+    /// A texture dimension is zero or exceeds the upload limit.
     #[error("sprite extent must be nonzero and fit the device")]
     Extent,
+    /// The number of supplied levels does not fit the mip chain.
     #[error("sprite needs at least one mip and at most {max} mips")]
-    MipCount { max: u32 },
+    MipCount {
+        /// Maximum mip count for the requested texture extent.
+        max: u32,
+    },
+    /// One level has the wrong byte length for its extent.
     #[error("sprite mip {level} must contain {expected} tightly packed RGBA8 bytes")]
-    PixelCount { level: usize, expected: u64 },
+    PixelCount {
+        /// Zero-based mip index, with zero the largest level.
+        level: usize,
+        /// Required number of tightly packed RGBA8 bytes at that level.
+        expected: u64,
+    },
 }
 
 /// Uploads tightly packed, straight-alpha sRGB RGBA8 levels, largest first.

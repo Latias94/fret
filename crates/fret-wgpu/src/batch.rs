@@ -148,9 +148,13 @@ impl Pipeline {
 
 /// A draw boundary and its clipped logical bounds, in GPU upload order.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct BatchBreak {
+    /// Index of the first instance in the batch.
     pub instance_start: u32,
+    /// Why this batch starts a new draw.
     pub reason: BatchBreakReason,
+    /// Surface-local logical bounds covered by the batch after clipping.
     pub bounds: Rect,
 }
 

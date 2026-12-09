@@ -25,7 +25,9 @@ use super::{
     ASSET_DRAG, AssetAssignment, AssetCatalog, AssetId, AssetReference, accepts_type, asset_kind,
 };
 
+/// Default action name for a pick carrying the selected asset ID.
 pub const ASSET_PICK_ACTION: &str = "fret.asset.pick";
+/// Default action name for clearing the assignment.
 pub const ASSET_CLEAR_ACTION: &str = "fret.asset.clear";
 
 const MODEL: &str = "model";
@@ -76,9 +78,13 @@ pub const ASSET_PICKER_TAG: CustomTagSpec = CustomTagSpec::new(
     &[],
 );
 
+/// Action names and quick-pick limits for an attached asset picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AssetPickerConfig {
+    /// Action emitted by quick picks and browser selections.
     pub pick_action: SmolStr,
+    /// Action emitted when clearing the current reference.
     pub clear_action: SmolStr,
     /// Maximum number of authored quick-pick options. The virtual browser shows every match.
     pub suggestion_limit: usize,
@@ -94,11 +100,16 @@ impl Default for AssetPickerConfig {
     }
 }
 
+/// The live authored parts of an attached picker skin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssetPickerParts {
+    /// Combobox for search and quick picks.
     pub search: NodeId,
+    /// Tree view that hosts the virtual result rows.
     pub results: NodeId,
+    /// Optional button for clearing the reference.
     pub clear: Option<NodeId>,
+    /// Optional target for dropping project asset links.
     pub drop_target: Option<NodeId>,
 }
 
@@ -153,18 +164,28 @@ impl AssetPickerParts {
     }
 }
 
+/// Failure to attach or update the asset picker and its authored skin.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum AssetPickerError {
+    /// The picker or one of its retained controls is no longer live.
     Detached,
+    /// The supplied field does not describe an asset reference.
     InvalidField,
+    /// Pick and clear actions must be distinct, nonempty names.
     InvalidActions,
+    /// The model projection requires a dedicated writable object path.
     ModelPath,
+    /// A required part is absent or does not meet the skin contract.
     Part {
+        /// Authored name of the part that failed validation.
         part: &'static str,
+        /// Attachment requirement for that part.
         requirement: &'static str,
     },
+    /// The blueprint could not provide a required mount or binding.
     Blueprint(BlueprintError),
+    /// The virtual result browser reported an error.
     Browser(TreeViewError),
 }
 
@@ -209,8 +230,11 @@ impl From<TreeViewError> for AssetPickerError {
 /// The document edit requested by a pick, clear, or drop. It can be validated with the catalog
 /// immediately before application. A quick pick carries the pending base receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AssetPickerRequest {
+    /// The proposed asset assignment, to be checked against the live catalog.
     pub assignment: AssetAssignment,
+    /// The draft to acknowledge when applying a quick-pick request.
     pub edit_key: Option<EditKey>,
 }
 
@@ -244,6 +268,7 @@ struct Binding {
     query: SmolStr,
 }
 
+/// Controller that binds one asset reference and its live inventory to an authored picker.
 #[derive(Debug)]
 pub struct AssetPicker {
     root: NodeId,
@@ -346,10 +371,12 @@ impl AssetPicker {
         })
     }
 
+    /// Identities of the attached search and browser parts.
     pub fn parts(&self) -> AssetPickerParts {
         self.parts
     }
 
+    /// Current selection in the asset browser, separate from the committed reference.
     pub fn selection(&self) -> &SelectionCore<AssetId> {
         &self.browser.selection
     }

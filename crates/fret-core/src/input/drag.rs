@@ -33,10 +33,22 @@ use crate::{
 records! {
     #[derive(Clone)]
     /// Appearance and pointer-relative offset of a drag preview.
-    pub struct DragPreview { pub content: DragPreviewContent, pub offset: [f32; 2] }
+    pub struct DragPreview {
+        /// Source of the preview's paint content.
+        pub content: DragPreviewContent,
+        /// Offset from the pointer to the preview origin in logical pixels.
+        pub offset: [f32; 2],
+    }
     #[derive(Clone)]
+    /// Paint content used while a transfer is being presented.
     pub enum DragPreviewContent {
-        Node { kind: Option<NodeKind>, style: Box<NodeStyle> },
+        /// Arranges a standalone preview node independently of the source tree.
+        Node {
+            /// Node kind to paint, or `None` to use the standard payload text content.
+            kind: Option<NodeKind>,
+            /// Authored style for the preview node.
+            style: Box<NodeStyle>,
+        },
         /// Paints a laid-out subtree of the source tree without moving or cloning its nodes.
         /// A different tree uses the standard payload text preview until the drag returns.
         Subtree(NodeId),
@@ -80,6 +92,7 @@ enum HandleStorage {
 }
 
 impl DragHandles {
+    /// Borrows the handles in transfer order.
     pub fn as_slice(&self) -> &[u64] {
         match &self.storage {
             HandleStorage::Inline(handles) => handles,
@@ -87,10 +100,12 @@ impl DragHandles {
         }
     }
 
+    /// Reports whether the handles use shared heap storage.
     pub fn spilled(&self) -> bool {
         matches!(self.storage, HandleStorage::Shared(_))
     }
 
+    /// Appends a handle, copying shared storage only when another clone still holds it.
     pub fn push(&mut self, handle: u64) {
         match &mut self.storage {
             HandleStorage::Inline(handles) if handles.len() < 4 => handles.push(handle),
@@ -168,10 +183,15 @@ impl std::fmt::Debug for DropValidation {
 /// An attached transfer, including its current presentation and accepted hover target.
 #[derive(Debug, Clone, Copy)]
 pub struct ActiveTransferDrag<'a> {
+    /// Physical pointer sequence that owns this transfer.
     pub key: PointerSequenceKey,
+    /// Arena gesture ID in the tree where the transfer is attached.
     pub gesture_id: GestureId,
+    /// Surface currently presenting the drag.
     pub surface: NodeId,
+    /// Accepted hover destination and its drop zone, if any.
     pub over: Option<(NodeId, DropZone)>,
+    /// Transfer state and payload retained for this drag.
     pub session: &'a DragSession,
 }
 
@@ -181,22 +201,28 @@ pub struct ActiveTransferDrag<'a> {
 #[must_use]
 pub struct ExternalDropHandoff(DragSession);
 
+/// Host decision or final result of a transfer released over a scene target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum ExternalDropOutcome {
+    /// Accepts delivery to the external target when the origin lease is still valid.
     Commit,
+    /// Ends the drag without delivering the payload to the external target.
     Cancel,
 }
 
 impl ExternalDropHandoff {
+    /// Returns the transfer identity and metadata for correlating the release with host state.
     pub fn transfer(&self) -> TransferDragHandoff {
         self.0.handoff()
     }
 
+    /// Borrows the payload and its current negotiated effect for target validation.
     pub fn payload(&self) -> &DragPayload {
         self.0.payload()
     }
 
+    /// Checks that the origin still holds the lease required to settle the transfer.
     pub fn is_live(&self) -> bool {
         self.0.is_live()
     }
@@ -221,15 +247,20 @@ impl ExternalDropHandoff {
 /// Opens a drop target or hover target after a transfer dwells over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpringLoad {
+    /// Time the live transfer must dwell over the same target before an event is emitted.
     pub dwell: Duration,
 }
 
 /// A dwell that expired while the issuing transfer and target were still live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpringLoadEvent {
+    /// Transfer identity that started the dwell.
     pub drag_id: TransferDragIdentity,
+    /// Surface where the dwell expired.
     pub surface: NodeId,
+    /// Generation-stamped target that was under the drag.
     pub target: OccupantId,
+    /// Layer opening generation of the target, when it belongs to an open layer.
     pub opening_generation: Option<u64>,
 }
 
@@ -443,6 +474,7 @@ impl DragPreview {
         }
     }
 
+    /// Creates a standalone preview with an eight-logical-pixel offset on each axis.
     pub fn node(kind: Option<NodeKind>, style: NodeStyle) -> Self {
         Self {
             content: DragPreviewContent::Node {
@@ -453,6 +485,7 @@ impl DragPreview {
         }
     }
 
+    /// Paints the existing subtree on its own tree and falls back to payload text on another tree.
     pub fn subtree(root: NodeId) -> Self {
         Self {
             content: DragPreviewContent::Subtree(root),
@@ -460,6 +493,7 @@ impl DragPreview {
         }
     }
 
+    /// Replaces the pointer-relative offset in logical pixels.
     #[must_use]
     pub fn with_offset(mut self, offset: [f32; 2]) -> Self {
         self.offset = offset;
@@ -469,10 +503,15 @@ impl DragPreview {
 
 impl DragSession {
     accessors! {
+        /// Returns the pointer identifier on the initiating input device.
         pub fn pointer(&self) -> PointerId = self.key.pointer;
+        /// Returns the device, pointer, and button that own the transfer.
         pub fn pointer_sequence(&self) -> PointerSequenceKey = self.key;
+        /// Returns the seat that initiated the transfer.
         pub fn seat(&self) -> SeatId = self.seat;
+        /// Borrows the transferred data and current drop effect.
         pub fn payload(&self) -> &DragPayload = &self.payload;
+        /// Returns the original tree and surface, including after a handoff.
         pub fn origin(&self) -> SurfaceOrigin = self.origin;
         /// The source node in the origin tree's namespace.
         pub fn source(&self) -> NodeId = self.source.node;
@@ -858,6 +897,7 @@ impl UiTree {
             .map(|(_, transfer)| &transfer.session)
     }
 
+    /// Finds the attached transfer owned by the given physical sequence.
     pub fn transfer_drag(&self, key: PointerSequenceKey) -> Option<&DragSession> {
         Some(
             &self
@@ -885,6 +925,8 @@ impl UiTree {
             })
     }
 
+    /// Returns the first accepted hover destination. Use [`Self::active_transfer_drags`]
+    /// to distinguish destinations for multiple simultaneous drags.
     pub fn drag_over(&self) -> Option<(NodeId, DropZone)> {
         self.active_transfer_drags()
             .find_map(|transfer| transfer.over)
@@ -1201,6 +1243,7 @@ impl UiTree {
         source.preview = preview.map(Arc::new);
         true
     }
+    /// Registers a host-owned drop target. Pass `None` to remove this registration.
     pub fn set_drop_target(&mut self, id: NodeId, target: Option<DropTarget>) {
         self.register_drop_target(id, target, None);
     }

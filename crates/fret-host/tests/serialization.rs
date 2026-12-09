@@ -34,7 +34,7 @@ mod docking {
     use dockspace::{
         Axis, DefaultMetrics, DockDocument, DockError, DockLayout, DockNode, DockPolicy, DockRoot,
         DockSurface, Dockspace, DragSource, ExternalKey, ItemKeyMap, LayoutDirection, LogicalRect,
-        RootId, SurfaceId, TabKey, UnknownKeyPolicy,
+        PersistenceError, RootId, SurfaceId, TabKey, UnknownKeyPolicy,
     };
 
     const PRIMARY: SurfaceId = SurfaceId::new(1);
@@ -135,7 +135,13 @@ mod docking {
             })
             .expect_err("future documents must be rejected");
         assert!(
-            matches!(error, DockError::Persistence(ref msg) if msg.contains("schema version")),
+            matches!(
+                error,
+                DockError::Persistence(PersistenceError::UnsupportedVersion {
+                    found: u32::MAX,
+                    ..
+                })
+            ),
             "expected schema version persistence error, got {error:?}"
         );
     }

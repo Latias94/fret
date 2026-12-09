@@ -171,13 +171,18 @@ impl FromStr for ToastId {
 /// Notification data supplied by the caller. Urgent toasts and those with actions stay until dismissed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
+    /// Message shown on the card and announced for urgent notifications.
     pub message: SmolStr,
+    /// Countdown duration while the card is interactive. `None` keeps the toast until dismissed.
     pub timeout: Option<Duration>,
+    /// Requests an assertive announcement and disables automatic dismissal.
     pub urgent: bool,
+    /// Optional action invoked from the card. Toasts with an action stay until dismissed.
     pub action: Option<ActionId>,
 }
 
 impl Toast {
+    /// Creates an ordinary notification with no action and the supplied timeout.
     pub fn new(message: impl Into<SmolStr>, timeout: Option<Duration>) -> Self {
         Self {
             message: message.into(),
@@ -192,22 +197,32 @@ impl Toast {
 /// Queued and peek cards, hidden decks and inactive windows suspend timers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastTimer {
+    /// Counts down the remaining time while the card is interactive.
     Running(Duration),
+    /// Retains the remaining time while hover, focus, or a gesture holds the card.
     Paused(Duration),
+    /// Retains the remaining time while the card or its surface is inactive.
     Suspended(Duration),
+    /// The toast has no automatic dismissal timer.
     Persistent,
 }
 
 /// A caller-visible snapshot of a queue entry and its assigned skin slot.
 #[derive(Debug, Clone, Copy)]
 pub struct ToastPresentation<'a> {
+    /// Stable queue identity, independent of the assigned node.
     pub id: ToastId,
+    /// Notification payload borrowed from the queue.
     pub toast: &'a Toast,
+    /// Assigned card root. A queued entry without a slot has no node.
     pub node: Option<NodeId>,
+    /// Zero-based position from the front of the presented stack, if assigned.
     pub depth: Option<usize>,
     /// Logical-pixel offset from the front card along the collapsed stack axis.
     pub peek_offset: f32,
+    /// Whether the assigned card can receive input in the current stack state.
     pub interactive: bool,
+    /// Effective timer state at the caller's sampled time.
     pub timer: ToastTimer,
 }
 

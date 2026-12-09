@@ -1,0 +1,32 @@
+@fret(1)
+
+extern readonly selection: InspectorModel = "editor.selection"
+
+fn reading(value: Consensus<Number>) -> String = match (value) {
+    Same(number) => f"{number:.2}",
+    SameNull => "Unset",
+    Mixed => "Mixed",
+    Unavailable(reason) => reason,
+}
+
+export template SelectionInspector {
+    reflection_inspector &inspector {
+        model: selection
+        col @part(sections) {
+            gap: 8px
+            for property in (&inspector.rows) key (property.id) {
+                col {
+                    gap: 4px
+                    text(property.label)
+                    for channel in (property.channels) key (channel.id) @bounded(max: 4) {
+                        row {
+                            gap: 12px
+                            text(channel.label)
+                            text(reading(channel.value)) { selectable: true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

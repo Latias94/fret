@@ -68,7 +68,7 @@ unicode-segmentation = "1"
 accesskit = { workspace = true }
 accesskit_xplat = "0.2.2"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
-dockspace = { version = "0.3.0", git = "https://github.com/Latias94/dockspace.git", branch = "main", default-features = false, features = ["serde"] }
+dockspace = { version = "0.3.0", default-features = false, features = ["serde"] }
 fontique = { version = "0.14", default-features = false, features = ["std"], optional = true }
 fonttide = { version = "0.2.0", default-features = false, features = ["platform-query"], optional = true }
 fret-devtools = { workspace = true, optional = true }

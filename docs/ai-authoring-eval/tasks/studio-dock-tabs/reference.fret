@@ -1,0 +1,23 @@
+@fret(1)
+
+import { DockTab, DockTabBar } from "@fret-ui/studio/components/dock_tab_bar.fret"
+import { SplitPanel } from "@fret-ui/studio/components/split_panel.fret"
+import "@fret-ui/studio/themes/dark.fret"
+
+extern readonly documents: List<DockTab> = "editor.documents"
+extern active_document: RowKey? = "editor.active_document"
+action close_document(document: RowKey) = "editor.close_document"
+
+export template EditorDock {
+    state split: Number = 0.72
+    SplitPanel(ratio <=> split, min_first: 180, min_second: 160) {
+        root { height: 300px }
+        slot first {
+            DockTabBar(tabs: documents, active <=> active_document) {
+                on close(request) => emit close_document(document: request.key)
+                slot panels { text("Document viewport") }
+            }
+        }
+        slot second { text("Inspector") }
+    }
+}

@@ -3,11 +3,17 @@
 #[non_exhaustive]
 #[repr(usize)]
 pub enum BatchBreakReason {
+    /// The next draw uses a different kind of pipeline.
     PipelineKind,
+    /// The next draw uses a different texture or glyph atlas page.
     TextureOrAtlasPage,
+    /// Overlapping geometry requires a separate draw to preserve paint order.
     OverlapOrder,
+    /// The next draw uses a different transform.
     TransformChange,
+    /// A paint-order barrier separates draws.
     Barrier,
+    /// The next draw requires a different hardware scissor rectangle.
     HardwareScissor,
 }
 
@@ -16,11 +22,13 @@ pub enum BatchBreakReason {
 pub struct BatchBreakCounts([u32; 6]);
 
 impl BatchBreakCounts {
+    /// Returns the number of boundaries attributed to `reason`.
     #[must_use]
     pub fn count(&self, reason: BatchBreakReason) -> u32 {
         self.0[reason as usize]
     }
 
+    /// Adds one boundary attributed to `reason`.
     pub fn record(&mut self, reason: BatchBreakReason) {
         self.0[reason as usize] += 1;
     }

@@ -173,6 +173,10 @@ impl Value {
         }
     }
 
+    pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.as_object_mut()?.get_mut(key)
+    }
+
     pub(super) fn get(&self, key: &str) -> Option<&Value> {
         self.as_object()?.get(key)
     }

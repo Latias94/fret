@@ -128,7 +128,9 @@ pub enum ScrubEffect {
     Undo,
 }
 
+/// Failure to begin, update, or commit a literal scrub lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ScrubError {
     #[error("a literal drag is already active")]
     Busy,
@@ -171,7 +173,7 @@ impl Lease<'_> {
 
 /// Owns the active drag until it either settles or sends a cancellation.
 #[derive(Debug, Default)]
-pub struct LeasePreemptionGuard<'a> {
+struct LeasePreemptionGuard<'a> {
     active: Option<Lease<'a>>,
 }
 
@@ -185,7 +187,7 @@ impl<'a> LeasePreemptionGuard<'a> {
 
     /// Consumes Escape, Ctrl+Z or primary-modifier Z during a drag. Deliver the effects in order
     /// before forwarding any remaining input. Shift-Z stays available for the host's redo.
-    pub fn preempt_shortcut(
+    fn preempt_shortcut(
         &mut self,
         stroke: &KeyStroke,
         platform: ShortcutPlatform,

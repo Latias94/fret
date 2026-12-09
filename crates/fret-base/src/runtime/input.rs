@@ -28,28 +28,43 @@ use crate::{
     registry::{CLOSE, DECREASE, HANDLE, INCREASE, INPUT},
 };
 
+/// One host-supplied operation on a control in a presenting surface.
 #[derive(Debug)]
 pub struct ControlInput {
+    /// Node receiving the operation, such as a control root or authored part.
     pub target: NodeId,
+    /// Source to attribute to any resulting value change.
     pub source: ChangeSource,
+    /// Seat supplying the operation and owning any resulting edit.
     pub seat: SeatId,
+    /// Operation to route to the target's controller.
     pub event: ControlEvent,
 }
 
 /// Host-neutral operations for a routed control, including synthetic or accessibility input.
 #[derive(Debug)]
 pub enum ControlEvent {
+    /// Invoke the target's activation behavior.
     Activate,
+    /// Start an edit from the current accepted value.
     Begin,
+    /// Stage a proposed value in a draft without submitting it.
     Preview(UiValue),
+    /// Submit a value for settlement, beginning an edit if necessary.
     Commit(UiValue),
+    /// Cancel the active edit belonging to this seat.
     Cancel,
 }
 
+/// Result of routing an accessibility action through the controller runtime.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SemanticDispatch {
+    /// Whether the controller handled the action, even when it produced no edit.
     pub handled: bool,
+    /// Edit associated with the action, if one was created or updated.
     pub edit_key: Option<EditKey>,
+    /// Whether activation was consumed and should stop propagating.
     pub consumed_activate: bool,
 }
 
@@ -304,6 +319,7 @@ impl BaseRuntime {
         }
     }
 
+    /// Snapshots focus, capture, and editor state before dispatching real input on the default device.
     pub fn capture_input(&self, tree: &UiTree, event: &InputEvent) -> ControlInputSnapshot {
         self.capture_input_with_origin(tree, event, InputOrigin::Real)
     }
@@ -360,6 +376,9 @@ impl BaseRuntime {
         }
     }
 
+    /// Routes a host-supplied operation through the surface and seat's control eligibility checks.
+    ///
+    /// Returns the affected edit key, if any. Some activations emit an action without an edit.
     pub fn handle(
         &mut self,
         tree: &mut UiTree,
@@ -1301,6 +1320,9 @@ impl BaseRuntime {
             || self.resolve_collection_dismissal(tree, store, attempt, true)
     }
 
+    /// Routes an accessibility request and returns its edit key, if any.
+    ///
+    /// Use [`Self::dispatch_semantic_detailed`] to observe handling without an edit.
     pub fn dispatch_semantic(
         &mut self,
         tree: &mut UiTree,
@@ -1313,6 +1335,9 @@ impl BaseRuntime {
             .edit_key
     }
 
+    /// Validates the live semantic target and routes the action on the supplied surface and seat.
+    ///
+    /// Reports both the edit and whether the action was handled or consumed.
     pub fn dispatch_semantic_detailed(
         &mut self,
         tree: &mut UiTree,

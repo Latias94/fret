@@ -1060,11 +1060,17 @@ mod container_tests {
 /// overlap the next candidate, including exiting samples and host attachments.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct GpuAdmissionBudget {
+    /// Worst-case count of isolated render layers.
     pub isolated_layers: u64,
+    /// Maximum depth of nested GPU effects.
     pub nesting_depth: u64,
+    /// Worst-case count of backdrop blur passes admitted by the blueprint.
     pub backdrop_blurs: u64,
+    /// Maximum admitted blur radius.
     pub blur_radius: u64,
+    /// Worst-case count of clip-path allocations.
     pub clip_paths: u64,
+    /// Estimated offscreen pixel samples for the admitted surface bounds.
     pub offscreen_samples: u64,
 }
 
@@ -1082,6 +1088,7 @@ impl GpuAdmissionBudget {
         })
     }
 
+    /// Checks each counted resource against the corresponding admission limit.
     pub fn check(self, limits: GpuAdmissionLimits, span: SourceSpan) -> Checked<()> {
         for (resource, requested, limit) in [
             (

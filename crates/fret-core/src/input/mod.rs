@@ -83,43 +83,126 @@ pub use edits::{
 
 records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
-    /// Interned action identifier emitted by interactive UI nodes.
-    pub struct ActionId(pub u32);
+    /// Interned action identifier scoped to an [`ActionInterner`].
+    pub struct ActionId(
+        /// Index in the interner that assigned the name.
+        pub u32
+    );
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
     #[serde(transparent)]
     /// Identifies one player or controller's navigation context in a tree.
-    pub struct SeatId(pub u32);
+    pub struct SeatId(
+        /// Host-assigned seat number. Zero denotes [`SeatId::PRIMARY`].
+        pub u32
+    );
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(transparent)]
     /// Identifies an input gesture or an atomic group of actions.
-    pub struct TransactionId(pub u64);
+    pub struct TransactionId(
+        /// Serial used to correlate actions belonging to the same edit or input sequence.
+        pub u64
+    );
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     /// The logical surface that produced an action, independent of window presentation.
-    pub struct SurfaceOrigin { pub tree: TreeId, pub root: NodeId }
+    pub struct SurfaceOrigin {
+        /// Tree that owns the root and interprets its node IDs.
+        pub tree: TreeId,
+        /// Root at which the action was routed or presented.
+        pub root: NodeId,
+    }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
-    /// Gamepad/keyboard directional navigation inputs.
-    pub enum NavDirection { Up, Down, Left, Right, UpLeft, UpRight, DownLeft, DownRight }
+    /// Spatial navigation in surface coordinates, with positive y pointing down.
+    pub enum NavDirection {
+        /// Negative y.
+        Up,
+        /// Positive y.
+        Down,
+        /// Negative x.
+        Left,
+        /// Positive x.
+        Right,
+        /// Negative x and y.
+        UpLeft,
+        /// Positive x and negative y.
+        UpRight,
+        /// Negative x and positive y.
+        DownLeft,
+        /// Positive x and y.
+        DownRight,
+    }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
     /// Causality source tagging UI actions and mutations (supports Undo/telemetry/modality).
-    pub enum ChangeSource { Mouse, Touch, Pen, Ray3D, Gamepad, Keyboard, #[default] Programmatic, Agent, }
+    pub enum ChangeSource {
+        /// Mouse or mouse-style pointing device.
+        Mouse,
+        /// Direct finger contact.
+        Touch,
+        /// Pen or stylus input.
+        Pen,
+        /// Ray projected onto a world UI panel.
+        Ray3D,
+        /// Gamepad input.
+        Gamepad,
+        /// Keyboard input.
+        Keyboard,
+        /// Application or runtime code initiated the change.
+        #[default]
+        Programmatic,
+        /// An automation agent initiated the change.
+        Agent,
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     /// Interaction intent independently of the device that initiated the edit.
     pub enum ChangeReason {
-        Escape, OutsidePress, TriggerToggle, #[default] Programmatic, Drag, Typing,
-        ImeCommit, StepKey, Wheel, Blur, CaptureLost, External,
+        /// The user pressed Escape or issued an equivalent cancel.
+        Escape,
+        /// A press landed outside the active control or overlay.
+        OutsidePress,
+        /// The control's opening trigger was activated again.
+        TriggerToggle,
+        /// Application or runtime code requested the change directly.
+        #[default]
+        Programmatic,
+        /// A continuous pointer gesture produced the change.
+        Drag,
+        /// A text editing operation produced the change.
+        Typing,
+        /// The input method committed composed text.
+        ImeCommit,
+        /// A key requested a discrete step.
+        StepKey,
+        /// Wheel input requested a change.
+        Wheel,
+        /// The editor lost focus.
+        Blur,
+        /// The interaction lost the capture required to continue.
+        CaptureLost,
+        /// The change originated outside the current editing interaction.
+        External,
     }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
     /// Edit lifecycle enabling Undo/Redo coalescing across continuous drags (`ADR-0011`).
-    pub enum EditPhase { Begin, Live, #[default] Commit, Cancel, }
+    pub enum EditPhase {
+        /// Opens the transaction and captures the accepted baseline.
+        Begin,
+        /// Proposes an intermediate value within the existing transaction.
+        Live,
+        /// Settles the final value, either once or as the end of a transaction.
+        #[default]
+        Commit,
+        /// Abandons the transaction and restores its baseline on the host.
+        Cancel,
+    }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize)]
     /// Value or numeric change carried by a path edit.
     pub enum EditMode {
+        /// Replaces the target value directly.
         Absolute(UiValue),
         /// Cumulative change from each target's value at `Begin`. `Cancel` restores those values.
         RelativeDelta(f64),
@@ -130,38 +213,114 @@ records! {
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
     /// When a two-way property sends its committed value to the store.
     pub enum CommitPolicy {
-        #[default] Change, Blur, Enter,
+        /// Commit on a change.
+        #[default]
+        Change,
+        /// Commit when the editor loses focus.
+        Blur,
+        /// Commit on explicit Enter submission.
+        Enter,
         /// Publishes live updates as one undoable edit until blur, Enter, or cancel.
         Session,
     }
     #[derive(Clone, PartialEq, Copy, Eq)]
-    pub struct WriteBinding { pub path: PathId, pub commit: CommitPolicy, }
+    /// Route from an editable node property to a host-owned data path.
+    pub struct WriteBinding {
+        /// Destination in the host's path table.
+        pub path: PathId,
+        /// Trigger the property accepts for publishing edits.
+        pub commit: CommitPolicy,
+    }
     #[derive(Clone, PartialEq)]
+    /// A controller's proposed change to a two-way property.
     pub struct ValueEdit {
-        pub mode: EditMode, pub phase: EditPhase, pub trigger: CommitPolicy, pub source_kind: ChangeSource,
+        /// Proposed replacement, delta, or ratio.
+        pub mode: EditMode,
+        /// Position within the edit transaction.
+        pub phase: EditPhase,
+        /// Trigger to match against the binding's commit policy. Cancel always bypasses this match.
+        pub trigger: CommitPolicy,
+        /// Input or application source to attach to the resulting action.
+        pub source_kind: ChangeSource,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
+    /// Modifier and lock state sampled with the event by the host.
     pub struct Modifiers {
-        pub shift: bool, pub ctrl: bool, pub alt: bool, pub meta: bool,
-        #[serde(default)] pub caps_lock: bool, #[serde(default)] pub num_lock: bool,
+        /// Shift is held.
+        pub shift: bool,
+        /// Control is held.
+        pub ctrl: bool,
+        /// Alt or Option is held.
+        pub alt: bool,
+        /// Meta is held, such as Command on macOS.
+        pub meta: bool,
+        /// Caps Lock is latched.
+        #[serde(default)]
+        pub caps_lock: bool,
+        /// Num Lock is latched.
+        #[serde(default)]
+        pub num_lock: bool,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
-    pub struct KeyStroke { pub key: KeyCode, pub modifiers: Modifiers, pub physical_key: Option<PhysicalKey> }
+    /// Single key event with its logical meaning and optional hardware position.
+    pub struct KeyStroke {
+        /// Logical key after the host has applied the keyboard layout.
+        pub key: KeyCode,
+        /// Modifier state at the time of the event.
+        pub modifiers: Modifiers,
+        /// Physical position for layout-independent bindings, when available.
+        pub physical_key: Option<PhysicalKey>,
+    }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
-    pub struct ContextTag(pub SmolStr);
+    /// Named marker contributed by a command context.
+    pub struct ContextTag(
+        /// Case-sensitive name used for route lookup.
+        pub SmolStr
+    );
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
-    pub struct DragKindId(pub u32);
+    /// Token used to match a drag payload to accepting targets.
+    pub struct DragKindId(
+        /// Host-defined kind number, with reserved values for built-in transfers.
+        pub u32
+    );
     #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-    pub enum DragEffect { #[default] Move, Copy, Link, }
+    /// Operation requested when the host accepts a drop.
+    pub enum DragEffect {
+        /// Transfer the objects from the source to the destination.
+        #[default]
+        Move,
+        /// Duplicate the objects at the destination.
+        Copy,
+        /// Reference the original objects from the destination.
+        Link,
+    }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
+    /// Opaque host object handles and optional text carried by a drag.
     pub struct DragPayload {
-        pub kind: DragKindId, pub handles: DragHandles,
-        #[serde(default)] pub effect: DragEffect, pub text: Option<SmolStr>,
+        /// Type of objects offered to drop targets.
+        pub kind: DragKindId,
+        /// Object identities interpreted by the host.
+        pub handles: DragHandles,
+        /// Requested operation, defaulting to move on the wire.
+        #[serde(default)]
+        pub effect: DragEffect,
+        /// Optional text representation for a consumer that accepts it.
+        pub text: Option<SmolStr>,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
-    pub enum DropZone { Inside, Before, After, }
+    /// Target-relative placement requested by a drop.
+    pub enum DropZone {
+        /// Onto or into the target itself.
+        Inside,
+        /// Before the target in its ordering.
+        Before,
+        /// After the target in its ordering.
+        After,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    /// Partition of a drop target's bounds into placement zones.
     pub enum DropZones {
+        /// Use the entire target as a single inside zone.
         #[default] Inside,
         /// Three equal zones along the x axis.
         Horizontal,
@@ -173,64 +332,258 @@ records! {
         VerticalInset,
     }
     #[derive(Clone, PartialEq, Eq, Default)]
+    /// Admission and placement policy registered on a potential drop target.
     pub struct DropTarget {
+        /// Payload kinds the target will consider. An empty list accepts no kinds.
         pub accepts: SmallVec<[DragKindId; 2]>,
+        /// Geometry used to select the zone under the pointer.
         pub zones: DropZones,
         /// The host validates the model hierarchy. Core still rejects dropping onto the source itself.
         pub allow_ui_descendant: bool,
     }
     #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    /// Receiving surface, node, and placement of an accepted drop.
     pub struct DropDestination {
-        pub surface: SurfaceOrigin, pub target: NodeId,
-        /// Opaque drop credential issued by the receiving tree. This is not a semantic ID.
-        pub target_identity: u64, pub zone: DropZone,
+        /// Surface that accepted the drop.
+        pub surface: SurfaceOrigin,
+        /// Node in the receiving surface's tree.
+        pub target: NodeId,
+        /// Opaque drop credential issued by the receiving tree for the current target occupancy.
+        pub target_identity: u64,
+        /// Placement relative to the target.
+        pub zone: DropZone,
     }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize)]
     /// Action emitted by UI interaction for the host engine to consume at a deterministic frame point.
     #[non_exhaustive]
     pub enum UiAction {
+        /// Invokes an authored or controller-provided host action.
         Trigger {
-            source: NodeId, action: ActionId, payload: Option<UiValue>, source_kind: ChangeSource,
-            seat: SeatId, surface: SurfaceOrigin, tx: TransactionId,
+            /// Node from which the action was emitted.
+            source: NodeId,
+            /// Name resolved by the host's action interner.
+            action: ActionId,
+            /// Optional argument. `None` is distinct from `Some(UiValue::Null)`.
+            payload: Option<UiValue>,
+            /// Device or application source of the action.
+            source_kind: ChangeSource,
+            /// Seat on whose behalf the action was routed.
+            seat: SeatId,
+            /// Presenting surface at emission time.
+            surface: SurfaceOrigin,
+            /// Serial correlating actions from the same input dispatch.
+            tx: TransactionId,
             /// Surface-local opening point for a context menu request.
             point: Option<[f32; 2]>,
             /// Opening route carried by commands and context menu requests.
             #[serde(default)]
             command_context: Option<Arc<CommandContext>>,
         },
+        /// Proposes an edit for the host to settle against its own data and undo history.
         SetPath {
-            source: NodeId, path: PathId, mode: EditMode, phase: EditPhase, source_kind: ChangeSource,
-            #[serde(default)] reason: ChangeReason,
-            seat: SeatId, surface: SurfaceOrigin, tx: TransactionId,
+            /// Node that proposed the edit.
+            source: NodeId,
+            /// Destination in the host's path table.
+            path: PathId,
+            /// Replacement value or change relative to the captured baseline.
+            mode: EditMode,
+            /// Baseline capture, intermediate update, commit, or rollback.
+            phase: EditPhase,
+            /// Device or application source of the edit.
+            source_kind: ChangeSource,
+            /// Cause of the edit phase, required in serialized actions.
+            reason: ChangeReason,
+            /// Seat that owns the edit interaction.
+            seat: SeatId,
+            /// Presenting surface at emission time.
+            surface: SurfaceOrigin,
+            /// Serial shared by the phases of this edit.
+            tx: TransactionId,
             /// A scalar edit of one component in the canonical vector path.
             channel: Option<VectorChannel>,
         },
-        /// A foreign source has no local node ID. Its identity travels in the payload.
-        DragDrop { source: Option<NodeId>, target: NodeId, payload: DragPayload, zone: DropZone, source_kind: ChangeSource, surface: SurfaceOrigin },
+        /// Delivers an accepted application drag to its receiving surface.
+        DragDrop {
+            /// Local source when present. Foreign transfers carry their identity in the payload.
+            source: Option<NodeId>,
+            /// Node that accepted the payload.
+            target: NodeId,
+            /// Dropped objects and requested effect.
+            payload: DragPayload,
+            /// Placement requested relative to the target.
+            zone: DropZone,
+            /// Input modality of the transfer.
+            source_kind: ChangeSource,
+            /// Receiving surface.
+            surface: SurfaceOrigin,
+        },
         /// One terminal action on the source surface after an accepted drop.
-        DragEnd { source: NodeId, payload: DragPayload, destination: DropDestination, source_kind: ChangeSource, surface: SurfaceOrigin },
+        DragEnd {
+            /// Node that started the drag.
+            source: NodeId,
+            /// Objects and final effect delivered to the destination.
+            payload: DragPayload,
+            /// Credential for the target that accepted the drop.
+            destination: DropDestination,
+            /// Input modality of the transfer.
+            source_kind: ChangeSource,
+            /// Source surface.
+            surface: SurfaceOrigin,
+        },
         /// One terminal action on the source surface when no drop was accepted.
-        DragCancel { source: NodeId, payload: DragPayload, source_kind: ChangeSource, surface: SurfaceOrigin },
-        ExternalFileDrop { target: NodeId, #[serde(with = "files::paths")] paths: Vec<PathBuf>, surface: SurfaceOrigin },
+        DragCancel {
+            /// Node that started the drag.
+            source: NodeId,
+            /// Objects originally offered for transfer.
+            payload: DragPayload,
+            /// Input modality of the transfer.
+            source_kind: ChangeSource,
+            /// Source surface.
+            surface: SurfaceOrigin,
+        },
+        /// Delivers file paths from a platform file drag to an accepting target.
+        ExternalFileDrop {
+            /// Node that accepted the paths.
+            target: NodeId,
+            /// Paths supplied by the platform. The host handles any file I/O.
+            #[serde(with = "files::paths")]
+            paths: Vec<PathBuf>,
+            /// Receiving surface.
+            surface: SurfaceOrigin,
+        },
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
-    pub enum PointerId { Mouse, Touch(u64), Pen(u64), Ray(u32), }
+    /// Pointer identity within one input device. Pair it with [`InputDeviceId`] across devices.
+    pub enum PointerId {
+        /// The device's mouse pointer.
+        Mouse,
+        /// A platform contact ID for one finger.
+        Touch(u64),
+        /// A platform pointer ID for a pen.
+        Pen(u64),
+        /// A host ID for a projected world-space pointer.
+        Ray(u32),
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub enum InputOrigin { #[default] Real, TouchEmulated, Programmatic }
+    /// Delivery provenance used to distinguish physical sequences from synthesized input.
+    pub enum InputOrigin {
+        /// A platform sample from a physical device.
+        #[default]
+        Real,
+        /// A mouse-like event synthesized by the platform from touch.
+        TouchEmulated,
+        /// An event synthesized by the application.
+        Programmatic,
+    }
     #[derive(Clone, PartialEq)]
-    pub struct InputSample { pub event: InputEvent, pub origin: InputOrigin }
+    /// Event paired with the adapter's delivery provenance.
+    pub struct InputSample {
+        /// Surface-local event to dispatch.
+        pub event: InputEvent,
+        /// Whether the event represents physical or synthesized input.
+        pub origin: InputOrigin,
+    }
     #[derive(Clone, PartialEq, Copy, Eq, Hash)]
-    pub enum PointerButton { Primary, Secondary, Middle, Other(u16), }
+    /// Button identity after the host has applied the device's button mapping.
+    pub enum PointerButton {
+        /// Main activation button or equivalent contact.
+        Primary,
+        /// Secondary button, generally used for context menus.
+        Secondary,
+        /// Center button or wheel click.
+        Middle,
+        /// Additional device-specific button number.
+        Other(u16),
+    }
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
-    pub enum CursorIcon { #[default] Default, None, Pointer, Text, Crosshair, Grab, Grabbing,
-        EwResize, NsResize, NeswResize, NwseResize, ColResize, RowResize, Move,
-        NwResize, NeResize, SwResize, SeResize, NResize, SResize, EResize, WResize,
-        NotAllowed, Wait, Progress, Help, Cell, Alias, Copy, NoDrop, ContextMenu, AllScroll,
-        ZoomIn, ZoomOut, }
+    /// Cursor requested from the presenter after hover or capture resolution.
+    pub enum CursorIcon {
+        /// Platform's normal cursor.
+        #[default]
+        Default,
+        /// Hide the cursor.
+        None,
+        /// Activatable target, commonly displayed as a pointing hand.
+        Pointer,
+        /// Text selection caret.
+        Text,
+        /// Precise two-axis pointing.
+        Crosshair,
+        /// An object can be grabbed.
+        Grab,
+        /// An object is being held.
+        Grabbing,
+        /// Resize along the horizontal axis.
+        EwResize,
+        /// Resize along the vertical axis.
+        NsResize,
+        /// Resize along the northeast–southwest diagonal.
+        NeswResize,
+        /// Resize along the northwest–southeast diagonal.
+        NwseResize,
+        /// Adjust the width of a column.
+        ColResize,
+        /// Adjust the height of a row.
+        RowResize,
+        /// Reposition an object.
+        Move,
+        /// Resize from the upper-left corner.
+        NwResize,
+        /// Resize from the upper-right corner.
+        NeResize,
+        /// Resize from the lower-left corner.
+        SwResize,
+        /// Resize from the lower-right corner.
+        SeResize,
+        /// Resize from the top edge.
+        NResize,
+        /// Resize from the bottom edge.
+        SResize,
+        /// Resize from the right edge.
+        EResize,
+        /// Resize from the left edge.
+        WResize,
+        /// Operation is unavailable.
+        NotAllowed,
+        /// User input is waiting on work to finish.
+        Wait,
+        /// Work continues while the user can still interact.
+        Progress,
+        /// Contextual help is available.
+        Help,
+        /// Select a cell or cell range.
+        Cell,
+        /// Create a reference to the dragged item.
+        Alias,
+        /// Copy the dragged item.
+        Copy,
+        /// The current location cannot accept the drop.
+        NoDrop,
+        /// A context menu is available.
+        ContextMenu,
+        /// Pan or scroll in any direction.
+        AllScroll,
+        /// Increase magnification.
+        ZoomIn,
+        /// Decrease magnification.
+        ZoomOut,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub enum LockOwner { #[default] None, EngineFpsLook, EngineCameraOrbit, FretWidget }
+    /// Owner reported by a host that arbitrates cursor locking between UI and scene input.
+    pub enum LockOwner {
+        /// The pointer is unlocked.
+        #[default]
+        None,
+        /// A scene controller owns relative look input.
+        EngineFpsLook,
+        /// A scene controller owns orbit input.
+        EngineCameraOrbit,
+        /// A widget capture owns the lock.
+        FretWidget,
+    }
     #[derive(Clone, PartialEq, Copy, Default)]
+    /// Routing result and platform follow-up requests from one input dispatch.
     pub struct InputResponse {
         /// The routing outcome for this event, including cleanup that did not execute a UI action.
         pub verdict: InputRoutingVerdict,
@@ -238,11 +591,19 @@ records! {
         pub seat: SeatId,
         /// The physical device of a pointer event. Unstamped pointers use the default device.
         pub pointer_device: InputDeviceId,
+        /// The event was handled or blocked. The host should withhold it from underlying input.
         pub consumed: bool,
         /// A focused editor received the key and can accept its native text as a follow-up event.
         pub accepts_text: bool,
-        pub ime_owned: bool, pub suppressed: bool,
-        pub target: Option<NodeId>, pub viewport_hit: Option<(NodeId, [f32; 2])>,
+        /// An IME session claimed the key or text delivery.
+        pub ime_owned: bool,
+        /// Routing filtered out the sample, for example after touch emulation.
+        pub suppressed: bool,
+        /// Node selected by routing, when one was identified.
+        pub target: Option<NodeId>,
+        /// Interactive viewport and point mapped into its content coordinates, when hit.
+        pub viewport_hit: Option<(NodeId, [f32; 2])>,
+        /// Requests lock (`Some(true)`) or release (`Some(false)`) from the platform.
         pub pointer_lock: Option<bool>,
         /// An opted-in editor requested paste from the host's primary selection.
         pub primary_paste: Option<NodeId>,
@@ -250,66 +611,209 @@ records! {
         pub clipboard: Option<ClipboardRequest>,
     }
     #[derive(Clone, PartialEq, Copy, Eq)]
+    /// Routes subsequent events from a pointer sequence to a specific node.
     pub struct PointerCapture {
-        pub id: PointerId, pub button: PointerButton, pub target: NodeId,
+        /// Pointer whose events are captured.
+        pub id: PointerId,
+        /// Pressed button whose release ends capture.
+        pub button: PointerButton,
+        /// Node that receives captured input.
+        pub target: NodeId,
+        /// Requests platform pointer lock while the capture is active.
         pub pointer_lock: bool,
         /// Escape and a secondary press cancel an edit or gesture with this flag.
         pub cancel_on_escape: bool,
     }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
-    pub enum PointerLockCursor { #[default] Hidden, Visible }
+    /// Cursor visibility requested for a widget-owned pointer lock.
+    pub enum PointerLockCursor {
+        /// Hide the cursor while locked.
+        #[default]
+        Hidden,
+        /// Keep the cursor visible while locked.
+        Visible,
+    }
     #[derive(Clone, Copy, PartialEq)]
-    pub struct GestureSlop { pub mouse: f32, pub touch: f32 }
+    /// Maximum tap excursion in surface-local logical pixels.
+    pub struct GestureSlop {
+        /// Tolerance for mouse-like devices, four pixels by default.
+        pub mouse: f32,
+        /// Tolerance for touch input, eight pixels by default.
+        pub touch: f32,
+    }
     #[derive(Clone, PartialEq, Copy, Eq)]
     #[non_exhaustive]
+    /// Interaction or motion event that can dispatch a sensory cue.
     pub enum CueTrigger {
-        Hover, Focus, Click, Disabled, ValueChange, Open, Close, DragStart, Drop, Boundary,
-        Navigate, Confirm, Cancel, Invalid, AnimationStart, AnimationCancel, AnimationMarker,
+        /// Pointer entered the cue target.
+        Hover,
+        /// Focus moved to the cue target.
+        Focus,
+        /// A click activated the target.
+        Click,
+        /// Activation reached a disabled target.
+        Disabled,
+        /// The control's value changed.
+        ValueChange,
+        /// A control or overlay opened.
+        Open,
+        /// A control or overlay closed.
+        Close,
+        /// A drag began.
+        DragStart,
+        /// A drop was accepted.
+        Drop,
+        /// An interaction reached its boundary.
+        Boundary,
+        /// Navigation moved the active item.
+        Navigate,
+        /// The interaction was confirmed.
+        Confirm,
+        /// The interaction was cancelled.
+        Cancel,
+        /// The control reported an invalid operation or value.
+        Invalid,
+        /// An admitted animation started.
+        AnimationStart,
+        /// An animation was cancelled.
+        AnimationCancel,
+        /// Playback crossed a configured timeline marker.
+        AnimationMarker,
     }
     #[derive(Clone, PartialEq, Eq, Hash)]
-    pub struct CueId(pub SmolStr);
+    /// Name used by the host to resolve a feedback cue.
+    pub struct CueId(
+        /// Cue name shared by the authoring asset and presenter.
+        pub SmolStr
+    );
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
-    pub enum HapticKind { #[default] None, Light, Medium, Heavy, Selection, Success, Warning, Error, }
+    /// Device-independent haptic request. The host chooses its platform equivalent.
+    pub enum HapticKind {
+        /// No tactile effect requested.
+        #[default]
+        None,
+        /// Light impact.
+        Light,
+        /// Medium impact.
+        Medium,
+        /// Heavy impact.
+        Heavy,
+        /// Selection moved.
+        Selection,
+        /// Operation succeeded.
+        Success,
+        /// Operation requires attention.
+        Warning,
+        /// Operation failed.
+        Error,
+    }
     #[derive(Clone, PartialEq)]
-    pub struct CueSpec { pub cue: CueId, pub haptic: HapticKind, pub param: Option<f32> }
+    /// Feedback registered for a node and trigger.
+    pub struct CueSpec {
+        /// Identifier resolved by the host's cue system.
+        pub cue: CueId,
+        /// Optional tactile effect expressed as a platform-independent kind.
+        pub haptic: HapticKind,
+        /// Cue-specific numeric parameter interpreted by the host.
+        pub param: Option<f32>,
+    }
 
     #[derive(Clone, PartialEq)]
+    /// Feedback notification to drain separately from domain actions.
     pub struct UiCue {
-        pub source: NodeId, pub trigger: CueTrigger, pub cue: CueId, pub haptic: HapticKind,
-        pub source_kind: ChangeSource, pub seat: SeatId, pub screen_pos: [f32; 2], pub param: Option<f32>,
+        /// Node that emitted the cue.
+        pub source: NodeId,
+        /// Event that selected the cue.
+        pub trigger: CueTrigger,
+        /// Name to resolve through the host's feedback assets.
+        pub cue: CueId,
+        /// Tactile effect requested on the originating seat.
+        pub haptic: HapticKind,
+        /// Input or application source that produced the feedback.
+        pub source_kind: ChangeSource,
+        /// Seat to which the host should direct feedback.
+        pub seat: SeatId,
+        /// Logical point supplied by the emitter on the presenting surface.
+        pub screen_pos: [f32; 2],
+        /// Cue-specific parameter forwarded to the host.
+        pub param: Option<f32>,
         /// Real seconds from the start of the host frame. Immediate cues use zero.
         pub subframe_offset_s: f32,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum ScrollPhase { Started, Moved, Ended, Cancelled }
+    /// Native phase of a continuous scroll or trackpad gesture sequence.
+    pub enum ScrollPhase {
+        /// A sequence has started.
+        Started,
+        /// A sample continues the active sequence.
+        Moved,
+        /// The sequence ended normally.
+        Ended,
+        /// The platform or router cancelled the sequence.
+        Cancelled,
+    }
 
     #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(transparent)]
     /// Host-issued identity of an input device across dispatches.
-    pub struct InputDeviceId(pub u64);
+    pub struct InputDeviceId(
+        /// Adapter serial. Zero is the default device for unstamped input.
+        pub u64
+    );
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(transparent)]
     /// Host-issued serial of one physical sequence on the input device.
-    pub struct PhysicalSequenceId(pub u64);
+    pub struct PhysicalSequenceId(
+        /// Value to retain for the lifetime of the physical sequence.
+        pub u64
+    );
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    /// Key used to maintain scroll ownership across samples of a physical sequence.
     pub struct ScrollSourceId {
-        pub device: InputDeviceId, pub pointer: PointerId, pub sequence: PhysicalSequenceId,
+        /// Physical device issuing the samples.
+        pub device: InputDeviceId,
+        /// Pointer on the issuing device.
+        pub pointer: PointerId,
+        /// Stable serial for the scroll sequence and its momentum tail.
+        pub sequence: PhysicalSequenceId,
     }
     #[derive(Clone, Copy, PartialEq)]
     /// A scroll sample in surface-local logical pixels with a caller-supplied timestamp.
     pub struct ScrollSample {
-        pub source: ScrollSourceId, pub phase: ScrollPhase, pub delta: [f32; 2],
-        pub point: [f32; 2], pub time_ns: u64,
+        /// Physical sequence whose current scroll target is reused.
+        pub source: ScrollSourceId,
+        /// Lifecycle transition for the sequence.
+        pub phase: ScrollPhase,
+        /// Requested displacement on the x and y axes, in logical pixels.
+        pub delta: [f32; 2],
+        /// Surface-local point used for initial hit testing.
+        pub point: [f32; 2],
+        /// Monotonic adapter time in nanoseconds.
+        pub time_ns: u64,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum ScrollSessionState { Direct, AwaitMomentum, NativeMomentum, Fling, RetiredTail }
+    /// Current ownership phase of a retained scroll session.
+    pub enum ScrollSessionState {
+        /// Physical contact directly drives the scroll.
+        Direct,
+        /// Contact ended and routing is waiting for a native momentum phase.
+        AwaitMomentum,
+        /// The platform supplies momentum samples.
+        NativeMomentum,
+        /// Core advances a synthetic fling on frame ticks.
+        Fling,
+        /// Ownership retired and trailing samples are suppressed.
+        RetiredTail,
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     /// Exclusive write ownership of one scroll axis within the owning tree.
     pub struct ScrollWriteLease {
+        /// Node whose scroll offset the lease may write.
         pub node: NodeId,
         /// Horizontal is 0 and vertical is 1.
         pub axis: u8,
+        /// Gesture owner and occupancy that authorize writes.
         pub owner: OwnerStamp,
     }
 
@@ -381,6 +885,7 @@ impl UiCue {
 }
 
 impl ActionInterner {
+    /// Returns the existing ID for a name, or assigns a new ID in insertion order.
     pub fn intern(&mut self, name: &str) -> ActionId {
         self.ids.get(name).copied().unwrap_or_else(|| {
             let id = ActionId(self.names.len() as u32);
@@ -391,8 +896,11 @@ impl ActionInterner {
         })
     }
     accessors! {
+        /// Looks up an ID in this interner, returning `None` for an unassigned index.
         pub fn resolve(&self, id: ActionId) -> Option<&str> = self.names.get(id.0 as usize).map(SmolStr::as_str);
+        /// Records the current interner length for a prospective batch of additions.
         pub fn checkpoint(&self) -> usize = self.names.len();
+        /// Discards names added after the checkpoint. Discarded IDs may be reused.
         pub fn rollback(&mut self, checkpoint: usize) -> () = {
             for name in self.names.drain(checkpoint.min(self.names.len())..) { self.ids.remove(&name); }
         };
@@ -401,12 +909,14 @@ impl ActionInterner {
 
 impl PointerId {
     accessors! {
+        /// Returns the input modality represented by this pointer.
         pub fn device(self) -> ActiveInputDevice = match self {
             Self::Mouse => ActiveInputDevice::Mouse,
             Self::Touch(_) => ActiveInputDevice::Touch,
             Self::Pen(_) => ActiveInputDevice::Stylus,
             Self::Ray(_) => ActiveInputDevice::Ray3D,
         };
+        /// Returns the device provenance to attach to actions from this pointer.
         pub fn source(self) -> ChangeSource = self.device().source();
     }
 }
@@ -497,10 +1007,12 @@ impl EditMode {
 }
 
 impl InputDeviceId {
+    /// Device identity used by dispatch adapters that omit a physical device ID.
     pub const DEFAULT: Self = Self(0);
 }
 
 impl DragKindId {
+    /// Reserved payload kind for docking transfers.
     pub const DOCK: Self = Self(u32::MAX);
     /// A drop target can accept paths supplied by the platform's file drag service.
     pub const EXTERNAL_FILES: Self = Self(u32::MAX - 1);
@@ -513,10 +1025,12 @@ impl DragPayload {
         self.handles.transfer_identity()
     }
 
+    /// Creates a move payload containing one host object handle.
     pub fn new(kind: DragKindId, handle: u64) -> Self {
         Self::with_handles(kind, [handle])
     }
 
+    /// Creates a move payload, retaining the handles in iteration order.
     pub fn with_handles(kind: DragKindId, handles: impl IntoIterator<Item = u64>) -> Self {
         Self {
             kind,
@@ -526,12 +1040,14 @@ impl DragPayload {
         }
     }
 
+    /// Returns the first offered handle, when the payload contains one.
     pub fn first_handle(&self) -> Option<u64> {
         self.handles.first().copied()
     }
 }
 
 impl DropTarget {
+    /// Accepts one payload kind anywhere inside the target bounds.
     pub fn new(kind: DragKindId) -> Self {
         Self {
             accepts: smallvec::smallvec![kind],
@@ -547,13 +1063,16 @@ impl SeatId {
 
 macro_rules! devices {
     ($($(#[$attr:meta])* $variant:ident: $name:literal => $source:ident,)*) => {
+        /// Most recently used input modality for a seat's focus and device projections.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
         pub enum ActiveInputDevice { $($(#[$attr])* $variant,)* }
 
         impl ActiveInputDevice {
+            /// Returns the canonical token used in device projections.
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $name,)* }
             }
+            /// Returns the action provenance corresponding to this modality.
             pub fn source(self) -> ChangeSource {
                 match self { $(Self::$variant => ChangeSource::$source,)* }
             }
@@ -565,11 +1084,18 @@ macro_rules! devices {
 }
 
 devices! {
-    #[default] Mouse: "mouse" => Mouse,
+    /// Mouse or equivalent desktop pointer.
+    #[default]
+    Mouse: "mouse" => Mouse,
+    /// Direct touch input.
     Touch: "touch" => Touch,
+    /// Pen input, with or without analog dynamics.
     Stylus: "stylus" => Pen,
+    /// Keyboard navigation or editing.
     Keyboard: "keyboard" => Keyboard,
+    /// Gamepad buttons or analog navigation.
     Gamepad: "gamepad" => Gamepad,
+    /// Ray projected into a three-dimensional UI surface.
     Ray3D: "ray3d" => Ray3D,
 }
 
@@ -582,15 +1108,21 @@ impl ActiveInputDevice {
 /// Direct finger panning admitted by this node along the hit route.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TouchAction {
+    /// Allows ancestor scrolling on both axes subject to normal arbitration.
     #[default]
     Auto,
+    /// Disallows direct touch panning along the route.
     None,
+    /// Admits horizontal panning only.
     PanX,
+    /// Admits vertical panning only.
     PanY,
+    /// Admits both pan axes, with the same routing behavior as `Auto`.
     Manipulation,
 }
 
 impl TouchAction {
+    /// Accepted `touch-action` property spellings, in declaration order.
     pub const AUTHORED_NAMES: &'static [&'static str] =
         &["auto", "none", "pan-x", "pan-y", "manipulation"];
 
@@ -605,20 +1137,35 @@ impl TouchAction {
 }
 
 macro_rules! input_events {
-    (pointer { $($event:ident => $phase:ident($($arg:ident: $ty:ty),+),)* }
+    (pointer { $($(#[$doc:meta])* $event:ident => $phase:ident($($(#[$arg_doc:meta])* $arg:ident: $ty:ty),+),)* }
      other { $($other:tt)* }) => {
         /// Surface-local input. Hosts map platform events before dispatch.
         #[derive(Debug, Clone, PartialEq)]
         #[non_exhaustive]
         pub enum InputEvent {
-            $($event { id: PointerId, point: [f32; 2], $($arg: $ty),+ },)*
+            $(
+                $(#[$doc])*
+                $event {
+                    /// Pointer on the adapter's input device.
+                    id: PointerId,
+                    /// Position in surface-local logical pixels.
+                    point: [f32; 2],
+                    $($(#[$arg_doc])* $arg: $ty),+
+                },
+            )*
             $($other)*
         }
 
+        /// Pointer event details before the adapter attaches an ID and a surface position.
         #[derive(Debug, Clone, Copy)]
         pub enum PointerPhase {
-            $($phase($($ty),+),)*
-            Pinch(f64, ScrollPhase), Rotate(f32, ScrollPhase), DoubleTap,
+            $($(#[$doc])* $phase($($(#[$arg_doc])* $ty),+),)*
+            /// Incremental magnification, positive when zooming in.
+            Pinch(f64, ScrollPhase),
+            /// Incremental rotation in degrees, positive counterclockwise.
+            Rotate(f32, ScrollPhase),
+            /// Native double-tap gesture.
+            DoubleTap,
         }
         impl PointerPhase {
             fn event(self) -> EventKind {
@@ -629,6 +1176,7 @@ macro_rules! input_events {
                     Self::DoubleTap => EventKind::DoubleTap,
                 }
             }
+            /// Attaches a pointer ID and a surface-local logical point for dispatch.
             pub fn at(self, id: PointerId, point: [f32; 2]) -> InputEvent {
                 match self {
                     $(Self::$phase($($arg),+) => InputEvent::$event { id, point, $($arg),+ },)*
@@ -639,6 +1187,7 @@ macro_rules! input_events {
             }
         }
         impl InputEvent {
+            /// Returns the associated pointer, including leave and cancellation events.
             pub fn pointer_id(&self) -> Option<PointerId> {
                 self.pointer().map(|pointer| pointer.id).or_else(|| match *self {
                     Self::PointerLeave { id } | Self::PointerCancel { id } | Self::KeyedScrollCancel { id, .. } => Some(id),
@@ -663,17 +1212,23 @@ macro_rules! input_events {
 }
 
 macro_rules! event_kinds {
-    ($($variant:ident => $name:literal),+ $(,)?) => {
+    ($($(#[$doc:meta])* $variant:ident => $name:literal),+ $(,)?) => {
         /// An action route attached to a node.
         #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[non_exhaustive]
-        pub enum EventKind { $($variant,)+ Custom(SmolStr) }
+        pub enum EventKind {
+            $($(#[$doc])* $variant,)+
+            /// Named event outside the built-in route catalog.
+            Custom(SmolStr),
+        }
 
         impl EventKind {
+            /// Parses an exact authored spelling, preserving an unknown name as `Custom`.
             pub fn named(name: &str) -> Self {
                 match name { $($name => Self::$variant,)+ _ => Self::Custom(name.into()) }
             }
 
+            /// Returns the authored route spelling.
             pub fn as_str(&self) -> &str {
                 match self { $(Self::$variant => $name,)+ Self::Custom(name) => name.as_str() }
             }
@@ -682,54 +1237,225 @@ macro_rules! event_kinds {
 }
 
 event_kinds! {
-    Click => "click", DoubleClick => "double_click", PointerDown => "pointer_down", PointerUp => "pointer_up", PointerMove => "pointer_move",
-    PointerEnter => "pointer_enter", PointerLeave => "pointer_leave", Wheel => "wheel", ContextMenu => "context_menu",
-    Pinch => "pinch", Rotate => "rotate", DoubleTap => "double_tap",
-    KeyDown => "key_down", KeyUp => "key_up", Cancel => "cancel", Dismiss => "dismiss", Expand => "expand", Collapse => "collapse",
-    AnimationStart => "animation_start", AnimationCancel => "animation_cancel",
-    AnimationEnd => "animation_end", TransitionEnd => "transition_end",
-    DragStart => "drag_start", DragEnd => "drag_end", DragCancel => "drag_cancel", Drop => "drop",
+    /// Primary activation, including activation routed from non-pointer input.
+    Click => "click",
+    /// A second qualifying click in the configured interval.
+    DoubleClick => "double_click",
+    /// A pointer button or contact was pressed.
+    PointerDown => "pointer_down",
+    /// A pointer button or contact was released.
+    PointerUp => "pointer_up",
+    /// A pointer position changed.
+    PointerMove => "pointer_move",
+    /// A hovering pointer entered the node.
+    PointerEnter => "pointer_enter",
+    /// A hovering pointer left the node.
+    PointerLeave => "pointer_leave",
+    /// Wheel or trackpad scroll input.
+    Wheel => "wheel",
+    /// Request to open contextual actions from a pointer, key, or semantic action.
+    ContextMenu => "context_menu",
+    /// Native magnification gesture.
+    Pinch => "pinch",
+    /// Native rotation gesture.
+    Rotate => "rotate",
+    /// Native double-tap gesture.
+    DoubleTap => "double_tap",
+    /// Key press, including host auto-repeat.
+    KeyDown => "key_down",
+    /// Key release.
+    KeyUp => "key_up",
+    /// Request to cancel the active interaction.
+    Cancel => "cancel",
+    /// Request to dismiss a layer.
+    Dismiss => "dismiss",
+    /// Request to expand a control.
+    Expand => "expand",
+    /// Request to collapse a control.
+    Collapse => "collapse",
+    /// Playback of a named animation began.
+    AnimationStart => "animation_start",
+    /// A named animation was cancelled before completing.
+    AnimationCancel => "animation_cancel",
+    /// A named animation reached its natural end.
+    AnimationEnd => "animation_end",
+    /// An implicit property transition reached its target.
+    TransitionEnd => "transition_end",
+    /// A drag was admitted at its source.
+    DragStart => "drag_start",
+    /// A drag completed after a drop was accepted.
+    DragEnd => "drag_end",
+    /// A drag ended without an accepted destination.
+    DragCancel => "drag_cancel",
+    /// A target accepted a drag payload.
+    Drop => "drop",
+    /// Request to submit the current editor or form.
     Submit => "submit",
 }
 
 input_events! {
     pointer {
-        PointerMove => Move(delta: [f32; 2]),
-        PointerDown => Down(button: PointerButton),
-        PointerUp => Up(button: PointerButton),
-        Wheel => Wheel(delta: [f32; 2], modifiers: Modifiers),
-        TrackpadScroll => TrackpadScroll(delta: [f32; 2], modifiers: Modifiers, phase: ScrollPhase),
+        /// Move a pointer or continue its active contact.
+        PointerMove => Move(
+            /// Relative displacement in logical pixels since the previous sample.
+            delta: [f32; 2]
+        ),
+        /// Press a pointer button or start contact.
+        PointerDown => Down(
+            /// Button whose press begins the sequence.
+            button: PointerButton
+        ),
+        /// Release a pointer button or end contact.
+        PointerUp => Up(
+            /// Button whose release ends the sequence.
+            button: PointerButton
+        ),
+        /// Discrete wheel input.
+        Wheel => Wheel(
+            /// Requested scroll displacement in logical pixels.
+            delta: [f32; 2],
+            /// Modifiers sampled with the wheel event.
+            modifiers: Modifiers
+        ),
+        /// Phase-aware scroll input from a trackpad.
+        TrackpadScroll => TrackpadScroll(
+            /// Requested scroll displacement in logical pixels.
+            delta: [f32; 2],
+            /// Modifiers sampled with the scroll event.
+            modifiers: Modifiers,
+            /// Position in the platform scroll sequence.
+            phase: ScrollPhase
+        ),
     }
     other {
         /// Incremental magnification, positive when zooming in.
-        Pinch { pointer: PointerId, position: [f32; 2], delta: f64, phase: ScrollPhase },
+        Pinch {
+            /// Pointer associated with the gesture.
+            pointer: PointerId,
+            /// Gesture center in surface-local logical pixels.
+            position: [f32; 2],
+            /// Incremental magnification since the previous sample.
+            delta: f64,
+            /// Position in the native gesture sequence.
+            phase: ScrollPhase,
+        },
         /// Incremental rotation in degrees, positive counterclockwise.
-        Rotate { pointer: PointerId, position: [f32; 2], delta: f32, phase: ScrollPhase },
-        DoubleTap { pointer: PointerId, position: [f32; 2] },
+        Rotate {
+            /// Pointer associated with the gesture.
+            pointer: PointerId,
+            /// Gesture center in surface-local logical pixels.
+            position: [f32; 2],
+            /// Angular change since the previous sample, in degrees.
+            delta: f32,
+            /// Position in the native gesture sequence.
+            phase: ScrollPhase,
+        },
+        /// Double tap recognized by the platform.
+        DoubleTap {
+            /// Pointer associated with the gesture.
+            pointer: PointerId,
+            /// Tap position in surface-local logical pixels.
+            position: [f32; 2],
+        },
         /// Stylus down, move or up with optional analog channels and coalesced samples.
         Pen(Arc<PenInput>),
-        PointerLeave { id: PointerId },
-        PointerCancel { id: PointerId },
+        /// A pointer left the presenting surface.
+        PointerLeave {
+            /// Pointer whose hover state should be cleared.
+            id: PointerId,
+        },
+        /// Ends an interrupted pointer sequence and retires its capture.
+        PointerCancel {
+            /// Pointer whose current interaction should be cancelled.
+            id: PointerId,
+        },
         /// Cancels one world-routed physical scroll source while preserving its identity.
         /// This internal delivery is converted back into a keyed cancelled scroll sample at
         /// the receiving surface and does not invoke an authored event handler directly.
-        KeyedScrollCancel { id: PointerId, sample: ScrollSample },
-        ExternalFileHover { paths: Vec<PathBuf>, point: [f32; 2] },
-        ExternalFileDrop { paths: Vec<PathBuf>, point: [f32; 2] },
+        KeyedScrollCancel {
+            /// Pointer routed to the receiving surface.
+            id: PointerId,
+            /// Cancel sample retaining the physical scroll source.
+            sample: ScrollSample,
+        },
+        /// Update the target of a platform file drag.
+        ExternalFileHover {
+            /// Paths currently offered by the platform.
+            paths: Vec<PathBuf>,
+            /// Drag position in surface-local logical pixels.
+            point: [f32; 2],
+        },
+        /// Deliver a platform file drop at the requested point.
+        ExternalFileDrop {
+            /// Paths committed by the platform.
+            paths: Vec<PathBuf>,
+            /// Drop position in surface-local logical pixels.
+            point: [f32; 2],
+        },
+        /// Clear hover for a platform file drag that left or was cancelled.
         ExternalFileLeave,
+        /// Reports whether the presenting window has platform focus.
         WindowFocus(bool),
-        KeyDown { stroke: KeyStroke, repeat: bool },
-        KeyUp { stroke: KeyStroke },
-        /// The optional selection is relative to `text`, in UTF-16 code units.
-        ImePreedit { text: SmolStr, selection_utf16: Option<Utf16Range> },
+        /// Dispatch a key press to the primary seat.
+        KeyDown {
+            /// Logical key, optional physical key, and modifiers.
+            stroke: KeyStroke,
+            /// Whether the host delivered this press as auto-repeat.
+            repeat: bool,
+        },
+        /// Dispatch a key release to the primary seat.
+        KeyUp {
+            /// Logical key, optional physical key, and modifiers.
+            stroke: KeyStroke,
+        },
+        /// Updates the input method's provisional text in the focused editor.
+        ImePreedit {
+            /// Current composition text. An empty buffer ends preedit.
+            text: SmolStr,
+            /// Optional selection within `text`, measured in UTF-16 code units.
+            selection_utf16: Option<Utf16Range>,
+        },
+        /// Inserts committed platform text, including a completed IME composition.
         TextCommit(SmolStr),
-        Navigate { direction: NavDirection, device: ActiveInputDevice, seat: SeatId },
+        /// Requests spatial navigation for a particular seat.
+        Navigate {
+            /// Direction in surface coordinates.
+            direction: NavDirection,
+            /// Modality to apply to navigation and focus visibility.
+            device: ActiveInputDevice,
+            /// Seat whose focus should move.
+            seat: SeatId,
+        },
         /// Samples a normalized analog axis. Frame ticks coalesce left-stick updates into navigation.
-        GamepadAxis { seat: SeatId, axis: GamepadAxis, value: f32 },
+        GamepadAxis {
+            /// Seat to which this controller belongs.
+            seat: SeatId,
+            /// Axis sampled by the adapter.
+            axis: GamepadAxis,
+            /// Normalized axis value using the axis's signed or trigger range.
+            value: f32,
+        },
         /// Sets a digital direction hold, or releases it with `None`.
-        GamepadNavigationHold { seat: SeatId, direction: Option<NavDirection> },
-        Confirm { device: ActiveInputDevice, seat: SeatId },
-        Cancel { device: ActiveInputDevice, seat: SeatId },
+        GamepadNavigationHold {
+            /// Seat whose navigation repeat state changes.
+            seat: SeatId,
+            /// Held direction, or `None` to release it.
+            direction: Option<NavDirection>,
+        },
+        /// Requests activation through a seat's focus.
+        Confirm {
+            /// Modality that produced the activation.
+            device: ActiveInputDevice,
+            /// Seat requesting activation.
+            seat: SeatId,
+        },
+        /// Requests cancellation through a seat's active interaction route.
+        Cancel {
+            /// Modality that produced the cancellation.
+            device: ActiveInputDevice,
+            /// Seat requesting cancellation.
+            seat: SeatId,
+        },
     }
 }
 
@@ -753,6 +1479,8 @@ impl InputEvent {
         (delta != [0.0; 2]).then_some(delta)
     }
 
+    /// Returns a seat explicitly carried by this event, or the primary seat.
+    /// Pointer dispatch can resolve a different seat from a physical device binding.
     pub fn seat(&self) -> SeatId {
         match *self {
             Self::Navigate { seat, .. }
@@ -768,6 +1496,8 @@ impl InputEvent {
 type InputPath = SmallVec<[NodeId; 16]>;
 const MAX_PENDING_CUES: usize = 1024;
 type DropHit = (NodeId, DropZone);
+/// A dispatch-time veto over a proposed drop, given source, target, payload, and zone.
+/// The source is absent for an external drag.
 pub type DropAllowed<'a> =
     dyn Fn(&UiTree, Option<NodeId>, NodeId, &DragPayload, DropZone) -> bool + 'a;
 
@@ -779,6 +1509,7 @@ struct InputFilters<'a, 'b> {
     press: Option<PointerSequenceKey>,
 }
 
+/// Host hook for registering custom candidates while the press route is being collected.
 pub type GestureCollection<'a> = dyn FnMut(&mut GestureCollector<'_>) + 'a;
 
 /// Pointer adapter credentials and an optional collection hook for this dispatch.
@@ -810,7 +1541,9 @@ enum HoverTracking {
 /// Caller policies used together for the duration of one input dispatch.
 #[derive(Clone, Copy, Default)]
 pub struct DispatchOptions<'a> {
+    /// Optional host validation of the model-level drop policy after core hit testing.
     pub drop_allowed: Option<&'a DropAllowed<'a>>,
+    /// Optional additional admission filter for pointer hits.
     pub hit_filter: Option<&'a HitFilter<'a>>,
 }
 
@@ -912,6 +1645,7 @@ impl From<InputEvent> for InputSample {
 }
 
 impl InputEvent {
+    /// Wraps the event with explicit provenance before dispatch.
     pub fn with_origin(self, origin: InputOrigin) -> InputSample {
         InputSample {
             event: self,
@@ -951,6 +1685,7 @@ fn take_by<A: smallvec::Array>(
 }
 
 impl UiTree {
+    /// Borrows the arena for inspecting gestures and candidate state after dispatch.
     pub fn gesture_arena(&self) -> &GestureArena {
         &self.input.arena
     }
@@ -1053,6 +1788,7 @@ impl UiTree {
         }
     }
     accessors! {
+        /// Associates feedback with a node's trigger. Passing `None` clears it.
         pub fn set_cue(&mut self, id: NodeId, trigger: CueTrigger, cue: Option<CueSpec>) -> () = {
             if let Some(node) = self.input_node(id, cue.is_some()) {
                 node.cues.retain(|(kind, _)| *kind != trigger);
@@ -1086,6 +1822,7 @@ impl UiTree {
             }
             self.input.cue_capacity == 0
         };
+        /// Drains the sensory feedback queue in emission order.
         pub fn drain_cues(&mut self) -> std::vec::Drain<'_, UiCue> = self.input.cues.drain(..);
         /// Checks whether a queued action meets the source node's output constraints.
         pub fn accepts_action(&self, action: &UiAction) -> bool = {
@@ -1111,22 +1848,29 @@ impl UiTree {
         pub fn last_shortcut_availability(&self) -> Option<&CommandAvailability> = self.input.shortcut_availability.as_ref();
         /// Whether the latest input dispatch was claimed by a keymap binding or chord.
         pub fn input_keymap_claimed(&self) -> bool = self.input.keymap_claimed;
+        /// Queues an action if it satisfies the source's output constraints.
         pub fn emit_action(&mut self, action: UiAction) -> () = {
             self.try_emit_action(action);
         };
+        /// Queues an action and returns whether [`UiTree::accepts_action`] admitted it.
         pub fn try_emit_action(&mut self, action: UiAction) -> bool = {
             if !self.accepts_action(&action) { return false; }
             self.input.actions.push(action);
             true
         };
+        /// Flushes pending drag output and drains the host action queue in order.
+        /// Use the stamped drain when source occupancy or deferred edit validation is required.
         pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = {
             self.flush_drag_events();
             self.clear_completion_stamps();
             self.input.actions.drain(..)
         };
+        /// Filters queued actions and their associated completion stamps in place.
         pub fn retain_actions(&mut self, mut keep: impl FnMut(&UiAction) -> bool) -> () =
             self.input.handlers.retain_actions(&mut self.input.actions, |action, _| keep(action));
+        /// Borrows the current action queue without flushing pending drag output.
         pub fn pending_actions(&self) -> &[UiAction] = &self.input.actions;
+        /// Reports pending actions, authored events, cues, dismiss attempts, or drag output.
         pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.handlers.pending.is_empty()
             || !self.input.cues.is_empty() || self.has_dismiss_attempts() || self.has_pending_drag_events();
         /// The enabled node activated by the most recent input dispatch.
@@ -1135,7 +1879,9 @@ impl UiTree {
         pub fn input_control_key(&self) -> Option<NodeId> = self.input.control_key;
         /// The navigation direction remaining after keymap and IME interception.
         pub fn input_navigation(&self) -> Option<NavDirection> = self.input.navigation;
+        /// Takes the pending platform request to acquire (`true`) or release (`false`) pointer lock.
         pub fn take_pointer_lock_request(&mut self) -> Option<bool> = self.input.pointer_lock.take();
+        /// Replaces this node's two-way property bindings.
         pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) -> () =
             self.set_node_list(id, bindings, |node| &mut node.bindings);
         /// Supplies the value copied into events emitted by this node's authored actions.
@@ -1151,6 +1897,7 @@ impl UiTree {
             if let Some(node) = self.input_node(id, limit.is_some()) { node.action_string_limit = limit; }
             self.prune_input_node(id);
         };
+        /// Sets or clears the click route, preserving other event routes on the node.
         pub fn set_click_action(&mut self, id: NodeId, action: Option<ActionId>) -> () = {
             if self.event_action(id, &EventKind::Click) != action
                 && let Some(node) = self.input_node(id, action.is_some()) {
@@ -1169,6 +1916,7 @@ impl UiTree {
             }
         };
     }
+    /// Replaces the node's action routes and refreshes advertised semantic activation if needed.
     pub fn set_event_actions(&mut self, id: NodeId, actions: &[(EventKind, ActionId)]) {
         let advertised = [EventKind::Click, EventKind::ContextMenu];
         let before = advertised
@@ -1203,9 +1951,11 @@ impl UiTree {
             Some(self.input.nodes.get(id)?.actions.iter().find(|(name, _)| name == event)?.1);
         pub(crate) fn write_binding(&self, id: NodeId, property: &str) -> Option<WriteBinding> =
             Some(self.input.nodes.get(id)?.bindings.iter().find(|(name, _)| name == property)?.1);
+        /// Invokes a configured node event using the current dispatch seat.
         #[must_use]
         pub fn trigger(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource) -> bool =
             self.trigger_for_seat(source, event, source_kind, self.event_seat());
+        /// Invokes a node event on behalf of `seat`. Returns whether the route handled it.
         #[must_use]
         pub fn trigger_for_seat(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource, seat: SeatId) -> bool = {
             self.trigger_routed(source, event, source_kind, seat, None)
@@ -1216,9 +1966,11 @@ impl UiTree {
         pub fn event_seat(&self) -> SeatId = self.input.action_origin.map_or(SeatId::PRIMARY, |(seat, _, _)| seat);
         pub(crate) fn cue_origin(&self) -> (ChangeSource, SeatId) = self.input.cue_origin.unwrap_or_else(|| self.input.action_origin.map_or(
             (ChangeSource::Programmatic, SeatId::PRIMARY), |(seat, _, _)| (self.active_input_device_for_seat(seat).source(), seat)));
+        /// Returns a recorded menu opening point while its source occupancy remains live.
         pub fn context_menu_point(&self, surface: NodeId, source: NodeId) -> Option<[f32; 2]> = {
             Some(self.context_menu_opening(surface, source)?.point)
         };
+        /// Returns the captured command route for that menu opening, when available.
         pub fn context_menu_command_context(&self, surface: NodeId, source: NodeId) -> Option<Arc<CommandContext>> =
             self.context_menu_opening(surface, source)?.context.clone();
         fn context_menu_opening(&self, surface: NodeId, source: NodeId) -> Option<&ContextMenuOpening> = {
@@ -1257,6 +2009,8 @@ impl UiTree {
             || cleared
     }
 
+    /// Queues a named action with an explicit seat and the current dispatch transaction.
+    /// Outside dispatch, the source's surface and a fresh transaction are used.
     pub fn emit_trigger(
         &mut self,
         source: NodeId,
@@ -1448,6 +2202,7 @@ impl UiTree {
         true
     }
     accessors! {
+        /// Returns the wrapping activity serial advanced by input dispatch.
         pub fn input_activity(&self) -> u64 = self.input.activity;
         /// Gives a control first claim on activation and pointer gestures over its ancestors.
         pub fn set_control_activation(&mut self, id: NodeId, enabled: bool) -> () = {
@@ -1491,6 +2246,8 @@ impl UiTree {
             .map_or_else(ActiveInputDevice::default, |(_, device)| *device)
     }
 
+    /// Retires a disconnected seat's input, focus, and owned layer state.
+    /// Advances the seat generation so deferred deliveries can detect the retired session.
     pub fn retire_input_seat(&mut self, seat: SeatId) {
         let generation = self.input.seat_generations.entry(seat).or_default();
         *generation = generation.wrapping_add(1);
@@ -1511,6 +2268,7 @@ impl UiTree {
         self.input.action_origin.map(|(seat, _, _)| seat)
     }
 
+    /// Returns the seat's retirement serial, initially zero.
     pub fn input_seat_generation(&self, seat: SeatId) -> u64 {
         self.input
             .seat_generations

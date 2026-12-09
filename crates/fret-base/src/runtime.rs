@@ -73,15 +73,22 @@ use transaction::PortValueState;
 
 type PointerContact = (InputDeviceId, PointerId);
 
+/// Controller changes accumulated between calls to [`BaseRuntime::take_delta`] or
+/// [`BaseRuntime::take_delta_into`].
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct BaseDelta {
+    /// Changes to authored part bindings.
     pub parts: Vec<PartDelta>,
+    /// Changes to resolved ports and accepted values.
     pub ports: Vec<PortDelta>,
+    /// Retired edit keys whose pending work was cancelled.
     pub cancelled: Vec<EditKey>,
     /// Number of node candidates visited to maintain the part index.
     pub part_nodes_visited: usize,
 }
 
+/// Retained state of one built-in controller, inspected through [`BaseRuntime::state`].
 #[derive(Debug)]
 pub struct ControlState {
     pub(crate) root: NodeId,
@@ -112,21 +119,27 @@ impl std::ops::DerefMut for ControlState {
 }
 
 impl ControlState {
+    /// Returns the root node that owns the control's mounted lifetime.
     pub fn node(&self) -> NodeId {
         self.root
     }
+    /// Returns the built-in behavior and authored contract for this instance.
     pub fn spec(&self) -> &'static ControlSpec {
         self.spec
     }
+    /// Returns the mount instance that supplied the attachment, if any.
     pub fn mount_instance(&self) -> Option<InstanceId> {
         self.mount_instance
     }
+    /// Returns the resolved route and value source for the primary port.
     pub fn port(&self) -> &ValuePort {
         &self.port
     }
+    /// Returns the most recent accepted value, independent of the active preview.
     pub fn accepted_value(&self) -> &UiValue {
         &self.accepted
     }
+    /// Borrows the accepted value and any draft still visible in this frame.
     pub fn controlled_value(&self) -> ControlledValue<&UiValue> {
         self.value_state.controlled_value()
     }
@@ -138,12 +151,15 @@ impl ControlState {
             .session
             .baseline()
     }
+    /// Returns the revision of the accepted value.
     pub fn revision(&self) -> u64 {
         self.revision
     }
+    /// Returns the source attributed to the last accepted update.
     pub fn change_source(&self) -> ChangeSource {
         self.source
     }
+    /// Returns the active draft's reason, or the last recorded reason when idle.
     pub fn reason(&self) -> ChangeReason {
         self.draft
             .as_ref()
@@ -156,24 +172,31 @@ impl ControlState {
             writable: self.writable(),
         }
     }
+    /// Returns the phase of the active edit, including a pending receipt.
     pub fn draft_phase(&self) -> Option<DraftPhase> {
         self.draft.as_ref().map(|draft| draft.phase)
     }
+    /// Returns the proposed value retained for settlement, even after its preview retires.
     pub fn draft_value(&self) -> Option<&UiValue> {
         self.value_state.logical_draft()
     }
+    /// Borrows any raw text retained by the current edit, such as a partial number.
     pub fn draft_text(&self) -> Option<&str> {
         self.draft.as_ref()?.text.as_deref()
     }
+    /// Returns the key of the active edit or pending commit.
     pub fn edit_key(&self) -> Option<EditKey> {
         self.draft.as_ref().map(|draft| draft.key)
     }
+    /// Returns the current rejection or conflict, when one is recorded.
     pub fn issue(&self) -> Option<&WriteIssue> {
         self.issue.as_ref()
     }
+    /// Lists the indexed authored part bindings for this control.
     pub fn parts(&self) -> &[PartBinding] {
         &self.parts
     }
+    /// Returns the text key of a keyed part. Numeric keys return `None`.
     pub fn part_key(&self, node: NodeId) -> Option<&str> {
         match &self.behavior {
             Behavior::Tabs(tabs) => tabs.keys.get(&node)?.as_str(),
@@ -184,6 +207,7 @@ impl ControlState {
             _ => self.keys.get(&node).map(SmolStr::as_str),
         }
     }
+    /// Returns the first node bound to the role, including an implicit decorator trigger.
     pub fn part(&self, part: PartId) -> Option<NodeId> {
         self.parts
             .iter()
@@ -196,10 +220,12 @@ impl ControlState {
             })
     }
 
+    /// Returns the visible draft if it is still being previewed, otherwise the accepted value.
     pub fn displayed_value(&self) -> &UiValue {
         self.controlled_value().draft.unwrap_or(&self.accepted)
     }
 
+    /// Returns the authored name of a drag-number group that scrubs together.
     pub fn scrub_group(&self) -> Option<&str> {
         match &self.behavior {
             Behavior::DragNumber(number) if !number.scrub_group.is_empty() => {
@@ -534,6 +560,7 @@ impl BaseRuntime {
         self.flush(tree, store, mount)
     }
 
+    /// Removes the mounted subtree and reconciles the controller retirements it produces.
     pub fn unmount(
         &mut self,
         tree: &mut UiTree,
@@ -544,20 +571,25 @@ impl BaseRuntime {
         self.reconcile(tree, store, mount, &delta);
     }
 
+    /// Finds a live controller by its root. Use [`Self::part_owner`] for a part node.
     pub fn control(&self, root: NodeId) -> Option<ControlId> {
         self.roots.get(&root).copied()
     }
+    /// Borrows live controller state. Stale control handles return `None`.
     pub fn state(&self, control: ControlId) -> Option<&ControlState> {
         self.controls.get(control)
     }
+    /// Returns secondary controllers attached as decorators to this node.
     pub fn part_decorators(&self, node: NodeId) -> &[ControlId] {
         self.decorators
             .get(&node)
             .map_or(&[], |decorators| decorators.as_slice())
     }
+    /// Returns the primary controller and part role indexed for the node.
     pub fn part_owner(&self, node: NodeId) -> Option<PartOwner> {
         self.owners.get(&node).copied()
     }
+    /// Drains accumulated controller changes since the last drain.
     pub fn take_delta(&mut self) -> BaseDelta {
         std::mem::take(&mut self.delta)
     }

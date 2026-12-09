@@ -1,4 +1,12 @@
 //! Optional native windowing, accessibility, docking, and file-watched asset reload for Fret.
+//!
+//! Browser focus listeners use [`browser::AriaProjector::focus_reconciliation`] to ignore
+//! focus events echoed while the projector applies a focus change.
+//!
+//! ```compile_fail,E0624
+//! let projector = fret_host::browser::AriaProjector::default();
+//! let _ = projector.is_reconciling_focus();
+//! ```
 
 #![forbid(unsafe_code)]
 

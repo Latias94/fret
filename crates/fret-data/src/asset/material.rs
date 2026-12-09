@@ -44,6 +44,7 @@ impl MaterialLayoutDigest {
         Ok(Self(layout.digest().into()))
     }
 
+    /// Returns the canonical material registration key.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -62,31 +63,42 @@ pub struct MaterialLease {
 }
 
 impl MaterialLease {
+    /// Returns the renderer handle associated with this lease.
     pub fn id(self) -> MaterialId {
         self.id
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Availability of a host-registered material.
 pub enum MaterialResolution {
+    /// The material is known but has no live renderer lease yet.
     Pending,
+    /// The material is registered and available for rendering.
     Ready(MaterialLease),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
+/// An operation violated the material registry contract.
 pub enum MaterialRegistryError {
     #[error("material zero is reserved for pending resources")]
+    /// The renderer handle is reserved for the built-in material.
     ReservedId,
     #[error("material registration generations exhausted")]
+    /// The material generation counter has reached its limit.
     GenerationExhausted,
     #[error("material ID is unregistered")]
+    /// The registry has no active entry for this material.
     Unregistered,
     #[error("material registration generation is missing or stale")]
+    /// The supplied lease belongs to a previous registration.
     GenerationMismatch,
     #[error("material reflection layout does not match the authored layout")]
+    /// The supplied layout differs from the registered layout.
     LayoutMismatch,
     #[error("material source is not a compatible host path")]
+    /// The source referent violates the material registry contract.
     InvalidSource,
 }
 

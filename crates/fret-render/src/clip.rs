@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::{Affine2d, BorderWidths, ClipPolygonId, Corners, Rect};
 
+/// Maximum vertex count accepted by [`ClipPolygon::new`].
 pub const MAX_CLIP_POLYGON_VERTICES: usize = 8;
 
 /// Snaps local edges in the physical pixels of an axis-aligned surface transform.
@@ -14,6 +15,7 @@ pub struct PixelSnap {
 }
 
 impl PixelSnap {
+    /// Builds a snap rule for a finite, axis-aligned transform and positive surface scale.
     #[inline]
     pub fn new(scale: f32, transform: Affine2d) -> Option<Self> {
         let [a, b, c, d, x, y] = transform.to_cols_array();
@@ -38,6 +40,7 @@ impl PixelSnap {
         })
     }
 
+    /// Snaps bounds to physical pixel edges and returns them in local coordinates.
     #[must_use]
     #[inline]
     pub fn rect(self, bounds: Rect) -> Rect {
@@ -61,6 +64,7 @@ impl PixelSnap {
         Rect::new(x, y, width, height)
     }
 
+    /// Snaps painted widths along each axis and returns them in local coordinates.
     #[must_use]
     #[inline]
     pub fn border(self, border: BorderWidths) -> BorderWidths {
@@ -131,17 +135,20 @@ fn hairlines_stay_one_physical_pixel_until_the_blink_threshold() {
 /// A clip in the coordinates of the transform active when it is pushed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ClipShape {
+    /// A rectangular or rounded clip with optional padding insets.
     Box(ClipBox),
     /// A convex polygon stored in the same draw list.
     Polygon(ClipPolygonId),
 }
 
 impl ClipShape {
+    /// Creates a clip with the given bounds and corner radii.
     #[must_use]
     pub const fn new(bounds: Rect, corners: Corners) -> Self {
         Self::Box(ClipBox::new(bounds, corners))
     }
 
+    /// Creates a rectangular clip with square corners.
     #[must_use]
     pub const fn rect(bounds: Rect) -> Self {
         Self::Box(ClipBox::rect(bounds))
@@ -162,18 +169,22 @@ impl ClipShape {
 /// A rectangular or rounded clip with optional padding insets and open axes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipBox {
+    /// Outer box in local logical coordinates, before snapping and insetting.
     pub bounds: Rect,
+    /// Corner radii of the outer box in logical pixels.
     pub corners: Corners,
     border: BorderWidths,
     axes: [bool; 2],
 }
 
 impl ClipBox {
+    /// Creates a clip on both axes with no border insets.
     #[must_use]
     pub const fn new(bounds: Rect, corners: Corners) -> Self {
         Self::padding_box(bounds, corners, BorderWidths::all(0.0), [true; 2])
     }
 
+    /// Creates a rectangular clip on both axes with square corners.
     #[must_use]
     pub const fn rect(bounds: Rect) -> Self {
         Self::new(bounds, Corners::all(0.0))
@@ -196,6 +207,7 @@ impl ClipBox {
         }
     }
 
+    /// Resolves the contour after applying optional pixel snapping to the outer box and borders.
     #[must_use]
     #[inline]
     pub fn resolve(self, snap: Option<PixelSnap>) -> ClipContour<'static> {
@@ -347,6 +359,7 @@ impl ClipPolygon {
         Some(polygon)
     }
 
+    /// Returns the axis-aligned box enclosing all vertices.
     pub fn bounds(&self) -> Rect {
         self.bounds
     }
@@ -361,6 +374,7 @@ impl ClipPolygon {
         &self.planes[..usize::from(self.len)]
     }
 
+    /// Borrows the polygon as a resolved contour in the polygon's coordinate space.
     pub fn contour(&self) -> ClipContour<'_> {
         ClipContour {
             bounds: self.bounds,
@@ -382,11 +396,13 @@ impl ClipPolygon {
 /// A resolved clip in local coordinates, borrowing polygon data when present.
 #[derive(Debug, Clone, Copy)]
 pub struct ClipContour<'a> {
+    /// Local bounds after snapping and insetting.
     pub bounds: Rect,
     /// Corner bases in top-left, top-right, bottom-right, bottom-left order.
     pub radii: [f32; 4],
     /// Two pairs of half-precision deductions, left/right and top/bottom.
     pub insets: [u32; 2],
+    /// Whether clipping is enabled along the X and Y axes, respectively.
     pub axes: [bool; 2],
     outer_bounds: Option<Rect>,
     elliptical: bool,
@@ -397,6 +413,7 @@ impl<'a> ClipContour<'a> {
     /// Coarse bounds for the absence of a clip. Shader clip records always use finite local boxes.
     pub const UNBOUNDED: Rect = Rect::new(-1.0e15, -1.0e15, 2.0e15, 2.0e15);
 
+    /// Returns the polygon if this is a polygonal contour.
     pub fn polygon(self) -> Option<&'a ClipPolygon> {
         self.polygon
     }
@@ -418,6 +435,7 @@ impl<'a> ClipContour<'a> {
         self.elliptical
     }
 
+    /// Reports whether any clipped axis has zero or negative extent.
     #[inline]
     pub fn is_empty(self) -> bool {
         let [x, y] = self.axes;
@@ -487,6 +505,7 @@ impl<'a> ClipContour<'a> {
         )
     }
 
+    /// Tests whether a local point is inside the resolved clip.
     pub fn contains(self, point: [f32; 2]) -> bool {
         if let Some(polygon) = self.polygon() {
             let [x, y] = point;

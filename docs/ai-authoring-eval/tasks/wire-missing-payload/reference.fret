@@ -1,0 +1,9 @@
+@fret(1)
+
+action note(String?) = "replay.note"
+
+export template LegacyNoteEditor {
+    button("Clear note") {
+        on click => emit note()
+    }
+}

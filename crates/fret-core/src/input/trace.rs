@@ -16,6 +16,7 @@ pub struct RoutingTrace {
 }
 
 #[derive(Debug)]
+/// Bounded observer for one visible route on one surface. Dropping it ends collection.
 pub struct RoutingTraceSubscription(Arc<Mutex<VecDeque<RoutingTraceEntry>>>);
 
 impl RoutingTraceSubscription {
@@ -68,76 +69,127 @@ fn push_bounded(entries: &mut VecDeque<RoutingTraceEntry>, entry: RoutingTraceEn
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Event family recorded without character, composition, or payload data.
 pub enum RoutingEvent {
+    /// Discrete wheel input.
     Wheel,
+    /// Continuous scroll with a platform phase.
     TrackpadScroll(ScrollPhase),
+    /// Pointer or pointer gesture input.
     Pointer,
+    /// Keyboard or focus-directed navigation input.
     Key,
+    /// An attempt to change focus with its initiating cause.
     Focus(FocusCause),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Disposition after applying the routing policy.
 pub enum RoutingOutcome {
+    /// Input remained available to underlying consumers.
     Passed,
+    /// The route handled the event.
     Handled,
+    /// A boundary retained the event without handing it to an underlying consumer.
     Blocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Explanation recorded for a routing decision.
 pub enum RoutingReason {
+    /// A target accepted the route.
     Routed,
+    /// No target was found.
     NoTarget,
+    /// A candidate had no applicable handler.
     NoHandler,
+    /// The scroll sample had no usable movement.
     NoScrollDelta,
+    /// A scroll target moved on at least one axis.
     Scrolled,
+    /// Overscroll containment prevented further chaining.
     Contained,
+    /// The latched scroll owner reached its boundary.
     LockedScrollBoundary,
+    /// An ancestor was considered for residual scroll.
     Chained,
+    /// A node's wheel handler took the input.
     WheelHandler,
+    /// An overlay boundary constrained the route.
     OverlayBoundary,
+    /// Modified wheel input was reserved from ordinary scrolling.
     CtrlWheel,
+    /// Remaining samples of a retired sequence were suppressed.
     SwallowingUntilEnded,
+    /// A node's pointer policy stopped propagation or picking.
     PointerFilter,
+    /// A candidate lay outside its effective clip.
     Clip,
+    /// An existing pointer capture determined the route.
     Capture,
+    /// Modal focus ownership prevented the route.
     ModalTrap,
+    /// The active composition claimed the event.
     ImePreedit,
+    /// The node or its ancestors failed interaction eligibility.
     Ineligible,
+    /// The surface has lost window focus.
     WindowInactive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Per-axis result of considering a scroll target.
 pub enum ScrollDecision {
+    /// The residual delta continued along the hit route.
     Chained,
+    /// The target's overscroll policy kept the residual delta at its boundary.
     Contained,
+    /// The target consumed displacement by changing its scroll offset.
     Scrolled,
+    /// The target consumed displacement as overscroll feedback.
     Overscrolled,
+    /// The target was eligible to acquire ownership of this axis.
     Eligible,
+    /// Routing fell back to a target at its scroll edge.
     EdgeFallback,
+    /// An existing axis lease prevented chaining past its owner.
     LockedBoundary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Geometric hit skipped while selecting an eligible target.
 pub struct SkippedHit {
+    /// Node examined by the hit tester.
     pub node: NodeId,
+    /// Constraint that rejected the candidate.
     pub reason: RoutingReason,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Scroll target considered along the hit route.
 pub struct ScrollCandidate {
+    /// Hit-path node that led to this candidate.
     pub hit: NodeId,
+    /// Scroll container evaluated for the delta.
     pub scroll_target: NodeId,
+    /// Available scroll range on the horizontal and vertical axes, in logical pixels.
     pub scroll_limit: [f32; 2],
+    /// Candidate's policy for the remaining delta at a scroll edge.
     pub overscroll_behavior: OverscrollBehavior,
     /// Horizontal and vertical decisions respectively. `None` means the axis was not inspected.
     pub axes: [Option<ScrollDecision>; 2],
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Observed routing decision for a single dispatch or focus attempt.
 pub struct RoutingTraceEntry {
+    /// Event family being routed.
     pub event: RoutingEvent,
+    /// Root of the presenting surface.
     pub surface: NodeId,
+    /// Seat on whose behalf routing ran.
     pub seat: SeatId,
+    /// Initial eligible hit before later routing policy is applied.
     pub hit_target: Option<NodeId>,
     /// From the hit target toward its surface or overlay boundary.
     pub hit_path: Vec<NodeId>,
@@ -145,18 +197,25 @@ pub struct RoutingTraceEntry {
     pub skipped_hits: Vec<SkippedHit>,
     /// Owner of a latched gesture, even when the pointer is over another node.
     pub gesture_owner: Option<NodeId>,
+    /// Considered scroll containers in evaluation order.
     pub scroll_candidates: Vec<ScrollCandidate>,
+    /// Target selected after routing, if any.
     pub final_target: Option<NodeId>,
+    /// Final disposition of the event.
     pub outcome: RoutingOutcome,
+    /// Node whose policy blocked further routing, when applicable.
     pub blocked_by: Option<NodeId>,
+    /// Explanation of the final decision.
     pub reason: RoutingReason,
 }
 
 impl RoutingTrace {
+    /// Borrows retained entries in dispatch order, oldest first.
     pub fn entries(&self) -> &[RoutingTraceEntry] {
         &self.entries
     }
 
+    /// Takes ownership of the entries in dispatch order.
     pub fn into_entries(self) -> Vec<RoutingTraceEntry> {
         self.entries
     }
@@ -216,6 +275,7 @@ impl UiTree {
         }
     }
 
+    /// Borrows current host trace entries while recording is enabled.
     pub fn routing_trace(&self) -> Option<&RoutingTrace> {
         self.input.routing_trace.as_ref()
     }

@@ -237,6 +237,16 @@ impl Index {
         })
     }
 
+    pub(crate) fn resolve_reference<'a>(
+        &'a self,
+        document: &'a DocumentIndex,
+        reference: &Reference,
+    ) -> Option<(SymbolSite<'a>, SymbolSite<'a>)> {
+        document
+            .resolve_reference(reference, |from, path| self.imported_document(from, path))
+            .ok()?
+    }
+
     pub(crate) fn projection(&self, uri: &AssetUri) -> Option<Projection<'_>> {
         let index = self.document(uri)?;
         let imports = index
@@ -482,9 +492,7 @@ impl Index {
                 .is_none()
                 .then(|| location(&target.uri, param.span.bytes));
         }
-        let (declaration, binding) = doc
-            .resolve_reference(reference, |from, path| self.imported_document(from, path))
-            .ok()??;
+        let (declaration, binding) = self.resolve_reference(doc, reference)?;
         self.symbol_location(if follow_aliases { declaration } else { binding })
     }
 

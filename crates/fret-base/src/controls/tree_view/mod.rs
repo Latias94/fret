@@ -155,14 +155,20 @@ const TREE_LEAF: ControlSpec = ControlSpec {
 /// A row in caller-supplied sibling order. Keys are unique across the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeRow<Key = TextRowKey> {
+    /// Logical identity, stable when the retained node is recycled.
     pub key: Key,
+    /// Display label used for filtering and rendering.
     pub label: SmolStr,
+    /// Parent row's key, or `None` for a top-level row.
     pub parent: Option<Key>,
+    /// Whether the branch is expanded in the unfiltered model.
     pub expanded: bool,
+    /// Whether interactions such as selection and expansion are disabled.
     pub disabled: bool,
 }
 
 impl TreeRow {
+    /// Creates an enabled, collapsed top-level row with a text key.
     pub fn new(key: impl Into<TextRowKey>, label: impl Into<SmolStr>) -> Self {
         Self {
             key: key.into(),
@@ -217,12 +223,15 @@ impl TreeViewSkin {
         }
     }
 
+    /// Requests extra rows on each side of the viewport, subject to slot capacity.
     #[must_use]
     pub fn with_overscan(mut self, overscan: usize) -> Self {
         self.overscan = overscan;
         self
     }
 
+    /// Enables internal row transfers with the supplied drag kind.
+    /// Reserved docking and external-file kinds disable internal transfers.
     #[must_use]
     pub fn with_drag_kind(mut self, kind: DragKindId) -> Self {
         self.drag_kind =
@@ -289,17 +298,28 @@ impl TreeViewSkin {
     }
 }
 
+/// Failure to update a tree's logical model or its mounted row window.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TreeViewError {
+    /// The live tree-view attachment or its content host is unavailable.
     Unavailable,
+    /// Multiple rows have the same logical key.
     DuplicateKey(RowKey),
+    /// A parent key is absent from the supplied rows.
     MissingParent(RowKey),
+    /// The parent links form a cycle.
     Cycle,
+    /// The row template fails an attachment or geometry requirement for a part.
     RowPart {
+        /// Name of the offending or missing part.
         name: &'static str,
+        /// Requirement reported by the template validator.
         requirement: &'static str,
     },
+    /// The requested sizes or total scroll extent exceed the supported range.
     InvalidGeometry,
+    /// Preparation or reconciliation of retained row slots failed.
     Pool(VirtualRowPoolError),
 }
 
@@ -347,37 +367,58 @@ impl From<fret_core::TreeError> for TreeViewError {
 /// A vertical guide segment in a row. Coordinates are fractions of the row's height.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndentGuideSpan {
+    /// Text address of the ancestor whose depth this guide follows.
     pub ancestor: TextRowKey,
+    /// Zero-based depth of the guide's ancestor.
     pub depth: usize,
+    /// Vertical interval within this row, in fractions of its height.
     pub span: Range<f32>,
 }
 
+/// Indentation strokes for a visible row, ordered from outermost to innermost.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IndentGuides {
+    /// Ancestor guides that continue through or terminate in this row.
     pub spans: SmallVec<[IndentGuideSpan; 4]>,
 }
 
+/// Logical presentation metadata for a visible row, including unmounted rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TreeRowInfo<'a> {
+    /// Retained logical row, with its key and parent in the text address format.
     pub row: &'a TreeRow,
+    /// Zero-based nesting depth in the logical tree.
     pub depth: usize,
+    /// Zero-based index in the visible preorder traversal.
     pub index: usize,
+    /// One-based position among visible siblings.
     pub position_in_set: usize,
+    /// Number of visible siblings, including this row.
     pub size_of_set: usize,
+    /// Whether this row currently exposes descendants, including during filtering.
     pub expanded: bool,
+    /// Label match used for highlighting while a filter is active.
     pub matched: Option<&'a FuzzyMatch>,
 }
 
 /// Viewport-relative metadata for a presentation-only sticky parent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StickyParent {
+    /// Text address of the logical row represented by this header.
     pub key: TextRowKey,
+    /// Display label of the parent row.
     pub label: SmolStr,
+    /// Zero-based nesting depth of the parent row.
     pub depth: usize,
+    /// Logical-pixel offset from the viewport top, negative while being pushed out.
     pub offset: f64,
 }
 
 /// Retained tree state and a bounded projection of its logical rows.
+///
+/// [`Self::visible_typed_keys`] includes rows outside the viewport. For a live
+/// tree node, look up [`Self::row_node_by_key`] after the row window is reconciled.
 #[derive(Debug)]
 pub struct TreeView {
     model: Model,
@@ -494,6 +535,7 @@ impl TreeView {
 }
 
 impl BaseRuntime {
+    /// Borrows the retained tree model and realized row window for a tree-view controller.
     pub fn tree_view(&self, id: ControlId) -> Option<&TreeView> {
         match &self.controls.get(id)?.behavior {
             Behavior::TreeView(view) => Some(view),

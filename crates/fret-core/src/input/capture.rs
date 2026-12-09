@@ -14,10 +14,14 @@ pub(super) enum TouchScroll {
 }
 
 bitflags! {
+    /// Event classes recognized by a capture-phase rule.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct CaptureIntercept: u8 {
+        /// Pointer input other than wheel input.
         const POINTER = 1 << 0;
+        /// Keyboard input.
         const KEY = 1 << 1;
+        /// Wheel scrolling input.
         const WHEEL = 1 << 2;
     }
 }
@@ -25,12 +29,16 @@ bitflags! {
 /// A declarative action in the root-to-target capture phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureRule {
+    /// Event classes that match this rule.
     pub events: CaptureIntercept,
+    /// Action triggered at the capturing node before routing continues.
     pub action: Option<ActionId>,
+    /// Stops the route at this node when the rule matches.
     pub stop: bool,
 }
 
 impl UiTree {
+    /// Replaces the node's capture rules in evaluation order. Pass an empty slice to clear them.
     pub fn set_capture_rules(&mut self, id: NodeId, rules: &[CaptureRule]) {
         self.set_node_list(id, rules, |node| &mut node.capture);
     }

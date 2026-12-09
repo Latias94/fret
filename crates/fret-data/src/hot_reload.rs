@@ -33,16 +33,22 @@ pub struct LiveBlueprint {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Outcome of an attempted update to a live blueprint.
 pub enum ReloadOutcome {
+    /// A newer revision was applied to the retained mount.
     Applied,
+    /// One or more dependencies are still pending.
     Pending,
 }
 
 #[derive(Debug, Error)]
+/// A live blueprint could not be reloaded.
 pub enum ReloadError {
     #[error(transparent)]
+    /// Source loading, linking, or validation failed.
     Blueprint(#[from] BlueprintError),
     #[error(transparent)]
+    /// Reconciliation could not update the retained tree.
     Tree(#[from] TreeError),
 }
 
@@ -70,6 +76,7 @@ impl LiveBlueprint {
         self
     }
 
+    /// Reports whether a revision change at this URI can affect the live blueprint.
     pub fn watches(&self, uri: &AssetUri) -> bool {
         &self.root == uri || self.mounted.contains(uri) || self.candidate.contains(uri)
     }

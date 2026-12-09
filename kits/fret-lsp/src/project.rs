@@ -23,6 +23,7 @@ use fret_tooling::{
 use tower_lsp_server::ls_types::Uri;
 
 use crate::{
+    actions,
     files::{BuiltinSources, Files, canonical_path, raw_file_path},
     index::Index,
     workspace::OpenDocument,
@@ -303,10 +304,13 @@ impl Project {
             diagnostics.iter().map(|item| &item.diagnostic),
             compiled,
         );
-        for issue in compiler {
+        for mut issue in compiler {
+            let related = actions::decorate(&self.index, &mut issue)
+                .into_iter()
+                .collect();
             diagnostics.push(Issue {
                 diagnostic: issue,
-                related: Vec::new(),
+                related,
             });
         }
         sort_issues(&mut diagnostics);

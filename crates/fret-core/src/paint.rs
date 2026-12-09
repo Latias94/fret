@@ -77,6 +77,7 @@ pub struct PaintCache {
 }
 
 impl PaintCache {
+    /// Creates an empty reusable paint cache.
     pub fn new() -> Self {
         Self::default()
     }
@@ -154,8 +155,11 @@ pub enum ScrollPaintUpdate {
 /// and supports all shared render backends and compositing features.
 #[derive(Debug, Clone, Copy)]
 pub enum ScrollDrawList<'a> {
+    /// Ordinary visible draw stream for the current scroll offsets.
     Visible(&'a DrawList),
+    /// Scroll-aware stream with overscanned content and separate current transforms.
     Scroll {
+        /// Draw stream with command slots for the current scroll translations.
         list: &'a DrawList,
         /// Command indices of scroll transforms and their current logical translations.
         offsets: &'a [(usize, [f32; 2])],
@@ -382,6 +386,7 @@ pub trait PaintOverlay {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct PaintOverlayContext {
+    /// Node at whose overlay insertion point the callback runs.
     pub node: NodeId,
     /// Node rectangle before the transforms already on the command stack.
     pub bounds: Rect,

@@ -884,6 +884,48 @@ pub mod __fret_types {
 
 
 #[allow(dead_code)]
+pub const SCHEMA_HASH: SchemaHash = 0xa7a21fb17bbc2b93;
+
+/// Fingerprint of the linked extern and action contracts.
+#[allow(dead_code)]
+#[allow(deprecated)]
+pub type SchemaHash = ::core::primitive::u64;
+
+#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
+#[allow(deprecated)]
+pub struct SchemaMismatch {
+    pub expected: SchemaHash,
+    pub actual: SchemaHash,
+}
+
+#[allow(deprecated)]
+impl ::core::fmt::Display for SchemaMismatch {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        ::core::write!(f, "Fret host schema mismatch: expected {:#018x}, linked {:#018x}", self.expected, self.actual)
+    }
+}
+
+#[allow(deprecated)]
+impl ::core::error::Error for SchemaMismatch {}
+
+/// Borrows a visible half-open range of host rows. A columnar host can return a tuple of slices.
+#[allow(dead_code)]
+pub trait VirtualSliceOracle {
+    type Rows<'a> where Self: 'a;
+
+    fn visible_rows(&self, range: ::core::ops::Range<::core::primitive::usize>) -> ::core::option::Option<Self::Rows<'_>>;
+}
+
+#[allow(deprecated)]
+impl<T> VirtualSliceOracle for [T] {
+    type Rows<'a> = &'a [T] where T: 'a;
+
+    fn visible_rows(&self, range: ::core::ops::Range<::core::primitive::usize>) -> ::core::option::Option<Self::Rows<'_>> {
+        self.get(range)
+    }
+}
+
+#[allow(dead_code)]
 #[derive(::core::fmt::Debug)]
 #[allow(deprecated)]
 pub struct SchemaPath<T> {
@@ -978,6 +1020,144 @@ impl PathWriter<'_> {
     }
 }
 
+#[allow(deprecated)]
+#[derive(::core::fmt::Debug, ::core::default::Default)]
+struct ViewModelState {
+    host_items: ::core::option::Option<::std::vec::Vec<Item<::core::primitive::i64, ::core::option::Option<Size>>>>,
+    host_preferred: ::core::option::Option<Size>,
+}
+
+/// Host-owned values for public typed externs. Setters queue values for the next sync.
+#[allow(dead_code)]
+#[derive(::core::fmt::Debug)]
+#[allow(deprecated)]
+pub struct ViewModel {
+    store: ::fret_data::store::StoreId,
+    state: ViewModelState,
+    pending: ViewModelState,
+    dirty_words: [::core::primitive::u64; 1],
+    key_0: ::fret_data::PathId,
+    key_1: ::fret_data::PathId,
+}
+
+#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
+#[allow(deprecated)]
+pub enum ViewModelSyncError {
+    WrongStore,
+    Rejected(::fret_data::PathId),
+}
+
+#[allow(deprecated)]
+impl ::core::fmt::Display for ViewModelSyncError {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        match self {
+            Self::WrongStore => f.write_str("view model belongs to a different DataStore"),
+            Self::Rejected(path) => ::core::write!(f, "DataStore rejected view model path {path:?}"),
+        }
+    }
+}
+
+#[allow(deprecated)]
+impl ::core::error::Error for ViewModelSyncError {}
+
+#[allow(dead_code)]
+#[allow(deprecated)]
+impl ViewModel {
+    /// Binds this model to the store that owns the extern paths.
+    pub fn bind(module: &::fret_data::patch::CompiledModule, store: &mut ::fret_data::DataStore) -> ::core::result::Result<Self, SchemaMismatch> {
+        Bindings::verify_schema(module)?;
+        ::core::result::Result::Ok(Self {
+            store: store.id(),
+            state: ViewModelState::default(),
+            pending: ViewModelState::default(),
+            dirty_words: [0; 1],
+            key_0: store.path("host.items"),
+            key_1: store.path("host.preferred"),
+        })
+    }
+    /// The host updates this collection.
+    pub fn set_host_items(&mut self, value: ::std::vec::Vec<Item<::core::primitive::i64, ::core::option::Option<Size>>>) {
+        let value = ::core::option::Option::Some(value);
+        if self.state.host_items == value {
+            self.pending.host_items = ::core::option::Option::None;
+            self.dirty_words[0] &= !0x1;
+        } else if self.pending.host_items != value {
+            self.pending.host_items = value;
+            self.dirty_words[0] |= 0x1;
+        }
+    }
+
+    /// A direct size binding.
+    pub fn set_host_preferred(&mut self, value: Size) {
+        let value = ::core::option::Option::Some(value);
+        if self.state.host_preferred == value {
+            self.pending.host_preferred = ::core::option::Option::None;
+            self.dirty_words[0] &= !0x2;
+        } else if self.pending.host_preferred != value {
+            self.pending.host_preferred = value;
+            self.dirty_words[0] |= 0x2;
+        }
+    }
+
+    /// Publishes changed fields and returns the number of changed store values.
+    /// If a write fails, the rejected and pending fields stay dirty for a retry.
+    pub fn sync_to_store(&mut self, store: &mut ::fret_data::DataStore) -> ::core::result::Result<::core::primitive::usize, ViewModelSyncError> {
+        if store.id() != self.store {
+            return ::core::result::Result::Err(ViewModelSyncError::WrongStore);
+        }
+        let mut changed_count = 0;
+        for word in 0..self.dirty_words.len() {
+            while self.dirty_words[word] != 0 {
+                let bit = self.dirty_words[word].trailing_zeros() as ::core::primitive::usize;
+                let changed = match word * 64 + bit {
+                    0 => {
+                        let key = self.key_0;
+                        let value = self.pending.host_items.as_ref().expect("dirty view model field");
+                        let changed = Self::publish(store, key, "host.items", value, fret_encode_9)?;
+                        self.state.host_items = self.pending.host_items.take();
+                        changed
+                    }
+                    1 => {
+                        let key = self.key_1;
+                        let value = self.pending.host_preferred.as_ref().expect("dirty view model field");
+                        let changed = Self::publish(store, key, "host.preferred", value, fret_encode_3)?;
+                        self.state.host_preferred = self.pending.host_preferred.take();
+                        changed
+                    }
+                    _ => ::core::unreachable!("dirty view model field"),
+                };
+                self.dirty_words[word] &= !(1 << bit);
+                changed_count += ::core::primitive::usize::from(changed);
+            }
+        }
+        ::core::result::Result::Ok(changed_count)
+    }
+
+    fn publish<T: ::core::clone::Clone>(
+        store: &mut ::fret_data::DataStore,
+        key: ::fret_data::PathId,
+        path: &::core::primitive::str,
+        value: &T,
+        encode: impl ::core::ops::FnOnce(T) -> ::core::option::Option<::fret_data::UiValue>,
+    ) -> ::core::result::Result<::core::primitive::bool, ViewModelSyncError> {
+        let rejected = ViewModelSyncError::Rejected(key);
+        if store.origin(key) != ::core::option::Option::Some(::fret_data::PathOrigin::Host)
+            || store.privacy(key) != ::core::option::Option::Some(::fret_data::PathPrivacy::Public) {
+            return ::core::result::Result::Err(rejected);
+        }
+        let value = encode(::core::clone::Clone::clone(value)).ok_or(rejected)?;
+        // A newly interned slot reads as null even when its contract disallows null.
+        if ::core::matches!(value, ::fret_data::UiValue::Null) {
+            store.try_key::<()>(path).map_err(|_| rejected)?;
+        }
+        let changed = store.set(key, ::core::clone::Clone::clone(&value));
+        if !changed && store.public_value(key) != ::core::option::Option::Some(&value) {
+            return ::core::result::Result::Err(rejected);
+        }
+        ::core::result::Result::Ok(changed)
+    }
+}
+
 #[allow(dead_code)]
 #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
 #[allow(deprecated)]
@@ -1014,6 +1194,16 @@ pub enum Action {
 #[allow(dead_code)]
 #[allow(deprecated)]
 impl Action {
+    /// Reads the original JSON with the linked schema, then dispatches the typed action.
+    pub fn from_json(source: &str, module: &::fret_data::patch::CompiledModule) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {
+        Self::from_envelope(&::fret_data::ActionWireEnvelope::from_json_with_schema(source, module)?)
+    }
+
+    /// Applies the JavaScript safe integer limit before typed dispatch.
+    pub fn from_js_safe_json(source: &str, module: &::fret_data::patch::CompiledModule) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {
+        Self::from_envelope(&::fret_data::ActionWireEnvelope::from_js_safe_json_with_schema(source, module)?)
+    }
+
     /// Decodes a known host action with its declared payload contract.
     pub fn from_envelope(envelope: &::fret_data::ActionWireEnvelope) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {
         let named = matches!(envelope.action.as_str(), Actions::NAMED | Actions::RESIZE | Actions::RESIZE_PANEL);
@@ -1213,6 +1403,26 @@ pub struct Bindings {
 #[allow(dead_code)]
 #[allow(deprecated)]
 impl Bindings {
+    /// Verifies the linked host schema before interning any paths or actions.
+    pub fn bind(
+        module: &::fret_data::patch::CompiledModule,
+        store: &mut ::fret_data::DataStore,
+        namespace: &::fret_data::MountId,
+    ) -> ::core::result::Result<Self, SchemaMismatch> {
+        Self::verify_schema(module)?;
+        Ok(Self::intern(store, namespace))
+    }
+
+    pub fn verify_schema(module: &::fret_data::patch::CompiledModule) -> ::core::result::Result<(), SchemaMismatch> {
+        let actual = module.host_schema_hash();
+        if actual == SCHEMA_HASH {
+            Ok(())
+        } else {
+            Err(SchemaMismatch { expected: SCHEMA_HASH, actual })
+        }
+    }
+
+    /// Interns handles when the caller already verified the module's schema.
     pub fn intern(store: &mut ::fret_data::DataStore, namespace: &::fret_data::MountId) -> Self {
         Self {
             paths: Paths::intern(store, namespace),

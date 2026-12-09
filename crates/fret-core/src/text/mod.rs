@@ -68,27 +68,76 @@ records! {
     #[derive(Clone, Default, PartialEq)]
     /// Styling over a UTF-8 byte range. Later spans override earlier ones per property.
     pub struct TextSpan {
-        pub range: Range<usize>, pub color: Option<Color>, pub weight: Option<FontWeight>, pub size: Option<f32>,
-        pub underline: bool, pub strikethrough: bool, pub overline: bool, pub decoration_color: Option<Color>,
-        pub font_family: Option<SmolStr>, pub font_style: Option<FontStyle>,
-        pub background_color: Option<Color>, pub link_id: Option<SmolStr>,
-        pub font_variations: Option<FontVariationSettings>, pub font_features: Option<FontFeatureSettings>,
+        /// Half-open UTF-8 byte range in the source string.
+        pub range: Range<usize>,
+        /// Foreground color override for glyphs in the span.
+        pub color: Option<Color>,
+        /// Font weight override for shaping the span.
+        pub weight: Option<FontWeight>,
+        /// Font size override in logical pixels.
+        pub size: Option<f32>,
+        /// Draws a line below glyphs in the span.
+        pub underline: bool,
+        /// Draws a line through glyphs in the span.
+        pub strikethrough: bool,
+        /// Draws a line above glyphs in the span.
+        pub overline: bool,
+        /// Ink override for the span's decoration lines.
+        pub decoration_color: Option<Color>,
+        /// Font family list override in fallback order.
+        pub font_family: Option<SmolStr>,
+        /// Upright, italic, or oblique style override.
+        pub font_style: Option<FontStyle>,
+        /// Optional fill under the span's shaped fragments.
+        pub background_color: Option<Color>,
+        /// Host link identifier returned by rich-text hit testing.
+        pub link_id: Option<SmolStr>,
+        /// OpenType variation axes for the span.
+        pub font_variations: Option<FontVariationSettings>,
+        /// OpenType shaping features for the span.
+        pub font_features: Option<FontFeatureSettings>,
     }
     #[derive(Clone, Default, PartialEq)]
     /// In-flow inline boxes occupy a U+FFFC at their UTF-8 byte index.
-    pub struct RichText { pub text: SmolStr, pub spans: Vec<TextSpan>, pub inline_boxes: Vec<InlineBox> }
+    pub struct RichText {
+        /// Source text containing any inline object placeholders.
+        pub text: SmolStr,
+        /// Styles applied in order over source byte ranges.
+        pub spans: Vec<TextSpan>,
+        /// Inline boxes, positioned at their UTF-8 source indices.
+        pub inline_boxes: Vec<InlineBox>,
+    }
     #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     /// Paragraph direction used for shaping and logical alignment.
-    pub enum TextDirection { #[default] Auto, Inherit, Ltr, Rtl, }
+    pub enum TextDirection {
+        /// Determine the base direction from the text.
+        #[default]
+        Auto,
+        /// Use the resolved layout direction of the node.
+        Inherit,
+        /// Shape and align the paragraph with a left-to-right base direction.
+        Ltr,
+        /// Shape and align the paragraph with a right-to-left base direction.
+        Rtl,
+    }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     /// Placement of the shaped lines inside the node's content box.
-    pub enum TextVerticalAlign { #[default] Top, Center, Bottom }
+    pub enum TextVerticalAlign {
+        /// Aligns the line block with the top of the content box.
+        #[default]
+        Top,
+        /// Centers the line block vertically inside the content box.
+        Center,
+        /// Aligns the line block with the bottom of the content box.
+        Bottom,
+    }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     /// Adjusts the measured text box without removing glyph ink.
     pub enum TextBoxTrim {
         /// Trim single-line controls and leave ordinary text unchanged.
         #[default]
         Auto,
+        /// Preserves the full height from the shaped line metrics.
         None,
         /// Measure from the first cap top to the last alphabetic baseline.
         CapAlphabetic,
@@ -97,9 +146,12 @@ records! {
     }
 }
 
+/// Borrowed source used for text shaping and measurement.
 #[derive(Debug, Clone, Copy)]
 pub enum TextContent<'a> {
+    /// Plain text shaped with its surrounding node's style.
     Plain(&'a str),
+    /// Shared rich text with spans and inline boxes.
     Rich(&'a Arc<RichText>),
 }
 impl<'a> From<&'a str> for TextContent<'a> {
@@ -141,7 +193,7 @@ macro_rules! text_styles {
         /// Shaping inputs with borrowed strings, resolved direction, and logical pixel size.
         #[derive(Debug, Clone, Copy, PartialEq)]
         pub struct ResolvedTextStyle<$borrow> {
-            $(pub $field: text_styles!(@type $ty $(=> $borrowed)?),)+
+            $($(#[$doc])* pub $field: text_styles!(@type $ty $(=> $borrowed)?),)+
         }
 
         static DEFAULT_TEXT_STYLE: LazyLock<TextStyle> = LazyLock::new(TextStyle::default);
@@ -150,6 +202,7 @@ macro_rules! text_styles {
         }
 
         impl TextStyle {
+            /// Applies edits to the style before it is installed or used for shaping.
             pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self { edit(&mut self); self }
 
             pub(crate) fn update_property(&mut self, name: &str, $value: &UiValue) -> Option<bool> {
@@ -186,13 +239,15 @@ text_styles! {
     /// CSS font-family list, in fallback order.
     font_family: SmolStr = SmolStr::new_inline("sans-serif")
         => &'a SmolStr => &style.font_family => style.font_family.clone(),
-    /// Font size in logical pixels (`Px`) or relative to the viewport root font (`Rem`).
+    /// Font size, authored in logical pixels or root-font units and resolved to logical pixels.
     font_size: Length = Length::Px(DEFAULT_ROOT_FONT_SIZE) => f32 => size => Length::Px(style.font_size);
         "font-size" => match value {
             UiValue::Length(Length::Rem(size)) if size.is_finite() => Length::Rem(*size),
             _ => Length::Px(value.pixel_scalar()?),
         },
+    /// Requested weight used for font selection or synthesis.
     font_weight: FontWeight = FontWeight::NORMAL; "font-weight" => FontWeight::new(value.pixel_scalar()?),
+    /// Requested upright, italic, or oblique font style.
     font_style: FontStyle = FontStyle::Normal; "font-style" => style::font_style(value)?,
     /// Width ratio, where 1.0 is normal.
     font_width: f32 = 1.0; "font-width" => typography::font_width(value)?,
@@ -216,29 +271,44 @@ text_styles! {
     font_features: FontFeatureSettings = FontFeatureSettings::new()
         => &'a FontFeatureSettings => &style.font_features => style.font_features.clone();
         "font-features" => style::font_features(value)?,
+    /// Axis coordinates for variable font instances.
     font_variations: FontVariationSettings = FontVariationSettings::new()
         => &'a FontVariationSettings => &style.font_variations => style.font_variations.clone();
         "font-variations" => style::font_variations(value)?,
+    /// Typographic edges used to measure the text block.
     text_box_trim: TextBoxTrim = TextBoxTrim::Auto; "text-box-trim" =>
         parse_enum!(value, TextBoxTrim, "auto" => Auto, "none" => None,
             "cap-alphabetic" => CapAlphabetic, "cap-baseline" => CapBaseline),
+    /// Optional offset shadow painted under glyphs.
     shadow: Option<TextShadow> = None,
+    /// Optional stroke painted around glyph outlines.
     stroke: Option<TextStroke> = None,
+    /// Default decoration lines and ink for this text.
     decoration: TextDecoration = TextDecoration::default(),
+    /// Clipping or ellipsis behavior for overflowing display text.
     text_overflow: TextOverflow = TextOverflow::Clip; "text-overflow" =>
         parse_enum!(value, TextOverflow, "clip" => Clip, "ellipsis" => Ellipsis, "middle-ellipsis" => MiddleEllipsis),
+    /// Whether otherwise unbreakable text may wrap when it overflows.
     overflow_wrap: OverflowWrap = OverflowWrap::Normal; "overflow-wrap" =>
         parse_enum!(value, OverflowWrap, "normal" => Normal, "anywhere" => Anywhere, "break-word" => BreakWord),
+    /// Rules for soft break opportunities within or between words.
     word_break: WordBreak = WordBreak::Normal; "word-break" =>
         parse_enum!(value, WordBreak, "normal" => Normal, "break-all" => BreakAll, "keep-all" => KeepAll),
+    /// Whitespace collapsing and wrapping policy.
     white_space: WhiteSpace = WhiteSpace::PreWrap; "white-space" =>
         parse_enum!(value, WhiteSpace, "normal" => Normal, "nowrap" => NoWrap, "pre" => Pre, "pre-wrap" => PreWrap, "pre-line" => PreLine),
+    /// Optional editor caret ink override.
     caret_color: Option<Color> = None; "caret-color" => Some(value.as_color()?),
+    /// Optional editor selection fill override.
     selection_color: Option<Color> = None; "selection-color" => Some(value.as_color()?),
+    /// Optional placeholder ink override for an empty editor.
     placeholder_color: Option<Color> = None; "placeholder-color" => Some(value.as_color()?),
+    /// Optional maximum count of visible grapheme clusters in the logical prefix.
     visible_chars: Option<u32> = None; "visible-chars" => reveal::visible_chars(value)?,
+    /// Optional visible fraction of the text's grapheme clusters in `0..=1`.
     visible_ratio: Option<f32> = None; "visible-ratio" =>
         Some(value.pixel_scalar().filter(|ratio| (0.0..=1.0).contains(ratio))?),
+    /// Whether visibility affects shaping or only the resulting display.
     visible_chars_mode: VisibleCharsMode = VisibleCharsMode::AfterShaping; "visible-chars-mode" =>
         parse_enum!(value, VisibleCharsMode, "after-shaping" => AfterShaping, "before-shaping" => BeforeShaping),
     /// Paint-only glyph motion or coloring driven by `UiTree::tick_animations`.
@@ -254,11 +324,14 @@ text_styles! {
     max_lines: Option<NonZeroU32> = None; "max-lines" => typography::max_lines(value)?,
     /// Enables soft wrapping. Explicit line breaks are always preserved.
     wrap: bool = true; "wrap" => match value { UiValue::Bool(wrap) => *wrap, _ => return None },
+    /// Inline alignment of the shaped lines.
     alignment: Alignment = Alignment::Start; "text-align" =>
         parse_enum!(value, Alignment, "start" => Start, "end" => End, "left" => Left,
             "right" => Right, "center" => Center, "justify" => Justify),
+    /// Base paragraph direction for shaping and logical alignment.
     direction: TextDirection = TextDirection::Auto; "text-direction" =>
         parse_enum!(value, TextDirection, "ltr" => Ltr, "rtl" => Rtl, "auto" => Auto, "inherit" => Inherit),
+    /// Locale tag for language-sensitive shaping and font selection.
     locale: Option<SmolStr> = None => Option<&'a SmolStr> => style.locale.as_ref() => style.locale.cloned();
         "locale" => match value {
             UiValue::Null => None,
@@ -355,17 +428,25 @@ records! {
     #[non_exhaustive]
     /// Behavior for an authored text input.
     pub struct TextEditConfig {
+        /// Allows the editor to accept line breaks.
         pub multiline: bool,
+        /// Lets the platform primary modifier plus Enter submit a multiline editor.
         pub submit_on_primary_enter: bool,
+        /// Clears the field on Escape when its edit route accepts the shortcut.
         pub clear_on_escape: bool,
+        /// Replacement character used when the editor's text presentation is masked.
         pub mask: char,
+        /// Selects the entire draft when the editor first receives focus.
         pub select_all_on_focus: bool,
+        /// Collapses the selection when the editor loses focus.
         pub deselect_on_focus_loss: bool,
         /// Maximum number of Unicode scalar values after a user replacement.
         pub max_length: Option<usize>,
+        /// Allows middle-button paste from the host's primary selection.
         pub middle_mouse_paste: bool,
         /// Time between caret visibility changes. `None` or zero keeps the caret solid.
         pub caret_blink_interval_ms: Option<u32>,
+        /// Input purpose sent to the native IME, overridden for masked text.
         pub ime_purpose: ImePurpose,
         /// Overrides the platform keyboard layout hint for this editor.
         pub input_mode: Option<InputMode>,
@@ -425,6 +506,7 @@ impl Default for TextEditConfig {
 }
 
 impl TextEditConfig {
+    /// Edits a configuration, typically starting from the editor defaults.
     pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
         edit(&mut self);
         self

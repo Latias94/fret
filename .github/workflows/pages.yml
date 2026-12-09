@@ -12,6 +12,7 @@ on:
       - 'examples/**'
       - 'crates/**'
       - 'kits/Cargo.toml'
+      - 'kits/fret-dockspace/**'
       - 'kits/fret-ui-assets/**'
       - 'kits/fret-test/tests/goldens/dual-dark.png'
       - 'Cargo.toml'
@@ -41,7 +42,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -85,6 +86,11 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen-cli@${{ steps.wbg.outputs.version }},wasm-opt
+
+      - name: Install WebP sprite encoder
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y webp
 
       - name: Check for committed WASM artifacts
         run: |
