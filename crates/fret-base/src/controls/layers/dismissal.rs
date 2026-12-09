@@ -13,11 +13,23 @@ pub(super) struct PendingClose {
 }
 
 impl PendingClose {
-    pub(super) fn matches_opening(&self, tree: &UiTree, surface: NodeId, content: NodeId) -> bool {
-        self.intent.content.node == content
-            && self.intent.surface.node == surface
-            && self.intent.matches_opening(tree)
+    pub(super) fn invalidation(
+        &self,
+        tree: &UiTree,
+        surface: NodeId,
+        content: Option<NodeId>,
+    ) -> Option<DismissalInvalidation> {
+        if content != Some(self.intent.content.node) || surface != self.intent.surface.node {
+            return Some(DismissalInvalidation::Stale);
+        }
+        self.intent.invalidation(tree)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DismissalInvalidation {
+    Stale,
+    Blocked,
 }
 
 impl Layers {
@@ -124,13 +136,8 @@ impl BaseRuntime {
                 if pending.key != key || layers.surface(tree, control.root) != surface {
                     return None;
                 }
-                let content = control.part(CONTENT);
-                let current =
-                    content.is_some_and(|content| pending.matches_opening(tree, surface, content));
-                let blocked = current
-                    && layers.modal()
-                    && content.is_some_and(|node| top_modal(tree, surface, node) != Some(node));
-                (!current || blocked || !pending.intent.is_current(tree)).then_some((id, blocked))
+                let invalidation = pending.invalidation(tree, surface, control.part(CONTENT))?;
+                Some((id, invalidation == DismissalInvalidation::Blocked))
             })
             .collect();
         for (id, blocked) in cancelled {
@@ -269,7 +276,6 @@ impl BaseRuntime {
         if !intent.is_current(tree)
             || !layers.presented(tree)
             || layers.content != Some(content)
-            || layers.modal() && top_modal(tree, surface, content) != Some(content)
             || intent.attempt.is_none()
                 && !tree.can_interact_for_seat(surface, intent.seat, target, Interaction::Activate)
             || control.port.is_secret(store)
@@ -400,6 +406,7 @@ pub(in crate::runtime) struct DismissIntent {
     content: OccupantId,
     surface: OccupantId,
     generation: u64,
+    dismissal_revision: u64,
     pub(in crate::runtime) seat: SeatId,
     pub(in crate::runtime) source: ChangeSource,
     pub(in crate::runtime) reason: ChangeReason,
@@ -416,6 +423,7 @@ impl DismissIntent {
             content: tree.occupant_id(origin.target)?,
             surface: tree.occupant_id(origin.surface)?,
             generation: tree.layer_open_generation(origin.target)?,
+            dismissal_revision: tree.layer_dismissal_revision(origin.target)?,
             seat: origin.seat,
             source: origin.source,
             reason,
@@ -445,11 +453,22 @@ impl DismissIntent {
             && tree.layer_open_generation(self.content.node) == Some(self.generation)
     }
 
+    fn invalidation(self, tree: &UiTree) -> Option<DismissalInvalidation> {
+        if !self.matches_opening(tree) {
+            return Some(DismissalInvalidation::Stale);
+        }
+        if tree.layer_dismissal_blocked(self.surface.node, self.content.node)
+            || tree.layer_dismissal_revision(self.content.node) != Some(self.dismissal_revision)
+        {
+            return Some(DismissalInvalidation::Blocked);
+        }
+        self.attempt
+            .filter(|&attempt| !tree.is_current_dismiss_attempt(attempt))
+            .map(|_| DismissalInvalidation::Stale)
+    }
+
     pub(in crate::runtime) fn is_current(self, tree: &UiTree) -> bool {
-        self.matches_opening(tree)
-            && self
-                .attempt
-                .is_none_or(|attempt| tree.is_current_dismiss_attempt(attempt))
+        self.invalidation(tree).is_none()
     }
 
     pub(in crate::runtime) fn occupants_live(self, tree: &UiTree) -> bool {

@@ -1024,7 +1024,7 @@ impl BaseRuntime {
         let collection_first = self.collection_enter_precedes_form(&input);
         let collection_commit = collection_first && self.route_collection(&mut input);
         input.confirmed_field_edit |= collection_commit;
-        let routed = text_edit
+        let mut routed = text_edit
             | collection_commit
             | self.route_tabs_input(&mut input)
             | self.route_number_key(&mut input)
@@ -1033,13 +1033,14 @@ impl BaseRuntime {
             | self.route_range(&mut input)
             | (!collection_first && self.route_collection(&mut input))
             | self.route_disclosure(&mut input)
-            | self.route_menus(&mut input)
-            | self.route_layers(&mut input)
+            | self.route_menus(&mut input);
+        let (layer_routed, click_through_dismissed) = self.route_layers(&mut input);
+        routed |= layer_routed
             | self.route_feedback(&mut input)
             | self.route_tree_view(&mut input)
             | self.route_leaf(&mut input);
         let confirmed_field_edit = input.confirmed_field_edit;
-        response.consumed |= routed;
+        response.consumed |= routed || click_through_dismissed;
         if gamepad_axis_for_ui && routed && response.verdict == InputRoutingVerdict::PassToEngine {
             response.verdict = InputRoutingVerdict::ControlDefault;
         }
@@ -1117,9 +1118,15 @@ impl BaseRuntime {
 
     fn route_leaf(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let Some((id, _)) = input
-            .target
-            .or(input.before)
+            .tree
+            .input_control_key()
             .and_then(|target| self.target(input.tree, target))
+            .or_else(|| {
+                input
+                    .target
+                    .or(input.before)
+                    .and_then(|target| self.target(input.tree, target))
+            })
         else {
             return false;
         };
@@ -1214,7 +1221,9 @@ impl BaseRuntime {
                 | InputEvent::Cancel { .. }
         ) || matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut())
         {
-            consumed |= self.route_menus(&mut input) | self.route_layers(&mut input);
+            consumed |= self.route_menus(&mut input);
+            let (layer_routed, click_through_dismissed) = self.route_layers(&mut input);
+            consumed |= layer_routed || click_through_dismissed;
             self.route_feedback(&mut input);
             self.route_tree_view(&mut input);
             self.route_collection(&mut input);

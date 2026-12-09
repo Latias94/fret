@@ -2034,7 +2034,10 @@ impl UiTree {
             let previous = self.focus_mode(id);
             if let Some(mode) = mode { self.input.control_focus_modes.insert(id, mode); }
             else { self.input.control_focus_modes.remove(id); }
-            if self.focus_mode(id) != previous { self.mark_semantics(id); }
+            if self.focus_mode(id) != previous {
+                self.update_focus_candidate(id);
+                self.mark_semantics(id);
+            }
         };
         fn can_focus(&self, id: NodeId) -> bool = self.focus_mode(id) == FocusMode::All
             && self.styles.tab_indices.get(id).is_none_or(|&index| index >= 0);
@@ -2067,6 +2070,18 @@ mod tests {
             NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn control_focus_mode_updates_candidate_membership() {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        assert!(!tree.focus.candidates.contains(&node));
+
+        tree.set_control_focus_mode(node, Some(FocusMode::All));
+        assert!(tree.focus.candidates.contains(&node));
+        tree.set_control_focus_mode(node, None);
+        assert!(!tree.focus.candidates.contains(&node));
     }
 
     fn tab(shift: bool) -> InputEvent {

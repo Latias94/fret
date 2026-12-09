@@ -698,7 +698,7 @@ impl BaseRuntime {
             }
         }
         for binding in &removed {
-            if binding.owner.part == registry::PANEL {
+            if matches!(binding.owner.part, registry::PANEL | registry::CONTENT) {
                 mount.set_subtree_bindings(store, binding.node, SubtreeBindings::FollowVisibility);
             }
         }
@@ -725,6 +725,16 @@ impl BaseRuntime {
             affected.extend(
                 self.enclosing_fields(tree, node)
                     .filter(|&id| self.control_owned_by(id, instance)),
+            );
+            affected.extend(
+                std::iter::successors(tree.parent(node), |&node| tree.parent(node))
+                    .filter_map(|node| self.part_owner(node))
+                    .filter(|owner| owner.part == registry::CONTENT && self.control_owned_by(owner.control, instance))
+                    .filter_map(|owner| {
+                        let control = &self.controls[owner.control];
+                        matches!(&control.behavior, Behavior::Layers(layers) if layers.modal_exit_changed(tree, control))
+                            .then_some(owner.control)
+                    }),
             );
             if let Some(owner) = self
                 .part_owner(node)
@@ -917,6 +927,9 @@ impl BaseRuntime {
             self.sync_menu_radio(tree, store, id, false);
             self.queue_value_output(id);
             self.project(tree, id);
+            if let Behavior::Layers(layers) = &self.controls[id].behavior {
+                layers.sync_modal_exit_bindings(mount, store);
+            }
         }
         self.sync_changed_tab_panels(tree, delta);
         self.resume_delegated_menu_closes(tree, store);
@@ -1299,6 +1312,9 @@ impl BaseRuntime {
                 _ => {}
             }
         }
+        tree.route_gamepad_navigation_before_motion(elapsed, |tree, surface, event| {
+            self.dispatch(tree, store, surface, event, Default::default())
+        });
     }
 
     fn control_action_route(

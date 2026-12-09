@@ -99,6 +99,7 @@ pub(super) struct OpenLayer {
     return_focus: SmallVec<[ReturnFocus; 1]>,
     menu_group: NodeId,
     dismiss_attempt: Option<DismissAttempt>,
+    dismissal_revision: u64,
     exit_editing: LayerClose,
     command_seat: Option<SeatId>,
     command_openings: SmallVec<[(SeatId, Arc<CommandContext>); 1]>,
@@ -800,6 +801,7 @@ impl UiTree {
             return_focus,
             menu_group,
             dismiss_attempt: None,
+            dismissal_revision: open_generation,
             exit_editing: LayerClose::Cancel,
             command_seat,
             command_openings,
@@ -825,6 +827,9 @@ impl UiTree {
         );
         if let Some(parent) = layer.parent_layer {
             self.update_open_child_count(parent, true);
+            if layer.kind == LayerKind::Modal {
+                self.invalidate_ancestor_dismissals(parent, open_generation);
+            }
         }
         self.state_parent_changed(id, state_parent);
         self.project_layer_open(id);
@@ -1518,7 +1523,11 @@ impl UiTree {
         source: ChangeSource,
         seat: SeatId,
     ) -> bool {
-        if !self.accepts_dismissal(layer, reason) {
+        if !self.accepts_dismissal(layer, reason)
+            || self
+                .layer_surface(layer.root)
+                .is_some_and(|surface| self.layer_dismissal_blocked(surface, layer.root))
+        {
             return false;
         }
         if layer.needs_dismiss_receipt() {
@@ -1608,6 +1617,49 @@ impl UiTree {
                 })
     }
 
+    fn invalidate_ancestor_dismissals(&mut self, parent: NodeId, revision: u64) {
+        let mut ancestor = Some(parent);
+        while let Some(root) = ancestor {
+            if let Some(entry) = self.layers.open_layer_mut(root) {
+                entry.dismissal_revision = revision;
+                if let Some(attempt) = entry.dismiss_attempt.take() {
+                    self.layers
+                        .dismiss_attempts
+                        .retain(|queued| *queued != attempt);
+                }
+            }
+            ancestor = self.scope_layer_parent(root);
+        }
+    }
+
+    /// Stamps the user dismissal authority of a layer's opening.
+    /// Opening a logical descendant modal revokes earlier dismissal requests.
+    pub fn layer_dismissal_revision(&self, root: NodeId) -> Option<u64> {
+        self.layers
+            .open_layer(root)
+            .map(|entry| entry.dismissal_revision)
+    }
+
+    /// Whether a modal currently prevents a user from dismissing this layer.
+    pub fn layer_dismissal_blocked(&self, surface: NodeId, root: NodeId) -> bool {
+        self.layers.layer(root).is_some_and(|layer| {
+            layer.kind == LayerKind::Modal
+                && self
+                    .active_modal_for(surface, root)
+                    .is_none_or(|modal| modal.root != root)
+                || self.layers.open_child_layers(root) > 0
+                    && self.layers.open.iter().rev().any(|entry| {
+                        let child = entry.layer.root;
+                        entry.layer.kind == LayerKind::Modal
+                            && self.layer_presentation_is_live(child)
+                            && self
+                                .logical_layer_ancestors(child)
+                                .skip(1)
+                                .any(|parent| parent == root)
+                    })
+        })
+    }
+
     /// Checks that a dismissal receipt still belongs to the live opening and its current policy.
     pub fn is_current_dismiss_attempt(&self, attempt: DismissAttempt) -> bool {
         self.layers.open_layer(attempt.root).is_some_and(|entry| {
@@ -1616,10 +1668,7 @@ impl UiTree {
                 && self.is_available(attempt.surface)
                 && self.layer_can_dismiss(layer)
                 && !self.layer_is_retiring(layer.root)
-                && (layer.kind != LayerKind::Modal
-                    || self
-                        .active_modal_for(attempt.surface, layer.root)
-                        .is_some_and(|modal| modal.root == layer.root))
+                && !self.layer_dismissal_blocked(attempt.surface, attempt.root)
                 && self.accepts_dismissal(layer, attempt.reason)
         })
     }
