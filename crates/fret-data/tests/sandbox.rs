@@ -2415,3 +2415,99 @@ template Main {
         ValidationKind::Limit(SandboxLimit::Nodes)
     );
 }
+
+#[test]
+fn tightened_sandbox_monotonically_intersects_attribute_owners_and_gpu_surface() {
+    use fret_data::{GpuSurfaceBounds, PatchOp};
+    use std::num::NonZeroU32;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut base = policy();
+    base.limits.max_attribute_owners = 4;
+    base.gpu_surface = None;
+    let source = r#"
+@fret(1)
+@style-facts { mood: String }
+template Main {
+    col {
+        key: "root"
+        box @fact(mood, "calm") { key: "a" }
+    }
+}
+"#;
+    let mut draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
+    let mut mounted = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &base)
+        .unwrap();
+
+    // Passing a policy with gpu_surface = Some(...) during apply must NOT grant offscreen layers
+    // to a sandbox that was mounted with gpu_surface = None.
+    let mut escalate = base.clone();
+    escalate.gpu_surface = Some(GpuSurfaceBounds {
+        attachment_extent: [500, 500],
+        max_scale: 2.0,
+        max_samples_per_pixel: NonZeroU32::MIN,
+    });
+    let err = draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &escalate,
+            [PatchOp::UpdateProps {
+                target: NodeAddress::Key("a".into()),
+                props: vec![BlueprintEntry {
+                    name: Some("isolate-layer".into()),
+                    value: PropExpr::Literal(UiValue::Bool(true)),
+                    annotation: None,
+                    span: SourceSpan::default(),
+                }],
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(err[0].kind, ValidationKind::GpuBoundsUnproved);
+
+    // Lowering max_attribute_owners on apply must be enforced monotonically.
+    let mut tighter = base.clone();
+    tighter.limits.max_attribute_owners = 0;
+    let err = draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &tighter,
+            [PatchOp::UpdateProps {
+                target: NodeAddress::Key("a".into()),
+                props: vec![BlueprintEntry {
+                    name: Some("opacity".into()),
+                    value: PropExpr::Literal(UiValue::F64(0.5)),
+                    annotation: None,
+                    span: SourceSpan::default(),
+                }],
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(
+        err[0].kind,
+        ValidationKind::Limit(SandboxLimit::AttributeOwners)
+    );
+}
+
+#[test]
+fn metadata_declarations_enforce_upper_bound_against_token_flood() {
+    let mut tokens = String::from("@fret(1)\n@tokens {\n");
+    for i in 0..17_000 {
+        tokens.push_str(&format!("    t{i}: 1\n"));
+    }
+    tokens.push_str("}\ntemplate Main { box }\n");
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy.limits.max_nodes = 16;
+    let draft = BlueprintDraft::new(parse_blueprint(&tokens).unwrap());
+    let err = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap_err();
+    assert_eq!(err[0].kind, ValidationKind::Limit(SandboxLimit::Nodes));
+}

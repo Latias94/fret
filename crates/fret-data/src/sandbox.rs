@@ -504,9 +504,18 @@ impl Sandbox {
             .prefixes
             .extend(policy.action_prompts.prefixes.clone());
         next.parse_limits = intersect_parse_limits(next.parse_limits, policy.parse_limits);
-        if let Some(bounds) = policy.gpu_surface {
-            next.gpu_surface = Some(bounds);
-        }
+        next.gpu_surface = match (next.gpu_surface, policy.gpu_surface) {
+            (Some(prev), Some(curr)) => Some(GpuSurfaceBounds {
+                attachment_extent: [
+                    prev.attachment_extent[0].max(curr.attachment_extent[0]),
+                    prev.attachment_extent[1].max(curr.attachment_extent[1]),
+                ],
+                max_scale: prev.max_scale.max(curr.max_scale),
+                max_samples_per_pixel: prev.max_samples_per_pixel.max(curr.max_samples_per_pixel),
+            }),
+            (Some(prev), None) => Some(prev),
+            (None, _) => None,
+        };
         let previous = &mut next.limits;
         let current = policy.limits;
         previous.gpu = previous.gpu.intersect(current.gpu);
@@ -527,6 +536,9 @@ impl Sandbox {
             .max_visual_subscribers
             .min(current.max_visual_subscribers);
         previous.max_keyframes = previous.max_keyframes.min(current.max_keyframes);
+        previous.max_attribute_owners = previous
+            .max_attribute_owners
+            .min(current.max_attribute_owners);
         previous.max_string_bytes = previous.max_string_bytes.min(current.max_string_bytes);
         previous.max_patch_ops_per_batch = previous
             .max_patch_ops_per_batch
@@ -590,7 +602,7 @@ impl Sandbox {
             let reachable = entry_template.and_then(|entry| reachable_template_indices(source, entry));
             let mut scan = Scan {
                 limits: policy.limits, tags: policy.allowed_tags, custom_tags, resolved,
-                nodes: 0, bindings: 0, styles: 0, keyframes: 0, attribute_owners: 0,
+                nodes: 0, metadata_nodes: 0, bindings: 0, styles: 0, keyframes: 0, attribute_owners: 0,
             };
             for (index, node) in source.declarations.iter().enumerate() {
                 if node.tag == "template"
@@ -787,6 +799,7 @@ struct Scan<'a> {
     custom_tags: &'a [CustomTagSpec],
     resolved: Option<&'a dyn Fn(&Node) -> bool>,
     nodes: usize,
+    metadata_nodes: usize,
     bindings: usize,
     styles: usize,
     keyframes: usize,
@@ -805,6 +818,11 @@ impl Scan<'_> {
         let span = node.span;
         let zero_ui = is_zero_ui_node_declaration(scope, node.tag.as_str());
         if zero_ui {
+            self.metadata_nodes = self.metadata_nodes.saturating_add(1 + node.entries.len());
+            let metadata_limit = self.limits.max_nodes.saturating_mul(8).max(32_768);
+            if self.metadata_nodes > metadata_limit {
+                return Err(SandboxLimit::Nodes.issue(metadata_limit, span));
+            }
             self.limits.check(SandboxLimit::Depth, depth, span)?;
         } else {
             self.visit(1 + node.entries.len(), depth, span)?;
@@ -1080,10 +1098,20 @@ accessors! {
 }
 
 accessors! {
-    fn walk(source: &UiBlueprint, nodes: &[Node], target: &NodeAddress,
-        path: &mut Vec<usize>, found: &mut Option<Vec<usize>>) -> Checked<()> = {
-        for (index, node) in nodes.iter().enumerate() {
-            let declaration = path.is_empty();
+    fn find(source: &UiBlueprint, target: &NodeAddress) -> Checked<Vec<usize>> = {
+        let mut found: Option<Vec<usize>> = None;
+        let mut path: Vec<usize> = Vec::new();
+        let mut stack: Vec<(&[Node], usize)> = vec![(&source.declarations, 0)];
+        while let Some((nodes, next_index)) = stack.last_mut() {
+            if *next_index >= nodes.len() {
+                stack.pop();
+                path.pop();
+                continue;
+            }
+            let index = *next_index;
+            *next_index += 1;
+            let node = &nodes[index];
+            let declaration = stack.len() == 1;
             path.push(index);
             let matches = match target {
                 NodeAddress::Template(name) => {
@@ -1098,16 +1126,12 @@ accessors! {
             if matches && found.replace(path.clone()).is_some() {
                 return Err(issue(ValidationKind::Address, node.span, "ambiguous node address"));
             }
-            if !declaration || node.tag == "template" {
-                walk(source, &node.children, target, path, found)?;
+            if (!declaration || node.tag == "template") && !node.children.is_empty() {
+                stack.push((&node.children, 0));
+            } else {
+                path.pop();
             }
-            path.pop();
         }
-        Ok(())
-    };
-    fn find(source: &UiBlueprint, target: &NodeAddress) -> Checked<Vec<usize>> = {
-        let mut found = None;
-        walk(source, &source.declarations, target, &mut Vec::new(), &mut found)?;
         let span = match target { NodeAddress::SourceSpan(span) => *span, _ => Span::default() };
         found.ok_or_else(|| issue(ValidationKind::Address, span, "unknown node address"))
     };
