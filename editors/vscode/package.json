@@ -1,7 +1,7 @@
 {
   "name": "fret",
   "displayName": "Fret",
-  "description": "@fret(1) syntax highlighting and optional language server support for Fret UI files.",
+  "description": "Route Ω @fret(1) syntax highlighting and optional language server support for Fret UI files.",
   "version": "0.1.0",
   "publisher": "Latias94",
   "license": "MIT OR Apache-2.0",
@@ -28,7 +28,7 @@
         "id": "fret",
         "aliases": ["Fret", "fret"],
         "extensions": [".fret"],
-        "firstLine": "^\\uFEFF?[ \\t]*@fret\\(1\\)[ \\t]*(?://|/\\*|$)",
+        "firstLine": "^\\uFEFF?[ \\t]*(?:/\\*(?:[^*\\r\\n]|\\*(?!/))*\\*/[ \\t]*)*@fret\\(1\\)[ \\t]*(?:/\\*(?:[^*\\r\\n]|\\*(?!/))*\\*/[ \\t]*)*(?://[^\\r\\n]*|/\\*(?:[^*\\r\\n]|\\*(?!/))*)?\\r?$",
         "configuration": "./language-configuration.json",
         "icon": {
           "light": "./icons/fret-lang.svg",
@@ -50,7 +50,7 @@
           "type": "boolean",
           "default": false,
           "scope": "machine",
-          "description": "Start the Fret language server for .fret files in trusted workspaces. Reload the window after changing this setting."
+          "markdownDescription": "Enable `fret-lsp` for `.fret` files in trusted workspaces. **Format Document** uses the same formatter as `fret fmt`. Reload the window after changing this setting."
         },
         "fret.lsp.path": {
           "type": "string",

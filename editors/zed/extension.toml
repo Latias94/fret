@@ -3,11 +3,12 @@ name = "Fret"
 version = "0.1.0"
 schema_version = 1
 authors = ["Fret contributors"]
-description = "Tree-sitter highlighting and optional language server support for Fret UI files."
+description = "Route Ω @fret(1) syntax highlighting and optional language server support for Fret UI files."
 repository = "https://github.com/fret-ui/fret"
 
 [grammars.fret]
 repository = "https://github.com/fret-ui/fret"
+# The grammar release includes the generated Tree-sitter C sources.
 rev = "tree-sitter-fret-v0.1.0"
 path = "editors/tree-sitter-fret"
 

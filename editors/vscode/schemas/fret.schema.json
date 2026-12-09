@@ -1,0 +1,171 @@
+{
+  "$schema": "http://json-schema.org/draft-04/schema#",
+  "title": "Fret package manifest",
+  "description": "The fret.toml manifest for Route Ω packages and workspaces.",
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [
+    { "required": ["package"] },
+    { "required": ["workspace"] }
+  ],
+  "oneOf": [
+    {
+      "properties": { "package": { "type": "object", "properties": { "role": { "enum": ["app", "library"] } } } },
+      "not": { "required": ["mod"] }
+    },
+    {
+      "required": ["package", "mod"],
+      "properties": { "package": { "type": "object", "properties": { "role": { "enum": ["mod"] } } } }
+    }
+  ],
+  "properties": {
+    "package": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "role"],
+      "properties": {
+        "name": { "type": "string", "description": "Lowercase package identifier, optionally scoped." },
+        "version": { "type": "string", "description": "Package version as major.minor or major.minor.patch." },
+        "role": { "enum": ["app", "library", "mod"] },
+        "fret": { "type": "string", "description": "Fret toolchain version requirement." },
+        "entry": { "type": "string", "description": "Package-relative entry module, required for apps and mods." }
+      },
+      "anyOf": [
+        { "properties": { "role": { "enum": ["library"] } } },
+        { "required": ["entry"] }
+      ]
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "members": { "$ref": "#/definitions/string-list" },
+        "dependencies": { "$ref": "#/definitions/dependencies" },
+        "lints": { "$ref": "#/definitions/lint-entries" }
+      }
+    },
+    "mod": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "target_version"],
+      "properties": {
+        "target": { "type": "string", "description": "Host application package identifier." },
+        "target_version": { "type": "string", "description": "Half-open range such as >=1.0, <2.0." }
+      }
+    },
+    "dependencies": { "$ref": "#/definitions/dependencies" },
+    "exports": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": { "^(?:\\.|\\./.*)$": { "type": "string" } },
+      "description": "Public subpaths mapped to package-relative modules. Use . for the package root."
+    },
+    "fonts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "families": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "files": { "$ref": "#/definitions/string-list" },
+              "fallback": { "$ref": "#/definitions/string-list" }
+            }
+          }
+        },
+        "lang_overrides": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/string-list" }
+        }
+      }
+    },
+    "assets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "include": { "$ref": "#/definitions/string-list" },
+        "cursors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file", "hotspot"],
+            "properties": {
+              "file": { "type": "string" },
+              "hotspot": {
+                "type": "array",
+                "description": "Horizontal and vertical cursor hotspot in logical pixels.",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "i18n": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["canonical"],
+      "properties": {
+        "canonical": { "type": "string", "description": "Package-relative canonical Fluent file." },
+        "locales": { "$ref": "#/definitions/string-list" }
+      }
+    },
+    "lints": {
+      "oneOf": [
+        { "$ref": "#/definitions/lint-entries" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["workspace"],
+          "properties": { "workspace": { "type": "boolean" } }
+        }
+      ]
+    }
+  },
+  "definitions": {
+    "string-list": { "type": "array", "items": { "type": "string" } },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string", "description": "Package version requirement." },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "version": { "type": "string" },
+              "path": { "type": "string" },
+              "workspace": { "type": "boolean" }
+            }
+          }
+        ]
+      }
+    },
+    "lint-level": { "enum": ["allow", "warn", "deny", "forbid"] },
+    "lint-entries": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^(?!workspace$|E[1-6][0-9]{2}(?:$|_)).+$": {
+          "oneOf": [
+            { "$ref": "#/definitions/lint-level" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["level"],
+              "properties": {
+                "level": { "$ref": "#/definitions/lint-level" },
+                "priority": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

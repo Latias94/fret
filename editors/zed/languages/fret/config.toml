@@ -1,6 +1,7 @@
 name = "Fret"
 grammar = "fret"
 path_suffixes = ["fret"]
+first_line_pattern = '^\u{FEFF}?[ \t]*(?:/\*(?:[^*\r\n]|\*+[^*/\r\n])*\*+/[ \t]*)*@fret\(1\)[ \t]*(?:/\*(?:[^*\r\n]|\*+[^*/\r\n])*\*+/[ \t]*)*(?://[^\r\n]*|/\*(?:[^*\r\n]|\*+[^*/\r\n])*\**)?\r?$'
 line_comments = ["// "]
 block_comment = ["/*", "*/"]
 tab_size = 4

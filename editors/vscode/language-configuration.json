@@ -11,8 +11,9 @@
     { "open": "\"", "close": "\"", "notIn": ["string", "comment"] }
   ],
   "surroundingPairs": [["{", "}"], ["(", ")"], ["[", "]"], ["\"", "\""]],
+  "wordPattern": "[A-Za-z0-9_]+",
   "indentationRules": {
-    "increaseIndentPattern": "^\\s*(?!//).*[{(\\[]\\s*(?://.*)?$",
-    "decreaseIndentPattern": "^\\s*[})\\]]"
+    "increaseIndentPattern": "^(?:[^\"/\\r\\n]|\"(?:[^\"\\\\\\r\\n]|\\\\[^\\r\\n])*\"|/(?![/*])|/\\*(?:[^*\\r\\n]|\\*(?!/))*\\*/)*[{(\\[][ \\t]*(?:/\\*(?:[^*\\r\\n]|\\*(?!/))*\\*/[ \\t]*)*(?://[^\\r\\n]*)?\\r?$",
+    "decreaseIndentPattern": "^[ \\t]*[})\\]]"
   }
 }
