@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Studio Workbench · Fret</title>
+  <meta name="description" content="Orbit a 3D scene, dock Studio panels, and edit a reflected object selected from a virtual 10,000-object outliner.">
+  <link rel="icon" href="../../assets/fret-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="stylesheet" href="../../assets/flagship.css">
+  <link rel="stylesheet" href="./studio.css">
+  <noscript><style>#fallback[hidden] { display: block !important; }</style></noscript>
+  <script type="module" src="./studio.js"></script>
+</head>
+<body class="site-page">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="../../"><img src="../../assets/fret-icon.svg" alt=""><span>Fret</span></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Demos</a>
+        <a href="./" aria-current="page">Studio</a>
+        <a class="hide-sm" href="https://github.com/fret-ui/fret/tree/main/crates/fret-host/examples/editor">Editor source</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap flagship flagship-studio" id="main" tabindex="-1">
+    <header class="flagship-head">
+      <h1>Studio Workbench</h1>
+      <p>Explore a 10,000-object scene, edit the selection through its reflected schema, and arrange the workspace with dockspace.</p>
+    </header>
+    <section class="flagship-frame" aria-label="Studio workspace">
+      <div class="flagship-status" role="status">
+        <span id="capability" class="badge badge-amber">WebGPU viewport</span>
+        <span id="status">The interactive workbench requires JavaScript and WASM.</span>
+      </div>
+      <figure class="flagship-capture" id="fallback" hidden>
+        <img src="../../media/studio_workbench_showcase.gif" width="760" height="451" loading="lazy" alt="Studio workbench with 3D scene viewport, hierarchy outliner, and property inspector">
+        <figcaption>Studio Workbench · Native GPU capture</figcaption>
+      </figure>
+      <div id="workbench" hidden>
+        <div class="flagship-toolbar studio-toolbar">
+          <div class="control-group" role="group" aria-label="Panel layout">
+            <label for="dock-target">Panel</label>
+            <select id="dock-target">
+              <option value="2">Console</option>
+              <option value="3">Preview</option>
+              <option value="1">Scene</option>
+            </select>
+            <button type="button" class="btn btn-sm" data-dock="float">Float</button>
+            <button type="button" class="btn btn-sm" data-dock="split">Split</button>
+            <button type="button" class="btn btn-sm" data-dock="tabs">Dock as tabs</button>
+          </div>
+          <div class="control-group" role="group" aria-label="Editor controls">
+            <button type="button" class="btn btn-sm" id="reset-camera" disabled>Reset camera</button>
+            <button type="button" class="btn btn-sm" data-history="undo">Undo</button>
+            <button type="button" class="btn btn-sm" data-history="redo">Redo</button>
+          </div>
+        </div>
+        <div class="studio-grid">
+          <section class="studio-side studio-outliner" aria-labelledby="outliner-title">
+            <header><h2 id="outliner-title">Outliner</h2><span id="object-count"></span></header>
+            <div id="outliner" role="tree" aria-labelledby="outliner-title" tabindex="0">
+              <div id="outliner-rows" role="presentation"></div>
+            </div>
+          </section>
+          <div id="dockspace" class="studio-dock" aria-label="Docked panels">
+            <div id="dock-chrome"></div>
+            <section data-pane="1" class="studio-pane scene-pane" aria-label="Scene">
+              <div id="scene-viewport" aria-label="3D scene viewport" aria-describedby="camera-keys"></div>
+              <p id="camera-keys" class="studio-pane-footer" hidden>Drag to orbit · Scroll to zoom · Arrow keys and + / −</p>
+            </section>
+            <section data-pane="2" class="studio-pane studio-readout" aria-label="Console" hidden>
+              <ol id="studio-log" aria-label="Session activity"></ol>
+            </section>
+            <section data-pane="3" class="studio-pane studio-readout" aria-label="Selection preview" hidden>
+              <h2>Selection preview</h2>
+              <p id="selected-preview"></p>
+            </section>
+          </div>
+          <section class="studio-side studio-inspector" aria-labelledby="inspector-title">
+            <header><h2 id="inspector-title">Inspector</h2><span id="selected-name"></span></header>
+            <label class="studio-filter"><span class="visually-hidden">Filter properties</span><input id="property-filter" type="search" placeholder="Filter properties" autocomplete="off"></label>
+            <div id="fields"></div>
+          </section>
+        </div>
+        <p class="flagship-hint" id="workbench-status" role="status">Select an object to inspect its properties.</p>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

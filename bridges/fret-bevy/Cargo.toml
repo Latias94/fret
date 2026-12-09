@@ -1,0 +1,33 @@
+[package]
+name = "fret-bevy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Shared-wgpu Fret integration for Bevy hosts."
+readme = "README.md"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+fret-data = { version = "0.2.0", path = "../../crates/fret-data", default-features = false }
+fret-render = { version = "0.2.0", path = "../../crates/fret-render" }
+fret-wgpu = { version = "0.2.0", path = "../../crates/fret-wgpu" }
+wgpu = { version = "30.0.2", default-features = false }
+
+[dev-dependencies]
+fret-core = { version = "0.2.0", path = "../../crates/fret-core" }
+fret-data = { version = "0.2.0", path = "../../crates/fret-data", default-features = false, features = ["hot-reload"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["noop"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"

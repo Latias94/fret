@@ -11,7 +11,20 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[[bin]]
+name = "phantom_hud_web"
+path = "src/phantom/main.rs"
+
+[[bin]]
+name = "three_kingdoms_web"
+path = "src/kingdoms/main.rs"
+
+[[bin]]
+name = "studio_web"
+path = "src/studio/main.rs"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+bytemuck = { version = "1", features = ["derive"] }
 fret-syntax = { path = "../../crates/fret-syntax" }
 fret-render = { path = "../../crates/fret-render" }
 fret-core = { path = "../../crates/fret-core" }
@@ -19,6 +32,8 @@ fret-data = { path = "../../crates/fret-data" }
 fret-base = { path = "../../crates/fret-base" }
 fret-wgpu = { path = "../../crates/fret-wgpu" }
 fret-cpu = { path = "../../crates/fret-cpu" }
+fret-inspector = { path = "../../crates/fret-inspector" }
+fret-dockspace = { path = "../../kits/fret-dockspace" }
 fret-ui-assets = { path = "../../kits/fret-ui-assets", default-features = false }
 js-sys = "0.3"
 serde = { version = "1", features = ["derive"] }
