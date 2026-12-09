@@ -5381,7 +5381,16 @@ impl<'program> Expansion<'program> {
                     else if !matches!(entry.value, Literal(_)) && typed_property(name) { parse_literal(&value).unwrap_or(value) }
                     else { value };
                     if !valid_authored_value(name, &value) {
-                        return Err(invalid(entry.span, format!("invalid `{name}` value")).into());
+                        let message = if name == "line-height" {
+                            if matches!(value, UiValue::Length(fret_core::layout::Length::Rem(_))) {
+                                "invalid `line-height` value (`rem` is not supported for `line-height`; use pixel lengths, \"normal\", or a relative multiplier such as \"1.4x\")".to_owned()
+                            } else {
+                                "invalid `line-height` value (expected pixel length, \"normal\", or \"<ratio>x\" multiplier)".to_owned()
+                            }
+                        } else {
+                            format!("invalid `{name}` value")
+                        };
+                        return Err(invalid(entry.span, message).into());
                     }
                     value
                 }

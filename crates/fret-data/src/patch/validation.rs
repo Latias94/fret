@@ -1498,10 +1498,22 @@ impl<'a> SourceValidation<'a> {
                 return super::style::validate_render_slot_id(&value, entry.span);
             }
             if !valid_property_value(name, kind, &value) {
-                return fail(
-                    entry.span,
-                    format!("invalid value for {} (expected {kind:?})", subject()),
-                );
+                let message = if name == "line-height" {
+                    if matches!(value, UiValue::Length(fret_core::layout::Length::Rem(_))) {
+                        format!(
+                            "invalid value for {} (`rem` is not supported for `line-height`; use pixel lengths, \"normal\", or a relative multiplier such as \"1.4x\")",
+                            subject()
+                        )
+                    } else {
+                        format!(
+                            "invalid value for {} (expected pixel length, \"normal\", or \"<ratio>x\" multiplier)",
+                            subject()
+                        )
+                    }
+                } else {
+                    format!("invalid value for {} (expected {kind:?})", subject())
+                };
+                return fail(entry.span, message);
             }
         } else if let Some(actual) = self.entry_kind(entry, locals)
             && !valid_property_kind(name, kind, actual)

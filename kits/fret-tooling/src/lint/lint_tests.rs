@@ -1763,3 +1763,98 @@ template Main {
     );
     assert!(hits.is_empty(), "{hits:?}");
 }
+
+#[test]
+fn w146_node_only_props_in_style_rule_warn_while_direct_node_props_pass() {
+    let check = |body: &str| {
+        let source = format!("@fret(1)\n{body}\n");
+        let blueprint = parse_blueprint(&source).unwrap();
+        let mut provider = MemoryAssetProvider::default();
+        let (compiled, diagnostics) = check_blueprint(&blueprint, &mut provider, &standard_tags());
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        diagnostics
+            .into_iter()
+            .filter(|issue| {
+                issue.code == "W146_NODE_ONLY_PROP_IN_STYLE_RULE"
+                    && issue.severity == Severity::Warning
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let hits = check(
+        r#"style (.editor) {
+    multiline: true
+    max-length: 120
+    test-id: "notes"
+}
+template Main {
+    text_input { class: "editor" }
+}"#,
+    );
+    assert_eq!(hits.len(), 3, "{hits:?}");
+
+    let hits = check(
+        r#"style (.editor) {
+    padding: 8px
+}
+template Main {
+    text_input {
+        class: "editor"
+        multiline: true
+        max-length: 120
+        test-id: "notes"
+    }
+}"#,
+    );
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
+fn w147_progress_fractional_value_warns_on_hundred_scale_and_skips_unit_max() {
+    let check = |body: &str| {
+        let source = format!("@fret(1)\n{body}\n");
+        let blueprint = parse_blueprint(&source).unwrap();
+        let mut provider = MemoryAssetProvider::default();
+        let (compiled, diagnostics) = check_blueprint(&blueprint, &mut provider, &standard_tags());
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        diagnostics
+            .into_iter()
+            .filter(|issue| {
+                issue.code == "W147_PROGRESS_FRACTIONAL_VALUE"
+                    && issue.severity == Severity::Warning
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 1. ProgressBar(value: 0.55) and role: "progressbar" with aria-valuenow: 0.42 warn.
+    let hits = check(
+        r#"template ProgressBar {
+    param value: Number? = null
+    box { role: "progressbar"; aria-valuenow: value }
+}
+template Main {
+    ProgressBar(value: 0.55)
+    box { role: "progressbar"; aria-valuenow: 0.42 }
+    meter { value: 0.75 }
+}"#,
+    );
+    assert_eq!(hits.len(), 3, "{hits:?}");
+
+    // 2. Percentages (0, 1, 55), unit-range explicit max: 1 / aria-valuemax: 1, and dynamic max pass.
+    let hits = check(
+        r#"template ProgressBar {
+    param value: Number? = null
+    box { role: "progressbar"; aria-valuenow: value }
+}
+template Main {
+    param dynamic_max: Number = 1
+    ProgressBar(value: 55)
+    ProgressBar(value: 0)
+    ProgressBar(value: 1)
+    box { role: "progressbar"; aria-valuenow: 0.55; aria-valuemax: 1 }
+    meter { value: 0.75; max: 1 }
+    meter { value: 0.75; max: dynamic_max }
+}"#,
+    );
+    assert!(hits.is_empty(), "{hits:?}");
+}

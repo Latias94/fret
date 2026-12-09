@@ -5630,6 +5630,11 @@ impl Linker {
                 || (field == "default" && matches!(node.tag.as_str(), "@member" | "consume"))
             {
                 declared
+            } else if entry.name.is_none()
+                && position == 1
+                && matches!(node.tag.as_str(), "set" | "write-intent")
+            {
+                self.set_contextual_expected(node, entry, scope)
             } else {
                 None
             };
@@ -6879,6 +6884,65 @@ impl Linker {
         self.graph.expr_types.insert((span, expr.range()), ty);
     }
 
+    fn set_contextual_expected(
+        &self,
+        node: &Node,
+        entry: &Entry,
+        scope: &Locals,
+    ) -> Option<TypeId> {
+        let path = node.arg(0)?.as_str()?;
+        let target = if let Some(&ty) = scope.get(path) {
+            ty
+        } else {
+            let mut segments = path.split('.');
+            let head = segments.next()?;
+            let mut current = scope.get(head).copied()?;
+            for segment in segments {
+                let nonnull = self.graph.nonnull(current);
+                current = self.graph.member_type(nonnull, segment)?;
+            }
+            current
+        };
+        let PropExpr::Expression(_) = &entry.value else {
+            return None;
+        };
+        let (body, _) = entry_body(entry).ok()?;
+        let base = self.graph.nonnull(target);
+        let mut stack = vec![body];
+        while let Some(mut cur) = stack.pop() {
+            while cur.kind() == K::ParenExpr {
+                let Some(inner) = expressions(&cur).next() else {
+                    break;
+                };
+                cur = inner;
+            }
+            match cur.kind() {
+                K::TernaryExpr | K::MatchExpr => stack.extend(value_branches(&cur)),
+                K::ListExpr if matches!(self.graph.types[base.0], Type::List(_)) => {
+                    return Some(target);
+                }
+                K::RecordExpr
+                    if matches!(
+                        self.graph.types[base.0],
+                        Type::Map(_) | Type::Nominal(_) | Type::PayloadFields(_)
+                    ) =>
+                {
+                    return Some(target);
+                }
+                K::NameExpr | K::CallExpr
+                    if self.graph.has_cases(base)
+                        && child(&cur, K::Name)
+                            .map(|n| compact(&n))
+                            .is_some_and(|name| !scope.contains_key(name.as_str())) =>
+                {
+                    return Some(target);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn coalesce_context(
         &self,
         span: SourceSpan,
@@ -7287,7 +7351,7 @@ impl Linker {
                 }
                 Some(found)
             } else {
-                self.check_expr(span, &item, element, scope)?
+                self.check_expr(span, &item, element.or(common), scope)?
             };
             if has_spread && element.is_none() {
                 common = self.join_branch(span, common, found)?;
