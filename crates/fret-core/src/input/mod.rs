@@ -2269,6 +2269,7 @@ impl UiTree {
         self.scope_tree.forget_seat(seat);
         self.forget_gamepad_axes(seat);
         self.cancel_key_chords_for_seat(seat);
+        self.clear_space_press_where(|_, _, press_seat, _| press_seat.seat == seat);
         self.retire_focus_seat(seat);
         self.retire_seat_layers(seat);
         for (_, entries) in &mut self.input.device_projections {

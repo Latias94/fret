@@ -28,6 +28,7 @@ impl BaseRuntime {
             InputEvent::Wheel { .. } | InputEvent::TrackpadScroll { .. }
         ) && self
             .menu_pointer_focus
+            .0
             .is_some_and(|focus| focus.surface == surface)
         {
             if filter.is_some() {
@@ -40,9 +41,10 @@ impl BaseRuntime {
             InputEvent::KeyDown { .. } | InputEvent::Navigate { .. } | InputEvent::TextCommit(_)
         ) && self
             .menu_pointer_focus
+            .0
             .is_some_and(|focus| focus.surface == surface)
         {
-            self.menu_pointer_focus = None;
+            self.menu_pointer_focus.0 = None;
         }
         let invalid: SmallVec<[_; 4]> = self
             .active_edits
@@ -403,9 +405,10 @@ impl BaseRuntime {
         if hit.is_some()
             || self
                 .menu_pointer_focus
+                .0
                 .is_some_and(|owner| owner.surface == surface && owner.contact == contact)
         {
-            self.menu_pointer_focus = None;
+            self.menu_pointer_focus.0 = None;
         }
         let (device, pointer) = contact;
         let raw_hit = hit;
@@ -430,7 +433,7 @@ impl BaseRuntime {
         }
         let seat = tree.pointer_device_seat(device);
         if (child.is_none() || next.is_some()) && tree.set_focus_for_seat(surface, seat, target) {
-            self.menu_pointer_focus = Some(MenuPointerFocus {
+            self.menu_pointer_focus.0 = Some(MenuPointerFocus {
                 surface,
                 contact,
                 seat,
@@ -625,7 +628,7 @@ impl BaseRuntime {
 
     pub(in crate::runtime) fn reconcile_menu_pointer_focus(&mut self, tree: &mut UiTree) {
         self.sync_open_submenus(tree);
-        let Some(owner) = self.menu_pointer_focus else {
+        let Some(owner) = self.menu_pointer_focus.0 else {
             return;
         };
         let (device, pointer) = owner.contact;
@@ -635,7 +638,7 @@ impl BaseRuntime {
             || !tree.pointer_hover_eligible_for_device(device, pointer)
             || tree.pointer_capture_for_device(device, pointer).is_some()
         {
-            self.menu_pointer_focus = None;
+            self.menu_pointer_focus.0 = None;
             return;
         }
         let hit = tree.pointer_hit_in_for_device(owner.surface, device, pointer);
@@ -981,8 +984,11 @@ pub(super) struct MenuLeave {
     deadline: Duration,
 }
 
+#[derive(Default, Debug)]
+pub(in crate::runtime) struct MenuPointerFocusTable(Option<MenuPointerFocus>);
+
 #[derive(Clone, Copy, Debug)]
-pub(in crate::runtime) struct MenuPointerFocus {
+struct MenuPointerFocus {
     surface: NodeId,
     contact: PointerContact,
     seat: SeatId,

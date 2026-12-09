@@ -12,7 +12,7 @@ use super::{
 use crate::tree::style::NodeFlags;
 use crate::{
     ActionId, ActiveInputDevice, FocusMode, NavDirection, NodeId, OccupantId, PseudoState, SeatId,
-    UiTree,
+    SeatStamp, UiTree,
     input::{ChangeSource, CueTrigger, KeyStroke},
     layout::Display,
     semantics::SemanticsRole,
@@ -135,13 +135,14 @@ records! {
         logical_targets: FxHashMap<NodeId, SmallVec<[(LogicalFocusStep, LogicalFocusTarget); 1]>>,
         logical_requests: FxHashMap<SeatId, LogicalFocusRequest>,
         restores: SmallVec<[LogicalFocusRestore; 1]>,
-        space_press: Option<SpacePress>,
+        space_presses: SmallVec<[SpacePress; 2]>,
     }
 }
 
 #[derive(Debug)]
 struct SpacePress {
     surface: NodeId,
+    seat_stamp: SeatStamp,
     target: NodeId,
     occupant: OccupantId,
     stroke: KeyStroke,
@@ -318,29 +319,48 @@ impl RovingFocus {
 }
 
 impl UiTree {
-    /// Arms Space after a focused controller claims its key-down. A matching,
-    /// still-eligible key-up reports the owner through `input_control_key`.
+    /// Arms Space after a focused controller claims its key-down on [`SeatId::PRIMARY`].
+    /// A matching, still-eligible key-up reports the owner through `input_control_key`.
     pub fn begin_control_space_press(
         &mut self,
         surface: NodeId,
         target: NodeId,
         stroke: &KeyStroke,
     ) -> bool {
+        self.begin_control_space_press_for_seat(surface, SeatId::PRIMARY, target, stroke)
+    }
+
+    /// Arms Space after a focused controller claims its key-down on `seat`.
+    /// A matching, still-eligible key-up reports the owner through `input_control_key`.
+    pub fn begin_control_space_press_for_seat(
+        &mut self,
+        surface: NodeId,
+        seat: SeatId,
+        target: NodeId,
+        stroke: &KeyStroke,
+    ) -> bool {
         if stroke.key != crate::KeyCode::Space
             || self.input_control_key() != Some(target)
-            || self.focused() != Some(target)
-            || self.focus.space_press.is_some()
+            || self.focused_for_seat(seat) != Some(target)
+            || self
+                .focus
+                .space_presses
+                .iter()
+                .any(|press| press.seat_stamp.seat == seat)
             || !self.window_has_focus(surface)
-            || !self.input_route_policy(surface, target).allows_ui()
-            || !self.can_interact_in(surface, target, Interaction::Edit)
+            || !self
+                .input_route_policy_for_seat(surface, seat, target)
+                .allows_ui()
+            || !self.can_interact_for_seat(surface, seat, target, Interaction::Edit)
         {
             return false;
         }
         let Some(occupant) = self.occupant_id(target) else {
             return false;
         };
-        self.focus.space_press = Some(SpacePress {
+        self.focus.space_presses.push(SpacePress {
             surface,
+            seat_stamp: self.seat_stamp(seat),
             target,
             occupant,
             stroke: stroke.clone(),
@@ -350,59 +370,99 @@ impl UiTree {
         true
     }
 
-    /// Disarms the Space activation owned by `target` and refreshes its pressed state.
+    /// Disarms any Space activation owned by `target` and refreshes its pressed state.
     pub fn cancel_control_space_press(&mut self, target: NodeId) {
-        self.clear_space_press_where(|_, _, owner| owner == target);
+        self.clear_space_press_where(|_, _, _, owner| owner == target);
     }
 
-    /// Disarms a matching Space press when the host consumes its release.
+    /// Disarms the Space activation owned by `target` on `seat` and refreshes its pressed state.
+    pub fn cancel_control_space_press_for_seat(&mut self, seat: SeatId, target: NodeId) {
+        self.clear_space_press_where(|_, _, press_seat, owner| {
+            press_seat.seat == seat && owner == target
+        });
+    }
+
+    /// Disarms a matching Space press on [`SeatId::PRIMARY`] when the host consumes its release.
     pub fn cancel_control_space_on_key_up(&mut self, surface: NodeId, stroke: &KeyStroke) -> bool {
-        self.release_control_space(surface, stroke).is_some()
+        self.cancel_control_space_on_key_up_for_seat(surface, SeatId::PRIMARY, stroke)
     }
 
-    /// Reports whether `target` currently owns an active Space press.
+    /// Disarms a matching Space press on `seat` when the host consumes its release.
+    pub fn cancel_control_space_on_key_up_for_seat(
+        &mut self,
+        surface: NodeId,
+        seat: SeatId,
+        stroke: &KeyStroke,
+    ) -> bool {
+        self.release_control_space(surface, seat, stroke).is_some()
+    }
+
+    /// Reports whether `target` currently owns an active Space press on any seat.
     pub fn control_space_pressed(&self, target: NodeId) -> bool {
-        self.space_press_target() == Some(target)
+        self.has_active_space_press_on(target)
+    }
+
+    /// Reports whether `target` currently owns an active Space press on `seat`.
+    pub fn control_space_pressed_for_seat(&self, seat: SeatId, target: NodeId) -> bool {
+        self.focus.space_presses.iter().any(|press| {
+            !press.cancelled
+                && press.seat_stamp.seat == seat
+                && self.is_seat_stamp_live(press.seat_stamp)
+                && press.target == target
+        })
     }
 
     pub(crate) fn clear_space_press_where(
         &mut self,
-        matches: impl FnOnce(&Self, NodeId, NodeId) -> bool,
+        mut matches: impl FnMut(&Self, NodeId, SeatStamp, NodeId) -> bool,
     ) {
-        if self
-            .focus
-            .space_press
-            .as_ref()
-            .is_some_and(|press| matches(self, press.surface, press.target))
-            && let Some(press) = self.focus.space_press.take()
-        {
-            self.refresh_pressed_pseudo(press.target);
+        let mut removed = SmallVec::<[NodeId; 2]>::new();
+        let mut idx = 0;
+        while idx < self.focus.space_presses.len() {
+            let press = &self.focus.space_presses[idx];
+            if matches(self, press.surface, press.seat_stamp, press.target) {
+                let target = self.focus.space_presses.remove(idx).target;
+                if !removed.contains(&target) {
+                    removed.push(target);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        for target in removed {
+            self.refresh_pressed_pseudo(target);
         }
     }
 
-    pub(crate) fn space_press_target(&self) -> Option<NodeId> {
+    pub(crate) fn has_active_space_press_on(&self, target: NodeId) -> bool {
         self.focus
-            .space_press
-            .as_ref()
-            .filter(|press| !press.cancelled)
-            .map(|press| press.target)
+            .space_presses
+            .iter()
+            .any(|press| !press.cancelled && press.target == target)
     }
 
     pub(crate) fn cancel_engine_only_space_press(&mut self) {
-        let Some(press) = self
-            .focus
-            .space_press
-            .as_ref()
-            .filter(|press| !press.cancelled)
-        else {
-            return;
-        };
-        let target = press.target;
-        if !self.input_route_policy(press.surface, target).allows_ui() {
-            // Keep the key credential until its matching release.
-            if let Some(press) = &mut self.focus.space_press {
-                press.cancelled = true;
+        let mut affected = SmallVec::<[NodeId; 2]>::new();
+        for idx in 0..self.focus.space_presses.len() {
+            let press = &self.focus.space_presses[idx];
+            if press.cancelled {
+                continue;
             }
+            let surface = press.surface;
+            let seat = press.seat_stamp.seat;
+            let target = press.target;
+            if !self
+                .input_route_policy_for_seat(surface, seat, target)
+                .allows_ui()
+            {
+                // Keep the key credential until its matching release.
+                self.focus.space_presses[idx].cancelled = true;
+                if !affected.contains(&target) {
+                    affected.push(target);
+                }
+            }
+        }
+        for target in affected {
             self.refresh_pressed_pseudo(target);
         }
     }
@@ -410,25 +470,28 @@ impl UiTree {
     pub(crate) fn release_control_space(
         &mut self,
         root: NodeId,
+        seat: SeatId,
         stroke: &KeyStroke,
     ) -> Option<Option<NodeId>> {
-        let press = self.focus.space_press.as_ref()?;
-        if press.surface != root
-            || match (press.stroke.physical_key, stroke.physical_key) {
-                (Some(held), Some(received)) => held != received,
-                _ => press.stroke.key != stroke.key,
-            }
-        {
-            return None;
-        }
-        let press = self.focus.space_press.take()?;
+        let idx = self.focus.space_presses.iter().position(|press| {
+            press.surface == root
+                && press.seat_stamp.seat == seat
+                && match (press.stroke.physical_key, stroke.physical_key) {
+                    (Some(held), Some(received)) => held == received,
+                    _ => press.stroke.key == stroke.key,
+                }
+        })?;
+        let press = self.focus.space_presses.remove(idx);
         self.refresh_pressed_pseudo(press.target);
         Some(
             (!press.cancelled
-                && self.focused() == Some(press.target)
+                && self.is_seat_stamp_live(press.seat_stamp)
+                && self.focused_for_seat(seat) == Some(press.target)
                 && press.occupant.is_live_in(self)
-                && self.input_route_policy(root, press.target).allows_ui()
-                && self.can_interact_in(root, press.target, Interaction::Edit))
+                && self
+                    .input_route_policy_for_seat(root, seat, press.target)
+                    .allows_ui()
+                && self.can_interact_for_seat(root, seat, press.target, Interaction::Edit))
             .then_some(press.target),
         )
     }
@@ -1329,8 +1392,8 @@ impl UiTree {
                 }
             }
         });
-        if primary && changed {
-            self.clear_space_press_where(|_, _, _| true);
+        if changed {
+            self.clear_space_press_where(|_, _, press_seat, _| press_seat.seat == seat);
         }
         if primary && changed && pointer_scope != self.pointer_scope(root) {
             self.invalidate_pointer_geometry();

@@ -5,8 +5,10 @@
 mod controls;
 mod fuzzy;
 pub(crate) mod hover;
+pub(crate) mod logical_axis;
 mod mounted_parts;
 mod overlay;
+pub(crate) mod pending_intent;
 mod port;
 mod projector;
 mod registry;

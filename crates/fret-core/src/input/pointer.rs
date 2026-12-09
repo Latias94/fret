@@ -787,7 +787,7 @@ impl UiTree {
     }
 
     pub(crate) fn refresh_pressed_pseudo(&mut self, node: NodeId) {
-        let active = self.space_press_target() == Some(node)
+        let active = self.has_active_space_press_on(node)
             || self.input.captures.iter().any(|capture| {
                 capture.point.is_some()
                     && !self.touch_highlight_pending(*capture)
@@ -822,7 +822,7 @@ impl UiTree {
     }
 
     pub(crate) fn cancel_edit_captures_in(&mut self, root: NodeId) {
-        self.clear_space_press_where(|tree, _, target| {
+        self.clear_space_press_where(|tree, _, _, target| {
             tree.surface_ancestors(target)
                 .any(|ancestor| ancestor == root)
         });
@@ -1176,7 +1176,10 @@ impl UiTree {
             });
             self.clear_transfer_overs(|tree, target| !tree.is_available(target));
             self.cancel_captures(|tree, capture| !tree.capture_available(capture), ChangeReason::CaptureLost);
-            self.clear_space_press_where(|tree, surface, target| !tree.can_interact_in(surface, target, Interaction::Edit));
+            self.clear_space_press_where(|tree, surface, press_seat, target| {
+                !tree.is_seat_stamp_live(press_seat)
+                    || !tree.can_interact_for_seat(surface, press_seat.seat, target, Interaction::Edit)
+            });
             self.retire_unavailable_wheel_targets();
         };
         pub(super) fn capture_available(&self, capture: Capture) -> bool = {
@@ -1192,7 +1195,7 @@ impl UiTree {
     }
     pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
         let matches = |tree: &Self, id| id == root || subtree && tree.is_within(id, root);
-        self.clear_space_press_where(|tree, _, target| matches(tree, target));
+        self.clear_space_press_where(|tree, _, _, target| matches(tree, target));
         self.cancel_transfers_where(|tree, transfer| {
             subtree && matches(tree, transfer.root)
                 || transfer.session.handoff().source.is_live_in(tree)

@@ -42,7 +42,7 @@ use crate::{
 use context_menu::{ContextHold, ContextInvocation};
 pub(super) use dismissal::MenuSwitch;
 use dismissal::{MenuAfter, MenuClose, MenuCloseResult, MenuSelection, MenuTab};
-pub(super) use hover::MenuPointerFocus;
+pub(super) use hover::MenuPointerFocusTable;
 use hover::{MenuCorridorHover, MenuHover, MenuLeave, menu_scope_eligible};
 use input::{MenuSearch, release_allows_target};
 use menu::{MenuInitialFocus, MenuIntent, MenuLayer, MenuOpening, PendingMenuOpen};

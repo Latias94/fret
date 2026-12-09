@@ -251,7 +251,7 @@ impl UiTree {
 
     pub(crate) fn clear_dismiss_key(&mut self, root: NodeId) {
         self.input.dismiss_keys.retain(|key| key.0 != root);
-        self.clear_space_press_where(|_, surface, _| surface == root);
+        self.clear_space_press_where(|_, surface, _, _| surface == root);
     }
 
     fn owns_dismiss_key(&mut self, root: NodeId, event: &InputEvent) -> bool {
@@ -385,7 +385,7 @@ impl UiTree {
             }
             let mut released = false;
             if let KeyUp { stroke } = &event {
-                released = self.release_control_space(root, stroke).is_some();
+                released = self.release_control_space(root, seat, stroke).is_some();
                 released |= self.owns_dismiss_key(root, &event);
                 if let Some(index) = self.input.ime.held_key(root, seat, stroke) {
                     self.input.ime.held.swap_remove(index);
@@ -399,9 +399,17 @@ impl UiTree {
             self.set_input_modifiers(stroke.modifiers);
         }
         let released_space = match &event {
-            KeyUp { stroke } => self.release_control_space(root, stroke),
+            KeyUp { stroke } => self.release_control_space(root, seat, stroke),
             KeyDown { stroke, .. } if stroke.key == Escape && !stroke.modifiers.shortcut() => {
-                self.clear_space_press_where(|_, surface, _| surface == root);
+                self.clear_space_press_where(|_, surface, press_seat, _| {
+                    surface == root && press_seat.seat == seat
+                });
+                None
+            }
+            Cancel { .. } => {
+                self.clear_space_press_where(|_, surface, press_seat, _| {
+                    surface == root && press_seat.seat == seat
+                });
                 None
             }
             _ => None,

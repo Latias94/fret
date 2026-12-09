@@ -360,8 +360,11 @@ enum HoldInput {
     Confirm,
 }
 
+#[derive(Debug, Default)]
+pub(in crate::runtime) struct SpacePressTable(Option<SpacePress>);
+
 #[derive(Debug)]
-pub(super) struct SpacePress {
+struct SpacePress {
     control: ControlId,
     surface: NodeId,
     target: NodeId,
@@ -1341,6 +1344,7 @@ impl BaseRuntime {
         }
         if self
             .button_space
+            .0
             .as_ref()
             .is_some_and(|press| press.control == id && !press.held(tree, control))
         {
@@ -1402,7 +1406,7 @@ impl BaseRuntime {
     }
 
     pub(in crate::runtime) fn sync_choice_credentials(&mut self, tree: &mut UiTree) {
-        if let Some(press) = &self.button_space
+        if let Some(press) = &self.button_space.0
             && !self
                 .controls
                 .get(press.control)
@@ -1431,7 +1435,7 @@ impl BaseRuntime {
     }
 
     pub(super) fn retire_button_space(&mut self, tree: &mut UiTree, id: ControlId) {
-        if let Some(press) = self.button_space.take_if(|press| press.control == id) {
+        if let Some(press) = self.button_space.0.take_if(|press| press.control == id) {
             tree.cancel_control_space_press(press.target);
         }
     }
@@ -1444,7 +1448,7 @@ impl BaseRuntime {
         stroke: &KeyStroke,
     ) {
         if tree.cancel_control_space_on_key_up(surface, stroke)
-            && let Some(press) = &self.button_space
+            && let Some(press) = &self.button_space.0
             && press.surface == surface
         {
             self.retire_button_space(tree, press.control);
@@ -1508,7 +1512,7 @@ impl BaseRuntime {
         let escape = matches!(event, InputEvent::Cancel { .. })
             || matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
         let mut consumed_cancel = false;
-        if let Some(press) = &self.button_space
+        if let Some(press) = &self.button_space.0
             && press.surface == surface
         {
             let control = &self.controls[press.control];
@@ -1649,7 +1653,7 @@ impl BaseRuntime {
                 && !choices.loading
                 && tree.begin_control_space_press(surface, target, stroke)
             {
-                self.button_space = Some(SpacePress {
+                self.button_space.0 = Some(SpacePress {
                     control: id,
                     surface,
                     target,
@@ -1661,7 +1665,7 @@ impl BaseRuntime {
             }
             return true;
         }
-        let press = self.button_space.take_if(|press| press.control == id);
+        let press = self.button_space.0.take_if(|press| press.control == id);
         if press.is_some_and(|press| press.live(tree, control)) {
             let seat = SeatId::PRIMARY;
             let source = ChangeSource::Keyboard;
