@@ -2,18 +2,21 @@
 """Assemble the static GitHub Pages output directory (and optional WASM bundles).
 
 Usage:
-  python3 site/build_site.py --out /tmp/fret-site
-  python3 site/build_site.py --out /tmp/fret-site --with-wasm
+  python3 site/build_site.py --out dist
+  python3 site/build_site.py --out dist --with-wasm
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +67,15 @@ DEMOS = (
     ("Hot-reload playground", "demos/playground/"),
     ("App and Studio component gallery", "demos/gallery/"),
     ("3D embedded sandbox", "demos/sandbox/"),
+    ("Phantom HUD", "demos/phantom-hud/"),
+    ("Three Kingdoms party menu", "demos/three-kingdoms/"),
+    ("Studio workbench", "demos/studio/"),
+)
+PLAYER_BUNDLES = (
+    ("playground", "fret_web_player"),
+    ("phantom-hud", "phantom_hud_web"),
+    ("three-kingdoms", "three_kingdoms_web"),
+    ("studio", "studio_web"),
 )
 
 IGNORE_SITE_FILES = shutil.ignore_patterns(
@@ -98,6 +110,38 @@ def copy_assets(out_dir: Path) -> None:
         copy_file(fonts / name, out_dir / "assets/fonts" / name)
     for name in SANDBOX_ASSETS:
         copy_file(ROOT / "examples" / name, out_dir / "demos/sandbox" / name)
+    for demo, name in (("phantom-hud", "phantom_hud.fret"), ("three-kingdoms", "three_kingdoms_menu.fret")):
+        copy_file(ROOT / "examples" / name, out_dir / "demos" / demo / name)
+
+
+def build_kingdoms_sprites(out_dir: Path) -> None:
+    cwebp = shutil.which("cwebp")
+    if cwebp is None:
+        raise ValueError("Install cwebp to build the Three Kingdoms sprite assets")
+
+    # Keep runtime texture IDs and PNG inputs tied to the desktop art loader.
+    art = (ROOT / "crates/fret-host/examples/three_kingdoms_menu/art.rs").read_text(encoding="utf-8")
+    ids = dict(re.findall(r"pub const (TEX_\w+): TextureId = TextureId\((\d+)\);", art))
+    entries = re.findall(r'(TEX_\w+),\s+include_bytes!\("[^\"]*/three_kingdoms_assets/([^\"]+\.png)"\)', art)
+    source = ROOT / "examples/three_kingdoms_assets"
+    if not entries or {name for _, name in entries} != {path.name for path in source.glob("*.png")}:
+        raise ValueError("Three Kingdoms sprite manifest differs from the native art loader")
+    sprites = out_dir / "demos/three-kingdoms/sprites"
+    sprites.mkdir()
+    manifest = {ids[key]: Path(name).with_suffix(".webp").name for key, name in entries}
+    if len(manifest) != len(entries):
+        raise ValueError("Duplicate texture ID in the Three Kingdoms sprite manifest")
+
+    def encode(entry: tuple[str, str]) -> None:
+        key, name = entry
+        subprocess.run([
+            cwebp, "-quiet", "-q", "84", "-alpha_q", "100", str(source / name),
+            "-o", str(sprites / manifest[ids[key]]),
+        ], check=True)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        list(workers.map(encode, entries))
+    (sprites / "index.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
 def build_docs(out_dir: Path) -> None:
@@ -132,22 +176,22 @@ def build_wasm(out_dir: Path, target_dir: Path) -> None:
     if wasm_bindgen is None:
         raise ValueError("Install the wasm-bindgen-cli version pinned in Cargo.lock to build WASM demos")
     wasm_opt = shutil.which("wasm-opt")
+    if wasm_opt is None:
+        raise ValueError("Install wasm-opt to optimize the Pages WASM bundles")
 
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["CARGO_INCREMENTAL"] = "0"
     release = target_dir / WASM_TARGET / "release"
     cargo = ["cargo", "build", "--locked", "--release", "--target", WASM_TARGET]
-    bundles = (
-        ("sandbox", "embedded_3d_sandbox", release / "examples", (
-            "-p", "fret-wgpu", "--example", "embedded_3d_sandbox"
-        )),
-        ("playground", "fret_web_player", release, (
-            "--manifest-path", "site/wasm-demos/Cargo.toml", "--lib"
-        )),
-    )
-    for demo, name, artifacts, args in bundles:
+    for args in (
+        ("-p", "fret-wgpu", "--example", "embedded_3d_sandbox"),
+        ("--manifest-path", "site/wasm-demos/Cargo.toml", "--lib", "--bins"),
+    ):
         subprocess.run([*cargo, *args], cwd=ROOT, env=env, check=True)
+    bundles = [("sandbox", "embedded_3d_sandbox", release / "examples")]
+    bundles.extend((demo, name, release) for demo, name in PLAYER_BUNDLES)
+    for demo, name, artifacts in bundles:
         pkg = out_dir / "demos" / demo / "pkg"
         pkg.mkdir(parents=True)
         subprocess.run([
@@ -157,18 +201,17 @@ def build_wasm(out_dir: Path, target_dir: Path) -> None:
         bg_wasm = pkg / f"{name}_bg.wasm"
         if not (pkg / f"{name}.js").is_file() or not bg_wasm.is_file():
             raise ValueError(f"wasm-bindgen did not produce both files for {name}")
-        if wasm_opt:
-            subprocess.run([
-                wasm_opt,
-                "-Oz",
-                "--enable-bulk-memory",
-                "--enable-nontrapping-float-to-int",
-                "--enable-sign-ext",
-                "--enable-mutable-globals",
-                str(bg_wasm),
-                "-o",
-                str(bg_wasm),
-            ], check=True)
+        subprocess.run([
+            wasm_opt,
+            "-Oz",
+            "--enable-bulk-memory",
+            "--enable-nontrapping-float-to-int",
+            "--enable-sign-ext",
+            "--enable-mutable-globals",
+            str(bg_wasm),
+            "-o",
+            str(bg_wasm),
+        ], check=True)
 
 
 def assemble(out_dir: Path, with_wasm: bool, target_dir: Path) -> None:
@@ -188,6 +231,7 @@ def assemble(out_dir: Path, with_wasm: bool, target_dir: Path) -> None:
         copy_assets(dist)
         build_docs(dist)
         if with_wasm:
+            build_kingdoms_sprites(dist)
             build_wasm(dist, target_dir)
 
         state = "true" if with_wasm else "false"

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Three Kingdoms · Fret</title>
+  <meta name="description" content="Explore the interactive Three Kingdoms party menu with original sprite art in WebGPU or Canvas2D.">
+  <link rel="icon" href="../../assets/fret-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="stylesheet" href="../../assets/flagship.css">
+  <noscript><style>#fallback[hidden] { display: block !important; }</style></noscript>
+  <script type="module" src="./kingdoms.js"></script>
+</head>
+<body class="site-page">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="../../"><img src="../../assets/fret-icon.svg" alt=""><span>Fret</span></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Demos</a>
+        <a href="./" aria-current="page">Three Kingdoms</a>
+        <a class="hide-sm" href="./three_kingdoms_menu.fret">Menu source</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap flagship flagship-kingdoms" id="main" tabindex="-1">
+    <header class="flagship-head">
+      <h1>Three Kingdoms</h1>
+      <p>Assemble a party, change equipment, try a skill, or use supplies. Both renderers play the same retained menu with the original character art.</p>
+    </header>
+    <section class="flagship-frame" aria-label="Three Kingdoms party menu showcase">
+      <div class="flagship-status" role="status">
+        <span id="capability" class="badge badge-amber">Auto · WebGPU / Canvas2D</span>
+        <span id="status">The live party menu requires JavaScript and WASM.</span>
+      </div>
+      <figure class="flagship-capture" id="fallback" hidden>
+        <img src="../../media/three_kingdoms_showcase.gif" width="720" height="405" loading="lazy" alt="Zhao Yun in the crimson Three Kingdoms party menu with Chinese labels and character art">
+        <figcaption>Three Kingdoms · Native GPU capture</figcaption>
+      </figure>
+      <div class="flagship-canvas" id="surface" tabindex="0" aria-label="Interactive Three Kingdoms party menu" aria-describedby="keys" hidden></div>
+      <div class="flagship-toolbar" id="controls" hidden>
+        <div class="control-group" role="group" aria-label="Party and menus">
+          <label for="hero">Party</label>
+          <select id="hero">
+            <option value="0">Zhao Yun</option>
+            <option value="1">Lu Bu</option>
+            <option value="2">Zhuge Liang</option>
+            <option value="3">Diaochan</option>
+          </select>
+          <button class="btn btn-sm" type="button" data-menu="0">Equipment</button>
+          <button class="btn btn-sm" type="button" data-menu="1">Skills</button>
+          <button class="btn btn-sm" type="button" data-menu="2">Items</button>
+          <button class="btn btn-sm" type="button" data-menu="3">Status</button>
+        </div>
+        <div class="control-group" role="group" aria-label="Demo controls">
+          <button class="btn btn-sm" type="button" data-key="r">Replay opening</button>
+          <button class="btn btn-sm" type="button" data-key="Escape">Back</button>
+          <button class="btn btn-sm" type="button" id="backend-toggle">Switch renderer</button>
+        </div>
+      </div>
+      <p class="flagship-hint" id="keys" hidden>Click the menu or use <kbd>↑</kbd> <kbd>↓</kbd> and <kbd>Enter</kbd>. Use <kbd>Q</kbd> / <kbd>E</kbd> to switch heroes and <kbd>Esc</kbd> to go back.</p>
+    </section>
+  </main>
+</body>
+</html>

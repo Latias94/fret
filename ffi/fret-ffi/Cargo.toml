@@ -1,0 +1,29 @@
+[package]
+name = "fret-ffi"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Host-owned C ABI for Fret's retained UI and backend-neutral render packets"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+fret-a11y = { path = "../../crates/fret-a11y" }
+fret-base = { path = "../../crates/fret-base" }
+fret-core = { path = "../../crates/fret-core" }
+fret-data = { path = "../../crates/fret-data", default-features = false }
+fret-render = { path = "../../crates/fret-render", features = ["raster"] }
+simdutf8 = "0.1"
+swash = { version = "0.2", default-features = false, features = ["std", "render"] }
+
+[build-dependencies]
+naga = { version = "30.0.2", features = ["wgsl-in", "hlsl-out", "spv-out", "msl-out"] }
+
+[dev-dependencies]
+allocation-counter = "0.8"
+fret-data = { path = "../../crates/fret-data", features = ["source"] }
