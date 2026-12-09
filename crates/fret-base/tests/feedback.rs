@@ -1849,3 +1849,63 @@ fn overlay_exit_preserves_local_open_after_the_controller_detaches() {
     assert!(ui.tree.kind(content).is_some());
     assert!(ui.tree.pseudo_state(content).contains(PseudoState::OPEN));
 }
+
+#[test]
+fn toast_swipe_cancels_when_card_exits_or_deck_collapses_mid_swipe() {
+    let mut ui = Harness::new(&SKINS[0]);
+    let viewport = ui.control(SKINS[0].toasts);
+    let first = ui.push(viewport, Toast::new("First", Some(Duration::from_secs(5))));
+    let second = ui.push(viewport, Toast::new("Second", Some(Duration::from_secs(5))));
+
+    // Expand the deck so the second card is interactive, then begin swiping it.
+    let trigger = ui.part(viewport, "trigger");
+    ui.activate(trigger);
+    assert!(ui.toast(viewport, second).interactive);
+    let second_slot = ui.toast(viewport, second).node.unwrap();
+    let start = ui.point(second_slot);
+    let mid = [start[0] + 24.0, start[1]];
+    let end = [start[0] + 80.0, start[1]];
+    assert!(ui.press(start));
+    ui.move_pointer(mid);
+    assert_eq!(
+        ui.tree.state_attr(second_slot, "data-swiping"),
+        Some("true")
+    );
+
+    // Collapse the deck mid-swipe via the toggle trigger: the second card becomes a
+    // non-interactive peek card and the in-flight swipe must cancel instead of dismissing
+    // an inert peek card on release.
+    ui.activate(trigger);
+    assert!(!ui.toast(viewport, second).interactive);
+    assert_eq!(ui.tree.state_attr(second_slot, "data-swiping"), None);
+    let _ = ui.release(end);
+    assert!(
+        ui.runtime
+            .toast_presentations(viewport)
+            .any(|item| item.id == second),
+        "collapsing mid-swipe must not allow the release to dismiss a now-inert peek card"
+    );
+
+    // Begin swiping the front card with an exit transition, then dismiss it programmatically
+    // mid-swipe: the stale swipe must clear immediately so the remaining card is not kept paused.
+    let first_slot = ui.toast(viewport, first).node.unwrap();
+    ui.tree.set_exit_transition(first_slot, true);
+    let start = ui.point(first_slot);
+    let mid = [start[0] + 24.0, start[1]];
+    assert!(ui.press(start));
+    ui.move_pointer(mid);
+    assert_eq!(ui.tree.state_attr(first_slot, "data-swiping"), Some("true"));
+    assert!(ui.runtime.dismiss_toast(&mut ui.tree, viewport, first));
+    assert!(
+        ui.tree
+            .pseudo_state(first_slot)
+            .contains(PseudoState::EXITING)
+    );
+    let _ = ui.release([start[0] + 80.0, start[1]]);
+    assert!(
+        ui.runtime
+            .toast_presentations(viewport)
+            .any(|item| item.id == second),
+        "dismissing the swiped card mid-swipe must not carry the swipe over to the next toast"
+    );
+}

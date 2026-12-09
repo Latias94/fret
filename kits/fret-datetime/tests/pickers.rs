@@ -266,8 +266,9 @@ fn time_picker_edits_24_hour_digits_in_one_transaction_and_cancels() {
     assert_eq!(next.edits().next().unwrap().tx, tx);
     assert_eq!(picker.displayed(), time(14, 7, 0));
     assert_eq!(picker.value(), time(9, 7, 0));
+    // Clock digits stay left-to-right (`HH:MM`) in RTL, so ArrowRight moves from Hour to Minute.
     picker.handle_key(
-        &KeyCode::Arrow(NavDirection::Left),
+        &KeyCode::Arrow(NavDirection::Right),
         Modifiers::default(),
         true,
     );
@@ -633,4 +634,55 @@ fn typing_zero_zero_on_month_or_day_stays_on_segment_and_resets_digits() {
     assert!(field.input_digit(2).handled);
     assert!(field.input_digit(8).handled);
     assert_eq!(field.segment_value(DateSegment::Day).value, Some(28));
+}
+
+#[test]
+fn time_picker_rtl_arrows_follow_visual_ltr_digits_with_leading_meridiem() {
+    let mods = Modifiers::default();
+    let left = KeyCode::Arrow(NavDirection::Left);
+    let right = KeyCode::Arrow(NavDirection::Right);
+
+    // 12-hour RTL renders visually as `AM 09:30`: [Meridiem, Hour, Minute].
+    let mut clock12 = TimePickerState::new(
+        time(9, 30, 0),
+        TimePickerOptions {
+            format: TimeFormatSpec {
+                hour_cycle: HourCycle::Hour12,
+                show_seconds: false,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(clock12.active_segment(), TimeSegment::Hour);
+    clock12.handle_key(&left, mods, true);
+    assert_eq!(clock12.active_segment(), TimeSegment::Meridiem);
+    clock12.handle_key(&left, mods, true);
+    assert_eq!(clock12.active_segment(), TimeSegment::Meridiem);
+    clock12.handle_key(&right, mods, true);
+    assert_eq!(clock12.active_segment(), TimeSegment::Hour);
+    clock12.handle_key(&right, mods, true);
+    assert_eq!(clock12.active_segment(), TimeSegment::Minute);
+    clock12.handle_key(&right, mods, true);
+    assert_eq!(clock12.active_segment(), TimeSegment::Minute);
+
+    // 24-hour RTL renders visually as `09:30:15`: [Hour, Minute, Second].
+    let mut clock24 = TimePickerState::new(
+        time(9, 30, 15),
+        TimePickerOptions {
+            format: TimeFormatSpec {
+                hour_cycle: HourCycle::Hour24,
+                show_seconds: true,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(clock24.active_segment(), TimeSegment::Hour);
+    clock24.handle_key(&right, mods, true);
+    assert_eq!(clock24.active_segment(), TimeSegment::Minute);
+    clock24.handle_key(&right, mods, true);
+    assert_eq!(clock24.active_segment(), TimeSegment::Second);
+    clock24.handle_key(&left, mods, true);
+    assert_eq!(clock24.active_segment(), TimeSegment::Minute);
 }

@@ -68,6 +68,7 @@ export template Settings {
 - Declare nominal `context`, `keyframes` and `theme` symbols and reference them by bare name, including qualified imports. Use `export(package)` for helpers shared within one package and `import { A, b as c } from "module.fret"` for selected symbols. Use `///` for API docs and `@deprecated(note: "Use Caption")` on declarations being retired.
 - Use `Size` for a length or `auto` and `List<TrackSize>` for grid tracks. Key collection rows by `RowKey` and carry an opaque generic value in a typed envelope. Indexing yields nullable results. Use a pure `fn` or a `PureBlock` with one tail expression for derived values. Choose absent, positional or named-field payloads and use a handler `match` for typed variants.
 - Use `rich_spans` and `span` for structured text, or `t(..., inline: { ... })` for localized inline placements. Put `@animation(restart: seq, ...)` and `@focus { request: seq }` on retained nodes for discrete settled impulses. Use a bounded `Duration` expression in `delay`, including row-index offsets.
+- Note Fret semantics that differ from CSS/HTML: `aria-hidden: true` maps to `HIDDEN` and suppresses painting (never put static `aria-hidden: true` on visible decorative chrome; enforced by `W142` and `FRT-RT-013`), `text` nodes do not inherit `color` from parents (`W139`), `selectable` and editor options belong on nodes rather than inside `style (...)` (`W145`/`W146`), and scalable `rem` text should use `"<ratio>x"` multipliers for `line-height` (`W143`).
 
 ## Validate and edit
 
