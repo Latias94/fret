@@ -42,12 +42,12 @@ use context_menu::{ContextHold, visible_menu_bounds};
 pub(super) use dismissal::MenuSwitch;
 use dismissal::{MenuAfter, MenuClose, MenuCloseResult, MenuSelection, MenuTab};
 pub(super) use hover::MenuPointerFocus;
-use hover::{MenuHover, MenuLeave, menu_scope_eligible};
+use hover::{MenuCorridorHover, MenuHover, MenuLeave, menu_scope_eligible};
 use input::{MenuSearch, release_allows_target};
 use menu::{MenuInitialFocus, MenuIntent, MenuLayer, MenuOpening, PendingMenuOpen};
 pub(super) use menu_bar::MenuBarPress;
 use menu_bar::{MenuSwitchScope, MenuTarget};
-use radial_menu::RadialAim;
+use radial_menu::{RadialAim, RadialPointer, RadialTriggerPress};
 pub(super) use radio::{RadioEdit, RadioEditState, RadioGroup, RadioGroupEdit, RadioGroupId};
 
 const OPEN: ControlPortSpec = ControlPortSpec {
@@ -248,6 +248,7 @@ pub(crate) struct Menus {
     active_child: Option<ControlId>,
     hover: Option<MenuHover>,
     hover_leave: Option<MenuLeave>,
+    corridor_hovers: Vec<MenuCorridorHover>,
     context_hold: Option<ContextHold>,
     parent: Option<ControlId>,
     children: SmallVec<[ControlId; 4]>,
@@ -268,7 +269,8 @@ pub(crate) struct Menus {
     confirm_radius: Option<f32>,
     start_angle: f32,
     aims: SmallVec<[RadialAim; 1]>,
-    pointer: Option<(PointerContact, NodeId)>,
+    pointer: Option<RadialPointer>,
+    trigger_presses: Vec<RadialTriggerPress>,
     typeahead: SmallVec<[(NodeId, SeatId, MenuSearch); 1]>,
 }
 
@@ -290,6 +292,7 @@ impl Menus {
             active_child: None,
             hover: None,
             hover_leave: None,
+            corridor_hovers: Vec::new(),
             context_hold: None,
             parent: None,
             children: SmallVec::new(),
@@ -311,6 +314,7 @@ impl Menus {
             start_angle: 0.0,
             aims: SmallVec::new(),
             pointer: None,
+            trigger_presses: Vec::new(),
             typeahead: SmallVec::new(),
         }
     }

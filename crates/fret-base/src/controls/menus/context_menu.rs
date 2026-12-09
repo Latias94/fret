@@ -297,6 +297,7 @@ impl BaseRuntime {
         }
         let _ = tree.retire_layer(content);
         menu.open.retire();
+        menu.typeahead.clear();
         if opening.context.is_none() {
             opening.context = tree
                 .capture_command_context(opening.surface, opening.seat, Some(opening.target))

@@ -332,7 +332,8 @@ impl BaseRuntime {
         if !valid
             || tree.semantics_id(trigger) != trigger_identity
             || hover.is_some_and(|hover| !self.valid_menu_hover(tree, hover))
-            || (hover.is_none() && !tree.set_focus_for_seat(surface, seat, trigger))
+            || (hover.is_none_or(|hover| hover.parent.is_none())
+                && !tree.set_focus_for_seat(surface, seat, trigger))
         {
             return;
         }

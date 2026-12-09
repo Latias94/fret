@@ -506,6 +506,7 @@ impl Deck {
 
     fn needs_geometry_sync(&self, tree: &UiTree, root: NodeId) -> bool {
         self.hover.is_some_and(|hover| !hover.contains(tree))
+            || self.swipe.is_some_and(|swipe| !swipe.has_capture(tree))
             || self.paused && !self.should_pause(tree, root)
             || self.retained.iter().any(|slot| {
                 !slot.owner.is_live_in(tree)
@@ -1285,6 +1286,7 @@ impl BaseRuntime {
         deck.paused = deck.should_pause(tree, root);
         deck.sync_timers(now);
         if deck.hover.is_some()
+            || deck.swipe.is_some()
             || deck.paused && !deck.suspended && deck.countdowns().next().is_some()
         {
             self.paused_toasts.insert(id);
@@ -1471,8 +1473,23 @@ impl BaseRuntime {
     }
 
     pub(super) fn route_feedback(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        super::carousel::Carousel::cancel_swipes_for_seat(self, input);
         let mut consumed = false;
         let now = self.timed.now(input.tree);
+        let activation = match input.event {
+            InputEvent::PointerUp {
+                button: PointerButton::Primary,
+                ..
+            } if !input.cleanup_only => input.tree.input_activation().and_then(|target| {
+                let owner = self.part_owner(target)?;
+                if !matches!(owner.part, TOAST_DISMISS | TOAST_ACTION) {
+                    return None;
+                }
+                let card = self.toast_deck(owner.control)?.card(input.tree, target)?;
+                Some((owner.control, target, card.id))
+            }),
+            _ => None,
+        };
         let ids: SmallVec<[_; 4]> = self
             .controls
             .iter()
@@ -1551,6 +1568,16 @@ impl BaseRuntime {
             {
                 self.project(input.tree, id);
             }
+        }
+        // Core has already accepted the release. A due timer can recycle its slot before
+        // Base handles the activation, including the generic action path after this router.
+        if let Some((id, target, toast)) = activation
+            && self
+                .toast_deck(id)
+                .and_then(|deck| deck.card(input.tree, target))
+                .is_none_or(|card| card.id != toast)
+        {
+            return true;
         }
         if !consumed
             && !input.cleanup_only

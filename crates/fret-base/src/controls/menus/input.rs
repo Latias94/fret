@@ -512,7 +512,7 @@ impl BaseRuntime {
                 ) {
                     return None;
                 }
-                input.tree.semantic_node(node)?.label
+                menu_item_label(input.tree, node)
             }) {
                 let _ = input
                     .tree
@@ -521,6 +521,21 @@ impl BaseRuntime {
             return true;
         }
         false
+    }
+}
+
+fn menu_item_label(tree: &UiTree, node: NodeId) -> Option<SmolStr> {
+    let semantics = tree.semantic_node(node)?;
+    let labels: SmallVec<[_; 2]> = semantics
+        .labelled_by_targets()
+        .filter(|&target| target != node)
+        .filter_map(|target| tree.semantic_node(target)?.label)
+        .filter(|label| !label.trim().is_empty())
+        .collect();
+    match labels.as_slice() {
+        [] => semantics.label,
+        [label] => Some(label.clone()),
+        _ => Some(labels.join(" ").into()),
     }
 }
 

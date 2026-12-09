@@ -326,6 +326,7 @@ impl BaseRuntime {
             menu.typeahead.clear();
             menu.hover = None;
             menu.hover_leave = None;
+            menu.corridor_hovers.clear();
             menu.context_hold = None;
             self.timed.remove(&id);
         }
@@ -350,6 +351,7 @@ impl BaseRuntime {
                 menu.typeahead.clear();
                 menu.hover = None;
                 menu.hover_leave = None;
+                menu.corridor_hovers.clear();
                 if menu.context_hold.is_none() || was_open {
                     menu.context_hold = None;
                     self.timed.remove(&id);
@@ -655,9 +657,9 @@ impl BaseRuntime {
         if let Some(layer) = menu.layer.take() {
             tree.unregister_layer(layer);
         }
-        if let Some((contact @ (device, pointer), _)) = menu.pointer.take() {
-            self.radials.remove(&contact);
-            let _ = tree.release_pointer_capture_for_device(device, pointer, root);
+        if let Some(session) = menu.pointer.take() {
+            self.radials.remove(&session.contact);
+            session.release(tree, root);
         }
         self.menu_bar_presses
             .retain(|&(_, (device, pointer)), press| {
@@ -712,12 +714,9 @@ impl BaseRuntime {
                 .is_some_and(|parent| !self.valid_menu_parent(tree, surface, parent))
                 || pending.hover.is_some_and(|hover| {
                     !self.valid_menu_hover(tree, hover)
-                        || self.submenu_hover_target(
-                            tree,
-                            hover.surface,
-                            hover.parent.id,
-                            hover.target,
-                        ) != Some(id)
+                        || hover.parent.is_some_and(|parent| {
+                            self.submenu_hover_target(tree, hover.surface, parent.id, hover.target) != Some(id)
+                        })
                 })
             {
                 if self.controls[id].accepted == UiValue::Bool(true) {

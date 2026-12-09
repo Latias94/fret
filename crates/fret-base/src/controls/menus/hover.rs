@@ -1,4 +1,4 @@
-use fret_core::{WakeReason, input::InputDeviceId};
+use fret_core::{OccupantId, WakeReason, input::InputDeviceId};
 
 use super::*;
 
@@ -55,19 +55,21 @@ impl BaseRuntime {
                     return false;
                 };
                 if hover.surface != surface {
-                    return false;
+                    return contact == Some(hover.contact)
+                        && matches!(event, InputEvent::PointerMove { .. });
                 }
                 match *event {
                     InputEvent::WindowFocus(false) => true,
                     InputEvent::PointerLeave { .. }
                     | InputEvent::PointerCancel { .. }
                     | InputEvent::PointerDown { .. } => contact == Some(hover.contact),
-                    InputEvent::PointerMove { id, .. } if contact == Some(hover.contact) => {
+                    InputEvent::PointerMove { .. } if contact == Some(hover.contact) => {
                         !self.valid_menu_hover(tree, hover)
-                            || tree
-                                .pointer_hit_in_for_device(surface, device, id)
-                                .and_then(|hit| self.current_menu_item(tree, hit))
-                                != Some((hover.parent.id, hover.target))
+                            || hover.parent.is_none()
+                                && tree
+                                    .pointer_hit_in_for_device(surface, device, hover.contact.1)
+                                    .and_then(|hit| self.target(tree, hit))
+                                    != Some((id, hover.target))
                     }
                     _ => false,
                 }
@@ -118,7 +120,14 @@ impl BaseRuntime {
         ) {
             return;
         }
-        let mut hovered = motion.and_then(|(id, point)| {
+        self.track_menu_corridor_hover(
+            tree,
+            surface,
+            contact,
+            motion.map(|(_, point)| point),
+            filter,
+        );
+        let hovered = motion.and_then(|(id, point)| {
             self.hovered_menu_switch(
                 tree,
                 surface,
@@ -128,6 +137,18 @@ impl BaseRuntime {
                 filter,
             )
         });
+        self.apply_hovered_menu_switch(tree, store, surface, contact, hovered, motion.is_some());
+    }
+
+    fn apply_hovered_menu_switch(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        contact: Option<PointerContact>,
+        mut hovered: Option<(ControlId, MenuTarget)>,
+        moving: bool,
+    ) {
         for id in self.active_edits.iter().copied() {
             let control = &mut self.controls[id];
             if control.waiting_for_receipt()
@@ -162,7 +183,7 @@ impl BaseRuntime {
                     .and_then(|target| target.hover)
                     .is_some_and(|hover| {
                         let (device, pointer) = hover.contact;
-                        motion.is_some()
+                        moving
                             && contact == Some(hover.contact)
                             && tree.pointer_hovers_for_device(device, pointer, hover.target)
                             && tree.pointer_capture_for_device(device, pointer).is_none()
@@ -176,6 +197,62 @@ impl BaseRuntime {
         }
         if let Some((previous, switch)) = hovered {
             self.close_for_menu_switch(tree, store, previous, switch, contact);
+        }
+    }
+
+    fn track_menu_corridor_hover(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+        contact: Option<PointerContact>,
+        point: Option<[f32; 2]>,
+        filter: Option<&HitFilter<'_>>,
+    ) {
+        for layer in tree.surface_layers(surface).filter(|layer| {
+            layer.kind == LayerKind::Menu && layer.parent_layer.is_none() && layer.safe_corridor
+        }) {
+            let Some(owner) = self.part_owner(layer.root) else {
+                continue;
+            };
+            let id = owner.control;
+            let sample = (|| {
+                let (contact @ (device, pointer), point) = contact.zip(point)?;
+                if tree.pointer_capture_for_device(device, pointer).is_some()
+                    || tree.pointer_hit_in_for_device(surface, device, pointer)
+                        != Some(layer.anchor?)
+                {
+                    return None;
+                }
+                let bar = self.enclosing_menu(tree, self.controls[id].root)?;
+                let bar = self.controls.get(bar)?;
+                if bar.spec.kind != ControlKind::MenuBar {
+                    return None;
+                }
+                // Core still reports the anchor while the corridor is active. Retain the
+                // sibling hit admitted by this sample, including its transient hit filter.
+                let hit = tree.hit_test_with(bar.root, point, filter)?;
+                let (next, trigger) = self.target(tree, hit)?;
+                if next == id || self.controls[next].part(TRIGGER) != Some(trigger) {
+                    return None;
+                }
+                Some(MenuCorridorHover {
+                    contact,
+                    surface,
+                    point,
+                    bar: bar.root,
+                    hit: tree.occupant_id(hit)?,
+                    trigger: tree.occupant_id(trigger)?,
+                    filtered: filter.is_some(),
+                    settled: false,
+                })
+            })();
+            if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
+                menu.corridor_hovers.retain(|sample| {
+                    sample.surface != surface
+                        || contact.is_some_and(|contact| contact != sample.contact)
+                });
+                menu.corridor_hovers.extend(sample);
+            }
         }
     }
 
@@ -252,6 +329,12 @@ impl BaseRuntime {
         ]
         .into_iter()
         .flatten()
+        .chain(
+            menu.corridor_hovers
+                .iter()
+                .any(|hover| hover.settled)
+                .then(|| self.timed.now(tree)),
+        )
         .min()
         {
             if !self.timed.schedule_deadline(
@@ -264,6 +347,7 @@ impl BaseRuntime {
                 menu.hover = None;
                 menu.hover_leave = None;
                 menu.context_hold = None;
+                menu.corridor_hovers.clear();
             }
         } else {
             self.timed.remove(&id);
@@ -356,7 +440,7 @@ impl BaseRuntime {
             contact,
             target,
             identity: tree.semantics_id(target),
-            parent: parent_layer,
+            parent: Some(parent_layer),
             deadline: self.timed.now(tree).saturating_add(SUBMENU_DELAY),
         });
         self.sync_menu_deadline(tree, parent);
@@ -462,15 +546,27 @@ impl BaseRuntime {
 
     pub(super) fn valid_menu_hover(&self, tree: &UiTree, hover: MenuHover) -> bool {
         let (device, pointer) = hover.contact;
-        self.valid_menu_parent(tree, hover.surface, hover.parent)
-            && tree.semantics_id(hover.target) == hover.identity
+        tree.semantics_id(hover.target) == hover.identity
             && tree.window_has_focus(hover.surface)
             && tree.pointer_hover_eligible_for_device(device, pointer)
             && tree.pointer_capture_for_device(device, pointer).is_none()
-            && tree
-                .pointer_hit_in_for_device(hover.surface, device, pointer)
-                .and_then(|hit| self.current_menu_item(tree, hit))
-                == Some((hover.parent.id, hover.target))
+            && hover.parent.map_or_else(
+                || {
+                    tree.can_interact_for_seat(
+                        hover.surface,
+                        tree.pointer_device_seat(device),
+                        hover.target,
+                        Interaction::Activate,
+                    )
+                },
+                |parent| {
+                    self.valid_menu_parent(tree, hover.surface, parent)
+                        && tree
+                            .pointer_hit_in_for_device(hover.surface, device, pointer)
+                            .and_then(|hit| self.current_menu_item(tree, hit))
+                            == Some((parent.id, hover.target))
+                },
+            )
     }
 
     pub(in crate::runtime) fn reconcile_menu_pointer_focus(&mut self, tree: &mut UiTree) {
@@ -496,6 +592,26 @@ impl BaseRuntime {
     pub(in crate::runtime) fn advance_menu_corridors(&mut self, tree: &mut UiTree) {
         while let Some((surface, contact, hit)) = tree.take_rested_submenu_pointer_hover() {
             self.update_menu_hover(tree, surface, contact, hit);
+            let menus: SmallVec<[_; 2]> = tree
+                .surface_layers(surface)
+                .filter(|layer| {
+                    layer.kind == LayerKind::Menu
+                        && layer.safe_corridor
+                        && layer.parent_layer.is_none()
+                })
+                .filter_map(|layer| Some(self.part_owner(layer.root)?.control))
+                .collect();
+            for id in menus {
+                if let Behavior::Menus(menu) = &mut self.controls[id].behavior
+                    && let Some(hover) = menu
+                        .corridor_hovers
+                        .iter_mut()
+                        .find(|hover| (hover.surface, hover.contact) == (surface, contact))
+                {
+                    hover.settled = true;
+                    self.sync_menu_deadline(tree, id);
+                }
+            }
         }
     }
 
@@ -513,7 +629,49 @@ impl BaseRuntime {
         let hold = menu.context_hold.take_if(|hold| hold.deadline <= now);
         let leave = menu.hover_leave.take_if(|leave| leave.deadline <= now);
         let hover = menu.hover.take_if(|hover| hover.deadline <= now);
+        let mut settled = SmallVec::<[_; 2]>::new();
+        menu.corridor_hovers.retain(|sample| {
+            if sample.settled {
+                settled.push(*sample);
+            }
+            !sample.settled
+        });
         self.sync_menu_deadline(tree, id);
+
+        for sample in settled {
+            let (device, pointer) = sample.contact;
+            if !sample.hit.is_live_in(tree)
+                || !sample.trigger.is_live_in(tree)
+                || !tree.window_has_focus(sample.surface)
+                || !tree.pointer_hover_eligible_for_device(device, pointer)
+                || tree.pointer_capture_for_device(device, pointer).is_some()
+            {
+                continue;
+            }
+            let filter = |node, _| {
+                node == sample.hit.node || !crate::runtime::within(tree, node, sample.bar)
+            };
+            let hovered = self
+                .hovered_menu_switch(
+                    tree,
+                    sample.surface,
+                    tree.pointer_device_seat(device),
+                    sample.contact,
+                    sample.point,
+                    sample.filtered.then_some(&filter as &HitFilter<'_>),
+                )
+                .filter(|(previous, target)| {
+                    *previous == id && target.trigger == sample.trigger.node
+                });
+            self.apply_hovered_menu_switch(
+                tree,
+                store,
+                sample.surface,
+                Some(sample.contact),
+                hovered,
+                true,
+            );
+        }
 
         if let Some(hold) = hold {
             let (device, pointer) = hold.contact;
@@ -686,7 +844,17 @@ impl BaseRuntime {
                 surface,
                 seat,
                 source: contact.1.source(),
-                hover: None,
+                hover: tree
+                    .pointer_capture_for_device(device, pointer)
+                    .is_none()
+                    .then(|| MenuHover {
+                        surface,
+                        contact,
+                        target: trigger,
+                        identity: tree.semantics_id(trigger),
+                        parent: None,
+                        deadline: self.timed.now(tree),
+                    }),
                 focus: MenuInitialFocus::FirstEnabled,
                 point: None,
             },
@@ -747,8 +915,20 @@ pub(super) struct MenuHover {
     pub(super) contact: PointerContact,
     pub(super) target: NodeId,
     identity: u64,
-    pub(super) parent: MenuLayer,
+    pub(super) parent: Option<MenuLayer>,
     deadline: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MenuCorridorHover {
+    contact: PointerContact,
+    surface: NodeId,
+    point: [f32; 2],
+    bar: NodeId,
+    hit: OccupantId,
+    trigger: OccupantId,
+    filtered: bool,
+    settled: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
