@@ -19,8 +19,8 @@ use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
     ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlReadView, ControlSpec,
-    ControlState, DraftPhase, EditProposal, EffectOp, PartCardinality as Count, PortKind,
-    StepOutput, WriteIssue,
+    ControlState, DraftPhase, EditProposal, EffectOp, PartCardinality as Count, PartId, PortKind,
+    StepOutput, WriteIssue, WriterAuthority,
     projector::{Projection, activation},
     registry::{
         DECREASE, HANDLE, INCREASE, INPUT, NUMBER_FEEDBACK, NUMBER_FILL,
@@ -668,6 +668,25 @@ impl DragNumber {
         self.adjustment(current, value, delta, ChangeReason::StepKey)
     }
 
+    pub(crate) fn button_step(&self, control: &ControlState, part: PartId) -> Option<EditProposal> {
+        self.can_step(control).then_some(())?;
+        self.step_proposal(control.displayed_value(), button_steps(part)?)
+    }
+
+    pub(crate) fn local_button_step_pending(&self, control: &ControlState, part: PartId) -> bool {
+        control.writable()
+            && control.issue().is_none()
+            && control.waiting_for_receipt()
+            && control.draft.as_ref().is_some_and(|draft| {
+                draft.reason == ChangeReason::StepKey
+                    && control.part(part) == Some(draft.target)
+                    && matches!(draft.writer, Some(WriterAuthority::MountedLocalPath(_)))
+            })
+            && button_steps(part)
+                .and_then(|steps| self.step_proposal(control.draft_value()?, steps))
+                .is_some()
+    }
+
     fn adjustment(
         &self,
         current: &UiValue,
@@ -825,20 +844,16 @@ impl DragNumber {
                 number_projection(pseudo, state, scrubbing),
             );
         }
-        for (part, steps) in [(DECREASE, -1.0), (INCREASE, 1.0)] {
+        for part in [DECREASE, INCREASE] {
             if let Some(node) = control.part(part) {
                 activation(tree, node, FocusMode::Click, ControlKeys::empty());
                 if let Some(input) = control.part(INPUT) {
                     tree.set_focus_on_pointer(node, FocusOnPointer::Redirect(input));
                 }
                 let mut projection = number_projection(pseudo, state, scrubbing);
-                if self.can_step(control)
-                    && self
-                        .step_proposal(control.displayed_value(), steps)
-                        .is_some()
-                {
+                if self.button_step(control, part).is_some() {
                     projection.semantics.actions = SemanticsActions::ACTIVATE;
-                } else {
+                } else if !self.local_button_step_pending(control, part) {
                     projection.pseudo.insert(PseudoState::DISABLED);
                 }
                 projector.project(tree, control.spec, node, Some(part), projection);
@@ -955,6 +970,14 @@ impl DragNumber {
         {
             tree.set_text_input(input, Some(Default::default()));
         }
+    }
+}
+
+fn button_steps(part: PartId) -> Option<f64> {
+    match part {
+        DECREASE => Some(-1.0),
+        INCREASE => Some(1.0),
+        _ => None,
     }
 }
 

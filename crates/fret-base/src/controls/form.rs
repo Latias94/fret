@@ -25,8 +25,8 @@ use smol_str::SmolStr;
 use super::{BaseRuntime, ControlEvent, ControlInput, authored_order, input::RoutedInput};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
-    ControlState, EditKey, EditOrigin, PartCardinality as Count, PartId, PortKind, ValuePort,
-    WriteIssue, WriteRejection,
+    ControlState, EditKey, EditOrigin, EditProposal, PartCardinality as Count, PartId, PortKind,
+    ValuePort, WriteIssue, WriteRejection,
     controls::Behavior,
     pending_intent::{PendingIntent, PendingIntentSlot},
     projector::{Projection, activatable, activation},
@@ -570,6 +570,7 @@ pub(crate) struct Field {
     accepted_text: Option<SmolStr>,
     explicit_submit_editor: Option<NodeId>,
     pending_submit: PendingIntentSlot<PendingSubmit, SubmitWrite>,
+    initial: Option<(FieldValueOwner, UiValue)>,
     baseline: Option<Box<FieldValue>>,
     previous: Option<FieldValue>,
     containers: SmallVec<[ControlId; 2]>,
@@ -620,6 +621,12 @@ struct FieldControl {
     id: ControlId,
     root: NodeId,
     generation: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldValueOwner {
+    Control(FieldControl),
+    NativeText(OccupantId, Option<WriteBinding>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1320,6 +1327,25 @@ impl BaseRuntime {
         let changed = std::mem::replace(&mut field.text_port, next) != next;
         if changed {
             field.accepted_text = None;
+        }
+        if next.is_none()
+            && target.is_some_and(|target| target.control.is_none())
+            && let Some(editor) = editor
+            && !tree.semantic_flags(editor).contains(SemanticsFlags::SECRET)
+            && let Some(occupant) = tree.occupant_id(editor)
+        {
+            let owner = FieldValueOwner::NativeText(occupant, native_write.map(|(_, write)| write));
+            if field
+                .initial
+                .as_ref()
+                .is_none_or(|(first, _)| *first != owner)
+                && let Some(value) = mount.active_prop(store, editor, "value").or_else(|| {
+                    tree.text_edit(editor)
+                        .map(|edit| UiValue::from(edit.draft()))
+                })
+            {
+                field.initial = Some((owner, value));
+            }
         }
         changed
     }
@@ -2026,14 +2052,53 @@ impl BaseRuntime {
             |target| target.is_disabled(tree),
         );
         let managed = self.text_field_input(id).map(|_| control);
-        let (value, issue, nested_edit) =
-            Self::observe_field(tree, editor, managed.or(nested), private);
+        let value_control = managed.or(nested);
+        let (value, issue, nested_edit) = Self::observe_field(tree, editor, value_control, private);
         let partial_pin = !control.secret && nested.is_some_and(|nested| {
             let Behavior::Form(behavior) = &nested.behavior else {
                 return false;
             };
             matches!(behavior.as_ref(), FormBehavior::PinInput(pin) if pin.is_partial(tree, nested))
         });
+        let Behavior::Form(behavior) = &control.behavior else {
+            return;
+        };
+        let FormBehavior::Field(field) = behavior.as_ref() else {
+            return;
+        };
+        let value_owner = managed
+            .map(|_| FieldControl {
+                id,
+                root,
+                generation: binding_generation,
+            })
+            .or_else(|| target.and_then(|target| target.control))
+            .map(FieldValueOwner::Control)
+            .or_else(|| {
+                editor_occupant.map(|occupant| {
+                    let write = field.native_write.filter(|(node, _)| *node == editor);
+                    FieldValueOwner::NativeText(occupant, write.map(|(_, write)| write))
+                })
+            });
+        let capture_initial = private
+            || field
+                .initial
+                .as_ref()
+                .is_none_or(|(first, _)| Some(*first) != value_owner);
+        let initial = capture_initial
+            .then_some(value_owner)
+            .flatten()
+            .filter(|_| !private)
+            .and_then(|owner| {
+                let value = if let Some(control) = value_control {
+                    control
+                        .initialized
+                        .then(|| control.accepted_value().clone())?
+                } else {
+                    UiValue::from(tree.text_edit(editor)?.draft())
+                };
+                Some((owner, value))
+            });
         let Behavior::Form(behavior) = &mut self.controls[id].behavior else {
             return;
         };
@@ -2067,6 +2132,9 @@ impl BaseRuntime {
             field.input = input;
             field.binding_generation = binding_generation;
             field.invalidate_validation();
+        }
+        if capture_initial {
+            field.initial = initial;
         }
         if previous.disabled != disabled {
             field.invalidate_validation();
@@ -2205,21 +2273,114 @@ impl BaseRuntime {
 
     /// Clears the form's edits, validation and interaction state, using committed values as the new baseline.
     pub fn reset_form(&mut self, tree: &mut UiTree, id: ControlId) -> bool {
-        let Some(control) = self.controls.get(id) else {
+        let Some(fields) = self.resettable_form_fields(tree, id) else {
             return false;
         };
+        self.reset_form_state(tree, &fields);
+        true
+    }
+
+    /// Clears form interaction state and proposes the original value of each writable field.
+    /// Captures the original value when the field binds to its current value owner.
+    /// Controlled fields settle through their usual host receipts. Secret fields keep their
+    /// values under the editor's privacy policy.
+    pub fn reset_form_to_initial(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+    ) -> bool {
+        if !self.owns(tree, store) {
+            return false;
+        }
+        let Some(mut fields) = self.resettable_form_fields(tree, id) else {
+            return false;
+        };
+        fields.sort_unstable();
+        let pending: SmallVec<[ControlId; 8]> = self
+            .active_edits
+            .iter()
+            .copied()
+            .filter(|&id| self.controls[id].waiting_for_receipt())
+            .collect();
+        self.reset_form_state(tree, &fields);
+        let mut restored = SmallVec::<[NodeId; 8]>::new();
+        for field in fields {
+            let Some((field, _)) = self.live_field(tree, field) else {
+                continue;
+            };
+            let Some(((owner, value), target)) = field.initial.clone().zip(field.target) else {
+                continue;
+            };
+            if restored.contains(&target.owner) {
+                continue;
+            }
+            let surface = tree.interaction_root(target.owner);
+            match owner {
+                FieldValueOwner::Control(binding) => {
+                    let Some(control) = self.controls.get(binding.id) else {
+                        continue;
+                    };
+                    if control.generation != binding.generation
+                        || control.accepted_value() == &value && !pending.contains(&binding.id)
+                    {
+                        continue;
+                    }
+                    let origin = EditOrigin {
+                        target: target.owner,
+                        surface,
+                        seat: SeatId::PRIMARY,
+                        source: ChangeSource::Programmatic,
+                    };
+                    self.commit_value_proposal(
+                        tree,
+                        store,
+                        binding.id,
+                        origin,
+                        EditProposal::absolute(
+                            value,
+                            EditPhase::Commit,
+                            ChangeReason::Programmatic,
+                        ),
+                    );
+                }
+                FieldValueOwner::NativeText(editor, _) => {
+                    if editor.is_live_in(tree)
+                        && let Some(text) = value.as_str()
+                    {
+                        let _ = tree.set_semantic_text_value(surface, editor.node, text);
+                        for id in self.fields_at(tree, editor.node) {
+                            self.refresh_field(tree, id, false, false);
+                        }
+                    }
+                }
+            }
+            restored.push(target.owner);
+        }
+        true
+    }
+
+    fn resettable_form_fields(
+        &self,
+        tree: &UiTree,
+        id: ControlId,
+    ) -> Option<SmallVec<[ControlId; 8]>> {
+        let control = self.controls.get(id)?;
         if self.owner.is_none_or(|owner| owner.0 != tree.id())
             || control.spec.kind != ControlKind::Form
         {
-            return false;
+            return None;
         }
         let Behavior::Form(behavior) = &control.behavior else {
-            return false;
+            return None;
         };
         let FormBehavior::Group(group) = behavior.as_ref() else {
-            return false;
+            return None;
         };
-        let fields: SmallVec<[_; 8]> = group.fields.keys().copied().collect();
+        Some(group.fields.keys().copied().collect())
+    }
+
+    fn reset_form_state(&mut self, tree: &mut UiTree, fields: &[ControlId]) {
         let mut targets = FieldTargets::default();
         let edits: SmallVec<[_; 8]> = self
             .active_edits
@@ -2235,12 +2396,14 @@ impl BaseRuntime {
             self.project(tree, edit);
         }
         let mut targets = FieldTargets::default();
-        for id in fields {
-            if let Some(editor) = self
-                .resolve_field_target(tree, id, &mut targets)
-                .and_then(|target| target.editor)
-            {
-                let _ = tree.cancel_text_editing(editor);
+        for &id in fields {
+            if let Some(target) = self.resolve_field_target(tree, id, &mut targets) {
+                if let Some(control) = target.control {
+                    self.stop_number_step_hold(tree, control.id);
+                }
+                if let Some(editor) = target.editor {
+                    let _ = tree.cancel_text_editing(editor);
+                }
             }
             if let Some((field, _)) = self.live_field(tree, id) {
                 field.baseline = None;
@@ -2255,7 +2418,6 @@ impl BaseRuntime {
             self.refresh_field_with_projection(tree, id, false, false, false, &mut targets);
             self.project(tree, id);
         }
-        true
     }
 
     #[expect(

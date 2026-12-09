@@ -46,6 +46,7 @@ pub(super) struct Hover {
     pub(super) automatic: bool,
     pub(super) suppressed: bool,
     pub(super) close_attempted: bool,
+    pub(super) close_deadline: Option<Duration>,
     // Clock rebasing can change the anchor before the next mutable tree update.
     pub(super) reposition_cursor: bool,
 }
@@ -82,6 +83,15 @@ impl Hover {
             let pointer = &mut entry.metadata;
             pointer.corridor.take_if(|corridor| !corridor.sample(now));
             pointer.holds()
+        });
+    }
+
+    pub(super) fn clear_close_timing(&mut self) {
+        self.close_deadline = None;
+        self.warm = None;
+        self.pointers.retain_mut(|entry| {
+            entry.metadata.corridor = None;
+            entry.metadata.holds()
         });
     }
 
@@ -156,7 +166,7 @@ impl Hover {
         nearest: bool,
         passthrough: bool,
         open: bool,
-        (now, delay): (Duration, Duration),
+        (now, delay, close_delay): (Duration, Duration, Duration),
     ) {
         let device = input.pointer_device;
         let (id, point) = match *input.event {
@@ -210,10 +220,24 @@ impl Hover {
             pointer.on_content || pointer.toward_trigger && !pointer.on_trigger
         });
         let corridor = if open && !on_trigger && !on_content {
-            previous.and_then(|pointer| {
+            (|| {
                 let anchor = input.tree.overlay_anchor_bounds(input.surface, trigger)?;
-                let popup = input.tree.overlay_anchor_bounds(input.surface, content)?;
+                let popup = input
+                    .tree
+                    .overlay_anchor_bounds(input.surface, content)
+                    .or_else(|| {
+                        (!close_delay.is_zero())
+                            .then(|| input.tree.visual_bounds(content))
+                            .flatten()
+                    })?;
                 let placed = input.tree.layer_placement(content)?.side;
+                let in_bridge = in_hover_bridge(anchor, popup, placed, point);
+                if self.close_deadline.is_some_and(|deadline| deadline > now)
+                    && SafeCorridor::rect_poly_contains(anchor, popup, placed, point)
+                {
+                    return Some(TimedCorridor::new(SafeCorridor::new(point), now));
+                }
+                let pointer = previous?;
                 let (bounds, side) = if toward_trigger {
                     (anchor, opposite(placed))
                 } else {
@@ -226,10 +250,9 @@ impl Hover {
                 (corridor
                     .geometry_mut()
                     .advance(bounds, Some(side), pointer.point, point)
-                    || corridor.geometry().is_active()
-                        && in_hover_bridge(anchor, popup, placed, point))
-                .then_some(corridor)
-            })
+                    || corridor.geometry().is_active() && in_bridge)
+                    .then_some(corridor)
+            })()
         } else {
             None
         };
@@ -298,6 +321,7 @@ impl Layers {
             .patient_after
             .filter(|&deadline| deadline > old)
             .map(rebase);
+        hover.close_deadline = hover.close_deadline.map(rebase);
         hover.pointers.retain_mut(|entry| {
             let pointer = &mut entry.metadata;
             pointer.dwell = pointer.dwell.map(rebase);
@@ -321,7 +345,9 @@ impl Layers {
         let hover = &self.hover;
         let waiting_to_open = !self.requested_open && !draft_busy && !hover.suppressed;
         let deadline = [
-            (hover.reposition_cursor || self.hover_close_ready(tree, draft_busy)).then_some(now),
+            hover.reposition_cursor.then_some(now),
+            self.hover_close_ready(tree, draft_busy)
+                .then(|| hover.close_deadline.unwrap_or(now)),
             hover.dwell().filter(|_| waiting_to_open),
             hover.warm.filter(|&deadline| deadline > now),
         ]
@@ -353,6 +379,24 @@ impl Layers {
             && (self.presented(tree)
                 || self.truncation_allows_presentation(tree, self.trigger.map(|id| id.node))
                     == Some(false))
+    }
+
+    pub(super) fn reconcile_hover_close_deadline(
+        &mut self,
+        tree: &UiTree,
+        now: Duration,
+        draft_busy: bool,
+    ) {
+        if self.hover.interested() {
+            self.hover.close_attempted = false;
+        }
+        if !self.close_delay.is_zero() && self.hover_close_ready(tree, draft_busy) {
+            self.hover
+                .close_deadline
+                .get_or_insert_with(|| now.saturating_add(self.close_delay));
+        } else {
+            self.hover.close_deadline = None;
+        }
     }
 
     pub(super) fn truncation_allows_presentation(
@@ -500,14 +544,16 @@ impl BaseRuntime {
                 // A seat can retire while hover is parked and the hit tests are current.
                 layers.hover.prune_stale_interest(tree, owner)
             };
+            let now = self.timed.now(tree);
+            if !layers.close_delay.is_zero() {
+                layers.reconcile_hover_close_deadline(tree, now, draft_busy);
+            }
             if layers.cursor_needs_projection(tree, cursor) {
                 repositions.push(id);
-            } else if focus_changed {
-                let now = self.timed.now(tree);
+            } else if focus_changed && (!layers.requested_open || layers.close_delay.is_zero()) {
                 self.timed
                     .schedule_deadline(tree, id, control.root, WakeReason::Tooltip, now);
-            } else if changed || refresh_geometry && layers.requested_open {
-                let now = self.timed.now(tree);
+            } else if focus_changed || changed || refresh_geometry && layers.requested_open {
                 layers.schedule_hover(&mut self.timed, tree, id, control.root, now, draft_busy);
             }
         }
@@ -680,7 +726,6 @@ impl BaseRuntime {
             && !layers.hover.automatic
             && !layers.requested_open
             && !draft_busy;
-        let can_close = layers.hover_close_ready(tree, draft_busy);
         let (seat, source) = if let Some(stamp) = focus {
             let seat = stamp.seat;
             (seat, tree.active_input_device_for_seat(seat).source())
@@ -706,9 +751,13 @@ impl BaseRuntime {
             if !layers.requested_open && !draft_busy {
                 layers.hover.automatic = false;
             }
-        } else {
-            layers.hover.close_attempted = false;
         }
+        layers.reconcile_hover_close_deadline(tree, now, draft_busy);
+        let can_close = layers.hover_close_ready(tree, draft_busy)
+            && layers
+                .hover
+                .close_deadline
+                .is_none_or(|deadline| deadline <= now);
         let reason = ChangeReason::Programmatic;
         if let Some(target) = target {
             if request_open {

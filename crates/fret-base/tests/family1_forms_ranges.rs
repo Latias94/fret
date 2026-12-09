@@ -858,10 +858,20 @@ fn click_and_arrow_submit_one_step_from_a_valid_text_draft() {
         assert_eq!(live.edit_phase(), Some(EditPhase::Live));
         assert_eq!(ui.base.edit_key_for_action(&begin.action), Some(key));
         assert_eq!(ui.base.edit_key_for_action(&live.action), Some(key));
-        if click {
+        let actions = if click {
             let point = ui.center("more");
             ui.pointer(
                 PointerPhase::Down(PointerButton::Primary),
+                PointerId::Mouse,
+                point,
+            );
+            let actions = ui
+                .store
+                .publish_frame(&mut ui.tree, [&mut ui.mount])
+                .unwrap()
+                .actions;
+            ui.pointer(
+                PointerPhase::Up(PointerButton::Primary),
                 PointerId::Mouse,
                 point,
             );
@@ -872,19 +882,14 @@ fn click_and_arrow_submit_one_step_from_a_valid_text_draft() {
                     .actions
                     .is_empty()
             );
-            ui.pointer(
-                PointerPhase::Up(PointerButton::Primary),
-                PointerId::Mouse,
-                point,
-            );
+            actions
         } else {
             ui.key(KeyCode::Arrow(NavDirection::Up), false);
-        }
-        let actions = ui
-            .store
-            .publish_frame(&mut ui.tree, [&mut ui.mount])
-            .unwrap()
-            .actions;
+            ui.store
+                .publish_frame(&mut ui.tree, [&mut ui.mount])
+                .unwrap()
+                .actions
+        };
         let [commit] = actions.as_slice() else {
             panic!("expected one step commit, click={click}, got {actions:?}");
         };

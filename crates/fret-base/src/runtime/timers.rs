@@ -265,7 +265,6 @@ impl BaseRuntime {
             match &control.behavior {
                 crate::controls::Behavior::Toggle
                 | crate::controls::Behavior::Tabs(_)
-                | crate::controls::Behavior::DragNumber(_)
                 | crate::controls::Behavior::Choices(_)
                 | crate::controls::Behavior::Form(_)
                 | crate::controls::Behavior::Range(_)
@@ -274,6 +273,9 @@ impl BaseRuntime {
                 | crate::controls::Behavior::TreeView(_)
                 | crate::controls::Behavior::SlotTransfer(_)
                 | crate::controls::Behavior::InputCapture(_) => {}
+                crate::controls::Behavior::DragNumber(_) => {
+                    self.rebase_number_step_hold(tree, id, old, now);
+                }
                 crate::controls::Behavior::Typewriter(_) => {
                     self.rebase_typewriter_control(tree, id, old, now);
                 }

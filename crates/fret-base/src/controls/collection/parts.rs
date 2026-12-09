@@ -354,11 +354,9 @@ impl BaseRuntime {
             .trigger
             .or(collection.parts.input)
             .unwrap_or(control.root);
-        if collection
-            .open_request
-            .as_ref()
-            .is_some_and(|request| !request.is_live(tree, trigger))
-        {
+        if collection.open_request.as_ref().is_some_and(|request| {
+            (!collection.palette() || !request.open) && !request.is_live(tree, trigger)
+        }) {
             collection.open_request = None;
         }
         if collection.exiting
@@ -463,18 +461,26 @@ impl BaseRuntime {
             }
         }
         if open_requested {
+            if collection.palette()
+                && collection.open_request.as_ref().is_some_and(|request| {
+                    request.open
+                        && (!request.is_live(tree, trigger) || !request.focus_is_current(tree))
+                })
+            {
+                // Keep the request associated with its readback across subsequent syncs.
+                collection.open.set_requested_open(true);
+                return;
+            }
             let request = collection.open_request.as_ref().filter(|request| {
-                request.open
-                    && (request.origin.payload.is_none()
-                        || tree.focus_revision_for_seat(request.origin.seat())
-                            == request.focus_revision)
+                request.open && (request.origin.payload.is_none() || request.focus_is_current(tree))
             });
             let (surface, seat) = request.map_or_else(
                 || (tree.interaction_root(control.root), SeatId::PRIMARY),
                 |request| (request.origin.surface.node, request.origin.seat()),
             );
             let transaction = request.map(|request| request.origin.key);
-            if self.present_collection(tree, surface, id, seat, transaction.is_some()) {
+            let context = request.and_then(|request| request.command_context.clone());
+            if self.present_collection(tree, surface, id, seat, context) {
                 let intent = self
                     .collection_mut(id)
                     .and_then(|collection| collection.open_request.take())

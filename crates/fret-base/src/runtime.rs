@@ -292,6 +292,7 @@ pub struct BaseRuntime {
     unassigned_row_sources: FxHashSet<PathId>,
     controls_with_readbacks: FxHashSet<ControlId>,
     active_edits: FxHashSet<ControlId>,
+    number_step_holds: FxHashMap<ControlId, input::NumberStepHold>,
     scrubs: FxHashMap<PointerContact, ControlId>,
     scrub_groups: FxHashMap<PointerContact, input::ScrubGroup>,
     pending_scrub_groups: FxHashMap<fret_core::TransactionId, transaction::PendingScrubGroup>,
@@ -544,6 +545,7 @@ impl BaseRuntime {
                 _ => {}
             }
         }
+        self.sync_tree_view_focus(tree);
     }
 
     fn logical_focus_handler(&self, owner: NodeId) -> Option<ControlId> {
@@ -1414,6 +1416,7 @@ impl BaseRuntime {
         self.advance_timer_clock(tree, elapsed);
         self.advance_spring_loads(tree, store);
         self.tick(tree, frame);
+        self.reconcile_number_step_holds(tree);
         self.advance_menu_corridors(tree);
         self.reconcile_pending_layer_hover(tree);
         carousel::Carousel::refresh_timers(self, tree);
@@ -1427,6 +1430,7 @@ impl BaseRuntime {
                 continue;
             };
             match control.behavior {
+                Behavior::DragNumber(_) => self.advance_number_step_hold(tree, store, id),
                 Behavior::Range(_) => self.advance_range(tree, id, elapsed),
                 Behavior::Tabs(_) => self.advance_tabs(tree, id, elapsed),
                 Behavior::Disclosure(_) => self.advance_disclosure(tree, id, elapsed),

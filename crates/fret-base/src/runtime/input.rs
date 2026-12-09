@@ -1,6 +1,8 @@
+use std::time::Duration;
+
 use fret_core::{
     ChangeReason, ChangeSource, EditPhase, InputEvent, InputRoutePolicy, NavDirection, NodeId,
-    PointerId, ScrollPhase, SeatId, SequencePhase, TransactionId, UiTree,
+    PointerId, ScrollPhase, SeatId, SequencePhase, TransactionId, UiTree, WakeReason,
     behaviors::{DismissReason, Interaction},
     input::{
         ArenaCandidateId, CandidateState, DispatchOptions, DragAxis, GestureAdmissionError,
@@ -23,6 +25,7 @@ use crate::{
     controls::{
         Behavior,
         drag_number::{self, INVALID_NUMBER, committed_text},
+        pointer_lease::PointerLease,
         tabs,
     },
     registry::{CLOSE, DECREASE, HANDLE, INCREASE, INPUT},
@@ -74,6 +77,15 @@ pub(super) struct ScrubGroup {
     parent: NodeId,
     last: [f32; 2],
     members: SmallVec<[ControlId; 4]>,
+}
+
+const NUMBER_REPEAT_DELAY: Duration = Duration::from_millis(400);
+const NUMBER_REPEAT_INTERVAL: Duration = Duration::from_millis(60);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NumberStepHold {
+    lease: PointerLease,
+    deadline: Duration,
 }
 
 impl SemanticDispatch {
@@ -460,20 +472,7 @@ impl BaseRuntime {
                     return self.request_tab_close(tree, surface, id, target, seat, source);
                 }
                 Behavior::DragNumber(ref number) => {
-                    let steps = match self.part_owner(target)?.part {
-                        DECREASE => -1.0,
-                        INCREASE => 1.0,
-                        _ => return None,
-                    };
-                    if !number.can_step(control) {
-                        return None;
-                    }
-                    let proposal = drag_number::step(
-                        number,
-                        drag_number::Event::Step(steps),
-                        control.read_view(),
-                    )
-                    .proposal?;
+                    let proposal = number.button_step(control, self.part_owner(target)?.part)?;
                     return self.commit_value_proposal(
                         tree,
                         store,
@@ -619,7 +618,7 @@ impl BaseRuntime {
             })
     }
 
-    fn commit_value_proposal(
+    pub(super) fn commit_value_proposal(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
@@ -1089,6 +1088,7 @@ impl BaseRuntime {
         input.confirmed_field_edit |= collection_commit;
         let mut routed = text_edit
             | collection_commit
+            | self.route_number_step_hold(&mut input)
             | self.route_tabs_input(&mut input)
             | self.route_number_key(&mut input)
             | self.route_choices(&mut input)
@@ -1236,7 +1236,8 @@ impl BaseRuntime {
             cleanup_only: true,
         };
         self.cleanup_range_drags(&mut input);
-        let mut consumed = self.cleanup_choices(&mut input);
+        let mut consumed =
+            self.cleanup_choices(&mut input) | self.route_number_step_hold(&mut input);
         consumed |= super::slot_transfer::SlotTransfer::cleanup(self, &mut input);
         self.cleanup_tab_presses(&mut input);
         if matches!(
@@ -1244,6 +1245,9 @@ impl BaseRuntime {
             InputEvent::PointerMove { .. } | InputEvent::PointerDown { .. }
         ) {
             self.cleanup_toast_hover(&mut input);
+        }
+        if matches!(event, InputEvent::PointerMove { .. }) {
+            self.route_layers(&mut input);
         }
         if matches!(
             event,
@@ -1923,6 +1927,220 @@ impl BaseRuntime {
         }
     }
 
+    fn route_number_step_hold(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let route = input.pointer_route();
+        let ending: SmallVec<[ControlId; 2]> = self
+            .number_step_holds
+            .iter()
+            .filter_map(|(&id, hold)| {
+                let lease = hold.lease;
+                let contact = lease.matches_input(route);
+                let ended = lease.matches_cancel(route)
+                    || contact
+                        && match *input.event {
+                            InputEvent::PointerUp { button, .. } => button == lease.button,
+                            InputEvent::PointerMove { point, .. } => {
+                                input.cleanup_only
+                                    || input
+                                        .tree
+                                        .hit_test_with(input.surface, point, input.hit_filter)
+                                        .is_none_or(|hit| {
+                                            !super::within(input.tree, hit, lease.owner.node)
+                                        })
+                            }
+                            _ => false,
+                        };
+                ended.then_some(id)
+            })
+            .collect();
+        for id in ending {
+            self.stop_number_step_hold(input.tree, id);
+        }
+
+        if input.cleanup_only
+            || !input.physical_pointer
+            || !matches!(
+                input.event,
+                InputEvent::PointerDown {
+                    button: PointerButton::Primary,
+                    ..
+                }
+            )
+        {
+            return false;
+        }
+        let Some(hit) = input.target else {
+            return false;
+        };
+        let Some((id, target)) = self.target(input.tree, hit) else {
+            return false;
+        };
+        if !matches!(self.controls[id].behavior, Behavior::DragNumber(_))
+            || !self
+                .part_owner(target)
+                .is_some_and(|part| part.control == id && matches!(part.part, INCREASE | DECREASE))
+            || self.number_step_holds.contains_key(&id)
+        {
+            return false;
+        }
+        let Some(mut lease) = PointerLease::new(input.tree, input.pointer_route(), target) else {
+            return false;
+        };
+        if !input
+            .tree
+            .pointer_capture_for_device(lease.device(), lease.pointer())
+            .is_some_and(|capture| capture.target == hit && capture.button == lease.button)
+            || lease
+                .gesture
+                .and_then(|gesture| input.tree.gesture_arena().sequence(gesture))
+                .is_none_or(|sequence| sequence.winner.is_some())
+            || !lease.claim(input.tree, None)
+        {
+            return false;
+        }
+
+        // Controller capture replaces the implicit tap, including when this step ends the hold.
+        self.number_step_holds.insert(
+            id,
+            NumberStepHold {
+                lease,
+                deadline: self.timed.now(input.tree),
+            },
+        );
+        self.run_number_step(input.tree, input.store, id, NUMBER_REPEAT_DELAY);
+        true
+    }
+
+    fn number_button_step(&self, id: ControlId, target: NodeId) -> Option<EditProposal> {
+        let control = self.controls.get(id)?;
+        let Behavior::DragNumber(number) = &control.behavior else {
+            return None;
+        };
+        let owner = self
+            .part_owner(target)
+            .filter(|owner| owner.control == id)?;
+        number.button_step(control, owner.part)
+    }
+
+    fn run_number_step(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        delay: Duration,
+    ) {
+        let Some(hold) = self.number_step_holds.get(&id).copied() else {
+            return;
+        };
+        let lease = hold.lease;
+        let target = lease.owner.node;
+        let origin = EditOrigin {
+            target,
+            surface: lease.surface,
+            seat: lease.seat(),
+            source: lease.pointer().source(),
+        };
+        if self.controls[id].writer_authority(store) == WriterAuthority::ReadOnly
+            || self
+                .number_button_step(id, target)
+                .and_then(|proposal| self.commit_value_proposal(tree, store, id, origin, proposal))
+                .is_none()
+        {
+            self.stop_number_step_hold(tree, id);
+            return;
+        }
+        self.sync_number_step_hold(tree, id);
+        self.schedule_number_step_hold(tree, id, delay);
+    }
+
+    fn schedule_number_step_hold(&mut self, tree: &mut UiTree, id: ControlId, delay: Duration) {
+        if let Some(hold) = self.number_step_holds.get_mut(&id) {
+            hold.deadline = self.timed.now(tree).saturating_add(delay);
+            if !self.timed.schedule_deadline(
+                tree,
+                id,
+                hold.lease.owner.node,
+                WakeReason::Controller,
+                hold.deadline,
+            ) {
+                self.stop_number_step_hold(tree, id);
+            }
+        }
+    }
+
+    pub(super) fn stop_number_step_hold(&mut self, tree: &mut UiTree, id: ControlId) {
+        if let Some(hold) = self.number_step_holds.remove(&id) {
+            self.timed.remove(&id);
+            hold.lease.release(tree);
+        }
+    }
+
+    fn sync_number_step_hold(&mut self, tree: &mut UiTree, id: ControlId) {
+        if let Some(hold) = self.number_step_holds.get(&id)
+            && !(hold.lease.is_live(tree)
+                && hold.lease.has_capture(tree)
+                && self.controls.get(id).is_some_and(|control| {
+                    let Behavior::DragNumber(number) = &control.behavior else {
+                        return false;
+                    };
+                    control.issue().is_none()
+                        && self.part_owner(hold.lease.owner.node).is_some_and(|part| {
+                            part.control == id
+                                && (number.button_step(control, part.part).is_some()
+                                    || number.local_button_step_pending(control, part.part))
+                        })
+                }))
+        {
+            self.stop_number_step_hold(tree, id);
+        }
+    }
+
+    pub(super) fn reconcile_number_step_holds(&mut self, tree: &mut UiTree) {
+        let active: SmallVec<[ControlId; 2]> = self.number_step_holds.keys().copied().collect();
+        for id in active {
+            self.sync_number_step_hold(tree, id);
+        }
+    }
+
+    pub(super) fn advance_number_step_hold(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+    ) {
+        self.sync_number_step_hold(tree, id);
+        if self
+            .number_step_holds
+            .get(&id)
+            .is_some_and(|hold| hold.deadline <= self.timed.now(tree))
+        {
+            if self.controls[id].waiting_for_receipt() {
+                self.schedule_number_step_hold(tree, id, NUMBER_REPEAT_INTERVAL);
+            } else {
+                self.run_number_step(tree, store, id, NUMBER_REPEAT_INTERVAL);
+            }
+        }
+    }
+
+    pub(super) fn rebase_number_step_hold(
+        &mut self,
+        tree: &UiTree,
+        id: ControlId,
+        old: Duration,
+        now: Duration,
+    ) {
+        if let Some(hold) = self.number_step_holds.get_mut(&id) {
+            hold.deadline = now.saturating_add(hold.deadline.saturating_sub(old));
+            self.timed.schedule_deadline(
+                tree,
+                id,
+                hold.lease.owner.node,
+                WakeReason::Controller,
+                hold.deadline,
+            );
+        }
+    }
+
     fn move_number_scrub(
         &mut self,
         tree: &mut UiTree,
@@ -2580,6 +2798,7 @@ impl BaseRuntime {
     }
 
     pub(super) fn sync_number_edit(&mut self, tree: &mut UiTree, id: ControlId) {
+        self.sync_number_step_hold(tree, id);
         let control = &self.controls[id];
         if let Behavior::DragNumber(number) = &control.behavior {
             let press = number.pressed;

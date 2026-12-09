@@ -1177,6 +1177,8 @@ impl BaseRuntime {
         }
         self.sync_range_layout(tree);
         self.sync_choice_credentials(tree);
+        self.reconcile_number_step_holds(tree);
+        self.sync_tree_view_focus(tree);
         self.sync_accessibility_tab_focus(tree);
         self.sync_tooltip_truncation(tree, text);
         self.sync_overlay_anchors(tree, None);

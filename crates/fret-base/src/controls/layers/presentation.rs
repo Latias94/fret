@@ -129,6 +129,7 @@ impl Layers {
             ControlKind::Tooltip => LayerKind::Tooltip,
             ControlKind::HoverCard => LayerKind::HoverCard,
             ControlKind::Popover => LayerKind::Popover,
+            ControlKind::Dialog if !self.modal() => LayerKind::Popover,
             _ => LayerKind::Modal,
         };
         let mut placement = self.placement;
@@ -167,7 +168,7 @@ impl Layers {
             } else {
                 PlacementTarget::ViewportCenter
             }
-        } else if self.modal() {
+        } else if self.modal() || self.kind == ControlKind::Dialog {
             PlacementTarget::ViewportCenter
         } else if let Some(point) = cursor {
             PlacementTarget::Point(point)
@@ -179,12 +180,14 @@ impl Layers {
             layer.anchor = anchor;
             layer.placement_target = Some(target);
             layer.placement = Some(placement);
-            layer.initial_focus = safe;
+            layer.initial_focus = (self.kind != ControlKind::Popover || self.auto_focus)
+                .then_some(safe)
+                .flatten();
             layer.initial_focus_or_root = alert;
             layer.occlude = self.interactive;
             layer.safe_corridor = self.kind == ControlKind::Popover;
             layer.managed_dismissal = true;
-            layer.click_through_dismiss = self.kind == ControlKind::Popover;
+            layer.click_through_dismiss = kind == LayerKind::Popover;
             if self.kind == ControlKind::Popover {
                 layer.placement_size = PlacementSize::FIT_AVAILABLE_MAIN;
             }
@@ -343,12 +346,18 @@ impl BaseRuntime {
             if let Some(previous) = layers.content {
                 tree.unregister_layer(previous);
             }
+            layers.restore_popover_autofocus(tree);
+            layers.autofocus_handled = false;
             layers.content = content;
             layers.opening = None;
             layers.reset_swipe(tree);
+            if !layers.close_delay.is_zero() {
+                layers.hover = Hover::default();
+            }
         }
         let Some(content) = content else {
             self.anchored_overlays.remove(&id);
+            self.timed.remove(&id);
             return;
         };
         let surface = layers.surface(tree, root);
@@ -398,6 +407,10 @@ impl BaseRuntime {
                 requested && !attached && (layers.modal() || layers.trigger != trigger_identity);
             layers.opening = None;
         }
+        if !requested || layers.auto_focus {
+            layers.restore_popover_autofocus(tree);
+            layers.autofocus_handled = false;
+        }
         if !requested {
             layers.retired = false;
             layers.trigger = None;
@@ -407,6 +420,9 @@ impl BaseRuntime {
             if was_requested && layers.hover_kind() {
                 layers.hover.automatic = false;
                 layers.hover.suppressed = layers.hover.interested();
+                if !layers.close_delay.is_zero() {
+                    layers.hover.clear_close_timing();
+                }
             }
         } else if !layers.modal() && layers.trigger.is_some() && layers.trigger != trigger_identity
         {
@@ -414,7 +430,7 @@ impl BaseRuntime {
         }
         if (requested || layers.truncation.is_some())
             && !layers.retired
-            && (layers.modal() || trigger.is_some())
+            && (layers.modal() || !layers.requires_trigger() || trigger.is_some())
         {
             self.anchored_overlays.insert(id);
         } else {
@@ -460,6 +476,9 @@ impl BaseRuntime {
         if !permitted {
             layers.hover.clear_dwell();
         }
+        if !layers.close_delay.is_zero() && (!available || layers.retired || trigger.is_none()) {
+            layers.hover = Hover::default();
+        }
         if requested
             && !blocked
             && layers.has_exit
@@ -467,8 +486,9 @@ impl BaseRuntime {
             && permitted
             && !layers.retired
             && !layers.anchor_hidden
-            && (layers.modal() || trigger.is_some())
+            && (layers.modal() || !layers.requires_trigger() || trigger.is_some())
         {
+            layers.suppress_popover_autofocus(tree, content);
             if !live && layers.release.is_some() {
                 let release = layers.release.take();
                 if tree.pseudo_state(content).contains(P::EXITING) {
@@ -483,13 +503,18 @@ impl BaseRuntime {
             {
                 layer.dismiss_open_target = Some(root);
             }
-            if live {
+            let same_kind = tree
+                .surface_layers(surface)
+                .find(|existing| existing.root == content)
+                .is_some_and(|existing| existing.kind == layer.kind);
+            if live && same_kind {
                 let _ = tree.update_open_layer(surface, layer);
                 layers.opening = LayerOpening::current(tree, content);
             } else {
-                if tree
-                    .layer_surface(content)
-                    .is_some_and(|previous| previous != surface)
+                if live
+                    || tree
+                        .layer_surface(content)
+                        .is_some_and(|previous| previous != surface)
                 {
                     let _ = tree.close_layer(content);
                 }
@@ -520,7 +545,11 @@ impl BaseRuntime {
             layers.hover.warm_open = false;
         }
         if was_presented && !presented && layers.hover_kind() {
-            layers.hover.warm = Some(now.saturating_add(WARM_GRACE));
+            if layers.close_delay.is_zero() {
+                layers.hover.warm = Some(now.saturating_add(WARM_GRACE));
+            } else {
+                layers.hover.clear_close_timing();
+            }
             layers.hover.patient_after = None;
         }
         let touch_target = handle.filter(|_| layers.swipe_enabled && presented);
@@ -540,6 +569,12 @@ impl BaseRuntime {
                 layers.recovery = None;
             }
         } else {
+            if !layers.close_delay.is_zero() {
+                if draft_busy && layers.pending_close.get().is_some() {
+                    layers.hover.clear_close_timing();
+                }
+                layers.reconcile_hover_close_deadline(tree, now, draft_busy);
+            }
             layers.schedule_hover(&mut self.timed, tree, id, root, now, draft_busy);
         }
         if layers.modal() && presented && !live {
@@ -647,6 +682,7 @@ impl BaseRuntime {
     pub(in crate::runtime) fn retire_layers(&mut self, tree: &mut UiTree, id: ControlId) {
         self.anchored_overlays.remove(&id);
         if let Behavior::Layers(layers) = &mut self.controls[id].behavior {
+            layers.restore_popover_autofocus(tree);
             if let Some(target) = layers.spring_target.take() {
                 self.spring_loads.remove(&target);
                 tree.set_spring_load(target, None);
