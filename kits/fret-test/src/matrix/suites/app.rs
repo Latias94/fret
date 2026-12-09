@@ -1,5 +1,19 @@
 //! Contracts for dialog, collection, form, menu, tabs, and carousel semantics.
 
+mod editors;
+mod popups;
+mod ranges;
+
+pub use editors::{
+    run_accordion_contract, run_form_contract, run_hold_button_contract, run_pin_input_contract,
+};
+pub use popups::{
+    run_combobox_contract, run_command_palette_contract, run_context_menu_contract,
+    run_hover_card_contract, run_menu_bar_contract, run_popover_contract,
+    run_toast_viewport_contract, run_tooltip_contract,
+};
+pub use ranges::{run_scroll_area_contract, run_slider_contract, run_split_pane_contract};
+
 use fret_a11y::accesskit::{Role, Toggled};
 use fret_core::semantics::SemanticsFlags;
 

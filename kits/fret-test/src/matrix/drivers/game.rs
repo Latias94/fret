@@ -1,3 +1,4 @@
+use fret_a11y::accesskit::Action;
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, SeatId,
     input::PointerPhase,
@@ -5,6 +6,55 @@ use fret_core::{
 
 use super::{activate, confirm, focus, key, navigate, pointer, press, release};
 use crate::matrix::{MatrixSession, Modality, StepError};
+
+pub(in crate::matrix) struct RadialDriver {
+    pub root: &'static str,
+    pub item: &'static str,
+}
+
+impl RadialDriver {
+    pub fn aim(
+        &self,
+        session: &mut MatrixSession<'_>,
+    ) -> Result<Option<(PointerId, [f32; 2])>, StepError> {
+        if let Some(pointer) = pointer(session.modality()) {
+            let origin = press(session, self.root, pointer)?;
+            let end = [origin[0] + 48.0, origin[1]];
+            session.dispatch(
+                "aim at east sector",
+                PointerPhase::Move([48.0, 0.0]).at(pointer, end),
+            )?;
+            return Ok(Some((pointer, end)));
+        }
+        focus(session, self.root)?;
+        match session.modality() {
+            Modality::Keyboard => key(session, KeyCode::Arrow(NavDirection::Right))?,
+            Modality::Gamepad(seat) => navigate(session, seat, NavDirection::Right)?,
+            _ => (),
+        }
+        Ok(None)
+    }
+
+    pub fn select(
+        &self,
+        session: &mut MatrixSession<'_>,
+        contact: Option<(PointerId, [f32; 2])>,
+    ) -> Result<(), StepError> {
+        if let Some((pointer, point)) = contact {
+            return release(session, self.root, pointer, point);
+        }
+        match session.modality() {
+            Modality::Keyboard => key(session, KeyCode::Enter),
+            Modality::AccessKit => session.accesskit_action(
+                "select east sector",
+                session.node(self.item)?,
+                Action::Click,
+                None,
+            ),
+            modality => confirm(session, modality.seat()),
+        }
+    }
+}
 
 /// Sends input to either seat using the same gamepad routing as a single-seat session.
 #[derive(Clone, Copy, Debug)]

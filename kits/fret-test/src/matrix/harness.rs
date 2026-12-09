@@ -1,12 +1,17 @@
 //! Mount fixtures and drive audited surface frames with injected time and assets.
 
+use std::sync::Arc;
+
 use accesskit_consumer::{NodeRef, Tree};
 use fret_a11y::{
     ActionResult,
     accesskit::{Action, ActionData, ActionRequest, TreeId},
 };
 use fret_base::{CONTROL_TAGS, PartId};
-use fret_core::{InputEvent, InputResponse, NodeId, SeatId, WakeDemand, layout::ViewportMetrics};
+use fret_core::{
+    ChangeSource, InputEvent, InputResponse, NodeId, SeatId, WakeDemand, layout::ViewportMetrics,
+    semantics::SemanticsActions,
+};
 use fret_data::{
     DataStore, SurfaceEnvironment, UiBlueprint,
     asset::{
@@ -14,7 +19,7 @@ use fret_data::{
         load_blueprint,
     },
     i18n::document_direction,
-    patch::{EnvironmentScope, MountOptions},
+    patch::{CompiledModule, EnvironmentScope, MountOptions},
 };
 
 use super::{
@@ -114,6 +119,16 @@ impl<'a> MatrixSession<'a> {
         perturbation: Perturbation,
         oracles: StepOracles,
     ) -> Result<Self, StepError> {
+        Self::mount_cell(fixture, modality, perturbation, oracles, &mut None)
+    }
+
+    pub(super) fn mount_cell(
+        fixture: SkinFixture<'a>,
+        modality: Modality,
+        perturbation: Perturbation,
+        oracles: StepOracles,
+        compiled: &mut Option<Arc<CompiledModule>>,
+    ) -> Result<Self, StepError> {
         if oracles.frame_step.is_zero() || oracles.frame_budget == 0 {
             return Err(TestError::Clock.into());
         }
@@ -124,21 +139,27 @@ impl<'a> MatrixSession<'a> {
                 "multi-seat input requires two distinct seats",
             ));
         }
-        let blueprint = fixture.assets.load(fixture.entry)?;
-        let custom_tags;
-        let tags = if fixture.custom_tags.is_empty() {
-            CONTROL_TAGS
-        } else {
-            custom_tags = [CONTROL_TAGS, fixture.custom_tags].concat();
-            &custom_tags
+        let module = match compiled {
+            Some(module) => Arc::clone(module),
+            None => {
+                let blueprint = fixture.assets.load(fixture.entry)?;
+                let custom_tags;
+                let tags = if fixture.custom_tags.is_empty() {
+                    CONTROL_TAGS
+                } else {
+                    custom_tags = [CONTROL_TAGS, fixture.custom_tags].concat();
+                    &custom_tags
+                };
+                let module = blueprint.compile(tags).map_err(TestError::from)?;
+                Arc::clone(compiled.insert(module))
+            }
         };
         let mut store = (fixture.store)();
         let environment = initial_environment(&mut store, fixture.size, perturbation);
-        let mut ui = FretTester::mount_with_options(
-            blueprint,
+        let mut ui = FretTester::mount_compiled(
+            module,
             fixture.template,
             fixture.size,
-            tags,
             store,
             MountOptions {
                 environment: EnvironmentScope::Initial(environment),
@@ -358,6 +379,20 @@ impl<'a> MatrixSession<'a> {
         action: Action,
         data: Option<ActionData>,
     ) -> Result<(), StepError> {
+        require(
+            self.route_accesskit_action(name, target, action, data)?,
+            || format!("controller did not handle AccessKit {action:?} on {target:?}"),
+        )
+    }
+
+    /// A routed widget action can reject an edit while publishing feedback, as on invalid submit.
+    pub(in crate::matrix) fn route_accesskit_action(
+        &mut self,
+        name: &str,
+        target: NodeId,
+        action: Action,
+        data: Option<ActionData>,
+    ) -> Result<bool, StepError> {
         self.step(name, |session| {
             let accesskit = session
                 .accesskit
@@ -368,7 +403,9 @@ impl<'a> MatrixSession<'a> {
                     "{target:?} has no live AccessKit address for {action:?}"
                 ))
             })?;
-            let handled = match accesskit.action(
+            let writes_text =
+                action == Action::SetValue && matches!(&data, Some(ActionData::Value(_)));
+            let result = accesskit.action(
                 &mut session.ui.tree,
                 ActionRequest {
                     action,
@@ -376,14 +413,35 @@ impl<'a> MatrixSession<'a> {
                     target_node,
                     data,
                 },
-            ) {
-                ActionResult::Widget(request) => session.ui.run_semantic_action(request),
-                ActionResult::Handled | ActionResult::TextEdited(_) => true,
-                _ => false,
+            );
+            let editor = match result {
+                ActionResult::TextEdited(editor) => Some(editor),
+                ActionResult::Handled if writes_text => Some(target),
+                ActionResult::Widget(request)
+                    if writes_text && request.action == SemanticsActions::EDIT_TEXT =>
+                {
+                    Some(request.target)
+                }
+                _ => None,
             };
-            require(handled, || {
-                format!("AccessKit {action:?} was ignored for {target:?}")
-            })
+            if let Some(editor) = editor {
+                let ui = &mut session.ui;
+                let root = ui.root();
+                ui.base.notify_text_edited(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    root,
+                    editor,
+                    ChangeSource::Programmatic,
+                );
+            }
+            match result {
+                ActionResult::Widget(request) => Ok(session.ui.run_semantic_action(request)),
+                ActionResult::Handled | ActionResult::TextEdited(_) => Ok(true),
+                other => Err(StepError::contract(format!(
+                    "AccessKit {action:?} on {target:?} returned {other:?}"
+                ))),
+            }
         })
     }
 

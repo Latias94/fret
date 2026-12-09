@@ -354,6 +354,50 @@ fn pooled_tree_drag_retires_the_source_before_stale_pointer_delivery() {
 }
 
 #[test]
+fn t1_stateful_expansion_seeds_replay_cleanly() {
+    let (_, menu) = stateful_ui(include_bytes!("../corpus/stateful_ui/menu-corridor-chaos"));
+    assert_eq!(menu.menu_hover_switches, 1);
+    assert_eq!(menu.menu_corridor_wheels, 1);
+    assert_eq!(menu.menu_context_reopens, 1);
+    assert_eq!(menu.menu_reloads, 1);
+
+    let (_, hover_toast) = stateful_ui(include_bytes!(
+        "../corpus/stateful_ui/hover-toast-lifecycle"
+    ));
+    assert_eq!(hover_toast.hover_seat_retirements, 1);
+    assert_eq!(hover_toast.hover_warm_reopens, 1);
+    assert_eq!(hover_toast.toast_timer_resumes, 1);
+    assert_eq!(hover_toast.toast_swipe_dismissals, 1);
+    assert_eq!(hover_toast.toast_slot_reuses, 1);
+
+    let (_, gesture) = stateful_ui(include_bytes!(
+        "../corpus/stateful_ui/nested-drawer-carousel-gestures"
+    ));
+    assert_eq!(gesture.gesture_nest_carousel_wins, 6);
+    assert_eq!(gesture.gesture_nest_drawer_wins, 4);
+    assert_eq!(gesture.gesture_nest_scroll_wins, 2);
+    assert_eq!(gesture.gesture_nest_cancels, 4);
+
+    let (_, form_range) = stateful_ui(include_bytes!(
+        "../corpus/stateful_ui/form-submit-and-range-bounds"
+    ));
+    assert_eq!(form_range.form_validation_receipts, 8);
+    assert_eq!(form_range.form_submit_acks, 1);
+    assert_eq!(form_range.form_submit_rejections, 1);
+    assert_eq!(form_range.form_submit_retirements, 2);
+    assert_eq!(form_range.range_commits, 12);
+    assert_eq!(form_range.range_cancels, 4);
+
+    let (_, game) = stateful_ui(include_bytes!(
+        "../corpus/stateful_ui/game-seat-slot-radial-capture"
+    ));
+    assert_eq!(game.game_seat_retirements, 8);
+    assert_eq!(game.game_slot_transfers, 4);
+    assert_eq!(game.game_radial_selections, 4);
+    assert_eq!(game.game_capture_bindings, 4);
+}
+
+#[test]
 fn vertical_kit_corpus() {
     for seed in [b"\x00\x08", b"\x01\xff", b"\x02\x01"] {
         vertical::replay(seed);

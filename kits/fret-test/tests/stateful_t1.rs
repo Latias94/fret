@@ -151,7 +151,6 @@ fn game_seed_retires_and_reuses_the_seat_without_crossing_mouse_sequences() {
 }
 
 #[test]
-#[ignore = "upstream text-run geometry changes under pure translation"]
 fn accesskit_text_run_on_translation() {
     use std::time::Duration;
 

@@ -1,14 +1,16 @@
 //! Device-aware control interactions through the public input entry points.
 
 mod collection;
-mod form;
+pub(super) mod form;
 mod game;
 mod menu;
 mod overlay;
+pub(super) mod range;
 mod studio;
 
 pub use collection::{CarouselDriver, CollectionDriver, TabsDriver};
 pub use form::FormDriver;
+pub(super) use game::RadialDriver;
 pub use game::{InputCaptureDriver, MultiSeatDriver, SlotTransferDriver, TypewriterDriver};
 pub use menu::MenuDriver;
 pub use overlay::OverlayDriver;
@@ -24,7 +26,7 @@ use fret_core::{
 
 use super::{MatrixSession, Modality, StepError, harness::require};
 
-fn pointer(modality: Modality) -> Option<PointerId> {
+pub(in crate::matrix) fn pointer(modality: Modality) -> Option<PointerId> {
     match modality {
         Modality::Mouse => Some(PointerId::Mouse),
         Modality::Touch => Some(PointerId::Touch(1)),
@@ -32,7 +34,7 @@ fn pointer(modality: Modality) -> Option<PointerId> {
     }
 }
 
-fn press(
+pub(in crate::matrix) fn press(
     session: &mut MatrixSession<'_>,
     endpoint: &str,
     pointer: PointerId,
@@ -54,7 +56,7 @@ fn press(
     Ok(point)
 }
 
-fn release(
+pub(in crate::matrix) fn release(
     session: &mut MatrixSession<'_>,
     endpoint: &str,
     pointer: PointerId,
@@ -67,7 +69,10 @@ fn release(
     Ok(())
 }
 
-fn key(session: &mut MatrixSession<'_>, key: KeyCode) -> Result<(), StepError> {
+pub(in crate::matrix) fn key(
+    session: &mut MatrixSession<'_>,
+    key: KeyCode,
+) -> Result<(), StepError> {
     session.step_and_audit(&format!("key {key:?}"), |ui| {
         let stroke = KeyStroke::logical(key, Default::default());
         ui.dispatch(InputEvent::KeyDown {
@@ -79,7 +84,7 @@ fn key(session: &mut MatrixSession<'_>, key: KeyCode) -> Result<(), StepError> {
     })
 }
 
-fn navigate(
+pub(in crate::matrix) fn navigate(
     session: &mut MatrixSession<'_>,
     seat: SeatId,
     direction: NavDirection,
@@ -95,7 +100,10 @@ fn navigate(
     Ok(())
 }
 
-fn confirm(session: &mut MatrixSession<'_>, seat: SeatId) -> Result<(), StepError> {
+pub(in crate::matrix) fn confirm(
+    session: &mut MatrixSession<'_>,
+    seat: SeatId,
+) -> Result<(), StepError> {
     session.dispatch(
         &format!("confirm {seat:?}"),
         InputEvent::Confirm {
@@ -106,7 +114,10 @@ fn confirm(session: &mut MatrixSession<'_>, seat: SeatId) -> Result<(), StepErro
     Ok(())
 }
 
-fn focus(session: &mut MatrixSession<'_>, endpoint: &str) -> Result<(), StepError> {
+pub(in crate::matrix) fn focus(
+    session: &mut MatrixSession<'_>,
+    endpoint: &str,
+) -> Result<(), StepError> {
     let target = session.node(endpoint)?;
     let modality = session.modality();
     let seat = modality.seat();
@@ -154,7 +165,10 @@ fn focus(session: &mut MatrixSession<'_>, endpoint: &str) -> Result<(), StepErro
     }
 }
 
-fn activate(session: &mut MatrixSession<'_>, endpoint: &str) -> Result<(), StepError> {
+pub(in crate::matrix) fn activate(
+    session: &mut MatrixSession<'_>,
+    endpoint: &str,
+) -> Result<(), StepError> {
     let modality = session.modality();
     if let Some(pointer) = pointer(modality) {
         let point = press(session, endpoint, pointer)?;
@@ -178,7 +192,10 @@ fn activate_focused(session: &mut MatrixSession<'_>, endpoint: &str) -> Result<(
 }
 
 // Menus use roving focus. Listboxes and selects can keep focus on their composite owner.
-fn choose_item(session: &mut MatrixSession<'_>, endpoint: &str) -> Result<(), StepError> {
+pub(in crate::matrix) fn choose_item(
+    session: &mut MatrixSession<'_>,
+    endpoint: &str,
+) -> Result<(), StepError> {
     let modality = session.modality();
     if matches!(modality, Modality::Mouse | Modality::Touch) {
         return activate(session, endpoint);

@@ -285,6 +285,8 @@ impl<'a> MatrixRunner<'a> {
     ) -> Result<usize, MatrixFailure> {
         let mut passed = 0;
         for &fixture in fixtures {
+            // Each cell mounts fresh state from the same immutable skin module.
+            let mut compiled = None;
             for &modality in self.config.modalities {
                 for &perturbation in self.config.perturbations {
                     let failure = |step_index, step: &str, error| MatrixFailure {
@@ -297,7 +299,13 @@ impl<'a> MatrixRunner<'a> {
                         source: Box::new(error),
                     };
                     let mut session = catch_contract(|| {
-                        MatrixSession::mount(fixture, modality, perturbation, self.config.oracles)
+                        MatrixSession::mount_cell(
+                            fixture,
+                            modality,
+                            perturbation,
+                            self.config.oracles,
+                            &mut compiled,
+                        )
                     })
                     .map_err(|error| failure(0, "mount", error))?;
                     catch_contract(|| contract(&mut session).and_then(|()| session.finish()))

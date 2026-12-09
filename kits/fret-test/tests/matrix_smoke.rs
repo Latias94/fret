@@ -1,8 +1,15 @@
+#![forbid(unsafe_code)]
 #![cfg(feature = "surface-audit")]
+
+use std::borrow::Cow;
 
 use fret_base::TreeRow;
 use fret_core::{EditPhase, SeatId, UiAction, WakeDemand, WakeReason};
-use fret_data::{DataStore, patch::CustomTagSpec};
+use fret_data::{
+    DataStore,
+    asset::{AssetBytes, AssetProvider, AssetStatus},
+    patch::CustomTagSpec,
+};
 use fret_render::Color;
 use fret_test::matrix::{
     Locator, MatrixConfig, MatrixRunner, MatrixSession, MemoryFixtureAssets, Modality, OracleMask,
@@ -1491,4 +1498,800 @@ fn game_hud_contracts_run_on_both_skins() {
         })
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(passed, tw_fixtures.len() * 3 * PREFERENCES.len());
+}
+
+const STANDARD_INPUTS: &[Modality] = &[
+    Modality::Mouse,
+    Modality::Keyboard,
+    Modality::Touch,
+    Modality::AccessKit,
+];
+const HOVER_INPUTS: &[Modality] = &[Modality::Mouse, Modality::Keyboard, Modality::AccessKit];
+const APP_THEME: &str = "@fret-ui/app/themes/light.fret";
+const STUDIO_THEME: &str = "@fret-ui/studio/themes/light.fret";
+const ICONS: &str = "@fret-ui/icons/index.fret";
+const BUTTON: &str = "@fret-ui/app/components/button.fret";
+const PROGRESS: &str = "@fret-ui/app/components/progress.fret";
+const FIELD: &str = "@fret-ui/app/components/field.fret";
+const OVERLAY_MOTION: &str = "@fret-ui/app/components/overlay_motion.fret";
+
+struct OfficialSkin<'a> {
+    component: &'a str,
+    theme: Option<&'a str>,
+    imports: &'a [&'a str],
+    specimen: &'a str,
+    parked_editor: Option<&'a str>,
+    extra_import: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> OfficialSkin<'a> {
+    fn app(component: &'a str, imports: &'a [&'a str], specimen: &'a str) -> Self {
+        Self {
+            component,
+            theme: Some(APP_THEME),
+            imports,
+            specimen,
+            parked_editor: None,
+            extra_import: None,
+        }
+    }
+
+    fn park_editor(mut self, key: &'a str) -> Self {
+        self.parked_editor = Some(key);
+        self
+    }
+}
+
+fn fixture_source(imports: &str, specimen: &str) -> String {
+    format!(
+        r#"@fret(1)
+import "revision.fret"
+{imports}
+
+action selected(RowKey) = "matrix.selected"
+action submitted() = "matrix.submit"
+action complete(String) = "matrix.complete"
+action held() = "matrix.held"
+
+template Specimen {{
+{specimen}
+}}
+
+export template Main {{
+    col {{
+        width: 100%
+        height: 100%
+        class: "matrix-surface"
+        test-id: "matrix-surface"
+        padding: 24px
+        Specimen
+    }}
+}}
+"#
+    )
+}
+
+fn run_expanded_case(
+    case: &str,
+    official: OfficialSkin<'_>,
+    minimal: &str,
+    locators: &[(&str, Locator<'_>)],
+    config: MatrixConfig<'_>,
+    contract: fn(&mut MatrixSession<'_>) -> Result<(), StepError>,
+) {
+    let mut imports = format!("import \"{}\" as official\n", official.component);
+    if let Some(theme) = official.theme {
+        imports.push_str(&format!("import \"{theme}\"\n"));
+    }
+    if let Some((component, alias)) = official.extra_import {
+        imports.push_str(&format!("import \"{component}\" as {alias}\n"));
+    }
+    let official_source = fixture_source(&imports, official.specimen);
+    let minimal_source = fixture_source("", minimal);
+    let mut provider = fret_ui_assets::BuiltinAssetProvider::new();
+    let assets: Vec<_> = std::iter::once(official.component)
+        .chain(official.theme)
+        .chain(official.imports.iter().copied())
+        .chain(official.extra_import.map(|(uri, _)| uri))
+        .map(|uri| {
+            let AssetStatus::Ready {
+                bytes: AssetBytes::Static(bytes),
+                ..
+            } = provider.fetch(uri)
+            else {
+                panic!("missing official fixture asset {uri}");
+            };
+            let source = std::str::from_utf8(bytes).expect("embedded Fret source is UTF-8");
+            // The editor fixtures exercise input while the caret stays steady at rest.
+            let source = match official.parked_editor.filter(|_| uri == official.component) {
+                Some(key) => {
+                    let attribute = format!("key: \"{key}\"");
+                    assert_eq!(source.matches(&attribute).count(), 1);
+                    Cow::Owned(source.replace(
+                        &attribute,
+                        &format!("{attribute}\n                caret-blink-ms: 0"),
+                    ))
+                }
+                None => Cow::Borrowed(source),
+            };
+            (uri, source)
+        })
+        .collect();
+    let locators: Vec<_> = std::iter::once(SURFACE_LOCATOR)
+        .chain(locators.iter().copied())
+        .collect();
+    let official_files: Vec<_> = [(SURFACE, official_source.as_str()), (REVISION, ORIGINAL)]
+        .into_iter()
+        .chain(assets.iter().map(|(uri, source)| (*uri, source.as_ref())))
+        .collect();
+    let minimal_files = [(SURFACE, minimal_source.as_str()), (REVISION, ORIGINAL)];
+    let libraries = [
+        "@fret-ui/app",
+        "@fret-ui/icons",
+        "@fret-ui/studio",
+        "@fret-ui/game",
+        "@fret-ui/hud",
+    ];
+    let fixtures = [
+        SkinFixture::new(
+            SkinVariant::Official,
+            SURFACE,
+            "Main",
+            SIZE,
+            MemoryFixtureAssets::new(&official_files).with_libraries(&libraries),
+            &locators,
+        ),
+        SkinFixture::new(
+            SkinVariant::MinimalAlt,
+            SURFACE,
+            "Main",
+            SIZE,
+            MemoryFixtureAssets::new(&minimal_files),
+            &locators,
+        ),
+    ]
+    .map(|fixture| fixture.with_reload(RELOAD));
+    let runner = MatrixRunner::new(config);
+    let results = fixtures.map(|fixture| {
+        runner.run(case, &[fixture], |session| {
+            check_environment(session);
+            with_revision_check(session, contract)
+        })
+    });
+    let failures: Vec<_> = results
+        .iter()
+        .filter_map(|result| result.as_ref().err().map(ToString::to_string))
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let passed: usize = results.into_iter().map(Result::unwrap).sum();
+    assert_eq!(
+        passed,
+        fixtures.len() * config.modalities.len() * config.perturbations.len()
+    );
+}
+
+fn expanded_axes(modalities: &[Modality]) -> MatrixConfig<'_> {
+    MatrixConfig {
+        modalities,
+        perturbations: PREFERENCES,
+        ..Default::default()
+    }
+}
+
+const fn part(owner_key: &'static str, part: &'static str) -> Locator<'static> {
+    Locator::Part { owner_key, part }
+}
+
+const fn item(
+    owner_key: &'static str,
+    part: &'static str,
+    item_key: &'static str,
+) -> Locator<'static> {
+    Locator::ItemPart {
+        owner_key,
+        part,
+        item_key,
+    }
+}
+
+const fn first_part(owner_key: &'static str, part: &'static str) -> Locator<'static> {
+    Locator::NthPart {
+        owner_key,
+        part,
+        index: 0,
+    }
+}
+
+#[test]
+fn slider_mouse_contract_on_official_and_minimal_skins() {
+    run_slider_matrix(&[Modality::Mouse]);
+}
+
+#[test]
+fn slider_touch_keyboard_and_accesskit_contract_on_official_and_minimal_skins() {
+    run_slider_matrix(&[Modality::Touch, Modality::Keyboard, Modality::AccessKit]);
+}
+
+fn run_slider_matrix(modalities: &[Modality]) {
+    run_expanded_case(
+        "Slider",
+        OfficialSkin::app(
+            "@fret-ui/app/components/slider.fret",
+            &[FIELD],
+            r#"
+        state level: Value = 40
+        official::Slider(value <=> level, label: "Brightness", step: 5) { root { width: 240px } }
+    "#,
+        ),
+        r#"
+        slider {
+            width: 200px; default-value: 40; min: 0; max: 100; step: 5
+            box @part(track) { width: 200px; height: 24px
+                box @part(thumb) { width: 20px; height: 24px; aria-label: "Brightness" }
+            }
+        }
+    "#,
+        &[("range.handle", first_part("slider", "thumb"))],
+        expanded_axes(modalities),
+        app::run_slider_contract,
+    );
+}
+
+#[test]
+fn split_pane_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "SplitPane",
+        OfficialSkin {
+            component: "@fret-ui/studio/components/split_panel.fret",
+            theme: Some(STUDIO_THEME),
+            imports: &[],
+            specimen: r#"
+            official::SplitPanel(min_first: 40, min_second: 40) {
+                root { width: 288px; height: 120px }
+                slot first { text("Outline") }
+                slot second { text("Inspector") }
+            }
+        "#,
+            parked_editor: None,
+            extra_import: None,
+        },
+        r#"
+        split_pane {
+            width: 280px; height: 120px; min-first: 40; min-second: 40
+            col @part(first) { role: "group"; aria-label: "Outline"; text("Outline") }
+            box @part(handle) { width: 12px; height: 120px; aria-label: "Resize outline" }
+            col @part(second) { text("Inspector") }
+        }
+    "#,
+        &[
+            ("range.handle", part("split_pane", "handle")),
+            ("range.first", part("split_pane", "first")),
+        ],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_split_pane_contract,
+    );
+}
+
+#[test]
+fn scroll_area_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "ScrollArea",
+        OfficialSkin::app(
+            "@fret-ui/app/components/scroll_area.fret",
+            &[],
+            r#"
+        official::ScrollArea(visibility: "always") {
+            root { width: 220px; height: 120px }
+            box { height: 420px; flex-shrink: 0; text("Scrollable log") }
+        }
+    "#,
+        ),
+        r#"
+        scroll_area {
+            width: 210px; height: 116px; visibility: "always"
+            scroll_view @part(viewport) {
+                width: 100%; height: 100%; scroll-axis: "vertical"; focusable: false
+                box { height: 420px; flex-shrink: 0; text("Scrollable log") }
+            }
+            box @part(vertical-track) { width: 12px; height: 100%
+                box @part(vertical-thumb) { width: 12px; aria-label: "Scroll log" }
+            }
+        }
+    "#,
+        &[
+            ("range.handle", part("scroll_area", "vertical-thumb")),
+            ("range.viewport", part("scroll_area", "viewport")),
+        ],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_scroll_area_contract,
+    );
+}
+
+const fn filter_locators(tag: &'static str) -> [(&'static str, Locator<'static>); 5] {
+    [
+        ("filter.trigger", part(tag, "trigger")),
+        ("filter.panel", part(tag, "content")),
+        ("filter.editor", part(tag, "input")),
+        ("filter.hidden", item(tag, "option", "apple")),
+        ("filter.match", item(tag, "option", "pear")),
+    ]
+}
+
+#[test]
+fn combobox_contract_on_official_and_minimal_skins() {
+    run_expanded_case("Combobox", OfficialSkin::app("@fret-ui/app/components/combobox.fret", &[FIELD, OVERLAY_MOTION, ICONS, "@fret-ui/app/components/select.fret"], r#"
+        state fruit: RowKey? = null
+        official::Combobox(value <=> fruit, items: [{ id: "apple", label: "Apple" }, { id: "pear", label: "Pear" }]) {
+            root { width: 240px }
+        }
+    "#).park_editor("combobox_search"), r#"
+        combobox {
+            box @part(trigger) { width: 180px; height: 34px; aria-label: "Choose fruit" }
+            col @part(content) { width: 180px
+                text_input @part(input) { height: 32px; aria-label: "Filter fruit"; caret-blink-ms: 0 }
+                text("Apple") @part(option) { item-key: "apple"; height: 32px }
+                text("Pear") @part(option) { item-key: "pear"; height: 32px }
+            }
+        }
+    "#, &filter_locators("combobox"), expanded_axes(STANDARD_INPUTS), app::run_combobox_contract);
+}
+
+#[test]
+fn command_palette_contract_on_official_and_minimal_skins() {
+    run_expanded_case("CommandPalette", OfficialSkin::app("@fret-ui/app/components/command_palette.fret", &[BUTTON, PROGRESS, FIELD, OVERLAY_MOTION, ICONS], r#"
+        state open: Bool = false
+        official::CommandPalette(open <=> open, items: [{ id: "apple", label: "Apple" }, { id: "pear", label: "Pear" }]) {
+            on select(id) => { set open = false; emit selected(id) }
+        }
+    "#).park_editor("command_palette_search"), r#"
+        state open: Bool = false
+        command_palette {
+            open <=> open
+            authored-results: true
+            button @part(trigger) { width: 140px; height: 34px; label: "Commands" }
+            col @part(content) { width: 220px; aria-label: "Commands"
+                text_input @part(input) { height: 32px; aria-label: "Filter commands"; caret-blink-ms: 0 }
+                col @part(results) {
+                    button @part(option) { item-key: "apple"; label: "Apple"; height: 32px }
+                    button @part(option) { item-key: "pear"; label: "Pear"; height: 32px
+                        on click => { set open = false; emit selected("pear") }
+                    }
+                }
+            }
+        }
+    "#, &filter_locators("command_palette"), expanded_axes(STANDARD_INPUTS), app::run_command_palette_contract);
+}
+
+#[test]
+fn form_and_field_contract_on_official_and_minimal_skins() {
+    let mut skin = OfficialSkin::app(
+        "@fret-ui/app/components/form.fret",
+        &[BUTTON, PROGRESS, ICONS],
+        r#"
+        state name: String = ""
+        official::Form(label: "Registration", show_submit: true) {
+            on submit => emit submitted()
+            fields::Field(label: "Name", required: true, required_message: "Enter your name") {
+                slot default(label_ref) {
+                    text_input { key: "name"; height: 32px; labelled-by: label_ref; value <=> name using change; caret-blink-ms: 0 }
+                }
+            }
+        }
+    "#,
+    );
+    skin.extra_import = Some((FIELD, "fields"));
+    run_expanded_case(
+        "Form/Field",
+        skin,
+        r#"
+        state name: String = ""
+        form {
+            aria-label: "Registration"; flex-direction: "column"
+            on submit => emit submitted()
+            field { required: true; required-message: "Enter your name"; flex-direction: "column"
+                text("Name") @part(label)
+                text_input @part(input) { key: "name"; width: 164px; height: 32px; value <=> name using change; caret-blink-ms: 0 }
+                text("") @part(error)
+            }
+            button @part(trigger) { label: "Submit"; width: 120px; height: 32px }
+        }
+    "#,
+        &[
+            ("form.root", Locator::Control("form")),
+            ("form.editor", Locator::Key("name")),
+            ("form.submit", part("form", "trigger")),
+        ],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_form_contract,
+    );
+}
+
+#[test]
+fn accordion_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "Accordion",
+        OfficialSkin::app(
+            "@fret-ui/app/components/accordion.fret",
+            &[ICONS],
+            r#"
+        state expanded: Value = false
+        official::Accordion(expanded: expanded, items: [
+            { id: "overview", label: "Overview", content: "Project details" },
+            { id: "notes", label: "Notes", content: "Project notes" },
+        ]) {
+            root { width: 260px }
+            on toggle(next) => set expanded = next ?? false
+        }
+    "#,
+        ),
+        r#"
+        accordion {
+            width: 220px; flex-direction: "column"
+            box @part(heading) {
+                box @part(trigger) { item-key: "overview"; aria-label: "Overview"; width: 220px; height: 32px }
+            }
+            col @part(content) { item-key: "overview"; text("Project details") }
+            box @part(heading) {
+                box @part(trigger) { item-key: "notes"; aria-label: "Notes"; width: 220px; height: 32px }
+            }
+            col @part(content) { item-key: "notes"; text("Project notes") }
+        }
+    "#,
+        &[
+            ("accordion.first", item("accordion", "trigger", "overview")),
+            ("accordion.second", item("accordion", "trigger", "notes")),
+            (
+                "accordion.panel_first",
+                item("accordion", "content", "overview"),
+            ),
+            (
+                "accordion.panel_second",
+                item("accordion", "content", "notes"),
+            ),
+        ],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_accordion_contract,
+    );
+}
+
+#[test]
+fn pin_input_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "PinInput",
+        OfficialSkin::app(
+            "@fret-ui/app/components/pin_input.fret",
+            &[FIELD],
+            r#"
+        state code: String = ""
+        official::PinInput(value <=> code, length: 4) { on complete(next) => emit complete(next) }
+    "#,
+        )
+        .park_editor("pin_editor"),
+        r#"
+        pin_input {
+            length: 4; pattern: "numeric"; flex-direction: "column"
+            on complete(next) => emit complete(next)
+            text_input @part(input) { aria-label: "PIN"; width: 144px; height: 32px; caret-blink-ms: 0 }
+            row { gap: 4px
+                text("") @part(slot) { width: 24px; height: 24px }
+                text("") @part(slot) { width: 24px; height: 24px }
+                text("") @part(slot) { width: 24px; height: 24px }
+                text("") @part(slot) { width: 24px; height: 24px }
+            }
+        }
+    "#,
+        &[("pin.editor", part("pin_input", "input"))],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_pin_input_contract,
+    );
+}
+
+#[test]
+fn hold_button_contract_on_official_and_minimal_skins() {
+    let mut config = expanded_axes(STANDARD_INPUTS);
+    config.oracles.mask = config.oracles.mask.without(OracleMask::QUIESCENCE);
+    run_expanded_case(
+        "HoldButton",
+        OfficialSkin::app(
+            BUTTON,
+            &[PROGRESS, ICONS],
+            r#"
+        official::Button(label: "Confirm", hold_ms: 64) { on activate => emit held() }
+    "#,
+        ),
+        r#"
+        hold_button {
+            hold-ms: 64
+            box @part(trigger) { key: "hold_button"; width: 108px; height: 42px; aria-label: "Confirm"; on press => emit held() }
+        }
+    "#,
+        &[("hold.trigger", Locator::Key("hold_button"))],
+        config,
+        app::run_hold_button_contract,
+    );
+}
+
+#[test]
+fn menubar_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "MenuBar",
+        OfficialSkin {
+            component: "@fret-ui/studio/components/menu_bar.fret",
+            theme: Some(STUDIO_THEME),
+            imports: &[ICONS, "@fret-ui/studio/components/context_menu.fret"],
+            specimen: r#"
+            official::MenuBar(menus: [{ id: "file", label: "File", items: [
+                { id: "apple", label: "Open" }, { id: "pear", label: "Save" },
+            ] }])
+        "#,
+            parked_editor: None,
+            extra_import: None,
+        },
+        r#"
+        menu_bar {
+            aria-label: "Main menu"
+            menu @part(entry) {
+                box @part(trigger) { aria-label: "File"; width: 100px; height: 36px }
+                col @part(content) { width: 144px
+                    menu_item @part(entry) { item-key: "apple"; aria-label: "Open"; height: 30px }
+                    menu_item @part(entry) { item-key: "pear"; aria-label: "Save"; height: 30px }
+                }
+            }
+        }
+    "#,
+        &[
+            ("menu.bar", Locator::Control("menu_bar")),
+            ("menu.trigger", part("menu", "trigger")),
+            ("menu.panel", part("menu", "content")),
+            ("menu.second", item("menu", "entry", "pear")),
+        ],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_menu_bar_contract,
+    );
+}
+
+#[test]
+fn context_menu_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "ContextMenu",
+        OfficialSkin::app(
+            "@fret-ui/app/components/menu.fret",
+            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            r#"
+        official::ContextMenu(items: [{ id: "pear", label: "Rename" }]) {
+            on select(id) => emit selected(id)
+        }
+    "#,
+        ),
+        r#"
+        context_menu {
+            button @part(trigger) { label: "Actions"; width: 112px; height: 34px }
+            col @part(content) { width: 132px
+                menu_item @part(entry) { item-key: "pear"; aria-label: "Rename"; height: 34px
+                    on select => emit selected("pear")
+                }
+            }
+        }
+    "#,
+        &[
+            ("menu.trigger", part("context_menu", "trigger")),
+            ("menu.panel", part("context_menu", "content")),
+            ("menu.second", item("context_menu", "entry", "pear")),
+        ],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_context_menu_contract,
+    );
+}
+
+#[test]
+fn drawer_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "Drawer",
+        OfficialSkin::app(
+            "@fret-ui/app/components/edge_overlays.fret",
+            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            r#"
+        state open: Bool = false
+        official::Drawer(open <=> open) { text("Project details") }
+    "#,
+        ),
+        r#"
+        drawer {
+            box @part(trigger) { aria-label: "Details"; width: 120px; height: 36px }
+            col @part(content) { width: 224px; height: 132px; aria-label: "Details"
+                box @part(handle) { height: 16px }
+                text("Project details")
+                box @part(close) { aria-label: "Close"; width: 100px; height: 36px }
+            }
+        }
+    "#,
+        &[
+            ("dialog.trigger", part("drawer", "trigger")),
+            ("dialog.panel", part("drawer", "content")),
+            ("dialog.close", part("drawer", "close")),
+        ],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_dialog_contract,
+    );
+}
+
+#[test]
+fn popover_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "Popover",
+        OfficialSkin::app(
+            "@fret-ui/app/components/popover.fret",
+            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            r#"
+        state open: Bool = false
+        official::Popover(open <=> open) {
+            slot footer { button @part(close) { label: "Close"; width: 100px; height: 34px } }
+        }
+    "#,
+        ),
+        r#"
+        popover {
+            box @part(trigger) { aria-label: "Details"; width: 116px; height: 34px }
+            col @part(content) { width: 180px; aria-label: "Project details"
+                text("Project details")
+                box @part(close) { aria-label: "Close"; width: 100px; height: 34px }
+            }
+        }
+    "#,
+        &[
+            ("overlay.trigger", part("popover", "trigger")),
+            ("overlay.panel", part("popover", "content")),
+            ("overlay.close", part("popover", "close")),
+        ],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_popover_contract,
+    );
+}
+
+const fn hover_locators(tag: &'static str) -> [(&'static str, Locator<'static>); 3] {
+    [
+        ("overlay.trigger", part(tag, "trigger")),
+        ("overlay.panel", part(tag, "content")),
+        ("overlay.other", Locator::Key("other")),
+    ]
+}
+
+#[test]
+fn hover_card_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "HoverCard",
+        OfficialSkin::app(
+            "@fret-ui/app/components/tooltip.fret",
+            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            r#"
+        col { gap: 8px; align-items: "start"
+            official::HoverCard(title: "Project information", delay: 24ms)
+            button { key: "other"; label: "Other"; width: 80px; height: 34px }
+        }
+    "#,
+        ),
+        r#"
+        col { gap: 8px; align-items: "start"
+            hover_card { delay: 24ms
+                box @part(trigger) { aria-label: "Preview"; width: 120px; height: 34px }
+                col @part(content) { width: 180px; aria-label: "Project information"; text("Project information") }
+            }
+            button { key: "other"; label: "Other"; width: 80px; height: 34px }
+        }
+    "#,
+        &hover_locators("hover_card"),
+        expanded_axes(HOVER_INPUTS),
+        app::run_hover_card_contract,
+    );
+}
+
+#[test]
+fn tooltip_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "Tooltip",
+        OfficialSkin::app(
+            "@fret-ui/app/components/tooltip.fret",
+            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            r#"
+        col { gap: 8px; align-items: "start"
+            official::Tooltip(message: "Project help", delay: 24ms)
+            button { key: "other"; label: "Other"; width: 80px; height: 34px }
+        }
+    "#,
+        ),
+        r#"
+        col { gap: 8px; align-items: "start"
+            tooltip { delay: 24ms
+                button @part(trigger) { label: "Help"; width: 108px; height: 34px }
+                text("Project help") @part(content)
+            }
+            button { key: "other"; label: "Other"; width: 80px; height: 34px }
+        }
+    "#,
+        &hover_locators("tooltip"),
+        expanded_axes(HOVER_INPUTS),
+        app::run_tooltip_contract,
+    );
+}
+
+#[test]
+fn toast_viewport_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "ToastViewport",
+        OfficialSkin::app(
+            "@fret-ui/app/components/toast.fret",
+            &[
+                BUTTON,
+                PROGRESS,
+                OVERLAY_MOTION,
+                ICONS,
+                "@fret-ui/app/components/badge.fret",
+                "@fret-ui/app/components/kbd.fret",
+            ],
+            "official::ToastViewport",
+        ),
+        r#"
+        toast_viewport {
+            width: 240px; visible-count: 1; pointer-filter: "ignore-self"
+            row @part(item) { height: 44px; gap: 8px
+                text("") @part(message)
+                button @part(toast-dismiss) { label: "Dismiss"; width: 96px; height: 36px }
+            }
+        }
+    "#,
+        &[
+            ("toast.root", Locator::Control("toast_viewport")),
+            ("toast.item", first_part("toast_viewport", "item")),
+            (
+                "toast.dismiss",
+                first_part("toast_viewport", "toast-dismiss"),
+            ),
+        ],
+        expanded_axes(STANDARD_INPUTS),
+        app::run_toast_viewport_contract,
+    );
+}
+
+#[test]
+fn radial_menu_contract_on_official_and_minimal_skins() {
+    run_expanded_case(
+        "RadialMenu",
+        OfficialSkin {
+            component: "@fret-ui/hud/radial_wheel.fret",
+            theme: None,
+            imports: &[
+                "@fret-ui/game/tokens.fret",
+                "@fret-ui/hud/cue_profiles.fret",
+            ],
+            specimen: r#"
+            official::RadialWheel(items: [{ id: "east", label: "East" }, { id: "west", label: "West" }], size: 200) {
+                on select(id) => emit selected(id)
+            }
+        "#,
+            parked_editor: None,
+            extra_import: None,
+        },
+        r#"
+        radial_menu {
+            width: 190px; height: 190px; aria-label: "Action wheel"; deadzone: 20
+            pointer-filter: "stop"
+            value: null
+            on change(id) => { if (id != null) { emit selected(id ?? "") } }
+            text("East") @part(item) { item-key: "east"; pointer-filter: "ignore-tree"; position: "absolute"; inset-right: 8px; inset-top: 80px }
+            text("West") @part(item) { item-key: "west"; pointer-filter: "ignore-tree"; position: "absolute"; inset-left: 8px; inset-top: 80px }
+        }
+    "#,
+        &[
+            ("radial.root", Locator::Control("radial_menu")),
+            ("radial.east", item("radial_menu", "item", "east")),
+        ],
+        expanded_axes(&[
+            Modality::Mouse,
+            Modality::Keyboard,
+            Modality::Touch,
+            Modality::AccessKit,
+            Modality::Gamepad(SeatId(2)),
+        ]),
+        game::run_radial_menu_contract,
+    );
 }

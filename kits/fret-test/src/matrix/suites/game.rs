@@ -1,13 +1,76 @@
-//! Seat-isolation, inventory transfer, keybind capture, and typewriter contracts for HUD skins.
+//! Seat-isolation, radial menu, inventory transfer, keybind capture, and typewriter contracts.
 
+use fret_a11y::accesskit::Role;
 use fret_core::{NavDirection, UiAction};
 use fret_data::UiValue;
 
 use crate::matrix::{
-    MatrixSession, Perturbation, StepError,
-    drivers::{InputCaptureDriver, MultiSeatDriver, SlotTransferDriver, TypewriterDriver},
+    MatrixSession, Modality, Perturbation, StepError,
+    drivers::{
+        InputCaptureDriver, MultiSeatDriver, RadialDriver, SlotTransferDriver, TypewriterDriver,
+    },
     harness::require,
+    suites::trigger_count,
 };
+
+/// Aims east on a two-sector wheel, checks blur cancellation and confirms `matrix.selected("east")`.
+/// Maps `radial.root` and `radial.east`.
+pub fn run_radial_menu_contract(session: &mut MatrixSession<'_>) -> Result<(), StepError> {
+    let driver = RadialDriver {
+        root: "radial.root",
+        item: "radial.east",
+    };
+    let root = session.node(driver.root)?;
+    let item = session.node(driver.item)?;
+    let select_count = |session: &MatrixSession<'_>| {
+        trigger_count(session, "matrix.selected", Some(&"east".into()))
+    };
+    if session.accesskit().is_some() {
+        require(
+            session
+                .accesskit_node(root)
+                .is_some_and(|node| node.role() == Role::Menu)
+                && session
+                    .accesskit_node(item)
+                    .is_some_and(|node| node.role() == Role::MenuItem),
+            || "radial wheel did not publish Menu and MenuItem roles".into(),
+        )?;
+    }
+    let aimed = |session: &MatrixSession<'_>| {
+        session
+            .tester()
+            .tree
+            .pseudo_state(item)
+            .contains(fret_core::PseudoState::SELECTED)
+    };
+    let mut contact = driver.aim(session)?;
+    if session.modality() != Modality::AccessKit {
+        require(aimed(session), || "east sector was not highlighted".into())?;
+    }
+    require(select_count(session) == 0, || {
+        "aiming activated a command before confirmation".into()
+    })?;
+    session.interrupt()?;
+    if session.perturbation() == Perturbation::WindowBlur {
+        require(!aimed(session), || {
+            "window blur did not clear radial aim".into()
+        })?;
+        if contact.is_some() {
+            driver.select(session, contact)?;
+            require(select_count(session) == 0, || {
+                "stale release selected a radial item after blur".into()
+            })?;
+        }
+        contact = driver.aim(session)?;
+    }
+    require(session.node(driver.root)? == root, || {
+        "radial menu lost its retained root".into()
+    })?;
+    driver.select(session, contact)?;
+    require(select_count(session) == 1, || {
+        "radial menu did not select east exactly once".into()
+    })
+}
 
 /// Moves two gamepad seats independently through `seat.first` and `seat.next`.
 /// `seat.first` is the first focus candidate and `seat.next` is its down neighbor.
