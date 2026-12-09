@@ -604,8 +604,7 @@ impl UiTree {
             .and_then(|press| press.sequence);
         let seat = self.pointer_device_seat(device);
         let Ok(id) = self.input.arena.begin_legacy(
-            root,
-            seat,
+            (root, seat),
             (device, pointer, button),
             point,
             self.input_time_ns(),

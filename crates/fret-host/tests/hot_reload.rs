@@ -504,7 +504,15 @@ export template Status { text &status { value: "After" } }"#,
         let path = nested.join("colors.fret");
         let uri = "@hud/ui/themes/colors.fret";
         fs::write(&path, b"original").unwrap();
-        let (mut assets, wake) = watched(&root);
+        let (send, wake) = mpsc::channel();
+        let mut assets = FsAssetProvider::with_wakeup_and_package_policy(
+            &root,
+            fret_host::hot_reload::UnmappedPackagePolicy::WorkspaceFallback,
+            move || {
+                let _ = send.send(());
+            },
+        )
+        .unwrap();
         let rev = ready_bytes(&mut assets, uri, b"original");
 
         fs::write(&path, b"updated!").unwrap();

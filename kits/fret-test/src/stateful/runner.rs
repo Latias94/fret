@@ -54,6 +54,7 @@ fn run(
             oracle.apply(op, &mut frames);
         }
         frames.settle(&mut oracle.ui);
+        oracle.number.reconcile_gamepad_commits(&mut oracle.ui);
         frames.at("variable list");
         oracle.list.check(&oracle.ui, &mut oracle.observed);
         frames.at("virtual tree");
