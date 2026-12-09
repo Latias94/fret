@@ -108,6 +108,7 @@ impl BaseRuntime {
                 unreachable!()
             };
             if menu.closing {
+                self.retarget_pending_submenu_close(branch_root, &mut close);
                 intent.reject(tree);
                 return MenuCloseResult::Handled;
             }
@@ -152,6 +153,42 @@ impl BaseRuntime {
             .map_or(MenuCloseResult::Handled, MenuCloseResult::Edited)
     }
 
+    fn retarget_pending_submenu_close(&mut self, root: NodeId, close: &mut MenuClose) {
+        let Some(MenuAfter::Switch {
+            target: Some(target),
+            contact: Some(contact),
+        }) = &close.after
+        else {
+            return;
+        };
+        if !matches!(target.scope, MenuSwitchScope::Branch(_)) {
+            return;
+        }
+        for id in self.active_edits.iter().copied() {
+            let control = &mut self.controls[id];
+            if control.waiting_for_receipt()
+                && let Some(edit) = control.edit_key()
+                && let Behavior::Menus(menu) = &mut control.behavior
+                && let Some((key, pending)) = &mut menu.completion
+                && *key == edit
+                && pending.steps.last().is_some_and(|step| step.root == root)
+                && (pending.surface, pending.seat) == (close.surface, close.seat)
+                && match &pending.after {
+                    Some(MenuAfter::Switch {
+                        contact: pending, ..
+                    }) => *pending == Some(*contact),
+                    Some(MenuAfter::FocusHovered(hover)) => hover.contact == *contact,
+                    None => pending.reason == ChangeReason::Blur,
+                    _ => false,
+                }
+            {
+                pending.after = close.after.take();
+                pending.focus_intent_revision = close.focus_intent_revision;
+                return;
+            }
+        }
+    }
+
     fn start_menu_close(
         &mut self,
         tree: &mut UiTree,
@@ -166,6 +203,7 @@ impl BaseRuntime {
                 menu.closing = true;
                 menu.hover = None;
                 menu.hover_leave = None;
+                menu.corridor_hovers.clear();
                 menu.context_hold = None;
                 self.timed.remove(&step.id);
             }

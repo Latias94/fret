@@ -114,6 +114,7 @@ pub(super) struct Gamepads {
     states: BTreeMap<SeatId, AxisState>,
     axes: BTreeMap<SeatId, AxisSettings>,
     repeat: BTreeMap<SeatId, GamepadRepeatSettings>,
+    routed_before_motion: bool,
 }
 
 #[derive(Debug, Default)]
@@ -126,14 +127,47 @@ struct AxisState {
     digital_pending: bool,
     hold: Option<DirectionHold>,
     high_deflection: bool,
-    snap_back: Option<(NavDirection, OneShotDeadline)>,
+    snap_back: Option<(NavDirection, NavigationDeadline)>,
 }
 
 #[derive(Debug)]
 struct DirectionHold {
     direction: NavDirection,
-    deadline: OneShotDeadline,
+    deadline: NavigationDeadline,
     interval: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NavigationDeadline {
+    deadline: OneShotDeadline,
+    elapsed_only: bool,
+}
+
+#[derive(Clone, Copy)]
+struct NavigationClock {
+    sample: InputClock,
+    frame_delta: Duration,
+    has_host_time: bool,
+}
+
+impl NavigationClock {
+    fn after(self, delay: Duration) -> NavigationDeadline {
+        let delay = if self.has_host_time {
+            delay
+        } else {
+            delay.saturating_add(self.frame_delta)
+        };
+        NavigationDeadline {
+            deadline: OneShotDeadline::after(self.sample, delay),
+            elapsed_only: !self.has_host_time,
+        }
+    }
+
+    fn is_due(self, deadline: NavigationDeadline) -> bool {
+        let remaining = deadline.deadline.remaining(self.sample);
+        remaining == 0
+            || deadline.elapsed_only && u128::from(remaining) <= self.frame_delta.as_nanos()
+    }
 }
 
 const SNAP_BACK_WINDOW: Duration = Duration::from_millis(80);
@@ -155,7 +189,7 @@ impl AxisState {
         };
     }
 
-    fn update_stick(&mut self, settings: AxisSettings, clock: InputClock) {
+    fn update_stick(&mut self, settings: AxisSettings, clock: NavigationClock) {
         let [x, y] = [self.values[0], self.values[1]];
         let magnitude = settings.magnitude([x, y]);
         if magnitude <= settings.release_threshold {
@@ -164,7 +198,7 @@ impl AxisState {
                 && let Some(index) = OCTANTS.iter().position(|&direction| direction == previous)
             {
                 let opposite = OCTANTS[(index + 4) % OCTANTS.len()];
-                self.snap_back = Some((opposite, OneShotDeadline::after(clock, SNAP_BACK_WINDOW)));
+                self.snap_back = Some((opposite, clock.after(SNAP_BACK_WINDOW)));
             }
             return;
         }
@@ -184,7 +218,7 @@ impl AxisState {
         }
         let next = OCTANTS[(angle.round() as i32).rem_euclid(8) as usize];
         if let Some((opposite, deadline)) = self.snap_back {
-            if opposite == next && !deadline.is_due(clock) {
+            if opposite == next && !clock.is_due(deadline) {
                 return;
             }
             self.snap_back = None;
@@ -197,7 +231,7 @@ impl AxisState {
         &mut self,
         settings: AxisSettings,
         repeat: GamepadRepeatSettings,
-        clock: InputClock,
+        clock: NavigationClock,
     ) -> Option<NavDirection> {
         if std::mem::take(&mut self.stick_pending) {
             self.update_stick(settings, clock);
@@ -210,16 +244,16 @@ impl AxisState {
         if let Some(hold) = &mut self.hold
             && hold.direction == direction
         {
-            if !hold.deadline.is_due(clock) {
+            if !clock.is_due(hold.deadline) {
                 return None;
             }
             // Deliver at most one step after a delayed frame. Accelerate from that sample.
-            hold.deadline = OneShotDeadline::after(clock, hold.interval);
+            hold.deadline = clock.after(hold.interval);
             hold.interval = hold.interval.mul_f64(0.8).max(repeat.min_interval);
         } else {
             self.hold = Some(DirectionHold {
                 direction,
-                deadline: OneShotDeadline::after(clock, repeat.initial_delay),
+                deadline: clock.after(repeat.initial_delay),
                 interval: repeat.repeat_interval,
             });
         }
@@ -377,18 +411,47 @@ impl UiTree {
                     && !state.pending()
                     && self.window_has_focus(root)
                     && self.focused_input_route_policy(root, seat).allows_ui())
-                .then(|| hold.deadline.deadline_ns(clock, now))
+                .then(|| hold.deadline.deadline.deadline_ns(clock, now))
             })
             .min()
     }
 
+    /// Routes gamepad navigation through the frame's controller dispatcher before publication.
+    /// Pass the real delta for the following motion tick, which skips its usual Core dispatch.
+    pub fn route_gamepad_navigation_before_motion(
+        &mut self,
+        frame_delta: Duration,
+        dispatch: impl FnMut(&mut Self, NodeId, InputEvent) -> InputResponse,
+    ) {
+        self.input.gamepads.routed_before_motion = true;
+        let _ = self.dispatch_gamepad_navigation(frame_delta, dispatch);
+    }
+
     pub(crate) fn tick_gamepad_navigation(&mut self) -> bool {
+        if std::mem::take(&mut self.input.gamepads.routed_before_motion) {
+            return false;
+        }
+        self.dispatch_gamepad_navigation(Duration::ZERO, |tree, root, event| {
+            tree.dispatch(root, event, Default::default())
+        })
+    }
+
+    fn dispatch_gamepad_navigation(
+        &mut self,
+        frame_delta: Duration,
+        mut dispatch: impl FnMut(&mut Self, NodeId, InputEvent) -> InputResponse,
+    ) -> bool {
         self.retire_engine_only_gamepad_axes();
-        let clock = self.input_clock();
+        let clock = NavigationClock {
+            sample: self.input_clock(),
+            frame_delta,
+            has_host_time: self.frame_monotonic_ns.is_some(),
+        };
         let Gamepads {
             states,
             axes,
             repeat,
+            ..
         } = &mut self.input.gamepads;
         let directions: SmallVec<[_; 2]> = states
             .iter_mut()
@@ -409,14 +472,14 @@ impl UiTree {
             {
                 let switched =
                     self.active_input_device_for_seat(seat) != ActiveInputDevice::Gamepad;
-                let response = self.dispatch(
+                let response = dispatch(
+                    self,
                     root,
                     InputEvent::Navigate {
                         direction,
                         device: ActiveInputDevice::Gamepad,
                         seat,
                     },
-                    Default::default(),
                 );
                 changed |= response.consumed || switched;
             }

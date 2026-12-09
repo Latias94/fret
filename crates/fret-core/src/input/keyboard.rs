@@ -589,13 +589,14 @@ impl UiTree {
                 let chord_cancelled =
                     available && self.cancel_key_chord_for_mount(root, seat, mount);
                 let interrupted = chord_cancelled
+                    || (if let Some(mount) = mount {
+                        self.cancel_mount_pointers(root, mount, seat)
+                    } else {
+                        self.cancel_seat_pointers(root, seat)
+                    })
                     || primary
-                        && ((if let Some(mount) = mount {
-                            self.cancel_mount_pointers(root, mount)
-                        } else {
-                            self.clear_pointers(root, true)
-                        }) || !editor_overlay
-                            && editing.is_some_and(|id| self.cancel_text_draft(id, source)));
+                        && !editor_overlay
+                        && editing.is_some_and(|id| self.cancel_text_draft(id, source));
                 let dismiss = dismiss.filter(|_| !interrupted);
                 if !interrupted {
                     let closes_menu = dismiss.is_some_and(|layer| layer.kind == LayerKind::Menu);

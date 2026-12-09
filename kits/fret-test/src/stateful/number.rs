@@ -296,6 +296,66 @@ impl NumberEditor {
         self.issue = None;
     }
 
+    pub(super) fn reconcile_gamepad_commits(&mut self, ui: &mut FretTester) {
+        if self.draft.is_some() {
+            return;
+        }
+        let current = state(ui);
+        let Some(key) = current.edit_key() else {
+            return;
+        };
+        if !matches!(
+            current.draft_phase(),
+            Some(DraftPhase::Settling | DraftPhase::AwaitingReceipt)
+        ) {
+            return;
+        }
+        let actions = ui.take_output().actions;
+        let Some(next) = actions.iter().rev().find_map(|action| {
+            let UiAction::SetPath {
+                phase: EditPhase::Commit,
+                path,
+                mode: EditMode::Absolute(UiValue::F64(next)),
+                source_kind: ChangeSource::Gamepad,
+                ..
+            } = action
+            else {
+                return None;
+            };
+            (*path == self.path && ui.base.edit_key_for_action(action) == Some(key))
+                .then_some(*next)
+        }) else {
+            return;
+        };
+        assert!(
+            next.is_finite()
+                && next.fract() == 0.0
+                && (0.0..=100.0).contains(&next)
+                && (next - f64::from(self.accepted)).abs() <= 1.0,
+            "unexpected gamepad numeric step {next} from {}",
+            self.accepted
+        );
+        let canonical = next as u8;
+        let revision = ui.store.revision(self.path).unwrap_or_default() + 1;
+        assert!(
+            ui.base.acknowledge_write(
+                &mut ui.tree,
+                &mut ui.store,
+                key,
+                WriteOutcome::Accepted {
+                    canonical: value(canonical),
+                    revision,
+                },
+            ),
+            "matching gamepad step receipt was ignored"
+        );
+        self.retired = Some(key);
+        self.accepted = canonical;
+        self.receipt_revision = Some(revision);
+        self.source = ChangeSource::Gamepad;
+        self.issue = None;
+    }
+
     pub(super) fn accept_scrub(&mut self, ui: &mut FretTester, key: EditKey, source: ChangeSource) {
         let revision = ui.store.revision(self.path).unwrap_or_default() + 1;
         assert!(ui.base.acknowledge_write(

@@ -718,6 +718,7 @@ impl ScrollOverlay {
 struct Drag {
     device: InputDeviceId,
     pointer: PointerId,
+    seat: SeatId,
     target: NodeId,
     original_target: NodeId,
     axis: Orientation,
@@ -759,6 +760,7 @@ struct Target {
 
 struct RangePress {
     hit: NodeId,
+    seat: SeatId,
     target: Target,
     track: NodeId,
     base: f64,
@@ -780,6 +782,7 @@ impl RangePress {
         Drag {
             device,
             pointer,
+            seat: self.seat,
             target: self.target.node,
             original_target: self.target.node,
             axis: self.target.axis,
@@ -1453,7 +1456,7 @@ impl Range {
         control: &ControlState,
         hit: NodeId,
         point: [f32; 2],
-        surface: NodeId,
+        (surface, seat): (NodeId, SeatId),
     ) -> Option<Target> {
         if let Some(target) = self.target(control, hit) {
             return Some(target);
@@ -1471,7 +1474,7 @@ impl Range {
                     .filter_map(|(index, &thumb)| {
                         let domain = slider.numeric(&values, index);
                         if domain.min >= domain.max
-                            || !tree.can_interact_in(surface, thumb, Interaction::Edit)
+                            || !tree.can_interact_for_seat(surface, seat, thumb, Interaction::Edit)
                         {
                             return None;
                         }
@@ -2152,7 +2155,7 @@ impl BaseRuntime {
         &self,
         tree: &UiTree,
         store: &DataStore,
-        surface: NodeId,
+        (surface, seat): (NodeId, SeatId),
         raw_hit: NodeId,
         pointer: PointerId,
         point: [f32; 2],
@@ -2163,16 +2166,16 @@ impl BaseRuntime {
             return None;
         };
         if range.drag.is_some()
-            || control.draft.is_some() && !self.can_replace_rejected_draft(id, SeatId::PRIMARY)
+            || control.draft.is_some() && !self.can_replace_rejected_draft(id, seat)
             || !control.writable()
             || control.port.is_secret(store)
         {
             return None;
         }
-        let target = range.pick(tree, control, hit, point, surface)?;
+        let target = range.pick(tree, control, hit, point, (surface, seat))?;
         let numeric = range.numeric(target, &control.accepted)?;
         if numeric.min >= numeric.max
-            || !tree.can_interact_for_seat(surface, SeatId::PRIMARY, target.node, Interaction::Edit)
+            || !tree.can_interact_for_seat(surface, seat, target.node, Interaction::Edit)
         {
             return None;
         }
@@ -2212,6 +2215,7 @@ impl BaseRuntime {
             id,
             RangePress {
                 hit: raw_hit,
+                seat,
                 target,
                 track: geometry.node,
                 base: numeric.value,
@@ -2244,7 +2248,10 @@ impl BaseRuntime {
         let Some((id, press)) = self.range_press(
             tree,
             store,
-            sequence.surface,
+            (
+                sequence.surface,
+                tree.pointer_device_seat(sequence.key.device),
+            ),
             collect.target(),
             pointer,
             sequence.down,
@@ -2312,9 +2319,14 @@ impl BaseRuntime {
             }
             (self.range_drags[&contact], drag)
         } else {
-            let Some((id, press)) =
-                self.range_press(input.tree, input.store, input.surface, hit, pointer, point)
-            else {
+            let Some((id, press)) = self.range_press(
+                input.tree,
+                input.store,
+                (input.surface, input.seat),
+                hit,
+                pointer,
+                point,
+            ) else {
                 return false;
             };
             let control = &self.controls[id];
@@ -2371,7 +2383,7 @@ impl BaseRuntime {
         if drag.viewport.is_none() || pointer != PointerId::Mouse {
             let _ = input
                 .tree
-                .set_focus_for_seat(input.surface, SeatId::PRIMARY, drag.target);
+                .set_focus_for_seat(input.surface, drag.seat, drag.target);
         }
         if immediate
             && self
@@ -2412,7 +2424,7 @@ impl BaseRuntime {
                 );
                 drag.scroll_lease.is_some()
             } else {
-                if self.can_replace_rejected_draft(id, SeatId::PRIMARY) {
+                if self.can_replace_rejected_draft(id, drag.seat) {
                     if let Behavior::Range(range) = &mut self.controls[id].behavior {
                         range.drag = None;
                     }
@@ -2426,7 +2438,7 @@ impl BaseRuntime {
                     ControlInput {
                         target: drag.target,
                         source: drag.pointer.source(),
-                        seat: SeatId::PRIMARY,
+                        seat: drag.seat,
                         event: ControlEvent::Begin,
                     },
                     ChangeReason::Drag,
@@ -2511,23 +2523,31 @@ impl BaseRuntime {
             axis: drag.axis,
         };
         if next != drag.target
-            && !input.tree.can_interact_for_seat(
-                input.surface,
-                SeatId::PRIMARY,
-                next,
-                Interaction::Edit,
-            )
+            && !input
+                .tree
+                .can_interact_for_seat(input.surface, drag.seat, next, Interaction::Edit)
         {
             return false;
         }
-        if self.can_replace_rejected_draft(id, SeatId::PRIMARY) {
+        if self.can_replace_rejected_draft(id, drag.seat) {
             self.cancel_edit(input.tree, id, false, ChangeReason::Drag);
         }
         let _ = input
             .tree
-            .set_focus_for_seat(input.surface, SeatId::PRIMARY, drag.target);
-        self.edit_range(input, id, target, next, value, drag.pointer.source())
-            .is_some()
+            .set_focus_for_seat(input.surface, drag.seat, drag.target);
+        self.commit_range(
+            input.tree,
+            input.store,
+            input.surface,
+            id,
+            target,
+            next,
+            drag.seat,
+            drag.pointer.source(),
+            value,
+            ChangeReason::Programmatic,
+        )
+        .is_some()
     }
 
     fn range_drag(&self, contact: PointerContact) -> Option<Drag> {
@@ -2610,7 +2630,7 @@ impl BaseRuntime {
             self.store_range_drag(id, drag);
             let _ = input
                 .tree
-                .set_focus_for_seat(input.surface, SeatId::PRIMARY, drag.target);
+                .set_focus_for_seat(input.surface, drag.seat, drag.target);
         }
         self.preview_range_drag(input, id, point, true);
     }
@@ -2631,7 +2651,7 @@ impl BaseRuntime {
             || control.port.is_secret(input.store)
             || !input.tree.can_interact_for_seat(
                 input.surface,
-                SeatId::PRIMARY,
+                drag.seat,
                 drag.target,
                 Interaction::Edit,
             )
@@ -2648,7 +2668,7 @@ impl BaseRuntime {
                 .is_none_or(|draft| draft.matches_nodes(input.tree, control.root))
                 && input.tree.can_interact_for_seat(
                     input.surface,
-                    SeatId::PRIMARY,
+                    drag.seat,
                     next,
                     Interaction::Edit,
                 );

@@ -11,6 +11,7 @@ use super::*;
 pub(super) struct RowSwipe {
     contact: PointerContact,
     surface: NodeId,
+    seat: SeatId,
     source: OccupantId,
     slot: SlotToken,
     gesture: GestureId,
@@ -87,8 +88,7 @@ impl TreeView {
                     .tree
                     .hit_test_with(input.surface, sample, input.hit_filter)
                 && within(input.tree, hit, parts.item)
-                && let Some(target) =
-                    self.toggle_target(input.tree, input.surface, input.event.seat(), key)
+                && let Some(target) = self.toggle_target(input.tree, input.surface, swipe.seat, key)
             {
                 crossed.push((entry, key.clone(), target));
             }
@@ -124,7 +124,7 @@ impl BaseRuntime {
     ) -> Option<()> {
         let view = self.tree_view(id)?;
         let surface = input.surface;
-        let seat = input.event.seat();
+        let seat = input.seat;
         if !view.swipe_toggle
             || !input.physical_pointer
             || self.part_owner(node).map(|owner| owner.part) != Some(TOGGLE)
@@ -182,6 +182,7 @@ impl BaseRuntime {
         self.tree_view_mut(id)?.rows.as_mut()?.swipe = Some(RowSwipe {
             contact: (input.pointer_device, pointer),
             surface,
+            seat,
             source,
             slot,
             gesture,
@@ -206,7 +207,6 @@ impl BaseRuntime {
 
     pub(super) fn route_tree_swipe(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let surface = input.surface;
-        let seat = input.event.seat();
         let pointer = match *input.event {
             InputEvent::PointerMove { id, .. }
             | InputEvent::PointerCancel { id }
@@ -216,21 +216,18 @@ impl BaseRuntime {
                 ..
             } => id,
             InputEvent::WindowFocus(false) => {
-                self.cancel_tree_swipes(input.tree, surface);
+                self.cancel_tree_swipes(input.tree, surface, None);
                 return false;
             }
-            InputEvent::Cancel {
-                seat: SeatId::PRIMARY,
-                ..
-            } => {
-                return self.cancel_tree_swipes(input.tree, surface);
+            InputEvent::Cancel { .. } => {
+                return self.cancel_tree_swipes(input.tree, surface, Some(input.seat));
             }
             InputEvent::KeyDown { ref stroke, .. }
                 if stroke.key == KeyCode::Escape
                     && !stroke.modifiers.shortcut()
                     && !input.composing =>
             {
-                return self.cancel_tree_swipes(input.tree, surface);
+                return self.cancel_tree_swipes(input.tree, surface, Some(input.seat));
             }
             _ => return false,
         };
@@ -265,6 +262,7 @@ impl BaseRuntime {
             }
         }
         let checked = swipe.checked;
+        let seat = swipe.seat;
         let Some(crossed) = view.visit_swipe_rows(input) else {
             return true;
         };
@@ -285,15 +283,19 @@ impl BaseRuntime {
         true
     }
 
-    fn cancel_tree_swipes(&mut self, tree: &mut UiTree, surface: NodeId) -> bool {
+    fn cancel_tree_swipes(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        seat: Option<SeatId>,
+    ) -> bool {
         let mut cancelled = false;
         for &id in &self.tree_views {
             if let Behavior::TreeView(view) = &mut self.controls[id].behavior
                 && let Some(rows) = &mut view.rows
-                && rows
-                    .swipe
-                    .as_ref()
-                    .is_some_and(|swipe| swipe.surface == surface)
+                && rows.swipe.as_ref().is_some_and(|swipe| {
+                    swipe.surface == surface && seat.is_none_or(|owner| owner == swipe.seat)
+                })
             {
                 rows.retire_swipe(tree);
                 cancelled = true;

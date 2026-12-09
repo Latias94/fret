@@ -913,3 +913,94 @@ fn physical_hover_cue_uses_the_triggering_seat() {
     );
     assert_eq!(tree.active_input_device_for_seat(P1), primary_device);
 }
+
+#[test]
+fn cancel_and_escape_only_release_pointer_captures_for_their_own_seat() {
+    use fret_core::PointerDispatchOptions;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 120.0, 40.0))
+        .unwrap();
+    let first = child(&mut tree, root, 0.0);
+    let second = child(&mut tree, root, 20.0);
+    let p1_device = InputDeviceId(21);
+    let p2_device = InputDeviceId(22);
+    tree.set_pointer_device_seat(p1_device, P1);
+    tree.set_pointer_device_seat(p2_device, P2);
+
+    let p1_capture = PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: first,
+        pointer_lock: false,
+        cancel_on_escape: true,
+    };
+    let p2_capture = PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: second,
+        pointer_lock: false,
+        cancel_on_escape: true,
+    };
+
+    assert!(tree.capture_pointer_for_device(p1_device, p1_capture));
+    assert!(tree.capture_pointer_for_device(p2_device, p2_capture));
+
+    // P1's Escape releases only P1's capture; P2's capture survives intact.
+    let _ = tree.dispatch(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
+            repeat: false,
+        },
+        Default::default(),
+    );
+    assert!(
+        tree.pointer_capture_for_device(p1_device, PointerId::Mouse)
+            .is_none()
+    );
+    assert_eq!(
+        tree.pointer_capture_for_device(p2_device, PointerId::Mouse)
+            .map(|c| c.target),
+        Some(second)
+    );
+
+    // Re-capture for P1; P2's Cancel releases only P2's capture.
+    assert!(tree.capture_pointer_for_device(p1_device, p1_capture));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::Cancel {
+            seat: P2,
+            device: ActiveInputDevice::Gamepad,
+        },
+        Default::default(),
+    );
+    assert!(
+        tree.pointer_capture_for_device(p2_device, PointerId::Mouse)
+            .is_none()
+    );
+    assert_eq!(
+        tree.pointer_capture_for_device(p1_device, PointerId::Mouse)
+            .map(|c| c.target),
+        Some(first)
+    );
+
+    // Sanity check: P1 can still route pointer events to its surviving capture.
+    let response = tree.dispatch_with_pointer_options(
+        root,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [5.0, 5.0],
+        },
+        Default::default(),
+        PointerDispatchOptions {
+            device: Some(p1_device),
+            ..Default::default()
+        },
+    );
+    assert_eq!(response.target, Some(first));
+}

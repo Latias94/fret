@@ -1,6 +1,9 @@
 use std::f32::consts::TAU;
 
-use fret_core::input::{GamepadAxis, GestureSpec, PointerLockCursor};
+use fret_core::{
+    TransactionId,
+    input::{GamepadAxis, GestureSpec, PointerLockCursor},
+};
 
 use super::*;
 
@@ -8,6 +11,8 @@ const SNAP_BACK_LOCKOUT_NS: u64 = 80_000_000;
 const STICK_HIGH_DEFLECTION: f32 = 0.65;
 const STICK_SNAP_OPPOSITE_DOT: f32 = -0.45;
 const STICK_DEFAULT_DEADZONE: f32 = 0.25;
+const TRIGGER_PRESS: f32 = 0.5;
+const TRIGGER_RELEASE: f32 = 0.25;
 
 impl Menus {
     pub(super) fn radial_target(
@@ -17,10 +22,7 @@ impl Menus {
         surface: NodeId,
         seat: SeatId,
     ) -> Option<NodeId> {
-        let aim = self
-            .aims
-            .iter()
-            .find(|aim| (aim.surface, aim.seat) == (surface, seat))?;
+        let aim = self.radial_aim_entry(tree, surface, seat)?;
         let node = aim.node?;
         (tree.semantics_id(node) == aim.identity
             && control.part_key(node) == Some(aim.key.as_str())
@@ -57,10 +59,11 @@ impl Menus {
         self.aims.extend(target);
     }
 
-    fn radial_aim_entry(&self, surface: NodeId, seat: SeatId) -> Option<&RadialAim> {
-        self.aims
-            .iter()
-            .find(|aim| (aim.surface, aim.seat) == (surface, seat))
+    fn radial_aim_entry(&self, tree: &UiTree, surface: NodeId, seat: SeatId) -> Option<&RadialAim> {
+        self.aims.iter().find(|aim| {
+            (aim.surface, aim.seat) == (surface, seat)
+                && aim.seat_generation == tree.input_seat_generation(seat)
+        })
     }
 }
 
@@ -78,50 +81,65 @@ impl BaseRuntime {
             _ => None,
         };
         let mut lost = SmallVec::<[_; 2]>::new();
-        self.radials.retain(|&(device, pointer), id| {
-            let keep = self.controls.get(*id).is_some_and(|control| {
-                (contact == Some((device, pointer))
-                    && released.is_some_and(|capture| capture.target == control.root))
-                    || input
-                        .tree
-                        .pointer_capture_for_device(device, pointer)
-                        .is_some_and(|capture| capture.target == control.root)
-            });
+        self.radials.retain(|&contact, &mut id| {
+            let Some(control) = self.controls.get(id) else {
+                return false;
+            };
+            let Behavior::Menus(menu) = &control.behavior else {
+                return false;
+            };
+            let Some(session) = menu.pointer.filter(|session| session.contact == contact) else {
+                return false;
+            };
+            let matching = session.matches(input);
+            let released = matching && session.accepts_release(input, released, control.root);
+            let cancelled = input.surface == session.surface
+                && match input.event {
+                    InputEvent::WindowFocus(false) => true,
+                    InputEvent::Cancel { seat, .. } => *seat == session.seat,
+                    InputEvent::KeyDown { stroke, .. } => {
+                        input.seat == session.seat
+                            && stroke.key == KeyCode::Escape
+                            && !stroke.modifiers.shortcut()
+                    }
+                    InputEvent::PointerCancel { .. } | InputEvent::PointerLeave { .. } => matching,
+                    _ => false,
+                };
+            let keep = !cancelled
+                && input.tree.interaction_root(control.root) == session.surface
+                && input.tree.pointer_device_seat(contact.0) == session.seat
+                && input.tree.input_seat_generation(session.seat) == session.seat_generation
+                && (released || session.has_capture(input.tree));
             if !keep {
-                lost.push(((device, pointer), *id));
+                lost.push((id, session));
             }
             keep
         });
-        let lost_current = lost.iter().any(|(lost, _)| Some(*lost) == contact);
-        for (lost, id) in lost {
-            if let Some(control) = self.controls.get_mut(id)
-                && let Behavior::Menus(menu) = &mut control.behavior
-                && let Some((owner, surface)) = menu.pointer
-                && owner == lost
-            {
+        let lost_current = lost.iter().any(|(_, session)| session.matches(input));
+        let cancelled_drag = lost
+            .iter()
+            .any(|(_, session)| session.surface == input.surface && session.seat == input.seat);
+        for (id, session) in lost {
+            let control = &mut self.controls[id];
+            if let Behavior::Menus(menu) = &mut control.behavior {
                 menu.pointer = None;
-                self.clear_radial_aim(input.tree, id, surface, SeatId::PRIMARY);
             }
+            session.release(input.tree, control.root);
+            self.clear_radial_aim(input.tree, id, session.surface, session.seat);
         }
         match *input.event {
             InputEvent::Cancel { seat, .. } => {
-                return self
-                    .clear_radial_surface(input.tree, input.surface, Some(seat))
-                    .then_some(true);
+                let cleared = self.clear_radial_surface(input.tree, input.surface, Some(seat));
+                return (cleared || cancelled_drag).then_some(true);
             }
             InputEvent::WindowFocus(false) => {
                 self.clear_radial_surface(input.tree, input.surface, None);
                 return None;
             }
-            _ if lost_current => return Some(true),
-            _ if input.cleanup_only
-                && !matches!(
-                    input.event,
-                    InputEvent::PointerCancel { .. } | InputEvent::PointerLeave { .. }
-                ) =>
-            {
-                return None;
+            _ if lost_current && !matches!(input.event, InputEvent::PointerDown { .. }) => {
+                return Some(true);
             }
+            _ if input.cleanup_only => return None,
             _ => {}
         }
         let Some(contact @ (device, pointer)) = contact else {
@@ -130,10 +148,10 @@ impl BaseRuntime {
             {
                 let seat = input.seat;
                 if input.key() == Some(KeyCode::Escape) {
-                    self.clear_radial_aim(input.tree, id, input.surface, seat);
+                    self.clear_radial_seat(input.tree, id, input.surface, seat);
                     return Some(true);
                 }
-                match input.event {
+                let confirm = match input.event {
                     InputEvent::GamepadAxis {
                         axis:
                             axis @ (GamepadAxis::LeftStickX
@@ -159,65 +177,37 @@ impl BaseRuntime {
                         return Some(true);
                     }
                     InputEvent::GamepadAxis {
-                        axis: GamepadAxis::L2 | GamepadAxis::R2,
-                        value,
+                        axis: axis @ (GamepadAxis::L2 | GamepadAxis::R2),
                         ..
-                    } if *value < 0.25 => {
-                        let aimed = {
-                            let control = &self.controls[id];
-                            match &control.behavior {
-                                Behavior::Menus(menu) => {
-                                    menu.radial_target(input.tree, control, input.surface, seat)
-                                }
-                                _ => None,
-                            }
-                        };
-                        if let Some(target) = aimed {
-                            self.clear_radial_aim(input.tree, id, input.surface, seat);
-                            let _ = self.activate_menus(
-                                input.tree,
-                                input.store,
-                                input.surface,
-                                id,
-                                target,
-                                seat,
-                                ChangeSource::Gamepad,
-                                false,
-                            );
-                            return Some(true);
-                        }
-                    }
+                    } => self
+                        .sample_radial_trigger(input, id, *axis)
+                        .then_some(ChangeSource::Gamepad),
                     InputEvent::Navigate { direction, .. } => {
                         if self.step_radial_ring(input.tree, input.surface, seat, id, *direction) {
                             return Some(true);
                         }
+                        None
                     }
-                    InputEvent::Confirm { device, .. } => {
-                        let aimed = {
-                            let control = &self.controls[id];
-                            match &control.behavior {
-                                Behavior::Menus(menu) => {
-                                    menu.radial_target(input.tree, control, input.surface, seat)
-                                }
-                                _ => None,
-                            }
-                        };
-                        if let Some(target) = aimed {
-                            self.clear_radial_aim(input.tree, id, input.surface, seat);
-                            let _ = self.activate_menus(
-                                input.tree,
-                                input.store,
-                                input.surface,
-                                id,
-                                target,
-                                seat,
-                                device.source(),
-                                false,
-                            );
-                            return Some(true);
-                        }
-                    }
-                    _ => {}
+                    InputEvent::Confirm { device, .. } => Some(device.source()),
+                    _ => None,
+                };
+                let control = &self.controls[id];
+                if let Some(source) = confirm
+                    && let Behavior::Menus(menu) = &control.behavior
+                    && let Some(target) =
+                        menu.radial_target(input.tree, control, input.surface, seat)
+                {
+                    let _ = self.activate_menus(
+                        input.tree,
+                        input.store,
+                        input.surface,
+                        id,
+                        target,
+                        seat,
+                        source,
+                        false,
+                    );
+                    return Some(true);
                 }
                 if let Some(KeyCode::Arrow(direction)) = input.key()
                     && input.tree.input_control_key().is_some()
@@ -256,13 +246,7 @@ impl BaseRuntime {
                 ..
             }
         );
-        if menu
-            .pointer
-            .is_some_and(|(_, owner_surface)| owner_surface != surface)
-        {
-            return None;
-        }
-        let session = Some((contact, surface));
+        let session = menu.pointer.filter(|session| session.matches(input));
         let point = match input.event {
             InputEvent::PointerDown {
                 button: PointerButton::Primary,
@@ -309,22 +293,28 @@ impl BaseRuntime {
                 ) {
                     return None;
                 }
+                let capture_token = input
+                    .tree
+                    .controller_capture_token_for_device(device, pointer)?;
                 if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
-                    menu.pointer = session;
+                    menu.pointer = Some(RadialPointer {
+                        seat,
+                        seat_generation: input.tree.input_seat_generation(seat),
+                        surface,
+                        contact,
+                        capture_token,
+                    });
                 }
                 self.radials.insert(contact, id);
-                Some(*point)
+                *point
             }
-            InputEvent::PointerMove { point, .. } if menu.pointer == session => Some(*point),
+            InputEvent::PointerMove { point, .. } if session.is_some() => *point,
             InputEvent::PointerUp {
                 button: PointerButton::Primary,
                 point,
                 ..
-            } if menu.pointer == session => Some(*point),
-            InputEvent::PointerCancel { .. } | InputEvent::PointerLeave { .. }
-                if menu.pointer == session =>
-            {
-                None
+            } if session.is_some_and(|session| session.accepts_release(input, released, root)) => {
+                *point
             }
             _ => return None,
         };
@@ -332,16 +322,15 @@ impl BaseRuntime {
         let Behavior::Menus(menu) = &control.behavior else {
             return None;
         };
-        let vector = point.and_then(|point| {
-            let bounds = input.tree.bounds(root)?;
+        let vector = input.tree.bounds(root).map(|bounds| {
             let point = input.tree.layout_point(root, point).unwrap_or(point);
-            Some([
+            [
                 point[0] - (bounds.x + bounds.width * 0.5),
                 point[1] - (bounds.y + bounds.height * 0.5),
-            ])
+            ]
         });
         let sector_at = |filter: Option<&HitFilter<'_>>| {
-            std::iter::successors(input.tree.hit_test_with(surface, point?, filter), |&node| {
+            std::iter::successors(input.tree.hit_test_with(surface, point, filter), |&node| {
                 input.tree.parent(node)
             })
             .take_while(|&node| node != root)
@@ -362,10 +351,7 @@ impl BaseRuntime {
                 })
             })
             .filter(|&target| {
-                (!release
-                    || point.is_some_and(|point| {
-                        release_allows_target(input.tree, point, target, input.hit_filter)
-                    }))
+                (!release || release_allows_target(input.tree, point, target, input.hit_filter))
                     && input.tree.can_interact_for_seat(
                         surface,
                         seat,
@@ -385,11 +371,10 @@ impl BaseRuntime {
                 .and_then(|gesture| input.tree.gesture_arena().sequence(gesture))
                 .is_some_and(|sequence| sequence.max_excursion > 0.0)
             && chosen.is_some_and(|target| {
-                point.is_some_and(|point| {
-                    release_allows_target(input.tree, point, target, input.hit_filter)
-                }) && input
-                    .tree
-                    .can_interact_for_seat(surface, seat, target, Interaction::Edit)
+                release_allows_target(input.tree, point, target, input.hit_filter)
+                    && input
+                        .tree
+                        .can_interact_for_seat(surface, seat, target, Interaction::Edit)
             })
             && control.writable()
             && !control.port.is_secret(input.store);
@@ -397,14 +382,12 @@ impl BaseRuntime {
         let active = chosen
             .filter(|_| !terminal)
             .and_then(|node| radial_aim(input.tree, &control.keys, surface, seat, node));
-        if (terminal || point.is_none())
+        if terminal
             && let Behavior::Menus(menu) = &mut self.controls[id].behavior
+            && let Some(session) = menu.pointer.take()
         {
-            menu.pointer = None;
             self.radials.remove(&contact);
-            let _ = input
-                .tree
-                .release_pointer_capture_for_device(device, pointer, root);
+            session.release(input.tree, root);
         }
         self.set_radial_aim(input.tree, id, surface, seat, active);
         if terminal && let Some(target) = chosen {
@@ -420,6 +403,46 @@ impl BaseRuntime {
             );
         }
         Some(true)
+    }
+
+    fn sample_radial_trigger(
+        &mut self,
+        input: &RoutedInput<'_>,
+        id: ControlId,
+        axis: GamepadAxis,
+    ) -> bool {
+        let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
+            return false;
+        };
+        let (surface, seat) = (input.surface, input.seat);
+        let value = input.tree.gamepad_axis(seat, axis);
+        let stamp = RadialTriggerPress {
+            surface,
+            seat,
+            axis,
+            seat_generation: input.tree.input_seat_generation(seat),
+            focus_revision: input.tree.focus_revision_for_seat(seat),
+        };
+        let previous = menu
+            .trigger_presses
+            .iter()
+            .position(|press| (press.surface, press.seat, press.axis) == (surface, seat, axis));
+        let released = if value >= TRIGGER_PRESS {
+            if let Some(index) = previous {
+                menu.trigger_presses[index] = stamp;
+            } else {
+                menu.trigger_presses.push(stamp);
+            }
+            false
+        } else if value < TRIGGER_RELEASE
+            && let Some(index) = previous
+        {
+            menu.trigger_presses.swap_remove(index) == stamp
+        } else {
+            return false;
+        };
+        self.track_radial_seat(id, surface, seat);
+        released
     }
 
     /// Updates a radial menu from a caller-supplied stick direction and magnitude.
@@ -485,7 +508,7 @@ impl BaseRuntime {
             STICK_DEFAULT_DEADZONE
         };
         let mag = direction[0].hypot(direction[1]);
-        let prev = menu.radial_aim_entry(surface, seat).cloned();
+        let prev = menu.radial_aim_entry(tree, surface, seat).cloned();
         let prev_dir = prev.as_ref().and_then(|entry| entry.stick_dir);
         let prev_mag = prev.as_ref().map_or(0.0, |entry| entry.peak_mag);
         let prev_lockout = prev.as_ref().map_or(0, |entry| entry.snap_lockout_until_ns);
@@ -502,6 +525,12 @@ impl BaseRuntime {
                 entry.peak_mag = 0.0;
                 entry.snap_lockout_until_ns = lockout;
                 self.set_radial_aim(tree, id, surface, seat, Some(entry));
+            } else if menu
+                .aims
+                .iter()
+                .any(|aim| (aim.surface, aim.seat) == (surface, seat))
+            {
+                self.clear_radial_aim(tree, id, surface, seat);
             }
             return self
                 .controls
@@ -640,10 +669,24 @@ impl BaseRuntime {
             .collect();
         for &key @ (_, seat) in &keys {
             for id in self.radial_aims.remove(&key).unwrap_or_default() {
-                self.clear_radial_aim(tree, id, surface, seat);
+                self.clear_radial_seat(tree, id, surface, seat);
             }
         }
         !keys.is_empty()
+    }
+
+    fn clear_radial_seat(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        surface: NodeId,
+        seat: SeatId,
+    ) {
+        if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
+            menu.trigger_presses
+                .retain(|press| (press.surface, press.seat) != (surface, seat));
+        }
+        self.clear_radial_aim(tree, id, surface, seat);
     }
 
     fn set_radial_aim(
@@ -658,28 +701,89 @@ impl BaseRuntime {
             && let Some(control) = self.controls.get_mut(id)
             && let Behavior::Menus(menu) = &mut control.behavior
         {
-            let key = (surface, seat);
-            if aim.is_some() {
-                let active = self.radial_aims.entry(key).or_default();
-                if !active.contains(&id) {
-                    active.push(id);
-                }
-            } else if let Some(active) = self.radial_aims.get_mut(&key) {
-                active.retain(|owner| *owner != id);
-                if active.is_empty() {
-                    self.radial_aims.remove(&key);
-                }
-            }
             menu.set_radial_target(surface, seat, aim);
+            self.track_radial_seat(id, surface, seat);
             self.project(tree, id);
         }
     }
+
+    fn track_radial_seat(&mut self, id: ControlId, surface: NodeId, seat: SeatId) {
+        let Behavior::Menus(menu) = &self.controls[id].behavior else {
+            return;
+        };
+        let key = (surface, seat);
+        if menu.aims.iter().any(|aim| (aim.surface, aim.seat) == key)
+            || menu
+                .trigger_presses
+                .iter()
+                .any(|press| (press.surface, press.seat) == key)
+        {
+            let active = self.radial_aims.entry(key).or_default();
+            if !active.contains(&id) {
+                active.push(id);
+            }
+        } else if let Some(active) = self.radial_aims.get_mut(&key) {
+            active.retain(|owner| *owner != id);
+            if active.is_empty() {
+                self.radial_aims.remove(&key);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RadialPointer {
+    seat: SeatId,
+    seat_generation: u64,
+    surface: NodeId,
+    pub(super) contact: PointerContact,
+    capture_token: TransactionId,
+}
+
+impl RadialPointer {
+    fn matches(self, input: &RoutedInput<'_>) -> bool {
+        self.surface == input.surface
+            && self.seat == input.seat
+            && input.pointer_contact() == Some(self.contact)
+    }
+
+    fn accepts_release(
+        self,
+        input: &RoutedInput<'_>,
+        capture: Option<PointerCapture>,
+        root: NodeId,
+    ) -> bool {
+        input.capture_token_before == Some(self.capture_token)
+            && capture.is_some_and(|capture| capture.target == root)
+    }
+
+    fn has_capture(self, tree: &UiTree) -> bool {
+        let (device, pointer) = self.contact;
+        tree.controller_capture_token_for_device(device, pointer) == Some(self.capture_token)
+    }
+
+    pub(super) fn release(self, tree: &mut UiTree, root: NodeId) {
+        if self.has_capture(tree) {
+            let (device, pointer) = self.contact;
+            let _ = tree.release_pointer_capture_for_device(device, pointer, root);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RadialTriggerPress {
+    surface: NodeId,
+    seat: SeatId,
+    axis: GamepadAxis,
+    seat_generation: u64,
+    focus_revision: u64,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct RadialAim {
     pub(super) surface: NodeId,
     pub(super) seat: SeatId,
+    seat_generation: u64,
     node: Option<NodeId>,
     identity: u64,
     key: SmolStr,
@@ -698,6 +802,7 @@ fn radial_aim(
     Some(RadialAim {
         surface,
         seat,
+        seat_generation: tree.input_seat_generation(seat),
         node: Some(node),
         identity: tree.semantics_id(node),
         key: keys.get(&node)?.clone(),
