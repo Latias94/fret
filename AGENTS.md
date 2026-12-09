@@ -9,12 +9,14 @@ cargo test --workspace
 cargo test --manifest-path kits/Cargo.toml --workspace
 cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus
 python3 tools/check_boundaries.py
+python3 tools/check_docs.py
 ```
 
-- Run the format, Clippy (`-D warnings`), and `wasm32-unknown-unknown` checks defined in [CI](.github/workflows/ci.yml).
+- Run the format, Clippy (`-D warnings`), and `wasm32-unknown-unknown` checks defined in [CI](.github/workflows/ci.yml) (set `CARGO_NET_OFFLINE=true` when running `tools/check_boundaries.py` offline).
 - **Fix Once, Ratchet Forever.** Fix systemic authoring, styling, control-protocol, or boundary bugs with a matching `fret check` lint, `fret preview --check` oracle, `check_boundaries.py` rule, or `fret-test` matrix case in the same change.
-- Mirror every add, edit, or delete in `registries/fret-ui-{app,studio,icons}` to the matching folder under `kits/fret-ui-assets/assets/`, then run `cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --test parity`.
-- For rendering, layout, or skin changes, run the relevant `gpu-goldens` commands in [CI](.github/workflows/ci.yml) on a real GPU adapter, inspect rendered PNGs and diffs visually, and check the applicable heap, allocation, and ABI budgets.
+- Mirror every add, edit, or delete across `registries/{fret-ui-app,fret-ui-studio,fret-ui-icons,fret-ui-game,recipes/hud,stories}` to the matching folder under `kits/fret-ui-assets/assets/`, then run `cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --test parity`.
+- For rendering, layout, or skin changes, run the real-GPU tests in [CI](.github/workflows/ci.yml)'s `gpu-goldens` job (`cargo test --locked -p fret-wgpu --test pixel_tests`, `cargo test --locked --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test pixel_goldens`, plus `fret-wgpu` upload/atlas/shader tests such as `wave5c_upload_scroll` and `wave6_plan15a`), inspect rendered PNGs and diffs visually, and check the applicable heap, allocation, and ABI budgets.
+- Consolidate mount/reload options into typed config structs consumed via exhaustive destructuring on reload/rebuild paths, and cover every security or budget tightening helper with monotonicity tests.
 
 ## Boundaries
 
