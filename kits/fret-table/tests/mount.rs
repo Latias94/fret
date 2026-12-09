@@ -449,6 +449,14 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
         Some(&NodeKind::Text("original draft".into()))
     );
     ui.patch(&source);
+    assert_eq!(ui.tree.focused(), Some(first));
+    assert_eq!(
+        ui.tree.kind(first),
+        Some(&NodeKind::Text("original draft".into()))
+    );
+
+    let structural = source.replace("height: 120px", "height: 140px");
+    ui.patch(&structural);
     assert_eq!(ui.tree.focused(), Some(landing));
     for editor in editors {
         assert_eq!(

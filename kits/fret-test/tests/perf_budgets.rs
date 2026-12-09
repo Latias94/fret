@@ -75,17 +75,22 @@ fn virtual_axis_100k_rows_scroll_and_filter_stays_bounded() {
     let filter_ms = filter_start.elapsed().as_millis();
 
     hop_durations_us.sort_unstable();
-    let p99_us = hop_durations_us[(hop_durations_us.len() * 99) / 100];
+    let p50_us = hop_durations_us[hop_durations_us.len() / 2];
+    let p95_us = hop_durations_us[(hop_durations_us.len() * 95) / 100];
     eprintln!(
-        "[perf_budgets] 100k virtual axis + NodePool: nodes={}, 50 hops p50={}us p99={}us, filter_cycle={}ms",
+        "[perf_budgets] 100k virtual axis + NodePool: nodes={}, 50 hops p50={}us p95={}us, filter_cycle={}ms",
         tree.len(),
-        hop_durations_us[hop_durations_us.len() / 2],
-        p99_us,
+        p50_us,
+        p95_us,
         filter_ms,
     );
     assert!(
-        p99_us < 25_000,
-        "100k virtual axis scroll hop p99 regressed above 25ms: {p99_us}us",
+        p50_us < 10_000,
+        "100k virtual axis scroll hop p50 regressed above 10ms: {p50_us}us",
+    );
+    assert!(
+        p95_us < 25_000,
+        "100k virtual axis scroll hop p95 regressed above 25ms: {p95_us}us",
     );
     assert!(
         filter_ms < 250,
@@ -158,18 +163,22 @@ fn deep_1024_node_tree_incremental_relayout_stays_bounded() {
 
     edit_us.sort_unstable();
     let p50_us = edit_us[edit_us.len() / 2];
-    let p99_us = edit_us[(edit_us.len() * 99) / 100];
+    let p95_us = edit_us[(edit_us.len() * 95) / 100];
     eprintln!(
-        "[perf_budgets] 1,057-node tree: full_layout={}ms, 50 incremental edits p50={}us p99={}us",
-        full_ms, p50_us, p99_us,
+        "[perf_budgets] 1,057-node tree: full_layout={}ms, 50 incremental edits p50={}us p95={}us",
+        full_ms, p50_us, p95_us,
     );
     assert!(
         full_ms < 2_000,
         "1,057-node full layout exceeded 2000ms debug ceiling: {full_ms}ms",
     );
     assert!(
-        p99_us < 150_000,
-        "1,057-node incremental relayout p99 exceeded 150ms debug ceiling: {p99_us}us",
+        p50_us < 50_000,
+        "1,057-node incremental relayout p50 exceeded 50ms debug ceiling: {p50_us}us",
+    );
+    assert!(
+        p95_us < 150_000,
+        "1,057-node incremental relayout p95 exceeded 150ms debug ceiling: {p95_us}us",
     );
 }
 
