@@ -1,8 +1,8 @@
-use fret_core::{NodeId, TreeId};
+use fret_core::{NodeId, TreeId, UiTree};
 use thiserror::Error;
 
 use super::{BindingExpr, DataStore, EvalScratch, PathState, Refresh, StagedWrites};
-use crate::value::{PathId, PathOrigin, UiValue, ValueKind, value_is_finite};
+use crate::value::{PathId, PathOrigin, UiValue, ValueKind};
 
 /// A diagnostic view of the last published value and direct graph edges of one store path.
 #[derive(Debug, PartialEq)]
@@ -67,6 +67,9 @@ pub enum InspectionWriteError {
     #[error("an active edit owns this path")]
     /// The field is being edited by another active session.
     ActiveEdit,
+    #[error("the path changed after the draft was opened")]
+    /// The current value revision differs from the edit's baseline.
+    RevisionConflict,
     #[error("expected {expected:?}, received {actual:?}")]
     /// The proposed value does not satisfy the declared kind.
     TypeMismatch {
@@ -91,6 +94,7 @@ impl InspectionWriteError {
             Self::Redacted => "redacted",
             Self::ReadOnly => "read-only",
             Self::ActiveEdit => "active-edit",
+            Self::RevisionConflict => "revision-conflict",
             Self::TypeMismatch { .. } => "type-mismatch",
             Self::NonFinite => "non-finite",
             Self::InvalidProjection => "invalid-projection",
@@ -129,7 +133,26 @@ impl DataStore {
     }
 
     /// Inspects a named path or anonymous projection in the current reactive graph.
+    /// Use [`Self::inspect_path_with_tree`] to account for direct tree removals since the last flush.
     pub fn inspect_path(&self, path: PathId) -> Option<PathInspection<'_>> {
+        self.inspect_path_filtering_tree(path, None)
+    }
+
+    /// Inspects a path and checks subscribers in `tree` against its current live nodes.
+    /// Subscribers in other trees follow the store's most recently observed state.
+    pub fn inspect_path_with_tree(
+        &self,
+        path: PathId,
+        tree: &UiTree,
+    ) -> Option<PathInspection<'_>> {
+        self.inspect_path_filtering_tree(path, Some(tree))
+    }
+
+    fn inspect_path_filtering_tree(
+        &self,
+        path: PathId,
+        live_tree: Option<&UiTree>,
+    ) -> Option<PathInspection<'_>> {
         let index = self.state.interner.index(path)?;
         let slot = &self.state.paths[index];
         let redacted = self.is_diagnostic_redacted(path);
@@ -155,6 +178,7 @@ impl DataStore {
         dependencies.dedup();
         dependents.sort_unstable();
         dependents.dedup();
+        let dropped = self.dropped_mounts.pending_tokens();
         let mut subscribers = Vec::new();
         for (&tree, partition) in &self.trees {
             if !partition.removed.is_live() {
@@ -166,13 +190,20 @@ impl DataStore {
                         .direct
                         .iter()
                         .chain(readers.selectors.values().flatten())
-                        .map(|&(id, _)| {
+                        .filter_map(|&(id, _)| {
                             let binding = &partition.subs.bindings[id];
-                            BindingSubscriber {
+                            if dropped.contains(&binding.owner)
+                                || live_tree.is_some_and(|live| {
+                                    live.id() == tree && live.kind(binding.node).is_none()
+                                })
+                            {
+                                return None;
+                            }
+                            Some(BindingSubscriber {
                                 tree,
                                 node: binding.node,
                                 property: binding.prop.as_str(),
-                            }
+                            })
                         }),
                 );
             }
@@ -207,31 +238,42 @@ impl DataStore {
         path: PathId,
         value: UiValue,
     ) -> Result<bool, InspectionWriteError> {
+        self.edit_inspected_path_at_revision(path, None, value)
+    }
+
+    /// Applies an inspection write if the value revision still matches the draft's baseline.
+    /// A stale revision rejects an edit even if the proposed value equals the current value.
+    pub fn edit_inspected_path_if_revision(
+        &mut self,
+        path: PathId,
+        expected_revision: u64,
+        value: UiValue,
+    ) -> Result<bool, InspectionWriteError> {
+        self.edit_inspected_path_at_revision(path, Some(expected_revision), value)
+    }
+
+    fn edit_inspected_path_at_revision(
+        &mut self,
+        path: PathId,
+        expected_revision: Option<u64>,
+        value: UiValue,
+    ) -> Result<bool, InspectionWriteError> {
         self.reap_dropped_mounts();
         let slot = self.slot(path).ok_or(InspectionWriteError::UnknownPath)?;
         if self.is_diagnostic_redacted(path) {
             return Err(InspectionWriteError::Redacted);
         }
+        if expected_revision.is_some_and(|revision| revision != slot.revision) {
+            return Err(InspectionWriteError::RevisionConflict);
+        }
         self.check_inspection_write_route(path)?;
-        if !value_is_finite(&value) {
-            return Err(InspectionWriteError::NonFinite);
-        }
-        let actual = crate::expr::value_kind(&value);
-        let declared = slot.declared_kind();
-        let mismatch = if let Some(expected) = declared {
-            (!self.accepts(path, actual)).then_some(expected)
-        } else if self.vector_projection(path).is_some() {
-            (!matches!(actual, ValueKind::I64 | ValueKind::U64 | ValueKind::F64))
-                .then_some(ValueKind::F64)
-        } else {
-            self.path_kind(path).filter(|&expected| expected != actual)
+        let inferred_kind = match slot.declared_kind() {
+            Some(_) => None,
+            None if self.vector_projection(path).is_some() => Some(ValueKind::F64),
+            None => self.path_kind(path),
         };
-        if let Some(expected) = mismatch {
-            return Err(InspectionWriteError::TypeMismatch { expected, actual });
-        }
         let mut staged = StagedWrites::default();
-        self.stage_value(&mut staged, path, value)
-            .map_err(|_| InspectionWriteError::InvalidProjection)?;
+        self.stage_value(&mut staged, path, value, inferred_kind)?;
         Ok(self.publish_staged_writes(staged))
     }
 

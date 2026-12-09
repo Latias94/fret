@@ -159,7 +159,7 @@ impl MountedBlueprint {
             }
             !retiring
         });
-        let shifted = (resets.reload && !ancestor_reset)
+        let shifted = (resets.reload.is_structural() && !ancestor_reset)
             .then(|| self.match_shifted_containers(tree, &old, &desired));
         let reserved: FxHashSet<_> = shifted.iter().flatten().flatten().copied().collect();
         let prefix = old
@@ -167,7 +167,7 @@ impl MountedBlueprint {
             .zip(&desired)
             .take_while(|(id, item)| self.nodes[**id].identity == item.node.identity)
             .count();
-        let stable_leaves: FxHashSet<_> = if resets.reload && !ancestor_reset {
+        let stable_leaves: FxHashSet<_> = if resets.reload.is_structural() && !ancestor_reset {
             let mut before = FxHashMap::default();
             let mut after = FxHashMap::default();
             for identity in old.iter().map(|id| &self.nodes[*id].identity) {
@@ -287,7 +287,7 @@ impl MountedBlueprint {
             .filter(|&i| {
                 self.nodes.get(old[i]).is_some_and(|old| {
                     (old.tag != "host_slot" || node.tag == "host_slot")
-                        && (!resets.reload
+                        && (!resets.reload.is_structural()
                             || node.identity.key_kind != crate::patch::IdentityKeyKind::Derived
                             || old
                                 .style
@@ -353,7 +353,7 @@ impl MountedBlueprint {
                 || compatibility != SessionCompatibility::Preserve
                 || resumed;
             if reset {
-                if resets.reload {
+                if resets.reload.is_structural() {
                     let old = &self.nodes[id];
                     let owner_unproved = old.identity.ordinal.is_some()
                         && !item.children.is_empty()
@@ -404,6 +404,13 @@ impl MountedBlueprint {
                     occupant_retired = true;
                 }
                 resets.nodes.insert(id);
+            } else if matches!(resets.reload, ReloadPlan::Unchanged)
+                && node.identity.ordinal.is_some()
+                && tree.drag_source_active(id)
+                && let Some(occupant) = tree.occupant_id(id)
+            {
+                // A positional source can hold a drag lease in another tree.
+                tree.cancel_gestures_for_occupant(occupant);
             }
             id
         } else {
@@ -455,7 +462,7 @@ impl MountedBlueprint {
             resets.nodes.insert(id);
             container_shift = false;
             #[cfg(feature = "hot-reload")]
-            if resets.reload {
+            if resets.reload.is_structural() {
                 resets
                     .reasons
                     .insert(id, crate::patch::ReloadResetReason::OwnerBoundaryReset);
@@ -534,14 +541,14 @@ impl MountedBlueprint {
             item.handlers.take(),
             if reset {
                 crate::patch::events::RouteInstall::Reset
-            } else if resets.style_spans.is_some() {
+            } else if resets.reload.compatible_spans().is_some() {
                 crate::patch::events::RouteInstall::Restyle
             } else {
                 crate::patch::events::RouteInstall::Update
             },
         );
         if authored_route_changed {
-            if resets.reload && old.is_some() {
+            if resets.reload.is_structural() && old.is_some() {
                 #[cfg(feature = "hot-reload")]
                 resets.changed_routes.insert(id);
                 if let Some(drag) = self.drag_rules.get(&id) {
@@ -630,7 +637,7 @@ impl MountedBlueprint {
                 .mount_changes_mut(self.token)
                 .proved_containers
                 .insert(id);
-        } else if !self.container_sites.is_empty() || resets.reload {
+        } else if !self.container_sites.is_empty() || resets.reload.is_structural() {
             store
                 .mount_changes_mut(self.token)
                 .proved_containers

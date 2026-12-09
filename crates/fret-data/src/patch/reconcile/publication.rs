@@ -38,7 +38,7 @@ impl PreparedApply {
             replacement: None,
             container_sites: None,
             themes: None,
-            spans: None,
+            reload: ReloadPlan::RuntimeUpdate,
             #[cfg(feature = "hot-reload")]
             prior: None,
             derived: 0,

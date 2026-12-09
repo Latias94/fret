@@ -348,6 +348,73 @@ impl UiReflect for Entry {
 }
 
 #[test]
+fn switching_selection_retires_widget_gestures_for_the_same_field() {
+    let mut ui = Harness::new();
+    ui.inspector.widgets.register_tag(
+        "curve",
+        FieldWidget {
+            part: "curve".into(),
+            kind: FieldWidgetKind::Curve1D,
+        },
+    );
+    ui.inspector
+        .widgets
+        .tag_field(SchemaId("Entry".into()), "curve", "curve");
+    let mut old_curve = BezierCurve::new(0.0..=1.0, 0.0..=1.0).unwrap();
+    let old_key = old_curve.add_key([0.5, 0.2]).unwrap();
+    let old = ui
+        .inspector
+        .begin_curve("curve", &mut old_curve)
+        .unwrap()
+        .unwrap();
+    assert!(old_curve.drag_key(old_key, [0.7, 0.6]));
+
+    ui.inspector.set_selection(DOCUMENT, [B]);
+    ui.refresh();
+    let mut curve = BezierCurve::new(0.0..=1.0, 0.0..=1.0).unwrap();
+    let key = curve.add_key([0.5, 0.2]).unwrap();
+    let gesture = ui
+        .inspector
+        .begin_curve("curve", &mut curve)
+        .unwrap()
+        .unwrap();
+    assert_ne!(gesture, old);
+    assert!(curve.drag_key(key, [0.8, 0.7]));
+    let encode = |curve: &BezierCurve| {
+        UiValue::List(
+            curve
+                .keys()
+                .iter()
+                .map(|key| UiValue::Vec2(key.position))
+                .collect(),
+        )
+    };
+    let mut sink = ReflectedSink(&mut ui.entries);
+    let old_error = ui
+        .inspector
+        .commit_curve(
+            "curve",
+            &mut old_curve,
+            old,
+            |_| panic!("retired gesture encoded"),
+            &mut sink,
+        )
+        .unwrap_err();
+    assert_eq!(old_error.code, "widget.gesture");
+    assert!(!ui.inspector.cancel_curve("curve", &mut old_curve, old));
+    let expected = encode(&curve);
+    assert!(
+        ui.inspector
+            .commit_curve("curve", &mut curve, gesture, encode, &mut sink)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(ui.entries.0[&target(A)].widget_writes, 0);
+    assert_eq!(ui.entries.0[&target(B)].widget_writes, 1);
+    assert_eq!(ui.entries.0[&target(B)].values["curve"], expected);
+}
+
+#[test]
 fn rejected_canvas_gestures_keep_the_live_drafts_and_begin_snapshots() {
     let mut ui = Harness::new();
     ui.inspector.set_selection(DOCUMENT, [A, B]);

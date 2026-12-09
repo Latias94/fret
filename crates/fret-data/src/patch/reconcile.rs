@@ -170,8 +170,8 @@ data_records! {
     [PartialEq, Eq] enum Change { Spawned, Properties, Removed, }
     [PartialEq, Eq] enum SessionCompatibility { Preserve, Reset, ReplaceOccupant, }
     [Default] struct SessionResets {
-        nodes: FxHashSet<NodeId>, focus: SmallVec<[(SeatId, NodeId); 1]>, reload: bool,
-        style_spans: Option<FxHashMap<Span, Span>>, reversing: SmallVec<[NodeId; 4]>,
+        nodes: FxHashSet<NodeId>, focus: SmallVec<[(SeatId, NodeId); 1]>, reload: ReloadPlan,
+        reversing: SmallVec<[NodeId; 4]>,
         #[cfg(feature = "hot-reload")]
         reasons: FxHashMap<NodeId, super::ReloadResetReason>,
         #[cfg(feature = "hot-reload")]
@@ -229,10 +229,10 @@ impl MountedNode {
             if self.tag != next.tag || self.owner != next.owner || self.writes != next.writes || self.text_edit != next.text_edit {
                 return ReplaceOccupant;
             }
-            let same = if resets.reload {
+            let same = if resets.reload.is_structural() {
                 stable_leaf || !positional && next.identity.ordinal.is_none()
             } else {
-                let span = resets.style_spans.as_ref().and_then(|spans| spans.get(&self.span)).copied().unwrap_or(self.span);
+                let span = resets.reload.compatible_spans().and_then(|spans| spans.get(&self.span)).copied().unwrap_or(self.span);
                 self.identity == next.identity && span == next.span
             };
             if same && !ancestor_reset {
@@ -601,13 +601,35 @@ struct PreparedApply {
     replacement: Option<Arc<CompiledModule>>,
     container_sites: Option<FxHashMap<Span, u8>>,
     themes: Option<ThemeStack>,
-    spans: Option<FxHashMap<Span, Span>>,
+    reload: ReloadPlan,
     #[cfg(feature = "hot-reload")]
     prior: Option<ReloadEvidenceMap>,
     derived: usize,
     notifications: crate::store::MountNotifications,
     closing_layers: SmallVec<[NodeId; 4]>,
     plan: ApplyPlan,
+}
+
+#[derive(Debug, Default)]
+enum ReloadPlan {
+    #[default]
+    RuntimeUpdate,
+    Unchanged,
+    Compatible(FxHashMap<Span, Span>),
+    Structural,
+}
+
+impl ReloadPlan {
+    fn is_structural(&self) -> bool {
+        matches!(self, Self::Structural)
+    }
+
+    fn compatible_spans(&self) -> Option<&FxHashMap<Span, Span>> {
+        match self {
+            Self::Compatible(spans) => Some(spans),
+            _ => None,
+        }
+    }
 }
 
 struct PreparedMount {
@@ -2179,8 +2201,12 @@ impl CompiledModule {
     }
 }
 
-fn style_patch(old: &UiBlueprint, new: &UiBlueprint) -> Option<FxHashMap<Span, Span>> {
-    presentation_spans(old, new, |_, _| false)
+fn plan_reload(old: &UiBlueprint, new: &UiBlueprint) -> ReloadPlan {
+    match presentation_spans(old, new, |_, _| false) {
+        Some(_) if old.declarations == new.declarations => ReloadPlan::Unchanged,
+        Some(spans) => ReloadPlan::Compatible(spans),
+        None => ReloadPlan::Structural,
+    }
 }
 
 fn presentation_spans(
@@ -2209,7 +2235,7 @@ fn presentation_spans(
             _ => return None,
         }
     }
-    (old.declarations != new.declarations).then_some(spans)
+    Some(spans)
 }
 
 fn stylesheet(node: &BlueprintNode) -> bool {
