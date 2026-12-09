@@ -20,8 +20,8 @@ use fret_data::{
 use fret_datetime::{
     CalendarLocaleLabels, CalendarOptions, CalendarSelection, CalendarSelectionMode, CalendarState,
     CalendarView, Date, DateConstraint, DateFieldOptions, DateFieldState, DateFilter,
-    DateFormatSpec, DatePickerState, DateSegment, DateTimePickerState, HourCycle, PickerUpdate,
-    Time, TimeFormatSpec, TimePickerOptions, TimePickerState, TimeSegment,
+    DateFormatSpec, DatePickerState, DateRange, DateSegment, DateTimePickerState, HourCycle,
+    PickerUpdate, Time, TimeFormatSpec, TimePickerOptions, TimePickerState, TimeSegment,
     mount::{
         CalendarTarget, DATETIME_TAGS, DateTimeMount, publish_calendar, publish_date_field,
         publish_date_picker, publish_date_time_picker, publish_time_picker,
@@ -642,11 +642,14 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     assert_eq!(confirm.edits().count(), 0);
     assert!(blocked.is_open());
 
+    let anchor = self::date(27);
+    let endpoint = self::date(25);
     let calendar = CalendarState::new(
-        self::date(27),
+        anchor,
         CalendarOptions {
             selection_mode: CalendarSelectionMode::Range,
             constraint: DateConstraint {
+                min_span: Some(2),
                 filter: Some(DateFilter::Set([self::date(29)].into())),
                 exclude_disabled: true,
                 ..Default::default()
@@ -656,7 +659,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     );
     let mut range = DatePickerState::new(calendar, DateFormatSpec::ISO);
     range.open_calendar();
-    range.click_date(self::date(27));
+    range.click_date(anchor);
     project(&mut tester, &mut mounts, &range, &time);
     apply(&mut tester, &mut bridge, &mut live);
     let crossed = lookup(&bridge, &live, grid)
@@ -681,6 +684,57 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
         bridge.action(&mut tester.tree, crossed_request),
         ActionResult::Ignored
     ));
+
+    assert!(tester.tree.set_focus_in(tester.root(), grid));
+    let dispatch_grid_key = |tester: &mut FretTester, picker: &mut DatePickerState, key| {
+        let stroke = KeyStroke::logical(key, Modifiers::default());
+        let response = tester.dispatch_raw(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        });
+        assert_eq!(response.target, Some(grid));
+        assert!(response.consumed);
+        let update = picker.handle_calendar_key(&stroke.key, stroke.modifiers, false);
+        tester.dispatch_raw(InputEvent::KeyUp { stroke });
+        assert!(update.handled);
+        update
+    };
+    let moved = dispatch_grid_key(&mut tester, &mut range, KeyCode::Arrow(NavDirection::Left));
+    assert_eq!(moved.edits().count(), 0);
+    assert_eq!(range.calendar().focused_date(), endpoint);
+    assert_eq!(
+        range.calendar().selection(),
+        CalendarSelection::RangePending(anchor)
+    );
+    project(&mut tester, &mut mounts, &range, &time);
+    apply(&mut tester, &mut bridge, &mut live);
+
+    let active = live.state().focus().unwrap();
+    let (active_id, active_tree) = active.locate();
+    assert_eq!(
+        lookup(&bridge, &live, grid).data().active_descendant(),
+        Some(active_id)
+    );
+    assert_eq!(active.role(), Role::GridCell);
+    assert_eq!(active.label().as_deref(), Some("Sunday, February 25, 2024"));
+    assert!(!active.is_disabled());
+    assert!(active.data().supports_action(Action::Click));
+    let active_node = bridge.published_node(active_tree, active_id).unwrap();
+    assert_eq!(
+        tester.tree.state_attr(active_node, "data-focused"),
+        Some("true")
+    );
+    assert_eq!(
+        tester.tree.state_attr(active_node, "data-preview"),
+        Some("true")
+    );
+
+    let confirmed = dispatch_grid_key(&mut tester, &mut range, KeyCode::Enter);
+    let expected = CalendarSelection::Range(DateRange::new(anchor, endpoint));
+    let commit = confirmed.edits().next().unwrap();
+    assert_eq!((commit.phase, commit.value), (EditPhase::Commit, expected));
+    assert_eq!(range.value(), expected);
+    assert!(!range.is_open());
 }
 
 #[test]

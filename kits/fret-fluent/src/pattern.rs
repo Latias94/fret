@@ -8,8 +8,59 @@ use intl_pluralrules::PluralCategory;
 
 use crate::{
     FormatError,
-    number::{Number, NumberRules, NumericLiteral},
+    number::{MAX_FRACTION_DIGITS, Number, NumberRules, NumericLiteral, bound_fraction_options},
 };
+
+pub(crate) fn invalid_fraction_option(pattern: &ast::Pattern<&str>) -> Option<&'static str> {
+    pattern.elements.iter().find_map(|element| match element {
+        ast::PatternElement::Placeable { expression } => invalid_expression_option(expression),
+        ast::PatternElement::TextElement { .. } => None,
+    })
+}
+
+fn invalid_expression_option(expression: &ast::Expression<&str>) -> Option<&'static str> {
+    match expression {
+        ast::Expression::Inline(inline) => invalid_inline_option(inline),
+        ast::Expression::Select { selector, variants } => {
+            invalid_inline_option(selector).or_else(|| {
+                variants
+                    .iter()
+                    .find_map(|variant| invalid_fraction_option(&variant.value))
+            })
+        }
+    }
+}
+
+fn invalid_inline_option(inline: &ast::InlineExpression<&str>) -> Option<&'static str> {
+    use ast::InlineExpression;
+
+    let arguments = match inline {
+        InlineExpression::FunctionReference { id, arguments } => {
+            if id.name == "NUMBER" {
+                for arg in &arguments.named {
+                    let option = match arg.name.name {
+                        "minimumFractionDigits" => "minimumFractionDigits",
+                        "maximumFractionDigits" => "maximumFractionDigits",
+                        _ => continue,
+                    };
+                    if !matches!(&arg.value, InlineExpression::NumberLiteral { value }
+                        if value.parse::<f64>().is_ok_and(|n| (0.0..=MAX_FRACTION_DIGITS as f64).contains(&n) && n.fract() == 0.0))
+                    {
+                        return Some(option);
+                    }
+                }
+            }
+            arguments
+        }
+        InlineExpression::TermReference {
+            arguments: Some(arguments),
+            ..
+        } => arguments,
+        InlineExpression::Placeable { expression } => return invalid_expression_option(expression),
+        _ => return None,
+    };
+    arguments.positional.iter().find_map(invalid_inline_option)
+}
 
 pub(crate) struct RenderOptions<'a> {
     pub(crate) rules: &'a NumberRules,
@@ -309,6 +360,7 @@ impl Inline {
                     })
                     .collect::<Option<FluentArgs<'_>>>()?;
                 options.merge(&named);
+                bound_fraction_options(&mut options);
                 Some(Self::NumberCall(Box::new(NumberCall { input, options })))
             }
             _ => None,

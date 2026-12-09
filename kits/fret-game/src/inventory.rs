@@ -1,7 +1,8 @@
 //! Spatial inventory editing and comparison tooltip placement.
 
 use fret_core::{
-    EditSession, InputEvent, KeyCode, NavDirection, SeatId, TransactionId, TransactionSink,
+    EditSession, InputEvent, KeyCode, NavDirection, SeatId, SeatStamp, TransactionId,
+    TransactionSink, TreeId, UiTree,
     behaviors::{Placement, PlacementAdjustments, PlacementSide, compute_placement},
 };
 use fret_render::Rect;
@@ -101,12 +102,43 @@ pub struct InventoryPreview {
 struct GrabBegin {
     item: u64,
     from: InventoryPlacement,
-    seat: SeatId,
+    owner: GrabOwner,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GrabOwner {
+    Standalone(SeatId),
+    Routed { tree: TreeId, stamp: SeatStamp },
+}
+
+impl GrabOwner {
+    fn seat(self) -> SeatId {
+        match self {
+            Self::Standalone(seat) => seat,
+            Self::Routed { stamp, .. } => stamp.seat,
+        }
+    }
+
+    fn is_live(self, tree: Option<&UiTree>) -> bool {
+        match (self, tree) {
+            (Self::Standalone(_), None) => true,
+            (
+                Self::Routed {
+                    tree: origin,
+                    stamp,
+                },
+                Some(tree),
+            ) => tree.id() == origin && tree.is_seat_stamp_live(stamp),
+            _ => false,
+        }
+    }
 }
 
 /// A fixed grid of committed item footprints and one local grab preview.
 /// The host owns stacking, equipping and splitting and publishes their results
 /// through [`Self::set_item`] and [`Self::remove_item`].
+/// For input routed through a [`UiTree`], use [`Self::pick_in`], [`Self::handle_input_in`]
+/// and [`Self::place_in`] to bind the grab to its owning tree and seat generation.
 #[derive(Debug)]
 pub struct InventoryGrid {
     columns: usize,
@@ -214,6 +246,16 @@ impl InventoryGrid {
 
     /// Picks the item under the cursor, snapping the preview to its top-left cell.
     pub fn pick(&mut self, seat: SeatId) -> bool {
+        self.pick_with_tree(None, seat)
+    }
+
+    /// Starts a grab for the given seat's current lifetime in the routing tree.
+    pub fn pick_in(&mut self, tree: &UiTree, seat: SeatId) -> bool {
+        self.refresh(tree);
+        self.pick_with_tree(Some(tree), seat)
+    }
+
+    fn pick_with_tree(&mut self, tree: Option<&UiTree>, seat: SeatId) -> bool {
         if self.edit.is_active() {
             return false;
         }
@@ -221,11 +263,24 @@ impl InventoryGrid {
             return false;
         };
         let from = self.items[&item];
+        let owner = match tree {
+            Some(tree) => GrabOwner::Routed {
+                tree: tree.id(),
+                stamp: tree.seat_stamp(seat),
+            },
+            None => GrabOwner::Standalone(seat),
+        };
         self.edit.begin(
             TransactionId::allocate(),
-            GrabBegin { item, from, seat },
+            GrabBegin { item, from, owner },
             from,
         )
+    }
+
+    /// Discards a grab whose routing tree or seat has changed. Call before projecting a routed
+    /// grid after seat retirement, even if there is no new input.
+    pub fn refresh(&mut self, tree: &UiTree) -> bool {
+        self.cancel_unverified_grab(Some(tree))
     }
 
     pub fn preview(&self) -> Option<InventoryPreview> {
@@ -254,8 +309,26 @@ impl InventoryGrid {
             .is_some_and(|tx| self.edit.cancel(tx).is_some())
     }
 
-    /// Submits a fitting draft once. `Ok(None)` closes an unchanged grab.
+    /// Submits a fitting standalone draft once. `Ok(None)` closes an unchanged grab.
     pub fn place<S: TransactionSink<InventoryMove> + ?Sized>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<Option<S::Receipt>, InventoryPlaceError<S::Rejection>> {
+        self.cancel_unverified_grab(None);
+        self.commit_grab(sink)
+    }
+
+    /// Submits a fitting draft from a live routed grab. A retired grab returns `NoGrab`.
+    pub fn place_in<S: TransactionSink<InventoryMove> + ?Sized>(
+        &mut self,
+        tree: &UiTree,
+        sink: &mut S,
+    ) -> Result<Option<S::Receipt>, InventoryPlaceError<S::Rejection>> {
+        self.refresh(tree);
+        self.commit_grab(sink)
+    }
+
+    fn commit_grab<S: TransactionSink<InventoryMove> + ?Sized>(
         &mut self,
         sink: &mut S,
     ) -> Result<Option<S::Receipt>, InventoryPlaceError<S::Rejection>> {
@@ -269,7 +342,7 @@ impl InventoryGrid {
             return Err(InventoryPlaceError::NoGrab);
         };
         self.check_fit(baseline.item, draft)?;
-        let (GrabBegin { item, from, seat }, to) =
+        let (GrabBegin { item, from, owner }, to) =
             self.edit.commit(tx).ok_or(InventoryPlaceError::NoGrab)?;
         let receipt = if from == to {
             None
@@ -277,7 +350,7 @@ impl InventoryGrid {
             let receipt = sink
                 .apply(InventoryMove {
                     tx,
-                    seat,
+                    seat: owner.seat(),
                     item,
                     from,
                     to,
@@ -290,24 +363,51 @@ impl InventoryGrid {
         Ok(receipt)
     }
 
-    /// Handles focused keyboard input and normalized gamepad events. Returns
+    /// Handles standalone focused keyboard input and normalized gamepad events. Returns
     /// whether the event acted on this grid. The grab belongs to its opening seat.
     pub fn handle_input<S: TransactionSink<InventoryMove> + ?Sized>(
         &mut self,
         event: &InputEvent,
         sink: &mut S,
     ) -> Result<bool, InventoryPlaceError<S::Rejection>> {
+        self.handle_input_with_tree(None, event, sink)
+    }
+
+    /// Handles an event routed to this grid. When input discovers a retired grab, it cancels
+    /// the draft and returns `Ok(false)`.
+    pub fn handle_input_in<S: TransactionSink<InventoryMove> + ?Sized>(
+        &mut self,
+        tree: &UiTree,
+        event: &InputEvent,
+        sink: &mut S,
+    ) -> Result<bool, InventoryPlaceError<S::Rejection>> {
+        self.handle_input_with_tree(Some(tree), event, sink)
+    }
+
+    fn handle_input_with_tree<S: TransactionSink<InventoryMove> + ?Sized>(
+        &mut self,
+        tree: Option<&UiTree>,
+        event: &InputEvent,
+        sink: &mut S,
+    ) -> Result<bool, InventoryPlaceError<S::Rejection>> {
         if matches!(event, InputEvent::WindowFocus(false)) {
             return Ok(self.cancel());
         }
+        if self.cancel_unverified_grab(tree) {
+            return Ok(false);
+        }
         let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
-        if self.edit.baseline().is_some_and(|grab| grab.seat != seat) {
+        if self
+            .edit
+            .baseline()
+            .is_some_and(|grab| grab.owner.seat() != seat)
+        {
             return Ok(false);
         }
         match event {
             InputEvent::Navigate { direction, .. } => Ok(self.navigate(*direction)),
             InputEvent::Cancel { .. } => Ok(self.cancel()),
-            InputEvent::Confirm { .. } => self.confirm(seat, sink),
+            InputEvent::Confirm { .. } => self.confirm(tree, seat, sink),
             InputEvent::KeyDown { stroke, repeat } => match &stroke.key {
                 KeyCode::Arrow(direction) => Ok(self.navigate(*direction)),
                 KeyCode::Escape | KeyCode::GamepadEast => Ok(self.cancel()),
@@ -320,7 +420,7 @@ impl InventoryGrid {
                         KeyCode::Enter
                         | KeyCode::NumpadEnter
                         | KeyCode::Space
-                        | KeyCode::GamepadSouth => self.confirm(seat, sink),
+                        | KeyCode::GamepadSouth => self.confirm(tree, seat, sink),
                         KeyCode::Character(key) if key.eq_ignore_ascii_case("r") => {
                             Ok(self.rotate())
                         }
@@ -335,14 +435,22 @@ impl InventoryGrid {
 
     fn confirm<S: TransactionSink<InventoryMove> + ?Sized>(
         &mut self,
+        tree: Option<&UiTree>,
         seat: SeatId,
         sink: &mut S,
     ) -> Result<bool, InventoryPlaceError<S::Rejection>> {
         if self.edit.is_active() {
-            self.place(sink).map(|_| true)
+            self.commit_grab(sink).map(|_| true)
         } else {
-            Ok(self.pick(seat))
+            Ok(self.pick_with_tree(tree, seat))
         }
+    }
+
+    fn cancel_unverified_grab(&mut self, tree: Option<&UiTree>) -> bool {
+        self.edit
+            .baseline()
+            .is_some_and(|grab| !grab.owner.is_live(tree))
+            && self.cancel()
     }
 
     fn cancel_if_grabbed(&mut self, item: u64) {

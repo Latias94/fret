@@ -3,7 +3,9 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fret_canvas::sample_cubic_at_t;
-use fret_core::{EditPhase, Modifiers, PointerButton, PointerId, TransactionId, TransactionSink};
+use fret_core::{
+    EditPhase, InputDeviceId, Modifiers, PointerButton, PointerId, TransactionId, TransactionSink,
+};
 use fret_graph::{
     ConnectionRejectReason, ConnectionTarget, EdgeDraft, EdgeEnd, EdgeId, GraphConfig,
     GraphController, GraphEdge, GraphEdit, GraphGroup, GraphHit, GraphInput, GraphLabelKind,
@@ -663,16 +665,25 @@ fn captured_pan_applies_the_matching_release_position() {
             .unwrap()
     );
     assert_eq!(graph.view().center(), [before[0] - 12.0, before[1] - 11.0]);
-    send(
-        &mut graph,
-        GraphInput::Release {
-            pointer: MOUSE,
-            button: PointerButton::Middle,
-            position: [325.0, 64.0],
-        },
-        &StateMachine,
-        &mut host,
-    );
+    let middle_release = GraphInput::Release {
+        pointer: MOUSE,
+        button: PointerButton::Middle,
+        position: [325.0, 64.0],
+    };
+    for input in [
+        movement([400.0, 40.0]),
+        middle_release.clone(),
+        GraphInput::PointerCancel { pointer: MOUSE },
+    ] {
+        assert!(
+            !graph
+                .handle_input_for_device(InputDeviceId(17), input, &StateMachine, &mut host)
+                .unwrap()
+        );
+        assert_eq!(graph.view().center(), [before[0] - 12.0, before[1] - 11.0]);
+        assert_eq!(graph.view().captured_pointer(), Some(MOUSE));
+    }
+    send(&mut graph, middle_release, &StateMachine, &mut host);
     assert_eq!(graph.view().center(), [before[0] - 25.0, before[1] - 34.0]);
     assert!(graph.view().captured_pointer().is_none());
     assert!(host.phases.is_empty());

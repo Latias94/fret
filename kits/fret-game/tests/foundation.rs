@@ -12,8 +12,8 @@ use fret_game::chat::{ChatOverlay, ChatTiming};
 use fret_game::hotbar::{CooldownFill, CooldownSlot, Hotbar};
 use fret_game::hud_root::{HudAnchor, HudRoot};
 use fret_game::stack::{
-    ActivatableStack, CameraLookMask, CursorLock, InputActionBar, InputMode, InputPrompt,
-    InputRoutePolicy, PromptDevice, StackError,
+    ActivatableStack, CameraLookMask, CancelOutcome, CursorLock, InputActionBar, InputMode,
+    InputPrompt, InputRoutePolicy, PromptDevice, StackError,
 };
 use fret_render::Rect;
 
@@ -228,6 +228,109 @@ fn refreshing_sibling_stacks_preserves_the_presenters_default_input_route() {
     assert_eq!(tree.seat_default_scope(seat), Some(hud));
     hud_stack.detach(&mut tree).unwrap();
     assert_studio_dispatch(&mut tree);
+}
+
+#[test]
+fn stack_refresh_retires_reused_seat_routes_and_shared_chat() {
+    let mut tree = UiTree::new();
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let hud = node(&mut tree, None, bounds);
+    let chat_root = node(&mut tree, Some(hud), bounds);
+    let primary = SeatId::PRIMARY;
+    let secondary = SeatId(7);
+    let mut stack = ActivatableStack::new(&mut tree, hud, InputRoutePolicy::GAME_ONLY).unwrap();
+    let mut chat = ChatOverlay::new(
+        &mut tree,
+        &stack,
+        chat_root,
+        ChatTiming {
+            hold_seconds: 0.0,
+            fade_in_seconds: 0.0,
+            fade_out_seconds: 0.0,
+        },
+    )
+    .unwrap();
+    stack
+        .set_base_policy_for_seat(&mut tree, secondary, InputRoutePolicy::GAME_AND_UI)
+        .unwrap();
+    for seat in [primary, secondary] {
+        assert!(
+            chat.set_open_for_seat(&mut tree, &mut stack, seat, true)
+                .unwrap()
+        );
+        assert_eq!(tree.seat_default_scope(seat), Some(chat_root));
+        assert_eq!(
+            tree.input_route_policy_for_seat(hud, seat, hud),
+            CoreRoutePolicy::UiOnly
+        );
+    }
+
+    tree.retire_input_seat(secondary);
+    assert!(tree.set_seat_default_scope(secondary, Some(hud)));
+    stack.refresh(&mut tree).unwrap();
+    assert_eq!(stack.active_node_for_seat(secondary), hud);
+    assert_eq!(
+        stack.input_route_policy_for_seat(secondary),
+        InputRoutePolicy::GAME_ONLY
+    );
+    assert_eq!(tree.seat_default_scope(secondary), Some(hud));
+    let routed = tree.dispatch(
+        hud,
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Gamepad,
+            seat: secondary,
+        },
+        Default::default(),
+    );
+    assert_eq!(routed.verdict, RoutingVerdict::PassToEngine);
+    assert!(!routed.consumed);
+    assert_eq!(
+        stack.handle_cancel(&mut tree, secondary),
+        Ok(CancelOutcome::Popped(None))
+    );
+    assert!(!chat.project_for_seat(&stack, secondary).open);
+    assert!(chat.project(&stack).open);
+    assert_eq!(stack.input_route_policy(), InputRoutePolicy::UI_ONLY);
+    assert_eq!(
+        tree.style(chat_root).unwrap().pointer_filter,
+        PointerFilter::Pass
+    );
+    assert!(
+        chat.set_open_for_seat(&mut tree, &mut stack, secondary, true)
+            .unwrap()
+    );
+
+    tree.retire_input_seat(primary);
+    tree.retire_input_seat(secondary);
+    stack.refresh(&mut tree).unwrap();
+    assert_eq!(stack.active_node(), hud);
+    assert_eq!(tree.seat_default_scope(primary), None);
+    assert_eq!(tree.seat_default_scope(secondary), None);
+    assert_eq!(
+        tree.style(chat_root).unwrap().pointer_filter,
+        PointerFilter::IgnoreTree
+    );
+}
+
+#[test]
+fn detaching_a_retired_stack_seat_preserves_its_replacement_scope() {
+    let mut tree = UiTree::new();
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let hud = node(&mut tree, None, bounds);
+    let previous = node(&mut tree, Some(hud), bounds);
+    let menu = node(&mut tree, Some(hud), bounds);
+    let seat = SeatId(7);
+    let mut stack = ActivatableStack::new(&mut tree, hud, InputRoutePolicy::GAME_ONLY).unwrap();
+    assert!(tree.set_seat_default_scope(seat, Some(previous)));
+    stack
+        .push_for_seat(&mut tree, seat, menu, InputRoutePolicy::UI_ONLY)
+        .unwrap();
+    assert_eq!(tree.seat_default_scope(seat), Some(menu));
+
+    tree.retire_input_seat(seat);
+    assert!(tree.set_seat_default_scope(seat, Some(menu)));
+    stack.detach(&mut tree).unwrap();
+    assert_eq!(tree.seat_default_scope(seat), Some(menu));
 }
 
 #[test]

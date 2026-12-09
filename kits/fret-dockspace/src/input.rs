@@ -512,9 +512,9 @@ impl DockInputController {
         dock: &mut Dockspace,
         _chrome: &mut DockChromeState,
         _surface: &SolvedSurface,
-        _point: LogicalPoint,
+        point: LogicalPoint,
         button: PointerButton,
-        _metrics: &dyn LayoutMetrics,
+        metrics: &dyn LayoutMetrics,
     ) -> Result<DockInputOutcome, DockError> {
         let mut outcome = DockInputOutcome::default();
         if button != PointerButton::Primary || !self.primary_press {
@@ -525,6 +525,10 @@ impl DockInputController {
             return Ok(outcome);
         }
         if dock.is_resizing() {
+            if let Err(error) = dock.update_resize(point, metrics) {
+                dock.cancel_resize();
+                return Err(error);
+            }
             outcome.repaint = dock.commit_resize()?;
             return Ok(outcome);
         }

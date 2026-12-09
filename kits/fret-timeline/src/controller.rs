@@ -91,7 +91,7 @@ pub struct TimelineController {
     clipboard: TimelineClipboard,
     selection: SelectionCore<TimelineSelectId>,
     selection_delta: SelectionDelta<TimelineSelectId>,
-    session: EditSession<Gesture, ()>,
+    session: EditSession<(SeatId, Gesture), ()>,
     motion: Vec<(usize, [f64; 2])>,
 }
 
@@ -391,20 +391,33 @@ impl TimelineController {
         self.session.phase()
     }
 
+    /// Starts a playhead scrub for the primary seat.
     pub fn begin_scrub(&mut self, screen_x: f64) -> Result<ScrubEvent, TimelineError> {
+        self.begin_scrub_for_seat(SeatId::PRIMARY, screen_x)
+    }
+
+    /// Starts a playhead scrub owned by `seat`.
+    pub fn begin_scrub_for_seat(
+        &mut self,
+        seat: SeatId,
+        screen_x: f64,
+    ) -> Result<ScrubEvent, TimelineError> {
         self.ensure_idle()?;
         let time = self
             .snapped_screen_time(screen_x)
             .ok_or(TimelineError::InvalidPosition)?;
-        let id = self.begin(Gesture::Scrub {
-            before: self.playhead,
-        });
+        let id = self.begin(
+            seat,
+            Gesture::Scrub {
+                before: self.playhead,
+            },
+        );
         self.playhead = time;
         Ok(self.scrub_event(id, EditPhase::Begin))
     }
 
     pub fn scrub_to(&mut self, id: TransactionId, screen_x: f64) -> Option<ScrubEvent> {
-        if !matches!(self.session.baseline(), Some(Gesture::Scrub { .. })) {
+        if !matches!(self.session.baseline(), Some((_, Gesture::Scrub { .. }))) {
             return None;
         }
         let time = self.snapped_screen_time(screen_x)?;
@@ -415,7 +428,7 @@ impl TimelineController {
     }
 
     pub fn commit_scrub(&mut self, id: TransactionId) -> Option<ScrubEvent> {
-        if !matches!(self.session.baseline(), Some(Gesture::Scrub { .. })) {
+        if !matches!(self.session.baseline(), Some((_, Gesture::Scrub { .. }))) {
             return None;
         }
         self.session.commit(id)?;
@@ -524,18 +537,39 @@ impl TimelineController {
         }
     }
 
-    /// Starts a DopeSheet drag. Moving a selected key preserves the captured selection as a group.
+    /// Starts a DopeSheet drag for the primary seat. A selected key moves with its group.
     pub fn begin_key_drag(
         &mut self,
         anchor: TimelineSelectId,
         screen_x: f64,
     ) -> Result<TransactionId, TimelineError> {
-        self.begin_translation(anchor, screen_x, None)
+        self.begin_key_drag_for_seat(SeatId::PRIMARY, anchor, screen_x)
     }
 
-    /// Starts a CurveEditor drag with time and value deltas from the initial pointer position.
+    /// Starts a DopeSheet drag for `seat`. Dragging a selected key moves the selection as a group.
+    pub fn begin_key_drag_for_seat(
+        &mut self,
+        seat: SeatId,
+        anchor: TimelineSelectId,
+        screen_x: f64,
+    ) -> Result<TransactionId, TimelineError> {
+        self.begin_translation(seat, anchor, screen_x, None)
+    }
+
+    /// Starts a CurveEditor drag for the primary seat with time and value deltas from the pointer.
     pub fn begin_curve_key_drag(
         &mut self,
+        anchor: TimelineSelectId,
+        pointer: [f64; 2],
+        pane: Rect,
+    ) -> Result<TransactionId, TimelineError> {
+        self.begin_curve_key_drag_for_seat(SeatId::PRIMARY, anchor, pointer, pane)
+    }
+
+    /// Starts a CurveEditor drag for `seat` with time and value deltas from the initial pointer.
+    pub fn begin_curve_key_drag_for_seat(
+        &mut self,
+        seat: SeatId,
         anchor: TimelineSelectId,
         pointer: [f64; 2],
         pane: Rect,
@@ -547,11 +581,17 @@ impl TimelineController {
         if !value.is_finite() {
             return Err(TimelineError::InvalidPosition);
         }
-        self.begin_translation(anchor, pointer[0], Some((pane, self.value_axis, value)))
+        self.begin_translation(
+            seat,
+            anchor,
+            pointer[0],
+            Some((pane, self.value_axis, value)),
+        )
     }
 
     fn begin_translation(
         &mut self,
+        seat: SeatId,
         id: TimelineSelectId,
         screen_x: f64,
         value_grab: Option<(Rect, ValueAxisTransform, f64)>,
@@ -563,23 +603,33 @@ impl TimelineController {
             return Err(TimelineError::InvalidPosition);
         }
         if !self.selection.contains(&id) {
-            self.select_live(SeatId::PRIMARY, id, SelectionOp::Replace);
+            self.select_live(seat, id, SelectionOp::Replace);
         }
         let transform = DragTransform::Translate {
             anchor: target.before,
             grab,
             value_grab,
         };
-        Ok(self.begin_key_edit(self.selected_keys(), transform))
+        Ok(self.begin_key_edit(seat, self.selected_keys(), transform))
     }
 
     pub fn selected_time_range(&self) -> Option<TimeRange> {
         key_extent(self.selection.iter().filter_map(|&id| self.drag_key(id)))
     }
 
-    /// Scales the selected keys about the opposite edge of their Begin time extent.
+    /// Scales the selected keys for the primary seat about the opposite edge of their time extent.
     pub fn begin_key_scale(
         &mut self,
+        handle: ScaleHandle,
+        screen_x: f64,
+    ) -> Result<TransactionId, TimelineError> {
+        self.begin_key_scale_for_seat(SeatId::PRIMARY, handle, screen_x)
+    }
+
+    /// Scales the selected keys for `seat` about the opposite edge of their Begin time extent.
+    pub fn begin_key_scale_for_seat(
+        &mut self,
+        seat: SeatId,
         handle: ScaleHandle,
         screen_x: f64,
     ) -> Result<TransactionId, TimelineError> {
@@ -595,6 +645,7 @@ impl TimelineController {
             return Err(TimelineError::InvalidPosition);
         }
         Ok(self.begin_key_edit(
+            seat,
             keys,
             DragTransform::Scale {
                 anchor,
@@ -604,34 +655,45 @@ impl TimelineController {
         ))
     }
 
-    fn begin_key_edit(&mut self, keys: Vec<DragKey>, transform: DragTransform) -> TransactionId {
+    fn begin_key_edit(
+        &mut self,
+        seat: SeatId,
+        keys: Vec<DragKey>,
+        transform: DragTransform,
+    ) -> TransactionId {
         let tracks = keys.iter().map(|key| key.track);
         let tracks = self.capture_tracks(tracks);
         self.motion.clear();
         self.motion.reserve(keys.len());
-        self.begin(Gesture::Edit {
-            kind: EditKind::Keys {
-                keys,
-                time_axis: self.time_axis,
-                transform,
+        self.begin(
+            seat,
+            Gesture::Edit {
+                kind: EditKind::Keys {
+                    keys,
+                    time_axis: self.time_axis,
+                    transform,
+                },
+                tracks,
             },
-            tracks,
-        })
+        )
     }
 
     /// Updates a drag or scale using the axes captured at Begin. An out-of-domain or colliding
     /// time retains the last valid draft for every selected key. Translation snaps one anchor
     /// and preserves spacing.
     pub fn drag_keys(&mut self, id: TransactionId, pointer: [f64; 2]) -> bool {
-        let Some(Gesture::Edit {
-            kind:
-                EditKind::Keys {
-                    keys,
-                    time_axis,
-                    transform,
-                },
-            ..
-        }) = self.session.baseline()
+        let Some((
+            _,
+            Gesture::Edit {
+                kind:
+                    EditKind::Keys {
+                        keys,
+                        time_axis,
+                        transform,
+                    },
+                ..
+            },
+        )) = self.session.baseline()
         else {
             return false;
         };
@@ -712,8 +774,20 @@ impl TimelineController {
         self.session.update_live(id, ())
     }
 
+    /// Starts a tangent edit for the primary seat.
     pub fn begin_tangent_edit(
         &mut self,
+        track: TrackId,
+        key: CurveKeyId,
+        side: TangentSide,
+    ) -> Result<TransactionId, TimelineError> {
+        self.begin_tangent_edit_for_seat(SeatId::PRIMARY, track, key, side)
+    }
+
+    /// Starts a tangent edit owned by `seat`.
+    pub fn begin_tangent_edit_for_seat(
+        &mut self,
+        seat: SeatId,
         track: TrackId,
         key: CurveKeyId,
         side: TangentSide,
@@ -723,14 +797,17 @@ impl TimelineController {
             .drag_key(TimelineSelectId::Key(track, key.into()))
             .ok_or(TimelineError::Uneditable)?;
         let tracks = self.capture_tracks([target.track]);
-        Ok(self.begin(Gesture::Edit {
-            kind: EditKind::Tangent {
-                track: target.track,
-                key,
-                side,
+        Ok(self.begin(
+            seat,
+            Gesture::Edit {
+                kind: EditKind::Tangent {
+                    track: target.track,
+                    key,
+                    side,
+                },
+                tracks,
             },
-            tracks,
-        }))
+        ))
     }
 
     pub fn set_tangent_mode(&mut self, id: TransactionId, mode: CurveTangentMode) -> bool {
@@ -783,10 +860,10 @@ impl TimelineController {
         id: TransactionId,
         sink: &mut S,
     ) -> Result<Option<S::Receipt>, S::Rejection> {
-        if !matches!(self.session.baseline(), Some(Gesture::Edit { .. })) {
+        if !matches!(self.session.baseline(), Some((_, Gesture::Edit { .. }))) {
             return Ok(None);
         }
-        let Some((Gesture::Edit { kind, tracks }, ())) = self.session.commit(id) else {
+        let Some(((_, Gesture::Edit { kind, tracks }), ())) = self.session.commit(id) else {
             return Ok(None);
         };
         let edit = kind.into_edit();
@@ -817,7 +894,8 @@ impl TimelineController {
 
     /// Cancels only the matching gesture. Use this on pointer-capture loss or mount retirement.
     pub fn cancel(&mut self, id: TransactionId) -> Option<TimelineCancel> {
-        match self.session.cancel(id)? {
+        let (_, gesture) = self.session.cancel(id)?;
+        match gesture {
             Gesture::Scrub { before } => {
                 self.playhead = before;
                 Some(TimelineCancel::Scrub(
@@ -870,9 +948,9 @@ impl TimelineController {
         }
     }
 
-    fn begin(&mut self, gesture: Gesture) -> TransactionId {
+    fn begin(&mut self, seat: SeatId, gesture: Gesture) -> TransactionId {
         let id = TransactionId::allocate();
-        let began = self.session.begin(id, gesture, ());
+        let began = self.session.begin(id, (seat, gesture), ());
         debug_assert!(began);
         id
     }
@@ -881,7 +959,8 @@ impl TimelineController {
         if self.session.active_tx() != Some(id) {
             return None;
         }
-        match self.session.baseline()? {
+        let (_, gesture) = self.session.baseline()?;
+        match gesture {
             Gesture::Edit {
                 kind: EditKind::Tangent { track, key, side },
                 ..

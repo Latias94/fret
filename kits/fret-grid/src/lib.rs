@@ -13,7 +13,7 @@ use std::{
 };
 
 use fret_base::{ReadingAnchor, Typeahead};
-use fret_core::UiValue;
+use fret_core::{SeatId, SeatStamp, UiValue};
 use thiserror::Error;
 
 use crate::{
@@ -157,7 +157,7 @@ pub struct Grid {
     item_generation: u64,
     selection: GridSelection,
     marquee_drag: Option<marquee::MarqueeDrag>,
-    typeahead: Typeahead,
+    typeahead: HashMap<SeatId, (SeatStamp, Typeahead)>,
     content_revision: u64,
     options: GridOptions,
     viewport: [f64; 2],
@@ -218,7 +218,7 @@ impl Grid {
             item_generation: 0,
             selection: GridSelection::default(),
             marquee_drag: None,
-            typeahead: Typeahead::default(),
+            typeahead: HashMap::new(),
             content_revision: 0,
             options: GridOptions::default(),
             viewport: [0.0; 2],

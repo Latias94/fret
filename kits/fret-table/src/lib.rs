@@ -304,8 +304,15 @@ impl Table {
         changed
     }
 
-    /// Clamps a finite width to the column's bounds and reports whether it changed.
+    /// Sets an authoritative column width, clamped to its bounds. Returns whether the width changed.
     pub fn set_column_size(&mut self, key: &str, size: f64) -> bool {
+        if size.is_finite() {
+            self.columns.revise(key);
+        }
+        self.resize_column(key, size)
+    }
+
+    fn resize_column(&mut self, key: &str, size: f64) -> bool {
         let changed = self.columns.set_size(key, size);
         if changed {
             self.invalidate_row_measurements();
