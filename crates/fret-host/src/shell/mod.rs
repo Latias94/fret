@@ -235,6 +235,7 @@ records! {
         #[cfg(feature = "devtools")]
         inspector: HostInspector,
         active_touches: Vec<PointerId>,
+        accessibility_scroll: window::AccessibilityScroll,
         clock: SurfaceClock,
         published_actions: Vec<PublishedAction>,
         delivered_edits: EditLeases,
@@ -257,6 +258,7 @@ impl HostedSurface {
                 #[cfg(feature = "devtools")]
                 inspector: HostInspector::default(),
                 active_touches: Vec::new(),
+                accessibility_scroll: Default::default(),
                 clock: SurfaceClock::new(Instant::now()),
                 published_actions: Vec::new(),
                 delivered_edits: EditLeases::default(),

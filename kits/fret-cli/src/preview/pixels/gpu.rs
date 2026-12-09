@@ -1,10 +1,9 @@
-use std::{sync::mpsc, time::Duration};
-
 use fret_core::text::TextLayoutCache;
 use fret_render::{Color, ColorTransfer, DrawCmd, DrawList, Rect, UiSurface};
 use fret_tooling::oracle::warmed_upload_finding;
 use fret_wgpu::{
-    BackdropSource, FrameStats, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer,
+    BackdropSource, FrameStats, PassTargetKey, ReadbackError, Rgba8Readback, UiPassState,
+    UiRenderPass, WgpuUiRenderer,
 };
 
 use super::super::metrics::{GpuAdapter, WorkCounts, WorkStage};
@@ -32,24 +31,19 @@ pub(super) fn rasterize(
     }
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let [width, height] = report.fixture.pixel_size;
-    let row_bytes = width * 4;
-    let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let stride = row_bytes.div_ceil(alignment) * alignment;
-    let buffer_size = u64::from(stride) * u64::from(height);
-    let limits = device.limits();
-    if width.max(height) > limits.max_texture_dimension_2d || buffer_size > limits.max_buffer_size {
-        return Err(format!("preview size {width}x{height} exceeds the GPU device limits").into());
-    }
-
-    let extent = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
+    let readback = match Rgba8Readback::new([width, height], &device.limits()) {
+        Err(ReadbackError::Size(_)) => {
+            return Err(
+                format!("preview size {width}x{height} exceeds the GPU device limits").into(),
+            );
+        }
+        readback => readback?,
     };
+
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Fret preview target"),
-        size: extent,
+        size: readback.extent(),
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -75,46 +69,12 @@ pub(super) fn rasterize(
     } else {
         None
     };
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Fret preview readback"),
-        size: buffer_size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    encoder.copy_texture_to_buffer(
-        target.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: None,
-            },
-        },
-        extent,
-    );
-    let submission = queue.submit([encoder.finish()]);
-    let validation = validation.pop();
-    let (send, receive) = mpsc::sync_channel(1);
-    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-        let _ = send.send(result);
-    });
-    let timeout = Duration::from_secs(10);
-    device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
-        timeout: Some(timeout),
-    })?;
-    if let Some(error) = pollster::block_on(validation) {
+    let bytes = readback.read(&device, &queue, encoder, &target);
+    // Prefer the captured validation error if submission also failed the readback.
+    if let Some(error) = pollster::block_on(validation.pop()) {
         return Err(error.into());
     }
-    receive.recv_timeout(timeout)??;
-    let mapped = buffer.get_mapped_range(..)?;
-    let mut bytes: Vec<_> = mapped
-        .chunks_exact(stride as usize)
-        .flat_map(|row| row[..row_bytes as usize].iter().copied())
-        .collect();
-    drop(mapped);
-    buffer.unmap();
+    let mut bytes = bytes?;
     if let Some(metrics) = &mut report.metrics {
         metrics.push_work(WorkStage::Rasterize, render_work(initial));
         if let Some(stats) = warmed {
@@ -127,13 +87,7 @@ pub(super) fn rasterize(
             ));
         }
     }
-    for pixel in bytes.as_chunks_mut::<4>().0 {
-        if (1..255).contains(&pixel[3]) {
-            let color = Color::from_srgb8(pixel[0], pixel[1], pixel[2], pixel[3]);
-            let straight = [color.r, color.g, color.b].map(|channel| srgb_byte(channel / color.a));
-            pixel[..3].copy_from_slice(&straight);
-        }
-    }
+    unpremultiply_srgb(&mut bytes);
     Ok(bytes)
 }
 
@@ -202,6 +156,16 @@ fn skip_host_draws(report: &mut PreviewReport, list: &mut DrawList) {
     }
 }
 
+fn unpremultiply_srgb(bytes: &mut [u8]) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        if (1..255).contains(&pixel[3]) {
+            let color = Color::from_srgb8(pixel[0], pixel[1], pixel[2], pixel[3]);
+            let straight = [color.r, color.g, color.b].map(|channel| srgb_byte(channel / color.a));
+            pixel[..3].copy_from_slice(&straight);
+        }
+    }
+}
+
 fn srgb_byte(linear: f32) -> u8 {
     let linear = linear.clamp(0.0, 1.0);
     let encoded = if linear <= 0.003_130_8 {
@@ -210,4 +174,29 @@ fn srgb_byte(linear: f32) -> u8 {
         1.055 * linear.powf(1.0 / 2.4) - 0.055
     };
     (encoded * 255.0).round() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unpremultiply_srgb;
+
+    #[test]
+    fn preview_export_unpremultiplies_only_partial_alpha_in_linear_light() {
+        let mut bytes = [
+            [188, 137, 0, 128],
+            [0, 137, 99, 64],
+            [20, 30, 40, 0],
+            [11, 22, 33, 255],
+        ];
+        unpremultiply_srgb(bytes.as_flattened_mut());
+        assert_eq!(
+            bytes,
+            [
+                [255, 187, 0, 128],
+                [0, 255, 187, 64],
+                [20, 30, 40, 0],
+                [11, 22, 33, 255]
+            ]
+        );
+    }
 }

@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use dockspace::{
     CloseOutcome, ClosePolicy, CloseResolution, CloseScope, DockDocument, DockLayout, DockNode,
@@ -19,6 +22,7 @@ use fret_render::{DrawList, SurfaceMapping};
 
 use super::{
     CloseDecision, HostApp, HostError, HostSession, HostWindowId, SurfaceId, input::PhysicalPress,
+    window::sample_accessibility_scroll,
 };
 
 #[path = "native_dock.rs"]
@@ -529,9 +533,15 @@ impl HostSession {
 #[derive(Default)]
 pub(super) struct DockAccessibility {
     pub(super) active: bool,
+    pub(super) next_scroll_update: Option<Instant>,
     window_nodes: Vec<(accesskit::NodeId, accesskit::Node)>,
     focus: Option<(accesskit::NodeId, accesskit::TreeId)>,
-    pub(super) panes: HashMap<SurfaceId, crate::a11y::Accessibility>,
+    pub(super) panes: HashMap<SurfaceId, PaneAccessibility>,
+}
+
+pub(super) struct PaneAccessibility {
+    pub(super) bridge: crate::a11y::Accessibility,
+    sampled_at: Option<Instant>,
 }
 
 impl DockAccessibility {
@@ -547,11 +557,12 @@ impl DockAccessibility {
         panes: &[(SurfaceId, PanePlacement)],
         focused: Option<SurfaceId>,
         mapping: SurfaceMapping,
-        surfaces: &mut super::Surfaces,
-        text: &mut TextLayoutCache,
+        (surfaces, text): (&mut super::Surfaces, &mut TextLayoutCache),
+        now: Instant,
         mut deliver: impl FnMut(accesskit::TreeUpdate),
     ) {
         use accesskit::{Affine, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
+        self.next_scroll_update = None;
         if !self.active {
             return;
         }
@@ -564,7 +575,7 @@ impl DockAccessibility {
         let mut focus = None;
         let scale = f64::from(mapping.scale());
         for &(surface, pane) in panes {
-            let Some((ui, _)) = surfaces.get(&surface) else {
+            let Some((ui, _)) = surfaces.get_mut(&surface) else {
                 continue;
             };
             let graft_id = NodeId(surface.0);
@@ -586,14 +597,18 @@ impl DockAccessibility {
             graft.set_transform(Affine::new([scale, 0.0, 0.0, scale, x, y]));
             children.push(graft_id);
             nodes.push((graft_id, graft));
-            let bridge = self.panes.entry(surface).or_insert_with(|| {
+            let a11y = self.panes.entry(surface).or_insert_with(|| {
                 let mut bridge = crate::a11y::Accessibility::default();
                 bridge.set_active(true);
-                bridge
+                PaneAccessibility {
+                    bridge,
+                    sampled_at: None,
+                }
             });
+            let frame = sample_accessibility_scroll(ui, &mut a11y.sampled_at, now);
             subtree_updates.extend(
-                bridge
-                    .update(
+                a11y.bridge
+                    .update_with_scroll(
                         &ui.tree,
                         ui.root,
                         text,
@@ -601,10 +616,16 @@ impl DockAccessibility {
                             tree_id: ui.tree_id,
                             scale,
                         },
+                        frame,
                     )
                     .into_iter()
                     .filter(|update| update.tree_id == ui.tree_id),
             );
+            self.next_scroll_update = self
+                .next_scroll_update
+                .into_iter()
+                .chain(a11y.bridge.next_scroll_update_after().map(|dt| now + dt))
+                .min();
             if focused == Some(surface) {
                 focus = Some((graft_id, ui.tree_id));
             }

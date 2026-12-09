@@ -492,7 +492,7 @@ impl ArenaWindow {
         let surface = self.coordinates().surface();
         self.hud.advance(surface, dt)?;
         self.gpu.draw(
-            &self.hud,
+            &mut self.hud,
             &frame.texture.create_view(&Default::default()),
             surface,
         )?;

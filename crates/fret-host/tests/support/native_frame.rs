@@ -19,6 +19,123 @@ const SURFACE: SurfaceId = SurfaceId::ROOT;
 const CONTENT: MaterialId = MaterialId(1);
 const OVERLAY: MaterialId = MaterialId(2);
 
+#[cfg(feature = "backend-wgpu")]
+#[test]
+fn static_gpu_redraw_publishes_recorded_stats_until_glyphs_settle() {
+    use super::recorded_frame;
+    use fret_render::{BlendMode, Color, Corners, Icon, IconPath, IconStyle, UiSurface};
+    use fret_wgpu::{BackdropSource, PassTargetKey, UiRenderPass, WgpuUiRenderer};
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let adapter =
+        pollster::block_on(wgpu::Instance::new(descriptor).request_adapter(&Default::default()))
+            .unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    renderer.set_max_new_glyphs_per_frame(1.try_into().unwrap());
+    let mut pass_state = renderer.create_pass_state();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = PassTargetKey::new(format);
+    let surface = UiSurface::Offscreen {
+        width: 64.0,
+        height: 64.0,
+        scale_factor: 1.0,
+    };
+    let color = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+
+    let bounds = Rect::new(4.0, 4.0, 56.0, 56.0);
+    let mut list = DrawList::new();
+    list.push_quad(
+        bounds,
+        Color::WHITE,
+        Default::default(),
+        1.0,
+        Default::default(),
+    );
+    list.push(DrawCmd::PushLayer {
+        opacity: 0.75,
+        blend_mode: BlendMode::SrcOver,
+        bounds,
+        color_matrix: None,
+    });
+    let icon = Icon::new([IconPath::new("M0 0H24V24H0Z", IconStyle::Fill)]);
+    list.push_icon(&icon, Rect::new(8.0, 8.0, 12.0, 12.0), Color::WHITE);
+    list.push_icon(&icon, Rect::new(28.0, 8.0, 16.0, 16.0), Color::WHITE);
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::BackdropBlur {
+        bounds,
+        corners: Corners::default(),
+        radius: 4.0,
+        opacity: 1.0,
+        saturation: 1.0,
+    });
+
+    for (glyphs, expect_redraw) in [(1, true), (2, false)] {
+        let prepared = renderer
+            .prepare(&mut pass_state, &queue, &list, target, surface)
+            .unwrap();
+        assert_eq!(prepared.glyph_instances, glyphs);
+        assert_eq!(
+            (
+                prepared.layer_pass_count,
+                prepared.filter_pass_count,
+                prepared.backdrop_copy_bytes
+            ),
+            (0, 0, 0)
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer
+            .prepare_layers(
+                &mut pass_state,
+                &mut encoder,
+                [64; 2],
+                BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+            )
+            .unwrap();
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            renderer
+                .render_screen(&pass_state, &mut UiRenderPass::new(&mut pass, [64; 2]))
+                .unwrap();
+        }
+        queue.submit([encoder.finish()]);
+        let mut redraw = false;
+        let stats = recorded_frame(&pass_state, &mut redraw);
+        assert_eq!(redraw, expect_redraw);
+        assert_eq!((stats.layer_pass_count, stats.filter_pass_count), (2, 2));
+        assert!(stats.backdrop_copy_bytes > 0);
+        assert!(stats.peak_offscreen_attachment_bytes >= 64 * 64 * 4);
+    }
+}
+
 struct MountedApp(MountedBlueprint);
 
 impl HostApp for MountedApp {
@@ -1552,7 +1669,7 @@ mod live {
 
     fn access_request(driver: &Driver<App>, surface: SurfaceId, action: Action) -> ActionRequest {
         let ui = &driver.session.surfaces[&surface].0;
-        let bridge = &driver.session.dock.as_ref().unwrap().a11y.panes[&surface];
+        let bridge = &driver.session.dock.as_ref().unwrap().a11y.panes[&surface].bridge;
         ActionRequest {
             action,
             target_tree: ui.tree_id,
@@ -1762,7 +1879,9 @@ fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json()
 #[derive(Default)]
 struct Consumer {
     tree: Option<accesskit_consumer::Tree>,
+    offers: usize,
     updates: usize,
+    sampled_at: Option<std::time::Instant>,
 }
 
 impl Consumer {
@@ -1773,9 +1892,32 @@ impl Consumer {
         coordinates: crate::session::SurfaceCoordinates,
         text: &mut TextLayoutCache,
     ) {
-        crate::session::window::publish_accessibility(bridge, ui, coordinates, text, |produce| {
-            self.deliver(produce());
-        });
+        self.publish_at(bridge, ui, coordinates, text, std::time::Instant::now());
+    }
+
+    fn publish_at(
+        &mut self,
+        bridge: &mut crate::a11y::Accessibility,
+        ui: Option<&mut HostedSurface>,
+        coordinates: crate::session::SurfaceCoordinates,
+        text: &mut TextLayoutCache,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let mut sampled_at = self.sampled_at;
+        let next = crate::session::window::publish_accessibility(
+            bridge,
+            ui,
+            coordinates,
+            text,
+            &mut sampled_at,
+            now,
+            |produce| {
+                self.offers += 1;
+                self.deliver(produce());
+            },
+        );
+        self.sampled_at = sampled_at;
+        next
     }
 
     fn deliver(&mut self, update: accesskit::TreeUpdate) {
@@ -1797,6 +1939,423 @@ impl Consumer {
 
     fn tree(&self) -> &accesskit_consumer::Tree {
         self.tree.as_ref().unwrap()
+    }
+}
+
+fn accessibility_scroll_surface() -> (HostedSurface, NodeId) {
+    use fret_core::layout::Overflow;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let scroll_view = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(30.0);
+                style.overflow_y = Overflow::Scroll;
+            }),
+        )
+        .unwrap();
+    tree.spawn_child(
+        scroll_view,
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(200.0);
+            style.flex_shrink = 0.0;
+        }),
+    )
+    .unwrap();
+    (
+        HostedSurface::new(tree, Default::default(), Default::default(), root),
+        scroll_view,
+    )
+}
+
+#[test]
+fn native_accesskit_coalesces_scroll_geometry_and_flushes_the_settle() {
+    use std::time::{Duration, Instant};
+
+    use crate::a11y::Accessibility;
+    use crate::driver_core::NativeScroll;
+    use crate::session::SurfaceCoordinates;
+    use fret_core::input::{InputDeviceId, PhysicalSequenceId, ScrollPhase, ScrollSourceId};
+
+    let (mut ui, scroll_view) = accessibility_scroll_surface();
+    let mut text = TextLayoutCache::new();
+    let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
+    ui.layout(coordinates.surface(), &mut text);
+    let mut bridge = Accessibility::default();
+    let mut consumer = Consumer::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut publish =
+        |consumer: &mut Consumer, bridge: &mut Accessibility, ui: &mut HostedSurface, ms| {
+            consumer.publish_at(bridge, Some(ui), coordinates, &mut text, at(ms))
+        };
+    assert_eq!(publish(&mut consumer, &mut bridge, &mut ui, 0), None);
+    assert_eq!((consumer.offers, consumer.updates), (0, 0));
+    bridge.set_active(true);
+    publish(&mut consumer, &mut bridge, &mut ui, 0);
+    let initial = (consumer.offers, consumer.updates);
+    let viewport = bridge.published_id(scroll_view).unwrap();
+    let tree_id = ui.tree_id;
+    let scroll_y = |consumer: &Consumer| {
+        consumer
+            .tree()
+            .state()
+            .node_by_tree_local_id(viewport, tree_id)
+            .unwrap()
+            .data()
+            .scroll_y()
+    };
+
+    let source = ScrollSourceId {
+        device: InputDeviceId(1),
+        pointer: PointerId::Mouse,
+        sequence: PhysicalSequenceId(1),
+    };
+    let note_scroll = |ui: &mut HostedSurface, phase, ms| {
+        let mut scroll = NativeScroll::cancel(source, ms * 1_000_000);
+        scroll.sample.phase = phase;
+        ui.accessibility_scroll.observe(scroll, at(ms));
+    };
+    for ms in (10..=90).step_by(10) {
+        let phase = if ms == 10 {
+            ScrollPhase::Started
+        } else {
+            ScrollPhase::Moved
+        };
+        note_scroll(&mut ui, phase, ms);
+        assert!(ui.tree.set_scroll_offset(scroll_view, [0.0, ms as f32]));
+        assert_eq!(
+            publish(&mut consumer, &mut bridge, &mut ui, ms),
+            Some(at(100))
+        );
+        assert_eq!(scroll_y(&consumer), Some(0.0));
+        assert_eq!((consumer.offers, consumer.updates), initial);
+    }
+    assert_eq!(
+        publish(&mut consumer, &mut bridge, &mut ui, 99),
+        Some(at(100))
+    );
+    assert_eq!((consumer.offers, consumer.updates), initial);
+    assert_eq!(publish(&mut consumer, &mut bridge, &mut ui, 100), None);
+    assert_eq!(scroll_y(&consumer), Some(90.0));
+    let at_deadline = (consumer.offers, consumer.updates);
+    assert_eq!(at_deadline, (initial.0 + 1, initial.1 + 1));
+
+    note_scroll(&mut ui, ScrollPhase::Moved, 110);
+    assert!(ui.tree.set_scroll_offset(scroll_view, [0.0, 110.0]));
+    assert_eq!(
+        publish(&mut consumer, &mut bridge, &mut ui, 110),
+        Some(at(200))
+    );
+    assert_eq!(scroll_y(&consumer), Some(90.0));
+    assert_eq!((consumer.offers, consumer.updates), at_deadline);
+    note_scroll(&mut ui, ScrollPhase::Ended, 111);
+    assert_eq!(publish(&mut consumer, &mut bridge, &mut ui, 111), None);
+    assert_eq!(scroll_y(&consumer), Some(110.0));
+    let settled = (consumer.offers, consumer.updates);
+    assert_eq!(settled, (at_deadline.0 + 1, at_deadline.1 + 1));
+    assert_eq!(publish(&mut consumer, &mut bridge, &mut ui, 112), None);
+    assert_eq!((consumer.offers, consumer.updates), settled);
+}
+
+#[test]
+fn native_accesskit_waits_for_a_winning_touch_pan_before_coalescing() {
+    use std::time::{Duration, Instant};
+
+    use crate::a11y::Accessibility;
+    use crate::session::{
+        SurfaceCoordinates,
+        driver::input::{InputStamp, dispatch_stamped_input},
+    };
+    use fret_core::input::{InputDeviceId, PointerCapture, PointerPhase};
+    use fret_core::{InputOrigin, PointerButton};
+
+    let (mut ui, viewport) = accessibility_scroll_surface();
+    let mut text = TextLayoutCache::new();
+    let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
+    ui.tree.set_reduced_motion(true);
+    ui.layout(coordinates.surface(), &mut text);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut consumer = Consumer::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    consumer.publish_at(&mut bridge, Some(&mut ui), coordinates, &mut text, at(0));
+    let address = bridge.published_id(viewport).unwrap();
+    let tree_id = ui.tree_id;
+    let offset = |consumer: &Consumer| {
+        consumer
+            .tree()
+            .state()
+            .node_by_tree_local_id(address, tree_id)
+            .unwrap()
+            .data()
+            .scroll_y()
+    };
+
+    assert!(ui.tree.capture_pointer(PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: viewport,
+        pointer_lock: false,
+        cancel_on_escape: false,
+    }));
+    assert!(ui.tree.set_scroll_offset(viewport, [0.0, 3.0]));
+    assert_eq!(
+        consumer.publish_at(&mut bridge, Some(&mut ui), coordinates, &mut text, at(5)),
+        None
+    );
+    assert_eq!(offset(&consumer), Some(3.0));
+
+    let device = InputDeviceId(7);
+    let finger = PointerId::Touch(1);
+    let dispatch = |ui: &mut HostedSurface, event: InputEvent| {
+        dispatch_stamped_input(
+            ui,
+            &event,
+            InputOrigin::Real,
+            InputStamp::Pointer(device, None),
+            |_| None,
+        )
+    };
+    let _ = dispatch(
+        &mut ui,
+        PointerPhase::Down(PointerButton::Primary).at(finger, [10.0, 26.0]),
+    );
+    ui.observe_accessibility_pointer(device, finger);
+    assert!(ui.active_touches.contains(&finger));
+    assert!(ui.tree.set_scroll_offset(viewport, [0.0, 6.0]));
+    assert_eq!(
+        consumer.publish_at(&mut bridge, Some(&mut ui), coordinates, &mut text, at(10)),
+        None
+    );
+    assert_eq!(offset(&consumer), Some(6.0));
+
+    let _ = dispatch(
+        &mut ui,
+        PointerPhase::Move([0.0, -18.0]).at(finger, [10.0, 8.0]),
+    );
+    ui.observe_accessibility_pointer(device, finger);
+    let scrolled = f64::from(ui.tree.scroll_offset(viewport)[1]);
+    assert!(scrolled > 6.0);
+    assert_eq!(
+        consumer.publish_at(&mut bridge, Some(&mut ui), coordinates, &mut text, at(20)),
+        Some(at(110))
+    );
+    assert_eq!(offset(&consumer), Some(6.0));
+
+    let _ = dispatch(&mut ui, InputEvent::PointerCancel { id: finger });
+    assert_eq!(
+        consumer.publish_at(&mut bridge, Some(&mut ui), coordinates, &mut text, at(21)),
+        None
+    );
+    assert_eq!(offset(&consumer), Some(scrolled));
+}
+
+#[test]
+fn dock_accesskit_scroll_deadlines_belong_to_the_moving_pane() {
+    use std::time::{Duration, Instant};
+
+    use crate::driver_core::NativeScroll;
+    use crate::session::{SurfaceCoordinates, Surfaces, docking::DockAccessibility};
+    use fret_core::behaviors::KeepLifecycle;
+    use fret_core::input::{InputDeviceId, PhysicalSequenceId, ScrollPhase, ScrollSourceId};
+
+    let [(mut first, first_scroll), (mut second, second_scroll)] =
+        std::array::from_fn(|_| accessibility_scroll_surface());
+    let mut text = TextLayoutCache::new();
+    let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
+    for ui in [&mut first, &mut second] {
+        ui.layout(coordinates.surface(), &mut text);
+    }
+    let other = SurfaceId(SURFACE.0 + 1);
+    let mut surfaces = Surfaces::from([
+        (SURFACE, (Box::new(first), KeepLifecycle::Keep)),
+        (other, (Box::new(second), KeepLifecycle::Keep)),
+    ]);
+    let panes = [(SURFACE, 0.0), (other, 100.0)].map(|(id, x)| {
+        let bounds = Rect::new(x, 0.0, 100.0, 30.0);
+        (
+            id,
+            fret_dockspace::PanePlacement {
+                surface: dockspace::SurfaceId::new(1),
+                item: dockspace::ItemId::new(id.0),
+                layout_bounds: bounds,
+                clip: bounds,
+            },
+        )
+    });
+    let mapping = SurfaceCoordinates::new([200, 30], 1.0, 1.0).mapping();
+    let mut dock = DockAccessibility::default();
+    dock.set_active(true);
+    let mut consumer = Consumer::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut publish =
+        |dock: &mut DockAccessibility, surfaces: &mut Surfaces, consumer: &mut Consumer, ms| {
+            dock.publish(
+                &panes,
+                Some(SURFACE),
+                mapping,
+                (surfaces, &mut text),
+                at(ms),
+                |update| consumer.deliver(update),
+            );
+            dock.next_scroll_update
+        };
+    let offset = |dock: &DockAccessibility, surfaces: &Surfaces, consumer: &Consumer, id, node| {
+        let address = dock.panes[&id].bridge.published_id(node).unwrap();
+        let tree_id = surfaces[&id].0.tree_id;
+        consumer
+            .tree()
+            .state()
+            .node_by_tree_local_id(address, tree_id)
+            .unwrap()
+            .data()
+            .scroll_y()
+    };
+    assert_eq!(publish(&mut dock, &mut surfaces, &mut consumer, 0), None);
+
+    let source = ScrollSourceId {
+        device: InputDeviceId(1),
+        pointer: PointerId::Mouse,
+        sequence: PhysicalSequenceId(1),
+    };
+    let mut scroll = NativeScroll::cancel(source, 10_000_000);
+    scroll.sample.phase = ScrollPhase::Started;
+    let (first, _) = surfaces.get_mut(&SURFACE).unwrap();
+    first.accessibility_scroll.observe(scroll, at(10));
+    assert!(first.tree.set_scroll_offset(first_scroll, [0.0, 15.0]));
+    assert!(
+        surfaces
+            .get_mut(&other)
+            .unwrap()
+            .0
+            .tree
+            .set_scroll_offset(second_scroll, [0.0, 20.0])
+    );
+    assert_eq!(
+        publish(&mut dock, &mut surfaces, &mut consumer, 10),
+        Some(at(100))
+    );
+    assert_eq!(
+        offset(&dock, &surfaces, &consumer, SURFACE, first_scroll),
+        Some(0.0)
+    );
+    assert_eq!(
+        offset(&dock, &surfaces, &consumer, other, second_scroll),
+        Some(20.0)
+    );
+
+    scroll.sample.phase = ScrollPhase::Cancelled;
+    surfaces
+        .get_mut(&SURFACE)
+        .unwrap()
+        .0
+        .accessibility_scroll
+        .observe(scroll, at(11));
+    assert_eq!(publish(&mut dock, &mut surfaces, &mut consumer, 11), None);
+    assert_eq!(
+        offset(&dock, &surfaces, &consumer, SURFACE, first_scroll),
+        Some(15.0)
+    );
+}
+
+#[test]
+fn warmed_virtual_viewport_scroll_allocates_only_provider_keys() {
+    use crate::a11y::{Accessibility, GraftTarget, VirtualItem, VirtualViewport};
+    use std::ops::Range;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+    );
+    let body = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let slots: Vec<_> = (0..64)
+        .map(|_| {
+            let branch = tree
+                .spawn_child(body, NodeKind::Box, NodeStyle::default())
+                .unwrap();
+            tree.spawn_child(branch, NodeKind::Box, NodeStyle::default())
+                .unwrap()
+        })
+        .collect();
+    assert!(tree.set_focus_in(root, root));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut text = TextLayoutCache::new();
+    let stage = |bridge: &mut Accessibility, visible: Range<usize>, total_count| {
+        // Prepare the provider's owned keys outside the allocation measurement.
+        let start = visible.start - 12;
+        let mut keys: Vec<_> = (start..visible.end + 12)
+            .map(|index| Some(index.to_string().into_boxed_str()))
+            .collect();
+        let pin = VirtualItem {
+            key: "first row".into(),
+            node: None,
+        };
+        let expected_lookups = keys.len();
+        let allocations = allocation_counter::measure(|| {
+            bridge.set_virtual_viewport(
+                &tree,
+                VirtualViewport {
+                    container: root,
+                    total_count,
+                    visible,
+                    fixed_nodes: &[],
+                    a11y_focused_item: Some((0, pin)),
+                },
+                |index| {
+                    Some(VirtualItem {
+                        key: keys[index - start].take().unwrap(),
+                        node: Some(slots[index % slots.len()]),
+                    })
+                },
+            );
+        });
+        assert_eq!(expected_lookups, 56);
+        assert!(keys.into_iter().all(|key| key.is_none()));
+        allocations
+    };
+    let target = GraftTarget {
+        tree_id: accesskit::TreeId::ROOT,
+        scale: 1.0,
+    };
+    let mut consumer = Consumer::default();
+    let survivor = slots[115 % slots.len()];
+    let mut pinned = None;
+    for total_count in [1_000, 100_000] {
+        for start in 100..110 {
+            let previous = bridge.published_id(survivor);
+            let allocations = stage(&mut bridge, start..start + 32, total_count);
+            for update in bridge.update(&tree, root, &mut text, target) {
+                if start > 100 {
+                    assert!(update.nodes.iter().all(|(id, _)| Some(*id) != previous));
+                }
+                consumer.deliver(update);
+            }
+            if previous.is_some() {
+                assert_eq!(bridge.published_id(survivor), previous);
+            }
+            let state = consumer.tree().state();
+            let owner = state
+                .node_by_tree_local_id(bridge.published_id(root).unwrap(), target.tree_id)
+                .unwrap();
+            let focus = owner.data().active_descendant().unwrap();
+            assert_eq!(focus, *pinned.get_or_insert(focus));
+            if start >= 104 {
+                assert_eq!(allocations.count_total, 0, "{allocations:?}");
+            }
+        }
     }
 }
 

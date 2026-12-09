@@ -3,8 +3,8 @@
 use std::sync::PoisonError;
 
 use fret_render::{
-    Color, DrawCmd, DrawList, FontSource, GlyphRunSource, Homography2d, Icon, PositionedGlyph,
-    Rect, TextureId, UvRect,
+    Color, DrawCmd, DrawList, FontSource, GlyphRunSource, Icon, PositionedGlyph, Rect, TextureId,
+    UvRect,
 };
 
 use super::instances::{
@@ -24,9 +24,10 @@ use super::{
 pub(super) type GlyphCollection<'a> = (
     &'a mut Vec<GlyphPagePin>,
     Option<&'a mut super::admission::SandboxPass>,
+    &'a mut GlyphInkCache,
 );
 use crate::TextureSamplerDesc;
-use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphPagePin};
+use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphInkCache, GlyphPagePin};
 
 fn quad_pipeline(effects: [f32; 4]) -> Pipeline {
     // Use the flag from the same packing routine that sets it on plain quads.
@@ -117,7 +118,7 @@ impl WgpuUiRenderer {
         geometry.sandbox_scale = scale;
         geometry.sandbox_samples = pass.signature.target.sample_count();
         let surface_bounds = Bounds::from_rect(Rect::new(0.0, 0.0, width, height));
-        geometry.sandbox_world_bounds = pass.signature.world_space.then_some(surface_bounds);
+        geometry.world_bounds = pass.signature.world_space.then_some(surface_bounds);
         let font_scope = list.font_scope();
         let mut transform = 0;
         let surface_clip = ClipState::new(surface_bounds);
@@ -371,11 +372,14 @@ impl WgpuUiRenderer {
                 } => {
                     let raw_source = source;
                     let source = resolve_glyph_run(list, source)?;
-                    if hidden || clip.rect.is_empty() || matches!(source, GlyphSource::Text([], _))
+                    if hidden
+                        || clip.rect.is_empty()
+                        || unit_opacity(color.a) == 0.0
+                        || matches!(source, GlyphSource::Text([], _))
                     {
                         continue;
                     }
-                    let Some((pins, sandbox)) = glyph_collection.as_mut() else {
+                    let Some((pins, sandbox, ink)) = glyph_collection.as_mut() else {
                         // A glyph might overhang its pen. Its visible bounds cannot
                         // exceed the current clip, regardless of the font resolver.
                         if geometry.layers.scope() != 0 {
@@ -465,18 +469,19 @@ impl WgpuUiRenderer {
                             };
                             let modulations = list.glyph_modulations(raw_source);
                             let modulate_fill = stroke_width == 0.0 && !tint_color_glyphs;
+                            let ink = if private {
+                                &mut ink.private
+                            } else {
+                                &mut ink.public
+                            };
+                            ink.note_run(glyphs.len());
                             for (index, &glyph) in glyphs.iter().enumerate() {
-                                let glyph_color = if let Some(sample) =
-                                    modulations.and_then(|slice| slice.get(index))
-                                {
-                                    let modulated = sample.apply(color, modulate_fill);
-                                    if !modulated.a.is_finite() || modulated.a <= 0.0 {
-                                        continue;
-                                    }
-                                    modulated.to_array()
-                                } else {
-                                    base_color
-                                };
+                                let glyph_color = modulations
+                                    .and_then(|slice| slice.get(index))
+                                    .map_or(color, |sample| sample.apply(color, modulate_fill));
+                                if unit_opacity(glyph_color.a) == 0.0 {
+                                    continue;
+                                }
                                 geometry.check_sandbox_flux(pass)?;
                                 let glyph = fret_render::PositionedGlyph {
                                     x: glyph.x + offset[0],
@@ -489,13 +494,13 @@ impl WgpuUiRenderer {
                                     (font_scope, glyph, stroke_width),
                                     (raster, distance),
                                     fonts,
-                                    pins,
+                                    (pins, ink),
                                     |bounds| {
                                         clipped = clipped_bounds(geometry, bounds);
                                         clipped.is_some()
                                     },
                                 )?;
-                                emit(geometry, tile, clipped, glyph_color);
+                                emit(geometry, tile, clipped, glyph_color.to_array());
                             }
                         }
                         GlyphSource::Icon(icon, bounds) => {
@@ -671,7 +676,7 @@ impl WgpuUiRenderer {
                     if pass.signature.sandbox.is_some() {
                         return Err(RenderError::SandboxHostDraw);
                     }
-                    geometry.push_render_slot(id, bounds, clip, transform, world_space)?;
+                    geometry.push_render_slot(id, bounds, clip, transform)?;
                 }
                 _ => return Err(RenderError::UnsupportedDrawCommand),
             }
@@ -724,38 +729,12 @@ impl Geometry {
         bounds: Rect,
         clip: ClipState,
         transform: usize,
-        world_space: bool,
     ) -> Result<(), RenderError> {
         if self.layers.depths().is_some() {
             return Err(RenderError::RenderSlotInIsolatedLayer);
         }
-        if bounds.width <= 0.0 || bounds.height <= 0.0 || clip.rect.is_empty() {
+        let Some(visible) = self.clipped_bounds(Bounds::from_rect(bounds), clip, transform) else {
             return Ok(());
-        }
-        let homography = Homography2d::from_mat4_z0(self.transforms[transform]);
-        let visible = if world_space {
-            if let Some(projected) = homography.bounds(bounds) {
-                let projected = Bounds::from_rect(projected);
-                if projected.max[0] < clip.rect.min[0]
-                    || projected.min[0] > clip.rect.max[0]
-                    || projected.max[1] < clip.rect.min[1]
-                    || projected.min[1] > clip.rect.max[1]
-                {
-                    return Ok(());
-                }
-                projected.intersection(clip.rect)
-            } else {
-                Bounds::from_rect(Rect::default())
-            }
-        } else {
-            let Some(projected) = homography.bounds(bounds) else {
-                return Ok(());
-            };
-            let visible = Bounds::from_rect(projected).intersection(clip.rect);
-            if visible.is_empty() {
-                return Ok(());
-            }
-            visible
         };
         let index = self.render_slots.len() as u32;
         self.render_slots.push(RenderSlotEntry {
@@ -809,7 +788,7 @@ impl Geometry {
         pad: f32,
     ) -> Option<Bounds> {
         let clip = clip.rect;
-        if local.is_empty() {
+        if local.is_empty() || clip.is_empty() {
             return None;
         }
         let mut mapped = if transform == 0 {
@@ -829,12 +808,23 @@ impl Geometry {
                 visible_projected_bounds(local, matrix, clip)?
             }
         };
-        if clip.is_empty() || mapped.is_empty() {
+        let degenerate_world = self.world_bounds.is_some() && mapped.is_empty();
+        if mapped.is_empty() && !degenerate_world {
             return None;
         }
         if pad != 0.0 {
             mapped.min = mapped.min.map(|edge| edge - pad);
             mapped.max = mapped.max.map(|edge| edge + pad);
+        }
+        if degenerate_world {
+            // A line in surface XY can have area after the camera projects its depth.
+            let visible = Bounds {
+                min: std::array::from_fn(|axis| mapped.min[axis].max(clip.min[axis])),
+                max: std::array::from_fn(|axis| mapped.max[axis].min(clip.max[axis])),
+            };
+            return (mapped.as_array().into_iter().all(f32::is_finite)
+                && (0..2).all(|axis| visible.min[axis] <= visible.max[axis]))
+            .then_some(visible);
         }
         let visible = mapped.intersection(clip);
         (!visible.is_empty()).then_some(visible)
@@ -883,7 +873,7 @@ impl Geometry {
         make: impl FnOnce(&mut Self, u32) -> T,
     ) {
         if let Some(flux) = &mut self.sandbox_flux {
-            let bounds = self.sandbox_world_bounds.unwrap_or(visible);
+            let bounds = self.world_bounds.unwrap_or(visible);
             let scale = f64::from(self.sandbox_scale);
             let [x, y] = bounds
                 .min
@@ -892,7 +882,7 @@ impl Geometry {
                 .max
                 .map(|edge| (f64::from(edge) * scale).ceil() as u32);
             let [width, height] = [right.saturating_sub(x), bottom.saturating_sub(y)];
-            if self.sandbox_world_bounds.is_none() {
+            if self.world_bounds.is_none() {
                 key.scissor = Some([x, y, width, height]);
             }
             *flux = flux.saturating_add(
@@ -908,6 +898,12 @@ impl Geometry {
         }
         key.non_planar_transform =
             key.transform != 0 && non_planar_transform(self.transforms[key.transform]);
+        // Keep paint order when surface XY cannot describe overlap in the camera projection.
+        let ordering = if self.world_bounds.is_some() && ordering.unwrap_or(visible).is_empty() {
+            Some(clip.rect)
+        } else {
+            ordering
+        };
         if let Some(ordering) = ordering {
             self.batcher
                 .push_with_visible_bounds(key, ordering, visible);
@@ -1078,6 +1074,101 @@ mod tests {
             0
         );
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn recycling_one_atlas_page_forgets_its_glyphs_and_icons_and_keeps_pinned_tiles() {
+        use fret_render::{GlyphKey, IconPath, IconStyle, UiSurface, font_resolver};
+
+        use crate::UiPassState;
+
+        let (adapter, device, queue) = super::super::noop_device();
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let target = super::super::PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
+        renderer
+            .pipelines
+            .insert(target, renderer.shaders.pipelines(&device, target));
+        renderer.atlas.max_page_extent = 32;
+        renderer.set_glyph_atlas_budget(GlyphAtlasBudget {
+            max_pages: 2,
+            max_bytes: 2 * 32 * 32,
+        });
+        let surface = UiSurface::Offscreen {
+            width: 64.0,
+            height: 64.0,
+            scale_factor: 1.0,
+        };
+        let data = font_test_data::AHEM;
+        let font = swash::FontRef::from_index(data, 0).unwrap();
+        let mut pinned = renderer.create_pass_state();
+        let mut work = renderer.create_pass_state();
+        let fonts = font_resolver(|_| {
+            Some(FontSource {
+                data,
+                index: 0,
+                normalized_coords: &[],
+                embolden: false,
+                skew_degrees: None,
+            })
+        });
+        let first = DrawList::new();
+        let scope = first.font_scope();
+        let text = |glyph: char, size: u16| {
+            let mut list = DrawList::new();
+            list.set_font_scope(scope);
+            list.push_glyph_run(
+                &[PositionedGlyph {
+                    key: GlyphKey {
+                        font_id: 0,
+                        glyph_id: font.charmap().map(glyph),
+                        size_px_q4: size * 16,
+                    },
+                    x: 8.0,
+                    y: 32.0,
+                }],
+                Color::WHITE,
+            );
+            list
+        };
+        let pinned_text = text('A', 28);
+        let mut old = text('B', 12);
+        let icon = Icon::new([IconPath::new("M0 0H24V24H0Z", IconStyle::Fill)]);
+        old.push_icon(&icon, Rect::new(40.0, 20.0, 8.0, 8.0), Color::WHITE);
+        let prepare = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, list: &DrawList| {
+            renderer
+                .prepare_with_resolver(state, &queue, list, target, surface, &fonts)
+                .unwrap()
+        };
+        assert_eq!(
+            prepare(&mut renderer, &mut pinned, &pinned_text).glyph_instances,
+            1
+        );
+        assert_eq!(prepare(&mut renderer, &mut work, &old).glyph_instances, 2);
+        assert_eq!(renderer.glyph_atlas_page_count(), 2);
+        assert_eq!(
+            prepare(&mut renderer, &mut work, &text('C', 28)).glyph_evictions,
+            1
+        );
+
+        let mut probe = renderer.create_pass_state();
+        assert_eq!(
+            renderer
+                .prepare(&mut probe, &queue, &pinned_text, target, surface)
+                .unwrap()
+                .atlas_rasterizations,
+            0
+        );
+        assert!(matches!(
+            renderer.prepare(&mut work, &queue, &old, target, surface),
+            Err(RenderError::MissingFont(0))
+        ));
+        let replaced = prepare(&mut renderer, &mut work, &old);
+        assert_eq!(
+            (replaced.glyph_instances, replaced.atlas_rasterizations),
+            (2, 2)
+        );
+        assert_eq!(renderer.glyph_atlas_page_count(), 2);
+    }
     use bytemuck::Zeroable;
     use fret_render::BlendMode;
 
@@ -1186,7 +1277,7 @@ mod tests {
         let last = Rect::new(64.0, 0.0, 16.0, 16.0);
         assert!(geometry.push(quad, first, clip, |_, _| QuadInstance::zeroed()));
         assert!(geometry.push(sprite, first, clip, |_, _| ImageInstance::zeroed()));
-        geometry.push_render_slot(9, slot, clip, 0, false).unwrap();
+        geometry.push_render_slot(9, slot, clip, 0).unwrap();
         assert!(geometry.push(quad, last, clip, |_, _| QuadInstance::zeroed()));
         geometry.batcher.finish();
 
@@ -1214,7 +1305,7 @@ mod tests {
         let mut geometry = Geometry::default();
         geometry.push_layer(0.0, BlendMode::SrcOver, rect, clip, 0, None);
         assert!(matches!(
-            geometry.push_render_slot(4, rect, clip, 0, false),
+            geometry.push_render_slot(4, rect, clip, 0),
             Err(RenderError::RenderSlotInIsolatedLayer)
         ));
     }
@@ -1227,11 +1318,11 @@ mod tests {
         geometry.transforms.extend([IDENTITY, perspective]);
         let surface = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, 128.0, 128.0)));
         geometry
-            .push_render_slot(1, Rect::new(101.0, 5.0, 20.0, 16.0), surface, 1, false)
+            .push_render_slot(1, Rect::new(101.0, 5.0, 20.0, 16.0), surface, 1)
             .unwrap();
         assert!(geometry.render_slots.is_empty());
         geometry
-            .push_render_slot(2, Rect::new(5.0, 5.0, 110.0, 16.0), surface, 1, false)
+            .push_render_slot(2, Rect::new(5.0, 5.0, 110.0, 16.0), surface, 1)
             .unwrap();
         assert_eq!(geometry.render_slots.len(), 1);
         assert_eq!(geometry.render_slots[0].id, 2);

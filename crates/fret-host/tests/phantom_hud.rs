@@ -472,7 +472,7 @@ fn metal_offscreen_capture() -> hud::Result<()> {
         mapped_at_creation: false,
     });
     let folder = std::env::var_os("FRET_PHANTOM_HUD_CAPTURE_DIR");
-    let mut capture = |hud: &Hud, name: &str| -> hud::Result<Vec<u8>> {
+    let mut capture = |hud: &mut Hud, name: &str| -> hud::Result<Vec<u8>> {
         gpu.draw(hud, &view, SURFACE)?;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
@@ -530,7 +530,7 @@ fn metal_offscreen_capture() -> hud::Result<()> {
     };
 
     step(&mut hud, 0);
-    let combat = capture(&hud, "combat")?;
+    let combat = capture(&mut hud, "combat")?;
     let amber = |[r, g, b, _]: [u8; 4]| r > 210 && g > 103 && r > b.saturating_add(75);
     assert!(
         region(&combat, [526, 225, 665, 421], amber) > 3000,
@@ -546,7 +546,7 @@ fn metal_offscreen_capture() -> hud::Result<()> {
 
     click(&mut hud, "relay");
     step(&mut hud, 690);
-    let dialogue = capture(&hud, "dialogue_typewriter")?;
+    let dialogue = capture(&mut hud, "dialogue_typewriter")?;
     let cream = |[r, g, b, _]: [u8; 4]| r > 215 && g > 200 && b > 145;
     assert!(
         region(&dialogue, [426, 548, 750, 590], cream) > 120,
@@ -562,7 +562,7 @@ fn metal_offscreen_capture() -> hud::Result<()> {
     axis(&mut hud, GamepadAxis::RightStickX, 0.86);
     axis(&mut hud, GamepadAxis::RightStickY, -0.84);
     step(&mut hud, 16);
-    let wheel = capture(&hud, "radial_wheel")?;
+    let wheel = capture(&mut hud, "radial_wheel")?;
     assert!(
         region(&wheel, [636, 263, 706, 290], amber) > 900,
         "aimed sector highlight"
@@ -577,7 +577,7 @@ fn metal_offscreen_capture() -> hud::Result<()> {
     key(&mut hud, KeyCode::GamepadSouth, false);
     // Capture after the authored 160 ms entrance has reached full opacity.
     step(&mut hud, 160);
-    let cutin = capture(&hud, "cutin_mask")?;
+    let cutin = capture(&mut hud, "cutin_mask")?;
     assert!(
         region(&cutin, [145, 298, 575, 357], amber) > 700,
         "masked amber cut-in lettering"
@@ -595,7 +595,7 @@ fn metal_offscreen_capture() -> hud::Result<()> {
 
     step(&mut hud, 1600);
     gamepad_focus(&mut hud);
-    let focus = capture(&hud, "gamepad_focus")?;
+    let focus = capture(&mut hud, "gamepad_focus")?;
     let bounds = hud.tree.visual_bounds(hud.node("pause").unwrap()).unwrap();
     let region_focus = [
         (bounds.x + 15.0) as u32,

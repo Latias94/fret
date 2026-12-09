@@ -44,6 +44,11 @@ impl GlyphAtlas {
                     return Ok(None);
                 };
                 self.icons.insert(key, tile);
+                self.pages[tile.page as usize]
+                    .as_mut()
+                    .expect("resident icon page")
+                    .icons
+                    .push(key);
                 tile
             }
         };
