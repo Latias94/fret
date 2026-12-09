@@ -26,6 +26,7 @@ fn example(path: &str) -> String {
     // Modules included from OUT_DIR use the original file's code and ordinary comments.
     fs::read_to_string(path)
         .expect("read native example source")
+        .replace("\r\n", "\n")
         .replace("//!", "//")
 }
 

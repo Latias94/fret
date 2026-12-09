@@ -167,6 +167,38 @@ jobs:
           cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-table -p fret-timeline -p fret-grid -p fret-fluent -p fret-tooling -p fret-ui-assets
           cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-game --features graph
 
+      - name: Read pinned wasm-bindgen version from lockfiles
+        id: wbg
+        run: |
+          version=$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          versions = {}
+          for lockfile in ("Cargo.lock", "site/wasm-demos/Cargo.lock"):
+              match = re.findall(
+                  r'^\[\[package\]\]\nname = "wasm-bindgen"\nversion = "([0-9]+\.[0-9]+\.[0-9]+)"$',
+                  Path(lockfile).read_text(encoding="utf-8"),
+                  re.MULTILINE,
+              )
+              if len(match) != 1:
+                  raise SystemExit(f"Expected one wasm-bindgen version in {lockfile}")
+              versions[lockfile] = match[0]
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"wasm-bindgen versions differ: {versions}")
+          print(versions["Cargo.lock"])
+          PY
+          )
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install prebuilt wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wbg.outputs.version }}
+
+      - name: Run real headless browser WASM E2E
+        run: python3 tools/verify_wasm_browser.py --target-dir "${RUNNER_TEMP}/wasm-e2e-target"
+
   # Stage 1C: 3-OS Test Matrix powered by prebuilt cargo-nextest + read-only Tier-1 caches
   # (MSRV is unified with pinned stable Rust 1.100.0; `fret-host` native & `fret-dockspace` wasm32 are verified in `test` and `wasm`.)
   test:
@@ -258,7 +290,7 @@ jobs:
       - name: Run registry GPU pixel tests and CPU/GPU parity
         env:
           FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
-        run: cargo test --locked --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test pixel_goldens -- --nocapture
+        run: cargo test --locked --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test pixel_goldens --test dynamic_state_goldens -- --nocapture
 
       - name: Compare GPU goldens for harness and registries
         if: ${{ !cancelled() }}
