@@ -1,11 +1,13 @@
+use std::time::Duration;
+
 use fret_base::RowKey;
 use fret_core::{
     ActionId, GestureArena, GestureDelivery, GestureEvent, GestureEvents, GestureId,
-    GestureRegistration, GestureSpec, InputDeviceId, KeyCode, KeyStroke, Modifiers, NodeId,
-    OccupantEpoch, OwnerStamp, PhysicalKey, PhysicalSequenceId, PointerButton, PointerId,
-    PointerSequenceKey, SeatId, layout::ViewportMetrics,
+    GestureRegistration, GestureSpec, InputDeviceId, InputEvent, KeyCode, KeyStroke, Modifiers,
+    NodeId, OccupantEpoch, OwnerStamp, PhysicalKey, PhysicalSequenceId, PointerButton, PointerId,
+    PointerSequenceKey, SeatId, input::PointerPhase, layout::ViewportMetrics,
 };
-use fret_data::SurfaceEnvironment;
+use fret_data::{SurfaceEnvironment, parse_blueprint};
 use fret_game::{
     narrative::{DialogAdvance, DialogBox, TimingOutcome, TimingTrack, TimingWindow},
     strategy::{
@@ -15,6 +17,7 @@ use fret_game::{
     touch::{AbilityAimPad, AimOutcome, VirtualStick},
 };
 use fret_render::Rect;
+use fret_test::FretTester;
 
 fn press(
     arena: &mut GestureArena,
@@ -420,6 +423,83 @@ fn paper_doll_bounds_zoom_and_cancels_only_the_owner_drag() {
     assert!(!stage.cancel_drag(other));
     assert_eq!(stage.active_pointer(), Some(owner));
     assert!(stage.cancel_drag(owner));
+    assert_eq!(stage.active_pointer(), None);
+    assert_eq!(stage.yaw_rad(), 1.25);
+}
+
+#[test]
+fn paper_doll_mounted_drag_isolates_two_mice_on_the_same_seat() {
+    let source = r#"@fret(1)
+    template Stage {
+        viewport {
+            key: "doll"
+            width: 160px
+            height: 100px
+            interactive: true
+        }
+    }
+    "#;
+    let mut ui = FretTester::mount(
+        parse_blueprint(source).unwrap(),
+        "Stage",
+        (160.0, 100.0),
+        &[],
+    )
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let root = ui.root();
+    let viewport = ui.tree.find_by_key(root, "doll").unwrap();
+    let mut stage = PaperDollStage::new(0.5, 2.0, 0.125).unwrap();
+    let owner = InputDeviceId(41);
+    let peer = InputDeviceId(42);
+    let mouse = PointerId::Mouse;
+    let at = |phase: PointerPhase, x| phase.at(mouse, [x, 20.0]);
+    let mut send = |stage: &mut PaperDollStage, device, event: InputEvent| {
+        let response = ui.base.dispatch_for_pointer(
+            &mut ui.tree,
+            &mut ui.store,
+            root,
+            event.clone(),
+            Default::default(),
+            (Some(device), None),
+        );
+        assert_eq!(response.pointer_device, device);
+        assert_eq!(response.seat, SeatId::PRIMARY);
+        stage.handle_input(viewport, &event, &response)
+    };
+    let down = PointerPhase::Down(PointerButton::Primary);
+    let up = PointerPhase::Up(PointerButton::Primary);
+    let cancel = InputEvent::PointerCancel { id: mouse };
+
+    assert!(send(&mut stage, owner, at(down, 10.0)));
+    assert!(!send(&mut stage, peer, at(down, 40.0)));
+    assert!(!send(
+        &mut stage,
+        peer,
+        at(PointerPhase::Move([10.0, 0.0]), 50.0)
+    ));
+    assert_eq!(stage.yaw_rad(), 0.0);
+    assert!(send(
+        &mut stage,
+        owner,
+        at(PointerPhase::Move([10.0, 0.0]), 20.0)
+    ));
+    assert!(!send(&mut stage, peer, at(up, 50.0)));
+    assert!(!send(&mut stage, peer, cancel.clone()));
+    assert_eq!(stage.active_pointer(), Some(mouse));
+    assert_eq!(stage.yaw_rad(), 1.25);
+    assert!(send(&mut stage, owner, at(up, 20.0)));
+    assert_eq!(stage.active_pointer(), None);
+
+    assert!(send(&mut stage, peer, at(down, 40.0)));
+    assert!(send(
+        &mut stage,
+        peer,
+        at(PointerPhase::Move([10.0, 0.0]), 50.0)
+    ));
+    assert_eq!(stage.yaw_rad(), 2.5);
+    assert!(!send(&mut stage, owner, cancel.clone()));
+    assert!(send(&mut stage, peer, cancel));
     assert_eq!(stage.active_pointer(), None);
     assert_eq!(stage.yaw_rad(), 1.25);
 }

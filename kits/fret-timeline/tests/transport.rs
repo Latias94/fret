@@ -1,11 +1,13 @@
-use fret_core::{EditPhase, TransactionId, TransactionSink, UiValue, layout::Length};
+use fret_core::{
+    EditPhase, KeyCode, Modifiers, SeatId, TransactionId, TransactionSink, UiValue, layout::Length,
+};
 use fret_data::DataStore;
 use fret_render::Rect;
 use fret_timeline::{
     LoopRegion, MarkerId, RulerLabel, TimeAxisTransform, TimeRange, TimeRangeBar, TimeRangePart,
     TimeSnapMode, TimelineCancel, TimelineController, TimelineDirection, TimelineEdit,
-    TimelineError, TimelineMarker, TimelineMount, TimelineSnapshot, TimelineTransaction,
-    TransportGesture, TransportTarget,
+    TimelineError, TimelineKeyInput, TimelineKeyOutcome, TimelineMarker, TimelineMount,
+    TimelinePane, TimelineSnapshot, TimelineTransaction, TransportGesture, TransportTarget,
 };
 
 const PANE: Rect = Rect::new(100.0, 20.0, 400.0, 100.0);
@@ -252,6 +254,83 @@ fn marker(id: u64, time: f64, label: &str) -> TimelineMarker {
         time,
         label: label.into(),
     }
+}
+
+#[test]
+fn transport_drags_ignore_escape_from_another_seat() {
+    let owner = SeatId(1);
+    let other = SeatId::PRIMARY;
+    let region = LoopRegion {
+        start: 2.0,
+        end: 4.0,
+        enabled: true,
+    };
+    let initial = empty()
+        .with_loop_region(region)
+        .unwrap()
+        .with_markers([marker(7, 2.0, "Cue")])
+        .unwrap();
+    let mut timeline = TimelineController::new(initial);
+    let mut host = Host::new(empty());
+    timeline
+        .set_time_range_bar(TimeRangeBar::new(TimeRange::new(0.0, 10.0).unwrap(), 1.0))
+        .unwrap();
+
+    let mut escape = |timeline: &mut TimelineController, seat| {
+        timeline
+            .handle_key(
+                TimelineKeyInput {
+                    key: &KeyCode::Escape,
+                    modifiers: Modifiers::default(),
+                    seat,
+                    pane: TimelinePane::DopeSheet,
+                    bounds: PANE,
+                },
+                &mut host,
+            )
+            .unwrap()
+    };
+    let cancelled = |gesture| {
+        TimelineKeyOutcome::Cancelled(TimelineCancel::Transport(TransportGesture {
+            phase: EditPhase::Cancel,
+            ..gesture
+        }))
+    };
+
+    let pan = timeline
+        .begin_range_drag_for_seat(owner, TimeRangePart::Pan, PANE, 500.0..700.0, 540.0)
+        .unwrap();
+    let live = timeline.drag_transport(pan.id, 560.0).unwrap();
+    assert_eq!(escape(&mut timeline, other), TimelineKeyOutcome::Ignored);
+    assert_eq!(timeline.transport_gesture(), Some(live));
+    assert_window(&timeline, 2.0, 6.0);
+    assert_eq!(escape(&mut timeline, owner), cancelled(pan));
+    assert_window(&timeline, 1.0, 5.0);
+
+    let start = timeline
+        .begin_loop_drag_for_seat(owner, TimeRangePart::Start, 200.0)
+        .unwrap();
+    let live = timeline.drag_transport(start.id, 250.0).unwrap();
+    assert_eq!(escape(&mut timeline, other), TimelineKeyOutcome::Ignored);
+    assert_eq!(timeline.transport_gesture(), Some(live));
+    assert_eq!(timeline.snapshot().loop_region().unwrap().start, 2.5);
+    assert_eq!(timeline.playhead(), 2.5);
+    assert_eq!(escape(&mut timeline, owner), cancelled(start));
+    assert_eq!(timeline.snapshot().loop_region(), Some(region));
+    assert_eq!(timeline.playhead(), 2.0);
+
+    let id = MarkerId(7);
+    let drag = timeline
+        .begin_marker_drag_for_seat(owner, id, 200.0)
+        .unwrap();
+    let live = timeline.drag_transport(drag.id, 275.0).unwrap();
+    assert_eq!(escape(&mut timeline, other), TimelineKeyOutcome::Ignored);
+    assert_eq!(timeline.transport_gesture(), Some(live));
+    assert_eq!(timeline.snapshot().marker(id).unwrap().time, 2.75);
+    assert_eq!(escape(&mut timeline, owner), cancelled(drag));
+    assert_eq!(timeline.snapshot().marker(id).unwrap().time, 2.0);
+    assert_eq!(timeline.active_transaction(), None);
+    assert_eq!(host.attempts, 0);
 }
 
 #[test]

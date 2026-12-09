@@ -9,7 +9,9 @@ use fret_data::{
     expr::{CompiledExpr, EvalScratch},
     i18n::{L10nRequest, Localizer},
 };
-use fret_fluent::{CatalogError, FluentCatalog, FluentInteger, FluentLocalizer, FormatError};
+use fret_fluent::{
+    CatalogError, FluentCatalog, FluentInteger, FluentLocalizer, FluentUnsignedInteger, FormatError,
+};
 
 const COMMON: &str = r#"
 ready = Ready
@@ -451,6 +453,91 @@ rank = { NUMBER($number, type: "ordinal") ->
         .as_str(),
         Some("\u{2068}9007199254741023.00\u{2069}rd")
     );
+}
+
+#[test]
+fn number_fraction_digit_options_reject_values_outside_the_catalog_budget() {
+    for option in ["minimumFractionDigits", "maximumFractionDigits"] {
+        for invalid in ["21", "99999999999999999999999999", "-1", "1.5", "\"20\""] {
+            let source = format!("value = {{ NUMBER($number, {option}: {invalid}) }}");
+            assert!(
+                FluentCatalog::new("en", [source.as_str()]).is_err(),
+                "{source}"
+            );
+            let mut full = FluentCatalog::with_full_resolver("en", ["value = Keep"]).unwrap();
+            let nested =
+                format!("-term = {{ NUMBER(1, {option}: {invalid}) }}\nvalue = {{ -term }}");
+            assert!(full.add_resource_overriding(nested).is_err(), "{source}");
+            assert_eq!(
+                evaluate(&FluentLocalizer::new(full), r#"t("value")"#, &[]).as_str(),
+                Some("Keep")
+            );
+        }
+    }
+    let localizer = FluentLocalizer::new(catalog(
+        "en",
+        "value = { NUMBER($number, minimumFractionDigits: 20, maximumFractionDigits: 20) }",
+    ));
+    assert_eq!(
+        evaluate(
+            &localizer,
+            r#"t("value", args: { number: amount })"#,
+            &[UiValue::Null, UiValue::Null, UiValue::I64(1)]
+        )
+        .as_str(),
+        Some("1.00000000000000000000"),
+    );
+}
+
+#[test]
+fn host_supplied_fraction_digits_are_bounded_in_both_formatting_paths() {
+    use fluent_bundle::types::{FluentNumber, FluentNumberOptions, FluentType};
+    use intl_memoizer::concurrent::IntlLangMemoizer;
+
+    let memoizer = IntlLangMemoizer::new("en".parse().unwrap());
+    for (digits, padded) in [(19, 19), (20, 20), (21, 20), (1000, 20), (usize::MAX, 20)] {
+        let options = FluentNumberOptions {
+            minimum_fraction_digits: Some(digits),
+            maximum_fraction_digits: Some(digits),
+            ..Default::default()
+        };
+        let expected = "0".repeat(padded);
+        assert_eq!(
+            FluentInteger {
+                value: i64::MIN,
+                options: options.clone()
+            }
+            .as_string_threadsafe(&memoizer),
+            format!("{}.{expected}", i64::MIN),
+        );
+        assert_eq!(
+            FluentUnsignedInteger {
+                value: u64::MAX,
+                options: options.clone()
+            }
+            .as_string_threadsafe(&memoizer),
+            format!("{}.{expected}", u64::MAX),
+        );
+
+        let mut full =
+            FluentCatalog::with_full_resolver("en", ["value = { NUMBER(HOST()) }"]).unwrap();
+        full.add_function("HOST", move |_, _| {
+            FluentNumber::new(1.0, options.clone()).into()
+        })
+        .unwrap();
+        fn formatter<M: MemoizerKind>(value: &FluentValue<'_>, _: &M) -> Option<String> {
+            let FluentValue::Number(number) = value else {
+                return None;
+            };
+            assert!(number.options.maximum_fraction_digits.unwrap() <= 20);
+            None
+        }
+        full.set_formatter(Some(formatter));
+        assert_eq!(
+            evaluate(&FluentLocalizer::new(full), r#"t("value")"#, &[]).as_str(),
+            Some(format!("1.{expected}").as_str()),
+        );
+    }
 }
 
 #[test]

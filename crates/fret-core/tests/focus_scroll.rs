@@ -12,6 +12,60 @@ fn scroll_style() -> NodeStyle {
 }
 
 #[test]
+fn focus_reveal_preserves_the_orthogonal_scroll_writer() {
+    for moving in 0..2 {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            scroll_style().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(100.0);
+            }),
+        );
+        let content = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(300.0);
+                    style.height = Length::Px(300.0);
+                    style.flex_shrink = 0.0;
+                }),
+            )
+            .unwrap();
+        let [x, y] = std::array::from_fn(|axis| if axis == moving { 120.0 } else { 40.0 });
+        let target = tree
+            .spawn_child(
+                content,
+                NodeKind::Box,
+                focus_style().with(|style| {
+                    style.position = fret_core::layout::Position::Absolute;
+                    style.inset.left = Some(Length::Px(x));
+                    style.inset.top = Length::Px(y);
+                    style.width = Length::Px(10.0);
+                    style.height = Length::Px(10.0);
+                }),
+            )
+            .unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([100.0; 2])));
+        assert_eq!(tree.scroll_limit(root), [200.0; 2]);
+        let orthogonal = 1 - moving;
+        let kept = tree
+            .acquire_scroll_write_lease(root, root, orthogonal as u8)
+            .unwrap();
+        let revoked = tree
+            .acquire_scroll_write_lease(root, root, moving as u8)
+            .unwrap();
+
+        assert!(tree.set_focus_in(root, target));
+        assert_eq!(tree.scroll_offset(root)[moving], 30.0);
+        assert!(!tree.write_leased_scroll(revoked, 50.0));
+        assert!(tree.write_leased_scroll(kept, 20.0));
+        assert_eq!(tree.scroll_offset(root)[orthogonal], 20.0);
+    }
+}
+
+#[test]
 fn focus_reveal_respects_scroll_padding_and_target_margin() {
     use fret_core::UiValue;
 

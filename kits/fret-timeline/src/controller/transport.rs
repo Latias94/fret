@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use fret_canvas::EditTransaction;
-use fret_core::{EditPhase, TransactionId, TransactionSink};
+use fret_core::{EditPhase, SeatId, TransactionId, TransactionSink};
 use fret_render::Rect;
 
 use crate::{
@@ -67,10 +67,23 @@ impl TimelineController {
             .map(|(bar, range)| bar.project(range))
     }
 
-    /// `pane` is the timeline viewport, and `bar` is the navigator's physical x span.
-    /// Use [`TimeRangeBarView::hit_test`] to resolve the part before capturing the pointer.
+    /// Starts a range bar drag for the primary seat. See [`Self::begin_range_drag_for_seat`]
+    /// for the geometry arguments.
     pub fn begin_range_drag(
         &mut self,
+        part: TimeRangePart,
+        pane: Rect,
+        bar: Range<f64>,
+        x: f64,
+    ) -> Result<TransportGesture, TimelineError> {
+        self.begin_range_drag_for_seat(SeatId::PRIMARY, part, pane, bar, x)
+    }
+
+    /// Starts a range bar drag for `seat`. `pane` is the timeline viewport, and `bar` is the
+    /// navigator's physical x span. Use [`TimeRangeBarView::hit_test`] to resolve the part.
+    pub fn begin_range_drag_for_seat(
+        &mut self,
+        seat: SeatId,
         part: TimeRangePart,
         pane: Rect,
         bar: Range<f64>,
@@ -87,15 +100,18 @@ impl TimelineController {
         if !(bar.start..=bar.end).contains(&x) || !bar_width.is_finite() || bar_width <= 0.0 {
             return Err(TimelineError::InvalidPosition);
         }
-        Ok(self.begin_transport(TransportDrag::RangeBar {
-            part,
-            configuration,
-            before: self.time_axis,
-            window: configuration.project(visible).window,
-            screen,
-            x,
-            bar_width,
-        }))
+        Ok(self.begin_transport(
+            seat,
+            TransportDrag::RangeBar {
+                part,
+                configuration,
+                before: self.time_axis,
+                window: configuration.project(visible).window,
+                screen,
+                x,
+                bar_width,
+            },
+        ))
     }
 
     pub fn loop_region_view(&self, pane: Rect) -> Option<LoopRegionView> {
@@ -112,19 +128,33 @@ impl TimelineController {
         })
     }
 
+    /// Starts a loop region drag for the primary seat.
     pub fn begin_loop_drag(
         &mut self,
+        part: TimeRangePart,
+        x: f64,
+    ) -> Result<TransportGesture, TimelineError> {
+        self.begin_loop_drag_for_seat(SeatId::PRIMARY, part, x)
+    }
+
+    /// Starts a loop region drag owned by `seat`.
+    pub fn begin_loop_drag_for_seat(
+        &mut self,
+        seat: SeatId,
         part: TimeRangePart,
         x: f64,
     ) -> Result<TransportGesture, TimelineError> {
         self.ensure_idle()?;
         let before = self.snapshot.loop_region.ok_or(TimelineError::Uneditable)?;
         let grab = self.time_grab(x)?;
-        Ok(self.begin_transport(TransportDrag::Loop {
-            before: Some(before),
-            playhead: self.playhead,
-            grab: Some((part, grab)),
-        }))
+        Ok(self.begin_transport(
+            seat,
+            TransportDrag::Loop {
+                before: Some(before),
+                playhead: self.playhead,
+                grab: Some((part, grab)),
+            },
+        ))
     }
 
     /// Proposes creating, updating, or clearing a loop region in one Undo step.
@@ -141,11 +171,14 @@ impl TimelineController {
         if before == region {
             return Ok(None);
         }
-        let gesture = self.begin_transport(TransportDrag::Loop {
-            before,
-            playhead: self.playhead,
-            grab: None,
-        });
+        let gesture = self.begin_transport(
+            SeatId::PRIMARY,
+            TransportDrag::Loop {
+                before,
+                playhead: self.playhead,
+                grab: None,
+            },
+        );
         self.snapshot.loop_region = region;
         self.clamp_playhead();
         self.commit_transport_edit(gesture, sink)
@@ -155,9 +188,12 @@ impl TimelineController {
     pub fn marker_views(&self, pane: Rect) -> impl Iterator<Item = TimelineMarkerView<'_>> {
         let time = horizontal_span(pane).and_then(|screen| self.time_axis.visible_time(screen));
         let dragging = match self.session.baseline() {
-            Some(Gesture::Transport(TransportDrag::Marker {
-                id, grab: Some(_), ..
-            })) => Some(*id),
+            Some((
+                _,
+                Gesture::Transport(TransportDrag::Marker {
+                    id, grab: Some(_), ..
+                }),
+            )) => Some(*id),
             _ => None,
         };
         time.into_iter().flat_map(move |time| {
@@ -189,8 +225,19 @@ impl TimelineController {
             .map(|marker| marker.id)
     }
 
+    /// Starts a cue marker drag for the primary seat.
     pub fn begin_marker_drag(
         &mut self,
+        id: MarkerId,
+        x: f64,
+    ) -> Result<TransportGesture, TimelineError> {
+        self.begin_marker_drag_for_seat(SeatId::PRIMARY, id, x)
+    }
+
+    /// Starts a cue marker drag owned by `seat`.
+    pub fn begin_marker_drag_for_seat(
+        &mut self,
+        seat: SeatId,
         id: MarkerId,
         x: f64,
     ) -> Result<TransportGesture, TimelineError> {
@@ -201,11 +248,14 @@ impl TimelineController {
             .cloned()
             .ok_or(TimelineError::Uneditable)?;
         let grab = self.time_grab(x)?;
-        Ok(self.begin_transport(TransportDrag::Marker {
-            id,
-            before: Some(marker),
-            grab: Some(grab),
-        }))
+        Ok(self.begin_transport(
+            seat,
+            TransportDrag::Marker {
+                id,
+                before: Some(marker),
+                grab: Some(grab),
+            },
+        ))
     }
 
     /// Proposes a marker creation or an edit to an existing ID's label or time.
@@ -239,11 +289,14 @@ impl TimelineController {
         if before == after.as_ref() {
             return Ok(None);
         }
-        let gesture = self.begin_transport(TransportDrag::Marker {
-            id,
-            before: before.cloned(),
-            grab: None,
-        });
+        let gesture = self.begin_transport(
+            SeatId::PRIMARY,
+            TransportDrag::Marker {
+                id,
+                before: before.cloned(),
+                grab: None,
+            },
+        );
         self.snapshot.markers.set(id, after);
         self.commit_transport_edit(gesture, sink)
     }
@@ -253,9 +306,9 @@ impl TimelineController {
         self.transport_gesture
     }
 
-    fn begin_transport(&mut self, drag: TransportDrag) -> TransportGesture {
+    fn begin_transport(&mut self, seat: SeatId, drag: TransportDrag) -> TransportGesture {
         let target = drag.target();
-        let id = self.begin(Gesture::Transport(drag));
+        let id = self.begin(seat, Gesture::Transport(drag));
         self.publish_transport(target, id, EditPhase::Begin)
     }
 
@@ -264,7 +317,7 @@ impl TimelineController {
         if self.session.active_tx() != Some(id) || !x.is_finite() {
             return None;
         }
-        let Gesture::Transport(drag) = self.session.baseline()? else {
+        let (_, Gesture::Transport(drag)) = self.session.baseline()? else {
             return None;
         };
         let target = drag.target();
@@ -345,10 +398,10 @@ impl TimelineController {
         id: TransactionId,
         sink: &mut S,
     ) -> Result<Option<TransportCommit<S::Receipt>>, S::Rejection> {
-        if !matches!(self.session.baseline(), Some(Gesture::Transport(_))) {
+        if !matches!(self.session.baseline(), Some((_, Gesture::Transport(_)))) {
             return Ok(None);
         }
-        let Some((Gesture::Transport(drag), ())) = self.session.commit(id) else {
+        let Some(((_, Gesture::Transport(drag)), ())) = self.session.commit(id) else {
             return Ok(None);
         };
         let edit = match &drag {
@@ -450,7 +503,10 @@ impl TimelineController {
     pub(super) fn has_playhead_capture(&self) -> bool {
         matches!(
             self.session.baseline(),
-            Some(Gesture::Scrub { .. } | Gesture::Transport(TransportDrag::Loop { .. }))
+            Some((
+                _,
+                Gesture::Scrub { .. } | Gesture::Transport(TransportDrag::Loop { .. })
+            ))
         )
     }
 

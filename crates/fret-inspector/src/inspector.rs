@@ -180,6 +180,7 @@ impl InspectorController {
         self.fields.clear();
         self.drafts.clear();
         self.field_transactions.clear();
+        self.widget_edits.clear();
         self.driven.clear();
         self.map.rows.clear();
         self.list_revisions.clear();

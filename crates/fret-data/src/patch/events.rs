@@ -1731,11 +1731,13 @@ impl Prepared {
                     }
                     let rejected = |_| invalid(span, "event target rejects the value");
                     if host {
-                        store
+                        let proposal = store
                             .stage_event_write(&mut hosts, *target, value.clone())
-                            .map_err(rejected)?;
+                            .map_err(rejected)?
+                            .cloned()
+                            .unwrap_or(value);
                         host_writes.insert(base);
-                        actions.push(event.path_edit(target.base, value, target.channel));
+                        actions.push(event.path_edit(target.base, proposal, target.channel));
                     } else {
                         store
                             .stage_event_write(&mut locals, *target, value)

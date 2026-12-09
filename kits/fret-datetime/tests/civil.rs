@@ -353,6 +353,146 @@ fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
 }
 
 #[test]
+fn range_arrows_skip_invalid_endpoints_across_months() {
+    let anchor = date(2024, 2, 28);
+    let short = date(2024, 2, 29);
+    let blocked = date(2024, 3, 1);
+    let endpoint = date(2024, 3, 2);
+    let mut calendar = CalendarState::new(
+        anchor,
+        CalendarOptions {
+            selection_mode: CalendarSelectionMode::Range,
+            constraint: DateConstraint {
+                min_span: Some(2),
+                max_span: Some(3),
+                filter: Some(DateFilter::Set([blocked].into())),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let pending = CalendarSelection::RangePending(anchor);
+    assert_eq!(
+        calendar.click_date(anchor),
+        CalendarKeyAction::SelectionChanged(pending)
+    );
+    let grid = calendar.month_grids().next().unwrap();
+    for excluded in [short, blocked] {
+        assert!(
+            grid.cells()
+                .iter()
+                .flatten()
+                .any(|cell| cell.date == excluded && cell.is_disabled)
+        );
+    }
+
+    let right = KeyCode::Arrow(NavDirection::Right);
+    for (key, action) in [
+        (right.clone(), CalendarKeyAction::FocusMoved(endpoint)),
+        (right, CalendarKeyAction::Unchanged),
+        (KeyCode::End, CalendarKeyAction::Unchanged),
+    ] {
+        assert_eq!(
+            calendar.handle_key(&key, Modifiers::default(), false),
+            action
+        );
+        assert_eq!(calendar.month(), blocked);
+        assert_eq!(
+            calendar.month_grids().next().unwrap().active_date(),
+            Some(endpoint)
+        );
+        assert_eq!(calendar.selection(), pending);
+    }
+    assert_eq!(
+        calendar.handle_key(&KeyCode::Enter, Modifiers::default(), false),
+        CalendarKeyAction::SelectionChanged(CalendarSelection::Range(DateRange::new(
+            anchor, endpoint
+        )))
+    );
+}
+
+#[test]
+fn range_arrows_cross_long_minimum_spans_without_losing_the_weekday_stride() {
+    let anchor = date(2024, 2, 28);
+    let mut calendar = CalendarState::new(
+        anchor,
+        CalendarOptions {
+            selection_mode: CalendarSelectionMode::Range,
+            constraint: DateConstraint {
+                min_span: Some(400),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    assert!(calendar.set_selection(CalendarSelection::RangePending(anchor)));
+
+    let before = date(2023, 1, 18);
+    let after = date(2025, 4, 9);
+    for (direction, target) in [(NavDirection::Down, after), (NavDirection::Up, before)] {
+        assert_eq!(
+            calendar.handle_key(&KeyCode::Arrow(direction), Modifiers::default(), false),
+            CalendarKeyAction::FocusMoved(target)
+        );
+        assert_eq!(target.weekday(), anchor.weekday());
+        assert_eq!(
+            calendar.month_grids().next().unwrap().active_date(),
+            Some(target)
+        );
+    }
+    assert_eq!(
+        calendar.handle_key(&KeyCode::Enter, Modifiers::default(), false),
+        CalendarKeyAction::SelectionChanged(CalendarSelection::Range(DateRange::new(
+            anchor, before
+        )))
+    );
+}
+
+#[test]
+fn range_arrows_keep_the_active_endpoint_when_extension_crosses_a_disabled_day() {
+    let anchor = date(2024, 4, 10);
+    let endpoint = date(2024, 4, 24);
+    let across = date(2024, 5, 1);
+    let mut calendar = CalendarState::new(
+        anchor,
+        CalendarOptions {
+            selection_mode: CalendarSelectionMode::Range,
+            constraint: DateConstraint {
+                min_span: Some(8),
+                max_span: Some(21),
+                filter: Some(DateFilter::Set([date(2024, 4, 25)].into())),
+                exclude_disabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    assert!(calendar.set_selection(CalendarSelection::RangePending(anchor)));
+    assert!(calendar.options().constraint.allows(across));
+    let down = KeyCode::Arrow(NavDirection::Down);
+    assert_eq!(
+        calendar.handle_key(&down, Modifiers::default(), false),
+        CalendarKeyAction::FocusMoved(endpoint)
+    );
+    assert_eq!(
+        calendar.handle_key(&down, Modifiers::default(), false),
+        CalendarKeyAction::Unchanged
+    );
+    let grid = calendar.month_grids().next().unwrap();
+    assert!(
+        grid.cells()
+            .iter()
+            .flatten()
+            .any(|cell| cell.date == across && cell.is_disabled)
+    );
+    assert_eq!(grid.active_date(), Some(endpoint));
+    assert_eq!(
+        calendar.selection(),
+        CalendarSelection::RangePending(anchor)
+    );
+}
+
+#[test]
 fn range_projection_can_use_an_interval_query_across_the_civil_domain() {
     let barrier = date(0, 1, 1);
     let calls = Arc::new(AtomicUsize::new(0));

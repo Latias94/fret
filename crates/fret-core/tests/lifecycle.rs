@@ -497,7 +497,13 @@ fn tooltip_dwell_and_blur_are_independent_across_surfaces() {
         );
     };
     hover(&mut tree, first, first_ray);
-    assert!(tree.has_active_animations());
+    assert!(!tree.has_active_animations());
+    assert!(
+        tree.surface_wake_demand(first, tree.frame_monotonic_ns())
+            .demand
+            .deadline_ns()
+            .is_some()
+    );
     let _ = tree.tick_animations(0.3);
     assert!(!tree.layers().contains(first_tip));
 

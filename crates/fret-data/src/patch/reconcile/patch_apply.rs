@@ -140,7 +140,7 @@ impl MountedBlueprint {
             replacement,
             container_sites,
             themes,
-            spans: style_spans,
+            reload,
             #[cfg(feature = "hot-reload")]
             prior,
             derived,
@@ -155,7 +155,14 @@ impl MountedBlueprint {
             let plan = match plan {
                 ApplyPlan::Reconcile(plan) => plan,
                 ApplyPlan::Styles(plan) => {
-                    self.publish_styles(tree, store, replacement, themes, style_spans, plan);
+                    self.publish_styles(
+                        tree,
+                        store,
+                        replacement,
+                        themes,
+                        reload.compatible_spans(),
+                        plan,
+                    );
                     let stats = self.flush_changes(tree, store, derived);
                     #[cfg(feature = "hot-reload")]
                     if let Some(prior) = prior {
@@ -293,8 +300,7 @@ impl MountedBlueprint {
                 false
             });
             let mut resets = SessionResets {
-                reload: replacement.is_some() && style_spans.is_none(),
-                style_spans,
+                reload,
                 reversing: reversing.clone(),
                 choreography,
                 ..Default::default()
@@ -362,10 +368,11 @@ impl MountedBlueprint {
                 self.program = program;
             }
             presence_stats.accumulate(self.flush_changes(tree, store, derived));
+            let structural_reload = resets.reload.is_structural();
             for (seat, id) in resets.focus {
                 tree.recover_reset_focus(seat, id, |id| {
                     resets.nodes.contains(&id)
-                        || resets.reload
+                        || structural_reload
                             && self
                                 .nodes
                                 .get(id)
@@ -422,7 +429,7 @@ impl MountedBlueprint {
         store: &mut DataStore,
         replacement: Option<Arc<CompiledModule>>,
         themes: Option<ThemeStack>,
-        spans: Option<FxHashMap<Span, Span>>,
+        spans: Option<&FxHashMap<Span, Span>>,
         plan: PreparedStyles,
     ) {
         let sources = store.mount_sources_mut(self.token);
@@ -438,7 +445,7 @@ impl MountedBlueprint {
             self.themes = themes;
         }
         store.sync_tree_language(tree);
-        if let Some(spans) = spans.as_ref() {
+        if let Some(spans) = spans.filter(|spans| !spans.is_empty()) {
             for (id, node) in &mut self.nodes {
                 if let Some(&span) = spans.get(&node.span) {
                     node.span = span;

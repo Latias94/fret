@@ -410,12 +410,15 @@ impl fmt::Debug for DiagnosticBuffer {
 }
 
 impl UiTree {
-    /// Samples the host clock for frame diagnostics and absolute shortcut deadlines.
+    /// Samples the host clock for frame diagnostics and absolute interaction deadlines.
     /// The frame driver resolves due shortcuts at publication.
     pub fn sample_frame_time(&mut self, monotonic_ns: u64) {
         let now = self
             .frame_monotonic_ns
             .map_or(monotonic_ns, |old| old.max(monotonic_ns));
+        if self.frame_monotonic_ns.is_none() {
+            self.tooltips.rebase_clock(now);
+        }
         self.frame_monotonic_ns = Some(now);
         self.sample_keymap_time(now);
     }
@@ -451,23 +454,17 @@ impl UiTree {
                 OneShotDeadline { deadline_ns: now },
             );
         }
-        for (reason, timer) in [
-            (
+        if let Some(seconds) = self.caret_redraw_after(root) {
+            visit(
                 WakeReason::Caret,
-                self.caret_redraw_after(root)
-                    .map(|after| (self.focused(), after)),
-            ),
-            (WakeReason::Tooltip, self.tooltip_wake(root)),
-        ] {
-            if let Some((node, seconds)) = timer {
-                visit(
-                    reason,
-                    node,
-                    OneShotDeadline {
-                        deadline_ns: now.saturating_add((f64::from(seconds) * 1e9).ceil() as u64),
-                    },
-                );
-            }
+                self.focused(),
+                OneShotDeadline {
+                    deadline_ns: now.saturating_add((f64::from(seconds) * 1e9).ceil() as u64),
+                },
+            );
+        }
+        if let Some((node, deadline_ns)) = self.tooltip_wake(root, now) {
+            visit(WakeReason::Tooltip, node, OneShotDeadline { deadline_ns });
         }
         for (reason, deadline) in [
             (WakeReason::SafeCorridor, self.safe_corridor_wake(root, now)),

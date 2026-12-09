@@ -62,6 +62,30 @@ fn key(tree: &mut UiTree, root: NodeId, code: KeyCode, shift: bool) -> InputResp
 }
 
 #[test]
+fn tooltip_uses_an_absolute_wake_deadline_without_continuous_frames() {
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    let (anchor, content) = tooltip(&mut tree, root, 24.0);
+    let mut spec = Tooltip::new(content);
+    spec.dwell_seconds = 0.5;
+    tree.set_tooltip(anchor, Some(spec)).unwrap();
+    tree.sample_frame_time(1_000_000_000);
+    assert_eq!(hover(&mut tree, root, [30.0, 20.0]).target, Some(anchor));
+    let wake_at = |tree: &UiTree, now| tree.surface_wake_demand(root, now).demand.deadline_ns();
+    assert_eq!(wake_at(&tree, 1_000_000_000), Some(1_500_000_000));
+    assert_eq!(wake_at(&tree, 1_250_000_000), Some(1_500_000_000));
+    assert!(!tree.has_active_animations());
+
+    tree.sample_frame_time(1_499_999_999);
+    let _ = tree.tick_animations(0.1);
+    assert!(!tree.layers().contains(content));
+    tree.sample_frame_time(1_500_000_000);
+    assert!(tree.tick_animations(0.0));
+    assert!(tree.layers().contains(content));
+    assert_eq!(wake_at(&tree, 1_500_000_000), None);
+}
+
+#[test]
 fn tooltip_transfers_across_a_six_pixel_gap_within_the_warm_window() {
     let mut tree = UiTree::new();
     let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
@@ -77,7 +101,12 @@ fn tooltip_transfers_across_a_six_pixel_gap_within_the_warm_window() {
     assert_eq!(hover(&mut tree, root, [43.0, 20.0]).target, Some(root));
     assert!(!tree.layers().contains(left_tip));
     assert!(!tree.layers().contains(right_tip));
-    assert!(tree.has_active_animations());
+    assert!(
+        tree.surface_wake_demand(root, tree.frame_monotonic_ns())
+            .demand
+            .deadline_ns()
+            .is_some()
+    );
     let _ = tree.tick_animations(0.39);
     assert_eq!(hover(&mut tree, root, [58.0, 20.0]).target, Some(right));
     assert!(tree.layers().contains(right_tip));

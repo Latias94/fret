@@ -1906,9 +1906,9 @@ impl Consumer {
         let mut sampled_at = self.sampled_at;
         let next = crate::session::window::publish_accessibility(
             bridge,
-            ui,
+            ui.map(|ui| (SURFACE, ui)),
             coordinates,
-            text,
+            (text, &mut ()),
             &mut sampled_at,
             now,
             |produce| {
@@ -2203,7 +2203,7 @@ fn dock_accesskit_scroll_deadlines_belong_to_the_moving_pane() {
                 &panes,
                 Some(SURFACE),
                 mapping,
-                (surfaces, &mut text),
+                (surfaces, &mut text, &mut ()),
                 at(ms),
                 |update| consumer.deliver(update),
             );
@@ -2264,6 +2264,247 @@ fn dock_accesskit_scroll_deadlines_belong_to_the_moving_pane() {
     assert_eq!(
         offset(&dock, &surfaces, &consumer, SURFACE, first_scroll),
         Some(15.0)
+    );
+}
+
+#[test]
+fn accesskit_blur_resumes_a_toast_from_the_action_time() {
+    use std::time::{Duration, Instant};
+
+    use crate::a11y::Accessibility;
+    use crate::session::SurfaceCoordinates;
+    use accesskit::{Action, ActionRequest};
+    use fret_base::{BaseRuntime, Toast};
+    use fret_data::{DataStore, parse_blueprint};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"@fret(1)
+        template Main {
+            toast_viewport { key: "deck"; width: 140px; default-expanded: true
+                row @part(item) { width: 140px; height: 40px
+                    button @part(toast-dismiss) { key: "dismiss"; width: 40px; height: 40px }
+                }
+            }
+        }
+    "#,
+            )
+            .unwrap(),
+            "Main",
+            Default::default(),
+        )
+        .unwrap();
+    let root = mount.root();
+    let dismiss = tree.find_by_key(root, "dismiss").unwrap();
+    let deck = controls
+        .control(tree.find_by_key(root, "deck").unwrap())
+        .unwrap();
+    let mut ui = HostedSurface::new(tree, store, controls, root);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    ui.sample_control_clock(start);
+    ui.controls
+        .push_toast(
+            &mut ui.tree,
+            deck,
+            Toast::new("Saved", Some(Duration::from_secs(1))),
+        )
+        .unwrap();
+    let coordinates = SurfaceCoordinates::new([160, 90], 1.0, 1.0);
+    let mut text = TextLayoutCache::new();
+    ui.layout(coordinates.surface(), &mut text);
+    assert_eq!(ui.control_timer_deadline(start), Some(at(1000)));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut consumer = Consumer::default();
+    consumer.publish_at(&mut bridge, Some(&mut ui), coordinates, &mut text, start);
+    let target = ui.tree_id;
+    let request = |action, target_node| ActionRequest {
+        action,
+        target_node,
+        target_tree: target,
+        data: None,
+    };
+    assert!(ui.accessibility_action_at(
+        SURFACE,
+        &mut (),
+        &bridge,
+        request(Action::Focus, bridge.published_id(dismiss).unwrap()),
+        at(250)
+    ));
+    assert_eq!(ui.tree.focused(), Some(dismiss));
+    ui.sample_control_clock(at(250));
+    assert_eq!(ui.control_timer_deadline(at(250)), None);
+    consumer.publish_at(&mut bridge, Some(&mut ui), coordinates, &mut text, at(5000));
+    assert!(ui.accessibility_action_at(
+        SURFACE,
+        &mut (),
+        &bridge,
+        request(Action::Blur, bridge.published_id(dismiss).unwrap()),
+        at(5000)
+    ));
+    assert_eq!(ui.tree.focused(), None);
+    ui.sample_control_clock(at(5010));
+    assert_eq!(ui.control_timer_deadline(at(5010)), Some(at(5750)));
+}
+
+#[test]
+fn native_window_and_dock_publish_virtual_items_and_route_their_reveal() {
+    use crate::a11y::{Accessibility, VirtualItem, VirtualReveal, VirtualViewport};
+    use crate::session::{SurfaceCoordinates, Surfaces, docking::DockAccessibility};
+    use accesskit::{Action, ActionData, ActionRequest, ScrollHint, TreeUpdate};
+    use fret_core::{behaviors::KeepLifecycle, layout::RevealAlignment};
+    use std::time::Instant;
+
+    struct Collection {
+        container: NodeId,
+        visible: std::ops::Range<usize>,
+        last_reveal: Option<(SurfaceId, Action, [RevealAlignment; 2])>,
+    }
+
+    impl HostApp for Collection {
+        fn publish_virtual_viewports(
+            &mut self,
+            _: SurfaceId,
+            ui: &HostedSurface,
+            bridge: &mut Accessibility,
+        ) {
+            bridge.set_virtual_viewport(
+                &ui.tree,
+                VirtualViewport {
+                    container: self.container,
+                    total_count: 100,
+                    visible: self.visible.clone(),
+                    fixed_nodes: &[],
+                    a11y_focused_item: None,
+                },
+                |index| {
+                    Some(VirtualItem {
+                        key: index.to_string().into(),
+                        node: None,
+                    })
+                },
+            );
+        }
+
+        fn reveal_virtual_item(
+            &mut self,
+            surface: SurfaceId,
+            ui: &mut HostedSurface,
+            reveal: VirtualReveal,
+            key: &str,
+        ) -> bool {
+            assert_eq!(reveal.container, self.container);
+            let index = key.parse::<u16>().unwrap();
+            self.last_reveal = Some((surface, reveal.action, reveal.alignment));
+            ui.tree
+                .set_scroll_offset(reveal.container, [0.0, f32::from(index) * 20.0])
+        }
+    }
+
+    let row_address = |updates: &[TreeUpdate], tree| {
+        updates
+            .iter()
+            .filter(|update| update.tree_id == tree)
+            .flat_map(|update| &update.nodes)
+            .find_map(|(id, node)| (node.label() == Some("Row 4")).then_some(*id))
+            .unwrap()
+    };
+    let coords = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
+    let mut text = TextLayoutCache::new();
+    let (mut ui, container) = accessibility_scroll_surface();
+    ui.layout(coords.surface(), &mut text);
+    let mut app = Collection {
+        container,
+        visible: 0..2,
+        last_reveal: None,
+    };
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let now = Instant::now();
+    let mut updates = Vec::new();
+    let mut sampled = None;
+    crate::session::window::publish_accessibility(
+        &mut bridge,
+        Some((SURFACE, &mut ui)),
+        coords,
+        (&mut text, &mut app),
+        &mut sampled,
+        now,
+        |produce| updates.push(produce()),
+    );
+    let request = ActionRequest {
+        action: Action::ScrollIntoView,
+        target_node: row_address(&updates, ui.tree_id),
+        target_tree: ui.tree_id,
+        data: Some(ActionData::ScrollHint(ScrollHint::BottomEdge)),
+    };
+    assert!(ui.accessibility_action_at(SURFACE, &mut app, &bridge, request.clone(), now));
+    assert_eq!(ui.tree.scroll_offset(container), [0.0, 60.0]);
+    assert_eq!(
+        app.last_reveal,
+        Some((
+            SURFACE,
+            Action::ScrollIntoView,
+            [RevealAlignment::Nearest, RevealAlignment::End]
+        ))
+    );
+    app.visible = 80..82;
+    crate::session::window::publish_accessibility(
+        &mut bridge,
+        Some((SURFACE, &mut ui)),
+        coords,
+        (&mut text, &mut app),
+        &mut sampled,
+        now,
+        |produce| {
+            let _ = produce();
+        },
+    );
+    app.last_reveal = None;
+    assert!(!ui.accessibility_action_at(SURFACE, &mut app, &bridge, request, now));
+    assert_eq!(app.last_reveal, None);
+
+    assert!(ui.tree.set_scroll_offset(container, [0.0; 2]));
+    let pane = SurfaceId(SURFACE.0 + 1);
+    let bounds = Rect::new(0.0, 0.0, 100.0, 30.0);
+    let placement = fret_dockspace::PanePlacement {
+        surface: dockspace::SurfaceId::new(1),
+        item: dockspace::ItemId::new(pane.0),
+        layout_bounds: bounds,
+        clip: bounds,
+    };
+    app.visible = 0..2;
+    let mut surfaces = Surfaces::from([(pane, (Box::new(ui), KeepLifecycle::Keep))]);
+    let mut dock = DockAccessibility::default();
+    dock.set_active(true);
+    updates.clear();
+    dock.publish(
+        &[(pane, placement)],
+        Some(pane),
+        coords.mapping(),
+        (&mut surfaces, &mut text, &mut app),
+        now,
+        |update| updates.push(update),
+    );
+    let ui = &mut surfaces.get_mut(&pane).unwrap().0;
+    let request = ActionRequest {
+        action: Action::ScrollIntoView,
+        target_node: row_address(&updates, ui.tree_id),
+        target_tree: ui.tree_id,
+        data: Some(ActionData::ScrollHint(ScrollHint::TopLeft)),
+    };
+    assert!(ui.accessibility_action_at(pane, &mut app, &dock.panes[&pane].bridge, request, now));
+    assert_eq!(ui.tree.scroll_offset(container), [0.0, 60.0]);
+    assert_eq!(
+        app.last_reveal,
+        Some((pane, Action::ScrollIntoView, [RevealAlignment::Start; 2]))
     );
 }
 
@@ -2428,7 +2669,7 @@ fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
         |ui: &mut HostedSurface, pending: &mut bool, app: &mut App, consumer: &mut Consumer| {
             let (ui, _) =
                 super::flush_active_semantics(Some((SURFACE, ui)), pending, app, &mut text)?;
-            consumer.publish(&mut bridge, ui, coordinates, &mut text);
+            consumer.publish(&mut bridge, ui.map(|(_, ui)| ui), coordinates, &mut text);
             Ok::<(), HostError>(())
         };
     let mut pending = true;

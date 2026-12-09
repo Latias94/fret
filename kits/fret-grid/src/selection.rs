@@ -1003,15 +1003,21 @@ impl Grid {
         let Some(owner) = tree.occupant_id(parent) else {
             return false;
         };
+        let seat = response.seat;
+        let current_stamp = tree.seat_stamp(seat);
+        let (stamp, matcher) = self.typeahead.entry(seat).or_default();
+        if *stamp != current_stamp {
+            matcher.clear();
+            *stamp = current_stamp;
+        }
         let now = std::time::Duration::try_from_secs_f64(tree.input_time())
             .unwrap_or(std::time::Duration::MAX);
-        if !self.typeahead.push_for(tree, owner, now, text) {
+        if !matcher.push_for(tree, owner, now, text) {
             return false;
         }
-        let seat = tree.seat_for_input(event, fret_core::InputDeviceId::DEFAULT);
         let items = self.items(Some(tree), seat);
-        let key = self
-            .typeahead
+        let key = self.typeahead[&seat]
+            .1
             .find_key(tree, &items, self.selection_cursor_for_seat(seat), |key| {
                 self.item(key)
                     .and_then(|item| item.value.as_str().or_else(|| item.key.as_str()))

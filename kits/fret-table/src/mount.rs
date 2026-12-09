@@ -16,7 +16,8 @@ use std::{
 use fret_base::{NodePool, NodeSlotToken, PoolChange, ScrollAlign, Typeahead, VirtualFocus};
 use fret_core::{
     InputDeviceId, InputEvent, InputResponse, Modifiers, NodeId, NodeKind, NodeStyle, OccupantId,
-    PointerButton, PointerFilter, PointerId, PseudoState, SeatId, TreeError, UiTree,
+    PointerButton, PointerFilter, PointerId, PseudoState, SeatId, SeatStamp, TransactionId,
+    TreeError, UiTree,
     behaviors::{
         CollectionTopology, Interaction, ItemEligibility, NavDelegate, selection::LinearNavDelegate,
     },
@@ -227,6 +228,7 @@ struct Resize {
     pointer: PointerId,
     divider: NodeId,
     column: ColumnKey,
+    column_revision: TransactionId,
     x: f32,
     width: f32,
     direction: f64,
@@ -308,6 +310,10 @@ impl From<&TableWindow> for RevealViewport {
 type SlotTargets<K> = HashMap<NodeId, (K, OccupantId)>;
 
 impl Resize {
+    fn column_is_current(&self, table: &Table) -> bool {
+        table.columns.revision(&self.column) == Some(self.column_revision)
+    }
+
     fn capture(&self) -> PointerCapture {
         edit_capture(self.pointer, self.divider)
     }
@@ -335,7 +341,7 @@ impl Resize {
 
     fn apply(&self, table: &mut Table, x: f32) {
         let size = f64::from(self.width) + (f64::from(x) - f64::from(self.x)) * self.direction;
-        table.set_column_size(&self.column, size);
+        table.resize_column(&self.column, size);
     }
 }
 
@@ -363,7 +369,7 @@ pub struct MountedTable {
     focus_ready: HashMap<SeatId, ReadyFocus>,
     focus_revision: u64,
     managed_focus_mode: bool,
-    typeahead: HashMap<SeatId, Typeahead>,
+    typeahead: HashMap<SeatId, (SeatStamp, Typeahead)>,
     scroll_requests: Vec<(SeatId, u64)>,
     reveal_viewport: Option<RevealViewport>,
     resize: Option<Resize>,
@@ -1191,10 +1197,17 @@ impl MountedTable {
         let Some(current) = self.table.order.index(&key) else {
             return false;
         };
-        if let Some(text) = Typeahead::input_text(event, false) {
+        if let Some(text) = Typeahead::input_text(event, false)
+            && let Some(owner) = tree.occupant_id(self.root)
+        {
             let now = Duration::try_from_secs_f64(tree.input_time()).unwrap_or(Duration::MAX);
-            let matcher = self.typeahead.entry(seat).or_default();
-            if matcher.push(now, text) {
+            let (stamp, matcher) = self.typeahead.entry(seat).or_default();
+            let current_stamp = tree.seat_stamp(seat);
+            if *stamp != current_stamp {
+                matcher.clear();
+                *stamp = current_stamp;
+            }
+            if matcher.push_for(tree, owner, now, text) {
                 let table = &self.table;
                 let slots = &self.rows;
                 let rows = &table.order.rows;
@@ -2001,7 +2014,7 @@ impl MountedTable {
     /// its column key, or pass `None` to use the default skin's registered divider.
     /// Subsequent events use the captured divider, even outside its bounds.
     /// Right-pinned columns resize from their left edge. Primary up commits the gesture.
-    /// Cancellation restores the starting width while the column remains present.
+    /// Cancellation restores the starting width while its column specification remains current.
     pub fn handle_resize_input(
         &mut self,
         tree: &mut UiTree,
@@ -2015,8 +2028,9 @@ impl MountedTable {
             let live_column = self
                 .table
                 .column(&resize.column)
-                .is_some_and(|col| col.visible && col.pin == resize.pin);
+                .is_some_and(|column| column.visible && column.pin == resize.pin);
             if !live_column
+                || !resize.column_is_current(&self.table)
                 || !resize.occupant.is_live_in(tree)
                 || !self.owns_divider(tree, resize.divider)
             {
@@ -2114,7 +2128,10 @@ impl MountedTable {
         {
             return false;
         }
-        let Some(occupant) = tree.occupant_id(divider) else {
+        let (Some(occupant), Some(column_revision)) = (
+            tree.occupant_id(divider),
+            self.table.columns.revision(column),
+        ) else {
             return false;
         };
         let double_click = previous_click.is_some_and(|click| {
@@ -2135,6 +2152,7 @@ impl MountedTable {
             double_click,
             divider,
             column: col.key.clone(),
+            column_revision,
             x,
             width: col.size,
             direction: if col.pin == ColumnPin::Right {
@@ -2175,8 +2193,10 @@ impl MountedTable {
 
     fn rollback_resize(&mut self) -> Option<Resize> {
         let resize = self.resize.take()?;
-        self.table
-            .set_column_size(&resize.column, f64::from(resize.width));
+        if resize.column_is_current(&self.table) {
+            self.table
+                .resize_column(&resize.column, f64::from(resize.width));
+        }
         Some(resize)
     }
 

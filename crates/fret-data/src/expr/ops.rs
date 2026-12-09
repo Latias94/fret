@@ -1,7 +1,7 @@
 use super::{CompiledExpr, SelfMetric, Syntax, VectorChannel, path::vector_width};
 use crate::{
     blueprint::literal_string,
-    value::{PathId, UiValue, ValueKey, ValueKind},
+    value::{PathId, UiValue, ValueKind},
 };
 use ExprOp::*;
 use UiValue::{Bool, F64, I64, Null, Str, U64};
@@ -9,7 +9,7 @@ use fret_core::layout::Length;
 use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::{mem::discriminant, slice, sync::Arc};
+use std::{cmp::Ordering, mem::discriminant, slice, sync::Arc};
 
 macro_rules! numeric {
     ($args:expr, ([$($operand:ident),+] => $integer:expr, $float:expr)) => {
@@ -104,10 +104,7 @@ macro_rules! instructions {
 }
 instructions!(
     4 ["==" => Eq, "!=" => Ne],
-    5 ["<=" => Le = ([left, right] => Bool(left <= right), Bool(left <= right)),
-     ">=" => Ge = ([left, right] => Bool(left >= right), Bool(left >= right)),
-     "<" => Lt = ([left, right] => Bool(left < right), Bool(left < right)),
-     ">" => Gt = ([left, right] => Bool(left > right), Bool(left > right))],
+    5 ["<=" => Le, ">=" => Ge, "<" => Lt, ">" => Gt],
     6 ["+" => Add = ([left, right] => left.checked_add(*right).map_or(Null, I64), finite(left + right)),
      "-" => Sub = ([left, right] => left.checked_sub(*right).map_or(Null, I64), finite(left - right))],
     7 ["*" => Mul = ([left, right] => left.checked_mul(*right).map_or(Null, I64), finite(left * right)),
@@ -144,7 +141,7 @@ instructions!(
     (Coerce(kind), [value]) => coerce(*kind, value),
     (PropertyCoerce(conversion), [value]) => conversion.convert(value).unwrap_or(Null),
     (Not, [Bool(value)]) => Bool(!value),
-    (op @ (Eq | Ne | Lt | Le | Gt | Ge | Add | Sub | Mul | Div | Rem | Min | Max), [left, right]) if matches!(left, U64(_)) || matches!(right, U64(_)) => {
+    (op @ (Add | Sub | Mul | Div | Rem | Min | Max), [left, right]) if matches!(left, U64(_)) || matches!(right, U64(_)) => {
         unsigned_binary(op, left, right)
     },
     (Abs | Floor | Ceil | Round, [U64(value)]) => U64(*value),
@@ -159,10 +156,16 @@ instructions!(
             _ => Null,
         } }
     },
-    (op @ (Eq | Ne), [I64(integer), float @ F64(_)] | [float @ F64(_), I64(integer)]) => Bool(
-        (ValueKey::try_from(float) == Ok(ValueKey::I64(*integer))) == matches!(op, Eq),
-    ),
+    (op @ (Eq | Ne), [left @ (I64(_) | U64(_)), right @ F64(_)]
+        | [left @ F64(_), right @ (I64(_) | U64(_))]
+        | [left @ I64(_), right @ U64(_)] | [left @ U64(_), right @ I64(_)]) => {
+        Bool((numeric_order(left, right) == Some(Ordering::Equal)) == matches!(op, Eq))
+    },
     (op @ (Eq | Ne), [lhs, rhs]) => Bool((lhs == rhs) == matches!(op, Eq)),
+    (op @ (Lt | Le | Gt | Ge), [left, right]) => numeric_order(left, right).map_or(Null, |order| {
+        use Ordering::{Equal, Greater, Less};
+        Bool(matches!((op, order), (Lt | Le, Less) | (Gt | Ge, Greater) | (Le | Ge, Equal)))
+    }),
     (LengthOr(clear), [primary, fallback]) if crate::patch::valid_edge_length(primary) => {
         if *clear { Null } else { primary.clone() }
     }
@@ -585,46 +588,27 @@ fn unsigned_result(result: Option<i128>) -> UiValue {
         .map_or(Null, U64)
 }
 
-fn integer_float_order(integer: u64, float: f64) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
+pub(crate) fn numeric_order(left: &UiValue, right: &UiValue) -> Option<Ordering> {
+    match (left, right) {
+        (F64(left), F64(right)) if left.is_finite() && right.is_finite() => left.partial_cmp(right),
+        (F64(float), value) => integer_float_order(integer(value)?, *float).map(Ordering::reverse),
+        (value, F64(float)) => integer_float_order(integer(value)?, *float),
+        (left, right) => Some(integer(left)?.cmp(&integer(right)?)),
+    }
+}
+
+fn integer_float_order(integer: i128, float: f64) -> Option<Ordering> {
     if float.is_nan() {
         return None;
     }
-    if float < 0.0 {
-        return Some(Ordering::Greater);
-    }
-    if float >= 18446744073709551616.0 {
-        return Some(Ordering::Less);
-    }
-    let integral = float.trunc() as u64;
-    Some(match integer.cmp(&integral) {
-        Ordering::Equal if float.fract() > 0.0 => Ordering::Less,
+    // Both integer kinds fit strictly inside i128, so saturation still orders out-of-range floats.
+    Some(match integer.cmp(&(float as i128)) {
+        Ordering::Equal => (float as i128 as f64).partial_cmp(&float)?,
         order => order,
     })
 }
 
 fn unsigned_binary(op: &ExprOp, left: &UiValue, right: &UiValue) -> UiValue {
-    use std::cmp::Ordering;
-    if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
-        let order = match (left, right) {
-            (U64(integer), F64(float)) => integer_float_order(*integer, *float),
-            (F64(float), U64(integer)) => {
-                integer_float_order(*integer, *float).map(Ordering::reverse)
-            }
-            (left, right) => integer(left)
-                .zip(integer(right))
-                .map(|(left, right)| left.cmp(&right)),
-        };
-        return match op {
-            Eq => Bool(order == Some(Ordering::Equal)),
-            Ne => Bool(order != Some(Ordering::Equal)),
-            Lt => order.map_or(Null, |order| Bool(order.is_lt())),
-            Le => order.map_or(Null, |order| Bool(order.is_le())),
-            Gt => order.map_or(Null, |order| Bool(order.is_gt())),
-            Ge => order.map_or(Null, |order| Bool(order.is_ge())),
-            _ => Null,
-        };
-    }
     if matches!(left, F64(_)) || matches!(right, F64(_)) {
         let (Some(left), Some(right)) = (number(left), number(right)) else {
             return Null;

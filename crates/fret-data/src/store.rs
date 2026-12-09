@@ -46,9 +46,9 @@ use crate::{
         INPUT_DEVICE_PATH, MountId, PathId, PathInterner, PathKey, PathOrigin,
         PathOrigin::{Asset, Host, Local, Token},
         PathPrivacy, REDUCED_MOTION_PATH, UiValue, UiValueCodec, ValueKey, ValueKind, ValueSlots,
-        borrow_stored_scalar, borrow_stored_text, is_asset_path, is_system_token,
-        replace_row_field, row_field, row_key, token_path, unique_row_index, value_at,
-        value_is_finite, values_equal,
+        borrow_stored_scalar, borrow_stored_text, computed_values_equal, is_asset_path,
+        is_system_token, replace_row_field, row_field, row_key, token_path, unique_row_index,
+        value_at, value_is_finite, values_equal,
     },
 };
 use UiValue::{Bool, I64, Null, Str};
@@ -66,6 +66,7 @@ use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fmt,
     iter::successors,
@@ -115,6 +116,14 @@ impl LocalKind {
 }
 
 impl PathState {
+    fn values_equal(&self, left: &UiValue, right: &UiValue) -> bool {
+        if self.computed.is_some() {
+            computed_values_equal(left, right)
+        } else {
+            values_equal(left, right)
+        }
+    }
+
     pub(crate) fn check_read_fault(&self) -> Result<(), EvalError> {
         match self.fault {
             Some(fault) if self.secret.is_none() => Err(EvalError::Arithmetic(fault)),
@@ -237,6 +246,18 @@ impl DroppedMounts {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         queue.push((token, nodes));
         self.pending.store(true, Ordering::Release);
+    }
+
+    fn pending_tokens(&self) -> FxHashSet<MountToken> {
+        if !self.pending.load(Ordering::Acquire) {
+            return FxHashSet::default();
+        }
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(token, _)| *token)
+            .collect()
     }
 
     fn take(&self) -> Vec<(MountToken, Vec<NodeId>)> {
@@ -366,9 +387,6 @@ impl StagedWrites {
         }
     }
 }
-
-#[derive(Debug)]
-pub(crate) struct RejectedWrite;
 
 #[derive(Debug)]
 pub(crate) enum StagedEvalError {
@@ -2488,9 +2506,7 @@ impl DataStore {
         pub(crate) fn local_type(&self, path: PathId) -> Option<&crate::lowering::types::LinkedType> =
             self.slot(path)?.local_type.as_ref();
         pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
-            value_is_finite(value) && if let Some(codec) = self.extern_codec(path) && *value != Null {
-                decode_extern(codec, value).is_some_and(|decoded| self.accepts_value(path, &decoded))
-            } else { self.accepts_value(path, value) };
+            self.prepare_write_value(path, Cow::Borrowed(value)).is_ok();
         pub(crate) fn path_kind(&self, path: PathId) -> Option<ValueKind> = {
             let index = self.state.interner.index(path)?;
             let slot = &self.state.paths[index];
@@ -2559,6 +2575,36 @@ impl DataStore {
             self.init_path_slot(id, index, PathState { origin, ..PathState::default() }, Null);
             id
         };
+    }
+
+    fn prepare_write_value<'a>(
+        &self,
+        path: PathId,
+        value: Cow<'a, UiValue>,
+    ) -> Result<Cow<'a, UiValue>, InspectionWriteError> {
+        if !value_is_finite(&value) {
+            return Err(InspectionWriteError::NonFinite);
+        }
+        let rejected = |value: &UiValue| {
+            let actual = crate::expr::value_kind(value);
+            self.slot(path)
+                .and_then(PathState::declared_kind)
+                .filter(|&expected| expected != actual)
+                .map_or(InspectionWriteError::InvalidProjection, |expected| {
+                    InspectionWriteError::TypeMismatch { expected, actual }
+                })
+        };
+        let value = if let Some(codec) = self.extern_codec(path)
+            && *value != Null
+        {
+            Cow::Owned(decode_extern(codec, &value).ok_or_else(|| rejected(&value))?)
+        } else {
+            value
+        };
+        if !self.accepts_value(path, &value) {
+            return Err(rejected(&value));
+        }
+        Ok(value)
     }
 
     pub(crate) fn needs_state_default(&self, path: PathId, expr: &Expr) -> bool {
@@ -2703,32 +2749,38 @@ impl DataStore {
             } else {
                 continue;
             };
-            if !values_equal(value_at(state.value_slots(), path), &value)
-                || slot.is_some_and(|slot| slot.fault.is_some())
-            {
+            if !state.value_equals(path, &value) || slot.is_some_and(|slot| slot.fault.is_some()) {
                 overlay.insert(path, value);
             }
         }
         state.eval_overlay(expr, &overlay, &mut self.scratch, (max_bytes, metrics))
     }
 
-    /// Prepares an entire write through projections before any live value changes.
-    pub(crate) fn stage_event_write(
+    /// Stages a write before any live value changes. A direct whole-path write returns its
+    /// canonical proposal for publication to the host.
+    pub(crate) fn stage_event_write<'a>(
         &self,
-        staged: &mut StagedWrites,
+        staged: &'a mut StagedWrites,
         target: PathAccess<PathId>,
         mut value: UiValue,
-    ) -> Result<(), RejectedWrite> {
+    ) -> Result<Option<&'a UiValue>, InspectionWriteError> {
+        use InspectionWriteError::InvalidProjection;
+
         let path = target.base;
         if let Some(channel) = target.channel {
             value = channel
                 .merge(
-                    &self.staged_value(staged, path).ok_or(RejectedWrite)?,
+                    &self.staged_value(staged, path).ok_or(InvalidProjection)?,
                     &value,
                 )
-                .ok_or(RejectedWrite)?;
+                .ok_or(InvalidProjection)?;
         }
-        self.stage_value(staged, path, value)
+        self.stage_value(staged, path, value, None)?;
+        Ok(if target.channel.is_none() {
+            staged.0.get(&path)
+        } else {
+            None
+        })
     }
 
     fn staged_value(&self, staged: &StagedWrites, path: PathId) -> Option<UiValue> {
@@ -2792,34 +2844,49 @@ impl DataStore {
         staged: &mut StagedWrites,
         mut path: PathId,
         mut value: UiValue,
-    ) -> Result<(), RejectedWrite> {
+        mut inferred_kind: Option<ValueKind>,
+    ) -> Result<(), InspectionWriteError> {
+        use InspectionWriteError::{InvalidProjection, ReadOnly, TypeMismatch};
+
         loop {
-            if !self.writable_slot(path) || !self.can_set_value(path, &value) {
-                return Err(RejectedWrite);
+            if !self.writable_slot(path) {
+                return Err(ReadOnly);
+            }
+            value = self
+                .prepare_write_value(path, Cow::Owned(value))?
+                .into_owned();
+            if let Some(expected) = inferred_kind.take() {
+                let actual = crate::expr::value_kind(&value);
+                if actual != expected
+                    && !(self.vector_projection(path).is_some()
+                        && matches!(actual, ValueKind::I64 | ValueKind::U64))
+                {
+                    return Err(TypeMismatch { expected, actual });
+                }
             }
             if let Some((base, channel)) = self.vector_projection(path) {
-                let current = self.staged_value(staged, base).ok_or(RejectedWrite)?;
-                value = channel.merge(&current, &value).ok_or(RejectedWrite)?;
+                let current = self.staged_value(staged, base).ok_or(InvalidProjection)?;
+                value = channel.merge(&current, &value).ok_or(InvalidProjection)?;
                 path = base;
                 continue;
             }
             if let Some(projection) = self.state.projections.get(&path) {
                 if projection.writes_key() {
-                    return Err(RejectedWrite);
+                    return Err(ReadOnly);
                 }
                 let list = projection.list;
                 let (index, mut rows) =
                     if let Some(value) = self.state.staged_projection(list, &staged.0) {
                         let UiValue::List(rows) = value else {
-                            return Err(RejectedWrite);
+                            return Err(InvalidProjection);
                         };
                         let index = unique_row_index(&rows, &projection.key_field, &projection.key)
-                            .ok_or(RejectedWrite)?;
+                            .ok_or(InvalidProjection)?;
                         (index, rows)
                     } else {
-                        let index = self.state.row_index(projection).ok_or(RejectedWrite)?;
+                        let index = self.state.row_index(projection).ok_or(InvalidProjection)?;
                         let Some(UiValue::List(rows)) = self.public_value(list) else {
-                            return Err(RejectedWrite);
+                            return Err(InvalidProjection);
                         };
                         (index, Arc::clone(rows))
                     };
@@ -3168,6 +3235,17 @@ impl DataStore {
                 .any(|field| row_key(row, field) != row_key(&edited, field));
             let list = projection.list;
             let slot = self.state.interner.index(list).expect("live row list");
+            let state = &self.state.paths[slot];
+            if !state
+                .extern_refs
+                .as_ref()
+                .and_then(|(contract, _)| contract.linked.as_ref())
+                .into_iter()
+                .chain(&state.local_type)
+                .all(|ty| ty.accepts_list_item(&edited))
+            {
+                return false;
+            }
             self.touch(list);
             self.mark_state_edited(list, slot);
             let Some(UiValue::List(rows)) = self.state.values.dynamic_mut(slot) else {
@@ -3211,14 +3289,10 @@ impl DataStore {
     fn set_source(&mut self, path: PathId, value: UiValue) -> bool = self.set_source_from(path, value, None);
     fn set_source_from(&mut self, path: PathId, value: UiValue, source: Option<(WriteSource, Option<TransactionId>)>) -> bool = {
         let Some(index) = self.state.interner.index(path) else { return false; };
-        let value = if let Some(codec) = self.extern_codec(path) && value != Null {
-            let Some(decoded) = decode_extern(codec, &value) else { return false; };
-            decoded
-        } else { value };
-        if !self.accepts_value(path, &value) || path == PathId::LOCALE_REV
-            || self.state.paths[index].computed.is_some() || !value_is_finite(&value) { return false; }
+        if path == PathId::LOCALE_REV || self.state.paths[index].computed.is_some() { return false; }
+        let Ok(value) = self.prepare_write_value(path, Cow::Owned(value)) else { return false; };
         let cause = self.source_write_attribution(path, source);
-        self.publish_source(path, index, value, cause)
+        self.publish_source(path, index, value.into_owned(), cause)
     }; }
 
     fn source_write_attribution(
@@ -5172,8 +5246,8 @@ impl DataStore {
         let idx = self.state.interner.index(path)?;
         let slot = &self.state.paths[idx];
         if slot.secret.as_ref().map_or_else(
-            || self.state.values.equals(idx, &value),
-            |secret| values_equal(secret, &value),
+            || self.state.value_equals_at(idx, &value),
+            |secret| slot.values_equal(secret, &value),
         ) {
             return None;
         }
@@ -5577,9 +5651,15 @@ impl Journal {
 impl StoreState {
     fn value_equals(&self, path: PathId, value: &UiValue) -> bool {
         match self.interner.index(path) {
-            Some(index) => self.values.equals(index, value),
+            Some(index) => self.value_equals_at(index, value),
             None => *value == Null,
         }
+    }
+
+    fn value_equals_at(&self, index: usize, value: &UiValue) -> bool {
+        self.values.equals(index, value, |left, right| {
+            self.paths[index].values_equal(left, right)
+        })
     }
 
     fn is_redacted(&self, path: PathId) -> bool {
@@ -5821,14 +5901,14 @@ fn edit_row_field(
     row: &UiValue,
     field: &str,
     value: UiValue,
-) -> Result<Option<UiValue>, RejectedWrite> {
+) -> Result<Option<UiValue>, InspectionWriteError> {
     if row_field(row, field).is_some_and(|old| values_equal(old, &value)) {
         return Ok(None);
     }
     let mut edited = row.clone();
     replace_row_field(&mut edited, field, value)
         .then_some(Some(edited))
-        .ok_or(RejectedWrite)
+        .ok_or(InspectionWriteError::InvalidProjection)
 }
 
 fn refresh_row_indices(

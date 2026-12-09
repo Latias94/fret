@@ -557,7 +557,11 @@ impl DockAccessibility {
         panes: &[(SurfaceId, PanePlacement)],
         focused: Option<SurfaceId>,
         mapping: SurfaceMapping,
-        (surfaces, text): (&mut super::Surfaces, &mut TextLayoutCache),
+        (surfaces, text, app): (
+            &mut super::Surfaces,
+            &mut TextLayoutCache,
+            &mut impl HostApp,
+        ),
         now: Instant,
         mut deliver: impl FnMut(accesskit::TreeUpdate),
     ) {
@@ -605,6 +609,7 @@ impl DockAccessibility {
                     sampled_at: None,
                 }
             });
+            app.publish_virtual_viewports(surface, ui, &mut a11y.bridge);
             let frame = sample_accessibility_scroll(ui, &mut a11y.sampled_at, now);
             subtree_updates.extend(
                 a11y.bridge

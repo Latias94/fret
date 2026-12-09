@@ -4,8 +4,9 @@ mod keyboard;
 
 use fret_canvas::{SelectionLasso, SelectionMatch, SelectionRect, ViewPanner, cubic_wire};
 use fret_core::{
-    CollectionTopology, EditPhase, EditSession, ItemEligibility, KeyCode, Modifiers, PointerButton,
-    PointerId, SeatId, SelectionCore, SelectionDelta, TransactionId, TransactionSink,
+    CollectionTopology, EditPhase, EditSession, InputDeviceId, ItemEligibility, KeyCode, Modifiers,
+    PointerButton, PointerId, SeatId, SelectionCore, SelectionDelta, TransactionId,
+    TransactionSink,
     behaviors::{SelectionMode, SelectionOp},
 };
 use fret_render::Rect;
@@ -84,7 +85,10 @@ pub enum SelectionTool {
     Knife,
 }
 
-/// Input already routed to this pane by the host. Captures accept events from their initiating pointer.
+/// Input already routed to this pane by the host.
+///
+/// [`GraphController::handle_input`] uses [`InputDeviceId::DEFAULT`]. Use
+/// [`GraphController::handle_input_for_device`] to route samples from separate devices.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphInput {
     Press {
@@ -406,9 +410,15 @@ enum DragAction {
     Connect(Box<ConnectionDrag>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GraphPointer {
+    device: InputDeviceId,
+    pointer: PointerId,
+}
+
 #[derive(Debug)]
 struct Drag {
-    pointer: PointerId,
+    owner: GraphPointer,
     position: GraphPoint,
     action: DragAction,
 }
@@ -419,6 +429,8 @@ pub struct GraphController {
     snapshot: GraphSnapshot,
     geometry: GraphGeometry,
     view: ViewPanner,
+    // Device of the active capture in `view`.
+    pan_device: InputDeviceId,
     viewport: Rect,
     config: GraphConfig,
     selection: GraphSelection,
@@ -449,6 +461,7 @@ impl GraphController {
             geometry: GraphGeometry::new(&snapshot),
             snapshot,
             view,
+            pan_device: InputDeviceId::DEFAULT,
             viewport,
             config,
             selection: GraphSelection::default(),
@@ -688,6 +701,20 @@ impl GraphController {
         validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
+        self.handle_input_for_device(InputDeviceId::DEFAULT, input, validator, sink)
+    }
+
+    /// Routes input with its physical device identity. Pointer captures accept samples
+    /// from their initiating device and pointer. For mounted gestures, pass the device
+    /// from the routed pointer sequence (`sequence.key.device`).
+    pub fn handle_input_for_device<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &mut self,
+        device: InputDeviceId,
+        input: GraphInput,
+        validator: &dyn GraphValidator,
+        sink: &mut S,
+    ) -> Result<bool, S::Rejection> {
+        let owner = |pointer| GraphPointer { device, pointer };
         match input {
             GraphInput::Press {
                 pointer,
@@ -704,23 +731,24 @@ impl GraphController {
                     .view
                     .begin_pan(pointer, button, position.map(f64::from), space_held)
                 {
+                    self.pan_device = device;
                     self.hover = GraphHit::Canvas;
                     return Ok(true);
                 }
                 if button != PointerButton::Primary {
                     return Ok(false);
                 }
-                self.press(pointer, position, modifiers, selection_tool, sink)
+                self.press(owner(pointer), position, modifiers, selection_tool, sink)
             }
             GraphInput::Move { pointer, position } => {
-                self.move_pointer(pointer, position, validator, sink)
+                self.move_pointer(owner(pointer), position, validator, sink)
             }
             GraphInput::Release {
                 pointer,
                 button,
                 position,
-            } => self.release(pointer, button, position, validator, sink),
-            GraphInput::PointerCancel { pointer } => self.cancel(Some(pointer), sink),
+            } => self.release(owner(pointer), button, position, validator, sink),
+            GraphInput::PointerCancel { pointer } => self.cancel(Some(owner(pointer)), sink),
             GraphInput::Key {
                 key,
                 modifiers,
@@ -749,7 +777,7 @@ impl GraphController {
                     original.from()
                 };
                 self.begin_connection(
-                    pointer,
+                    owner(pointer),
                     position,
                     ConnectionStart {
                         fixed,
@@ -785,16 +813,16 @@ impl GraphController {
         let before = self.view.center();
         let center =
             std::array::from_fn(|axis| before[axis] + f64::from(velocity[axis]) * dt_secs / zoom);
-        let (pointer, position) = (drag.pointer, drag.position);
+        let (owner, position) = (drag.owner, drag.position);
         if !self.view.set_view(center, zoom) || self.view.center() == before {
             return Ok(false);
         }
-        self.move_pointer(pointer, position, validator, sink)
+        self.move_pointer(owner, position, validator, sink)
     }
 
     fn press<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
-        pointer: PointerId,
+        owner: GraphPointer,
         position: GraphPoint,
         modifiers: Modifiers,
         tool: SelectionTool,
@@ -803,7 +831,7 @@ impl GraphController {
         self.keyboard_port = None;
         if tool == SelectionTool::Knife {
             self.drag = Some(Drag {
-                pointer,
+                owner,
                 position,
                 action: DragAction::Knife(smallvec![position]),
             });
@@ -836,7 +864,7 @@ impl GraphController {
                     return Ok(false);
                 };
                 return self.begin_connection(
-                    pointer,
+                    owner,
                     position,
                     ConnectionStart::new(fixed, port.direction),
                     sink,
@@ -863,7 +891,7 @@ impl GraphController {
             }
         };
         self.drag = Some(Drag {
-            pointer,
+            owner,
             position,
             action,
         });
@@ -872,7 +900,7 @@ impl GraphController {
 
     fn begin_connection<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
-        pointer: PointerId,
+        owner: GraphPointer,
         position: GraphPoint,
         start: ConnectionStart,
         sink: &mut S,
@@ -881,7 +909,7 @@ impl GraphController {
             return Ok(false);
         };
         self.drag = Some(Drag {
-            pointer,
+            owner,
             position,
             action: DragAction::Connect(Box::new(ConnectionDrag {
                 start_screen: position,
@@ -910,7 +938,7 @@ impl GraphController {
 
     fn move_pointer<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
-        pointer: PointerId,
+        owner: GraphPointer,
         position: GraphPoint,
         validator: &dyn GraphValidator,
         sink: &mut S,
@@ -918,11 +946,12 @@ impl GraphController {
         if !finite(position) {
             return Ok(false);
         }
-        if let Some(owner) = self.view.captured_pointer() {
-            return Ok(owner == pointer && self.view.update_pan(pointer, position.map(f64::from)));
+        if self.view.captured_pointer().is_some() {
+            return Ok(owner.device == self.pan_device
+                && self.view.update_pan(owner.pointer, position.map(f64::from)));
         }
         if let Some(drag) = &self.drag {
-            if drag.pointer != pointer {
+            if drag.owner != owner {
                 return Ok(false);
             }
         } else if self.keyboard.is_none() {
@@ -1168,31 +1197,29 @@ impl GraphController {
 
     fn release<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
-        pointer: PointerId,
+        owner: GraphPointer,
         button: PointerButton,
         position: GraphPoint,
         validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
-        if self
-            .view
-            .finish_pan(pointer, button, position.map(f64::from))
+        if owner.device == self.pan_device
+            && self
+                .view
+                .finish_pan(owner.pointer, button, position.map(f64::from))
         {
             self.hover = self.hit_test(position);
             return Ok(true);
         }
         if button != PointerButton::Primary
-            || !self
-                .drag
-                .as_ref()
-                .is_some_and(|drag| drag.pointer == pointer)
+            || !self.drag.as_ref().is_some_and(|drag| drag.owner == owner)
         {
             return Ok(false);
         }
         if !finite(position) {
-            return self.cancel(Some(pointer), sink);
+            return self.cancel(Some(owner), sink);
         }
-        self.move_pointer(pointer, position, validator, sink)?;
+        self.move_pointer(owner, position, validator, sink)?;
         let Some(drag) = self.drag.take() else {
             return Ok(false);
         };
@@ -1237,22 +1264,24 @@ impl GraphController {
 
     fn cancel<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
-        pointer: Option<PointerId>,
+        owner: Option<GraphPointer>,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
-        if pointer.is_none()
+        if owner.is_none()
             && let Some(keyboard) = self.keyboard.take()
         {
             self.cancel_keyboard(keyboard, sink)?;
             return Ok(true);
         }
-        if let Some(owner) = self.view.captured_pointer() {
-            return Ok(pointer.is_none_or(|id| id == owner) && self.view.cancel_pan(owner));
+        if let Some(pointer) = self.view.captured_pointer() {
+            return Ok(owner
+                .is_none_or(|owner| owner.device == self.pan_device && owner.pointer == pointer)
+                && self.view.cancel_pan(pointer));
         }
         if self
             .drag
             .as_ref()
-            .is_some_and(|drag| pointer.is_none_or(|id| id == drag.pointer))
+            .is_some_and(|drag| owner.is_none_or(|owner| owner == drag.owner))
             && let Some(drag) = self.drag.take()
         {
             self.hover = GraphHit::Canvas;

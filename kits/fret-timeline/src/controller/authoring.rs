@@ -1,7 +1,7 @@
 //! Keyboard routing and atomic key authoring commands.
 
 use fret_core::{
-    KeyCode, Modifiers, NavDirection, SeatId, TransactionId, TransactionSink,
+    EditSession, KeyCode, Modifiers, NavDirection, SeatId, TransactionId, TransactionSink,
     behaviors::SelectionOp,
 };
 use fret_render::Rect;
@@ -45,7 +45,8 @@ struct Insertion {
 }
 
 impl TimelineController {
-    /// Routes a focused pane's keyboard input. Playhead outcomes carry a host seek intent.
+    /// Routes a focused pane's keyboard input. Escape cancels an edit owned by the input seat.
+    /// Playhead outcomes carry a host seek intent.
     pub fn handle_key<S: TransactionSink<TimelineTransaction>>(
         &mut self,
         input: TimelineKeyInput<'_>,
@@ -54,7 +55,14 @@ impl TimelineController {
         use TimelineKeyOutcome as Outcome;
 
         if input.key == &KeyCode::Escape {
-            let cancelled = self.active_transaction().and_then(|id| self.cancel(id));
+            let cancelled = match &self.session {
+                EditSession::Active {
+                    tx,
+                    baseline: (seat, _),
+                    ..
+                } if *seat == input.seat => self.cancel(*tx),
+                _ => None,
+            };
             return Ok(cancelled.map_or(Outcome::Ignored, Outcome::Cancelled));
         }
         if self.session.is_active() || input.modifiers.alt {
@@ -186,6 +194,7 @@ impl TimelineController {
         }
         keys.sort_unstable_by_key(|&(track, _)| track);
         let id = self.begin_structural(
+            SeatId::PRIMARY,
             TimelineEdit::DeleteKeys,
             keys.iter().map(|&(track, _)| track),
         );
@@ -290,7 +299,7 @@ impl TimelineController {
             return Ok(None);
         }
         drafts.sort_by_key(|draft| draft.track);
-        let id = self.begin_structural(edit, drafts.iter().map(|draft| draft.track));
+        let id = self.begin_structural(seat, edit, drafts.iter().map(|draft| draft.track));
         let mut inserted = Vec::with_capacity(drafts.len());
         for batch in drafts.chunk_by(|a, b| a.track == b.track) {
             let positions = batch.iter().map(|key| (key.time, &key.value));
@@ -320,14 +329,18 @@ impl TimelineController {
 
     fn begin_structural(
         &mut self,
+        seat: SeatId,
         edit: TimelineEdit,
         indices: impl Iterator<Item = usize>,
     ) -> TransactionId {
         let tracks = self.capture_tracks(indices);
-        self.begin(Gesture::Edit {
-            kind: EditKind::Structural(edit),
-            tracks,
-        })
+        self.begin(
+            seat,
+            Gesture::Edit {
+                kind: EditKind::Structural(edit),
+                tracks,
+            },
+        )
     }
 
     fn finish_structural<S: TransactionSink<TimelineTransaction>>(

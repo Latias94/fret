@@ -6,7 +6,7 @@ use std::{
 
 use fret_render::Color;
 
-use crate::value::{UiValue, ValueKind, values_equal};
+use crate::value::{UiValue, ValueKind};
 
 const VIEW_PAGE: usize = 16;
 type ScalarViews = [OnceLock<UiValue>; VIEW_PAGE];
@@ -165,7 +165,12 @@ impl ValueColumns {
         self.scalar(self.locations[index])
     }
 
-    pub(super) fn equals(&self, index: usize, value: &UiValue) -> bool {
+    pub(super) fn equals(
+        &self,
+        index: usize,
+        value: &UiValue,
+        compare: impl FnOnce(&UiValue, &UiValue) -> bool,
+    ) -> bool {
         match (self.locations[index], value) {
             (Location::Null, UiValue::Null) => true,
             (Location::Bool(slot), UiValue::Bool(value)) => self.bools.get(slot) == value,
@@ -180,7 +185,7 @@ impl ValueColumns {
             (Location::Format(slot), UiValue::Str(value)) => {
                 self.formats.get(slot).text == value.as_ref()
             }
-            (Location::Value(slot), value) => values_equal(self.values.get(slot), value),
+            (Location::Value(slot), value) => compare(self.values.get(slot), value),
             _ => false,
         }
     }

@@ -1,4 +1,7 @@
-use super::{ApplyMode, MountedBlueprint, PreparedApply, Span, ThemeOverrides, presentation_spans};
+use super::{
+    ApplyMode, MountedBlueprint, PreparedApply, ReloadPlan, Span, ThemeOverrides,
+    presentation_spans,
+};
 use crate::DataStore;
 use crate::patch::{
     CompiledModule, EnvironmentScope, MountOptions, ThemeStack, VirtualAdapters,
@@ -348,8 +351,8 @@ impl MountedBlueprint {
             )
             .map_err(|error| program.source.attach_error_source(error.into()))?;
         self.check_pool_compatibility(tree, &plan)?;
-        if plan.spans.is_none() {
-            plan.spans = Some(spans.clone());
+        if plan.reload.compatible_spans().is_none() {
+            plan.reload = ReloadPlan::Compatible(spans.clone());
         }
         Ok(PreparedPoolSlot(plan))
     }

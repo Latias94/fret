@@ -41,6 +41,7 @@ pub use taffy::prelude::{
 
 pub use calc::{CalcId, CalcLengths};
 pub use grid::{GridMax, GridMin, GridTrack, RepetitionCount, TrackSize};
+pub use scroll::RevealAlignment;
 pub use taffy::geometry::Line;
 pub use taffy::style::{AlignContent, GridAutoFlow, GridPlacement, JustifyItems, JustifySelf};
 
@@ -126,6 +127,7 @@ mod calc;
 use calc::LengthContext;
 mod grid;
 pub(crate) use grid::{parse_auto_tracks, parse_grid_placement, parse_grid_tracks};
+pub mod logical_axis;
 mod presentation;
 pub(crate) mod scroll;
 mod solve;
@@ -467,6 +469,15 @@ impl LayoutDirection {
     }
 }
 
+impl From<Direction> for LayoutDirection {
+    fn from(direction: Direction) -> Self {
+        match direction {
+            Direction::Ltr => Self::Ltr,
+            Direction::Rtl => Self::Rtl,
+        }
+    }
+}
+
 impl EdgeInsets {
     /// Zero logical insets on all sides, with no physical overrides.
     pub const ZERO: Self = Self::all(Length::Px(0.0));
@@ -508,6 +519,16 @@ impl InlineEdgePrecedence {
 }
 
 impl UiTree {
+    /// Resolves a node's current authored direction through its retained ancestors.
+    /// This includes direction changes awaiting the next layout pass.
+    pub fn resolved_layout_direction(&self, node: NodeId) -> Direction {
+        std::iter::successors(Some(node), |&node| self.parent(node))
+            .filter_map(|node| self.authored_layout_direction(node))
+            .find(|direction| *direction != LayoutDirection::Inherit)
+            .unwrap_or_default()
+            .resolve(self.root_direction())
+    }
+
     /// Re-solves the surface in empty Taffy scratch storage for testing. Placed layers
     /// derive their constraints from the scratch geometry. An open sized layer whose anchor
     /// is unavailable can retain a historical fit, so that subtree has no fresh comparison.

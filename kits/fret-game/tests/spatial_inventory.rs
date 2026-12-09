@@ -1,7 +1,7 @@
 use fret_core::TransactionSink;
 use fret_core::{
-    ActiveInputDevice, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeKind, Ray3,
-    SeatId, UiTree, WorldUiPanel, WorldUiQuad,
+    ActiveInputDevice, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
+    NodeKind, NodeStyle, Ray3, SeatId, UiTree, WorldUiPanel, WorldUiQuad,
 };
 use fret_game::{
     inventory::{
@@ -179,6 +179,103 @@ fn window_focus_loss_cancels_a_grab_from_any_seat() {
     assert_eq!(grid.cursor(), from.anchor);
     assert_eq!(grid.placement(13), Some(from));
     assert!(host.moves.is_empty());
+}
+
+#[test]
+fn inventory_input_discards_a_grab_when_its_seat_is_reused() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+    );
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0))
+        .unwrap();
+    let seat = SeatId(4);
+    assert!(tree.set_focus_for_seat(root, seat, root));
+
+    let mut grid = InventoryGrid::new(4, 3).unwrap();
+    let from = InventoryPlacement::new(cell(0, 0), [2, 1]);
+    let begin_cursor = cell(1, 0);
+    grid.set_item(13, from).unwrap();
+    assert!(grid.set_cursor(begin_cursor));
+    let mut host = Host::default();
+    let confirm = InputEvent::Confirm {
+        device: ActiveInputDevice::Gamepad,
+        seat,
+    };
+    let route =
+        |tree: &mut UiTree, grid: &mut InventoryGrid, event: &InputEvent, host: &mut Host| {
+            let response = tree.dispatch(root, event.clone(), Default::default());
+            assert_eq!(response.seat, seat);
+            assert_eq!(response.target, Some(root));
+            grid.handle_input_in(tree, event, host).unwrap()
+        };
+
+    assert!(route(&mut tree, &mut grid, &confirm, &mut host));
+    assert!(route(
+        &mut tree,
+        &mut grid,
+        &gamepad(NavDirection::Down, seat),
+        &mut host
+    ));
+    assert_eq!(grid.preview().unwrap().placement.anchor, cell(0, 1));
+
+    tree.retire_input_seat(seat);
+    assert!(tree.set_focus_for_seat(root, seat, root));
+    assert!(!route(&mut tree, &mut grid, &confirm, &mut host));
+    assert_eq!(grid.preview(), None);
+    assert_eq!(grid.cursor(), begin_cursor);
+    assert_eq!(grid.placement(13), Some(from));
+    assert!(host.moves.is_empty());
+
+    assert!(route(&mut tree, &mut grid, &confirm, &mut host));
+    assert!(route(
+        &mut tree,
+        &mut grid,
+        &gamepad(NavDirection::DownRight, seat),
+        &mut host
+    ));
+    assert!(route(&mut tree, &mut grid, &confirm, &mut host));
+    assert_eq!(host.moves.len(), 1);
+    assert_eq!(host.moves[0].seat, seat);
+    assert_eq!(host.moves[0].from, from);
+    assert_eq!(
+        host.moves[0].to,
+        InventoryPlacement::new(cell(1, 1), [2, 1])
+    );
+    assert_eq!(grid.placement(13), Some(host.moves[0].to));
+}
+
+#[test]
+fn inventory_refresh_and_drop_discard_retired_grabs() {
+    let mut tree = UiTree::new();
+    let mut grid = InventoryGrid::new(4, 3).unwrap();
+    let from = InventoryPlacement::new(cell(0, 0), [2, 1]);
+    let seat = SeatId(4);
+    grid.set_item(13, from).unwrap();
+    let mut host = Host::default();
+
+    for drop_before_refresh in [false, true] {
+        assert!(grid.pick_in(&tree, seat));
+        assert!(grid.set_cursor(cell(0, 1)));
+        assert!(!grid.refresh(&tree));
+        assert_eq!(grid.preview().unwrap().fit, Ok(()));
+        tree.retire_input_seat(seat);
+        if drop_before_refresh {
+            assert_eq!(
+                grid.place_in(&tree, &mut host),
+                Err(InventoryPlaceError::NoGrab)
+            );
+        } else {
+            assert!(grid.refresh(&tree));
+        }
+        assert_eq!(grid.preview(), None);
+        assert_eq!(grid.cursor(), from.anchor);
+        assert_eq!(grid.placement(13), Some(from));
+        assert!(host.moves.is_empty());
+    }
 }
 
 #[test]

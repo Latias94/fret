@@ -1354,16 +1354,8 @@ pub(crate) fn values_equal(left: &UiValue, right: &UiValue) -> bool {
     Eq.evaluate(&[left.clone(), right.clone()]) == Bool(true)
 }
 
-pub(crate) fn numeric_order(left: &UiValue, right: &UiValue) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    let args = [left.clone(), right.clone()];
-    match (Lt.evaluate(&args), Gt.evaluate(&args)) {
-        (Bool(true), _) => Some(Ordering::Less),
-        (_, Bool(true)) => Some(Ordering::Greater),
-        (Bool(false), Bool(false)) if values_equal(left, right) => Some(Ordering::Equal),
-        _ => None,
-    }
-}
+pub(crate) use ops::numeric_order;
+
 impl Write for BoundedText<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         if text.len() > self.end.saturating_sub(self.text.len()) {

@@ -1400,6 +1400,47 @@ fn vertical_wheel_falls_back_to_horizontal_only_after_native_vertical_scroll() {
 }
 
 #[test]
+fn folded_wheel_resolves_each_horizontal_viewports_inline_direction() {
+    use fret_core::layout::LayoutDirection;
+
+    let mut tree = UiTree::new();
+    let outer = tree.spawn(
+        NodeKind::Box,
+        box_size(100.0, 60.0).with(|style| style.overflow_x = Overflow::Scroll),
+    );
+    let content = tree
+        .spawn_child(outer, NodeKind::Box, box_size(200.0, 60.0))
+        .unwrap();
+    let inner = tree
+        .spawn_child(
+            content,
+            NodeKind::Box,
+            box_size(100.0, 60.0).with(|style| {
+                style.overflow_x = Overflow::Scroll;
+                style.direction = LayoutDirection::Rtl;
+            }),
+        )
+        .unwrap();
+    tree.spawn_child(inner, NodeKind::Box, box_size(120.0, 60.0))
+        .unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.scroll_limit(inner), [-20.0, 0.0]);
+    assert_eq!(tree.scroll_offset(inner), [0.0; 2]);
+
+    let wheel = PointerPhase::Wheel([0.0, 35.0], Modifiers::default());
+    assert!(
+        tree.dispatch(
+            outer,
+            wheel.at(PointerId::Mouse, [10.0, 10.0]),
+            Default::default()
+        )
+        .consumed
+    );
+    assert_eq!(tree.scroll_offset(inner), [-20.0, 0.0]);
+    assert_eq!(tree.scroll_offset(outer), [15.0, 0.0]);
+}
+
+#[test]
 fn toggling_shift_retargets_a_live_trackpad_gesture_between_scroll_axes() {
     let (mut tree, vertical, horizontal) = cross_axis_viewports();
     let point = [20.0, 30.0];

@@ -3978,6 +3978,68 @@ fn explicit_editor_ids_survive_control_flow_but_not_positional_parent_replacemen
 }
 
 #[test]
+fn identical_source_reload_keeps_ime_under_anonymous_containers() {
+    let source = r#"@fret(1)
+template Main {
+    state draft: String = "original"
+    box {
+        box {
+            text_input { value <=> draft using enter }
+        }
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
+    let root = mount.root();
+    let outer = tree.children(root)[0];
+    let inner = tree.children(outer)[0];
+    let editor = tree.children(inner)[0];
+    mount.take_delta(&mut store);
+    tree.set_focus(Some(editor));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::ImePreedit {
+            text: "入力".into(),
+            selection_utf16: Some(fret_core::Utf16Range::new(1, 2)),
+        },
+        Default::default(),
+    );
+    let marked = tree.marked_range_utf16(editor);
+    assert!(marked.is_some());
+    let draft = tree.text_edit(editor).unwrap().draft().to_owned();
+
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(source).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(tree.children(root), [outer]);
+    assert_eq!(tree.children(outer), [inner]);
+    assert_eq!(tree.children(inner), [editor]);
+    assert_eq!(tree.focused(), Some(editor));
+    assert_eq!(tree.marked_range_utf16(editor), marked);
+    assert_eq!(tree.text_edit(editor).unwrap().draft(), draft);
+    assert!(mount.take_delta(&mut store).sessions_reset.is_empty());
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit("確定".into()),
+        Default::default(),
+    );
+    assert_eq!(tree.marked_range_utf16(editor), None);
+    assert_eq!(tree.text_edit(editor).unwrap().draft(), "original確定");
+}
+
+#[test]
 fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
     use fret_core::layout::{LayoutPass, ViewportMetrics};
     let mut tree = UiTree::new();

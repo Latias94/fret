@@ -8,7 +8,11 @@ use super::{
 };
 use crate::{NodeId, PointerId, TreeError, UiTree, layout::Display};
 
-const WARM_GRACE_SECONDS: f32 = 0.4;
+const WARM_GRACE_NS: u64 = 400_000_000;
+
+fn seconds_to_ns(seconds: f32) -> u64 {
+    (f64::from(finite(seconds).max(0.0)) * 1e9).ceil() as u64
+}
 
 /// A retained content subtree and its hover timing in seconds and logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,7 +73,6 @@ struct Hover {
     anchor: NodeId,
     pointer: PointerId,
     origin: [f32; 2],
-    elapsed: f32,
 }
 
 impl Hover {
@@ -81,6 +84,13 @@ impl Hover {
         self.same_trigger(next)
             && (self.origin[0] - next.origin[0]).hypot(self.origin[1] - next.origin[1]) <= jitter
     }
+}
+
+#[derive(Debug)]
+struct Pending {
+    hover: Hover,
+    deadline_ns: u64,
+    _timer: Option<MountTimer>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,12 +109,12 @@ enum Trigger {
 
 #[derive(Debug, Default)]
 struct SurfaceTooltips {
-    pending: Option<Hover>,
-    pending_timer: Option<MountTimer>,
+    pending: Option<Pending>,
     shown: Option<Shown>,
     suppressed_hover: Option<Hover>,
     suppressed_focus: SmallVec<[NodeId; 2]>,
-    warm_remaining: f32,
+    elapsed_ns: u64,
+    warm_until: Option<u64>,
     warm_mount: Option<NodeId>,
 }
 
@@ -114,7 +124,7 @@ impl SurfaceTooltips {
             && self.shown.is_none()
             && self.suppressed_hover.is_none()
             && self.suppressed_focus.is_empty()
-            && self.warm_remaining == 0.0
+            && self.warm_until.is_none()
     }
 
     fn tracked_focus(&self) -> Option<NodeId> {
@@ -135,6 +145,20 @@ impl TooltipState {
     fn store(&mut self, root: NodeId, surface: SurfaceTooltips) {
         if !surface.is_empty() {
             self.surfaces.insert(root, surface);
+        }
+    }
+
+    pub(crate) fn rebase_clock(&mut self, now: u64) {
+        for surface in self.surfaces.values_mut() {
+            let rebase =
+                |deadline: u64| now.saturating_add(deadline.saturating_sub(surface.elapsed_ns));
+            if let Some(pending) = &mut surface.pending {
+                pending.deadline_ns = rebase(pending.deadline_ns);
+            }
+            surface.warm_until = surface
+                .warm_until
+                .filter(|&deadline| deadline > surface.elapsed_ns)
+                .map(rebase);
         }
     }
 }
@@ -253,9 +277,12 @@ impl UiTree {
                 return;
             }
             self.tooltips.surfaces.retain(|_, surface| {
-                if surface.pending.is_some_and(|hover| hover.anchor == anchor) {
+                if surface
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.hover.anchor == anchor)
+                {
                     surface.pending = None;
-                    surface.pending_timer = None;
                 }
                 surface.shown = surface.shown.filter(|shown| shown.anchor != anchor);
                 surface.suppressed_hover = surface
@@ -286,14 +313,21 @@ impl UiTree {
             .copied()
             .chain(self.pointer_surfaces())
             .chain(self.tooltip_focus_roots())
-            .any(|root| self.tooltip_wake(root).is_some())
+            .any(|root| self.tooltip_wake(root, self.frame_monotonic_ns()).is_some())
     }
 
-    pub(crate) fn tooltip_wake(&self, root: NodeId) -> Option<(Option<NodeId>, f32)> {
+    pub(crate) fn tooltip_wake(&self, root: NodeId, now: u64) -> Option<(Option<NodeId>, u64)> {
         if self.tooltips.providers.is_empty() {
             return None;
         }
         let surface = self.tooltips.surfaces.get(&root);
+        let deadline_in_host_clock = |surface: &SurfaceTooltips, deadline: u64| {
+            if self.frame_monotonic_ns.is_some() {
+                deadline
+            } else {
+                now.saturating_add(deadline.saturating_sub(surface.elapsed_ns))
+            }
+        };
         let shown = surface.and_then(|surface| surface.shown);
         if !shown.is_some_and(|shown| {
             matches!(shown.trigger, Trigger::Semantic) || self.tooltip_contains_focus(root, shown)
@@ -304,15 +338,18 @@ impl UiTree {
             && (shown.is_some_and(|shown| shown.anchor == anchor)
                 || self.can_open_focus_tooltip(anchor, shown))
         {
-            return Some((Some(anchor), 0.0));
+            return Some((Some(anchor), now));
         }
-        if let Some(pending) = surface.and_then(|surface| surface.pending)
+        if let Some(surface) = surface
+            && let Some(pending) = &surface.pending
             && let Some((candidate, provider)) = self.tooltip_candidate(root)
-            && pending.within_jitter(candidate, finite(provider.spec.jitter).max(0.0))
+            && pending
+                .hover
+                .within_jitter(candidate, finite(provider.spec.jitter).max(0.0))
         {
             return Some((
-                Some(pending.anchor),
-                (finite(provider.spec.dwell_seconds) - pending.elapsed).max(0.0),
+                Some(pending.hover.anchor),
+                deadline_in_host_clock(surface, pending.deadline_ns),
             ));
         }
         let hover_update = self.tooltips.rescan
@@ -331,10 +368,10 @@ impl UiTree {
                 })
         });
         if hover_update || pending_cleanup {
-            return Some((shown.map(|shown| shown.anchor), 0.0));
+            return Some((shown.map(|shown| shown.anchor), now));
         }
-        let warm = surface?.warm_remaining;
-        (warm > 0.0).then_some((None, warm))
+        let surface = surface?;
+        Some((None, deadline_in_host_clock(surface, surface.warm_until?)))
     }
 
     pub(crate) fn tick_all_tooltips(&mut self, dt: f32) -> bool {
@@ -368,7 +405,6 @@ impl UiTree {
                 anchor,
                 pointer,
                 origin,
-                elapsed: 0.0,
             },
             self.tooltips.providers[&anchor],
         ))
@@ -622,7 +658,7 @@ impl UiTree {
             && let Some(anchor) = surface
                 .shown
                 .map(|shown| shown.anchor)
-                .or(surface.pending.map(|hover| hover.anchor))
+                .or_else(|| surface.pending.as_ref().map(|pending| pending.hover.anchor))
             && self
                 .mount_scope(anchor)
                 .is_some_and(|owner| target.and_then(|node| self.mount_scope(node)) != Some(owner))
@@ -641,7 +677,7 @@ impl UiTree {
         let suppressed_hover = self
             .tooltip_candidate(root)
             .map(|(hover, _)| hover)
-            .or(surface.pending)
+            .or_else(|| surface.pending.as_ref().map(|pending| pending.hover))
             .or_else(|| match surface.shown?.trigger {
                 Trigger::Hover { sample, .. } => Some(sample),
                 _ => None,
@@ -665,17 +701,19 @@ impl UiTree {
         );
     }
 
-    /// Advances hover dwell and warm transfer with a caller-controlled clock.
+    /// Settles hover dwell and warm transfer on the latest frame time sample.
+    /// Without a sampled frame clock, `dt` advances this surface's elapsed time.
     #[must_use]
     pub fn tick_tooltips(&mut self, root: NodeId, dt: f32) -> bool {
         if self.tooltips.providers.is_empty() {
             return false;
         }
         let mut surface = self.tooltips.surfaces.remove(&root).unwrap_or_default();
-        let changed = self.tick_surface_tooltip(root, dt, &mut surface);
-        if surface.pending.is_none() {
-            surface.pending_timer = None;
-        }
+        let before = surface.elapsed_ns;
+        surface.elapsed_ns = before.saturating_add(seconds_to_ns(dt));
+        let now = self.frame_monotonic_ns.unwrap_or(surface.elapsed_ns);
+        let dwell_start = self.frame_monotonic_ns.unwrap_or(before);
+        let changed = self.tick_surface_tooltip(root, now, dwell_start, &mut surface);
         self.tooltips.store(root, surface);
         changed
     }
@@ -683,11 +721,11 @@ impl UiTree {
     fn tick_surface_tooltip(
         &mut self,
         root: NodeId,
-        dt: f32,
+        now: u64,
+        dwell_start: u64,
         surface: &mut SurfaceTooltips,
     ) -> bool {
-        let dt = finite(dt).max(0.0);
-        surface.warm_remaining = (surface.warm_remaining - dt).max(0.0);
+        surface.warm_until = surface.warm_until.filter(|&deadline| now < deadline);
         surface.shown = surface
             .shown
             .filter(|&shown| self.tooltip_is_open(root, shown));
@@ -726,9 +764,9 @@ impl UiTree {
                 return false;
             }
             if !self.can_open_focus_tooltip(anchor, surface.shown) {
-                return self.close_for_transfer(root, surface);
+                return self.close_for_transfer(root, surface, now);
             }
-            let closed = self.close_for_transfer(root, surface);
+            let closed = self.close_for_transfer(root, surface, now);
             surface.shown = self.open_tooltip(
                 root,
                 anchor,
@@ -736,7 +774,7 @@ impl UiTree {
                 Trigger::Focus,
             );
             if surface.shown.is_some() {
-                surface.warm_remaining = 0.0;
+                surface.warm_until = None;
             }
             return closed || surface.shown.is_some();
         }
@@ -754,7 +792,7 @@ impl UiTree {
         {
             return false;
         }
-        let closed = self.close_for_transfer(root, surface);
+        let closed = self.close_for_transfer(root, surface, now);
         let Some((hover, provider)) = hover else {
             surface.pending = None;
             surface.suppressed_hover = None;
@@ -770,25 +808,28 @@ impl UiTree {
         surface.suppressed_hover = None;
         let previous = surface
             .pending
-            .filter(|last| last.within_jitter(hover, jitter));
-        let mut pending = previous.unwrap_or(hover);
-        pending.elapsed += dt;
-        let dwelling = pending.elapsed < finite(provider.spec.dwell_seconds).max(0.0);
+            .take()
+            .filter(|pending| pending.hover.within_jitter(hover, jitter));
+        let deadline_ns = previous.as_ref().map_or_else(
+            || dwell_start.saturating_add(seconds_to_ns(provider.spec.dwell_seconds)),
+            |pending| pending.deadline_ns,
+        );
         let warm =
-            surface.warm_remaining > 0.0 && surface.warm_mount == self.mount_scope(hover.anchor);
-        if dwelling && !warm {
-            if previous.is_none() {
-                surface.pending_timer = None;
+            surface.warm_until.is_some() && surface.warm_mount == self.mount_scope(hover.anchor);
+        if now < deadline_ns && !warm {
+            surface.pending = previous.or_else(|| {
                 let Ok(timer) = self.reserve_mount_timer(hover.anchor) else {
-                    surface.pending = None;
-                    return closed;
+                    return None;
                 };
-                surface.pending_timer = timer;
-            }
-            surface.pending = Some(pending);
+                Some(Pending {
+                    hover,
+                    deadline_ns,
+                    _timer: timer,
+                })
+            });
             return closed;
         }
-        surface.pending = None;
+        drop(previous);
         surface.shown = self.open_tooltip(
             root,
             hover.anchor,
@@ -799,16 +840,21 @@ impl UiTree {
             },
         );
         if surface.shown.is_some() {
-            surface.warm_remaining = 0.0;
+            surface.warm_until = None;
         }
         closed || surface.shown.is_some()
     }
 
-    fn close_for_transfer(&mut self, root: NodeId, surface: &mut SurfaceTooltips) -> bool {
+    fn close_for_transfer(
+        &mut self,
+        root: NodeId,
+        surface: &mut SurfaceTooltips,
+        now: u64,
+    ) -> bool {
         if let Some(shown) = surface.shown.take()
             && self.close_tooltip(root, shown)
         {
-            surface.warm_remaining = WARM_GRACE_SECONDS;
+            surface.warm_until = Some(now.saturating_add(WARM_GRACE_NS));
             surface.warm_mount = self.mount_scope(shown.anchor);
             return true;
         }

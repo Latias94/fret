@@ -1,7 +1,10 @@
 //! Headless console settings, model inspection, and turn order previews.
 
 use fret_base::RowKey;
-use fret_core::{ActionId, KeyCode, KeyStroke, PhysicalKey, PointerId};
+use fret_core::{
+    ActionId, InputDeviceId, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, PhysicalKey,
+    PointerButton, PointerId,
+};
 use fret_data::SurfaceEnvironment;
 use rustc_hash::FxHashMap;
 
@@ -192,6 +195,7 @@ impl HdrCalibration {
 
 #[derive(Debug, Clone, Copy)]
 struct DollDrag {
+    device: InputDeviceId,
     pointer: PointerId,
     start_x: f32,
     start_yaw: f64,
@@ -252,12 +256,54 @@ impl PaperDollStage {
         self.drag.map(|drag| drag.pointer)
     }
 
-    /// Starts an already routed drag. `x` is in the stage's logical pixels.
+    /// Handles input after the host dispatches it on the stage's interactive viewport surface.
+    /// Continue delivering the owning pointer's motion, release and cancellation after it leaves
+    /// the viewport. Positions are surface-local logical pixels.
+    pub fn handle_input(
+        &mut self,
+        viewport: NodeId,
+        event: &InputEvent,
+        response: &InputResponse,
+    ) -> bool {
+        if response.suppressed {
+            return false;
+        }
+        let device = response.pointer_device;
+        match *event {
+            InputEvent::PointerDown {
+                id,
+                point,
+                button: PointerButton::Primary,
+            } if response
+                .viewport_hit
+                .is_some_and(|(target, _)| target == viewport) =>
+            {
+                self.begin_drag_for_device(device, id, point[0])
+            }
+            InputEvent::PointerMove { id, point, .. } => {
+                self.drag_to_for_device(device, id, point[0])
+            }
+            InputEvent::PointerUp {
+                id,
+                button: PointerButton::Primary,
+                ..
+            } => self.end_drag_for_device(device, id),
+            InputEvent::PointerCancel { id } => self.cancel_drag_for_device(device, id),
+            _ => false,
+        }
+    }
+
+    /// Starts an already routed drag on the default device. `x` is in logical pixels.
     pub fn begin_drag(&mut self, pointer: PointerId, x: f32) -> bool {
+        self.begin_drag_for_device(InputDeviceId::DEFAULT, pointer, x)
+    }
+
+    fn begin_drag_for_device(&mut self, device: InputDeviceId, pointer: PointerId, x: f32) -> bool {
         if self.drag.is_some() || !x.is_finite() {
             return false;
         }
         self.drag = Some(DollDrag {
+            device,
             pointer,
             start_x: x,
             start_yaw: self.yaw_rad,
@@ -266,10 +312,11 @@ impl PaperDollStage {
     }
 
     pub fn drag_to(&mut self, pointer: PointerId, x: f32) -> bool {
-        let Some(drag) = self
-            .drag
-            .filter(|drag| drag.pointer == pointer && x.is_finite())
-        else {
+        self.drag_to_for_device(InputDeviceId::DEFAULT, pointer, x)
+    }
+
+    fn drag_to_for_device(&mut self, device: InputDeviceId, pointer: PointerId, x: f32) -> bool {
+        let Some(drag) = self.owned_drag(device, pointer).filter(|_| x.is_finite()) else {
             return false;
         };
         let dx = f64::from(x) - f64::from(drag.start_x);
@@ -279,7 +326,11 @@ impl PaperDollStage {
     }
 
     pub fn end_drag(&mut self, pointer: PointerId) -> bool {
-        if self.active_pointer() != Some(pointer) {
+        self.end_drag_for_device(InputDeviceId::DEFAULT, pointer)
+    }
+
+    fn end_drag_for_device(&mut self, device: InputDeviceId, pointer: PointerId) -> bool {
+        if self.owned_drag(device, pointer).is_none() {
             return false;
         }
         self.drag = None;
@@ -288,12 +339,21 @@ impl PaperDollStage {
 
     /// Capture loss restores the yaw at press time.
     pub fn cancel_drag(&mut self, pointer: PointerId) -> bool {
-        let Some(drag) = self.drag.filter(|drag| drag.pointer == pointer) else {
+        self.cancel_drag_for_device(InputDeviceId::DEFAULT, pointer)
+    }
+
+    fn cancel_drag_for_device(&mut self, device: InputDeviceId, pointer: PointerId) -> bool {
+        let Some(drag) = self.owned_drag(device, pointer) else {
             return false;
         };
         self.yaw_rad = drag.start_yaw;
         self.drag = None;
         true
+    }
+
+    fn owned_drag(&self, device: InputDeviceId, pointer: PointerId) -> Option<DollDrag> {
+        self.drag
+            .filter(|drag| drag.device == device && drag.pointer == pointer)
     }
 }
 

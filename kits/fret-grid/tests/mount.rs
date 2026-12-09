@@ -498,6 +498,16 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
         Some(&NodeKind::Text("original draft".into()))
     );
     patch_blueprint(&mut tree, &mut store, &mut mount, document()).unwrap();
+    let noop_delta = mount.take_delta(&mut store);
+    assert!(noop_delta.sessions_reset.is_empty());
+    assert_eq!(tree.focused(), Some(first));
+    assert_eq!(
+        tree.kind(first),
+        Some(&NodeKind::Text("original draft".into()))
+    );
+
+    let structural = parse_blueprint(&source.replace("tile-width: 30", "tile-width: 36")).unwrap();
+    patch_blueprint(&mut tree, &mut store, &mut mount, structural).unwrap();
     let delta = mount.take_delta(&mut store);
     assert_eq!(delta.sessions_reset, [id]);
     assert!(

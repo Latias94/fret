@@ -253,22 +253,20 @@ int main(void) {{
         );
         fs::write(dir.path().join("pod.h"), generated.code).unwrap();
         fs::write(dir.path().join(file), program).unwrap();
-        successful(
-            Command::new(compiler)
-                .current_dir(dir.path())
-                .args([
-                    standard,
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-pedantic-errors",
-                    file,
-                    "-o",
-                    "layout.exe",
-                ])
-                .output()
-                .unwrap(),
-        );
+        let mut command = Command::new(compiler);
+        command.current_dir(dir.path()).args([
+            standard,
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic-errors",
+        ]);
+        if cfg!(windows) && target == TargetLanguage::Cpp20 {
+            // GitHub's windows-latest image pairs Clang 20 with MSVC 14.52+ STL headers,
+            // which emit STL1000 unless this documented MSVC STL opt-in macro is defined.
+            command.arg("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH");
+        }
+        successful(command.args([file, "-o", "layout.exe"]).output().unwrap());
         successful(
             Command::new(dir.path().join("layout.exe"))
                 .output()

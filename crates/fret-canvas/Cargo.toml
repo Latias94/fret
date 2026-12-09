@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
 description = "Hostless vector painting, viewport navigation, and curve and ramp editors for Fret."
-exclude = ["/tests/"]
+exclude = ["/tests/", "/src/**/tests.rs"]
 
 [lints]
 workspace = true

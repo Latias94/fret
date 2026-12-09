@@ -14,7 +14,7 @@ use crate::{
     ActionId, ActiveInputDevice, FocusMode, NavDirection, NodeId, OccupantId, PseudoState, SeatId,
     SeatStamp, UiTree,
     input::{ChangeSource, CueTrigger, KeyStroke},
-    layout::Display,
+    layout::{Display, RevealAlignment},
     semantics::SemanticsRole,
     spatial::TransformSpace,
     tree::{accessors, records},
@@ -2114,6 +2114,16 @@ impl UiTree {
         id: NodeId,
         local_rect: Rect,
     ) -> bool {
+        self.reveal_rect_aligned(root, id, local_rect, [RevealAlignment::Nearest; 2])
+    }
+
+    pub(crate) fn reveal_rect_aligned(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        local_rect: Rect,
+        alignment: [RevealAlignment; 2],
+    ) -> bool {
         let Some(boundary) = self
             .ancestors(id)
             .find(|&node| node == root || self.layers.surface(node) == Some(root))
@@ -2175,16 +2185,18 @@ impl UiTree {
                     let [item_start, item_extent] = item[axis];
                     let start = item_start - view_start;
                     let end = start + item_extent - view_extent;
-                    // Move just enough to fit the smaller interval inside the larger one.
-                    if start.is_finite() && end.is_finite() {
-                        0.0_f32.clamp(start.min(end), start.max(end))
-                    } else {
-                        0.0
+                    match alignment[axis] {
+                        RevealAlignment::Start => start,
+                        RevealAlignment::End => end,
+                        // Fit the smaller interval inside the larger one.
+                        RevealAlignment::Nearest if start.is_finite() && end.is_finite() => {
+                            0.0_f32.clamp(start.min(end), start.max(end))
+                        }
+                        RevealAlignment::Nearest => 0.0,
                     }
                 });
                 if delta != [0.0; 2] {
-                    changed |= self.stop_scroll_motion(parent);
-                    changed |= self.scroll_by(parent, delta, true);
+                    changed |= self.reveal_scroll_by(parent, delta);
                 }
             }
             // Project the original rectangle into the next viewport using the clamped offset.

@@ -8,6 +8,17 @@ use fluent_bundle::{
 use intl_memoizer::{IntlLangMemoizer, concurrent};
 use intl_pluralrules::{PluralCategory, PluralRules, operands::PluralOperands};
 
+pub(crate) const MAX_FRACTION_DIGITS: usize = 20;
+
+fn bounded_fraction_digits(digits: Option<usize>) -> Option<usize> {
+    digits.map(|digits| digits.min(MAX_FRACTION_DIGITS))
+}
+
+pub(crate) fn bound_fraction_options(options: &mut FluentNumberOptions) {
+    options.minimum_fraction_digits = bounded_fraction_digits(options.minimum_fraction_digits);
+    options.maximum_fraction_digits = bounded_fraction_digits(options.maximum_fraction_digits);
+}
+
 /// An integer argument too wide for Fluent's `f64` number representation.
 ///
 /// Custom formatters and host functions can downcast the payload of
@@ -35,7 +46,7 @@ impl FluentType for FluentInteger {
 impl FluentInteger {
     fn format(&self) -> String {
         let mut out = self.value.to_string();
-        if let Some(digits) = self.options.minimum_fraction_digits {
+        if let Some(digits) = bounded_fraction_digits(self.options.minimum_fraction_digits) {
             out.push('.');
             out.extend(std::iter::repeat_n('0', digits));
         }
@@ -70,7 +81,7 @@ impl FluentType for FluentUnsignedInteger {
 impl FluentUnsignedInteger {
     fn format(&self) -> String {
         let mut out = self.value.to_string();
-        if let Some(digits) = self.options.minimum_fraction_digits {
+        if let Some(digits) = bounded_fraction_digits(self.options.minimum_fraction_digits) {
             out.push('.');
             out.extend(std::iter::repeat_n('0', digits));
         }
@@ -86,6 +97,7 @@ pub(crate) fn number_function<'a>(
         if let Some(integer) = value.as_ref().as_any().downcast_ref::<FluentInteger>() {
             let mut integer = integer.clone();
             integer.options.merge(named);
+            bound_fraction_options(&mut integer.options);
             return FluentValue::Custom(Box::new(integer));
         }
         if let Some(integer) = value
@@ -95,10 +107,15 @@ pub(crate) fn number_function<'a>(
         {
             let mut integer = integer.clone();
             integer.options.merge(named);
+            bound_fraction_options(&mut integer.options);
             return FluentValue::Custom(Box::new(integer));
         }
     }
-    NUMBER(positional, named)
+    let mut number = NUMBER(positional, named);
+    if let FluentValue::Number(number) = &mut number {
+        bound_fraction_options(&mut number.options);
+    }
+    number
 }
 
 #[derive(Clone, Copy)]
@@ -109,7 +126,8 @@ pub(crate) enum Number {
 }
 
 impl Number {
-    pub(crate) fn into_fluent(self, options: FluentNumberOptions) -> FluentValue<'static> {
+    pub(crate) fn into_fluent(self, mut options: FluentNumberOptions) -> FluentValue<'static> {
+        bound_fraction_options(&mut options);
         match self {
             Self::Integer(value) if value.unsigned_abs() > 1_u64 << f64::MANTISSA_DIGITS => {
                 FluentValue::Custom(Box::new(FluentInteger { value, options }))
@@ -133,7 +151,7 @@ impl Number {
             Self::Unsigned(number) => write!(out, "{number}")?,
             Self::Float(number) => write!(out, "{number}")?,
         }
-        if let Some(digits) = options.minimum_fraction_digits {
+        if let Some(digits) = bounded_fraction_digits(options.minimum_fraction_digits) {
             let padding = match self {
                 Self::Float(number) => {
                     let mut buffer = DecimalBuffer::default();
@@ -201,7 +219,7 @@ impl Number {
                 PluralOperands::try_from(buffer.format(number).ok()?).ok()?
             }
         };
-        if let Some(digits) = options.minimum_fraction_digits
+        if let Some(digits) = bounded_fraction_digits(options.minimum_fraction_digits)
             && digits > operands.v
         {
             if operands.f != 0 {

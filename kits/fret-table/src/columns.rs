@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::headers::{HeaderSpan, group_paths, header_spans, retain_leaves};
 use crate::{ColumnGroup, ColumnKey, HeaderCell, HeaderRow, TableError, finite};
-use fret_core::input::DropZone;
+use fret_core::{TransactionId, input::DropZone};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -87,6 +87,7 @@ pub(crate) fn variable_axis(sizes: Vec<f64>) -> VirtualAxis {
 #[derive(Debug)]
 pub(crate) struct Columns {
     defs: Vec<ColumnDef>,
+    revisions: Vec<TransactionId>,
     indices: HashMap<ColumnKey, usize>,
     order: Vec<usize>,
     ranks: Vec<Option<usize>>,
@@ -105,6 +106,7 @@ impl Default for Columns {
     fn default() -> Self {
         Self {
             defs: Vec::new(),
+            revisions: Vec::new(),
             indices: HashMap::new(),
             order: Vec::new(),
             ranks: Vec::new(),
@@ -139,6 +141,7 @@ impl Columns {
             column.size = column.size.clamp(column.min_size, column.max_size);
         }
         let mut this = Self {
+            revisions: vec![TransactionId::allocate(); defs.len()],
             defs,
             indices,
             ..Self::default()
@@ -153,6 +156,16 @@ impl Columns {
 
     pub fn get(&self, key: &str) -> Option<&ColumnDef> {
         self.indices.get(key).map(|&i| &self.defs[i])
+    }
+
+    pub fn revision(&self, key: &str) -> Option<TransactionId> {
+        self.indices.get(key).map(|&i| self.revisions[i])
+    }
+
+    pub fn revise(&mut self, key: &str) {
+        if let Some(&i) = self.indices.get(key) {
+            self.revisions[i] = TransactionId::allocate();
+        }
     }
 
     pub fn set_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), TableError> {
@@ -330,6 +343,8 @@ impl Columns {
         }
         let column = self.defs.remove(previous);
         self.defs.insert(index, column);
+        let revision = self.revisions.remove(previous);
+        self.revisions.insert(index, revision);
         for slot in previous.min(index)..=previous.max(index) {
             self.indices.insert(self.defs[slot].key.clone(), slot);
         }

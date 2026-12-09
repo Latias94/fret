@@ -543,6 +543,63 @@ fn signed_unsigned_and_string_rows_select_and_rename_without_aliasing() {
 }
 
 #[test]
+fn revealing_an_unrealized_tree_row_preserves_a_horizontal_scrollbar_lease() {
+    use fret_core::layout::Overflow;
+
+    let template = ROW.replace("width: 200px", "width: 400px");
+    let mut scene = Scene::with_template(
+        &template,
+        80.0,
+        Some(6),
+        None,
+        (0..50).map(|index| TreeRow::new_typed(RowKey::Int(index), "Row")),
+    );
+    let content = scene
+        .tree
+        .find_by_key(scene.mount.root(), "content")
+        .unwrap();
+    let _ = scene
+        .tree
+        .node_mut(scene.viewport)
+        .unwrap()
+        .edit_style(|style| style.overflow_x = Overflow::Scroll);
+    let _ = scene.tree.node_mut(content).unwrap().edit_style(|style| {
+        style.width = Length::Px(400.0);
+        style.flex_shrink = 0.0;
+    });
+    scene.layout();
+    assert!(scene.tree.scroll_limit(scene.viewport)[0] > 0.0);
+    let surface = scene.mount.root();
+    let row = RowKey::Int(40);
+    assert!(scene.view().row_node_by_key(&row).is_none());
+    let horizontal = scene
+        .tree
+        .acquire_scroll_write_lease(surface, scene.viewport, 0)
+        .unwrap();
+    assert!(scene.tree.write_leased_scroll(horizontal, 20.0));
+    assert!(scene.runtime.focus_tree_item_by_key(
+        &mut scene.tree,
+        surface,
+        scene.id,
+        &row,
+        SeatId::PRIMARY
+    ));
+    scene.refresh();
+    scene.layout();
+    scene.refresh();
+    let [x, y] = scene.tree.scroll_offset(scene.viewport);
+    assert_eq!(x, 20.0);
+    assert!(y > 0.0);
+    assert!(scene.view().row_node_by_key(&row).is_some());
+    assert_eq!(
+        scene.tree.scroll_write_lease(scene.viewport, 0),
+        Some(horizontal)
+    );
+    assert!(scene.tree.write_leased_scroll(horizontal, 40.0));
+    assert_eq!(scene.tree.scroll_offset(scene.viewport), [40.0, y]);
+}
+
+#[test]
 fn legacy_string_row_template_only_changes_the_key_presentation() {
     let template = ROW.replace("row_key: RowKey", "row_key: String");
     let numeric = RowKey::Int(1);

@@ -132,6 +132,62 @@ fn rejected_graph_changes_preserve_pending_work_and_equality_cutoff() {
 }
 
 #[test]
+fn computed_list_and_map_cut_off_on_shared_identity() {
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let toggle = store.path("toggle");
+    let source = store.path("source");
+    assert!(store.set(toggle, false.into()));
+    assert!(store.set(source, 7.into()));
+    let cases = [
+        (
+            "list",
+            "toggle ? [source] : [source + 0]",
+            UiValue::from(vec![7.into()]),
+        ),
+        (
+            "map",
+            "toggle ? {label: source} : {label: source + 0}",
+            UiValue::from(std::collections::BTreeMap::from([(
+                "label".into(),
+                7.into(),
+            )])),
+        ),
+    ];
+    let paths = cases.map(|(name, expression, value)| {
+        let shared = store.path(&format!("{name}_shared"));
+        let fresh = store.path(name);
+        let reused = store.path(&format!("{name}_reused"));
+        assert!(store.set(shared, value.clone()));
+        let fresh_expr = CompiledExpr::compile_expr(expression, |name| store.path(name)).unwrap();
+        let reused_expr = CompiledExpr::compile_expr(
+            &format!("toggle ? {name}_shared : {name}_shared"),
+            |name| store.path(name),
+        )
+        .unwrap();
+        store
+            .replace_computed([(fresh, Some(fresh_expr)), (reused, Some(reused_expr))])
+            .unwrap();
+        (fresh, reused, value)
+    });
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 4);
+    for (fresh, reused, value) in &paths {
+        assert_eq!(store.get(*fresh), Some(value));
+        assert_eq!(store.get(*reused), Some(value));
+        assert_eq!(store.revision(*fresh), Some(1));
+        assert_eq!(store.revision(*reused), Some(1));
+    }
+    assert!(store.set(toggle, true.into()));
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 4);
+    for (fresh, reused, value) in &paths {
+        assert_eq!(store.get(*fresh), Some(value));
+        assert_eq!(store.get(*reused), Some(value));
+        assert_eq!(store.revision(*fresh), Some(2));
+        assert_eq!(store.revision(*reused), Some(1));
+    }
+}
+
+#[test]
 fn removing_bindings_repairs_pending_work_and_reverse_indices() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -828,6 +884,67 @@ fn keyed_projection_writes_only_its_matched_row_after_reorder() {
 }
 
 #[test]
+fn direct_row_writes_validate_the_root_list_schema_without_dirtying_siblings() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let list = store.path("inventory");
+    let row = |id: i64, count: i64| {
+        UiValue::from(std::collections::BTreeMap::from([
+            ("id".into(), id.into()),
+            ("count".into(), count.into()),
+        ]))
+    };
+    let original = UiValue::from(vec![row(1, 7), row(2, 9)]);
+    assert!(store.set(list, original.clone()));
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+struct Row { id: Int; count: Int }
+extern rows: List<Row> = "inventory"
+state local_rows: List<Row>? = rows
+template Main { text { value: len(local_rows) } }
+"#,
+    )
+    .unwrap();
+    let mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let local = store
+        .find_path(&mount.namespace().qualify("local_rows"))
+        .unwrap();
+    for list in [list, local] {
+        let [first, second] = [0, 1].map(|index| {
+            store
+                .project_row(list, "id", &ValueKey::I64(index as i64 + 1), index, "count")
+                .unwrap()
+        });
+        for path in [first, second] {
+            let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+            store.replace_bindings(&tree, node, [("value".into(), path, None)]);
+        }
+        store.flush(&mut tree);
+        let revisions = [list, first, second].map(|path| store.revision(path));
+        assert!(!store.set(first, "invalid".into()));
+        assert_eq!(store.get(list), Some(&original));
+        assert_eq!(store.get(first), Some(&7.into()));
+        assert_eq!(
+            [list, first, second].map(|path| store.revision(path)),
+            revisions
+        );
+        assert_eq!(store.flush(&mut tree), FlushStats::default());
+
+        assert!(store.set(first, 8.into()));
+        assert_eq!(
+            store.get(list),
+            Some(&UiValue::from(vec![row(1, 8), row(2, 9)]))
+        );
+        assert_eq!(store.get(first), Some(&8.into()));
+        assert_eq!(store.revision(second), revisions[2]);
+        assert_eq!(
+            store.flush(&mut tree).bindings_evaluated,
+            1 + usize::from(list == local)
+        );
+    }
+}
+
+#[test]
 fn dirty_bindings_wait_behind_hidden_ancestors_and_closed_layers() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -1213,6 +1330,46 @@ fn inspection_distinguishes_null_and_lists_subscribers_across_trees() {
 }
 
 #[test]
+fn inspection_omits_subscriptions_from_mounts_pending_removal() {
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let mut other_tree = UiTree::new();
+    let path = store.path("shared");
+    assert!(store.set(path, "value".into()));
+    let blueprint = parse_blueprint(
+        "@fret(1)\nextern shared: String\ntemplate Main { text { value: shared } }",
+    )
+    .unwrap();
+    let mount = mount_blueprint(&mut tree, &mut store, blueprint.clone(), "Main", None).unwrap();
+    let other_mount =
+        mount_blueprint(&mut other_tree, &mut store, blueprint, "Main", None).unwrap();
+    let [node, other] = [
+        tree.children(mount.root())[0],
+        other_tree.children(other_mount.root())[0],
+    ];
+    assert_eq!(store.inspect_path(path).unwrap().subscribers.len(), 2);
+    drop(mount);
+    assert!(tree.kind(node).is_some());
+    let remaining = BindingSubscriber {
+        tree: other_tree.id(),
+        node: other,
+        property: "value",
+    };
+    assert_eq!(store.inspect_path(path).unwrap().subscribers, [remaining]);
+    store.flush(&mut tree);
+    assert_eq!(store.inspect_path(path).unwrap().subscribers, [remaining]);
+
+    assert!(other_tree.remove_subtree(other));
+    assert!(
+        store
+            .inspect_path_with_tree(path, &other_tree)
+            .unwrap()
+            .subscribers
+            .is_empty()
+    );
+}
+
+#[test]
 fn inspection_writes_use_live_extern_contracts() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -1256,6 +1413,73 @@ fn inspection_writes_use_live_extern_contracts() {
         store.edit_inspected_path(locked, true.into()),
         Err(InspectionWriteError::ReadOnly)
     );
+}
+
+#[test]
+fn inspection_writes_publish_decoded_codec_values() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let width = store.path("width");
+    assert!(store.set(width, "8px".into()));
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+extern width: Length @codec("length-text")
+template Main {
+    box { width: width }
+    button { on click => emit write_intent(width, proposal) }
+}
+"#,
+    )
+    .unwrap();
+    let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let [node, button]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+    assert_eq!(store.get(width), Some(&Length::Px(8.0).into()));
+    assert_eq!(store.edit_inspected_path(width, "12px".into()), Ok(true));
+    assert_eq!(store.get(width), Some(&Length::Px(12.0).into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(node).unwrap().width, Length::Px(12.0));
+    let revision = store.revision(width);
+    assert_eq!(store.edit_inspected_path(width, "12px".into()), Ok(false));
+    assert!(store.edit_inspected_path(width, "invalid".into()).is_err());
+    assert_eq!(store.revision(width), revision);
+    assert_eq!(store.get(width), Some(&Length::Px(12.0).into()));
+
+    let proposal = store.find_path("proposal").unwrap();
+    assert!(store.set(proposal, "17px".into()));
+    assert!(tree.trigger(button, &fret_core::EventKind::Click, ChangeSource::Mouse));
+    let actions = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
+    assert!(matches!(actions.as_slice(), [UiAction::SetPath {
+        path, mode: EditMode::Absolute(UiValue::Length(Length::Px(17.0))), ..
+    }] if *path == width));
+    assert_eq!(store.get(width), Some(&Length::Px(12.0).into()));
+    assert_eq!(store.revision(width), revision);
+}
+
+#[test]
+fn inspection_revision_checks_cover_uninitialized_and_unchanged_values() {
+    let mut store = DataStore::new();
+    let path = store.path("counter");
+    let uninitialized = store.revision(path).unwrap();
+    assert!(store.set(path, 8.into()));
+    let latest = store.revision(path).unwrap();
+    assert_eq!(
+        store.edit_inspected_path_if_revision(path, uninitialized, 8.into()),
+        Err(InspectionWriteError::RevisionConflict)
+    );
+    assert_eq!(
+        store.edit_inspected_path_if_revision(path, latest, 8.into()),
+        Ok(false)
+    );
+    assert_eq!(store.revision(path), Some(latest));
+    assert_eq!(
+        store.edit_inspected_path_if_revision(path, latest, 9.into()),
+        Ok(true)
+    );
+    assert_eq!(store.get(path), Some(&9.into()));
 }
 
 #[test]

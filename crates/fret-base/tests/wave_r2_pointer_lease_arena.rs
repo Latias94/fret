@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use fret_base::{BaseRuntime, ControlId, DraftPhase, EditKey, PortDelta, WakeDemand, WriteOutcome};
 use fret_core::{
     ActiveInputDevice, FocusOnPointer, FrameClockSample, GestureId, InputDeviceId, InputEvent,
@@ -280,6 +282,101 @@ fn nested_carousel_wins_over_drawer_and_yields_at_its_boundary() {
         assert_eq!(scene.page(), if page == 1 { 2 } else { 3 });
         assert_eq!(scene.opening("panel"), (page == 1).then_some(opening));
         assert_eq!(scene.capture(DEFAULT, TOUCH), None);
+    }
+}
+
+#[test]
+fn carousel_release_uses_the_direction_registered_with_the_gesture() {
+    use fret_core::layout::LayoutDirection;
+
+    for (initial, updated, dx) in [
+        (LayoutDirection::Ltr, LayoutDirection::Rtl, -60.0),
+        (LayoutDirection::Rtl, LayoutDirection::Ltr, 60.0),
+    ] {
+        let mut scene = Scene::new(&scene_source("", &carousel("", "")), &[]);
+        let carousel = scene.node("carousel");
+        let set_direction = |scene: &mut Scene, direction| {
+            let _ = scene
+                .tree
+                .node_mut(carousel)
+                .unwrap()
+                .edit_style(|style| style.direction = direction);
+            scene.layout();
+        };
+        set_direction(&mut scene, initial);
+        let (gesture, end) = scene.drag(DEFAULT, TOUCH, "first", [dx, 0.0]);
+        scene.assert_winner(
+            gesture,
+            "carousel",
+            SequencePhase::Won,
+            DragAxis::Horizontal,
+        );
+        set_direction(&mut scene, updated);
+        scene.dispatch(DEFAULT, PointerPhase::Up(PRIMARY).at(TOUCH, end));
+        assert_eq!(scene.page(), 2);
+        assert_eq!(scene.capture(DEFAULT, TOUCH), None);
+    }
+}
+
+#[test]
+fn drawer_press_parks_until_input_and_only_recovery_demands_continuous_frames() {
+    let source = scene_source("", &drawer("side: \"left\"", ""));
+    let mut scene = Scene::new(&source, &[]);
+    let panel = scene.node("panel");
+    let opening = scene.opening("panel").unwrap();
+    let point = scene.point("panel");
+    scene.at(0);
+    assert_eq!(
+        scene
+            .dispatch(DEFAULT, PointerPhase::Down(PRIMARY).at(MOUSE, point))
+            .target,
+        Some(panel)
+    );
+    assert_eq!(scene.wake(0), WakeDemand::Parked);
+    scene.at(500);
+    let end = [point[0] - 20.0, point[1]];
+    scene.dispatch(DEFAULT, PointerPhase::Move([-20.0, 0.0]).at(MOUSE, end));
+    assert_eq!(scene.tree.state_attr(panel, "data-swiping"), Some("true"));
+    assert_eq!(scene.wake(500), WakeDemand::Parked);
+    scene.dispatch(DEFAULT, PointerPhase::Up(PRIMARY).at(MOUSE, end));
+    assert_eq!(scene.opening("panel"), Some(opening));
+    assert_eq!(scene.capture(DEFAULT, MOUSE), None);
+    assert_eq!(
+        scene.tree.state_attr(panel, "data-swipe-recovering"),
+        Some("true")
+    );
+    assert_eq!(scene.wake(500), WakeDemand::ContinuousFrame);
+}
+
+#[test]
+fn drawer_fling_keeps_its_sample_age_across_the_first_monotonic_sample() {
+    let source = scene_source("", &drawer("side: \"left\"", ""));
+    for (sample_age, epoch, dismisses) in [(0, 10_000, true), (101, 0, false)] {
+        let mut scene = Scene::new(&source, &[]);
+        let opening = scene.opening("panel").unwrap();
+        let point = scene.point("panel");
+        scene.dispatch(DEFAULT, PointerPhase::Down(PRIMARY).at(MOUSE, point));
+        scene.base.advance(
+            &mut scene.tree,
+            &mut scene.store,
+            1,
+            Duration::from_millis(20),
+        );
+        let end = [point[0] - 20.0, point[1]];
+        scene.dispatch(DEFAULT, PointerPhase::Move([-20.0, 0.0]).at(MOUSE, end));
+        assert_eq!(
+            scene.tree.state_attr(scene.node("panel"), "data-swiping"),
+            Some("true")
+        );
+        scene.base.advance(
+            &mut scene.tree,
+            &mut scene.store,
+            2,
+            Duration::from_millis(sample_age),
+        );
+        scene.base.sample_timer_time(&scene.tree, epoch * 1_000_000);
+        scene.dispatch(DEFAULT, PointerPhase::Up(PRIMARY).at(MOUSE, end));
+        assert_eq!(scene.opening("panel"), (!dismisses).then_some(opening));
     }
 }
 

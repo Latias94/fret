@@ -1,5 +1,7 @@
 //! Host-provided Fluent catalogs for Fret's declarative localization bindings.
 
+#![forbid(unsafe_code)]
+
 pub mod cldr;
 
 mod number;
@@ -21,8 +23,8 @@ use unic_langid::{CharacterDirection, LanguageIdentifier, LanguageIdentifierErro
 
 pub use number::{FluentInteger, FluentUnsignedInteger};
 
-use number::{NumberRules, number_function};
-use pattern::{Argument, Pattern, RenderOptions};
+use number::{MAX_FRACTION_DIGITS, NumberRules, number_function};
+use pattern::{Argument, Pattern, RenderOptions, invalid_fraction_option};
 
 /// Formats a Fluent placeable, or returns `None` to use the default formatting.
 pub type Formatter = fn(&FluentValue<'_>, &IntlLangMemoizer) -> Option<String>;
@@ -60,6 +62,14 @@ pub enum CatalogError {
         "Fluent message `{key}` in resource {index} uses a pattern that requires the full resolver"
     )]
     UnsupportedPattern { key: String, index: usize },
+    #[error(
+        "Fluent entry `{key}` in resource {index}: NUMBER option `{option}` must be an integer from 0 to {MAX_FRACTION_DIGITS}"
+    )]
+    InvalidFractionDigits {
+        key: String,
+        index: usize,
+        option: &'static str,
+    },
     #[error("host functions require a catalog constructed with `with_full_resolver`")]
     ResolverDisabled,
     #[error(transparent)]
@@ -204,20 +214,37 @@ impl FluentCatalog {
             })?;
         let mut updates = Vec::new();
         for entry in resource.entries() {
-            match entry {
+            let (key, value, attrs) = match entry {
                 ast::Entry::Message(message) => {
-                    let compiled = CompiledMessage::compile(message);
-                    if !self.full_resolver && !compiled.covers(message) {
-                        return Err(CatalogError::UnsupportedPattern {
-                            key: message.id.name.into(),
-                            index,
-                        });
-                    }
-                    updates.push((message.id.name.into(), Some(compiled)));
+                    (message.id.name, message.value.as_ref(), &message.attributes)
                 }
-                ast::Entry::Term(term) => updates.push((term.id.name.into(), None)),
-                _ => {}
+                ast::Entry::Term(term) => (term.id.name, Some(&term.value), &term.attributes),
+                _ => continue,
+            };
+            if let Some(option) = value
+                .into_iter()
+                .chain(attrs.iter().map(|attr| &attr.value))
+                .find_map(invalid_fraction_option)
+            {
+                return Err(CatalogError::InvalidFractionDigits {
+                    key: key.into(),
+                    index,
+                    option,
+                });
             }
+            let compiled = if let ast::Entry::Message(message) = entry {
+                let compiled = CompiledMessage::compile(message);
+                if !self.full_resolver && !compiled.covers(message) {
+                    return Err(CatalogError::UnsupportedPattern {
+                        key: key.into(),
+                        index,
+                    });
+                }
+                Some(compiled)
+            } else {
+                None
+            };
+            updates.push((key.into(), compiled));
         }
         Ok((resource, updates))
     }

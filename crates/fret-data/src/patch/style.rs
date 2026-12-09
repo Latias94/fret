@@ -110,8 +110,8 @@ pub(super) fn selector_state(
             if let Some((id, ty)) =
                 source.and_then(|span| program.type_tables.fact(span.file_id, name))
             {
-                let value = evaluate(store);
-                if program.type_tables.check_fact_selector(ty, &value, false) {
+                let mut value = evaluate(store);
+                if program.type_tables.normalize_fact_value(ty, &mut value) {
                     Arc::make_mut(state.facts.get_or_insert_with(Arc::default)).insert(id, value);
                 }
             }

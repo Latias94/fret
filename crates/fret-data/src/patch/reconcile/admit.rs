@@ -51,12 +51,13 @@ impl MountedBlueprint {
                 store.has_input_role(self.token, role)
             })?;
         }
-        let style_spans = replacement.as_ref().and_then(|(next, writes)| {
-            writes
-                .is_empty()
-                .then(|| style_patch(&self.program.source, &next.source))
-                .flatten()
-        });
+        let reload = match &replacement {
+            Some((next, writes)) if writes.is_empty() => {
+                plan_reload(&self.program.source, &next.source)
+            }
+            Some(_) => ReloadPlan::Structural,
+            None => ReloadPlan::RuntimeUpdate,
+        };
         #[cfg(feature = "hot-reload")]
         let prior = replacement.is_some().then(|| {
             self.nodes
@@ -98,7 +99,7 @@ impl MountedBlueprint {
             if !preflight_presence
                 && program.rtl_rules == self.program.rtl_rules
                 && sites.is_empty()
-                && (style_spans.is_some() || theme_only)
+                && (reload.compatible_spans().is_some() || theme_only)
                 && !self.nodes.iter().any(|(id, node)| {
                     self.is_live_node(id)
                         && crate::patch::validation::has_private_geometry(program, store, node)
@@ -109,7 +110,7 @@ impl MountedBlueprint {
                     store,
                     replacement.map(|(program, _)| program),
                     themes,
-                    style_spans,
+                    reload,
                     #[cfg(feature = "hot-reload")]
                     prior,
                 );
@@ -374,7 +375,7 @@ impl MountedBlueprint {
             replacement: replacement.map(|(program, _)| program),
             container_sites,
             themes: initial_themes.or(themes),
-            spans: style_spans,
+            reload,
             #[cfg(feature = "hot-reload")]
             prior,
             derived,
@@ -403,7 +404,7 @@ impl MountedBlueprint {
         store: &mut DataStore,
         replacement: Option<Arc<CompiledModule>>,
         themes: Option<ThemeStack>,
-        spans: Option<FxHashMap<Span, Span>>,
+        reload: ReloadPlan,
         #[cfg(feature = "hot-reload")] prior: Option<ReloadEvidenceMap>,
     ) -> Checked<PreparedApply> {
         let program = replacement.as_ref().unwrap_or(&self.program);
@@ -493,7 +494,7 @@ impl MountedBlueprint {
             replacement,
             container_sites: None,
             themes,
-            spans,
+            reload,
             #[cfg(feature = "hot-reload")]
             prior,
             derived,

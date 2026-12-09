@@ -9,6 +9,48 @@ fn width(tree: &UiTree, id: NodeId) -> Length {
 }
 
 #[test]
+fn numeric_facts_match_literals_in_their_declared_type() {
+    let source = r#"@fret(1)
+@style-facts {
+    score: Number
+    rank: Int
+}
+extern host_number: Number = "host.number"
+style (.score[score=1]) { opacity: 0.5 }
+style (.score[score=1.5]) { opacity: 0.25 }
+style (.rank[rank=1][score=1.0]) { opacity: 0.75 }
+template Main {
+    box @fact(score, 1.0) { class: "score" }
+    box @fact(score, host_number) { class: "score" }
+    box @fact(score, 1) @fact(rank, 1) { class: "rank" }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let number = store.path("host.number");
+    assert!(store.set(number, 1.into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let [literal, bound, rank]: [NodeId; 3] = tree.children(mount.root()).try_into().unwrap();
+    let opacity = |tree: &UiTree, node| tree.style(node).unwrap().opacity;
+    assert_eq!(
+        [literal, bound, rank].map(|node| opacity(&tree, node)),
+        [0.5, 0.5, 0.75]
+    );
+    for (value, expected) in [(1.5.into(), 0.25), (2.0.into(), 1.0), (1.0.into(), 0.5)] {
+        assert!(store.set(number, value));
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(opacity(&tree, bound), expected);
+    }
+}
+
+#[test]
 fn trace_orders_layer_specificity_and_pseudo_rules_under_inline_declarations() {
     let source = r#"
 @fret(1)

@@ -7,8 +7,9 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
 description = "Normalized Fret input, frame scheduling, and presentation for caller-owned surfaces."
-exclude = ["/tests/"]
+exclude = ["/tests/", "/src/**/tests.rs"]
 
 [lints]
 workspace = true

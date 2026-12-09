@@ -635,7 +635,7 @@ impl BaseRuntime {
     pub(in crate::runtime) fn reconcile_menu_pointer_focus(&mut self, tree: &mut UiTree) {
         self.reconcile_popup_presses(tree);
         self.reconcile_pending_menu_opens(tree);
-        self.sync_open_submenus(tree);
+        self.sync_open_menus(tree);
         self.reconcile_menu_pointer_focus_entries(tree, None);
     }
 

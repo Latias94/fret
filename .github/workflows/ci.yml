@@ -59,8 +59,9 @@ jobs:
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Skip heavy 3-OS Rust/GPU builds only when every touched file is strictly docs/site/markdown
-          if echo "$changed" | grep -qvE '^(docs/|site/|README\.md$|CHANGELOG\.md$|LICENSE-|\.github/workflows/pages\.yml$)'; then
+          # Skip heavy 3-OS Rust/GPU builds only when every touched file is strictly docs/static-site/markdown.
+          # Rust sources under site/wasm-demos/ MUST trigger full WASM and browser checks.
+          if echo "$changed" | grep -qE '^site/wasm-demos/' || echo "$changed" | grep -qvE '^(docs/|site/|README\.md$|CHANGELOG\.md$|LICENSE-|\.github/workflows/pages\.yml$)'; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "Docs/site-only PR detected: skipping heavy Rust & GPU jobs."
@@ -85,10 +86,11 @@ jobs:
           python3 tools/check_boundaries.py
           python3 -m unittest tools/test_check_boundaries.py
 
-      - name: Verify VS Code extension, docs links & static site assembly
+      - name: Verify VS Code extension, CLDR data, docs links & static site assembly
         run: |
           node --check editors/vscode/extension.js
           node --test editors/vscode/extension.test.cjs
+          python3 -B kits/fret-fluent/tools/generate_cldr.py --check
           python3 tools/check_docs.py
           python3 site/build_site.py --out "${RUNNER_TEMP}/site-preflight"
 
@@ -205,7 +207,7 @@ jobs:
     name: Test (${{ matrix.os }})
     needs: preflight
     if: needs.preflight.outputs.code_changed == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -236,7 +238,7 @@ jobs:
 
       - name: Run core CPU tests (default + complex-scripts)
         run: |
-          cargo nextest run --locked -p fret-syntax -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-host
+          cargo nextest run --locked -p fret-syntax -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-driver -p fret-host
           cargo nextest run --locked -p fret-core --features complex-scripts
 
       - name: Run fret-wgpu lib tests, doctests & compile GPU integration tests
@@ -283,8 +285,11 @@ jobs:
 
       - uses: ./.github/actions/install-rust
 
-      - name: Run fret-wgpu GPU pixel tests
-        run: cargo test --locked -p fret-wgpu --test pixel_tests
+      - name: Run fret-wgpu GPU pixel, Vello & driver surface lifecycle tests
+        run: |
+          cargo test --locked -p fret-wgpu --test pixel_tests
+          cargo test --locked -p fret-wgpu --features vello --test vello_layer
+          cargo test --locked -p fret-driver --lib
 
       - name: Run renderer upload, atlas & shader regressions
         env:
@@ -294,14 +299,14 @@ jobs:
       - name: Run registry GPU pixel tests and CPU/GPU parity
         env:
           FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
-        run: cargo test --locked --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test pixel_goldens --test dynamic_state_goldens -- --nocapture
+        run: cargo test --locked --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test pixel_goldens --test dynamic_state_goldens --test w2b_kit_goldens -- --nocapture
 
       - name: Compare GPU goldens for harness and registries
         if: ${{ !cancelled() }}
         env:
           FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
         run: |
-          cargo test --locked --manifest-path kits/Cargo.toml -p fret-test --features golden --test golden --test external_widget -- --nocapture
+          cargo test --locked --manifest-path kits/Cargo.toml -p fret-test --features golden --test golden --test external_widget --test stress_helios_breach -- --nocapture
           cargo test --locked --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries -- --nocapture
 
       - name: Run Phantom GPU preview test
@@ -341,7 +346,7 @@ jobs:
           cargo package --workspace --locked --no-verify --target-dir target/ci-package \
             --config 'patch.crates-io.fret-dockspace.path="kits/fret-dockspace"'
           # Core crates and sibling kits are unpublished until release; resolve normalized manifests locally.
-          cargo package --manifest-path kits/Cargo.toml -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-timeline -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-lsp -p fret-table -p fret-grid -p fret-test -p fret-tooling \
+          cargo package --manifest-path kits/Cargo.toml -p fret-datetime -p fret-dockspace -p fret-fluent -p fret-game -p fret-graph -p fret-timeline -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-lsp -p fret-table -p fret-grid -p fret-test -p fret-tooling \
             --locked --no-verify --target-dir target/ci-package-kits \
             --config 'patch.crates-io.fret-base.path="crates/fret-base"' \
             --config 'patch.crates-io.fret-a11y.path="crates/fret-a11y"' \
@@ -356,6 +361,7 @@ jobs:
             --config 'patch.crates-io.fret-wgpu.path="crates/fret-wgpu"' \
             --config 'patch.crates-io.fret-bindgen.path="kits/fret-bindgen"' \
             --config 'patch.crates-io.fret-datetime.path="kits/fret-datetime"' \
+            --config 'patch.crates-io.fret-fluent.path="kits/fret-fluent"' \
             --config 'patch.crates-io.fret-grid.path="kits/fret-grid"' \
             --config 'patch.crates-io.fret-table.path="kits/fret-table"' \
             --config 'patch.crates-io.fret-test.path="kits/fret-test"' \
