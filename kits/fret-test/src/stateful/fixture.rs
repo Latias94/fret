@@ -1,12 +1,14 @@
 use fret_base::CONTROL_TAGS;
 use fret_core::{
-    FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle,
+    FocusMode, InputDeviceId, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, NodeKind,
+    NodeStyle, WakeDemand, WakeReason,
     input::{DragKindId, DragPayload},
     layout::Length,
 };
 use fret_data::{DataStore, PathId, parse_blueprint};
 
-use crate::FretTester;
+use super::{Observations, runner::FrameAudit};
+use crate::{FretTester, invariants::ReplayAudit};
 
 pub(super) const FIXTURE: &str = r#"@fret(1)
 
@@ -108,6 +110,98 @@ pub(super) fn mount() -> (FretTester, PathId) {
 
 pub(super) fn node(ui: &FretTester, key: &str) -> NodeId {
     ui.tree.find_by_key(ui.root(), key).expect(key)
+}
+
+pub(super) fn mount_actor(source: &str, viewport: (f32, f32), store: DataStore) -> FretTester {
+    let mut ui = FretTester::mount_with_store(
+        parse_blueprint(source).expect("parse actor fixture"),
+        "Scene",
+        viewport,
+        CONTROL_TAGS,
+        store,
+    )
+    .expect("mount actor fixture");
+    ui.replay_audit = Some(ReplayAudit::start(&mut ui.tree));
+    ui
+}
+
+pub(super) fn point(ui: &FretTester, node: NodeId) -> [f32; 2] {
+    let bounds = ui.tree.visual_bounds(node).expect("laid-out actor target");
+    [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ]
+}
+
+pub(super) fn dispatch_device(
+    ui: &mut FretTester,
+    device: InputDeviceId,
+    event: InputEvent,
+) -> InputResponse {
+    let root = ui.root();
+    ui.base.dispatch_for_pointer(
+        &mut ui.tree,
+        &mut ui.store,
+        root,
+        event,
+        Default::default(),
+        (Some(device), None),
+    )
+}
+
+pub(super) fn assert_no_captures(ui: &FretTester) {
+    let capture = ui.tree.pointer_captures_with_devices().next();
+    assert!(
+        capture.is_none(),
+        "actor leaked a pointer capture: {capture:?}"
+    );
+    assert!(
+        ui.tree.drag_session().is_none(),
+        "actor leaked a drag session"
+    );
+}
+
+pub(super) fn assert_no_timers(ui: &FretTester) {
+    let root = ui.root();
+    let now = ui.tree.frame_monotonic_ns();
+    let wake = ui.tree.surface_wake_snapshot(root, now).unwrap();
+    let is_timer = |reason| {
+        matches!(
+            reason,
+            WakeReason::Controller
+                | WakeReason::SafeCorridor
+                | WakeReason::Toast
+                | WakeReason::Tooltip
+        )
+    };
+    assert!(
+        wake.leases
+            .iter()
+            .all(|lease| !is_timer(lease.lease.reason)),
+        "actor leaked a timer lease: {wake:?}"
+    );
+    assert!(
+        wake.sources.iter().all(|source| !is_timer(source.reason)),
+        "actor leaked a timer wake source: {wake:?}"
+    );
+    assert_eq!(
+        ui.base
+            .surface_timer_wake_demand(&ui.tree, root, now)
+            .demand,
+        WakeDemand::Parked
+    );
+}
+
+pub(super) fn finish_actor(ui: &mut FretTester, frames: &mut FrameAudit<'_>) {
+    assert_no_captures(ui);
+    assert_no_timers(ui);
+    let actions = ui.take_output().actions;
+    assert!(actions.is_empty(), "unsettled actor actions: {actions:?}");
+    frames.check_edits(ui);
+    ui.replay_audit
+        .as_ref()
+        .expect("actor replay audit")
+        .finish(&mut Observations::default());
 }
 
 pub(super) fn key(key: KeyCode) -> InputEvent {

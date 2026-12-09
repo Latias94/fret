@@ -1,5 +1,8 @@
 use std::time::Duration;
 
+use fret_core::{NodeId, UiTree, text::TextLayoutCache};
+use fret_render::Rect;
+
 use crate::FretTester;
 
 use super::UiOp;
@@ -30,11 +33,54 @@ impl FrameAudit<'_> {
         stage: &'static str,
         check_surface: impl FnOnce(&mut FretTester),
     ) {
+        self.present_checked(ui, dt, stage, |ui| {
+            check_surface(ui);
+            ui.assert_layout_equivalent();
+        });
+    }
+
+    /// Completes the cold layout reference for fixture parts positioned by a controller.
+    pub fn present_with_layout(
+        &mut self,
+        ui: &mut FretTester,
+        dt: Duration,
+        stage: &'static str,
+        mut project: impl FnMut(&UiTree, NodeId, &mut Rect),
+    ) {
+        self.present_checked(ui, dt, stage, |ui| {
+            ui.assert_surface_invariants();
+            let mut text = TextLayoutCache::new();
+            *text.font_collection_mut() = ui.text.font_collection().clone();
+            for (node, mut expected) in
+                ui.tree
+                    .clean_layout_rects(Some(ui.root), ui.viewport, &mut text, ui.scale_factor)
+            {
+                project(&ui.tree, node, &mut expected);
+                let actual = ui.tree.local_bounds(node).expect("laid-out node");
+                let values = |rect: Rect| [rect.x, rect.y, rect.width, rect.height];
+                assert!(
+                    values(actual)
+                        .into_iter()
+                        .zip(values(expected))
+                        .all(|(a, b)| (a - b).abs() <= 0.001),
+                    "{stage}: layout differs for {:?}: {actual:?} vs {expected:?}",
+                    ui.tree.key(node)
+                );
+            }
+        });
+    }
+
+    fn present_checked(
+        &mut self,
+        ui: &mut FretTester,
+        dt: Duration,
+        stage: &'static str,
+        check: impl FnOnce(&mut FretTester),
+    ) {
         self.at(stage);
         ui.tree.admit_anim_frame_requests(ui.root());
         ui.pump(dt).expect("present the oracle surface");
-        check_surface(ui);
-        ui.assert_layout_equivalent();
+        check(ui);
         self.check_edits(ui);
         self.checked_frames += 1;
     }

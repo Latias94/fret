@@ -3,6 +3,11 @@
 mod collections;
 mod controls;
 mod fixture;
+mod form_range;
+mod game_seat;
+mod gesture_nest;
+mod hover_toast;
+mod menu;
 mod number;
 mod ops;
 mod overlay;
@@ -72,4 +77,27 @@ pub struct Observations {
     pub tree_drag_stale_samples: usize,
     pub tree_drag_concurrent_seats: usize,
     pub tree_drag_drops: usize,
+    pub menu_corridor_wheels: usize,
+    pub menu_hover_switches: usize,
+    pub menu_context_reopens: usize,
+    pub menu_reloads: usize,
+    pub hover_warm_reopens: usize,
+    pub hover_seat_retirements: usize,
+    pub toast_swipe_dismissals: usize,
+    pub toast_slot_reuses: usize,
+    pub toast_timer_resumes: usize,
+    pub gesture_nest_carousel_wins: usize,
+    pub gesture_nest_drawer_wins: usize,
+    pub gesture_nest_scroll_wins: usize,
+    pub gesture_nest_cancels: usize,
+    pub form_validation_receipts: usize,
+    pub form_submit_acks: usize,
+    pub form_submit_rejections: usize,
+    pub form_submit_retirements: usize,
+    pub range_commits: usize,
+    pub range_cancels: usize,
+    pub game_seat_retirements: usize,
+    pub game_slot_transfers: usize,
+    pub game_radial_selections: usize,
+    pub game_capture_bindings: usize,
 }

@@ -15,6 +15,7 @@ use super::{
     collections::{VariableList, VirtualTree},
     controls,
     fixture::{self, FIXTURE, node, spawn_drag_handle},
+    form_range, game_seat, gesture_nest, hover_toast, menu,
     number::NumberEditor,
     overlay::Overlay,
     palette::Palette,
@@ -304,6 +305,11 @@ impl Oracle {
                 .get_or_insert_with(super::palette::Palette::new)
                 .step(mode, frames, &mut self.observed),
             TreeRowDrag(mode) => tree_drag::replay(mode, frames, &mut self.observed),
+            MenuChaos(mode) => menu::replay(mode, frames, &mut self.observed),
+            HoverToastChaos(mode) => hover_toast::replay(mode, frames, &mut self.observed),
+            GestureNestChaos(mode) => gesture_nest::replay(mode, frames, &mut self.observed),
+            FormRangeChaos(mode) => form_range::replay(mode, frames, &mut self.observed),
+            GameSeatChaos(mode) => game_seat::replay(mode, frames, &mut self.observed),
             WriteCaption(value) => {
                 let path = self.ui.store.path("caption");
                 let caption = [
