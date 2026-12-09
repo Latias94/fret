@@ -17,7 +17,9 @@ use winit::window::Window;
 /// Whether the backend can test desktop z-order for a point delivered to this window.
 pub(in crate::session) fn supports_desktop_hit(window: &dyn Window) -> bool {
     #[cfg(target_os = "linux")]
-    return files::xid(window).is_some();
+    {
+        files::xid(window).is_some()
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = window;
@@ -85,7 +87,7 @@ records! {
                 if pointer.child == 0 || !pointer.same_screen { return None; }
                 native = pointer.child;
             }
-            return None;
+            None
         }
         #[cfg(not(target_os = "linux"))]
         {
