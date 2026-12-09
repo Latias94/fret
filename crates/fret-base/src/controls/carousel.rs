@@ -80,10 +80,38 @@ enum Move {
 #[derive(Clone, Copy, Debug)]
 struct Swipe {
     contact: PointerContact,
+    surface: NodeId,
+    seat: SeatId,
     gesture: GestureId,
     pressed: OccupantId,
     origin: [f32; 2],
     claim: Option<fret_core::TransactionId>,
+}
+
+impl Swipe {
+    fn is_live(self, tree: &UiTree, root: NodeId) -> bool {
+        self.pressed.is_live_in(tree)
+            && tree.interaction_root(root) == self.surface
+            && tree.pointer_device_seat(self.contact.0) == self.seat
+            && tree.window_has_focus(self.surface)
+            && tree.can_interact_for_seat(self.surface, self.seat, root, Interaction::Edit)
+    }
+
+    fn has_capture(self, tree: &UiTree, root: NodeId) -> bool {
+        let (device, pointer) = self.contact;
+        tree.pointer_capture_for_device(device, pointer)
+            .is_some_and(|capture| capture.target == self.claim.map_or(self.pressed.node, |_| root))
+            && if let Some(claim) = self.claim {
+                tree.controller_capture_token_for_device(device, pointer) == Some(claim)
+            } else {
+                tree.pointer_gesture_for_device(
+                    self.surface,
+                    device,
+                    pointer,
+                    PointerButton::Primary,
+                ) == Some(self.gesture)
+            }
+    }
 }
 
 #[derive(Debug)]
@@ -446,9 +474,12 @@ impl Carousel {
                 )
             })
         } else {
-            carousel.swipe = None;
+            carousel.cancel_swipe(input.tree, root);
             None
         };
+        if carousel.swipe.is_some() {
+            runtime.autoplay_carousels.insert(id);
+        }
         if let Some((movement, reason)) = movement {
             let origin = EditOrigin {
                 target: root,
@@ -481,37 +512,21 @@ impl Carousel {
         let device = input.pointer_device;
         let axis = usize::from(!horizontal);
         if let Some(swipe) = self.swipe {
-            let (owner_device, id) = swipe.contact;
-            let capture = tree.pointer_capture_for_device(owner_device, id);
-            let cancelled = !swipe.pressed.is_live_in(tree)
-                || !tree.can_interact_in(input.surface, root, Interaction::Edit)
-                || matches!(
-                    input.event,
-                    InputEvent::WindowFocus(false) | InputEvent::Cancel { .. }
-                );
-            if cancelled
-                || device == owner_device
-                    && matches!(*input.event, InputEvent::PointerCancel { id: other } if id == other)
-            {
-                self.swipe = None;
-                if swipe.claim.is_some()
-                    && tree.controller_capture_token_for_device(owner_device, id) == swipe.claim
-                {
-                    let _ = tree.release_pointer_capture_for_device(owner_device, id, root);
-                }
-                return (None, false);
-            }
-            if device == owner_device
+            let owns_event = swipe.surface == input.surface && swipe.seat == input.seat;
+            let live = swipe.is_live(tree, root);
+            if owns_event
                 && let InputEvent::PointerUp {
-                    id: other,
+                    id,
                     point,
                     button: PointerButton::Primary,
                 } = *input.event
-                && id == other
+                && swipe.contact == (device, id)
             {
                 self.swipe = None;
                 let delta = point[axis] - swipe.origin[axis];
-                let held = swipe.claim.is_some()
+                let held = live
+                    && !input.cleanup_only
+                    && swipe.claim.is_some()
                     && input.capture_token_before == swipe.claim
                     && input
                         .capture_before
@@ -521,27 +536,11 @@ impl Carousel {
                     held,
                 );
             }
-            let held = if swipe.claim.is_some() {
-                capture.is_some_and(|capture| capture.target == root)
-                    && tree.controller_capture_token_for_device(owner_device, id) == swipe.claim
-            } else {
-                capture.is_some_and(|capture| capture.target == swipe.pressed.node)
-                    && tree.pointer_gesture_for_device(
-                        input.surface,
-                        owner_device,
-                        id,
-                        PointerButton::Primary,
-                    ) == Some(swipe.gesture)
-            };
-            if !held {
-                self.swipe = None;
-                return (None, false);
-            }
-            if device == owner_device
-                && let InputEvent::PointerMove {
-                    id: other, point, ..
-                } = *input.event
-                && id == other
+            if !live || !swipe.has_capture(tree, root) {
+                self.cancel_swipe(tree, root);
+            } else if owns_event
+                && let InputEvent::PointerMove { id, point, .. } = *input.event
+                && swipe.contact == (device, id)
             {
                 if swipe.claim.is_some() {
                     return (None, true);
@@ -570,7 +569,9 @@ impl Carousel {
                     return (None, true);
                 }
             }
-        } else if !input.cleanup_only
+        }
+        if self.swipe.is_none()
+            && !input.cleanup_only
             && viewport.is_some()
             && let InputEvent::PointerDown {
                 id,
@@ -587,6 +588,8 @@ impl Carousel {
         {
             self.swipe = Some(Swipe {
                 contact: (device, id),
+                surface: input.surface,
+                seat: input.seat,
                 gesture,
                 pressed,
                 origin: point,
@@ -594,6 +597,33 @@ impl Carousel {
             });
         }
         (None, false)
+    }
+
+    fn cancel_swipe(&mut self, tree: &mut UiTree, root: NodeId) {
+        if let Some(swipe) = self.swipe.take()
+            && let Some(claim) = swipe.claim
+        {
+            let (device, pointer) = swipe.contact;
+            if tree.controller_capture_token_for_device(device, pointer) == Some(claim) {
+                let _ = tree.release_pointer_capture_for_device(device, pointer, root);
+            }
+        }
+    }
+
+    pub(super) fn cancel_swipes_for_seat(runtime: &mut BaseRuntime, input: &mut RoutedInput<'_>) {
+        let InputEvent::Cancel { seat, .. } = *input.event else {
+            return;
+        };
+        for &id in &runtime.autoplay_carousels {
+            let control = &mut runtime.controls[id];
+            if let Behavior::Carousel(carousel) = &mut control.behavior
+                && carousel
+                    .swipe
+                    .is_some_and(|swipe| (swipe.surface, swipe.seat) == (input.surface, seat))
+            {
+                carousel.cancel_swipe(input.tree, control.root);
+            }
+        }
     }
 
     pub(super) fn sync_timer(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) -> bool {
@@ -606,6 +636,7 @@ impl Carousel {
         let running = !carousel.autoplay.is_zero()
             && !tree.reduced_motion()
             && carousel.swipe.is_none()
+            && !control.waiting_for_receipt()
             && tree.window_has_focus(surface)
             && !tree
                 .pseudo_state(root)
@@ -637,6 +668,18 @@ impl Carousel {
     pub(super) fn refresh_timers(runtime: &mut BaseRuntime, tree: &mut UiTree) {
         let ids: smallvec::SmallVec<[_; 4]> = runtime.autoplay_carousels.iter().copied().collect();
         for id in ids {
+            let control = &mut runtime.controls[id];
+            if let Behavior::Carousel(carousel) = &mut control.behavior {
+                let root = control.root;
+                if carousel.swipe.is_some_and(|swipe| {
+                    !swipe.is_live(tree, root) || !swipe.has_capture(tree, root)
+                }) {
+                    carousel.cancel_swipe(tree, root);
+                }
+                if !carousel.autoplay() {
+                    runtime.autoplay_carousels.remove(&id);
+                }
+            }
             if Self::sync_timer(runtime, tree, id) {
                 runtime.project(tree, id);
             }
@@ -644,7 +687,8 @@ impl Carousel {
     }
 
     pub(super) fn autoplay(&self) -> bool {
-        !self.autoplay.is_zero()
+        // The timer refresh also reconciles swipes when an event has no carousel target.
+        !self.autoplay.is_zero() || self.swipe.is_some()
     }
 
     pub(super) fn rebase(&mut self, old: Duration, now: Duration) {

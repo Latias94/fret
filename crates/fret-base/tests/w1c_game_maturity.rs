@@ -453,7 +453,18 @@ fn radial_menu_handles_gamepad_stick_snapback_guard_dpad_ring_step_and_confirm()
             .contains(fret_core::PseudoState::SELECTED)
     );
 
-    // Release L2 trigger confirms currently aimed sector ("south").
+    // Pressing and releasing L2 confirms the currently aimed sector ("south").
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::GamepadAxis {
+            seat: SeatId::PRIMARY,
+            axis: GamepadAxis::L2,
+            value: 1.0,
+        },
+    );
     send(
         &mut runtime,
         &mut tree,
