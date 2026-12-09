@@ -308,7 +308,7 @@ impl EventTap {
         self.record(surface, || EventTrace::Input {
             kind: event.into(),
             target: response.target,
-            seat: event.seat(),
+            seat: response.seat,
             consumed: response.consumed,
         });
     }

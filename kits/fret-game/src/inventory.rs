@@ -300,7 +300,7 @@ impl InventoryGrid {
         if matches!(event, InputEvent::WindowFocus(false)) {
             return Ok(self.cancel());
         }
-        let seat = event.seat();
+        let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
         if self.edit.baseline().is_some_and(|grab| grab.seat != seat) {
             return Ok(false);
         }

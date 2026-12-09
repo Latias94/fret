@@ -340,7 +340,13 @@ impl DragNumber {
             CapturedInput::Release(point) => {
                 if scrub.moved {
                     self.emit(tree, field, self.value, EditPhase::Commit, source);
-                    let _ = tree.emit_cue(field, CueTrigger::Click, source, event.seat(), point);
+                    let _ = tree.emit_cue(
+                        field,
+                        CueTrigger::Click,
+                        source,
+                        tree.seat_for_input(event, fret_core::InputDeviceId::DEFAULT),
+                        point,
+                    );
                 } else if tree
                     .visual_bounds(field)
                     .is_some_and(|rect| rect.contains(point[0], point[1]))

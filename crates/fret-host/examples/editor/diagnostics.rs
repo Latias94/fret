@@ -185,7 +185,7 @@ impl Diagnostics {
             tap.record_route(RouteTrace {
                 surface,
                 target: Some(target),
-                seat: event.seat(),
+                seat: response.seat,
                 kind,
                 consumed: response.consumed,
             });

@@ -285,7 +285,9 @@ impl Hud {
 
     pub fn dispatch(&mut self, event: InputEvent) -> Result<InputResponse> {
         let root = self.root();
-        let seat = event.seat();
+        let seat = self
+            .tree
+            .seat_for_input(&event, fret_core::InputDeviceId::DEFAULT);
         let key = match &event {
             InputEvent::KeyDown {
                 stroke,

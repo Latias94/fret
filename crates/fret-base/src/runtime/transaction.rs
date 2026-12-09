@@ -256,6 +256,7 @@ impl PortTransaction<'_> {
         self.control.value.stage_draft(value);
         self.control.draft = Some(Draft {
             key,
+            seat_stamp: tree.seat_stamp(seat),
             target,
             control_occupant,
             target_occupant,

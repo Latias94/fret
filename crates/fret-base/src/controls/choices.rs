@@ -1700,7 +1700,7 @@ impl BaseRuntime {
             InputEvent::Navigate { direction, .. } => &KeyCode::Arrow(*direction),
             _ => return false,
         };
-        let seat = event.seat();
+        let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
         let radio = choices.kind == ControlKind::RadioGroup;
         let automatic = radio && !choices.manual;
         let orientation = match (radio, key) {

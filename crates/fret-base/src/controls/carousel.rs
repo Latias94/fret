@@ -450,12 +450,9 @@ impl Carousel {
         let mut consumed = false;
         let movement = if let Some(key) = input.key()
             && writable
-            && input.tree.can_interact_for_seat(
-                input.surface,
-                input.event.seat(),
-                root,
-                Interaction::Edit,
-            )
+            && input
+                .tree
+                .can_interact_for_seat(input.surface, input.seat, root, Interaction::Edit)
             && input.tree.input_control_key().is_some()
             && !input.composing
             && !input.cleanup_only

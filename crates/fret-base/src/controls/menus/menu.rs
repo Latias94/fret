@@ -507,7 +507,8 @@ impl BaseRuntime {
                 }
                 let selected = is_radial
                     && menu.aims.iter().any(|aim| {
-                        menu.radial_target(tree, control, aim.surface, aim.seat) == Some(node)
+                        menu.radial_target(tree, control, aim.surface, aim.seat_stamp.seat)
+                            == Some(node)
                     });
                 let mut projection = Projection {
                     state: Some(if selected { "highlighted" } else { "idle" }),

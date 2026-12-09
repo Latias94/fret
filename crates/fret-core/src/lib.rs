@@ -52,10 +52,10 @@ pub use input::{
     PendingKeyChord, PhysicalKey, PhysicalSequenceId, PointerButton, PointerDispatchOptions,
     PointerId, PointerSequenceKey, Ray3, RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace,
     RoutingTraceEntry, RoutingTraceSubscription, ScrollCandidate, ScrollDecision, ScrollPhase,
-    ScrollSample, ScrollSessionState, ScrollSourceId, ScrollWriteLease, SeatId, SequencePhase,
-    ShortcutPlatform, ShortcutStroke, SkippedHit, SpringLoad, SpringLoadEvent, SurfaceOrigin,
-    TransactionId, TransferDragHandoff, TransferDropValidator, UiAction, UiCue, UndoPolicy,
-    ValueEdit, WhenCompileError, WhenExpr, WhenExprId, WhenOperand, WorldPointerRouter,
+    ScrollSample, ScrollSessionState, ScrollSourceId, ScrollWriteLease, SeatId, SeatStamp,
+    SequencePhase, ShortcutPlatform, ShortcutStroke, SkippedHit, SpringLoad, SpringLoadEvent,
+    SurfaceOrigin, TransactionId, TransferDragHandoff, TransferDropValidator, UiAction, UiCue,
+    UndoPolicy, ValueEdit, WhenCompileError, WhenExpr, WhenExprId, WhenOperand, WorldPointerRouter,
     WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad, WriteBinding,
 };
 pub use input::{

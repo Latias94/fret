@@ -1141,7 +1141,12 @@ impl MountedTable {
         window: &TableWindow,
         event: &InputEvent,
     ) -> bool {
-        self.handle_row_key_for_seat(tree, window, event.seat(), event)
+        self.handle_row_key_for_seat(
+            tree,
+            window,
+            tree.seat_for_input(event, fret_core::InputDeviceId::DEFAULT),
+            event,
+        )
     }
 
     /// Routes a keyboard event for a caller-assigned seat. Navigation events carry their own seat.
@@ -1158,7 +1163,7 @@ impl MountedTable {
         ) {
             seat
         } else {
-            event.seat()
+            tree.seat_for_input(event, fret_core::InputDeviceId::DEFAULT)
         };
         self.validate_focus_requests(tree);
         if tree

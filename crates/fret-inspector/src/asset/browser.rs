@@ -267,10 +267,11 @@ impl Browser {
         {
             return false;
         }
-        let _ = tree.set_focus_for_seat(surface, event.seat(), self.root);
+        let seat = tree.seat_for_input(event, fret_core::InputDeviceId::DEFAULT);
+        let _ = tree.set_focus_for_seat(surface, seat, self.root);
         self.drag = Some(Marquee {
             pointer: id,
-            seat: event.seat(),
+            seat,
             start: point,
             start_scroll_y: tree.scroll_offset(self.viewport)[1],
             point,

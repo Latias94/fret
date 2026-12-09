@@ -1008,7 +1008,7 @@ impl Grid {
         if !self.typeahead.push_for(tree, owner, now, text) {
             return false;
         }
-        let seat = event.seat();
+        let seat = tree.seat_for_input(event, fret_core::InputDeviceId::DEFAULT);
         let items = self.items(Some(tree), seat);
         let key = self
             .typeahead
