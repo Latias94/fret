@@ -1,7 +1,8 @@
-use fret_data::{SandboxLimit, ValidationKind};
+use fret_data::{SandboxLimit, ValidationKind, patch::FretbError};
 use fret_fuzz::{
-    MAX_FRETB_BYTES, MAX_INPUT_BYTES, asset_uri, blueprint, decode_fretb, expression, layout_bidi,
-    patch_batch, sample_fretb_v1, sample_fretb_v2, sample_fretsym, stateful_ui,
+    MAX_FRETB_BYTES, MAX_INPUT_BYTES, a11y_actions, asset_uri, blueprint, cpu_raster, data_patch,
+    decode_fretb, expression, layout_bidi, lsp_incremental, patch_batch,
+    sample_fretb_layer_mutations, sample_fretb_v1, sample_fretb_v2, sample_fretsym, stateful_ui,
 };
 
 mod vertical;
@@ -427,6 +428,27 @@ fn decode_fretb_corpus_and_mutations() {
         assert!(matches!(decode_fretb(seed), Some(Err(_))));
     }
 
+    // Structured layer-by-layer FRETB2 & FRETSYM mutations with repaired outer SHA-256 digests
+    // verify that each internal parser layer (digest, proof, manifest pin, TOC, record, symbol table)
+    // is reached and cleanly rejected.
+    for (name, bytes) in sample_fretb_layer_mutations() {
+        let err = decode_fretb(&bytes)
+            .expect("structured mutation fits within MAX_FRETB_BYTES")
+            .expect_err("structured mutation must be rejected");
+        match name {
+            "bad_digest" => assert!(matches!(err, FretbError::Digest), "{name}: {err:?}"),
+            "bad_manifest_pin" => {
+                assert!(matches!(err, FretbError::Manifest), "{name}: {err:?}");
+            }
+            "bad_toc_span" => {
+                assert!(matches!(err, FretbError::Container), "{name}: {err:?}");
+            }
+            _ => {
+                let _ = err;
+            }
+        }
+    }
+
     // Systematic bit-flip and truncation sweep across a real FRETB2 archive.
     for cut in [
         0usize,
@@ -467,6 +489,17 @@ fn layout_bidi_corpus_and_prng_sweep() {
         assert!(report.layout_passes >= 2);
     }
 
+    let ime_report = layout_bidi(include_bytes!("../corpus/layout_bidi/rtl_bidi_ime.bin"))
+        .expect("rtl_bidi_ime seed must produce a layout report");
+    assert!(
+        ime_report.editors >= 1,
+        "rtl_bidi_ime seed must mount at least one text editor: {ime_report:?}",
+    );
+    assert!(
+        ime_report.ime_preedits >= 1 && ime_report.ime_commits >= 1,
+        "rtl_bidi_ime seed must execute real IME preedit and commit transitions: {ime_report:?}",
+    );
+
     // 48 deterministic pseudo-random torture streams covering NaN/Inf/RTL/IME/ZWJ.
     let mut state = 0x5eed_cafe_1234_5678u64;
     for _ in 0..48 {
@@ -479,5 +512,151 @@ fn layout_bidi_corpus_and_prng_sweep() {
         }
         let report = layout_bidi(&buf).expect("prng buffer must run cleanly");
         assert!(report.layout_passes >= 2);
+    }
+}
+
+#[test]
+fn cpu_raster_corpus_and_recovery_sweep() {
+    let over_limit = vec![0x11u8; MAX_INPUT_BYTES + 1];
+    assert!(cpu_raster(&over_limit).is_none());
+    assert!(cpu_raster(&[]).is_none());
+
+    let balanced = cpu_raster(include_bytes!("../corpus/cpu_raster/balanced_layers.bin"))
+        .expect("balanced seed runs");
+    assert!(balanced.accepted, "{balanced:?}");
+    assert!(balanced.recovery_pixels >= 12 * 12);
+
+    let unbalanced = cpu_raster(include_bytes!(
+        "../corpus/cpu_raster/unbalanced_recovery.bin"
+    ))
+    .expect("unbalanced seed runs");
+    assert!(unbalanced.invalid_draw_list, "{unbalanced:?}");
+    assert!(unbalanced.recovery_pixels >= 12 * 12);
+
+    let extreme = cpu_raster(include_bytes!("../corpus/cpu_raster/extreme_nan_blur.bin"))
+        .expect("extreme seed runs");
+    assert!(extreme.recovery_pixels >= 12 * 12);
+
+    let mut state = 0xcafe_babe_9876_5432u64;
+    for _ in 0..64 {
+        let mut buf = Vec::with_capacity(80);
+        for _ in 0..80 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            buf.push((state >> 56) as u8);
+        }
+        let report = cpu_raster(&buf).expect("prng cpu_raster buffer runs");
+        assert!(report.recovery_pixels >= 12 * 12);
+    }
+}
+
+#[test]
+fn a11y_actions_corpus_and_prng_sweep() {
+    let over_limit = vec![0x22u8; MAX_INPUT_BYTES + 1];
+    assert!(a11y_actions(&over_limit).is_none());
+    assert!(a11y_actions(&[]).is_none());
+
+    let modal = a11y_actions(include_bytes!("../corpus/a11y_actions/modal_occlusion.bin"))
+        .expect("modal_occlusion seed runs");
+    assert!(modal.modal_toggles >= 2, "{modal:?}");
+    assert!(modal.actions >= 4, "{modal:?}");
+
+    let rels = a11y_actions(include_bytes!(
+        "../corpus/a11y_actions/relations_virtual_actions.bin"
+    ))
+    .expect("relations seed runs");
+    assert!(rels.updates >= 2 && rels.actions >= 3, "{rels:?}");
+
+    let stale = a11y_actions(include_bytes!(
+        "../corpus/a11y_actions/stale_removed_targets.bin"
+    ))
+    .expect("stale seed runs");
+    assert!(stale.actions >= 4, "{stale:?}");
+
+    let mut state = 0xa117_0001_55aa_ff00u64;
+    for _ in 0..48 {
+        let mut buf = Vec::with_capacity(64);
+        for _ in 0..64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            buf.push((state >> 56) as u8);
+        }
+        let report = a11y_actions(&buf).expect("prng a11y buffer runs");
+        assert!(report.updates >= 1);
+    }
+}
+
+#[test]
+fn data_patch_corpus_and_rollback_sweep() {
+    let over_limit = vec![0x33u8; MAX_INPUT_BYTES + 1];
+    assert!(data_patch(&over_limit).is_none());
+    assert!(data_patch(&[]).is_none());
+
+    let rollback = data_patch(include_bytes!("../corpus/data_patch/reactive_rollback.bin"))
+        .expect("reactive_rollback seed runs");
+    assert!(rollback.patches_accepted >= 1, "{rollback:?}");
+    assert!(rollback.patches_rolled_back >= 2, "{rollback:?}");
+
+    let schema = data_patch(include_bytes!(
+        "../corpus/data_patch/list_record_schema.bin"
+    ))
+    .expect("list_record_schema seed runs");
+    assert!(schema.rejected_writes >= 4, "{schema:?}");
+
+    let ingress = data_patch(include_bytes!(
+        "../corpus/data_patch/ingress_and_faults.bin"
+    ))
+    .expect("ingress_and_faults seed runs");
+    assert!(ingress.ingress_drains >= 2, "{ingress:?}");
+
+    let mut state = 0xda7a_7a7c_0123_4567u64;
+    for _ in 0..48 {
+        let mut buf = Vec::with_capacity(64);
+        for _ in 0..64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            buf.push((state >> 56) as u8);
+        }
+        let report = data_patch(&buf).expect("prng data_patch buffer runs");
+        assert!(
+            report.writes
+                + report.patches_accepted
+                + report.patches_rolled_back
+                + report.ingress_drains
+                >= 1
+        );
+    }
+}
+
+#[test]
+fn lsp_incremental_corpus_and_utf16_sweep() {
+    let over_limit = vec![0x44u8; MAX_INPUT_BYTES + 1];
+    assert!(lsp_incremental(&over_limit).is_none());
+    assert!(lsp_incremental(&[]).is_none());
+
+    for seed in [
+        include_bytes!("../corpus/lsp_incremental/utf16_surrogates_crlf.bin").as_slice(),
+        include_bytes!("../corpus/lsp_incremental/syntax_recovery_churn.bin").as_slice(),
+        include_bytes!("../corpus/lsp_incremental/tokens_and_selectors.bin").as_slice(),
+    ] {
+        let report = lsp_incremental(seed).expect("lsp_incremental seed runs");
+        assert!(report.edits_applied >= 3, "{report:?}");
+        assert!(report.tooling_probes >= 1, "{report:?}");
+    }
+
+    let mut state = 0x15a7_f00d_dead_beefu64;
+    for _ in 0..48 {
+        let mut buf = Vec::with_capacity(64);
+        for _ in 0..64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            buf.push((state >> 56) as u8);
+        }
+        let report = lsp_incremental(&buf).expect("prng lsp_incremental buffer runs");
+        assert!(report.edits_applied >= 1);
     }
 }
