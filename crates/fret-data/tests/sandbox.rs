@@ -2511,3 +2511,156 @@ fn metadata_declarations_enforce_upper_bound_against_token_flood() {
         .unwrap_err();
     assert_eq!(err[0].kind, ValidationKind::Limit(SandboxLimit::Nodes));
 }
+
+#[test]
+fn mount_profile_tightened_is_monotonic_and_never_weakens_sandbox_to_trusted() {
+    use fret_data::{GpuSurfaceBounds, MountProfile};
+    use std::num::NonZeroU32;
+
+    let trusted = MountProfile::trusted();
+    assert!(trusted.is_trusted());
+    assert!(trusted.sandbox_policy().is_none());
+    assert!(trusted.tightened(&MountProfile::Trusted).is_trusted());
+
+    // Passing SandboxPolicy::trusted() into MountProfile::sandboxed must STILL force sandboxed mode.
+    let forced = MountProfile::sandboxed(SandboxPolicy::trusted());
+    assert!(!forced.is_trusted());
+    assert!(forced.sandbox_policy().is_some());
+
+    let mut p1 = policy();
+    p1.limits.max_nodes = 100;
+    p1.limits.max_attribute_owners = 16;
+    p1.gpu_surface = Some(GpuSurfaceBounds {
+        attachment_extent: [1280, 720],
+        max_scale: 1.5,
+        max_samples_per_pixel: NonZeroU32::new(2).unwrap(),
+    });
+    let s1 = MountProfile::sandboxed(p1.clone());
+
+    // Trusted -> Sandboxed tightens; Sandboxed -> Trusted NEVER weakens.
+    assert!(!trusted.tightened(&s1).is_trusted());
+    let still_sandboxed = s1.tightened(&trusted);
+    assert!(!still_sandboxed.is_trusted());
+    assert_eq!(
+        still_sandboxed.sandbox_policy().unwrap().limits.max_nodes,
+        100
+    );
+
+    // Sandboxed intersect Sandboxed narrows limits and widens worst-case gpu_surface envelope.
+    let mut p2 = policy();
+    p2.limits.max_nodes = 250;
+    p2.limits.max_attribute_owners = 8;
+    p2.gpu_surface = Some(GpuSurfaceBounds {
+        attachment_extent: [1920, 600],
+        max_scale: 2.0,
+        max_samples_per_pixel: NonZeroU32::new(4).unwrap(),
+    });
+    let s2 = MountProfile::sandboxed(p2);
+    let combined = s1.tightened(&s2);
+    let combined_policy = combined.sandbox_policy().unwrap();
+    assert_eq!(combined_policy.limits.max_nodes, 100);
+    assert_eq!(combined_policy.limits.max_attribute_owners, 8);
+    let bounds = combined_policy.gpu_surface.unwrap();
+    assert_eq!(bounds.attachment_extent, [1920, 720]);
+    assert_eq!(bounds.max_scale, 2.0);
+    assert_eq!(bounds.max_samples_per_pixel, NonZeroU32::new(4).unwrap());
+
+    // Unproved gpu_surface (None) stays None even when combined with Some(_).
+    let mut unproved = policy();
+    unproved.gpu_surface = None;
+    let s_unproved = MountProfile::sandboxed(unproved);
+    assert!(
+        s_unproved
+            .tightened(&s1)
+            .sandbox_policy()
+            .unwrap()
+            .gpu_surface
+            .is_none()
+    );
+}
+
+#[test]
+fn same_ui_tree_mounts_trusted_first_party_and_sandboxed_mod_side_by_side() {
+    use fret_data::MountProfile;
+    use std::sync::Arc;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let first_party_src = r#"
+        @fret(1)
+        template FirstParty {
+            box {
+                host_slot { key: "mod_host" }
+                text("Trusted HUD")
+            }
+        }
+    "#;
+    let mod_src = r#"
+        @fret(1)
+        template ModPanel {
+            box {
+                key: "panel"
+                text("Community Mod")
+            }
+        }
+    "#;
+
+    let first_party_draft = BlueprintDraft::new(parse_blueprint(first_party_src).unwrap());
+    let first_party = first_party_draft
+        .mount_with_profile(
+            &mut tree,
+            &mut store,
+            "FirstParty",
+            MountOptions::default(),
+            &MountProfile::Trusted,
+            &[],
+        )
+        .unwrap();
+    assert!(first_party.mount_profile().is_trusted());
+    assert!(first_party.sandbox_policy().is_none());
+
+    let mod_policy = policy();
+    let mut mod_draft = BlueprintDraft::new(parse_blueprint(mod_src).unwrap());
+    let mut mod_mount = mod_draft
+        .mount_with_profile(
+            &mut tree,
+            &mut store,
+            "ModPanel",
+            MountOptions {
+                namespace: Some(namespace()),
+                ..MountOptions::default()
+            },
+            &MountProfile::sandboxed(mod_policy),
+            &[],
+        )
+        .unwrap();
+    assert!(!mod_mount.mount_profile().is_trusted());
+    assert!(mod_mount.sandbox_policy().is_some());
+
+    // Applying with MountProfile::Trusted on a sandboxed mod MUST NOT disable sandbox tag checks.
+    let err = mod_draft
+        .apply_with_profile(
+            &mut tree,
+            &mut store,
+            &mut mod_mount,
+            &MountProfile::Trusted,
+            [PatchOp::UpsertNode {
+                parent: NodeAddress::Key("panel".into()),
+                node: BlueprintNode {
+                    tag: "host_slot".into(),
+                    entries: Arc::from([BlueprintEntry {
+                        name: Some("key".into()),
+                        value: PropExpr::Literal(UiValue::Str("escape".into())),
+                        annotation: None,
+                        span: SourceSpan::default(),
+                    }]),
+                    children: Vec::new(),
+                    span: SourceSpan::default(),
+                    exported: false,
+                    has_block: false,
+                },
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(err[0].kind, ValidationKind::Tag);
+}
