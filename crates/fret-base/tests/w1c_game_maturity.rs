@@ -1137,6 +1137,132 @@ fn carousel_hiding_secondary_seat_slide_restores_only_that_seat_and_preserves_pr
 }
 
 #[test]
+fn carousel_rescues_focus_when_nav_button_disables_at_boundary_and_ignores_disabled_arrows() {
+    let source = r#"@fret(1)
+    extern ro_page: Int = "ro.page"
+    template Main {
+        col {
+            carousel {
+                key: "car_with_dots"
+                box @part(slide) { key: "a1"; width: 100px; height: 40px }
+                box @part(slide) { key: "a2"; width: 100px; height: 40px }
+                button @part(previous) { key: "prev_a"; width: 40px; height: 24px }
+                button @part(next) { key: "next_a"; width: 40px; height: 24px }
+                button @part(dot) { key: "dot_a1"; width: 16px; height: 16px }
+                button @part(dot) { key: "dot_a2"; width: 16px; height: 16px }
+            }
+            carousel {
+                key: "car_dotless"
+                box @part(slide) { key: "b1"; width: 100px; height: 40px }
+                box @part(slide) { key: "b2"; width: 100px; height: 40px }
+                button @part(previous) { key: "prev_b"; width: 40px; height: 24px }
+                button @part(next) { key: "next_b"; width: 40px; height: 24px }
+            }
+            carousel {
+                key: "car_readonly"
+                page: ro_page
+                box @part(slide) { key: "c1"; width: 100px; height: 40px }
+                box @part(slide) { key: "c2"; width: 100px; height: 40px }
+                button @part(dot) { key: "dot_c1"; width: 16px; height: 16px }
+                button @part(dot) { key: "dot_c2"; width: 16px; height: 16px }
+            }
+        }
+    }
+    "#;
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let root = mounted.root();
+    let prev_a = tree.find_by_key(root, "prev_a").unwrap();
+    let next_a = tree.find_by_key(root, "next_a").unwrap();
+    let next_b = tree.find_by_key(root, "next_b").unwrap();
+    let prev_b = tree.find_by_key(root, "prev_b").unwrap();
+    let car_readonly = tree.find_by_key(root, "car_readonly").unwrap();
+    let _ = tree.node_mut(car_readonly).unwrap().edit_style(|s| {
+        s.focus_mode = fret_core::FocusMode::All;
+    });
+
+    // 1. Activating Next on page 1/2 disables Next; focus must rescue to the opposite enabled nav button (Previous).
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, next_a));
+    let enter = KeyStroke::logical(KeyCode::Enter, Modifiers::default());
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::KeyDown {
+            stroke: enter.clone(),
+            repeat: false,
+        },
+    );
+    let _ = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    runtime.flush(&mut tree, &mut store, &mut mounted).unwrap();
+    assert_eq!(
+        tree.focused_for_seat(SeatId::PRIMARY),
+        Some(prev_a),
+        "activating Next into the final slide must rescue focus to the opposite enabled Previous button"
+    );
+
+    // 2. Dotless carousel: activating Next into the final slide rescues focus to enabled Previous.
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, next_b));
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::KeyDown {
+            stroke: enter,
+            repeat: false,
+        },
+    );
+    let _ = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    runtime.flush(&mut tree, &mut store, &mut mounted).unwrap();
+    assert_eq!(
+        tree.focused_for_seat(SeatId::PRIMARY),
+        Some(prev_b),
+        "dotless carousel must rescue focus from disabled Next to enabled Previous"
+    );
+
+    // 3. Read-only (one-way `page: ro_page`) carousel must not advertise roving keys or trap arrows.
+    let ro_path = store.path("ro.page");
+    assert!(store.set(ro_path, 1i64.into()));
+    runtime.flush(&mut tree, &mut store, &mut mounted).unwrap();
+    let ro_id = control_id(&tree, &runtime, root, "car_readonly");
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, car_readonly));
+    let left_resp = send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Left), Modifiers::default()),
+            repeat: false,
+        },
+    );
+    assert!(
+        tree.input_control_key().is_none(),
+        "read-only carousel must not claim control keys"
+    );
+    assert!(
+        !left_resp.consumed,
+        "read-only carousel must not consume ArrowLeft when no spatial neighbor exists: {left_resp:?}"
+    );
+    let _ = send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Right), Modifiers::default()),
+            repeat: false,
+        },
+    );
+    assert!(
+        tree.input_control_key().is_none(),
+        "read-only carousel must not claim ArrowRight"
+    );
+    assert_eq!(runtime.state(ro_id).unwrap().accepted_value(), &1i64.into());
+}
+
+#[test]
 fn slot_transfer_skips_disabled_slots_honors_rtl_isolates_seats_and_cancels_prior_pick() {
     let source = r#"@fret(1)
     action moved(Object)

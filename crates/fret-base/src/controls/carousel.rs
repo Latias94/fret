@@ -204,12 +204,19 @@ impl Carousel {
         root.attr("data-autoplay", if rotating { "running" } else { "paused" });
         root.semantics.orientation = Some(self.orientation);
         projector.project(tree, &SPEC, control.root, None, root);
-        let keys = roving_keys(self.orientation);
+        let keys = if control.writable() {
+            roving_keys(self.orientation)
+        } else {
+            fret_core::input::ControlKeys::empty()
+        };
         tree.set_control_keys(control.root, keys);
         let mut slide = 0;
         let mut dot = 0;
-        let mut fallback = None;
+        let mut dot_fallback = None;
+        let mut nav_fallback = None;
         let mut hidden_focus_seats: smallvec::SmallVec<[fret_core::SeatId; 2]> =
+            smallvec::SmallVec::new();
+        let mut disabled_nav_seats: smallvec::SmallVec<[fret_core::SeatId; 2]> =
             smallvec::SmallVec::new();
         for part in &control.parts {
             let node = part.node;
@@ -261,6 +268,14 @@ impl Carousel {
                                 hidden_focus_seats.push(seat);
                             }
                         }
+                    } else if !enabled && matches!(part, PREVIOUS | NEXT) {
+                        for (seat, focused) in tree.focused_seats() {
+                            if crate::runtime::within(tree, focused, node)
+                                && !disabled_nav_seats.contains(&seat)
+                            {
+                                disabled_nav_seats.push(seat);
+                            }
+                        }
                     }
                     tree.set_control_hidden(node, hidden);
                     activation(tree, node, FocusMode::All, keys);
@@ -269,7 +284,9 @@ impl Carousel {
                         let mut properties = fret_core::semantics::SemanticsProperties::default();
                         properties.current = Some(AriaCurrent::Page);
                         projection.semantics.properties = Some(std::sync::Arc::new(properties));
-                        fallback = Some(node);
+                        dot_fallback = Some(node);
+                    } else if enabled && !hidden && matches!(part, PREVIOUS | NEXT) {
+                        nav_fallback = Some(node);
                     }
                     projection.active = current;
                     projection.semantics.actions = activatable(enabled && !current);
@@ -279,10 +296,18 @@ impl Carousel {
             projector.project(tree, &SPEC, node, Some(part), projection);
         }
         if !hidden_focus_seats.is_empty()
-            && let Some(target) = fallback
+            && let Some(target) = dot_fallback.or(nav_fallback).or(Some(control.root))
         {
             let surface = tree.interaction_root(control.root);
             for seat in hidden_focus_seats {
+                let _ = tree.set_focus_for_seat(surface, seat, target);
+            }
+        }
+        if !disabled_nav_seats.is_empty()
+            && let Some(target) = nav_fallback.or(dot_fallback)
+        {
+            let surface = tree.interaction_root(control.root);
+            for seat in disabled_nav_seats {
                 let _ = tree.set_focus_for_seat(surface, seat, target);
             }
         }
@@ -396,6 +421,13 @@ impl Carousel {
         let horizontal = carousel.orientation == Orientation::Horizontal;
         let mut consumed = false;
         let movement = if let Some(key) = input.key()
+            && writable
+            && input.tree.can_interact_for_seat(
+                input.surface,
+                input.event.seat(),
+                root,
+                Interaction::Edit,
+            )
             && input.tree.input_control_key().is_some()
             && !input.composing
             && !input.cleanup_only
