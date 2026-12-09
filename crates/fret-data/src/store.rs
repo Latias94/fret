@@ -1866,6 +1866,22 @@ impl DataStore {
             .map_or(SeatId::PRIMARY, |input| input.seat)
     }
 
+    pub(crate) fn live_mount_presentation_seat(
+        &self,
+        tree: &UiTree,
+        token: MountToken,
+    ) -> Option<SeatId> {
+        match self
+            .mounts
+            .get(&token)
+            .and_then(|mount| mount.input.as_ref())
+        {
+            Some(input) => (tree.input_seat_generation(input.seat) == input.seat_generation)
+                .then_some(input.seat),
+            None => Some(SeatId::PRIMARY),
+        }
+    }
+
     pub(crate) fn effect_seat(
         &self,
         tree: &UiTree,

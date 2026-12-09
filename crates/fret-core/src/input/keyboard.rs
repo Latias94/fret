@@ -323,6 +323,25 @@ impl UiTree {
         use RoutingVerdict::*;
         let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
         let primary = seat == SeatId::PRIMARY;
+        let event = match event {
+            GamepadButton {
+                button,
+                pressed,
+                repeat,
+                ..
+            } => {
+                if !button.is_gamepad() {
+                    return (CleanupOnly, InputResponse::default());
+                }
+                let stroke = KeyStroke::logical(button, crate::Modifiers::default());
+                if pressed {
+                    KeyDown { stroke, repeat }
+                } else {
+                    KeyUp { stroke }
+                }
+            }
+            other => other,
+        };
         match &event {
             Navigate { direction, .. } => self.note_nav_direction(root, seat, *direction),
             KeyDown { stroke, .. } => match stroke.key {
@@ -395,7 +414,9 @@ impl UiTree {
             self.cancel_key_chord_for_mount(root, seat, None);
             return (CleanupOnly, InputResponse::routed(None, released));
         }
-        if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
+        if let KeyDown { stroke, .. } | KeyUp { stroke } = &event
+            && !stroke.key.is_gamepad()
+        {
             self.set_input_modifiers(stroke.modifiers);
         }
         let released_space = match &event {

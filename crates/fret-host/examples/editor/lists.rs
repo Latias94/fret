@@ -56,6 +56,7 @@ pub(super) struct Hierarchy {
     layers: HashMap<RowKey, u8>,
     locks: HashSet<RowKey>,
     input: Option<ControlInputSnapshot>,
+    pending_keyboard_follow: Option<(Option<RowKey>, SeatId)>,
     tick: u64,
     view_geometry: Option<(Option<Rect>, [f32; 2])>,
     pub paint: GuidePaint,
@@ -120,6 +121,7 @@ impl Hierarchy {
             layers: HashMap::new(),
             locks: Default::default(),
             input: None,
+            pending_keyboard_follow: None,
             tick: 0,
             view_geometry: None,
             paint: GuidePaint::default(),
@@ -270,10 +272,52 @@ impl Hierarchy {
                 .base
                 .state(self.control)
                 .is_some_and(|state| state.edit_key().is_none())
-            && let Some(current) = self.active_key(&ui.tree)
+        {
+            let seat = event.explicit_seat().unwrap_or(fret_core::SeatId::PRIMARY);
+            if let Some(current) = self.active_key(&ui.tree)
+                && Some(current) != previous.as_ref()
+                && let Some(target) = self.view().row_node(current)
+            {
+                self.pending_keyboard_follow = None;
+                self.base.handle(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    ui.root,
+                    ControlInput {
+                        target,
+                        source: ChangeSource::Keyboard,
+                        seat,
+                        event: ControlEvent::Activate,
+                    },
+                );
+            } else {
+                // Async offscreen reveals (such as Left jumping to a scrolled-out parent)
+                // settle after layout/scroll; commit selection once the target row mounts.
+                self.pending_keyboard_follow = Some((previous, seat));
+            }
+        } else {
+            self.pending_keyboard_follow = None;
+        }
+    }
+
+    pub fn sync_settled_navigation(&mut self, ui: &mut HostedSurface) {
+        let Some((previous, seat)) = self.pending_keyboard_follow.clone() else {
+            return;
+        };
+        if ui.tree.focused_for_seat(seat) != Some(self.outline)
+            || !self
+                .base
+                .state(self.control)
+                .is_some_and(|state| state.edit_key().is_none())
+        {
+            self.pending_keyboard_follow = None;
+            return;
+        }
+        if let Some(current) = self.active_key(&ui.tree)
             && Some(current) != previous.as_ref()
             && let Some(target) = self.view().row_node(current)
         {
+            self.pending_keyboard_follow = None;
             self.base.handle(
                 &mut ui.tree,
                 &mut ui.store,
@@ -281,7 +325,7 @@ impl Hierarchy {
                 ControlInput {
                     target,
                     source: ChangeSource::Keyboard,
-                    seat: event.explicit_seat().unwrap_or(fret_core::SeatId::PRIMARY),
+                    seat,
                     event: ControlEvent::Activate,
                 },
             );

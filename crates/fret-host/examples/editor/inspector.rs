@@ -694,7 +694,17 @@ impl WorkbenchInspector {
             match result {
                 Ok(Some(receipt)) => {
                     changed |= !receipt.applied.changes.is_empty();
-                    color.committed = edit.after;
+                    let canonical = selected_color(&self.controller, color.target.path(), document)
+                        .unwrap_or(edit.after);
+                    color.committed = canonical;
+                    if edit.phase == EditPhase::Commit {
+                        let _ = color.controller.accept_edit(
+                            &mut ui.tree,
+                            &mut ui.store,
+                            edit.tx,
+                            canonical,
+                        );
+                    }
                     let _ = self.mount.set_local(
                         &mut ui.store,
                         self.mount.root_instance(),

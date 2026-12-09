@@ -300,3 +300,88 @@ template Main {
         assert_eq!(tree.layer_surface(overlay), surface);
     }
 }
+
+#[test]
+fn dual_seat_local_modal_portal_isolates_and_blocks_stale_reopen_after_retirement() {
+    let source = r#"@fret(1)
+template Main {
+    state open_p1: Bool = true
+    state open_p2: Bool = true
+    row {
+        width: 400px
+        height: 200px
+        box &pane1 @portal-host(space: local, clip: panel, modal: local) {
+            key: "pane1"
+            width: 200px
+            height: 200px
+            box &modal1 @portal(to: &pane1) {
+                key: "modal1"
+                width: 200px
+                height: 200px
+                layer: "modal"
+                open: open_p1
+            }
+        }
+        box &pane2 @input-seat(p2) @portal-host(space: local, clip: panel, modal: local) {
+            key: "pane2"
+            width: 200px
+            height: 200px
+            box &modal2 @portal(to: &pane2) {
+                key: "modal2"
+                width: 200px
+                height: 200px
+                layer: "modal"
+                open: open_p2
+            }
+        }
+    }
+}
+"#;
+    let p1 = SeatId::PRIMARY;
+    let p2 = SeatId(2);
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let options = MountOptions {
+        presentation_seat: p1,
+        input_roles: vec![("p2".into(), p2)],
+        ..MountOptions::default()
+    };
+    let mut mount = parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", options)
+        .unwrap();
+    let root = mount.root();
+    let modal1 = tree.find_by_key(root, "modal1").unwrap();
+    let modal2 = tree.find_by_key(root, "modal2").unwrap();
+    assert_eq!(mount.input_seat(&tree, &store, modal1), Some(p1));
+    assert_eq!(mount.input_seat(&tree, &store, modal2), Some(p2));
+    assert_eq!(tree.layer_surface(modal1), Some(root));
+    assert_eq!(tree.layer_surface(modal2), Some(root));
+
+    // Retiring P2 must immediately close P2's local modal while keeping P1's modal open.
+    tree.retire_input_seat(p2);
+    assert_eq!(tree.layer_surface(modal1), Some(root));
+    assert_eq!(tree.layer_surface(modal2), None);
+
+    // Syncing while open_p2 stays true must NOT reopen the retired P2 modal.
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.layer_surface(modal1), Some(root));
+    assert_eq!(tree.layer_surface(modal2), None);
+
+    // Reusing P2's SeatId via set_input_role while stale open_p2 stays true must still NOT reopen.
+    mount.set_input_role(&tree, &mut store, "p2", p2).unwrap();
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.layer_surface(modal1), Some(root));
+    assert_eq!(tree.layer_surface(modal2), None);
+
+    // Clearing open_p2 to false and opening again starts a fresh session for the new P2 generation.
+    assert!(mount.set_local(&mut store, mount.root_instance(), "open_p2", false.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.layer_surface(modal2), None);
+    assert!(mount.set_local(&mut store, mount.root_instance(), "open_p2", true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.layer_surface(modal1), Some(root));
+    assert_eq!(tree.layer_surface(modal2), Some(root));
+}

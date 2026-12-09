@@ -146,10 +146,21 @@ HARNESS_HTML = r"""<!doctype html>
       return device;
     }
 
-    async function readGpuCornersDirect(canvas) {
+    function describeGpuSurface(canvas) {
+      const context = canvas.getContext('webgpu');
+      const config = context?.getConfiguration?.();
+      return {
+        format: config?.format ?? null,
+        alphaMode: config?.alphaMode ?? null,
+        usage: config?.usage ?? null,
+      };
+    }
+
+    function startGpuCornersDirectCopy(canvas) {
       const context = canvas.getContext('webgpu');
       const config = context?.getConfiguration?.();
       const device = config?.device;
+      const debug = describeGpuSurface(canvas);
       const canCopy = typeof GPUTextureUsage !== 'undefined'
         && ((config?.usage ?? 0) & GPUTextureUsage.COPY_SRC) !== 0;
       if (!device || !canCopy) return null;
@@ -172,17 +183,24 @@ HARNESS_HTML = r"""<!doctype html>
           { width: 1, height: 1, depthOrArrayLayers: 1 },
         );
         device.queue.submit([encoder.finish()]);
-        await staging.mapAsync(GPUMapMode.READ);
-        const mapped = new Uint8Array(staging.getMappedRange());
-        const isBgra = typeof config.format === 'string' && config.format.startsWith('bgra');
-        const readPx = (offset) => (isBgra
-          ? [mapped[offset + 2], mapped[offset + 1], mapped[offset], mapped[offset + 3]]
-          : [mapped[offset], mapped[offset + 1], mapped[offset + 2], mapped[offset + 3]]);
-        return [...readPx(0), ...readPx(rowStride)];
-      } finally {
-        try { staging.unmap(); } catch {}
+      } catch (err) {
         staging.destroy();
+        throw err;
       }
+      const isBgra = typeof config.format === 'string' && config.format.startsWith('bgra');
+      return (async () => {
+        try {
+          await staging.mapAsync(GPUMapMode.READ);
+          const mapped = new Uint8Array(staging.getMappedRange());
+          const readPx = (offset) => (isBgra
+            ? [mapped[offset + 2], mapped[offset + 1], mapped[offset], mapped[offset + 3]]
+            : [mapped[offset], mapped[offset + 1], mapped[offset + 2], mapped[offset + 3]]);
+          return { pixels: [...readPx(0), ...readPx(rowStride)], debug };
+        } finally {
+          try { staging.unmap(); } catch {}
+          staging.destroy();
+        }
+      })();
     }
 
     async function presentGpuFrame(presenter, player, canvas) {
@@ -195,24 +213,34 @@ HARNESS_HTML = r"""<!doctype html>
       try {
         const draw = presenter.present(player);
         assert(draw && draw.draw_calls > 0, 'GpuPresenter submitted no draw calls');
-        // The current WebGPU canvas texture expires at the next rendering opportunity.
-        // Copy it synchronously before awaiting validation or queue completion.
+        // Record the direct WebGPU texture-to-buffer copy synchronously BEFORE 2D drawImage:
+        // on headless Linux Chromium SwiftShader, drawImage() can finalize the canvas texture
+        // and leave a later getCurrentTexture() blank, and software 2D canvases may not sample
+        // Dawn SwiftShader mailboxes at all.
+        const directCopy = startGpuCornersDirectCopy(canvas);
+        // Also sample the Canvas2D drawImage path synchronously before awaiting queue completion.
         const copy = document.createElement('canvas');
         copy.width = 2;
         copy.height = 1;
         const ctx = copy.getContext('2d');
         ctx.drawImage(canvas, 8, 8, 1, 1, 0, 0, 1, 1);
         ctx.drawImage(canvas, canvas.width - 8, canvas.height - 8, 1, 1, 1, 0, 1, 1);
-        let pixels = Array.from(ctx.getImageData(0, 0, 2, 1).data);
-        // Headless Linux Chromium software 2D canvases cannot always sample Dawn SwiftShader
-        // mailboxes via drawImage(); fall back to a synchronous WebGPU texture-to-buffer copy.
-        if (pixels.every((byte) => byte === 0)) {
-          const direct = await readGpuCornersDirect(canvas);
-          if (direct) pixels = direct;
-        }
+        const drawImagePixels = Array.from(ctx.getImageData(0, 0, 2, 1).data);
+        const directResult = directCopy ? await directCopy : null;
+        const directPixels = directResult?.pixels ?? null;
+        const pixels = drawImagePixels.some((byte) => byte !== 0)
+          ? drawImagePixels
+          : (directPixels ?? drawImagePixels);
         const drawCalls = draw.draw_calls;
         draw.free?.();
-        return { pixels, drawCalls, size: `${canvas.width}x${canvas.height}` };
+        return {
+          pixels,
+          drawImagePixels,
+          directPixels,
+          surfaceDebug: directResult?.debug ?? describeGpuSurface(canvas),
+          drawCalls,
+          size: `${canvas.width}x${canvas.height}`,
+        };
       } finally {
         observeGpuDevice(canvas);
         if (validationScope) {
@@ -478,7 +506,15 @@ template Demo {
                 `expected GPU surface ${expectedSize}, got ${evidence.size}`);
               const expected = [0x14, 0x18, 0x20, 255];
               assert(evidence.pixels.every((byte, index) => Math.abs(byte - expected[index % 4]) <= 1),
-                `expected opaque scene background at both GPU canvas corners, got ${evidence.pixels}`);
+                `expected opaque scene background at both GPU canvas corners, got ${evidence.pixels} `
+                + `(drawImage=${JSON.stringify(evidence.drawImagePixels)} `
+                + `direct=${JSON.stringify(evidence.directPixels)} `
+                + `surface=${JSON.stringify(evidence.surfaceDebug)} drawCalls=${evidence.drawCalls})`);
+              if (evidence.directPixels) {
+                assert(evidence.directPixels.every((byte, index) => Math.abs(byte - expected[index % 4]) <= 1),
+                  `direct WebGPU COPY_SRC readback mismatch: got ${evidence.directPixels} `
+                  + `(surface=${JSON.stringify(evidence.surfaceDebug)})`);
+              }
               return evidence;
             };
 
@@ -488,7 +524,7 @@ template Demo {
             const resized = await render(280, 180, 2.0);
             await settleGpuWork();
             assertNoNewErrors(browserErrorStart, gpuErrorStart);
-            return `first=${first.size}/${first.drawCalls} resized=${resized.size}/${resized.drawCalls} corners=rgba(${resized.pixels.slice(0, 4)})`;
+            return `first=${first.size}/${first.drawCalls} resized=${resized.size}/${resized.drawCalls} corners=rgba(${resized.pixels.slice(0, 4)}) direct=${resized.directPixels ? 'ok' : 'none'}`;
           } finally {
             gpuCanvas.remove();
           }
