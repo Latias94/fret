@@ -11,6 +11,8 @@
     export hud.scrim: Color = #000000E6
     export hud.outline: Color = #FFFFFF
     export hud.accent: Color = #FFFF90
+    export hud.focus-fill: Color = #FFFF9029
+    export hud.damage-ghost: Color = #FFB6A6
     export hud.halo: Color = #000000
     export hud.outline-width: Number = 2.0
     export hud.halo-blur: Number = 0.0
