@@ -1,7 +1,7 @@
 @fret(1)
 
 import "../tokens.fret"
-import { slot_activation } from "_slot_activation.fret"
+import { slot_activation } from "slot_activation.fret"
 
 @layer(components)
 

@@ -1,7 +1,7 @@
 @fret(1)
 
 import "@fret-ui/game/tokens.fret"
-import { slot_activation } from "@fret-ui/game/components/_slot_activation.fret"
+import { slot_activation } from "@fret-ui/game/components/slot_activation.fret"
 import "cue_profiles.fret"
 
 @layer(components)
