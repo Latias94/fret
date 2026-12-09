@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
+
 use fret_core::{
-    FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, SeatId, Transform2d,
-    UiTree, UiValue,
+    EditMode, FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PseudoState,
+    SeatId, Transform2d, UiTree, UiValue,
     behaviors::{Animation, AnimationIterations, Layer, LayerKind, PortalClip, PortalModal},
     diagnostics::WakeSourceKind,
     layout::{FlexDirection, LayoutPass, Length, Overflow, RootSizing, ViewportMetrics},
@@ -12,12 +14,121 @@ use fret_render::{
 };
 use fret_tooling::oracle::{
     CoverageLimit, FocusBaseline, LayoutInput, LayoutIssueKind, LayoutPolicy, Measurements,
-    ModalExitProbe, OracleFinding, OracleReport, OracleVerdict, TextScaleSample, ValidationCue,
-    ValidationFrame, WakeObservation, inspect_focus, inspect_idle, inspect_layout,
-    inspect_resting_border, inspect_stale_modal_backdrop, inspect_text_scale,
-    inspect_text_scale_glyph_coverage, inspect_text_scale_overlay_focus,
-    inspect_text_scale_overlay_tail_glyphs, inspect_validation_persistence, inspect_wake_pair,
+    MixedChannelScrubObservation, ModalExitProbe, OracleFinding, OracleReport, OracleStatus,
+    OracleVerdict, ProportionalLockObservation, TextScaleSample, ValidationCue, ValidationFrame,
+    WakeObservation, inspect_focus, inspect_high_contrast_disabled, inspect_idle, inspect_layout,
+    inspect_mixed_channel_step, inspect_proportional_lock, inspect_resting_border,
+    inspect_stale_modal_backdrop, inspect_text_scale, inspect_text_scale_glyph_coverage,
+    inspect_text_scale_overlay_focus, inspect_text_scale_overlay_tail_glyphs,
+    inspect_validation_persistence, inspect_wake_pair,
 };
+
+#[test]
+fn high_contrast_disabled_state_requires_a_visible_change() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, sized(80.0, 32.0));
+    tree.set_pseudo_state(node, PseudoState::DISABLED, true);
+    assert_eq!(tree.style(node).unwrap().opacity, 1.0);
+
+    // Samples from the border, fill, text and transparent margin, respectively.
+    let enabled = [[255; 4], [0, 0, 0, 255], [255; 4], [0; 4]];
+    let mut disabled = enabled;
+    disabled[3] = [255, 255, 255, 0];
+    let failed = inspect_high_contrast_disabled(&tree, node, &enabled, &disabled);
+    assert_eq!(failed.verdict, OracleVerdict::Fail);
+    assert_eq!(failed.status, OracleStatus::Enforced);
+    assert_eq!(failed.node_id, Some(node));
+
+    for (index, ink) in [[0, 0, 0, 255], [40, 40, 40, 255], [180, 180, 180, 255]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut disabled = enabled;
+        disabled[index] = ink;
+        let pass = inspect_high_contrast_disabled(&tree, node, &enabled, &disabled);
+        assert_eq!(pass.verdict, OracleVerdict::Pass, "{pass:?}");
+    }
+
+    tree.set_pseudo_state(node, PseudoState::DISABLED, false);
+    let failed = inspect_high_contrast_disabled(&tree, node, &enabled, &[[0; 4]; 4]);
+    assert_eq!(failed.verdict, OracleVerdict::Fail);
+}
+
+#[test]
+fn mixed_channel_step_checks_both_the_proposal_and_the_host_result() {
+    let mut observation = MixedChannelScrubObservation {
+        initial_values: vec![2.0, 5.0],
+        edited_values: vec![3.0, 6.0],
+        expected_delta: Some(1.0),
+        expected_scale: None,
+        tolerance: 0.0,
+    };
+    let delta = EditMode::RelativeDelta(1.0);
+    let pass = inspect_mixed_channel_step(&observation, &delta, None, None);
+    assert_eq!(pass.rule_id, "mixed-channel-scrub");
+    assert_eq!(pass.verdict, OracleVerdict::Pass);
+
+    for mode in [EditMode::Absolute(3.0.into()), EditMode::RelativeDelta(2.0)] {
+        let failed = inspect_mixed_channel_step(&observation, &mode, None, None);
+        assert_eq!(failed.verdict, OracleVerdict::Fail);
+        assert_eq!(failed.status, OracleStatus::Enforced);
+    }
+
+    observation.edited_values = vec![3.0, 3.0];
+    let failed = inspect_mixed_channel_step(&observation, &delta, None, None);
+    assert_eq!(failed.verdict, OracleVerdict::Fail);
+}
+
+#[test]
+fn proportional_lock_checks_pending_truth_and_rolls_back_every_axis_on_rejection() {
+    let initial = [2.0, 5.0, 0.0, -3.0];
+    let preview = [4.0, 10.0, 0.0, -6.0];
+    for axes in 2..=4 {
+        let initial = &initial[..axes];
+        let preview = &preview[..axes];
+        let observation = ProportionalLockObservation {
+            initial_values: initial,
+            preview_values: preview,
+            accepted_while_pending: initial,
+            displayed_after_rejection: initial,
+            accepted_after_rejection: initial,
+            expected_ratio: 2.0,
+            tolerance: 0.0,
+        };
+        let pass = inspect_proportional_lock(&observation, None, None);
+        assert_eq!(pass.rule_id, "mixed-channel-scrub");
+        assert_eq!(pass.verdict, OracleVerdict::Pass, "{axes} axes: {pass:?}");
+
+        let mut partial = initial.to_vec();
+        partial[0] = preview[0];
+        for broken in [
+            ProportionalLockObservation {
+                preview_values: &partial,
+                ..observation
+            },
+            ProportionalLockObservation {
+                accepted_while_pending: &partial,
+                ..observation
+            },
+            ProportionalLockObservation {
+                displayed_after_rejection: &partial,
+                ..observation
+            },
+            ProportionalLockObservation {
+                accepted_after_rejection: &partial,
+                ..observation
+            },
+        ] {
+            let failed = inspect_proportional_lock(&broken, None, None);
+            assert_eq!(
+                failed.verdict,
+                OracleVerdict::Fail,
+                "{axes} axes: {broken:?}"
+            );
+            assert_eq!(failed.status, OracleStatus::Enforced);
+        }
+    }
+}
 
 #[test]
 fn wake_inspection_is_read_only_and_attributes_active_animation() {
