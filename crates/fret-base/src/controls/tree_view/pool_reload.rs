@@ -6,7 +6,7 @@ use fret_data::{
     },
 };
 
-use super::*;
+use super::{row_pool::RowHost, *};
 
 fn pool_admission_error(error: VirtualRowPoolError) -> BlueprintError {
     match error {
@@ -137,9 +137,9 @@ impl BaseRuntime {
                 let axis = view
                     .axis_for_height(&view.model, row_height)
                     .map_err(tree_admission_error)?;
-                let (offset, extent, _) = rows.viewport(tree, row_height);
+                let viewport = rows.viewport(tree, row_height);
                 let pins = rows.pinned_indices(tree, &view.model, view.rename.as_ref());
-                let plan = plan_tree_window(&axis, offset, extent, &skin, &pins)
+                let plan = plan_tree_window(&axis, viewport.offset, viewport.extent, &skin, &pins)
                     .map_err(pool_admission_error)?;
                 let mut indices: Vec<_> = plan.indices().collect();
                 indices.sort_unstable();
@@ -292,9 +292,16 @@ impl BaseRuntime {
                 let (offset, measured) = viewport.map_or((0.0, None), |viewport| {
                     let offset = old_rows
                         .filter(|rows| rows.host.viewport == viewport)
-                        .map_or(f64::from(tree.scroll_offset(viewport)[1]), |rows| {
-                            rows.viewport(tree, row_height).0
-                        });
+                        .map(|rows| rows.viewport(tree, row_height).offset)
+                        .or_else(|| {
+                            let host = RowHost {
+                                content: content.previous()?,
+                                viewport,
+                                surface: mount.presenting_surface(),
+                            };
+                            Some(host.measure(tree, None, row_height).offset)
+                        })
+                        .unwrap_or_else(|| f64::from(tree.scroll_offset(viewport)[1]));
                     let measured = tree
                         .style(viewport)
                         .filter(|style| style.height == height)
@@ -418,14 +425,14 @@ impl BaseRuntime {
             }) = window
             else {
                 if let Some((_, id, host)) = attached
-                    && let Some(view) = self.tree_view_mut(id)
+                    && let Some(view) = self.tree_view(id)
                 {
-                    view.pending_skin = Some(PendingSkin {
-                        host,
-                        skin,
-                        last_viewport: host.measure(tree, None, view.row_height),
-                        last_row_height: view.row_height,
-                    });
+                    let pending = PendingSkin::new(tree, store, mount, host, skin, view)
+                        .ok()
+                        .map(Box::new);
+                    self.tree_view_mut(id)
+                        .expect("mounted tree view")
+                        .pending_skin = pending;
                 }
                 continue;
             };
@@ -567,17 +574,17 @@ impl BaseRuntime {
             }
             return;
         }
-        let view = self.tree_view(id).expect("mounted tree view");
+        let view = self.tree_view_mut(id).expect("mounted tree view");
         if current_skin {
-            if let Some(view) = self.tree_view_mut(id) {
-                view.pending_skin = None;
-            }
-        } else if !view
+            view.pending_skin = None;
+        } else if let Some(pending) = view
             .pending_skin
-            .as_ref()
-            .is_some_and(|pending| pending.host == host && pending.skin.matches(&skin))
+            .as_mut()
+            .filter(|pending| pending.host == host && pending.skin.matches(&skin))
         {
-            self.try_tree_view_skin(tree, store, Some(mount), id, host, skin);
+            pending.inherit_themes(tree, store, mount);
+        } else {
+            self.try_tree_view_skin(tree, store, mount, id, host, skin);
         }
         let _ = self.refresh_tree_view(tree, store, id);
     }

@@ -11,7 +11,11 @@ use crate::{CalendarLocaleLabels, Date, DateTimeParseError, Weekday};
 use thiserror::Error;
 
 const COLUMNS: usize = 7;
-const MAX_CELLS: usize = 42;
+pub(crate) const MAX_WEEKS_PER_MONTH: usize = 6;
+const MAX_CELLS: usize = COLUMNS * MAX_WEEKS_PER_MONTH;
+
+/// A day view can display up to one year of consecutive months.
+pub const MAX_VISIBLE_MONTHS: usize = 12;
 const MAX_FOCUS_STEPS: usize = 366;
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -230,7 +234,7 @@ impl CalendarView {
 #[derive(Debug, Clone)]
 pub struct CalendarOptions {
     pub week_start: WeekStart,
-    /// Visible consecutive months. Zero is normalized to one.
+    /// Visible consecutive months, clamped to `1..=MAX_VISIBLE_MONTHS`.
     pub number_of_months: usize,
     /// Move by a visible page instead of a single month on Previous/Next and PageUp/PageDown.
     pub paged_navigation: bool,
@@ -353,10 +357,7 @@ pub struct CalendarState {
 impl CalendarState {
     /// Starts on the supplied day when enabled. Otherwise searches the month forward, then backward.
     pub fn new(date: Date, mut options: CalendarOptions) -> Self {
-        options.number_of_months = options.number_of_months.clamp(
-            1,
-            (month_number(Date::MAX) - month_number(Date::MIN) + 1) as usize,
-        );
+        options.number_of_months = options.number_of_months.clamp(1, MAX_VISIBLE_MONTHS);
         let mut state = Self {
             options,
             month: date.first_of_month(),
@@ -557,7 +558,7 @@ impl CalendarState {
 
     fn row_count(&self, month: Date) -> usize {
         if self.options.fixed_weeks {
-            MAX_CELLS / COLUMNS
+            MAX_WEEKS_PER_MONTH
         } else {
             let column = self.options.week_start.column(month) as usize;
             (column + month.days_in_month() as usize).div_ceil(COLUMNS)

@@ -1,9 +1,7 @@
-use std::time::Duration;
-
-use fret_base::{ControlEvent, ControlInput, WriteOutcome};
+use fret_base::{EditKey, WriteOutcome};
 use fret_core::{
-    ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
-    NodeKind, NodeStyle, PointerButton, PointerId, SeatId, UiTree,
+    ActiveInputDevice, ChangeSource, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection,
+    NodeId, NodeKind, NodeStyle, PointerButton, PointerId, SeatId, UiAction, UiTree,
     input::{GamepadAxis, PointerPhase},
     layout::{Length, ViewportMetrics},
 };
@@ -15,21 +13,22 @@ use fret_data::{
 use super::{
     Observations, UiOp,
     collections::{VariableList, VirtualTree},
+    controls,
     fixture::{self, FIXTURE, node, spawn_drag_handle},
     number::NumberEditor,
     overlay::Overlay,
+    virtual_a11y,
 };
 use crate::{
     FretTester,
     invariants::{ReplayAudit, assert_retired_identity},
 };
 
+mod frame;
 #[cfg(test)]
 mod properties;
 
-const MAX_FOLLOW_UP_FRAMES: usize = 4;
-const STEP: Duration = Duration::from_millis(16);
-const STORM_STEP: Duration = Duration::from_millis(8);
+pub(super) use frame::{FrameAudit, STEP, STORM_STEP};
 
 /// Runs each operation through the real surface frame and checks all settled oracles.
 /// Panics on the first violated contract.
@@ -43,59 +42,48 @@ fn run(
 ) -> Observations {
     checking(None, "fixture");
     let mut oracle = Oracle::new();
+    let mut frames = FrameAudit {
+        operation: None,
+        checked_frames: 0,
+        checking: &mut checking,
+    };
     for op in std::iter::once(None).chain(ops.into_iter().map(Some)) {
+        frames.operation = op;
         if let Some(op) = op {
-            checking(Some(op), "operation");
-            oracle.apply(op);
+            frames.at("operation");
+            oracle.apply(op, &mut frames);
         }
-        // Editor caret reveal can move a virtual viewport during layout. The runtime
-        // requests a follow-up frame to reconcile the new window before it settles.
-        let mut elapsed = STEP;
-        for follow_up in 0..=MAX_FOLLOW_UP_FRAMES {
-            checking(op, "present");
-            oracle.ui.pump(elapsed).expect("present the oracle surface");
-            checking(op, "topology and AccessKit replay");
-            oracle.ui.assert_surface_invariants();
-            if !oracle.ui.tree.take_anim_frame_request() {
-                break;
-            }
-            checking(op, "frame scheduling");
-            assert!(
-                follow_up < MAX_FOLLOW_UP_FRAMES,
-                "oracle surface kept requesting follow-up frames"
-            );
-            elapsed = Duration::ZERO;
-        }
-        checking(op, "clean-cache layout");
-        oracle.ui.assert_layout_equivalent();
-        checking(op, "variable list");
+        frames.settle(&mut oracle.ui);
+        frames.at("variable list");
         oracle.list.check(&oracle.ui, &mut oracle.observed);
-        checking(op, "virtual tree");
+        frames.at("virtual tree");
         oracle.outline.check(&oracle.ui, &mut oracle.observed);
-        checking(op, "controlled write");
+        frames.at("controlled write");
         oracle.number.check(&oracle.ui, &mut oracle.observed);
-        checking(op, "overlay");
+        frames.at("overlay");
         if let Some(layer) = &mut oracle.overlay {
             layer.check(&oracle.ui, &mut oracle.observed);
         }
-        checking(op, "edit output");
+        frames.at("edit output");
         let _ = oracle.ui.take_output();
-        oracle.check_replay(op, &mut checking);
+        frames.check_edits(&mut oracle.ui);
     }
-    checking(None, "edit teardown");
+    frames.operation = None;
+    frames.at("edit teardown");
     oracle
         .ui
         .with_mount(|tree, _, base, mount| base.cancel_mount_edits(tree, mount))
         .unwrap();
     let _ = oracle.ui.take_output();
-    oracle.check_replay(None, &mut checking);
-    checking(None, "edit terminal count");
+    frames.check_edits(&mut oracle.ui);
+    frames.at("edit terminal count");
     oracle
         .ui
         .replay_audit
         .as_ref()
         .unwrap()
         .finish(&mut oracle.observed);
+    oracle.observed.checked_frames = frames.checked_frames;
     oracle.observed
 }
 
@@ -134,7 +122,7 @@ impl Oracle {
         }
     }
 
-    fn apply(&mut self, op: UiOp) {
+    fn apply(&mut self, op: UiOp, frames: &mut FrameAudit<'_>) {
         use UiOp::*;
         match op {
             Frame => {}
@@ -289,28 +277,38 @@ impl Oracle {
                 }
             }
             RemovalStorm(count) => self.churn(count),
-            GestureStorm(mode) => self.gesture_storm(mode),
-            SeatStorm(mode) => self.seat_storm(mode),
-            DragReloadEscape(mode) => self.drag_reload_escape(mode),
+            GestureStorm(mode) => self.gesture_storm(mode, frames),
+            SeatStorm(mode) => self.seat_storm(mode, frames),
+            DragReloadEscape(mode) => self.drag_reload_escape(mode, frames),
             VirtualFilterCycle(mode) => {
                 self.list
-                    .filter_cycle(&mut self.ui, mode, &mut self.observed)
+                    .filter_cycle(&mut self.ui, mode, &mut self.observed, frames)
             }
-            TogglePreferences(mask) => self.toggle_preferences(mask),
+            TogglePreferences(mask) => self.toggle_preferences(mask, frames),
             ImeExternalReplace(value) if !self.outline.editing() => self
                 .number
-                .ime_external_replace(&mut self.ui, value, &mut self.observed),
+                .ime_external_replace(&mut self.ui, value, &mut self.observed, frames),
             ImeExternalReplace(_) => {}
             AccessKitAction(mode) if !self.outline.editing() => self.accesskit_action(mode),
             AccessKitAction(_) => {}
+            PinInput(mode) => controls::pin_input(mode, frames, &mut self.observed),
+            Tabs(mode) => controls::tabs(mode, frames, &mut self.observed),
+            HoldButton(mode) => controls::hold_button(mode, frames, &mut self.observed),
+            VirtualAccessKit(mode) => virtual_a11y::replay(mode, frames, &mut self.observed),
             WriteCaption(value) => {
                 let path = self.ui.store.path("caption");
-                let text = [
+                let caption = [
                     "A",
                     "Intrinsic text measurement",
                     "Words wrap at the new width",
-                ];
-                let _ = self.ui.store.set(path, text[usize::from(value % 3)].into());
+                ][usize::from(value % 3)];
+                let changed = self.ui.store.set(path, caption.into());
+                frames.settle(&mut self.ui);
+                assert!(matches!(
+                    self.ui.tree.kind(node(&self.ui, "caption")),
+                    Some(NodeKind::Text(text)) if text.as_str() == caption
+                ));
+                self.observed.caption_updates += usize::from(changed);
             }
         }
     }
@@ -412,26 +410,13 @@ impl Oracle {
         let _ = self.ui.dispatch(phase);
     }
 
-    fn check_replay(
-        &mut self,
-        op: Option<UiOp>,
-        checking: &mut impl FnMut(Option<UiOp>, &'static str),
-    ) {
-        let audit = self.ui.replay_audit.as_mut().unwrap();
-        checking(op, "gesture winner count");
-        audit.assert_gesture_claims(&self.ui.tree);
-        checking(op, "edit lease");
-        audit.assert_edit_leases(&self.ui.tree, &self.ui.base);
-    }
-
-    fn gesture_storm(&mut self, mode: u8) {
+    fn gesture_storm(&mut self, mode: u8, frames: &mut FrameAudit<'_>) {
         let ui = &mut self.ui;
         if self.outline.editing() || self.number.edit_key(ui).is_some() {
             return;
         }
         let root = ui.root();
         let grip = node(ui, "grip");
-        let editor = node(ui, "editor");
         let bounds = ui.tree.visual_bounds(grip).unwrap();
         let down = [
             bounds.x + bounds.width / 2.0,
@@ -444,32 +429,43 @@ impl Oracle {
         let button = PointerButton::Primary;
         let end = [down[0] + 16.0, down[1]];
         let _ = ui.dispatch(PointerPhase::Down(button).at(pointer, down));
-        ui.pump(STORM_STEP).unwrap();
+        frames.present(ui, STORM_STEP, "gesture press");
         let _ = ui.dispatch(PointerPhase::Move([1.0, 0.0]).at(pointer, [down[0] + 1.0, down[1]]));
-        ui.pump(STORM_STEP).unwrap();
+        frames.present(ui, STORM_STEP, "gesture below slop");
         let _ = ui.dispatch(PointerPhase::Move([15.0, 0.0]).at(pointer, end));
         let edit = self.number.edit_key(ui).expect("storm crossed scrub slop");
-        ui.pump(STORM_STEP).unwrap();
+        frames.present(ui, STORM_STEP, "gesture won");
 
         let up = PointerPhase::Up(button).at(pointer, end);
-        match mode % 4 {
+        let mode = mode % 4;
+        let outcome = match mode {
             0 | 3 => {
                 let _ = ui.dispatch(up.clone());
+                EditPhase::Commit
             }
             1 => {
                 let _ = ui.dispatch(InputEvent::PointerCancel { id: pointer });
+                EditPhase::Cancel
             }
-            _ => {}
+            _ => EditPhase::Cancel,
+        };
+        if mode != 2 {
+            frames.present(ui, STORM_STEP, "gesture terminal");
+            let source = check_scrub_terminal(ui, edit, pointer, outcome);
+            if mode == 0 {
+                self.number.accept_scrub(ui, edit, source);
+                frames.present(ui, STORM_STEP, "gesture receipt");
+            }
         }
-        if mode % 4 >= 2 {
+        if mode >= 2 {
             let occupant = ui.tree.occupant_id(grip).unwrap();
             let semantic = ui.tree.semantics_id(grip);
             ui.tree.retire_occupant(grip).unwrap();
             assert_retired_identity(&ui.tree, occupant, semantic);
-            assert!(
-                ui.tree.pointer_capture(pointer).is_none(),
-                "retired scrub capture is live"
-            );
+            frames.present(ui, STORM_STEP, "gesture occupant retirement");
+            if mode == 2 {
+                check_scrub_terminal(ui, edit, pointer, outcome);
+            }
             assert!(
                 !ui.base.acknowledge_write(
                     &mut ui.tree,
@@ -484,25 +480,8 @@ impl Oracle {
             );
             self.observed.retired_edit_occupants += 1;
         }
-        ui.pump(STORM_STEP).unwrap();
         let _ = ui.dispatch(up);
-        if self.number.edit_key(ui) == Some(edit) {
-            assert_eq!(
-                ui.base.handle(
-                    &mut ui.tree,
-                    &mut ui.store,
-                    root,
-                    ControlInput {
-                        target: editor,
-                        source: ChangeSource::Touch,
-                        seat: SeatId::PRIMARY,
-                        event: ControlEvent::Cancel,
-                    }
-                ),
-                Some(edit)
-            );
-        }
-        ui.pump(STORM_STEP).unwrap();
+        frames.present(ui, STORM_STEP, "gesture stale release");
         assert!(
             self.number.edit_key(ui).is_none(),
             "storm left a live draft"
@@ -537,7 +516,7 @@ impl Oracle {
         self.observed.removal_storm |= count > 4096;
     }
 
-    fn seat_storm(&mut self, mode: u8) {
+    fn seat_storm(&mut self, mode: u8, frames: &mut FrameAudit<'_>) {
         let root = self.ui.root();
         let all_seats = [SeatId(0), SeatId(1), SeatId(2), SeatId(3)];
         let seat = if self.outline.editing()
@@ -633,14 +612,14 @@ impl Oracle {
         }
         if seat == SeatId::PRIMARY {
             let was_focused = self.ui.tree.focused() == Some(node(&self.ui, "editor"));
-            self.ui.pump(STORM_STEP).unwrap();
+            frames.present(&mut self.ui, STORM_STEP, "seat focus");
             self.number.on_dispatch_blur(&self.ui, was_focused);
             self.outline.sync_primary_focus(&self.ui);
         }
         self.observed.seat_storms += 1;
     }
 
-    fn drag_reload_escape(&mut self, mode: u8) {
+    fn drag_reload_escape(&mut self, mode: u8, frames: &mut FrameAudit<'_>) {
         if self.outline.editing()
             || self.number.edit_key(&self.ui).is_some()
             || self.number.has_pending()
@@ -674,7 +653,7 @@ impl Oracle {
         let _ = self
             .ui
             .dispatch(PointerPhase::Down(PointerButton::Primary).at(pointer, down));
-        self.ui.pump(STORM_STEP).unwrap();
+        frames.present(&mut self.ui, STORM_STEP, "drag press");
         let _ = self
             .ui
             .dispatch(PointerPhase::Move([travel, 0.0]).at(pointer, moved));
@@ -686,7 +665,7 @@ impl Oracle {
             self.ui.tree.pointer_capture(pointer).is_some(),
             "active drag lost pointer capture before reload"
         );
-        self.ui.pump(STORM_STEP).unwrap();
+        frames.present(&mut self.ui, STORM_STEP, "drag active");
 
         let width = 44 + mode % 43;
         let source = FIXTURE.replace("70%", &format!("{width}%"));
@@ -701,7 +680,7 @@ impl Oracle {
             Some(edit),
             "mid-drag compatible reload dropped active edit lease"
         );
-        self.ui.pump(STORM_STEP).unwrap();
+        frames.present(&mut self.ui, STORM_STEP, "drag after reload");
 
         if (mode >> 1) & 1 == 0 {
             let stroke = KeyStroke::logical(KeyCode::Escape, Default::default());
@@ -713,11 +692,12 @@ impl Oracle {
         } else {
             let _ = self.ui.dispatch(InputEvent::PointerCancel { id: pointer });
         }
-        self.ui.pump(STORM_STEP).unwrap();
+        frames.present(&mut self.ui, STORM_STEP, "drag cancel");
+        check_scrub_terminal(&mut self.ui, edit, pointer, EditPhase::Cancel);
         let _ = self
             .ui
             .dispatch(PointerPhase::Up(PointerButton::Primary).at(pointer, moved));
-        self.ui.pump(STORM_STEP).unwrap();
+        frames.present(&mut self.ui, STORM_STEP, "drag stale release");
 
         assert!(
             self.number.edit_key(&self.ui).is_none(),
@@ -731,7 +711,7 @@ impl Oracle {
         self.observed.drag_reload_escapes += 1;
     }
 
-    fn toggle_preferences(&mut self, mask: u8) {
+    fn toggle_preferences(&mut self, mask: u8, frames: &mut FrameAudit<'_>) {
         let bits = if mask & 0b111 == 0 {
             0b111
         } else {
@@ -747,7 +727,7 @@ impl Oracle {
             self.reduced_motion = !self.reduced_motion;
         }
         self.sync_preferences();
-        self.ui.pump(STORM_STEP).unwrap();
+        frames.present(&mut self.ui, STORM_STEP, "preferences");
         assert_eq!(
             self.ui.tree.root_direction().is_rtl(),
             self.rtl,
@@ -832,4 +812,41 @@ impl Oracle {
             }
         }
     }
+}
+
+fn check_scrub_terminal(
+    ui: &mut FretTester,
+    edit: EditKey,
+    pointer: PointerId,
+    expected: EditPhase,
+) -> ChangeSource {
+    let actions = ui.take_output().actions;
+    let mut terminals = actions.iter().filter_map(|action| match action {
+        UiAction::SetPath {
+            tx,
+            phase: phase @ (EditPhase::Cancel | EditPhase::Commit),
+            source_kind,
+            ..
+        } if tx.0 == edit.tx => Some((*phase, *source_kind)),
+        _ => None,
+    });
+    let (actual, source) = terminals
+        .next()
+        .unwrap_or_else(|| panic!("missing scrub terminal before cleanup for {edit:?}"));
+    assert_eq!(actual, expected, "scrub terminal for {edit:?}");
+    assert_eq!(
+        terminals.next(),
+        None,
+        "duplicate scrub terminal for {edit:?}"
+    );
+    assert_eq!(
+        ui.base.state(edit.control).unwrap().edit_key(),
+        (expected == EditPhase::Commit).then_some(edit),
+        "scrub receipt identity after {expected:?}"
+    );
+    assert!(
+        ui.tree.pointer_capture(pointer).is_none(),
+        "captured pointer after {expected:?}"
+    );
+    source
 }

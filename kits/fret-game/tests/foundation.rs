@@ -174,6 +174,63 @@ fn stack_projects_top_intent_through_core_and_preserves_studio_routing() {
 }
 
 #[test]
+fn refreshing_sibling_stacks_preserves_the_presenters_default_input_route() {
+    let mut tree = UiTree::new();
+    let surface = node(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 120.0));
+    let hud = node(&mut tree, Some(surface), Rect::new(0.0, 0.0, 120.0, 120.0));
+    let studio = node(
+        &mut tree,
+        Some(surface),
+        Rect::new(120.0, 0.0, 120.0, 120.0),
+    );
+    let panel = node(&mut tree, Some(hud), Rect::new(0.0, 0.0, 90.0, 90.0));
+    let seat = SeatId::PRIMARY;
+    let mut hud_stack = ActivatableStack::new(&mut tree, hud, InputRoutePolicy::GAME_ONLY).unwrap();
+    let mut studio_stack =
+        ActivatableStack::new(&mut tree, studio, InputRoutePolicy::UI_ONLY).unwrap();
+
+    assert!(tree.set_seat_default_scope(seat, Some(studio)));
+    let assert_studio_dispatch = |tree: &mut UiTree| {
+        assert_eq!(tree.focused_for_seat(seat), None);
+        assert_eq!(tree.seat_default_scope(seat), Some(studio));
+        for event in [
+            unused_key(),
+            InputEvent::Confirm {
+                device: ActiveInputDevice::Gamepad,
+                seat,
+            },
+        ] {
+            let response = tree.dispatch(surface, event, Default::default());
+            assert_eq!(response.verdict, RoutingVerdict::ControlDefault);
+            assert!(response.consumed);
+        }
+    };
+    assert_studio_dispatch(&mut tree);
+    hud_stack.refresh(&mut tree).unwrap();
+    assert_studio_dispatch(&mut tree);
+    studio_stack.refresh(&mut tree).unwrap();
+    hud_stack.refresh(&mut tree).unwrap();
+    assert_studio_dispatch(&mut tree);
+
+    hud_stack
+        .push(&mut tree, panel, InputRoutePolicy::GAME_ONLY)
+        .unwrap();
+    assert_eq!(tree.seat_default_scope(seat), Some(panel));
+    studio_stack.refresh(&mut tree).unwrap();
+    assert_eq!(tree.seat_default_scope(seat), Some(panel));
+    assert_eq!(
+        tree.dispatch(surface, unused_key(), Default::default())
+            .verdict,
+        RoutingVerdict::PassToEngine
+    );
+    tree.retire_occupant(panel).unwrap();
+    hud_stack.refresh(&mut tree).unwrap();
+    assert_eq!(tree.seat_default_scope(seat), Some(hud));
+    hud_stack.detach(&mut tree).unwrap();
+    assert_studio_dispatch(&mut tree);
+}
+
+#[test]
 fn stack_prunes_rebound_layer_and_cannot_mutate_another_tree() {
     let mut tree = UiTree::new();
     let mut other = UiTree::new();

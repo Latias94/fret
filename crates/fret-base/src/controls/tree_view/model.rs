@@ -595,32 +595,37 @@ impl TreeView {
     }
 
     pub(super) fn invalidate_rows(&mut self) {
+        self.row_revision = self.row_revision.wrapping_add(1);
         if let Some(rows) = &mut self.rows {
-            rows.model_revision = rows.model_revision.wrapping_add(1);
             rows.dirty = true;
         }
     }
 
-    fn model_position(&self, tree: &UiTree) -> (Vec<RowKey>, Option<ReadingAnchor<RowKey>>) {
+    fn model_position(&self, tree: &UiTree) -> (Vec<RowKey>, Option<(ReadingAnchor<RowKey>, f64)>) {
         let order: Vec<_> = self.visible_typed_keys().cloned().collect();
         let reading = self.rows.as_ref().and_then(|rows| {
             let axis = self.axis().ok()?;
-            let (native, extent, _) = rows.viewport(tree, self.row_height);
-            let offset = rows.pending_scroll.unwrap_or(native);
-            let limit = axis.scroll_limit(extent);
-            let band = axis.lookup(offset.clamp(0.0, limit));
-            Some(ReadingAnchor::capture(
+            let viewport = rows.viewport(tree, self.row_height);
+            let native = rows.pending_scroll.unwrap_or(viewport.offset);
+            let (offset, extent) = viewport.visible(&axis, native);
+            if extent == 0.0 {
+                return None;
+            }
+            let limit = axis.scroll_limit(viewport.extent);
+            let band = axis.lookup(offset);
+            let anchor = ReadingAnchor::capture(
                 &axis,
                 offset,
                 extent,
-                if limit > 0.0 {
+                if limit > 0.0 && offset <= limit {
                     ScrollAnchor::End
                 } else {
                     ScrollAnchor::Start
                 },
                 band,
                 self.model.key(band)?.clone(),
-            ))
+            );
+            Some((anchor, (offset - native).max(0.0)))
         });
         (order, reading)
     }
@@ -630,20 +635,20 @@ impl TreeView {
         tree: &UiTree,
         model: &Model,
         order: &[RowKey],
-        reading: Option<&ReadingAnchor<RowKey>>,
+        reading: Option<&(ReadingAnchor<RowKey>, f64)>,
     ) -> Result<Option<f64>, TreeViewError> {
         let axis = self.axis_for(model)?;
         let Some(rows) = &self.rows else {
             return Ok(None);
         };
-        let (_, extent, origin) = rows.viewport(tree, self.row_height);
-        let scroll = reading.map(|reading| {
+        let viewport = rows.viewport(tree, self.row_height);
+        let scroll = reading.map(|(reading, leading)| {
             let index = model
                 .get(&reading.key)
                 .and_then(|entry| entry.visible)
                 .map(|visible| visible.index)
                 .or_else(|| model.nearest_index(order, reading.index, false));
-            reading.restore(&axis, extent, index)
+            reading.restore(&axis, viewport.extent, index) - leading
         });
         if rows.skin.capacity.is_some() {
             rows.plan(
@@ -655,16 +660,15 @@ impl TreeView {
                 scroll,
             )?;
             if let Some(scroll) = scroll {
-                let requested = (scroll + origin).max(0.0) as f32;
-                let limit = tree.scroll_limit(rows.host.viewport)[1];
-                if requested > limit {
+                let reachable = viewport.reachable(scroll);
+                if reachable != scroll {
                     rows.plan(
                         tree,
                         model,
                         &axis,
                         self.row_height,
                         self.rename.as_ref(),
-                        Some(f64::from(limit) - origin),
+                        Some(reachable),
                     )?;
                 }
             }

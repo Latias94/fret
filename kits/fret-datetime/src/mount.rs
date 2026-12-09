@@ -26,7 +26,8 @@ use crate::{
     CalendarSelectionMode, CalendarState, CalendarView, Date, DateFieldState, DateFormatSpec,
     DatePickerState, DatePickerValidation, DateSegment, DateTime, DateTimePickerError,
     DateTimePickerState, DateValidationError, MonthGrid, PickerEditKey, PickerUpdate, Time,
-    TimePickerState, TimeSegment, date_picker::format_selection, format::format_year, semantics,
+    TimePickerState, TimeSegment, calendar::MAX_WEEKS_PER_MONTH, date_picker::format_selection,
+    format::format_year, semantics,
 };
 
 const GRID: PartId = PartId("grid");
@@ -319,8 +320,9 @@ pub fn publish_calendar(
 fn calendar_value(state: &CalendarState, labels: &CalendarLocaleLabels) -> UiValue {
     let view = state.view();
     let (rows, weekdays) = if view == CalendarView::Day {
-        let mut rows = Vec::new();
-        for grid in state.month_grids() {
+        let grids = state.month_grids();
+        let mut rows = Vec::with_capacity(grids.len() * MAX_WEEKS_PER_MONTH);
+        for grid in grids {
             let prefix = DateFormatSpec::ISO.format(grid.month());
             rows.extend(grid.rows().enumerate().map(|(row, cells)| {
                 let cells = list(cells.iter().enumerate().filter_map(|(column, cell)| {

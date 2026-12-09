@@ -14,7 +14,7 @@ use super::{
 use crate::{
     NodeId, OccupantId, UiTree,
     behaviors::Interaction,
-    input::{ChangeReason, ChangeSource, CommitPolicy},
+    input::{ChangeReason, ChangeSource, CommitPolicy, SeatId},
     tree::{accessors, records},
 };
 
@@ -37,11 +37,25 @@ pub(super) struct ImeRange {
     range: RevisionRange,
 }
 
-/// The editor occupant, IME epoch, and document range of an in-flight composition commit.
+/// The editor occupant, focus generation, IME epoch, and document range of an in-flight commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImeCommitStamp {
     occupant: OccupantId,
+    focus_revision: u64,
     range: ImeRange,
+}
+
+impl ImeCommitStamp {
+    pub(crate) fn editor(self) -> NodeId {
+        self.occupant.node
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PreeditEnd {
+    AwaitCommit,
+    Cancel,
+    Settled,
 }
 
 #[derive(Debug, Default)]
@@ -232,7 +246,7 @@ impl UiTree {
         selected: Option<Utf16Range>,
     ) -> bool {
         if text.is_empty() {
-            return self.clear_preedit(root, id, true);
+            return self.clear_preedit(root, id, PreeditEnd::AwaitCommit);
         }
         if !self.can_interact_in(root, id, Interaction::Edit) {
             return false;
@@ -263,7 +277,7 @@ impl UiTree {
             None
         };
         if sanitized.is_empty() {
-            return self.clear_preedit(root, id, true);
+            return self.clear_preedit(root, id, PreeditEnd::AwaitCommit);
         }
         let span = if edit.composing() {
             let Some(span) = edit.marked_range() else {
@@ -280,7 +294,7 @@ impl UiTree {
         };
         let text = edit.limit_replacement(&span, &sanitized);
         if text.is_empty() {
-            self.clear_preedit(root, id, true);
+            self.clear_preedit(root, id, PreeditEnd::AwaitCommit);
             return true;
         }
         edit.update_mark(span, text, selected);
@@ -301,27 +315,28 @@ impl UiTree {
     }
 
     pub(crate) fn cancel_preedit(&mut self, root: NodeId, id: NodeId) -> bool {
-        self.clear_preedit(root, id, false)
+        self.clear_preedit(root, id, PreeditEnd::Cancel)
     }
 
-    fn clear_preedit(&mut self, root: NodeId, id: NodeId, pending_commit: bool) -> bool {
+    fn clear_preedit(&mut self, root: NodeId, id: NodeId, end: PreeditEnd) -> bool {
         if !self.can_interact_in(root, id, Interaction::Edit) {
             return false;
         }
         let Some(edit) = self.text_edit_mut(id).filter(|edit| edit.is_editing()) else {
             return false;
         };
-        if edit.clear_mark() {
-            if pending_commit {
-                edit.ime_commit = ImeCommitState::Pending(edit.stamp_ime_range(edit.selection()));
-            } else {
-                edit.advance_ime_epoch(ImeCommitState::Idle);
+        if !edit.clear_mark() {
+            if matches!(end, PreeditEnd::AwaitCommit) || edit.pending_ime_range().is_none() {
+                return false;
             }
-        } else if !pending_commit && edit.pending_ime_range().is_some() {
             edit.apply_document(None, edit.selection_state());
-            edit.advance_ime_epoch(ImeCommitState::Idle);
-        } else {
-            return false;
+        }
+        match end {
+            PreeditEnd::AwaitCommit => {
+                edit.ime_commit = ImeCommitState::Pending(edit.stamp_ime_range(edit.selection()));
+            }
+            PreeditEnd::Cancel => edit.advance_ime_epoch(ImeCommitState::Superseded),
+            PreeditEnd::Settled => edit.advance_ime_epoch(ImeCommitState::Idle),
         }
         self.sync_text_draft(id);
         true
@@ -352,6 +367,7 @@ impl UiTree {
         edit.validate_ime_range(range)?;
         Some(ImeCommitStamp {
             occupant: self.occupant_id(id)?,
+            focus_revision: self.focus_revision_for_seat(SeatId::PRIMARY),
             range,
         })
     }
@@ -369,14 +385,22 @@ impl UiTree {
         if self.capture_ime_commit(id) != Some(stamp) {
             return false;
         }
-        self.replace_draft(
-            root,
-            id,
-            stamp.range.range.start..stamp.range.range.end,
-            text,
-            source,
-            (EditKind::Isolated, ChangeReason::ImeCommit),
-        )
+        let settled = if text.is_empty() {
+            self.clear_preedit(root, id, PreeditEnd::Settled)
+        } else {
+            self.replace_draft(
+                root,
+                id,
+                stamp.range.range.start..stamp.range.range.end,
+                text,
+                source,
+                (EditKind::Isolated, ChangeReason::ImeCommit),
+            )
+        };
+        if settled {
+            self.finish_dispatched_composition(id);
+        }
+        settled
     }
 
     /// Inserts ordinary text at the editor's current selection.
@@ -403,7 +427,11 @@ impl UiTree {
         /// Identifies the current IME generation for an editor. Native hosts reject payloads from a retired generation.
         pub fn text_ime_epoch(&self, id: NodeId) -> Option<u64> = self.current_text_edit(id).map(|edit| edit.ime_epoch);
         /// Retires the marked text and any pending commit when the native input method ends its session.
-        pub fn discard_text_preedit(&mut self, root: NodeId, id: NodeId) -> bool = self.cancel_preedit(root, id);
+        pub fn discard_text_preedit(&mut self, root: NodeId, id: NodeId) -> bool = {
+            if !self.clear_preedit(root, id, PreeditEnd::Settled) { return false; }
+            self.finish_dispatched_composition(id);
+            true
+        };
         /// Admits commit-only payloads from a newly enabled native input method.
         pub fn resume_text_ime(&mut self, root: NodeId, id: NodeId) -> () = {
             if self.focused() == Some(id) && self.window_has_focus(root)
@@ -497,7 +525,11 @@ impl UiTree {
                 }
                 ChangeReason::Typing
             };
-            self.replace_draft(root, id, range, text, source, (EditKind::Isolated, reason))
+            let settled = self.replace_draft(root, id, range, text, source, (EditKind::Isolated, reason));
+            if settled && reason == ChangeReason::ImeCommit {
+                self.finish_dispatched_composition(id);
+            }
+            settled
         };
         /// Returns surface-space geometry for a UTF-16 range using the current layout.
         pub fn bounds_for_range_utf16(&self, id: NodeId, range: Utf16Range, text: &mut TextLayoutCache) -> Option<Rect> = {

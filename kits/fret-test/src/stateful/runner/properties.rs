@@ -17,7 +17,9 @@ use fret_core::{EditPhase, UiAction};
 
 fn start_number_edit() -> (Oracle, UiAction) {
     let mut oracle = Oracle::new();
-    oracle.ui.pump(STEP).unwrap();
+    let mut checking = |_, _| {};
+    let mut frames = test_frames(&mut checking);
+    frames.present(&mut oracle.ui, STEP, "initial");
     oracle.number.edit(&mut oracle.ui, 42);
     let begin = oracle
         .ui
@@ -34,8 +36,16 @@ fn start_number_edit() -> (Oracle, UiAction) {
             )
         })
         .expect("published numeric Begin");
-    oracle.check_replay(None, &mut |_, _| {});
+    frames.check_edits(&mut oracle.ui);
     (oracle, begin)
+}
+
+fn test_frames(checking: &mut dyn FnMut(Option<UiOp>, &'static str)) -> FrameAudit<'_> {
+    FrameAudit {
+        operation: None,
+        checked_frames: 0,
+        checking,
+    }
 }
 
 #[test]
@@ -81,7 +91,36 @@ fn an_edit_lease_left_live_after_editor_rebinding_fails() {
     oracle.ui.tree.retire_occupant(editor).unwrap();
     // Omit the Base retirement pass to simulate a surviving controller lease.
     assert_eq!(oracle.number.edit_key(&oracle.ui), Some(edit));
-    oracle.check_replay(None, &mut |_, _| {});
+    test_frames(&mut |_, _| {}).check_edits(&mut oracle.ui);
+}
+
+#[test]
+#[should_panic(expected = "missing scrub terminal before cleanup")]
+fn a_dropped_scrub_cancel_fails_at_the_terminal_boundary() {
+    let (mut oracle, _) = start_number_edit();
+    let edit = oracle.number.edit_key(&oracle.ui).unwrap();
+    oracle.number.cancel(&mut oracle.ui);
+    let terminal = oracle.ui.tree.drain_actions().next().expect("scrub Cancel");
+    assert!(matches!(
+        terminal,
+        UiAction::SetPath {
+            phase: EditPhase::Cancel,
+            ..
+        }
+    ));
+    check_scrub_terminal(&mut oracle.ui, edit, PointerId::Mouse, EditPhase::Cancel);
+}
+
+#[test]
+#[should_panic(expected = "outside its mount root")]
+fn a_bad_intermediate_frame_fails_before_the_next_dispatch() {
+    let mut oracle = Oracle::new();
+    let mut checking = |_, _| {};
+    let mut frames = test_frames(&mut checking);
+    frames.present(&mut oracle.ui, STEP, "initial");
+    let caption = node(&oracle.ui, "caption");
+    oracle.ui.tree.detach_subtree(caption).unwrap();
+    frames.present(&mut oracle.ui, STORM_STEP, "drag after reload");
 }
 
 #[derive(Debug, PartialEq, Eq)]

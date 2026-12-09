@@ -1,6 +1,7 @@
 use fret_core::TransactionSink;
 use fret_core::{
-    ActiveInputDevice, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, SeatId,
+    ActiveInputDevice, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeKind, Ray3,
+    SeatId, UiTree, WorldUiPanel, WorldUiQuad,
 };
 use fret_game::{
     inventory::{
@@ -419,6 +420,12 @@ fn world_marker_uses_column_major_reverse_z_and_host_ray_parameters() {
     );
     assert!(!projection.occluded);
 
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, Default::default());
+    let ray = Ray3 {
+        origin: [0.0; 3],
+        dir: [0.0, 0.0, 2.0],
+    };
     for (marker_t, scene_t, expected) in [
         (12.0, Some(6.0), true),
         (12.0, Some(12.0), true),
@@ -426,6 +433,8 @@ fn world_marker_uses_column_major_reverse_z_and_host_ray_parameters() {
         (12.0, None, false),
         (12.0, Some(-1.0), false),
         (12.0, Some(f32::NAN), false),
+        (12.0, Some(f32::INFINITY), false),
+        (f32::NAN, Some(1.0), false),
         (f32::INFINITY, Some(1.0), false),
         (-12.0, Some(1.0), false),
     ] {
@@ -435,6 +444,24 @@ fn world_marker_uses_column_major_reverse_z_and_host_ray_parameters() {
             .unwrap();
         assert_eq!(actual.occluded, expected);
         assert_eq!(actual.placement, projection.placement);
+
+        let panel = WorldUiPanel {
+            id: (),
+            quad: WorldUiQuad {
+                origin: [0.0, 0.0, marker_t * ray.dir[2]],
+                right: [1.0, 0.0, 0.0],
+                down: [0.0, -1.0, 0.0],
+                width_px: 10.0,
+                height_px: 10.0,
+                pixels_per_unit: 1.0,
+            },
+            cull: None,
+        };
+        let _ = panel.project_occlusion(&mut tree, root, ray, scene_t);
+        assert_eq!(
+            tree.state_attr(root, "data-occluded"),
+            expected.then_some("true")
+        );
     }
 }
 

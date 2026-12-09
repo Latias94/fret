@@ -68,7 +68,7 @@ impl BaseRuntime {
     ) -> bool {
         let tree = &mut *input.tree;
         let surface = input.surface;
-        let seat = input.event.seat();
+        let seat = input.seat;
         let Some(top) = tree
             .surface_layers(surface)
             .rfind(|layer| {

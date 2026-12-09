@@ -162,6 +162,30 @@ impl Scene {
             .unwrap();
     }
 
+    fn frame(&mut self) -> bool {
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: &mut self.tree,
+                store: &mut self.store,
+                text: &mut TextLayoutCache::new(),
+                paint_cache: &mut PaintCache::default(),
+                draw_list: &mut DrawList::default(),
+            },
+            &mut self.runtime,
+        )
+        .step(
+            SurfaceFrameInput::new(
+                self.mount.root(),
+                ViewportMetrics::new([184.0, 80.0]),
+                1.0,
+                0.0,
+            ),
+            [&mut self.mount],
+        )
+        .unwrap()
+        .motion_busy
+    }
+
     fn view(&self) -> &TreeView {
         self.runtime.tree_view(self.id).unwrap()
     }
@@ -228,6 +252,57 @@ fn measured_rows_keep_the_reading_anchor_through_prepend_and_resize() {
     let key = row_key(2);
     let root = scene.view().row_mount(&key).unwrap().root();
     assert_eq!(scene.tree.local_bounds(root).unwrap().y, 74.0);
+}
+
+fn with_viewport_header() -> String {
+    SCENE.replace(
+        "scroll-axis: \"vertical\"",
+        r#"scroll-axis: "vertical"
+            flex-direction: "column"
+            box { key: "header"; height: 20px; flex-shrink: 0 }"#,
+    )
+}
+
+#[test]
+fn tree_window_counts_only_the_rows_below_the_viewport_header() {
+    let mut scene = Scene::from_source(&with_viewport_header());
+    scene.layout();
+    scene.set_rows((0..8).map(|index| TreeRow::new(row_key(index), "Specimen")));
+    scene.install_skin(3, None);
+    assert_eq!(scene.view().mounted_rows().count(), 3);
+    assert!(scene.view().row_node(&row_key(0)).is_some());
+    assert!(scene.view().row_node(&row_key(2)).is_some());
+    assert!(scene.view().row_node(&row_key(3)).is_none());
+
+    let _ = scene.tree.set_scroll_offset(scene.viewport, [0.0, 20.0]);
+    assert!(matches!(
+        scene
+            .runtime
+            .refresh_tree_view(&mut scene.tree, &mut scene.store, scene.id),
+        Err(TreeViewError::Pool(
+            fret_data::VirtualRowPoolError::Capacity(3)
+        ))
+    ));
+}
+
+#[test]
+fn a_short_tree_below_a_header_settles_an_unreachable_reading_anchor() {
+    let mut scene = Scene::from_source(&with_viewport_header());
+    scene.set_rows([TreeRow::new("oak", "Oak")]);
+    scene.install_skin(1, None);
+    let token = scene.view().slot_token(&"oak".into()).unwrap();
+    assert_eq!(scene.tree.scroll_limit(scene.viewport)[1], 0.0);
+    scene.set_rows([TreeRow::new("oak", "White oak")]);
+
+    for _ in 0..2 {
+        assert!(!scene.frame());
+        assert_eq!(
+            scene.tree.surface_wake_demand(scene.mount.root(), 0).demand,
+            fret_core::WakeDemand::Parked
+        );
+        assert_eq!(scene.tree.scroll_offset(scene.viewport)[1], 0.0);
+        assert!(scene.view().accepts_slot_token(token));
+    }
 }
 
 #[test]
@@ -744,6 +819,113 @@ fn declarative_skin_retries_a_rejected_capacity_after_viewport_resize() {
 }
 
 #[test]
+fn a_pending_skin_retries_after_row_model_changes_at_fixed_viewport_size() {
+    let source = SCENE.replace(
+        "row-height: 20",
+        r#"row-height: 20; row-template: skin; row-capacity: 1; row-overscan: 0"#,
+    ) + row_template_body();
+    for change in ["replacement", "expansion", "filter", "height"] {
+        let mut scene = Scene::from_source(&source);
+        scene.layout();
+        let mut oak = TreeRow::new("oak", "Oak");
+        oak.expanded = true;
+        scene.set_rows(std::iter::once(oak).chain((1..8).map(|index| {
+            let mut row = TreeRow::new(row_key(index), "Ash");
+            if change == "expansion" {
+                row.parent = Some("oak".into());
+            }
+            row
+        })));
+        let skin = scene.store.path("skin");
+        assert!(scene.store.set(skin, "HerbariumSlip".into()));
+        scene
+            .runtime
+            .flush(&mut scene.tree, &mut scene.store, &mut scene.mount)
+            .unwrap();
+        assert_eq!(scene.view().resident_slots(), 0, "{change}");
+        assert!(!scene.frame());
+
+        match change {
+            "replacement" => scene.set_rows([TreeRow::new("oak", "Oak")]),
+            "expansion" => assert!(
+                scene
+                    .runtime
+                    .set_tree_row_expanded(
+                        &mut scene.tree,
+                        &mut scene.store,
+                        scene.id,
+                        "oak",
+                        false
+                    )
+                    .unwrap()
+            ),
+            "filter" => scene
+                .runtime
+                .set_tree_view_filter(&mut scene.tree, &mut scene.store, scene.id, "oak")
+                .unwrap(),
+            "height" => assert!(
+                scene
+                    .runtime
+                    .set_tree_row_height(
+                        &mut scene.tree,
+                        &mut scene.store,
+                        scene.id,
+                        "oak",
+                        Some(80.0)
+                    )
+                    .unwrap()
+            ),
+            _ => unreachable!(),
+        }
+        assert!(scene.view().row_node("oak").is_some(), "{change}");
+        assert_eq!(scene.view().resident_slots(), 1, "{change}");
+    }
+}
+
+#[test]
+fn the_first_pending_skin_row_and_its_recycled_slot_inherit_the_parent_theme() {
+    let source = SCENE
+        .replace(
+            "@fret(1)",
+            "@fret(1)\ntheme pooled { style (.slip) { opacity: 0.5 } }",
+        )
+        .replace(
+            "host_slot &drawers @part(content)",
+            "host_slot &drawers @part(content) @theme(apply: pooled)",
+        )
+        .replace(
+            "row-height: 20",
+            r#"row-height: 20; row-template: skin; row-capacity: 1; row-overscan: 0"#,
+        )
+        + row_template_body();
+    let mut scene = Scene::from_source(&source);
+    scene.layout();
+    scene.set_rows((0..8).map(|index| TreeRow::new(row_key(index), "Specimen")));
+    let skin = scene.store.path("skin");
+    assert!(scene.store.set(skin, "HerbariumSlip".into()));
+    scene
+        .runtime
+        .flush(&mut scene.tree, &mut scene.store, &mut scene.mount)
+        .unwrap();
+    assert_eq!(scene.view().resident_slots(), 0);
+
+    scene
+        .tree
+        .node_mut(scene.viewport)
+        .unwrap()
+        .edit_style(|style| style.height = Length::Px(20.0))
+        .unwrap();
+    scene.layout();
+    scene.refresh();
+    let first = scene.view().row_node(&row_key(0)).unwrap();
+    assert_eq!(scene.tree.style(first).unwrap().opacity, 0.5);
+    scene.layout();
+    scene.scroll_row(1);
+    assert_eq!(scene.view().row_node(&row_key(1)), Some(first));
+    assert_eq!(scene.tree.style(first).unwrap().opacity, 0.5);
+}
+
+#[test]
 fn declarative_skin_prebuilt_and_later_rows_use_the_shared_environment() {
     let source = SCENE.replace(
         "row-height: 20",
@@ -1026,6 +1208,122 @@ fn compatible_tree_skin_reload_admits_all_resident_slots_with_the_parent() {
     }
     tree.flush_diagnostics(2, FrameStage::Publication);
     assert_eq!(*publications.0.lock().unwrap(), [false, true]);
+}
+
+#[test]
+fn tree_gpu_admission_parks_and_recovers_when_another_mount_releases_its_budget() {
+    let source = SCENE
+        .replace(
+            "@fret(1)",
+            "@fret(1)\nstyle (.slip) { isolate-layer: true }",
+        )
+        .replace(
+            "row-height: 20",
+            r#"row-height: 20; row-template: "HerbariumSlip"; row-capacity: 2; row-overscan: 0"#,
+        )
+        .replace("height: 80px", "height: 20px")
+        .replace("host_slot &drawers", "row_host &drawers")
+        + row_template_body();
+    let policy = |namespace: &str| {
+        let namespace = MountId(namespace.into());
+        let mut policy = SandboxPolicy::for_mount(namespace.clone());
+        policy.allow_action(namespace.qualify("inscribe"), ActionPermission::default());
+        policy.gpu_surface = Some(GpuSurfaceBounds {
+            attachment_extent: [200, 200],
+            max_scale: 1.0,
+            max_samples_per_pixel: NonZeroU32::MIN,
+        });
+        policy
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let tree_policy = policy("mod.tree");
+    store
+        .set_gpu_device_limits(fret_data::GpuAdmissionLimits {
+            max_isolated_layers: 2,
+            ..tree_policy.limits.gpu
+        })
+        .unwrap();
+    let mut tags = CONTROL_TAGS.to_vec();
+    tags.push(fret_data::schema::TagSpec::new("row_host", &[]));
+    let mount = BlueprintDraft::new(parse_blueprint(&source).unwrap())
+        .mount_with_tags(
+            &mut tree,
+            &mut store,
+            "SeedLedger",
+            MountOptions {
+                namespace: Some(MountId("mod.tree".into())),
+                track_changes: true,
+                ..Default::default()
+            },
+            &tree_policy,
+            &tags,
+        )
+        .unwrap();
+    let mut blocker = BlueprintDraft::new(
+        parse_blueprint("@fret(1)\ntemplate Blocker { box { isolate-layer: true } }").unwrap(),
+    )
+    .mount_with_tags(
+        &mut tree,
+        &mut store,
+        "Blocker",
+        MountOptions {
+            namespace: Some(MountId("mod.blocker".into())),
+            ..Default::default()
+        },
+        &policy("mod.blocker"),
+        &[],
+    )
+    .unwrap();
+    let mut runtime = BaseRuntime::default();
+    runtime.attach(&mut tree, &mut store, &mount).unwrap();
+    let root = tree.find_by_key(mount.root(), "ledger").unwrap();
+    let viewport = tree.find_by_key(root, "cabinet").unwrap();
+    let id = runtime.control(root).unwrap();
+    let mut scene = Scene {
+        tree,
+        store,
+        runtime,
+        mount,
+        id,
+        root,
+        viewport,
+    };
+    scene.layout();
+    scene.set_rows([TreeRow::new("oak", "Oak"), TreeRow::new("ash", "Ash")]);
+    let token = scene.view().slot_token(&"oak".into()).unwrap();
+    assert_eq!(scene.view().mounted_rows().count(), 1);
+
+    scene
+        .tree
+        .node_mut(viewport)
+        .unwrap()
+        .edit_style(|style| style.height = Length::Px(40.0))
+        .unwrap();
+    scene.layout();
+    let error = scene
+        .runtime
+        .refresh_tree_view(&mut scene.tree, &mut scene.store, id)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("IsolatedLayers demand of 3"),
+        "{error}"
+    );
+    let _ = scene.tree.take_anim_frame_request();
+    for _ in 0..2 {
+        assert!(!scene.frame());
+        assert_eq!(
+            scene.tree.surface_wake_demand(scene.mount.root(), 0).demand,
+            fret_core::WakeDemand::Parked
+        );
+        assert!(scene.view().accepts_slot_token(token));
+        assert!(scene.view().row_node("ash").is_none());
+    }
+
+    blocker.unmount(&mut scene.tree, &mut scene.store);
+    assert!(!scene.frame());
+    assert!(scene.view().accepts_slot_token(token));
+    assert!(scene.view().row_node("ash").is_some());
 }
 
 #[test]

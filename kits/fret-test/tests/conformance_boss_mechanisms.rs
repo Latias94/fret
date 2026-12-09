@@ -259,7 +259,16 @@ template Main {
         .count();
     let _ = ui.tree.set_text_selection_utf16(multiline, [end, end]);
     press_key(&mut ui, KeyCode::Enter);
+    let stroke = KeyStroke::logical(KeyCode::Character("l".into()), Modifiers::default());
+    assert!(
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        })
+        .accepts_text
+    );
     ui.dispatch(InputEvent::TextCommit("line2".into()));
+    ui.dispatch(InputEvent::KeyUp { stroke });
     ui.pump(FRAME).unwrap();
     assert_eq!(
         ui.tree.text_edit(multiline).unwrap().draft(),

@@ -9,6 +9,7 @@ use crate::{
     InputRoutePolicy, NodeId, OccupantId, RoutingVerdict, UiTree,
     behaviors::{DismissReason, Interaction, LayerKind},
     semantics::SemanticsRole,
+    text::ImeCommitStamp,
     tree::accessors,
 };
 use smallvec::SmallVec;
@@ -26,6 +27,8 @@ struct EndingComposition {
 
 #[derive(Debug, Default)]
 pub(super) struct ImeOwnership {
+    // Retain the origin until the queued commit arrives, even if focus or the range is retired.
+    dispatched: Option<(NodeId, ImeCommitStamp)>,
     ending: SmallVec<[EndingComposition; 1]>,
     held: SmallVec<[(NodeId, SeatId, KeyStroke); 1]>,
     confirmed: SmallVec<[(NodeId, SeatId); 1]>,
@@ -69,6 +72,17 @@ fn composition_key(stroke: &KeyStroke) -> bool {
 }
 
 impl UiTree {
+    pub(crate) fn finish_dispatched_composition(&mut self, editor: NodeId) {
+        if self
+            .input
+            .ime
+            .dispatched
+            .is_some_and(|(_, stamp)| stamp.editor() == editor)
+        {
+            self.input.ime.dispatched = None;
+        }
+    }
+
     /// Clears the pending confirm-key handoff after a native IME consumes its terminating key.
     /// Keys already held by an IME keep their repeat and release ownership.
     pub fn finish_ime_key_sequence(&mut self, root: NodeId) {
@@ -95,23 +109,24 @@ impl UiTree {
     /// Reports whether an IME candidate owns this input before platform shortcuts run.
     pub fn ime_owns_input(&self, root: NodeId, event: &InputEvent) -> bool {
         let seat = event.seat();
-        let composing = self
-            .shortcut_editor(root, seat)
+        let editor = self.shortcut_editor(root, seat);
+        let composing = editor
             .and_then(|id| self.selection_edit(id))
             .is_some_and(|edit| edit.composing());
+        let active_round = editor.is_some_and(|id| self.text_commit_is_ime(id));
         match event {
             InputEvent::KeyDown { stroke, repeat } => {
                 *repeat && self.input.ime.held_key(root, seat, stroke).is_some()
                     || composing
+                    || composition_key(stroke) && stroke.key == KeyCode::Escape && active_round
                     || composition_key(stroke)
                         && self.ending_composition(root, seat).is_some_and(|ending| {
                             ending.allow_escape || stroke.key != KeyCode::Escape
                         })
             }
             InputEvent::KeyUp { stroke } => self.input.ime.held_key(root, seat, stroke).is_some(),
-            InputEvent::Confirm { .. }
-            | InputEvent::Navigate { .. }
-            | InputEvent::Cancel { .. } => composing,
+            InputEvent::Confirm { .. } | InputEvent::Navigate { .. } => composing,
+            InputEvent::Cancel { .. } => active_round,
             _ => false,
         }
     }
@@ -183,9 +198,8 @@ impl UiTree {
         if !owned {
             return None;
         }
-        if composing
-            && (matches!(event, InputEvent::Cancel { .. })
-                || matches!(event, InputEvent::KeyDown { stroke, repeat: false } if composition_key(stroke) && stroke.key == KeyCode::Escape))
+        if (matches!(event, InputEvent::Cancel { .. })
+            || matches!(event, InputEvent::KeyDown { stroke, repeat: false } if composition_key(stroke) && stroke.key == KeyCode::Escape))
             && let Some(id) = target
         {
             let _ = self.cancel_preedit(root, id);
@@ -325,6 +339,22 @@ impl UiTree {
         }
         let available = self.is_available(root);
         let window_focused = self.window_has_focus(root);
+        let composition = if matches!(event, TextCommit(_)) {
+            match self.input.ime.dispatched.take() {
+                Some((surface, stamp))
+                    if surface == root
+                        && window_focused
+                        && self.shortcut_editor(root, seat) == Some(stamp.editor())
+                        && self.capture_ime_commit(stamp.editor()) == Some(stamp) =>
+                {
+                    Some(stamp)
+                }
+                Some(_) => return (CleanupOnly, InputResponse::default()),
+                None => None,
+            }
+        } else {
+            None
+        };
         if matches!(
             event,
             KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. }
@@ -463,6 +493,7 @@ impl UiTree {
         let ime_input = matches!(event, ImePreedit { .. })
             || matches!(event, TextCommit(_))
                 && editing.is_some_and(|id| self.text_commit_is_ime(id));
+        let rejected_ime_text = ime_input && matches!(&event, TextCommit(text) if text.is_empty());
         let cleanup = matches!(event, WindowFocus(_)) || released_space == Some(None);
         let mut accepts_text = false;
         let consumed = match event {
@@ -482,13 +513,20 @@ impl UiTree {
             } if window_focused || text.is_empty() && composing => editing.is_some_and(|id| {
                 let changed = self.preedit_text(root, id, &text, selection_utf16);
                 if changed {
+                    if let Some(stamp) = self.capture_ime_commit(id) {
+                        self.input.ime.dispatched = Some((root, stamp));
+                    }
                     self.cancel_key_chord_for_mount(root, seat, None);
                 }
                 changed
             }),
             TextCommit(text) if window_focused || composing => {
-                let accepted = editing
-                    .is_some_and(|id| self.commit_text(root, id, &text, ChangeSource::Keyboard));
+                let accepted = if let Some(stamp) = composition {
+                    self.commit_ime_text(root, stamp, &text, ChangeSource::Keyboard)
+                } else {
+                    editing
+                        .is_some_and(|id| self.commit_text(root, id, &text, ChangeSource::Keyboard))
+                };
                 if accepted {
                     self.cancel_key_chord_for_mount(root, seat, None);
                 }
@@ -744,6 +782,9 @@ impl UiTree {
                                 editing.is_some_and(|id| self.is_text_editing(id)) && !handled;
                             if accepts_text && let Some(id) = editing {
                                 self.resume_text_ime(root, id);
+                                if !self.text_commit_is_ime(id) {
+                                    self.input.ime.dispatched = None;
+                                }
                             }
                             handled || editing.is_some() && plain
                         }
@@ -790,6 +831,7 @@ impl UiTree {
                 consumed: consumed
                     || route_policy == InputRoutePolicy::UiOnly && available && window_focused,
                 accepts_text,
+                ime_owned: rejected_ime_text && consumed,
                 target: self
                     .focused_for_seat(seat)
                     .filter(|&id| self.can_interact_for_seat(root, seat, id, Interaction::Focus)),

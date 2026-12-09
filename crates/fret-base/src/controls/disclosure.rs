@@ -910,7 +910,7 @@ impl BaseRuntime {
         let Some(key) = input.key() else {
             return false;
         };
-        let seat = input.event.seat();
+        let seat = input.seat;
         let triggers = control
             .parts
             .iter()

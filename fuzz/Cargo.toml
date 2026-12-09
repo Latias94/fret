@@ -12,6 +12,10 @@ cargo-fuzz = true
 members = ["."]
 resolver = "2"
 
+[profile.test]
+# Corpus replays run full layout, text shaping, and accessibility checks at each committed frame.
+opt-level = 2
+
 [lints.rust]
 unsafe_code = "forbid"
 
@@ -24,6 +28,11 @@ fret-data = { path = "../crates/fret-data" }
 fret-test = { path = "../kits/fret-test", default-features = false, features = ["stateful"] }
 libfuzzer-sys = { version = "0.4", optional = true }
 serde_json = "1"
+
+[dev-dependencies]
+fret-datetime = { path = "../kits/fret-datetime", default-features = false }
+fret-game = { path = "../kits/fret-game" }
+fret-table = { path = "../kits/fret-table" }
 
 [[bin]]
 name = "parse_blueprint"

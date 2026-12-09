@@ -206,6 +206,79 @@ impl accesskit_consumer::TreeChangeHandler for IgnoreChanges {
 }
 
 #[test]
+fn calendar_publication_stays_bounded_across_civil_endpoints() {
+    const MONTHS: usize = 12;
+    let mut calendar = CalendarState::new(
+        Date::MIN,
+        CalendarOptions {
+            number_of_months: usize::MAX,
+            ..Default::default()
+        },
+    );
+    assert_eq!(calendar.month_grids().len(), MONTHS);
+    assert_eq!(
+        CalendarState::new(
+            Date::MIN,
+            CalendarOptions {
+                number_of_months: 0,
+                ..Default::default()
+            }
+        )
+        .month_grids()
+        .len(),
+        1
+    );
+
+    let mut store = DataStore::new();
+    let path = store.path("datetime.calendar");
+    let labels = CalendarLocaleLabels::default();
+    for edge in [Date::MIN, Date::MAX] {
+        calendar.focus_date(edge);
+        let forward = edge == Date::MAX;
+        let viewport_edge = if forward {
+            calendar.last_month()
+        } else {
+            calendar.month()
+        };
+        assert_eq!(viewport_edge, edge.first_of_month());
+        assert!(!calendar.can_navigate_page(forward, false));
+        assert_eq!(calendar.month_grids().len(), MONTHS);
+        assert!(publish_calendar(&mut store, path, &calendar, &labels));
+        let rows = store.get(path).unwrap().as_object().unwrap()["rows"]
+            .as_list()
+            .unwrap();
+        assert_eq!(rows.len(), MONTHS * 6);
+        let cells = rows
+            .iter()
+            .flat_map(|row| row.as_object().unwrap()["cells"].as_list().unwrap());
+        let dates: Vec<_> = cells
+            .map(|cell| {
+                let value = &cell.as_object().unwrap()["date"];
+                DateFormatSpec::ISO.parse(value.as_str().unwrap()).unwrap()
+            })
+            .collect();
+        assert!(dates.len() <= MONTHS * 42);
+        assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            if forward { dates.last() } else { dates.first() },
+            Some(&edge)
+        );
+        assert_eq!(
+            calendar
+                .month_grids()
+                .filter_map(|grid| grid.active_date())
+                .collect::<Vec<_>>(),
+            [edge]
+        );
+
+        let previous_start = calendar.month();
+        let _ = calendar.navigate_months(if forward { -1 } else { 1 });
+        assert_ne!(calendar.month(), previous_start);
+        assert_eq!(calendar.month_grids().len(), MONTHS);
+    }
+}
+
+#[test]
 fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     let labels = CalendarLocaleLabels {
         am: "Morning".into(),

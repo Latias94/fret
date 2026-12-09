@@ -776,6 +776,51 @@ fn undo_and_redo_follow_each_binding_commit_policy() {
 }
 
 #[test]
+fn escape_retires_the_composition_before_a_late_commit() {
+    for (clear_preedit, tick) in [(false, false), (true, false), (true, true)] {
+        let mut tree = UiTree::new();
+        let input = field(&mut tree, "ab", false);
+        bind(&mut tree, input, CommitPolicy::Change);
+        assert!(tree.set_focus_in(input, input));
+        commit(&mut tree, input, "c");
+        assert_actions(
+            &mut tree,
+            input,
+            &[(EditPhase::Commit, "abc", ChangeSource::Keyboard)],
+        );
+        assert!(tree.set_text_selection_utf16(input, [2, 1]));
+        preedit(&mut tree, input, "仮");
+        if clear_preedit {
+            preedit(&mut tree, input, "");
+        }
+        if tick {
+            let _ = tree.tick_animations(0.016);
+        }
+        press(&mut tree, input, KeyCode::Escape);
+        assert!(tree.marked_range_utf16(input).is_none());
+        assert!(!tree.text_commit_is_ime(input));
+        assert!(
+            !tree
+                .dispatch(
+                    input,
+                    InputEvent::TextCommit("遅".into()),
+                    Default::default()
+                )
+                .consumed
+        );
+        assert_eq!(draft(&tree, input), "abc");
+        assert_eq!(
+            tree.selected_range_utf16(input),
+            Some(Utf16Range::new(1, 2))
+        );
+        assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 1);
+        assert_actions(&mut tree, input, &[]);
+        undo(&mut tree, input);
+        assert_eq!(draft(&tree, input), "ab");
+    }
+}
+
+#[test]
 fn pointer_and_programmatic_blur_commit_preedit_after_escape_cancels() {
     use ChangeSource::{Keyboard, Mouse, Programmatic};
 
@@ -811,6 +856,7 @@ fn pointer_and_programmatic_blur_commit_preedit_after_escape_cancels() {
 
         preedit(&mut tree, root, "bei");
         preedit(&mut tree, root, "北京");
+        let origin = tree.capture_ime_commit(id).expect("composition stamp");
         assert_actions(&mut tree, id, &[]);
         if pointer {
             let _ = tree.dispatch(
@@ -830,6 +876,34 @@ fn pointer_and_programmatic_blur_commit_preedit_after_escape_cancels() {
         assert_eq!(tree.marked_range_utf16(id), None);
         assert_eq!(draft(&tree, id), "漢北京字");
         assert_actions(&mut tree, id, &[(EditPhase::Commit, "漢北京字", source)]);
+
+        bind(&mut tree, next, CommitPolicy::Change);
+        let selection = tree.selected_range_utf16(next);
+        assert!(!tree.commit_ime_text(root, origin, "北京", Keyboard));
+        assert!(
+            !tree
+                .dispatch(
+                    root,
+                    InputEvent::TextCommit("北京".into()),
+                    Default::default()
+                )
+                .consumed
+        );
+        assert_eq!(draft(&tree, next), "");
+        assert_eq!(tree.selected_range_utf16(next), selection);
+        assert_actions(&mut tree, next, &[]);
+        let typed = tree.dispatch(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Character("b".into()), Modifiers::default()),
+                repeat: false,
+            },
+            Default::default(),
+        );
+        assert!(typed.accepts_text);
+        commit(&mut tree, root, "b");
+        assert_eq!(draft(&tree, next), "b");
+        assert_actions(&mut tree, next, &[(EditPhase::Commit, "b", Keyboard)]);
 
         assert!(tree.set_focus_in(root, id));
         undo(&mut tree, root);

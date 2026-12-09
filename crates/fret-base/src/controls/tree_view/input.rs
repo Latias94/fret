@@ -86,8 +86,8 @@ impl BaseRuntime {
         {
             return false;
         }
-        if let Some((offset, origin)) = reveal {
-            rows.scroll_to(tree, offset, origin);
+        if let Some(offset) = reveal {
+            rows.scroll_to(tree, offset, rows.viewport(tree, view.row_height));
         }
         tree.request_anim_frame(surface);
         true
@@ -790,7 +790,8 @@ impl BaseRuntime {
                 let (Some(rows), Ok(axis)) = (&view.rows, view.axis()) else {
                     return false;
                 };
-                let (_, extent, _) = rows.viewport(input.tree, view.row_height);
+                let viewport = rows.viewport(input.tree, view.row_height);
+                let (_, extent) = viewport.visible(&axis, viewport.offset);
                 let down = *key == KeyCode::PageDown;
                 let current_offset = axis.prefix(current.index);
                 let destination = if down {

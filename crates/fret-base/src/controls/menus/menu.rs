@@ -18,6 +18,97 @@ pub(super) struct MenuOpening {
     pub(super) hovered: bool,
 }
 
+#[cfg(test)]
+mod tests {
+    use fret_data::{DataStore, parse_blueprint};
+
+    use super::*;
+    use crate::PortDelta;
+
+    #[test]
+    fn retiring_a_deep_menu_chain_settles_each_branch_in_postorder() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let depth = 30;
+                let mut source = String::from("@fret(1)\ntemplate Main {\n");
+                for index in 0..depth {
+                    use std::fmt::Write;
+                    writeln!(
+                        source,
+                        "menu {{ key: \"menu-{index}\"; box @part(trigger); col @part(content) {{"
+                    )
+                    .unwrap();
+                    if index == 0 {
+                        source.push_str(
+                            "menu { key: \"first\"; box @part(trigger); col @part(content) }\n",
+                        );
+                    }
+                }
+                source.push_str(&"} }\n".repeat(depth - 1));
+                source.push_str(
+                    "menu { key: \"last\"; box @part(trigger); col @part(content) }\n} } }\n",
+                );
+
+                let mut tree = UiTree::new();
+                let mut store = DataStore::new();
+                let mut base = BaseRuntime::default();
+                let mount = base
+                    .mount(
+                        &mut tree,
+                        &mut store,
+                        parse_blueprint(&source).unwrap(),
+                        "Main",
+                        Default::default(),
+                    )
+                    .unwrap();
+                let id = |key: &str| {
+                    base.control(tree.find_by_key(mount.root(), key).unwrap())
+                        .unwrap()
+                };
+                let parent = id("menu-0");
+                let mut expected = vec![id("first")];
+                expected.extend((1..depth).rev().map(|index| id(&format!("menu-{index}"))));
+                expected.push(id("last"));
+
+                for close in [true, false] {
+                    for &id in &expected {
+                        base.publish_value(id, UiValue::Bool(true), 0, ChangeSource::Programmatic);
+                    }
+                    if close {
+                        let Behavior::Menus(menu) = &mut base.controls[parent].behavior else {
+                            unreachable!()
+                        };
+                        menu.open.set_requested_open(true);
+                    }
+                    base.take_delta();
+                    if close {
+                        base.project(&mut tree, parent);
+                    } else {
+                        base.retire_menus(&mut tree, parent);
+                    }
+                    let settled: Vec<_> = base
+                        .take_delta()
+                        .ports
+                        .into_iter()
+                        .filter_map(|delta| match delta {
+                            PortDelta::ValueChanged {
+                                control,
+                                current: UiValue::Bool(false),
+                                ..
+                            } => Some(control),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(settled, expected);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
 impl BaseRuntime {
     pub(super) fn enclosing_menu(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {
         std::iter::successors(tree.parent(node), |&node| tree.parent(node)).find_map(|node| {
@@ -54,6 +145,10 @@ impl BaseRuntime {
     }
 
     pub(in crate::runtime) fn sync_menus(&mut self, tree: &mut UiTree, id: ControlId) {
+        self.sync_menu(tree, id, true);
+    }
+
+    fn sync_menu(&mut self, tree: &mut UiTree, id: ControlId, retire_children: bool) {
         if self.controls[id].spec.kind == ControlKind::MenuItemRadio {
             self.retire_stale_menu_radio_group(tree, id);
         }
@@ -117,7 +212,7 @@ impl BaseRuntime {
                 parent.children.push(id);
             }
         }
-        if retiring {
+        if retiring && retire_children {
             self.retire_menu_children(tree, id, accepted_close);
         }
         let control = &self.controls[id];
@@ -489,18 +584,32 @@ impl BaseRuntime {
         let Behavior::Menus(menu) = &self.controls[parent].behavior else {
             return;
         };
-        let children = menu.children.clone();
-        for id in children {
+        enum Visit {
+            Enter(ControlId),
+            Retire(ControlId),
+        }
+        let mut pending = SmallVec::<[Visit; 8]>::new();
+        pending.extend(menu.children.iter().rev().copied().map(Visit::Enter));
+        while let Some(visit) = pending.pop() {
+            let id = match visit {
+                Visit::Enter(id) => {
+                    if let Some(control) = self.controls.get(id)
+                        && let Behavior::Menus(menu) = &control.behavior
+                        && menu.popup()
+                    {
+                        pending.push(Visit::Retire(id));
+                        pending.extend(menu.children.iter().rev().copied().map(Visit::Enter));
+                    }
+                    continue;
+                }
+                Visit::Retire(id) => id,
+            };
             let Some(control) = self.controls.get(id) else {
                 continue;
             };
-            let Behavior::Menus(menu) = &control.behavior else {
-                continue;
-            };
-            if !menu.popup() {
+            if !matches!(&control.behavior, Behavior::Menus(menu) if menu.popup()) {
                 continue;
             }
-            self.retire_menu_children(tree, id, accepted_close);
             if let Some(close) = self.take_delegated_menu_close(tree, id, accepted_close) {
                 self.delegated_menu_closes.push(MenuSwitch(close));
             }
@@ -523,7 +632,8 @@ impl BaseRuntime {
                 revision,
                 ChangeSource::Programmatic,
             );
-            self.project(tree, id);
+            self.sync_menu(tree, id, false);
+            self.project_synced_control(tree, id);
         }
     }
 

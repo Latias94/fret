@@ -95,7 +95,7 @@ impl PendingDrag {
 #[derive(Debug, Default)]
 pub struct DockInputController {
     pending_drag: Option<PendingDrag>,
-    active_button: Option<PointerButton>,
+    primary_press: bool,
 }
 
 impl DockInputController {
@@ -104,10 +104,12 @@ impl DockInputController {
     }
 
     pub fn has_active_gesture(&self, dock: &Dockspace) -> bool {
-        self.pending_drag.is_some() || dock.has_active_gesture()
+        self.primary_press || dock.has_active_gesture()
     }
 
     /// Handles a pointer button press on `surface`.
+    /// A primary press routed to [`PointerRoute::Dock`] owns the continuation. The host
+    /// retains that contact's physical press and forwards only its move, release or cancel.
     #[allow(clippy::too_many_arguments)]
     pub fn pointer_down(
         &mut self,
@@ -145,13 +147,17 @@ impl DockInputController {
                 _ => Ok((PointerRoute::Dock, outcome)),
             };
         }
+        if self.primary_press && !matches!(hit, SurfaceHit::Pane { .. } | SurfaceHit::PopupBackdrop)
+        {
+            return Ok((PointerRoute::Blocked, outcome));
+        }
 
         let sid = surface.surface();
         let layout = surface.layout();
         if let Some(fid) = hit.background_floating() {
             outcome.repaint |= dock.bring_floating_to_front(sid, fid)?;
         }
-        match hit {
+        let routed: Result<_, DockError> = match hit {
             SurfaceHit::PopupRow { tabs_node, key } => {
                 let changed = dock.select_tab(tabs_node, key)?;
                 if let Some(strip) = surface.strip(tabs_node) {
@@ -176,7 +182,6 @@ impl DockInputController {
                     .begin_floating_resize(sid, floating, edge, point)
                     .is_ok()
                 {
-                    self.active_button = Some(button);
                     outcome.repaint = true;
                     outcome.manipulating = true;
                 }
@@ -197,7 +202,6 @@ impl DockInputController {
                         grab_offset,
                         size: (fl.outer_bounds.width(), fl.outer_bounds.height()),
                     });
-                    self.active_button = Some(button);
                     outcome.manipulating = true;
                 }
                 outcome.repaint |= raised;
@@ -220,7 +224,6 @@ impl DockInputController {
                     )
                     .is_ok()
                 {
-                    self.active_button = Some(button);
                     outcome.repaint = true;
                     outcome.manipulating = true;
                 }
@@ -243,7 +246,6 @@ impl DockInputController {
                     .begin_junction_resize(sid, id, point, layout.bounds, layout.direction, metrics)
                     .is_ok()
                 {
-                    self.active_button = Some(button);
                     outcome.repaint = true;
                     outcome.manipulating = true;
                 }
@@ -255,7 +257,6 @@ impl DockInputController {
                     .begin_splitter_resize(sid, id, point, layout.bounds, layout.direction, metrics)
                     .is_ok()
                 {
-                    self.active_button = Some(button);
                     outcome.repaint = true;
                     outcome.manipulating = true;
                 }
@@ -285,7 +286,6 @@ impl DockInputController {
                         origin: point,
                         grab_offset,
                     });
-                    self.active_button = Some(button);
                     outcome.repaint |= changed || scrolled;
                     outcome.take_effects(dock);
                     outcome.focus_item = outcome.focus_item.or_else(|| key.item());
@@ -310,7 +310,7 @@ impl DockInputController {
                         outcome.repaint |=
                             chrome.scroll_tab_strip(tabs_node, -TAB_SCROLL_STEP_PX, strip);
                     }
-                    Ok((PointerRoute::Dock, outcome))
+                    Ok((PointerRoute::Blocked, outcome))
                 }
                 TabStripHit::ScrollForward => {
                     chrome.close_popup();
@@ -318,7 +318,7 @@ impl DockInputController {
                         outcome.repaint |=
                             chrome.scroll_tab_strip(tabs_node, TAB_SCROLL_STEP_PX, strip);
                     }
-                    Ok((PointerRoute::Dock, outcome))
+                    Ok((PointerRoute::Blocked, outcome))
                 }
                 TabStripHit::OverflowMenu => {
                     if chrome.open_popup_node() == Some(tabs_node) {
@@ -349,7 +349,6 @@ impl DockInputController {
                         origin: point,
                         grab_offset,
                     });
-                    self.active_button = Some(button);
                     outcome.manipulating = true;
                     Ok((PointerRoute::Dock, outcome))
                 }
@@ -366,7 +365,12 @@ impl DockInputController {
                 },
                 outcome,
             )),
+        };
+        let (route, outcome) = routed?;
+        if route == PointerRoute::Dock {
+            self.primary_press = true;
         }
+        Ok((route, outcome))
     }
 
     /// Advances an active or pending drag/resize gesture on pointer motion.
@@ -425,7 +429,6 @@ impl DockInputController {
                         )
                         .is_err()
                     {
-                        self.active_button = None;
                         return Ok(outcome);
                     }
                 }
@@ -438,7 +441,6 @@ impl DockInputController {
                         .begin_drag(DragSource::Tabs(tabs_node), sid, grab_offset, None)
                         .is_err()
                     {
-                        self.active_button = None;
                         return Ok(outcome);
                     }
                 }
@@ -512,10 +514,10 @@ impl DockInputController {
         _metrics: &dyn LayoutMetrics,
     ) -> Result<DockInputOutcome, DockError> {
         let mut outcome = DockInputOutcome::default();
-        if self.active_button != Some(button) {
+        if button != PointerButton::Primary || !self.primary_press {
             return Ok(outcome);
         }
-        self.active_button = None;
+        self.primary_press = false;
         if self.pending_drag.take().is_some() {
             return Ok(outcome);
         }
@@ -584,9 +586,8 @@ impl DockInputController {
 
     /// Cancels all pending and active dock gestures and closes any overflow popup.
     pub fn cancel(&mut self, dock: &mut Dockspace, chrome: &mut DockChromeState) -> bool {
-        let had = self.pending_drag.take().is_some()
-            | self.active_button.take().is_some()
-            | dock.has_active_gesture();
+        self.pending_drag = None;
+        let had = std::mem::take(&mut self.primary_press) | dock.has_active_gesture();
         dock.cancel_all_gestures();
         let closed_popup = chrome.close_popup();
         had || closed_popup

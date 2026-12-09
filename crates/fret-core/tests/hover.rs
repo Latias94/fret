@@ -1,11 +1,13 @@
 use fret_core::EventKind;
-use fret_core::behaviors::{Curve, Layer, LayerKind, MotionProperty, TransitionSpec};
+use fret_core::behaviors::{
+    Curve, Layer, LayerKind, MotionProperty, Placement, PlacementSide, TransitionSpec,
+};
 use fret_core::input::{PointerDispatchOptions, PointerPhase};
 use fret_core::layout::{Display, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
 use fret_core::{
-    ActionId, CursorIcon, DispatchOptions, FocusMode, InputDeviceId, InputEvent, NodeId, NodeKind,
-    NodeStyle, PointerButton, PointerFilter, PointerId, PseudoState, ScrollPhase, Transform2d,
-    UiAction, UiTree,
+    ActionId, ActiveInputDevice, CursorIcon, DispatchOptions, FocusMode, InputDeviceId, InputEvent,
+    NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerFilter, PointerId,
+    PseudoState, ScrollPhase, SeatId, Transform2d, UiAction, UiTree,
 };
 use fret_render::{BorderWidths, Color, Rect};
 
@@ -93,6 +95,108 @@ fn hovered(tree: &UiTree, id: NodeId) -> bool {
 
 fn layer(id: NodeId, kind: LayerKind) -> Layer {
     Layer::new(id, kind)
+}
+
+fn assert_submenu_corridor_retires_on_modality_change(modality: ActiveInputDevice) {
+    for tick in [true, false] {
+        let mut tree = UiTree::new();
+        let mut spawn = |size: [f32; 2]| {
+            tree.spawn(
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(size[0]);
+                    style.height = Length::Px(size[1]);
+                }),
+            )
+        };
+        let surface = spawn([200.0, 120.0]);
+        let menu = spawn([30.0, 25.0]);
+        let anchor = spawn([30.0, 20.0]);
+        let submenu = spawn([60.0, 40.0]);
+        tree.append_child(menu, anchor).unwrap();
+        tree.open_layer(surface, layer(menu, LayerKind::Menu))
+            .unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 120.0])));
+        tree.open_layer(
+            surface,
+            layer(submenu, LayerKind::Menu).with(|layer| {
+                layer.parent_layer = Some(menu);
+                layer.anchor = Some(anchor);
+                layer.placement = Some(Placement {
+                    side: PlacementSide::Right,
+                    gap: 56.0,
+                    ..Default::default()
+                });
+            }),
+        )
+        .unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 120.0])));
+        let anchor_bounds = tree.visual_bounds(anchor).unwrap();
+        let aim = [
+            anchor_bounds.x + anchor_bounds.width - 1.0,
+            anchor_bounds.y + 10.0,
+        ];
+        let gap = [aim[0] + 20.0, aim[1]];
+        let next = [gap[0] + 20.0, aim[1]];
+        for point in [gap, next] {
+            assert_eq!(tree.hit_test(surface, point), None);
+        }
+        let mouse_move = |tree: &mut UiTree, point| {
+            tree.dispatch(
+                surface,
+                PointerPhase::Move([20.0, 0.0]).at(MOUSE, point),
+                Default::default(),
+            )
+        };
+        assert_eq!(mouse_move(&mut tree, aim).target, Some(anchor));
+        assert_eq!(mouse_move(&mut tree, gap).target, Some(anchor));
+        assert!(tree.pointer_hovers(MOUSE, anchor));
+
+        let switch = match modality {
+            ActiveInputDevice::Gamepad => InputEvent::Navigate {
+                device: modality,
+                direction: NavDirection::Up,
+                seat: SeatId::PRIMARY,
+            },
+            ActiveInputDevice::Pen => {
+                PointerPhase::Move([0.0, 2.0]).at(PointerId::Pen(1), [180.0, 100.0])
+            }
+            ActiveInputDevice::Touch => {
+                PointerPhase::Down(PointerButton::Primary).at(PointerId::Touch(1), [180.0, 100.0])
+            }
+            _ => unreachable!(),
+        };
+        let _ = tree.dispatch(surface, switch, Default::default());
+        assert_eq!(tree.active_input_device(), modality);
+        assert!(!tree.pointer_hovers(MOUSE, anchor));
+        assert!(tree.layer_open_generation(submenu).is_some());
+        if tick {
+            let _ = tree.tick_animations(0.01);
+        }
+        assert_eq!(
+            mouse_move(&mut tree, next).target,
+            None,
+            "{modality:?}, tick={tick}"
+        );
+        assert_eq!(tree.active_input_device(), ActiveInputDevice::Mouse);
+        assert_eq!(tree.pointer_hit_in(surface, MOUSE), None);
+        assert!(!tree.pointer_hovers(MOUSE, anchor));
+    }
+}
+
+#[test]
+fn gamepad_input_retires_the_mouse_submenu_corridor() {
+    assert_submenu_corridor_retires_on_modality_change(ActiveInputDevice::Gamepad);
+}
+
+#[test]
+fn pen_input_retires_the_mouse_submenu_corridor() {
+    assert_submenu_corridor_retires_on_modality_change(ActiveInputDevice::Pen);
+}
+
+#[test]
+fn touch_down_retires_the_mouse_submenu_corridor() {
+    assert_submenu_corridor_retires_on_modality_change(ActiveInputDevice::Touch);
 }
 
 #[test]

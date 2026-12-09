@@ -1,10 +1,13 @@
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, RowKey, WriteOutcome, WriteRejection};
 use fret_core::{
     ActiveInputDevice, ChangeSource, EditMode, EditPhase, FocusMode, InputEvent, KeyCode,
-    KeyStroke, Modifiers, NavDirection, NodeId, PseudoState, SeatId, ShortcutPlatform, UiAction,
-    UiTree,
+    KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, NodeStyle, PseudoState, SeatId,
+    ShortcutPlatform, UiAction, UiTree,
+    behaviors::{Layer, LayerKind},
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue, frame::SurfaceFrame, parse_blueprint, patch::MountedBlueprint,
+};
 
 struct TestUi {
     tree: UiTree,
@@ -673,6 +676,84 @@ template Main {
     assert!(!ui.tree.is_available(close));
     ui.assert_focus("b");
     assert_eq!(ui.value().as_str(), Some("a"));
+}
+
+#[test]
+fn a_secondary_seat_restores_a_replaced_close_or_the_next_tab_after_modal_close() {
+    let source = r#"
+@fret(1)
+state old_close: Bool = true
+state show_tab: Bool = true
+state dirty: Bool = false
+template Main {
+    col {
+        tabs { key: "tabs"; default-value: "a"
+            box @part(tab) { key: "a"; dirty: dirty }
+            if (show_tab) {
+                box @part(tab) { key: "b"; closable: true }
+                if (old_close) {
+                    box @part(close) { key: "old-close"; item-key: "b" }
+                } else {
+                    box @part(close) { key: "new-close"; item-key: "b" }
+                }
+            }
+            box @part(tab) { key: "c" }
+        }
+    }
+}
+"#;
+    for remove_tab in [false, true] {
+        for refresh_first in [false, true] {
+            let mut ui = TestUi::new(source);
+            let surface = ui.mount.root();
+            let seat = SeatId(7);
+            ui.focus("a");
+            let close = ui.node("old-close");
+            assert!(ui.tree.set_focus_for_seat(surface, seat, close));
+            let modal = ui
+                .tree
+                .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+                .unwrap();
+            ui.tree
+                .open_layer_for_seat(surface, Layer::new(modal, LayerKind::Modal), seat)
+                .unwrap();
+            assert_eq!(ui.tree.focused_for_seat(seat), Some(modal));
+
+            ui.set(if remove_tab { "show_tab" } else { "old_close" }, false);
+            assert!(ui.tree.kind(close).is_none());
+            ui.set("dirty", true);
+            assert!(ui.tree.close_layer(modal));
+            assert_eq!(ui.tree.focused_for_seat(seat), Some(ui.node("tabs")));
+            let expected = ui.node(if remove_tab { "c" } else { "new-close" });
+
+            if refresh_first {
+                fret_base::UiSurfaceRuntime::new(
+                    SurfaceFrame {
+                        tree: &mut ui.tree,
+                        store: &mut ui.store,
+                        text: &mut Default::default(),
+                        paint_cache: &mut Default::default(),
+                        draw_list: &mut Default::default(),
+                    },
+                    &mut ui.base,
+                )
+                .refresh_input_state();
+                assert_eq!(
+                    ui.tree.focused_for_seat(seat),
+                    Some(expected),
+                    "{remove_tab}"
+                );
+            }
+            ui.set("dirty", false);
+            assert_eq!(
+                ui.tree.focused_for_seat(seat),
+                Some(expected),
+                "{remove_tab}, {refresh_first}"
+            );
+            ui.assert_focus("a");
+            assert_eq!(ui.value().as_str(), Some("a"));
+        }
+    }
 }
 
 const CLOSABLE: &str = r#"

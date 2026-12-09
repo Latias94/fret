@@ -149,7 +149,7 @@ impl BaseRuntime {
         let contact = (surface, (device, pointer));
         let previous = self.tab_close_presses.remove(&contact);
         let source = input.source();
-        let seat = input.event.seat();
+        let seat = input.seat;
         let tree = &mut *input.tree;
         if !down
             && tree
@@ -203,7 +203,7 @@ impl BaseRuntime {
 
     pub(super) fn route_tabs_close(&mut self, input: &mut RoutedInput<'_>) -> bool {
         self.update_tab_close_widths(input);
-        let seat = input.event.seat();
+        let seat = input.seat;
         if let InputEvent::PointerUp {
             id: pointer,
             point,

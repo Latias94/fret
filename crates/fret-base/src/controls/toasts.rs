@@ -1513,13 +1513,13 @@ impl BaseRuntime {
                     deck.release = result.release;
                 }
             }
-            let focused = input.tree.focused_for_seat(input.event.seat());
+            let focused = input.tree.focused_for_seat(input.seat);
             let focus_changed = input.before != focused;
             if focus_changed
                 && focused.is_some_and(|node| within(input.tree, node, root))
                 && let Some(previous) = input.before.filter(|&node| !within(input.tree, node, root))
             {
-                let seat = input.event.seat();
+                let seat = input.seat;
                 deck.prior_focus.retain(|(owner, _, _)| *owner != seat);
                 deck.prior_focus
                     .push((seat, previous, input.tree.semantics_id(previous)));
@@ -1558,7 +1558,7 @@ impl BaseRuntime {
                 .filter(|owner| owner.part == TOAST_DISMISS)
             && input.tree.can_interact_for_seat(
                 input.surface,
-                input.event.seat(),
+                input.seat,
                 target,
                 Interaction::Activate,
             )

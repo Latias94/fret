@@ -15,7 +15,9 @@ pub struct ColumnDropSlot {
 
 #[derive(Debug)]
 pub(super) struct PointerGesture {
+    device: InputDeviceId,
     pointer: PointerId,
+    seat: SeatId,
     owner: OccupantId,
     start: [f32; 2],
     point: [f32; 2],
@@ -36,7 +38,8 @@ impl PointerGesture {
     }
 
     fn captured(&self, tree: &UiTree) -> bool {
-        self.owner.is_live_in(tree) && tree.pointer_capture(self.pointer) == Some(self.capture())
+        self.owner.is_live_in(tree)
+            && tree.pointer_capture_for_device(self.device, self.pointer) == Some(self.capture())
     }
 }
 
@@ -207,13 +210,15 @@ impl MountedTable {
         response: &mut InputResponse,
     ) -> bool {
         if let Some(mut gesture) = self.gesture.take() {
-            let up = matches!(*event, InputEvent::PointerUp { id, button: PointerButton::Primary, .. } if id == gesture.pointer);
-            let cancelled = matches!(*event, InputEvent::PointerCancel { id } if id == gesture.pointer)
-                || matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape)
-                || matches!(
-                    event,
-                    InputEvent::WindowFocus(false) | InputEvent::Cancel { .. }
-                );
+            let owns_pointer = response.pointer_device == gesture.device && !response.suppressed;
+            let up = owns_pointer
+                && matches!(*event, InputEvent::PointerUp { id, button: PointerButton::Primary, .. } if id == gesture.pointer);
+            let cancelled = (owns_pointer
+                && matches!(*event, InputEvent::PointerCancel { id } if id == gesture.pointer))
+                || response.seat == gesture.seat
+                    && (matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape)
+                        || matches!(event, InputEvent::Cancel { .. }))
+                || matches!(event, InputEvent::WindowFocus(false));
             if cancelled || !self.gesture_current(tree, &gesture) {
                 let active = gesture.active;
                 self.end_pointer_gesture(tree, gesture, false);
@@ -223,8 +228,9 @@ impl MountedTable {
             if up {
                 if gesture.active {
                     let commit = response.target == Some(gesture.owner.node)
-                        && tree.pointer_capture(gesture.pointer).is_none()
-                        && !response.suppressed;
+                        && tree
+                            .pointer_capture_for_device(gesture.device, gesture.pointer)
+                            .is_none();
                     if commit && let InputEvent::PointerUp { point, .. } = *event {
                         gesture.point = point;
                         self.update_pointer_gesture(tree, &mut gesture);
@@ -241,6 +247,7 @@ impl MountedTable {
                 return true;
             }
             if let InputEvent::PointerMove { id, point, .. } = *event
+                && owns_pointer
                 && id == gesture.pointer
             {
                 gesture.point = point;
@@ -312,7 +319,9 @@ impl MountedTable {
             return false;
         };
         self.gesture = Some(PointerGesture {
+            device: response.pointer_device,
             pointer: id,
+            seat: response.seat,
             owner,
             start: point,
             point,
@@ -339,14 +348,16 @@ impl MountedTable {
     }
 
     fn capture_gesture(&self, tree: &mut UiTree, gesture: &mut PointerGesture) -> bool {
-        if tree.drag_session().is_some()
-            || tree
-                .pointer_capture(gesture.pointer)
-                .is_some_and(|capture| {
-                    capture.cancel_on_escape
-                        || capture.pointer_lock
-                        || capture.button != PointerButton::Primary
-                })
+        let device = gesture.device;
+        if tree.active_transfer_drags().any(|transfer| {
+            transfer.key.device == device && transfer.key.pointer == gesture.pointer
+        }) || tree
+            .pointer_capture_for_device(device, gesture.pointer)
+            .is_some_and(|capture| {
+                capture.cancel_on_escape
+                    || capture.pointer_lock
+                    || capture.button != PointerButton::Primary
+            })
         {
             return false;
         }
@@ -358,12 +369,12 @@ impl MountedTable {
             return false;
         };
         let spec = edit_capture(gesture.pointer, owner);
-        if !tree.capture_edit_pointer(spec)
+        if !tree.capture_edit_pointer_for_device(device, spec)
             && (!tree
-                .pointer_capture(gesture.pointer)
+                .pointer_capture_for_device(device, gesture.pointer)
                 .is_some_and(|capture| capture.target == gesture.owner.node)
-                || !tree.transfer_pointer_capture(gesture.pointer, owner)
-                || !tree.capture_edit_pointer(spec))
+                || !tree.transfer_pointer_capture_for_device(device, gesture.pointer, owner)
+                || !tree.capture_edit_pointer_for_device(device, spec))
         {
             return false;
         }
@@ -386,11 +397,10 @@ impl MountedTable {
                     return;
                 };
                 rect.end = viewport.content_point(point);
-                let access =
-                    self.interaction(tree, tree.interaction_root(self.root), SeatId::PRIMARY);
+                let access = self.interaction(tree, tree.interaction_root(self.root), gesture.seat);
                 let (rows, cells) = (&self.rows, &self.cells);
                 self.table.preview_marquee_with(
-                    SeatId::PRIMARY,
+                    gesture.seat,
                     *rect,
                     |key| {
                         access.allows(rows, &TableRowKey::Data(key.clone()), Interaction::Activate)
@@ -503,14 +513,18 @@ impl MountedTable {
                 }
                 GestureKind::Marquee(rect) => {
                     if commit {
-                        self.table.finish_marquee(SeatId::PRIMARY, rect.target);
+                        self.table.finish_marquee(gesture.seat, rect.target);
                     } else {
-                        self.table.cancel_marquee(SeatId::PRIMARY, rect.target);
+                        self.table.cancel_marquee(gesture.seat, rect.target);
                     }
                 }
             }
             if gesture.captured(tree) {
-                tree.reset_interactive_state(gesture.owner.node);
+                let _ = tree.release_pointer_capture_for_device(
+                    gesture.device,
+                    gesture.pointer,
+                    gesture.owner.node,
+                );
             }
         }
         self.drop_slot = None;

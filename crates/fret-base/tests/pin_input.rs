@@ -518,6 +518,59 @@ fn invalid_ime_commit_restores_the_selected_text() {
 }
 
 #[test]
+fn invalid_ime_commit_owns_the_entire_confirm_key_press() {
+    let skin = INLINE_SLOTS.replace(
+        "key: \"editor\";",
+        "key: \"editor\"; on submit => emit submit_pin();",
+    );
+    let source = source(
+        r#"action submit_pin() = "pin.submit""#,
+        r#"length: 3; pattern: "numeric"; default-value: "12";"#,
+        &skin,
+    );
+    let mut ui = PinUi::mount(&source, DataStore::new());
+    let editor = ui.focus();
+    ui.select([0, 1]);
+    assert!(
+        ui.dispatch(InputEvent::ImePreedit {
+            text: "あ".into(),
+            selection_utf16: None,
+        })
+        .consumed
+    );
+    let commit = ui.type_text("あ");
+    assert!(commit.consumed && commit.ime_owned);
+    assert!(ui.tree.marked_range_utf16(editor).is_none());
+    assert_eq!(ui.draft(), "12");
+    assert_eq!(
+        ui.tree.selected_range_utf16(editor),
+        Some(Utf16Range::new(0, 1))
+    );
+
+    let stroke = KeyStroke::logical(KeyCode::Enter, Modifiers::default());
+    for event in [
+        InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        },
+        InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: true,
+        },
+        InputEvent::KeyUp { stroke },
+    ] {
+        let response = ui.dispatch(event);
+        assert!(response.consumed && response.ime_owned, "{response:?}");
+        assert!(ui.actions().is_empty());
+    }
+    assert!(!ui.key(KeyCode::Enter).ime_owned);
+    assert!(
+        matches!(ui.actions().as_slice(), [UiAction::Trigger { action, source, .. }]
+        if *source == editor && ui.store.action_interner().resolve(*action) == Some("pin.submit"))
+    );
+}
+
+#[test]
 fn publishing_focus_styles_preserves_the_pin_editor_session() {
     let skin = INLINE_SLOTS.replace(
         "key: \"editor\";",

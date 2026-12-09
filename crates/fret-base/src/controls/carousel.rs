@@ -421,7 +421,7 @@ impl Carousel {
             let origin = EditOrigin {
                 target: root,
                 surface: input.surface,
-                seat: input.event.seat(),
+                seat: input.seat,
                 source: input.source(),
             };
             Self::commit(

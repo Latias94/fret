@@ -496,21 +496,33 @@ impl BaseRuntime {
         if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
             return;
         }
-        for request in tree.take_logical_focus_restores(|owner| {
-            self.control(owner).is_some() || self.part_owner(owner).is_some()
-        }) {
+        for request in
+            tree.take_logical_focus_restores(|owner| self.logical_focus_handler(owner).is_some())
+        {
             if !request.is_current(tree) {
                 continue;
             }
-            let Some((id, _)) = self.target(tree, request.owner) else {
+            let Some(id) = self.logical_focus_handler(request.owner) else {
                 continue;
             };
-            if self.tree_view(id).is_some() {
-                self.restore_tree_item(tree, id, request);
-            } else if self.collection(id).is_some() {
-                self.restore_collection_item(tree, id, request);
+            match &self.controls[id].behavior {
+                Behavior::TreeView(_) => self.restore_tree_item(tree, id, request),
+                Behavior::Collection(_) => self.restore_collection_item(tree, id, request),
+                Behavior::Tabs(tabs) => tabs.restore_focus_request(tree, request),
+                _ => {}
             }
         }
+    }
+
+    fn logical_focus_handler(&self, owner: NodeId) -> Option<ControlId> {
+        self.control(owner)
+            .or_else(|| self.part_owner(owner).map(|part| part.control))
+            .filter(|&id| {
+                matches!(
+                    self.controls[id].behavior,
+                    Behavior::TreeView(_) | Behavior::Collection(_) | Behavior::Tabs(_)
+                )
+            })
     }
 
     fn settle_mount_controls(
@@ -1190,6 +1202,10 @@ impl BaseRuntime {
                 _ => {}
             }
         }
+        self.project_synced_control(tree, id);
+    }
+
+    fn project_synced_control(&mut self, tree: &mut UiTree, id: ControlId) {
         if let (Some(projector), Some(control)) = (&self.projector, self.controls.get(id)) {
             control.behavior.project(projector, tree, control);
         }

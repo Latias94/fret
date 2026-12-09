@@ -99,6 +99,7 @@ pub(super) struct OpenLayer {
     return_focus: SmallVec<[ReturnFocus; 1]>,
     menu_group: NodeId,
     dismiss_attempt: Option<DismissAttempt>,
+    exit_editing: LayerClose,
     command_seat: Option<SeatId>,
     command_openings: SmallVec<[(SeatId, Arc<CommandContext>); 1]>,
     pub(super) measured: Option<[f32; 2]>,
@@ -799,6 +800,7 @@ impl UiTree {
             return_focus,
             menu_group,
             dismiss_attempt: None,
+            exit_editing: LayerClose::Cancel,
             command_seat,
             command_openings,
             measured: None,
@@ -1063,15 +1065,54 @@ impl UiTree {
         seat: SeatId,
         editing: LayerClose,
     ) -> bool {
-        if !self.layers.contains(root) {
+        let exiting = self.pseudo_state(root).contains(PseudoState::EXITING);
+        let Some(entry) = self.layers.open_layer_mut(root) else {
             return false;
+        };
+        if exiting {
+            return true;
         }
-        if self.pseudo_state(root).contains(PseudoState::EXITING)
-            || self.start_exit_for_seat(root, source, seat)
-        {
+        entry.exit_editing = editing;
+        if self.start_exit_for_seat(root, source, seat) {
             return true;
         }
         self.close_layer_internal(root, editing, true)
+    }
+
+    fn layer_exit_editing(&self, root: NodeId) -> LayerClose {
+        self.layers
+            .open_layer(root)
+            .map_or(LayerClose::Cancel, |entry| entry.exit_editing)
+    }
+
+    pub(super) fn settle_layer_exit_edits(&mut self, root: NodeId) {
+        if self.text_edits.is_empty() || !matches!(self.layer_exit_editing(root), LayerClose::Blur)
+        {
+            return;
+        }
+        let mut pending: SmallVec<[NodeId; 16]> = smallvec::smallvec![root];
+        while let Some(id) = pending.pop() {
+            if self.is_text_editing(id) {
+                self.blur_text(id, ChangeSource::Programmatic);
+            }
+            pending.extend(self.inline_children(id));
+        }
+    }
+
+    pub(super) fn reopen_exiting_layer(
+        &mut self,
+        surface: NodeId,
+        layer: Layer,
+    ) -> Result<(), TreeError> {
+        let seat = self
+            .scope_tree
+            .presentation_scope(layer.root)
+            .and_then(|scope| scope.opening_seat);
+        if self.layers.portals.contains_key(&layer.root) {
+            self.reopen_portal(layer, seat.ok_or(TreeError::InvalidLayer)?)
+        } else {
+            self.open_layer_inner(surface, layer, None, None, seat)
+        }
     }
 
     pub(super) fn close_layer_with(&mut self, root: NodeId, editing: LayerClose) -> bool {
@@ -1311,7 +1352,8 @@ impl UiTree {
     }
     pub(crate) fn close_layers_in(&mut self, root: NodeId, exiting: Option<NodeId>) {
         let inside = |tree: &Self, id| authored_within(tree, id, root);
-        let mut recoveries = self.close_layers_where(exiting, LayerClose::Cancel, inside);
+        let editing = exiting.map_or(LayerClose::Cancel, |root| self.layer_exit_editing(root));
+        let mut recoveries = self.close_layers_where(exiting, editing, inside);
         let mut detach_openers = SmallVec::<[NodeId; 2]>::new();
         for entry in &mut self.layers.open {
             if !Self::layer_survives_opener_removal(entry.layer) {

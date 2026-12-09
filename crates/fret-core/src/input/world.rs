@@ -157,11 +157,18 @@ pub struct WorldUiPanel<S> {
     pub cull: Option<WorldUiFace>,
 }
 
+/// Whether a scene hit is nearer than or coincident with a UI hit along the same ray.
+/// Both distances use the ray's original direction and scale.
+pub fn ray_depth_occluded(hit_distance: f32, scene_distance: Option<f32>) -> bool {
+    hit_distance.is_finite()
+        && hit_distance >= 0.0
+        && scene_distance.is_some_and(|depth| depth >= 0.0 && depth <= hit_distance)
+}
+
 impl<S> WorldUiPanel<S> {
     fn depth_hit(&self, ray: Ray3, scene_distance: Option<f32>) -> Option<(WorldUiHit, bool)> {
         let hit = self.quad.pick(ray, self.cull)?;
-        let occluded = scene_distance.is_some_and(|depth| depth >= 0.0 && hit.distance >= depth);
-        Some((hit, occluded))
+        Some((hit, ray_depth_occluded(hit.distance, scene_distance)))
     }
 
     /// Projects `[data-occluded="true"]` onto this panel's UI root using the host's ray

@@ -8,10 +8,11 @@ use fret_core::layout::{
     ArrowLayout, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics,
 };
 use fret_core::paint::{PaintCache, extract_draw_list};
-use fret_core::text::TextLayoutCache;
+use fret_core::text::{TextEditConfig, TextLayoutCache};
 use fret_core::{
-    ActionId, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, NodeStyle,
-    PointerButton, PointerId, PseudoState, SeatId, Transform2d, UiAction, UiTree, WakeDemand,
+    ActionId, CommitPolicy, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId,
+    NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, SeatId, Transform2d,
+    UiAction, UiTree, WakeDemand, WriteBinding,
 };
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 
@@ -108,10 +109,118 @@ fn popover_autofocus_tabs_locally_and_restores_its_opener() {
     assert_eq!(tree.focused(), Some(outside));
 }
 
+fn assert_layer_text_settlement(kind: LayerKind, commit: CommitPolicy, phase: EditPhase) {
+    for animated in [false, true] {
+        let mut tree = UiTree::new();
+        let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+        let opener = boxed(&mut tree, Some(surface), Rect::new(0.0, 0.0, 40.0, 24.0));
+        let popup = boxed(&mut tree, Some(surface), Rect::new(0.0, 32.0, 100.0, 80.0));
+        let editor = boxed(&mut tree, Some(popup), Rect::new(0.0, 32.0, 100.0, 24.0));
+        tree.node_mut(editor)
+            .unwrap()
+            .set_kind(NodeKind::Text("saved".into()))
+            .unwrap();
+        tree.set_text_input(editor, Some(TextEditConfig::default()));
+        let path = PathId(7);
+        tree.set_write_bindings(editor, &[("value".into(), WriteBinding { path, commit })]);
+        let overlay = layer(popup, kind).with(|layer| {
+            layer.anchor = Some(opener);
+            layer.initial_focus = Some(editor);
+            layer.dismiss_on_backdrop = true;
+            layer.managed_dismissal = kind == LayerKind::Modal;
+        });
+        if animated {
+            tree.set_exit_animation(popup, Some(std::sync::Arc::new(Animation::default())));
+        }
+        assert!(tree.set_focus_in(surface, opener));
+        tree.open_layer(surface, overlay).unwrap();
+        assert_eq!(tree.focused(), Some(editor));
+        assert!(tree.set_text_selection_utf16(editor, [5, 5]));
+        assert!(
+            tree.dispatch(
+                surface,
+                InputEvent::TextCommit("+draft".into()),
+                Default::default()
+            )
+            .consumed
+        );
+        assert_eq!(tree.text_edit(editor).unwrap().draft(), "saved+draft");
+
+        let draft_actions: Vec<_> = tree.drain_actions().collect();
+        let session = match draft_actions.as_slice() {
+            [] if commit == CommitPolicy::Blur => None,
+            [
+                UiAction::SetPath {
+                    phase: EditPhase::Begin,
+                    tx,
+                    ..
+                },
+                UiAction::SetPath {
+                    phase: EditPhase::Live,
+                    ..
+                },
+            ] if commit == CommitPolicy::Session => Some(*tx),
+            other => panic!("unexpected draft actions {other:?}"),
+        };
+        if kind == LayerKind::Modal {
+            for phase in [PointerPhase::Down(PRIMARY), PointerPhase::Up(PRIMARY)] {
+                send(&mut tree, surface, phase, [150.0, 100.0]);
+            }
+            let attempt = tree.drain_dismiss_attempts().next().unwrap();
+            assert_eq!(attempt.reason, DismissReason::Backdrop);
+            assert!(tree.is_text_editing(editor));
+            assert!(tree.resolve_dismiss_attempt(attempt, true));
+        } else {
+            assert!(tree.retire_layer(popup));
+        }
+        let value = if phase == EditPhase::Commit {
+            "saved+draft"
+        } else {
+            "saved"
+        };
+        assert_eq!(
+            tree.text_edit(editor).unwrap().draft(),
+            value,
+            "{kind:?}, animated={animated}"
+        );
+        assert!(!tree.is_text_editing(editor));
+        assert_eq!(tree.focused(), Some(opener));
+        assert!(tree.layer_open_generation(popup).is_none());
+        assert_eq!(tree.layer_surface(popup), animated.then_some(surface));
+        let settlement: Vec<_> = tree.drain_actions().collect();
+        assert!(
+            matches!(settlement.as_slice(),
+                [UiAction::SetPath { source, path: bound, tx, phase: actual, mode: EditMode::Absolute(value_out), .. }]
+                if *source == editor && *bound == path && *actual == phase && value_out.as_str() == Some(value)
+                    && session.is_none_or(|session| *tx == session)
+            ),
+            "{kind:?}, animated={animated}: {settlement:?}"
+        );
+
+        if animated {
+            assert!(tree.retire_layer(popup));
+        }
+        let _ = tree.tick_animations(1.1);
+        assert!(tree.pending_actions().is_empty());
+        assert_eq!(tree.layer_surface(popup), None);
+        assert_eq!(tree.text_edit(editor).unwrap().draft(), value);
+    }
+}
+
+#[test]
+fn popover_close_commits_blur_binding_once_with_or_without_exit_motion() {
+    assert_layer_text_settlement(LayerKind::Popover, CommitPolicy::Blur, EditPhase::Commit);
+}
+
+#[test]
+fn accepted_modal_dismissal_cancels_text_once_with_or_without_exit_motion() {
+    assert_layer_text_settlement(LayerKind::Modal, CommitPolicy::Session, EditPhase::Cancel);
+}
+
 #[test]
 fn modal_scrim_owns_wheel_and_press_with_a_popover_above_two_dialogs() {
+    use fret_core::input::CueSpec;
     use fret_core::{CueId, CueTrigger, HapticKind, Ray3, WorldPointerRouter, WorldPointerTarget};
-    use fret_core::{input::CueSpec, text::TextEditConfig};
 
     let mut tree = UiTree::new();
     let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
