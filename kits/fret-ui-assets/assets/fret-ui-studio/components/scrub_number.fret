@@ -52,23 +52,11 @@ layer components {
         bg: $(scrub.fill)
         pointer-filter: "ignore-tree"
     }
-    style (.studio-scrub-fill[axis="x"]) {
-        bg: $(axis.x.fill)
-    }
-    style (.studio-scrub-fill[axis="y"]) {
-        bg: $(axis.y.fill)
-    }
-    style (.studio-scrub-fill[axis="z"]) {
-        bg: $(axis.z.fill)
-    }
-    style (.studio-scrub-fill[axis="w"]) {
-        bg: $(axis.w.fill)
-    }
     style (.studio-scrub-indicator) {
         position: "absolute"
         inset-start: 0px
         inset-top: 0px
-        width: 3px
+        width: 2px
         height: 100%
         pointer-filter: "ignore-tree"
     }
@@ -227,7 +215,7 @@ export template ScrubNumber {
             key: "frame"
             class: "studio-scrub-frame"
             if (min != null && max != null) {
-                box &fill @part(fill) @fact(axis, axis) {
+                box &fill @part(fill) {
                     key: "fill"
                     class: "studio-scrub-fill"
                 }

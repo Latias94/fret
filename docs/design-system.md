@@ -120,7 +120,7 @@ change the accent palette through tokens.
     - **Lock icon + copy button + reason text** = *read-only field*;
     - **Disabled reason text** = *inline hint on disabled fields & menu items (`Unsupported by selection`, `Source is read-only`)*.
 
-  - **Vector & Transform Density (`Vec3Row`, UE5 Starship / Godot 4 convention)**: Keep `Location`, `Rotation`, and `Scale` in **compact horizontal 3-column rows by default** (3 rows total rather than 9 stacked rows), using crisp `3px` axis color stripes, WCAG-safe low-opacity internal scrub fills (`$(axis.*.fill)`), an optional proportional-scale lock toggle, and a right-margin keyframe diamond; wrap to stacked rows only when inspector width squeezes below readable numeric width.
+  - **Vector & Transform Density (`Vec3Row`, UE5 Starship / Godot 4 / Blender convention)**: Keep `Location`, `Rotation`, and `Scale` in **compact horizontal 3-column rows by default** (3 rows total rather than 9 stacked rows), using a razor-thin `2px` axis color stripe plus colored `X / Y / Z` channel handles over a clean neutral input surface (no large red/green/blue background fills inside transform boxes; bounded scalar sliders like `Exposure` or `Roughness` use the calm neutral `$(scrub.fill)` bar), an optional proportional-scale lock toggle, and a persistent right-margin keyframe diamond for keyed/animated/driven channels; wrap to stacked rows only when inspector width squeezes below readable numeric width.
 
 ---
 
