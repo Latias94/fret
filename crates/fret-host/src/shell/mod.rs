@@ -282,6 +282,9 @@ impl HostedSurface {
                     ui.notify_text_change(node, (!set_value).then_some(revision), ChangeSource::Programmatic);
                 }
             };
+            if request.action == accesskit::Action::Focus {
+                self.sample_control_clock(Instant::now());
+            }
             match bridge.action(&mut self.tree, request) {
                 ActionResult::Ignored => false,
                 ActionResult::Handled => {
