@@ -299,6 +299,58 @@ fn virtual_accesskit_seed_checks_deadlines_and_reveals_a_live_row() {
 }
 
 #[test]
+fn virtual_palette_executes_the_live_result_after_query_readback() {
+    let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/palette-readback"));
+    assert_eq!(observed.palette_pending_reveals, 3, "{observed:?}");
+    assert_eq!(observed.palette_blocked_enters, 1, "{observed:?}");
+    assert_eq!(observed.palette_query_reranks, 1, "{observed:?}");
+    assert_eq!(observed.palette_reconciled_reveals, 1, "{observed:?}");
+    assert_eq!(observed.palette_executions, 1, "{observed:?}");
+}
+
+#[test]
+fn palette_interleaving_probe() {
+    use fret_test::stateful::{UiOp, run_ops};
+
+    let mut state = 729_143_u64;
+    for _ in 0..64 {
+        let mut ops = vec![UiOp::Palette(0)];
+        ops.extend((0..40).map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            UiOp::Palette((state >> 32) as u8)
+        }));
+        if let Err(error) = std::panic::catch_unwind(|| run_ops(&ops)) {
+            eprintln!("{ops:?}");
+            std::panic::resume_unwind(error);
+        }
+    }
+}
+
+#[test]
+fn pooled_tree_drag_retires_the_source_before_stale_pointer_delivery() {
+    use fret_test::stateful::UiOp::TreeRowDrag;
+
+    let (ops, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/pooled-tree-drag"));
+    assert_eq!(
+        ops,
+        [
+            TreeRowDrag(0),
+            TreeRowDrag(1),
+            TreeRowDrag(7),
+            TreeRowDrag(13),
+            TreeRowDrag(19)
+        ]
+    );
+    assert_eq!(observed.tree_drag_drops, 1, "{observed:?}");
+    assert_eq!(observed.tree_drag_concurrent_seats, 5, "{observed:?}");
+    assert_eq!(observed.tree_drag_invalidations, 4, "{observed:?}");
+    assert_eq!(observed.tree_drag_slot_reuses, 2, "{observed:?}");
+    assert_eq!(observed.tree_drag_stale_samples, 12, "{observed:?}");
+}
+
+#[test]
 fn vertical_kit_corpus() {
     for seed in [b"\x00\x08", b"\x01\xff", b"\x02\x01"] {
         vertical::replay(seed);

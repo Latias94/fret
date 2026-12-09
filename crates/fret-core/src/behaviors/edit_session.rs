@@ -331,8 +331,8 @@ pub struct CoreEditProposal {
     pub writer: Option<WriterAuthority>,
     /// Version of the mounted local address captured when the controller began editing.
     pub address_revision: Option<u64>,
-    /// Canonical value observed by an authored request port, when directly bound.
-    pub readback_path: Option<PathId>,
+    /// Mounted property supplying the canonical readback for an authored request.
+    pub readback_prop: Option<&'static str>,
 }
 
 impl CoreEditProposal {
@@ -355,7 +355,7 @@ impl CoreEditProposal {
             occupant: None,
             writer: None,
             address_revision: None,
-            readback_path: None,
+            readback_prop: None,
         }
     }
 

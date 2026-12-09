@@ -6,7 +6,9 @@ mod fixture;
 mod number;
 mod ops;
 mod overlay;
+mod palette;
 mod runner;
+mod tree_drag;
 mod virtual_a11y;
 
 use crate::FretTester;
@@ -60,4 +62,14 @@ pub struct Observations {
     pub hold_completions: usize,
     pub hold_cancellations: usize,
     pub virtual_accesskit_reveals: usize,
+    pub palette_pending_reveals: usize,
+    pub palette_query_reranks: usize,
+    pub palette_reconciled_reveals: usize,
+    pub palette_blocked_enters: usize,
+    pub palette_executions: usize,
+    pub tree_drag_invalidations: usize,
+    pub tree_drag_slot_reuses: usize,
+    pub tree_drag_stale_samples: usize,
+    pub tree_drag_concurrent_seats: usize,
+    pub tree_drag_drops: usize,
 }

@@ -268,6 +268,12 @@ struct MountedControls {
     attached: FxHashSet<ControlId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleRetire {
+    SessionReset,
+    Unmount,
+}
+
 /// Retains controls for one tree and store. A presenter supplies input events and frame numbers.
 #[derive(Debug, Default)]
 pub struct BaseRuntime {
@@ -795,21 +801,10 @@ impl BaseRuntime {
                 .into_iter()
                 .flatten()
             {
-                self.cancel(tree, id, true);
-                if self.controls[id].root == node && self.controls[id].spec.metadata.reset.is_some()
-                {
-                    match self.controls[id].behavior {
-                        Behavior::Layers(_) => self.retire_layers(tree, id),
-                        Behavior::Menus(_) => self.retire_menus(tree, id),
-                        Behavior::Feedback(_) => self.retire_feedback(tree, id),
-                        Behavior::InputCapture(_) => {
-                            self.armed_captures.retain(|_, owner| *owner != id);
-                        }
-                        _ => {}
-                    }
-                    self.retire_button_space(tree, id);
-                    self.timed.remove(&id);
-                    self.controls[id].behavior = Behavior::new(self.controls[id].spec.kind);
+                if self.controls[id].root == node {
+                    self.retire_control_lifecycle(tree, store, id, LifecycleRetire::SessionReset);
+                } else {
+                    self.cancel(tree, id, true);
                 }
                 affected.push(id);
             }
@@ -1059,6 +1054,137 @@ impl BaseRuntime {
         }
     }
 
+    fn retire_control_lifecycle(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        mode: LifecycleRetire,
+    ) {
+        self.cancel(tree, id, true);
+        let reset = mode == LifecycleRetire::SessionReset;
+        let root = self.controls[id].root;
+        let spec = self.controls[id].spec;
+        let rebuild = match &mut self.controls[id].behavior {
+            Behavior::Toggle => false,
+            Behavior::Tabs(tabs) => {
+                tabs.fallback_request = None;
+                tabs.indicator.clear(tree);
+                self.release_tab_close_widths(tree, id);
+                self.tab_close_presses
+                    .retain(|_, press| press.control != id);
+                if !reset {
+                    self.tabs_count -= 1;
+                    self.indicators.remove(&id);
+                }
+                false
+            }
+            Behavior::DragNumber(number) => {
+                // The press owns a gesture before crossing the threshold creates a draft.
+                if let Some(press) = number.pressed.take() {
+                    let contact = (press.device, press.pointer);
+                    if self.scrubs.get(&contact) == Some(&id) {
+                        self.scrubs.remove(&contact);
+                    }
+                    tree.cancel_gesture_candidate(press.gesture, press.candidate);
+                }
+                true
+            }
+            Behavior::Choices(_) => {
+                self.retire_button_space(tree, id);
+                spec.metadata.reset.is_some()
+            }
+            Behavior::Form(_) => {
+                self.retire_form(tree, id);
+                false
+            }
+            Behavior::Range(_) => {
+                if !reset {
+                    self.ranges.remove(&id);
+                }
+                spec.metadata.reset.is_some()
+            }
+            Behavior::Collection(_) => {
+                match mode {
+                    LifecycleRetire::SessionReset => tree.suspend_input(root),
+                    LifecycleRetire::Unmount => self.retire_collection(tree, id),
+                }
+                false
+            }
+            Behavior::Disclosure(_) => {
+                if reset {
+                    self.advance_disclosure(tree, id, Duration::MAX);
+                }
+                spec.metadata.reset.is_some()
+            }
+            Behavior::Menus(_) => {
+                self.retire_menus(tree, id);
+                if spec.kind == crate::ControlKind::RadialMenu {
+                    self.radials.retain(|_, owner| *owner != id);
+                }
+                self.reconcile_menu_pointer_focus(tree);
+                true
+            }
+            Behavior::Layers(_) => {
+                self.retire_layers(tree, id);
+                true
+            }
+            Behavior::Feedback(_) => {
+                self.retire_feedback(tree, id);
+                true
+            }
+            Behavior::TreeView(_) => {
+                match mode {
+                    LifecycleRetire::SessionReset => {
+                        tree.suspend_input(root);
+                        tree.clear_logical_focus_cursors(root);
+                        self.cancel_tree_rename(tree, id, false);
+                        self.advance_tree_view(tree, store, id, Duration::ZERO);
+                    }
+                    LifecycleRetire::Unmount => {
+                        self.retire_tree_view(tree, store, id);
+                        self.tree_views.remove(&id);
+                    }
+                }
+                false
+            }
+            Behavior::Carousel(_) => {
+                if reset {
+                    tree.suspend_input(root);
+                }
+                self.autoplay_carousels.remove(&id);
+                true
+            }
+            Behavior::Typewriter(_) => true,
+            Behavior::SlotTransfer(_) => {
+                if reset {
+                    tree.suspend_input(root);
+                }
+                true
+            }
+            Behavior::InputCapture(_) => {
+                self.armed_captures.retain(|_, owner| *owner != id);
+                true
+            }
+        };
+        self.timed.remove(&id);
+        if reset && rebuild {
+            self.controls[id].behavior = Behavior::new(spec.kind);
+        }
+        if !reset {
+            self.tabs_lifecycle.remove(&id);
+            self.controls_with_readbacks.remove(&id);
+            if let Some(instance) = self.controls[id].mount_instance
+                && let Some(pending) = self.pending_value_outputs.get_mut(&instance)
+            {
+                pending.remove(&id);
+                if pending.is_empty() {
+                    self.pending_value_outputs.remove(&instance);
+                }
+            }
+        }
+    }
+
     fn retire(
         &mut self,
         tree: &mut UiTree,
@@ -1066,49 +1192,8 @@ impl BaseRuntime {
         id: ControlId,
         removed: &mut SmallVec<[PartBinding; 8]>,
     ) {
-        self.cancel(tree, id, true);
-        match self.controls[id].behavior {
-            Behavior::Tabs(_) => self.release_tab_close_widths(tree, id),
-            Behavior::Form(_) => self.retire_form(tree, id),
-            Behavior::Menus(_) => self.retire_menus(tree, id),
-            Behavior::Collection(_) => self.retire_collection(tree, id),
-            Behavior::Layers(_) => self.retire_layers(tree, id),
-            Behavior::Feedback(_) => self.retire_feedback(tree, id),
-            Behavior::TreeView(_) => {
-                self.retire_tree_view(tree, store, id);
-                self.tree_views.remove(&id);
-            }
-            _ => {}
-        }
-        self.retire_button_space(tree, id);
-        self.timed.remove(&id);
-        self.autoplay_carousels.remove(&id);
-        self.ranges.remove(&id);
-        self.indicators.remove(&id);
-        self.tabs_lifecycle.remove(&id);
-        if self.controls[id].spec.kind == crate::ControlKind::RadialMenu {
-            self.radials.retain(|_, owner| *owner != id);
-        }
-        if matches!(self.controls[id].behavior, Behavior::InputCapture(_)) {
-            self.armed_captures.retain(|_, owner| *owner != id);
-        }
-        if matches!(self.controls[id].behavior, Behavior::Tabs(_)) {
-            self.tabs_count -= 1;
-            self.tab_close_presses
-                .retain(|_, press| press.control != id);
-        }
-        let Some(control) = self.controls.remove(id) else {
-            return;
-        };
-        self.controls_with_readbacks.remove(&id);
-        if let Some(instance) = control.mount_instance
-            && let Some(pending) = self.pending_value_outputs.get_mut(&instance)
-        {
-            pending.remove(&id);
-            if pending.is_empty() {
-                self.pending_value_outputs.remove(&instance);
-            }
-        }
+        self.retire_control_lifecycle(tree, store, id, LifecycleRetire::Unmount);
+        let control = self.controls.remove(id).expect("attached control");
         self.roots.remove(&control.root);
         if let Some(node) = control.decorator_anchor
             && let Some(decorators) = self.decorators.get_mut(&node)
