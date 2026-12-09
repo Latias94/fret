@@ -769,7 +769,11 @@ impl BaseRuntime {
             && !collection.multiple
             && value == control.value_state.accepted
         {
-            self.close_collection(tree, id, source);
+            if collection.close_on_select {
+                self.close_collection(tree, id, source);
+            } else {
+                self.highlight(tree, surface, id, index, seat, false);
+            }
             return self.collection_event_key(id, seat);
         }
         self.highlight(tree, surface, id, index, seat, false);

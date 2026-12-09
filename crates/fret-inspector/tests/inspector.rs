@@ -1328,9 +1328,22 @@ fn favorite_rows_share_drafts_permissions_and_history_with_canonical_rows() {
 }
 
 #[test]
-fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
+fn mixed_channel_steps_and_scrubs_preserve_offsets_and_absolute_entry_replaces_them() {
     use fret_base::{BaseRuntime, CONTROL_TAGS, WriteOutcome};
-    use fret_core::{PointerButton, PointerId, input::PointerPhase};
+    use fret_core::{
+        NavDirection, PointerButton, PointerId, SeatId,
+        input::PointerPhase,
+        semantics::{SemanticActionRequest, SemanticsActions},
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum NumberInput {
+        Scrub,
+        Arrow(NavDirection),
+        Wheel(f32),
+        Semantic(SemanticsActions),
+        Text,
+    }
 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -1354,13 +1367,14 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
         .get_mut(&target(B))
         .unwrap()
         .values
-        .insert("position", UiValue::Vec3([4.0, 8.0, 9.0]));
+        .insert("position", UiValue::Vec3([4.0, 5.0, 9.0]));
     let source = model::SKIN.replace(
         "button(\"Edit\") {",
         r#"drag_number {
             value: match (channel.value) { Same(n) => n, _ => null }
             allow-empty: true
             drag-speed: 1
+            wheel-adjust: true
             on change(value) => emit edit({ channel: channel.id, value: value })
             box @part(handle) {
                 test-id: f"{row.label}/{idx}/scrub"
@@ -1399,7 +1413,7 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
         .unwrap();
     let mut base = BaseRuntime::default();
     base.attach(&mut tree, &mut store, &mount).unwrap();
-    let mut edit = |test_id, scrub, entries: &mut Entries| {
+    let mut edit = |test_id, input, entries: &mut Entries| {
         let surface = mount.root();
         tree.layout(LayoutPass::new(ViewportMetrics::new([600.0, 800.0])));
         let node = mount
@@ -1410,7 +1424,7 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
             })
             .unwrap();
         let mut inputs = Vec::new();
-        if scrub {
+        if matches!(input, NumberInput::Scrub) {
             let bounds = tree.visual_bounds(node).unwrap();
             let start = [bounds.x + 10.0, bounds.y + 8.0];
             let distance = tree.gesture_slop(PointerId::Mouse) + 3.0;
@@ -1426,7 +1440,7 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
             ] {
                 inputs.push(phase.at(PointerId::Mouse, point));
             }
-        } else {
+        } else if matches!(input, NumberInput::Text) {
             assert!(tree.set_focus_in(surface, node));
             tree.set_text_editing(node, true);
             let len = tree.text_edit(node).unwrap().draft().encode_utf16().count();
@@ -1438,60 +1452,124 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
                     repeat: false,
                 },
             ]);
+        } else {
+            assert!(tree.set_focus_in(surface, node));
+            match input {
+                NumberInput::Arrow(direction) => inputs.push(InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(KeyCode::Arrow(direction), Default::default()),
+                    repeat: false,
+                }),
+                NumberInput::Wheel(direction) => {
+                    let bounds = tree.visual_bounds(node).unwrap();
+                    inputs.push(InputEvent::Wheel {
+                        id: PointerId::Mouse,
+                        point: [bounds.x + 10.0, bounds.y + 8.0],
+                        delta: [0.0, direction],
+                        modifiers: Default::default(),
+                    });
+                }
+                NumberInput::Semantic(action) => {
+                    // The native adapter supplies the result computed from the projected range.
+                    let numeric = tree.semantic_node(node).unwrap().numeric.unwrap();
+                    let request = SemanticActionRequest::new(
+                        &tree,
+                        node,
+                        action,
+                        numeric.action_value(action, None),
+                    );
+                    assert!(
+                        base.dispatch_semantic(
+                            &mut tree,
+                            &mut store,
+                            surface,
+                            SeatId::PRIMARY,
+                            request
+                        )
+                        .is_some()
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
-        let mut delta = None;
         for event in inputs {
             base.dispatch(&mut tree, &mut store, surface, event, Default::default());
-            for request in store
-                .publish_frame(&mut tree, [&mut mount])
-                .unwrap()
-                .actions
-            {
-                let proposal = request.edit.as_ref().unwrap();
-                let result = parts.handle_action(
-                    &mut controller,
-                    &tree,
-                    &store,
-                    &mount,
-                    &request,
-                    &mut ReflectedSink(entries),
-                );
-                if proposal.phase != EditPhase::Commit {
-                    assert_eq!(result, InspectorAction::Handled);
-                    continue;
-                }
-                let InspectorAction::Applied(receipt) = result else {
-                    panic!("expected an applied edit, got {result:?}");
-                };
-                assert_eq!(receipt.applied.changes.len(), 2);
-                delta = Some(if scrub {
-                    let EditMode::RelativeDelta(delta) = proposal.mode else {
-                        panic!("expected the actual drag delta");
-                    };
-                    assert!(delta > 0.0);
-                    delta
-                } else {
-                    assert_eq!(proposal.mode, EditMode::Absolute(UiValue::F64(12.0)));
-                    0.0
-                });
-                let key = base.edit_key_for_action(&request.action).unwrap();
-                let revision = base.state(key.control).unwrap().revision();
-                assert!(base.acknowledge_write(
-                    &mut tree,
-                    &mut store,
-                    key,
-                    WriteOutcome::Accepted {
-                        canonical: UiValue::Null,
-                        revision
-                    },
-                ));
+        }
+        let mut delta = None;
+        let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+        for request in &batch.actions {
+            let proposal = request.edit.as_ref().unwrap();
+            let result = parts.handle_action(
+                &mut controller,
+                &tree,
+                &store,
+                &mount,
+                request,
+                &mut ReflectedSink(entries),
+            );
+            if proposal.phase != EditPhase::Commit {
+                assert_eq!(result, InspectorAction::Handled);
+                continue;
             }
+            let InspectorAction::Applied(receipt) = result else {
+                panic!("expected an applied edit, got {result:?}");
+            };
+            assert_eq!(receipt.applied.changes.len(), 2);
+            assert!(delta.is_none(), "duplicate commit for {input:?}");
+            delta = Some(if !matches!(input, NumberInput::Text) {
+                let EditMode::RelativeDelta(delta) = proposal.mode else {
+                    panic!(
+                        "expected a relative delta for {input:?}, got {:?}",
+                        proposal.mode
+                    );
+                };
+                assert!(batch.actions.iter().any(|request| {
+                    request.edit.as_ref().is_some_and(|begin| {
+                        begin.tx == proposal.tx && begin.phase == EditPhase::Begin
+                    })
+                }));
+                delta
+            } else {
+                assert_eq!(proposal.mode, EditMode::Absolute(UiValue::F64(12.0)));
+                0.0
+            });
+            let key = base.edit_key_for_action(&request.action).unwrap();
+            let revision = base.state(key.control).unwrap().revision();
+            assert!(base.acknowledge_write(
+                &mut tree,
+                &mut store,
+                key,
+                WriteOutcome::Accepted {
+                    canonical: UiValue::Null,
+                    revision
+                },
+            ));
         }
         delta.expect("expected a published Commit")
     };
-    let mut expected = [2.0_f32, 8.0];
+    let mut expected = [2.0_f32, 5.0];
+    for (input, step) in [
+        (NumberInput::Arrow(NavDirection::Up), 1.0),
+        (NumberInput::Arrow(NavDirection::Down), -1.0),
+        (NumberInput::Wheel(-10.0), 1.0),
+        (NumberInput::Wheel(10.0), -1.0),
+        (NumberInput::Semantic(SemanticsActions::INCREMENT), 1.0),
+        (NumberInput::Semantic(SemanticsActions::DECREMENT), -1.0),
+    ] {
+        assert_eq!(edit("Position/1/entry", input, &mut entries), step);
+        expected = expected.map(|before| before + step as f32);
+        assert_eq!(
+            entries.0[&target(A)].values["position"],
+            UiValue::Vec3([1.0, expected[0], 3.0])
+        );
+        assert_eq!(
+            entries.0[&target(B)].values["position"],
+            UiValue::Vec3([4.0, expected[1], 9.0])
+        );
+    }
+    assert_eq!(expected, [2.0, 5.0]);
     for _ in 0..2 {
-        let delta = edit("Position/1/scrub", true, &mut entries);
+        let delta = edit("Position/1/scrub", NumberInput::Scrub, &mut entries);
+        assert!(delta > 0.0);
         expected = expected.map(|before| (f64::from(before) + delta) as f32);
         assert_eq!(
             entries.0[&target(A)].values["position"],
@@ -1505,9 +1583,9 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
             UiValue::Vec3([_, y, _]) => y,
             ref value => panic!("expected a vector, got {value:?}"),
         };
-        assert_eq!(y(B) - y(A), 6.0);
+        assert_eq!(y(B) - y(A), 3.0);
     }
-    edit("Position/1/entry", false, &mut entries);
+    edit("Position/1/entry", NumberInput::Text, &mut entries);
     assert_eq!(
         entries.0[&target(A)].values["position"],
         UiValue::Vec3([1.0, 12.0, 3.0])

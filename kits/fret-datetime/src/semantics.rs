@@ -144,6 +144,11 @@ pub fn date_segment(value: &DateSegmentValue, placeholder_value: i16) -> Control
     )
 }
 
+pub(crate) fn set_segment_error(semantics: &mut ControlSemantics, error: Option<NodeId>) {
+    semantics.state.insert(PseudoState::INVALID);
+    semantics.properties_mut().error_message = error;
+}
+
 fn spin_button(value: f64, min: f64, max: f64, step: f64, text: SmolStr) -> ControlSemantics {
     let mut semantics = ControlSemantics {
         role: SemanticsRole::SpinButton,

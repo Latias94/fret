@@ -259,6 +259,16 @@ impl PinInput {
         text.chars().count() <= self.max_length() && text.chars().all(|ch| self.pattern.accepts(ch))
     }
 
+    fn is_partial(&self, tree: &UiTree, control: &ControlState) -> bool {
+        !self.is_private(tree, control)
+            && self.input(tree).is_some()
+            && control
+                .draft_value()
+                .unwrap_or_else(|| control.accepted_value())
+                .as_str()
+                .is_some_and(|text| !text.is_empty() && text.chars().count() < self.length)
+    }
+
     fn normalized<'a>(&self, text: &'a str) -> Cow<'a, str> {
         limit_pin_replacement(self.pattern.filter(text), self.max_length())
     }
@@ -1076,8 +1086,8 @@ fn field_issue(
     field: &Field,
     issue: Option<WriteRejection>,
     private: bool,
+    partial_pin: bool,
 ) -> Option<WriteRejection> {
-    let missing = !private && field.required && !field.status.filled && !field.status.disabled;
     issue
         .or_else(|| field.external_error.clone())
         .or_else(|| match &field.validation {
@@ -1085,7 +1095,16 @@ fn field_issue(
             _ => None,
         })
         .or_else(|| {
-            (missing && (field.edited || field.submitted)).then(|| WriteRejection {
+            if field.status.disabled || !(field.edited || field.submitted) {
+                return None;
+            }
+            if partial_pin {
+                return Some(WriteRejection {
+                    code: "tooShort".into(),
+                    message: "Enter the complete PIN.".into(),
+                });
+            }
+            (!private && field.required && !field.status.filled).then(|| WriteRejection {
                 code: "valueMissing".into(),
                 message: field
                     .required_message
@@ -2009,6 +2028,12 @@ impl BaseRuntime {
         let managed = self.text_field_input(id).map(|_| control);
         let (value, issue, nested_edit) =
             Self::observe_field(tree, editor, managed.or(nested), private);
+        let partial_pin = !control.secret && nested.is_some_and(|nested| {
+            let Behavior::Form(behavior) = &nested.behavior else {
+                return false;
+            };
+            matches!(behavior.as_ref(), FormBehavior::PinInput(pin) if pin.is_partial(tree, nested))
+        });
         let Behavior::Form(behavior) = &mut self.controls[id].behavior else {
             return;
         };
@@ -2090,7 +2115,7 @@ impl BaseRuntime {
         field.status.focused = focused;
         field.status.disabled = disabled;
         field.status.validating = matches!(field.validation, FieldValidationState::Pending(_));
-        let next_issue = field_issue(field, issue, private);
+        let next_issue = field_issue(field, issue, private, partial_pin);
         let issue_changed = field.issue != next_issue;
         field.issue = next_issue;
         field.status.valid = if field.issue.is_some() || field.external_valid == Some(false) {
