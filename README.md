@@ -2,7 +2,7 @@
 
 **Hostless retained UI in pure Rust for game HUDs, 3D workbenches, and desktop tools.**
 
-[Open the live WebGPU Safe Game UI Mod Playground](https://fret-ui.github.io/fret/demos/playground/) to edit a HUD in place and see how Fret handles invalid mods while preserving the live UI.
+[Visit fret-ui.dev](https://fret-ui.dev) · [Open the live WebGPU Safe Game UI Mod Playground](https://fret-ui.dev/demos/playground/) to edit a HUD in place and see how Fret handles invalid mods while preserving the live UI.
 
 Fret gives engines a retained UI layer in the vein of NoesisGUI, Unity UI Toolkit, and Unreal Slate. Author UI in `.fret` and supply state, time, input, and assets from your host. Record into an existing `wgpu::RenderPass`, rasterize into your own pixels with `fret-cpu`, or translate the C99 render packet in another engine. [C and C++ integration](ffi/fret-ffi/README.md) · [Bevy integration](bridges/fret-bevy/README.md)
 
@@ -49,7 +49,7 @@ Declarative diagonal masks, opening glass-shatter choreography, sprite-masked sw
 
 ![Three Kingdoms stylized RPG menu showcase](docs/media/three_kingdoms_showcase.gif)
 
-[Play Three Kingdoms](https://fret-ui.github.io/fret/demos/three-kingdoms/)
+[Play Three Kingdoms](https://fret-ui.dev/demos/three-kingdoms/)
 
 ### Phantom // Rift — Stylized 3D Game HUD
 
@@ -57,7 +57,7 @@ Declarative diagonal masks, opening glass-shatter choreography, sprite-masked sw
 
 ![Phantom // Rift stylized 3D game HUD showcase](docs/media/phantom_hud_showcase.gif)
 
-[Run Phantom // Rift in your browser](https://fret-ui.github.io/fret/demos/phantom-hud/) | [HUD source](examples/phantom_hud.fret) | [Pass integration](crates/fret-host/examples/phantom_hud/gpu.rs) | [Frame measurements](docs/why-fret.md#phantom--rift)
+[Run Phantom // Rift in your browser](https://fret-ui.dev/demos/phantom-hud/) | [HUD source](examples/phantom_hud.fret) | [Pass integration](crates/fret-host/examples/phantom_hud/gpu.rs) | [Frame measurements](docs/why-fret.md#phantom--rift)
 
 ### Studio — 3D / GPU Workbench
 
@@ -65,7 +65,7 @@ The `editor` example pairs `@fret-ui/studio` with a live 3D viewport. Provides s
 
 ![Studio 3D and GPU workbench showcase](docs/media/studio_workbench_showcase.gif)
 
-[Open the Studio browser workbench](https://fret-ui.github.io/fret/demos/studio/) | [Editor source](crates/fret-host/examples/editor) | [Studio registry](registries/fret-ui-studio) | [Frame measurements](docs/why-fret.md#3d-and-gpu-studio-workbench)
+[Open the Studio browser workbench](https://fret-ui.dev/demos/studio/) | [Editor source](crates/fret-host/examples/editor) | [Studio registry](registries/fret-ui-studio) | [Frame measurements](docs/why-fret.md#3d-and-gpu-studio-workbench)
 
 ---
 

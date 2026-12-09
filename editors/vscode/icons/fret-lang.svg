@@ -1,6 +1,20 @@
-<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect x="28" y="28" width="200" height="40" fill="#3368D7"/>
-  <rect x="28" y="88" width="100" height="40" fill="#3368D7"/>
-  <rect x="148" y="88" width="40" height="40" fill="#E86A33"/>
-  <rect x="28" y="148" width="40" height="80" fill="#3368D7"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bar-top" x1="20" y1="18" x2="103" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#60A5FA" />
+    </linearGradient>
+    <linearGradient id="bar-mid" x1="53" y1="51" x2="89" y2="73" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+    <linearGradient id="spine" x1="20" y1="51" x2="44" y2="111" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
+  </defs>
+
+  <path d="M27 18H98C102.2 18 104.8 22.6 102.5 26.2L95.2 38C93.8 40.2 91.4 41.5 88.8 41.5H24C21.8 41.5 20 39.7 20 37.5V25C20 21.1 23.1 18 27 18Z" fill="url(#bar-top)" />
+  <rect x="20" y="51" width="24" height="60" rx="5" fill="url(#spine)" />
+  <path d="M58 51H84C88.1 51 90.6 55.5 88.4 59L81.8 69.6C80.4 71.8 78 73 75.4 73H58C55.2 73 53 70.8 53 68V56C53 53.2 55.2 51 58 51Z" fill="url(#bar-mid)" />
 </svg>

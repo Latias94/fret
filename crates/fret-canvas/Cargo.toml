@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme = "README.md"
 description = "Hostless vector painting, viewport navigation, and curve and ramp editors for Fret."
 exclude = ["/tests/"]

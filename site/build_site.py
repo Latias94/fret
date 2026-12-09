@@ -99,7 +99,8 @@ def copy_file(src: Path, dst: Path) -> None:
 def copy_assets(out_dir: Path) -> None:
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         copy_file(ROOT / name, out_dir / name)
-    copy_file(ROOT / "assets/fret-icon.svg", out_dir / "assets/fret-icon.svg")
+    for name in ("fret-icon.svg", "fret-mono.svg", "favicon.svg"):
+        copy_file(ROOT / "assets" / name, out_dir / "assets" / name)
     for source in sorted((ROOT / "docs/media").iterdir()):
         if source.is_file() and not source.name.startswith("."):
             copy_file(source, out_dir / "media" / source.name)

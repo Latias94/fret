@@ -7,7 +7,7 @@
 
 ## Goal
 
-Ship a fast, zero-bloat GitHub Pages site (`https://<org>.github.io/fret/`) with two clean route tiers:
+Ship a fast, zero-bloat GitHub Pages site (`https://fret-ui.dev/`) with two clean route tiers:
 1. **Level 1 (`/`) — Official Engineering Landing Page**: 10-second niche pitch (*NoesisGUI / Unity UI Toolkit / Unreal Slate in pure Rust*), hero link to the live WebGPU Safe Game UI Mod Playground + 15-line Rust host snippet, explicit **MIT OR Apache-2.0 commercial reassurance** (zero-VM/zero-JIT `.fretb` safe for closed-source consoles, iOS OTA & VST3) and **Tier 1 (Frozen) vs Tier 2 (`0.x`) stability promise**, enforced runtime budgets (`docs/contracts.md`), candid `When NOT to Use Fret`, crate topology, and L1/L2/L3 verification matrix.
 2. **Level 2 (`/demos/`) — Interactive WASM Showcase Hub**: Clickable demo cards with explicit backend capability badges (`Canvas2D` universal fallback via `fret-cpu` vs `WebGPU` 3D pipeline via `fret-wgpu`) and lazy per-demo `.wasm` loading under `/demos/<slug>/`.
 

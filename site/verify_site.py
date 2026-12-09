@@ -32,6 +32,8 @@ REQUIRED_FILES = (
     "demos/studio/index.html",
     "assets/style.css",
     "assets/fret-icon.svg",
+    "assets/fret-mono.svg",
+    "assets/favicon.svg",
     "assets/site-build.js",
     "assets/fonts/InterVariable.ttf",
     "assets/fonts/JetBrainsMonoVariable.ttf",
