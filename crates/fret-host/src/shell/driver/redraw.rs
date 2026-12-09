@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use fret_core::text::TextLayoutCache;
-use fret_core::{FrameClockSample, InputResponse};
+use fret_core::{FrameClockSample, InputResponse, WakeDemand};
 use fret_data::frame::{SurfaceFrameInput, SurfaceFrameResult};
 use fret_dockspace::SolvedSurface;
 #[cfg(feature = "backend-cpu")]
@@ -300,6 +300,7 @@ fn redraw_after_frame(
         || frame.motion_busy
         || ui.tree.has_active_animations()
         || ui.store.has_pending_layout_feedback(&ui.tree, ui.root)
+        || ui.wake_demand(0).demand == WakeDemand::ContinuousFrame
 }
 
 #[cfg(feature = "backend-wgpu")]
@@ -320,9 +321,14 @@ fn control_timer_redraw<'a>(
     surfaces: impl IntoIterator<Item = &'a HostedSurface>,
     now: Instant,
 ) -> (bool, Option<Instant>) {
+    let mut continuous = false;
     let next = surfaces
         .into_iter()
         .filter_map(|ui| {
+            if ui.wake_demand(ui.control_clock_ns(now)).demand == WakeDemand::ContinuousFrame {
+                continuous = true;
+                return None;
+            }
             if ui.tree.has_pending_touch_highlight() {
                 ui.next_deadline(now)
                     .or_else(|| ui.control_timer_deadline(now))
@@ -331,7 +337,7 @@ fn control_timer_redraw<'a>(
             }
         })
         .min();
-    if next.is_some_and(|deadline| deadline <= now) {
+    if continuous || next.is_some_and(|deadline| deadline <= now) {
         (true, None)
     } else {
         (false, next)

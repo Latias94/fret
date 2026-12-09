@@ -339,6 +339,7 @@ impl DataStore {
         }
         actions.retire_settlements(tree);
         for (mount, presence) in mounts.iter_mut().zip(changed_presence) {
+            mount.retire_if_lost(tree, self);
             controllers.commit(tree, self, mount, &presence, &actions.settlements);
         }
     }

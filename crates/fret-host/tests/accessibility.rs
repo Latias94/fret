@@ -393,19 +393,28 @@ fn native_hold_click_wakes_an_idle_surface_and_confirms_once_after_a_tick() {
     surface.tick(0.0);
     let snapshot = surface.publish();
     assert!(node(&snapshot, access_id(&surface.bridge, trigger)).supports_action(Action::Click));
-    assert!(!surface.ui.tree.has_anim_frame_request());
+    assert_eq!(
+        surface.ui.wake_demand(0).demand,
+        fret_core::WakeDemand::Parked
+    );
 
     surface.send(trigger, Action::Click, None);
     assert_eq!(
         surface.ui.tree.state_attr(trigger, "data-state"),
         Some("holding")
     );
-    assert!(surface.ui.tree.take_anim_frame_request());
+    assert_eq!(
+        surface.ui.wake_demand(0).demand,
+        fret_core::WakeDemand::ContinuousFrame
+    );
     assert!(surface.ui.tree.pending_actions().is_empty());
 
     for _ in 0..4 {
         surface.tick(0.05);
-        assert!(surface.ui.tree.take_anim_frame_request());
+        assert_eq!(
+            surface.ui.wake_demand(0).demand,
+            fret_core::WakeDemand::ContinuousFrame
+        );
     }
     surface.tick(0.05);
     assert_eq!(
@@ -422,7 +431,10 @@ fn native_hold_click_wakes_an_idle_surface_and_confirms_once_after_a_tick() {
         Some("idle")
     );
     surface.tick(0.25);
-    assert!(!surface.ui.tree.has_anim_frame_request());
+    assert_eq!(
+        surface.ui.wake_demand(0).demand,
+        fret_core::WakeDemand::Parked
+    );
     assert!(surface.ui.tree.pending_actions().is_empty());
 }
 

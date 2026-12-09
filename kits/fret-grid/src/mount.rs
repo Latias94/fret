@@ -206,7 +206,7 @@ impl GridMounts {
             InputEvent::KeyDown { .. } | InputEvent::Navigate { .. } => ChangeReason::StepKey,
             _ => ChangeReason::TriggerToggle,
         };
-        entry.edit_selection(tree, store, event.seat(), reason, |grid, tree| {
+        entry.edit_selection(tree, store, response.seat, reason, |grid, tree| {
             grid.route_selection_input(tree, event, response)
         })
     }

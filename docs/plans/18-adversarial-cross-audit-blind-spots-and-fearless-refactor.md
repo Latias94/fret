@@ -1,7 +1,7 @@
 # Plan 18: Full-Stack Adversarial Cross-Audit, Blind-Spot Verification & Fearless Refactoring Gate
 
 - **Priority**: P0 Gate (mandatory before Plan 19 public API freeze and downstream ecosystem bridges).
-- **Status**: Planned ([execution index](README.md#plan-index-by-priority))
+- **Status**: Done ([execution index](README.md#plan-index-by-priority))
 - **Owning ADRs**: All ADRs ([ADR Index](../adr/README.md))
 - **Crates & Paths**: Entire root workspace (`crates/*`), entire `kits/*` workspace, `registries/*`, `tools/check_boundaries.py`, `fuzz/`, `docs/adr/`, `docs/contracts.md`
 

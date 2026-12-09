@@ -440,6 +440,7 @@ impl UiTree {
                 && matches!(edit.ime_commit, ImeCommitState::Superseded | ImeCommitState::Retired)
             {
                 edit.resume_ime();
+                self.finish_dispatched_composition(id);
             }
         };
         /// Returns the focused editor's candidate area using the current layout.

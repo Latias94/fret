@@ -349,7 +349,26 @@ impl UiTree {
                 {
                     Some(stamp)
                 }
-                Some(_) => return (CleanupOnly, InputResponse::default()),
+                Some(_) => {
+                    let scope = self.focus_trap(root, seat);
+                    if let Some(scope) = scope {
+                        let target = self.focused_for_seat(seat).filter(|&id| {
+                            self.can_interact_for_seat(root, seat, id, Interaction::Focus)
+                        });
+                        if TRACE {
+                            self.trace_decision(RoutingReason::ModalTrap, Some(scope), target);
+                        }
+                        return (
+                            ControlDefault,
+                            InputResponse {
+                                consumed: true,
+                                target,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    return (CleanupOnly, InputResponse::default());
+                }
                 None => None,
             }
         } else {

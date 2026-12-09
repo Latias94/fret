@@ -10,6 +10,7 @@ impl MountedBlueprint {
     ) -> Result<FlushStats> {
         self.check_owner(tree, store)?;
         if store.mount_changes(self.token).is_none() {
+            self.retire_if_lost(tree, store);
             return Ok(FlushStats::default());
         }
         if let Err(error) = self.ensure_root(tree) {
@@ -58,15 +59,42 @@ impl MountedBlueprint {
     pub(crate) fn retire_if_lost(&mut self, tree: &mut UiTree, store: &mut DataStore) -> bool {
         if self.root == NodeId::default()
             || self.check_owner(tree, store).is_err()
-            || store.mount_changes(self.token).is_none()
             || self.ensure_root(tree).is_ok()
         {
             return false;
+        }
+        if store.mount_changes(self.token).is_none() {
+            self.retire_handle(tree);
+            self.retired = true;
+            return true;
         }
         let delta = self.unmount(tree, store);
         self.retired = true;
         store.record_retired_delta(self.token, delta);
         true
+    }
+
+    pub(super) fn retire_handle(&mut self, tree: &mut UiTree) {
+        self.decorators.clear();
+        let root = std::mem::take(&mut self.root);
+        tree.uninstall_keymap(root);
+        self.links = None;
+        self.instances = Instances::default();
+        self.node_instances.clear();
+        self.root_theme = ThemeScope::default();
+        self.key_contexts.clear();
+        let owner = Arc::downgrade(&self.lifetime);
+        self.lifetime = Arc::default();
+        for (id, previous) in self.drag_rules.drain() {
+            DragConfig::default().apply(tree, id, &previous, owner.clone());
+        }
+        self.nodes.clear();
+        self.layers.clear();
+        self.retiring_layers.clear();
+        self.focus_rules.clear();
+        self.exiting.clear();
+        self.exit_paint.clear();
+        self.deferred_presence.clear();
     }
 
     pub(super) fn retire_removed_child(

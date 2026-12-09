@@ -380,6 +380,13 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     key(&mut ui, KeyCode::Escape, Modifiers::default());
     assert!(ui.take_output().actions.is_empty());
 
+    assert!(
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Character("w".into()), Modifiers::default()),
+            repeat: false,
+        })
+        .accepts_text
+    );
     assert!(ui.dispatch(InputEvent::TextCommit("webp".into())).consumed);
     accept_write(
         &mut ui,

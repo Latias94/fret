@@ -815,6 +815,18 @@ fn escape_retires_the_composition_before_a_late_commit() {
         );
         assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 1);
         assert_actions(&mut tree, input, &[]);
+        tree.resume_text_ime(input, input);
+        assert!(
+            tree.dispatch(
+                input,
+                InputEvent::TextCommit("d".into()),
+                Default::default()
+            )
+            .consumed
+        );
+        assert_eq!(draft(&tree, input), "adc");
+        undo(&mut tree, input);
+        assert_eq!(draft(&tree, input), "abc");
         undo(&mut tree, input);
         assert_eq!(draft(&tree, input), "ab");
     }

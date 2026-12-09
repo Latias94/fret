@@ -465,7 +465,7 @@ impl DockInputController {
                         dock.begin_floating_move(sid, floating, origin).is_ok()
                     };
                     if !started {
-                        self.active_button = None;
+                        self.primary_press = false;
                         return Ok(outcome);
                     }
                 }
