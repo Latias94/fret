@@ -12,6 +12,10 @@ use smol_str::SmolStr;
 
 use crate::{ControlSpec, MountedParts, PartId, ProjectionSpec};
 
+/// Applies declared control state to live tree nodes in a named attribute channel.
+///
+/// Independent controllers use [`Self::project_part`] with their [`MountedParts`]
+/// so a mount change can clear projections owned by the retiring occupant.
 #[derive(Debug)]
 pub struct ControlProjector {
     tree: TreeId,
@@ -38,27 +42,37 @@ impl OwnedProjection {
     }
 }
 
+/// Controller state supplied to a root or part's [`ProjectionSpec`].
 #[derive(Debug, Default)]
 pub struct Projection {
+    /// Pseudo-state bits to set within those owned by the rule.
     pub pseudo: PseudoState,
+    /// Value for `data-state` when declared by the rule.
     pub state: Option<&'static str>,
+    /// Supplies `data-active="true"` while the control is active.
     pub active: bool,
+    /// Supplies `data-scrubbing="true"` during a numeric scrub.
     pub scrubbing: bool,
+    /// Accessibility payload, with role and pseudo-state ownership set by the rule.
     pub semantics: ControlSemantics,
+    /// Explicit state attributes. The rule selects the keys that are published.
     pub attrs: SmallVec<[(&'static str, SmolStr); 4]>,
 }
 
 impl Projection {
+    /// Adds an explicit value for a declared attribute, overriding its standard fallback.
     pub fn attr(&mut self, key: &'static str, value: impl Into<SmolStr>) {
         self.attrs.push((key, value.into()));
     }
 }
 
 impl ControlProjector {
+    /// Uses the default `fret.base` state attribute channel on this tree.
     pub fn new(tree: &mut UiTree) -> Self {
         Self::with_channel(tree, "fret.base")
     }
 
+    /// Uses a tree-local channel name. Give each custom control family its own name.
     pub fn with_channel(tree: &mut UiTree, name: &str) -> Self {
         Self {
             tree: tree.id(),
@@ -67,6 +81,7 @@ impl ControlProjector {
         }
     }
 
+    /// Returns the tree-local channel used for contributed state attributes.
     pub fn channel(&self) -> AttrChannel {
         self.channel
     }
@@ -188,6 +203,9 @@ impl ControlProjector {
         true
     }
 
+    /// Installs focus and activation keys for a live root or part owned by `parts`.
+    ///
+    /// Returns `false` for a different tree or a stale or unowned target.
     pub fn configure_activation(
         &self,
         tree: &mut UiTree,

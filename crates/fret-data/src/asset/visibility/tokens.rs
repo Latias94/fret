@@ -4,13 +4,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::{SmolStr, format_smolstr};
 
 use super::{SymbolKind, Visibility};
-use crate::asset::{AssetUri, ImportEdge, conflict};
-use crate::blueprint::{
-    BlueprintError, BlueprintNode, Parsed, PropExpr, SourceSpan, UiBlueprint, invalid,
-};
-#[cfg(feature = "source")]
-use crate::expr::{parse_body, query_path};
+use crate::asset::{AssetUri, ImportEdge};
+use crate::blueprint::{BlueprintNode, Parsed, SourceSpan, UiBlueprint, invalid};
 use crate::value::is_system_token;
+#[cfg(feature = "source")]
+use crate::{
+    asset::conflict,
+    blueprint::{BlueprintError, PropExpr},
+    expr::{parse_body, query_path},
+};
 
 /// The data-store addresses of resolved declarations, indexed by projected source identity.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -23,9 +25,11 @@ pub(crate) struct TokenLinks {
     host_defaults: FxHashMap<SmolStr, SmolStr>,
     local_palettes: FxHashMap<(u32, SmolStr), Option<SmolStr>>,
     package_palettes: FxHashMap<(SmolStr, SmolStr), Option<SmolStr>>,
+    #[cfg(feature = "source")]
     companions: CompanionPalettes,
 }
 
+#[cfg(feature = "source")]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct CompanionPalettes {
     projections: FxHashMap<(SmolStr, SmolStr), PaletteChoice>,
@@ -33,18 +37,21 @@ struct CompanionPalettes {
     relative_roles: FxHashMap<SmolStr, PaletteChoice>,
 }
 
+#[cfg(feature = "source")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PaletteChoice {
     priority: PalettePriority,
     binding: PaletteBinding,
 }
 
+#[cfg(feature = "source")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PaletteBinding {
     Resolved { path: SmolStr, file: u32 },
     Ambiguous([u32; 2]),
 }
 
+#[cfg(feature = "source")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PalettePriority {
     Theme,
@@ -52,6 +59,7 @@ enum PalettePriority {
     Entry,
 }
 
+#[cfg(feature = "source")]
 #[derive(Clone, Copy)]
 struct CompanionImport<'a> {
     root: &'a str,
@@ -64,6 +72,7 @@ struct Token<'a> {
     theme: Option<&'a BlueprintNode>,
 }
 
+#[cfg(feature = "source")]
 impl TokenLinks {
     pub(crate) fn link(source: &UiBlueprint) -> Parsed<Self> {
         let tokens = tokens(source).collect::<Vec<_>>();
@@ -444,6 +453,7 @@ fn companion_sources<'a>(
         .collect()
 }
 
+#[cfg(feature = "source")]
 fn companion_imports<'a>(
     source: &UiBlueprint,
     palettes: &FxHashMap<&AssetUri, &'a str>,
@@ -500,6 +510,7 @@ impl AssetUri {
     }
 }
 
+#[cfg(feature = "source")]
 impl CompanionPalettes {
     fn has_conflicts(&self) -> bool {
         self.projections
@@ -573,6 +584,7 @@ impl CompanionPalettes {
     }
 }
 
+#[cfg(feature = "source")]
 impl PaletteChoice {
     fn new(priority: PalettePriority, path: SmolStr, file: u32) -> Self {
         Self {
@@ -617,6 +629,7 @@ impl PaletteChoice {
     }
 }
 
+#[cfg(feature = "source")]
 fn companion_import_span(source: &UiBlueprint, file: u32) -> Option<SourceSpan> {
     // Entry imports take precedence; otherwise use the first edge that projects
     // the palette. For a theme, use the import authored in its owning block.
@@ -630,6 +643,7 @@ fn companion_import_span(source: &UiBlueprint, file: u32) -> Option<SourceSpan> 
         .map(|edge| edge.directive)
 }
 
+#[cfg(feature = "source")]
 impl Token<'_> {
     fn is_module_definition(&self) -> bool {
         !self.node.flag("@token-override")
@@ -657,6 +671,7 @@ impl Token<'_> {
     }
 }
 
+#[cfg(feature = "source")]
 fn insert_unique<K: Eq + std::hash::Hash>(
     map: &mut FxHashMap<K, Option<SmolStr>>,
     key: K,
@@ -709,6 +724,7 @@ fn palette_key(source: &UiBlueprint, file: u32, name: SmolStr) -> (SmolStr, Smol
     (scope, name)
 }
 
+#[cfg(feature = "source")]
 fn local_palette_name(source: &UiBlueprint, owner: u32, file: u32, name: &str) -> SmolStr {
     let projected = source.namespace(file);
     let parent = source.namespace(owner);
@@ -738,6 +754,7 @@ impl UiBlueprint {
         palettes
     }
 
+    #[cfg(feature = "source")]
     pub(in crate::asset) fn validate_companion_palettes(&self) -> Parsed<()> {
         if !self.token_links.companions.has_conflicts() {
             return Ok(());
@@ -766,6 +783,7 @@ impl UiBlueprint {
             .try_for_each(|node| self.validate_palette_reads(node, &FxHashSet::default(), &themes))
     }
 
+    #[cfg(feature = "source")]
     fn validate_palette_reads<'a>(
         &self,
         node: &'a BlueprintNode,
@@ -899,44 +917,44 @@ impl UiBlueprint {
             .get(&(file, name.into()))
             .and_then(Option::as_ref);
         let projected = self.qualified_token(file, name);
-        local
-            .map(SmolStr::as_str)
-            .or_else(|| {
-                if uri.package_id().is_none() && uri.scheme().is_none() {
-                    let projected: SmolStr = projected.as_ref().into();
-                    std::iter::successors(Some(uri.as_str()), |path| {
-                        (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
-                    })
-                    .find_map(|dir| {
-                        self.token_links
-                            .package_palettes
-                            .get(&(dir.into(), projected.clone()))
-                            .and_then(Option::as_ref)
-                            .map(SmolStr::as_str)
-                    })
-                } else {
+        let palette = local.map(SmolStr::as_str).or_else(|| {
+            if uri.package_id().is_none() && uri.scheme().is_none() {
+                let projected: SmolStr = projected.as_ref().into();
+                std::iter::successors(Some(uri.as_str()), |path| {
+                    (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+                })
+                .find_map(|dir| {
                     self.token_links
                         .package_palettes
-                        .get(&palette_key(self, file, projected.as_ref().into()))
+                        .get(&(dir.into(), projected.clone()))
                         .and_then(Option::as_ref)
                         .map(SmolStr::as_str)
-                }
-            })
-            .or_else(|| {
+                })
+            } else {
                 self.token_links
-                    .companions
-                    .resolve(uri, &projected, name)
-                    .and_then(PaletteChoice::path)
+                    .package_palettes
+                    .get(&palette_key(self, file, projected.as_ref().into()))
+                    .and_then(Option::as_ref)
                     .map(SmolStr::as_str)
-            })
-            .or_else(|| {
-                self.token_links
-                    .host_defaults
-                    .get(name)
-                    .map(SmolStr::as_str)
-            })
+            }
+        });
+        #[cfg(feature = "source")]
+        let palette = palette.or_else(|| {
+            self.token_links
+                .companions
+                .resolve(uri, &projected, name)
+                .and_then(PaletteChoice::path)
+                .map(SmolStr::as_str)
+        });
+        palette.or_else(|| {
+            self.token_links
+                .host_defaults
+                .get(name)
+                .map(SmolStr::as_str)
+        })
     }
 
+    #[cfg(feature = "source")]
     fn companion_palette_conflict(&self, span: SourceSpan, name: &str) -> Option<BlueprintError> {
         let file = span.file_id;
         let uri = &self.dependencies.get(file as usize)?.uri;

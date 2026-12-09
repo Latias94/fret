@@ -2,6 +2,14 @@
 //!
 //! Callers supply reflected targets, a transaction sink, and authored skins. Model-driven skins read
 //! descriptor-backed outputs and send edit requests to the controller.
+//!
+//! The picker decodes project drag payloads when validating a drop.
+//!
+//! ```compile_fail,E0624
+//! use fret_inspector::asset::{AssetId, asset_drag_payload};
+//! let payload = asset_drag_payload(AssetId(12));
+//! let _ = AssetId::from_drag_payload(&payload);
+//! ```
 
 #![forbid(unsafe_code)]
 

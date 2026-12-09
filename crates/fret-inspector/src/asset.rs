@@ -14,6 +14,8 @@
 //! [`AssetPickerRequest::acknowledge`] and publish the committed value with `refresh`. The catalog
 //! can also validate reflected references independently of any UI or picker.
 
+#![warn(missing_docs)]
+
 mod browser;
 mod picker;
 
@@ -31,6 +33,7 @@ pub use picker::{
     AssetPickerError, AssetPickerParts, AssetPickerRequest,
 };
 
+/// Drag kind for a single project-scoped asset ID.
 pub const ASSET_DRAG: DragKindId = DragKindId(u32::from_be_bytes(*b"FAST"));
 
 /// A project-scoped identity. The host may restore a deleted asset with its original ID.
@@ -39,7 +42,7 @@ pub const ASSET_DRAG: DragKindId = DragKindId(u32::from_be_bytes(*b"FAST"));
 pub struct AssetId(pub u64);
 
 impl AssetId {
-    pub fn from_drag_payload(payload: &DragPayload) -> Option<Self> {
+    fn from_drag_payload(payload: &DragPayload) -> Option<Self> {
         let [handle] = *payload.handles.as_slice() else {
             return None;
         };
@@ -59,20 +62,28 @@ pub fn asset_drag_payload(id: AssetId) -> DragPayload {
     }
 }
 
+/// Inventory record used to validate assignments and display picker results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetInfo {
+    /// Stable project identity for picks and drag handles.
     pub id: AssetId,
     /// Stable string stored by [`FieldKind::Asset`]. An empty string clears the field.
     pub reference: SmolStr,
+    /// Display name used in picker rows and search.
     pub name: SmolStr,
+    /// Asset category checked against the reflected destination field.
     pub asset_type: SmolStr,
 }
 
+/// Inserting this record would make the project inventory ambiguous.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AssetCatalogError {
+    /// The ID is already present in this catalog.
     DuplicateId(AssetId),
+    /// The persisted reference is already assigned to another record.
     DuplicateReference(SmolStr),
+    /// An empty reference is reserved for a cleared field.
     EmptyReference,
 }
 
@@ -93,16 +104,23 @@ impl Error for AssetCatalogError {}
 /// A proposed write to one reflected asset reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetAssignment {
+    /// Set the field to the current reference for this asset.
     Set(AssetId),
+    /// Set the field to an empty reference.
     Clear,
 }
 
 /// The current presentation of a persisted reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AssetReference<'a> {
+    /// The field is cleared.
     Empty,
+    /// The asset is in the catalog and satisfies the destination type.
     Resolved(&'a AssetInfo),
+    /// The persisted reference has no live inventory record.
     Missing(&'a str),
+    /// The asset is present but its type is incompatible with the destination.
     Incompatible(&'a AssetInfo),
 }
 
@@ -122,6 +140,7 @@ pub struct AssetCatalog {
 }
 
 impl AssetCatalog {
+    /// Builds a catalog from records with unique IDs and nonempty, unique references.
     pub fn new(assets: impl IntoIterator<Item = AssetInfo>) -> Result<Self, AssetCatalogError> {
         let mut catalog = Self::default();
         for asset in assets {
@@ -130,6 +149,7 @@ impl AssetCatalog {
         Ok(catalog)
     }
 
+    /// Adds a record after checking the ID and persisted reference for duplicates.
     pub fn insert(&mut self, info: AssetInfo) -> Result<(), AssetCatalogError> {
         if info.reference.is_empty() {
             return Err(AssetCatalogError::EmptyReference);
@@ -148,16 +168,19 @@ impl AssetCatalog {
         Ok(())
     }
 
+    /// Removes an inventory record and frees its reference for a later insertion.
     pub fn remove(&mut self, id: AssetId) -> Option<AssetInfo> {
         let info = self.assets.remove(&id)?.info;
         self.references.remove(&info.reference);
         Some(info)
     }
 
+    /// Looks up an asset by its project ID.
     pub fn get(&self, id: AssetId) -> Option<&AssetInfo> {
         self.assets.get(&id).map(|entry| &entry.info)
     }
 
+    /// Looks up an asset by the reference stored in a reflected field.
     pub fn by_reference(&self, reference: &str) -> Option<&AssetInfo> {
         self.get(*self.references.get(reference)?)
     }

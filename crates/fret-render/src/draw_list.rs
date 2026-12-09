@@ -51,11 +51,26 @@ fn push_side_record<T>(table: &mut Vec<T>, record: T) -> NonZeroU32 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GlyphRunSource {
     /// Contiguous range into [`DrawList::glyphs`].
-    Text { start: u32, count: u32 },
+    Text {
+        /// Index of the first glyph in the range.
+        start: u32,
+        /// Number of stored glyphs in the range.
+        count: u32,
+    },
     /// A text range from a secret presentation. Uses isolated glyph residency.
-    PrivateText { start: u32, count: u32 },
-    /// Index into [`DrawList::icons`]. The square view box fits inside `bounds`.
-    Icon { index: u32, bounds: Rect },
+    PrivateText {
+        /// Index of the first glyph in the range.
+        start: u32,
+        /// Number of stored glyphs in the range.
+        count: u32,
+    },
+    /// A shared vector icon fitted into a destination rectangle.
+    Icon {
+        /// Index into [`DrawList::icons`].
+        index: u32,
+        /// Destination rectangle for the icon's view box, in logical pixels.
+        bounds: Rect,
+    },
 }
 
 /// Frame-local reference to optional paint data in the same [`DrawList`].
@@ -100,24 +115,32 @@ struct QuadDecorationRecord {
 /// Additional paint for quads that use borders, rounded corners, shadows, or decorations.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct QuadPaint {
+    /// Straight linear border color before command opacity.
     pub border_color: Color,
+    /// Outer corner radii in logical pixels.
     pub corners: Corners,
+    /// Optional decoration in the same draw list.
     pub decoration: Option<QuadDecorationId>,
 }
 
+/// Frame-local reference to additional quad paint in the same [`DrawList`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuadPaintId(NonZeroU32);
 
 /// Optional texture clipping and sprite source insets.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TexturePaint {
+    /// Corner radii of the destination rectangle in logical pixels.
     pub corners: Corners,
     /// Source texel insets. Divide by `inset_scale` for destination logical borders.
     pub nine_slice: Option<NineSliceInsets>,
+    /// Slice repetition and center drawing options.
     pub nine_slice_style: NineSliceStyle,
+    /// Optional restriction to a radial sweep of the sprite.
     pub radial_fill: Option<SpriteRadialFill>,
 }
 
+/// Frame-local reference to texture paint and fitting mode in the same [`DrawList`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TexturePaintId(NonZeroU32);
 
@@ -148,24 +171,35 @@ pub struct TransformId(u32);
 pub enum DrawCmd {
     /// Analytical SDF rounded rectangle with an optional border and decorations.
     SdfQuad {
+        /// Outer rectangle in local logical pixels.
         bounds: Rect,
+        /// Straight linear fill color before command opacity.
         fill: Color,
+        /// Painted widths on the four sides of the quad.
         border_width: BorderWidths,
+        /// Optional paint record in the same draw list.
         paint: Option<QuadPaintId>,
         /// Applied once to the composited fill, border, and decorations.
         opacity: f32,
     },
     /// Textured sprite or 9-slice panel referencing an atlas (`tex-packer` compatible).
     Sprite {
+        /// Destination rectangle in local logical pixels.
         bounds: Rect,
+        /// Registered texture or atlas to sample.
         texture: TextureId,
+        /// Source UV rectangle within the sampled texture.
         uv: UvRect,
+        /// Straight linear multiplier for the sampled color and alpha.
         tint: Color,
+        /// Optional texture paint record in the same draw list.
         paint: Option<TexturePaintId>,
     },
     /// Text or a vector icon batched in the shared glyph atlas pass.
     GlyphRun {
+        /// Frame-local glyph range or icon reference.
         source: GlyphRunSource,
+        /// Straight linear text or icon color.
         color: Color,
         /// Additional offset in logical pixels for a text pass.
         offset: [f32; 2],
@@ -176,16 +210,24 @@ pub enum DrawCmd {
     },
     /// Zero-copy external `wgpu::TextureView` slot (live 3D viewport or offscreen vector layer).
     ExternalTexture {
+        /// Destination rectangle in local logical pixels.
         bounds: Rect,
+        /// Registered texture view to sample.
         texture: TextureId,
+        /// Source UV rectangle within the sampled view.
         uv: UvRect,
+        /// Straight linear multiplier for the sampled color and alpha.
         tint: Color,
+        /// Optional texture paint record in the same draw list.
         paint: Option<TexturePaintId>,
     },
     /// Custom WGSL UI shader instance. The payload is stored by the draw list.
     CustomMaterial {
+        /// Logical coverage bounds in the active transform.
         bounds: Rect,
+        /// Registered material to shade this draw.
         material: MaterialId,
+        /// Frame-local byte range for the material's instance data.
         payload: MaterialPayload,
         /// Effective subtree opacity for the material shader.
         opacity: f32,
@@ -197,8 +239,11 @@ pub enum DrawCmd {
     /// Composites the blurred backdrop of a 2D surface region.
     /// The backend captures earlier commands in a pre-pass.
     BackdropBlur {
+        /// Affected rectangle in local logical pixels.
         bounds: Rect,
+        /// Corner radii of the affected rectangle.
         corners: Corners,
+        /// Blur radius in logical pixels.
         radius: f32,
         /// Fraction of the captured backdrop replaced by the blur.
         opacity: f32,
@@ -211,19 +256,26 @@ pub enum DrawCmd {
     PushTransform(TransformId),
     /// Pop the most recent transform.
     PopTransform,
-    /// Paint subsequent commands into an isolated layer. `bounds` is a sizing hint in the
-    /// current transform; visible overflow from the group is included automatically.
+    /// Paint subsequent commands into an isolated layer. The layer includes visible overflow.
     PushLayer {
+        /// Opacity applied to the composited layer.
         opacity: f32,
+        /// Mode used to blend the layer with its destination.
         blend_mode: BlendMode,
+        /// Sizing hint for the layer in local logical pixels.
         bounds: Rect,
+        /// Optional linear color filter in the same draw list.
         color_matrix: Option<ColorMatrixId>,
     },
     /// Composite the most recent isolated layer once, in paint order.
     PopLayer,
     /// Paint-order barrier where the caller can record its own draws.
-    /// `bounds` uses the current transform's local coordinates.
-    RenderSlot { id: u32, bounds: Rect },
+    RenderSlot {
+        /// Caller-assigned slot identifier.
+        id: u32,
+        /// Slot rectangle in the current transform's local coordinates.
+        bounds: Rect,
+    },
 }
 
 const _: () = assert!(size_of::<DrawCmd>() <= 64);
@@ -254,11 +306,14 @@ pub struct DrawList {
 /// Identifies the font cache and its current database revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FontScope {
+    /// Namespace of the database that assigned the font IDs.
     pub namespace: u64,
+    /// Database generation within the namespace.
     pub revision: u64,
 }
 
 impl FontScope {
+    /// Combines a database namespace with its current revision.
     pub const fn new(namespace: u64, revision: u64) -> Self {
         Self {
             namespace,
@@ -270,8 +325,11 @@ impl FontScope {
 /// Identifies the command and glyph snapshot to a draw-list consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DrawListCacheKey {
+    /// Identity of the draw list. Cloning creates a new identity.
     pub id: u64,
+    /// Revision of the frame data within the list.
     pub revision: u64,
+    /// Font namespace and revision for the list's glyphs.
     pub font_scope: FontScope,
 }
 
@@ -306,10 +364,12 @@ impl Clone for DrawList {
 }
 
 impl DrawList {
+    /// Creates an empty draw list with its own default font namespace.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Creates a list with reserved capacity for commands and positioned glyphs.
     pub fn with_capacity(commands: usize, glyphs: usize) -> Self {
         Self {
             commands: Vec::with_capacity(commands),
@@ -416,10 +476,12 @@ impl DrawList {
         ColorMatrixId(id)
     }
 
+    /// Returns the quad paint referenced by this ID, if present in the list.
     pub fn quad_paint(&self, id: QuadPaintId) -> Option<&QuadPaint> {
         self.quad_paint.get(id.0.get() as usize - 1)
     }
 
+    /// Returns the texture paint referenced by this ID, if present in the list.
     pub fn texture_paint(&self, id: TexturePaintId) -> Option<&TexturePaint> {
         self.texture_paint
             .get(id.0.get() as usize - 1)
@@ -456,12 +518,14 @@ impl DrawList {
         }
     }
 
+    /// Borrows the material bytes if the referenced range exists in this list.
     pub fn material_payload(&self, payload: MaterialPayload) -> Option<&[u8]> {
         let start = payload.offset as usize;
         self.material_bytes
             .get(start..start.checked_add(usize::from(payload.len))?)
     }
 
+    /// Returns the column-major matrix referenced by a transform command.
     pub fn transform(&self, id: TransformId) -> Option<&[[f32; 4]; 4]> {
         self.transforms.get(id.0 as usize)
     }
@@ -493,6 +557,7 @@ impl DrawList {
         });
     }
 
+    /// Records a sprite stretched to `bounds` with optional nine-slice and radial paint.
     pub fn push_sprite(
         &mut self,
         bounds: Rect,
@@ -524,6 +589,7 @@ impl DrawList {
         });
     }
 
+    /// Records a registered external texture with a tint and optional rounded corners.
     pub fn push_external_texture(
         &mut self,
         bounds: Rect,
@@ -909,6 +975,7 @@ impl DrawList {
         }
     }
 
+    /// Appends a command in paint order. Any side-table references belong to this list.
     #[inline]
     pub fn push(&mut self, cmd: DrawCmd) {
         self.commands.push(cmd);
@@ -919,6 +986,7 @@ impl DrawList {
         self.commands.extend(commands);
     }
 
+    /// Appends a filled glyph run at the supplied pen positions.
     pub fn push_glyph_run(&mut self, glyphs: &[PositionedGlyph], color: Color) {
         self.push_glyph_run_at(glyphs, color, (0.0, 0.0));
     }

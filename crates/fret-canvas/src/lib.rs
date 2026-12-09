@@ -1,6 +1,7 @@
 //! Hostless canvas painting, navigation, and editor models.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 use fret_core::{EditSession, TransactionId};
 
@@ -37,10 +38,25 @@ pub use routing::{
 pub use selection::{SelectionLasso, SelectionMatch, SelectionRect};
 pub use stroke::{StrokeBatch, StrokeDash, StrokeMesh, StrokeOptions, StrokePaint, StrokeVertex};
 
-/// One edit's Begin baseline and proposed result. The caller owns acceptance and history.
+#[doc(hidden)]
+mod public_boundary_contracts {
+    //! The path tessellators are exposed at the crate root and in `path`.
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_canvas::painter::flatten_cubic;
+    //! ```
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_canvas::painter::flatten_arc;
+    //! ```
+}
+
+/// The baseline and proposal of a gesture. The caller owns acceptance and history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditTransaction<Snapshot> {
+    /// Snapshot captured at the beginning of the gesture.
     pub before: Snapshot,
+    /// Proposed snapshot at the end of the gesture.
     pub after: Snapshot,
 }
 

@@ -144,12 +144,18 @@ impl TextEditState {
         pub fn mark_secret_baseline(&mut self) -> () = { self.secret_baseline = Some(SecretBaseline(self.document.draft.clone())); };
         /// Returns whether the current content equals the recorded baseline.
         pub fn matches_secret_baseline(&self) -> bool = self.secret_baseline.as_ref().is_some_and(|baseline| baseline.0 == self.document.draft);
+        /// Borrows the current unmasked draft, including active preedit text.
         pub fn draft(&self) -> &str = self.document.draft.as_str();
+        /// Returns the editor configuration, or `None` for selection-only state.
         pub fn config(&self) -> Option<TextEditConfig> = self.config;
+        /// Reports whether a draft edit session is open.
         pub fn is_editing(&self) -> bool = self.original.is_some();
         pub(crate) fn is_controlled_text_echo(&self, text: &str) -> bool = self.original.as_deref() == Some(text);
+        /// Returns the selection's focus endpoint as a UTF-8 byte offset.
         pub fn caret(&self) -> usize = self.document.selection.bytes[1];
+        /// Returns the selection's focus endpoint as a UTF-16 code-unit offset.
         pub fn caret_utf16(&self) -> usize = self.utf16_offset(self.caret());
+        /// Returns the selected UTF-8 byte range with endpoints in ascending order.
         pub fn selection(&self) -> Range<usize> = self.document.selection.range();
         pub(crate) fn composing(&self) -> bool = self.document.composition.is_some();
         pub(super) fn utf16_byte_range(&self, range: Utf16Range) -> Option<Range<usize>> = byte_range(self.draft(), range);
@@ -388,6 +394,8 @@ impl UiTree {
                 self.retire_text_occupant(id);
             }
         };
+        /// Closes an active draft, restores its baseline, and queues cancellation for a published edit.
+        /// Returns whether an edit session was closed.
         #[must_use]
         pub fn cancel_text_editing(&mut self, id: NodeId) -> bool = self.finish_text(id, None, ChangeSource::Programmatic, ChangeReason::Programmatic);
         pub(crate) fn cancel_text_edits_in(&mut self, root: NodeId) -> () = {
@@ -422,6 +430,7 @@ impl UiTree {
         }
     }
 
+    /// Opens a draft through the editor's interaction surface or ends it with blur settlement.
     pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
         if !editing {
             let source = self.active_input_device().source();
@@ -751,6 +760,7 @@ impl UiTree {
     }
 
     accessors! {
+        /// Reports whether the editor has active marked text or a pending IME-owned commit range.
         pub fn text_commit_is_ime(&self, id: NodeId) -> bool = self.active_text_edit(id)
             .is_some_and(|edit| edit.marked_range().is_some() || edit.pending_ime_range().is_some());
         pub(super) fn active_text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.current_text_edit(id).filter(|edit| edit.is_editing());

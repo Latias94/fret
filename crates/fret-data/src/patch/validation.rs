@@ -272,6 +272,7 @@ pub(super) fn validate_source(module: &CompiledModule, source: &UiBlueprint) -> 
     SourceValidation::new(module, source, false)?.declarations()
 }
 
+#[cfg(feature = "source")]
 pub(super) fn validate_control_descriptors(tags: &[TagSpec]) -> Parsed<()> {
     for (index, tag) in tags.iter().enumerate() {
         if tags[..index]
@@ -492,7 +493,7 @@ impl WriteDomain {
                 if self.row_key {
                     "RowKey"
                 } else {
-                    kind_name(self.kind)
+                    self.kind.storage_name()
                 },
                 if self.nullable { " or null" } else { "" },
                 target.name,
@@ -678,7 +679,7 @@ impl<'a> SourceValidation<'a> {
                     let (name, kind) = if ty.is_row_key() {
                         ("RowKey", ValueKind::Null)
                     } else {
-                        (kind_name(kind?), kind?)
+                        (kind?.storage_name(), kind?)
                     };
                     Some(DeclaredType {
                         name,
@@ -704,7 +705,7 @@ impl<'a> SourceValidation<'a> {
                 (
                     binding.name.as_str(),
                     Some(DeclaredType {
-                        name: kind_name(ty.kind),
+                        name: ty.kind.storage_name(),
                         kind: ty.kind,
                         nullable: ty.nullable,
                         row: None,
@@ -1027,7 +1028,7 @@ impl<'a> SourceValidation<'a> {
                 {
                     return fail(
                         entry.span,
-                        format!("condition expects `bool`, got `{}`", kind_name(actual)),
+                        format!("condition expects `bool`, got `{}`", actual.storage_name()),
                     );
                 }
             }
@@ -1077,7 +1078,7 @@ impl<'a> SourceValidation<'a> {
                 {
                     return fail(
                         input.span,
-                        format!("`for` requires a `list`, got `{}`", kind_name(actual)),
+                        format!("`for` requires a `list`, got `{}`", actual.storage_name()),
                     );
                 }
                 add_loop_locals(locals, node)?;
@@ -1096,7 +1097,7 @@ impl<'a> SourceValidation<'a> {
                         let (kind, nullable) = ty.storage();
                         let kind = kind?;
                         Some(DeclaredType {
-                            name: kind_name(kind),
+                            name: kind.storage_name(),
                             kind,
                             row: None,
                             nullable,
@@ -1675,7 +1676,7 @@ impl<'a> SourceValidation<'a> {
                 format!(
                     "{} expects {kind:?}, got `{}`",
                     subject(),
-                    kind_name(actual)
+                    actual.storage_name()
                 ),
             );
         }
@@ -1903,7 +1904,7 @@ impl<'a> SourceValidation<'a> {
             return Some(known);
         }
         self.entry_kind(entry, locals).map(|kind| DeclaredType {
-            name: kind_name(kind),
+            name: kind.storage_name(),
             kind,
             row: None,
             nullable: false,
@@ -2093,7 +2094,7 @@ impl<'a> SourceValidation<'a> {
                     entry.span,
                     format!(
                         "write to `{name}` requires a number, got `{}`",
-                        kind_name(actual)
+                        actual.storage_name()
                     ),
                 );
             }
@@ -2121,7 +2122,7 @@ impl<'a> SourceValidation<'a> {
             }
             return loop_path_kind(kind.row?, kind.kind, &path[head.len() + 1..]).map(|kind| {
                 DeclaredType {
-                    name: kind_name(kind),
+                    name: kind.storage_name(),
                     kind,
                     row: None,
                     nullable: false,
@@ -2140,7 +2141,7 @@ impl<'a> SourceValidation<'a> {
                 name: if row_key {
                     "RowKey"
                 } else {
-                    kind_name(external.kind)
+                    external.kind.storage_name()
                 },
                 kind: external.kind,
                 row: None,
@@ -2242,7 +2243,7 @@ impl<'a> SourceValidation<'a> {
                     "{} requires `{}`, got `{}`",
                     subject(),
                     expected.name,
-                    kind_name(actual)
+                    actual.storage_name()
                 ),
             );
         }
@@ -2956,25 +2957,6 @@ fn valid_property_value(name: &str, expected: PropType, value: &UiValue) -> bool
         Length if super::style::is_layout_length(name) => true,
         Length | Value(ValueKind::Length) if name != "line-height" => value.length().is_some(),
         _ => valid_property_kind(name, expected, crate::expr::value_kind(value)),
-    }
-}
-
-fn kind_name(kind: ValueKind) -> &'static str {
-    match kind {
-        ValueKind::Null => "null",
-        ValueKind::Bool => "bool",
-        ValueKind::I64 => "int",
-        ValueKind::U64 => "u64",
-        ValueKind::F64 => "float",
-        ValueKind::Str => "string",
-        ValueKind::Color => "color",
-        ValueKind::Length => "length",
-        ValueKind::Vec2 => "vec2",
-        ValueKind::Vec3 => "vec3",
-        ValueKind::Vec4 => "vec4",
-        ValueKind::Texture => "texture",
-        ValueKind::List => "list",
-        ValueKind::Object => "object",
     }
 }
 

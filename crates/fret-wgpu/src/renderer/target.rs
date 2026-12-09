@@ -32,6 +32,7 @@ pub struct PassTargetKey {
 }
 
 impl PassTargetKey {
+    /// Creates a single-sampled target with a color attachment and no depth, stencil, or face culling.
     pub const fn new(color: TextureFormat) -> Self {
         Self {
             color,
@@ -41,10 +42,12 @@ impl PassTargetKey {
         }
     }
 
+    /// Returns the color attachment format.
     pub const fn color_format(self) -> TextureFormat {
         self.color
     }
 
+    /// Returns the format of the depth or stencil attachment, if configured.
     pub const fn depth_format(self) -> Option<TextureFormat> {
         match self.depth {
             Some(depth) => Some(depth.format),
@@ -52,6 +55,7 @@ impl PassTargetKey {
         }
     }
 
+    /// Returns the configured depth comparison, if there is a depth or stencil attachment.
     pub const fn depth_compare(self) -> Option<CompareFunction> {
         match self.depth {
             Some(depth) => Some(depth.compare),
@@ -59,14 +63,17 @@ impl PassTargetKey {
         }
     }
 
+    /// Returns the face to cull, if culling is enabled.
     pub const fn cull_mode(self) -> Option<Face> {
         self.cull
     }
 
+    /// Returns the sample count shared by the pass attachments.
     pub const fn sample_count(self) -> u32 {
         self.samples
     }
 
+    /// Replaces the color format. Use [`WgpuUiRenderer::validate_target`] to check the result.
     #[must_use]
     pub const fn with_color_format(mut self, format: TextureFormat) -> Self {
         self.color = format;
@@ -96,6 +103,7 @@ impl PassTargetKey {
         self
     }
 
+    /// Sets the comparison for a previously configured depth attachment.
     #[must_use]
     pub const fn with_depth_compare(mut self, compare: CompareFunction) -> Self {
         if let Some(ref mut depth) = self.depth {
@@ -104,6 +112,7 @@ impl PassTargetKey {
         self
     }
 
+    /// Enables or disables depth writes for a previously configured depth attachment.
     #[must_use]
     pub const fn with_depth_write(mut self, write: bool) -> Self {
         if let Some(ref mut depth) = self.depth {
@@ -112,6 +121,7 @@ impl PassTargetKey {
         self
     }
 
+    /// Sets raster depth bias for a previously configured depth attachment.
     #[must_use]
     pub const fn with_depth_bias(mut self, bias: DepthBiasState) -> Self {
         if let Some(ref mut depth) = self.depth {
@@ -120,6 +130,7 @@ impl PassTargetKey {
         self
     }
 
+    /// Sets front and back stencil operations and eight-bit masks on the configured attachment.
     #[must_use]
     pub const fn with_stencil(mut self, stencil: StencilState) -> Self {
         if let Some(ref mut depth) = self.depth {
@@ -131,6 +142,7 @@ impl PassTargetKey {
         self
     }
 
+    /// Selects face culling, or disables it with `None`.
     #[must_use]
     pub const fn with_cull_mode(mut self, cull: Option<Face>) -> Self {
         self.cull = cull;
@@ -253,7 +265,9 @@ pub(super) fn supports_backdrop_depth_stencil(depth: wgpu::DepthStencilState) ->
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RendererCapabilities {
+    /// Whether vertex and fragment stages provide the storage buffers Fret needs.
     pub storage_buffers: bool,
+    /// Whether the device can use anisotropic filtering for external textures.
     pub anisotropic_filtering: bool,
     /// Blendable, filterable half-float color attachments.
     pub rgba16float: bool,
@@ -276,6 +290,7 @@ impl RendererCapabilities {
         }
     }
 
+    /// Probes rendering capabilities using an existing device and its originating adapter.
     pub fn for_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
         let limits = device.limits();
         let attachments = AttachmentSupport {
@@ -459,6 +474,7 @@ fn validate_sample_count(
 }
 
 impl WgpuUiRenderer {
+    /// Returns the baseline limits to request when creating a device for the renderer.
     pub fn required_limits() -> wgpu::Limits {
         wgpu::Limits {
             max_storage_buffers_per_shader_stage: 2,
@@ -466,10 +482,12 @@ impl WgpuUiRenderer {
         }
     }
 
+    /// Returns the mandatory wgpu device feature flags. The baseline requires none.
     pub const fn required_features() -> wgpu::Features {
         wgpu::Features::empty()
     }
 
+    /// Returns the verified capabilities of this renderer's adapter and device.
     pub fn capabilities(&self) -> RendererCapabilities {
         self.capabilities.clone()
     }
@@ -479,6 +497,7 @@ impl WgpuUiRenderer {
         self.capabilities.backdrop_capabilities()
     }
 
+    /// Returns the target key for material pipelines drawn inside isolated layers, if supported.
     pub fn isolated_layer_target(&self) -> Option<PassTargetKey> {
         self.capabilities
             .isolated_layer_format

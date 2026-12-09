@@ -2,7 +2,16 @@
 
 use crate::Rect;
 
-pub const MAX_RECTS: usize = 3;
+const MAX_RECTS: usize = 3;
+
+#[doc(hidden)]
+mod public_boundary_contracts {
+    //! The public rectangle limit is [`DamageRegion::MAX_RECTS`](super::DamageRegion::MAX_RECTS).
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_render::damage::MAX_RECTS;
+    //! ```
+}
 
 /// A conservative union of disjoint rectangles in one coordinate space.
 ///
@@ -15,7 +24,9 @@ pub struct DamageRegion {
 }
 
 impl DamageRegion {
+    /// Maximum number of finite rectangles in one region.
     pub const MAX_RECTS: usize = MAX_RECTS;
+    /// No damage.
     pub const EMPTY: Self = Self {
         rects: [Rect::new(0.0, 0.0, 0.0, 0.0); MAX_RECTS],
         len: 0,
@@ -26,6 +37,7 @@ impl DamageRegion {
         ..Self::EMPTY
     };
 
+    /// Includes a rectangle, merging rectangles as needed to keep the region bounded.
     pub fn add(&mut self, rect: Rect) {
         if self.is_full() || !(rect.width > 0.0 && rect.height > 0.0) {
             return;
@@ -82,6 +94,7 @@ impl DamageRegion {
         self.len = len as u8;
     }
 
+    /// Includes all damage in `other`.
     pub fn merge(&mut self, other: Self) {
         if other.is_full() {
             *self = Self::FULL;
@@ -103,10 +116,12 @@ impl DamageRegion {
             .copied()
     }
 
+    /// Reports whether the region contains no damage.
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Reports whether the region denotes full damage.
     pub const fn is_full(&self) -> bool {
         self.len > MAX_RECTS as u8
     }
@@ -120,6 +135,7 @@ impl DamageRegion {
         }
     }
 
+    /// Intersects the region with the target bounds, resolving full damage to those bounds.
     #[must_use]
     pub fn clip_to_bounds(self, bounds: Rect) -> Self {
         let mut result = Self::EMPTY;
@@ -178,6 +194,7 @@ pub struct DamageHistory<const N: usize> {
 }
 
 impl<const N: usize> DamageHistory<N> {
+    /// Creates a history with no recorded presentations.
     pub const fn new() -> Self {
         Self {
             frames: [DamageRegion::EMPTY; N],

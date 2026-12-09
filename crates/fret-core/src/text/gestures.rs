@@ -81,6 +81,7 @@ impl UiTree {
         );
     }
 
+    /// Reports whether the node is explicitly enabled for text selection outside editing.
     pub fn is_text_selectable(&self, id: NodeId) -> bool {
         self.text_edit(id).is_some_and(TextEditState::selectable)
     }

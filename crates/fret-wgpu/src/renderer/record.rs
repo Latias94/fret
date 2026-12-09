@@ -16,6 +16,7 @@ use crate::atlas::GlyphPins;
 /// Geometry and effective scissor for a caller draw at a render-slot command.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderSlotCall {
+    /// Caller-assigned ID carried by the render slot command.
     pub id: u32,
     /// The slot bounds in local draw-list coordinates.
     pub bounds: Rect,
@@ -152,6 +153,7 @@ impl<T: ?Sized> PassPins<T> {
 }
 
 impl<'pass, 'encoder> UiRenderPass<'pass, 'encoder> {
+    /// Wraps the caller's pass using the full attachment size in physical pixels.
     pub fn new(pass: &'pass mut wgpu::RenderPass<'encoder>, size: [u32; 2]) -> Self {
         Self {
             pass,

@@ -114,7 +114,9 @@ impl GlyphRasterizer {
 /// The raster for one glyph, before placement or budget-based mask reduction.
 #[derive(Debug, Clone, Copy)]
 pub struct GlyphBitmap {
+    /// Ink bounds relative to the raster pen, expressed at the requested raster size.
     pub bounds: Rect,
+    /// Whether this raster is reusable across outline hint modes.
     pub hint_independent: bool,
 }
 

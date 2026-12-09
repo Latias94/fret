@@ -9,21 +9,35 @@ bitflags! {
     /// Keys claimed by a focused controller after capture, normally after editing and keymaps.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct ControlKeys: u32 {
+        /// Claims the left and right arrows.
         const HORIZONTAL = 1 << 0;
+        /// Claims the up and down arrows.
         const VERTICAL = 1 << 1;
+        /// Claims Home and End.
         const EDGES = 1 << 2;
+        /// Claims Page Up and Page Down.
         const PAGE = 1 << 3;
+        /// Claims printable character input for typeahead.
         const TYPEAHEAD = 1 << 4;
+        /// Claims the platform's primary-modifier A shortcut.
         const SELECT_ALL = 1 << 5;
+        /// Claims the literal asterisk separately from other character input.
         const ASTERISK = 1 << 6;
+        /// Claims Alt plus Down.
         const ALT_DOWN = 1 << 7;
+        /// Claims Alt plus Up.
         const ALT_UP = 1 << 8;
+        /// Claims Delete without Shift.
         const DELETE = 1 << 9;
         /// Applies this declaration to key strokes only, leaving gamepad directions spatial.
         const KEYBOARD_ONLY = 1 << 10;
+        /// Claims Space.
         const SPACE = 1 << 11;
+        /// Claims Space with the platform's primary modifier.
         const PRIMARY_SPACE = 1 << 12;
+        /// Claims F2 without Shift.
         const F2 = 1 << 13;
+        /// Claims Enter and numpad Enter.
         const ENTER = 1 << 14;
         /// Gives matching keys priority over text editing and lets an owning managed
         /// overlay receive Escape before the text draft is canceled.
@@ -106,6 +120,7 @@ impl UiTree {
         }
     }
 
+    /// Toggles whether a typeahead controller also claims Space as part of its query.
     pub fn set_control_typeahead_space(&mut self, id: NodeId, active: bool) {
         if let Some(node) = self.input.nodes.get_mut(id)
             && node.control_keys.contains(ControlKeys::TYPEAHEAD)

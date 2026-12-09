@@ -25,8 +25,11 @@ pub struct VirtualItem {
 /// The collection owner's committed viewport. Indices are zero-based.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualViewport<'a> {
+    /// Retained collection node that owns the logical rows.
     pub container: NodeId,
+    /// Number of items in the collection, including unrealized rows.
     pub total_count: usize,
+    /// Committed range of visible item indices, with an exclusive end.
     pub visible: Range<usize>,
     /// Retained branches that stay exposed, such as column headers or a scrollbar.
     pub fixed_nodes: &'a [NodeId],
@@ -37,8 +40,11 @@ pub struct VirtualViewport<'a> {
 
 /// A request for the collection owner to reveal a logical row before settling focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VirtualReveal {
+    /// Retained collection that owns the row.
     pub container: NodeId,
+    /// Focus or scroll action requested by the accessibility consumer.
     pub action: Action,
     pub(super) address: AccessId,
 }

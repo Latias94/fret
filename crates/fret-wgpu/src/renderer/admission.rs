@@ -18,8 +18,11 @@ pub struct SandboxRenderQuota {
     pub max_offscreen_passes: u32,
     /// Number of backdrop reduction and filter passes.
     pub max_filter_passes: u32,
+    /// Residency budget for the mount's glyph atlas.
     pub glyph_atlas: GlyphAtlasBudget,
+    /// Maximum number of new glyph and icon rasters per preparation.
     pub max_new_glyphs_per_frame: NonZeroU32,
+    /// Maximum number of glyph atlas pages evicted or recycled per preparation.
     pub max_glyph_evictions_per_frame: u32,
 }
 
@@ -104,16 +107,27 @@ impl Default for GpuAdmissionLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GpuAdmissionResource {
+    /// Number of visible isolated layers.
     IsolatedLayers,
+    /// Active isolated layer stack depth.
     NestingDepth,
+    /// Number of backdrop captures and filters to reserve.
     BackdropBlurs,
+    /// Effective blur radius in physical pixels before downsampling.
     BlurRadius,
+    /// Number of active nonrectangular clip paths.
     ClipPaths,
+    /// Total sample count across compositing attachments.
     OffscreenSamples,
+    /// Width or height of a compositing attachment in pixels.
     AttachmentDimension,
+    /// Sample count in a single compositing attachment.
     AttachmentSamples,
+    /// Pixel work charged to one restricted mount.
     SandboxPixelFlux,
+    /// Offscreen passes charged to one restricted mount.
     SandboxOffscreenPasses,
+    /// Backdrop filter passes charged to one restricted mount.
     SandboxFilterPasses,
 }
 

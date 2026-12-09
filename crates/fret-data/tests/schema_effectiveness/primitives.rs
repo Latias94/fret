@@ -70,7 +70,7 @@ template Main { text { value: "Copy me"; selectable: true } }"#,
         );
     }
 
-    coverage.record(Property::Tag("host_slot", "id"));
+    coverage.record(Property::Tag("host_slot", "key"));
     let scene = Fixture::new(
         r#"@fret(1)
 template Main { host_slot { key: "inspector" } }"#,

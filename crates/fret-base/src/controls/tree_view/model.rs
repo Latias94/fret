@@ -471,6 +471,7 @@ impl TreeView {
         proposal
     }
 
+    /// Iterates text addresses in visible preorder, including rows outside the viewport.
     pub fn visible_keys(&self) -> impl ExactSizeIterator<Item = &TextRowKey> + '_ {
         self.model
             .visible
@@ -478,6 +479,7 @@ impl TreeView {
             .map(|&index| &self.model.entries[index].row.key)
     }
 
+    /// Iterates the visible preorder using each row's original key kind.
     pub fn visible_typed_keys(&self) -> impl ExactSizeIterator<Item = &RowKey> + '_ {
         self.model
             .visible
@@ -518,10 +520,12 @@ impl TreeView {
         Some(&self.model.get_address(key)?.row)
     }
 
+    /// Reads presentation metadata using the row's [`RowKey::focus_key`] address.
     pub fn row_info(&self, key: &str) -> Option<TreeRowInfo<'_>> {
         self.row_info_by_key(&self.model.get_address(key)?.key)
     }
 
+    /// Reads presentation metadata by typed key. Hidden or unknown rows return `None`.
     pub fn row_info_by_key(&self, key: &RowKey) -> Option<TreeRowInfo<'_>> {
         let entry = self.model.get(key)?;
         let visible = entry.visible?;
@@ -536,6 +540,7 @@ impl TreeView {
         })
     }
 
+    /// Computes the indentation strokes for a visible row's text address.
     pub fn indent_guides(&self, key: &str) -> Option<IndentGuides> {
         let mut entry = self.model.get_address(key)?;
         entry.visible?;
@@ -927,6 +932,10 @@ impl BaseRuntime {
         self.refresh_tree_view(tree, store, id)
     }
 
+    /// Sets expansion for an enabled branch identified by its text address.
+    ///
+    /// Returns `true` when expansion changed and the row window was refreshed.
+    /// Filtered trees and ineligible rows return `false`.
     pub fn set_tree_row_expanded(
         &mut self,
         tree: &mut UiTree,

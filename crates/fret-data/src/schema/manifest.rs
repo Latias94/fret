@@ -9,39 +9,61 @@ use super::{
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Version and descriptor digest for an admitted tag.
 pub struct TagPin {
+    /// Package owning the tag.
     pub package: String,
+    /// Stable key of the tag within the package.
     pub key: String,
+    /// Behavior contract revision.
     pub contract: u32,
+    /// SHA-256 digest of the canonical tag descriptor JSON.
     pub descriptor: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Compatibility pins for the engine and its linked authoring registries.
 pub struct EngineSchemaManifest {
+    /// Revision of the JSON tag descriptor format.
     pub descriptor_schema: u32,
+    /// Revision used by the engine to identify its runtime contract.
     pub engine_contract: u32,
+    /// Pinned tag behaviors in canonical order.
     pub tags: Vec<TagPin>,
+    /// Digest of the common property registry.
     pub general_properties: String,
+    /// Digest of the expression intrinsic registry.
     pub intrinsics: String,
+    /// Digest of the registered wire codecs.
     pub codecs: String,
+    /// Digest of the authored directive registry.
     pub directives: String,
+    /// Digest of the declared property effects.
     pub effects: String,
+    /// Digest of the host capability registry.
     pub capabilities: String,
+    /// Digest of the reflection registry.
     pub reflection: String,
 }
 
 /// Digests of registry snapshots supplied by the linking environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineRegistryPins {
+    /// Digest of the expression intrinsic registry.
     pub intrinsics: String,
+    /// Digest of the registered wire codecs.
     pub codecs: String,
+    /// Digest of the authored directive registry.
     pub directives: String,
+    /// Digest of the host capability registry.
     pub capabilities: String,
+    /// Digest of the reflection registry.
     pub reflection: String,
 }
 
 impl EngineSchemaManifest {
+    /// Builds a pinned manifest from a tag catalog and host registry digests.
     pub fn from_catalog(
         engine_contract: u32,
         catalog: &DescriptorCatalog,
@@ -73,6 +95,7 @@ impl EngineSchemaManifest {
         Ok(manifest)
     }
 
+    /// Parses a manifest from strict JSON and checks canonical stability.
     pub fn from_json(source: &str) -> Result<Self, DescriptorError> {
         let value = json::parse_descriptor_json(source)
             .map_err(|error| DescriptorError(error.to_string()))?;
@@ -90,6 +113,7 @@ impl EngineSchemaManifest {
         Ok(manifest)
     }
 
+    /// Validates the revision, digest spellings, and tag pin order.
     pub fn validate(&self) -> Result<(), DescriptorError> {
         if self.descriptor_schema != DESCRIPTOR_SCHEMA {
             return Err(DescriptorError("unknown manifest descriptor schema".into()));
@@ -124,20 +148,20 @@ impl EngineSchemaManifest {
         Ok(())
     }
 
+    /// Serializes the manifest using canonical JSON.
     pub fn canonical_json(&self) -> String {
         json::to_string(self)
     }
 
+    /// Returns the SHA-256 digest of the canonical manifest.
     pub fn digest(&self) -> String {
         sha256::digest(self.canonical_json().as_bytes())
     }
 }
 
 fn pin_order(left: &TagPin, right: &TagPin) -> std::cmp::Ordering {
-    left.package
-        .encode_utf16()
-        .cmp(right.package.encode_utf16())
-        .then_with(|| left.key.encode_utf16().cmp(right.key.encode_utf16()))
+    json::compare_keys(&left.package, &right.package)
+        .then_with(|| json::compare_keys(&left.key, &right.key))
 }
 
 fn valid_digest(digest: &str) -> bool {
@@ -147,6 +171,7 @@ fn valid_digest(digest: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Returns the digest of the effective common property and style groups.
 pub fn general_properties_digest() -> String {
     #[derive(Serialize)]
     struct Property {
@@ -199,6 +224,7 @@ pub fn general_properties_digest() -> String {
     sha256::digest(json::to_string(&Registry { properties, groups }).as_bytes())
 }
 
+/// Returns the digest of the effective property-to-effect mappings.
 pub fn property_effects_digest() -> String {
     use PropertyEffect::*;
     #[derive(Serialize)]

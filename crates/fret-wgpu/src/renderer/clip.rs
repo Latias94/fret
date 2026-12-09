@@ -59,6 +59,8 @@ pub(crate) struct GpuClip {
     meta: [u32; 4],
 }
 
+const _: () = assert!(size_of::<GpuClip>() == 112);
+
 #[derive(Debug)]
 pub(super) struct ClipRecord {
     gpu: GpuClip,

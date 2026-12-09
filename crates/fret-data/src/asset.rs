@@ -19,12 +19,15 @@ pub(crate) use resource::{binding_path, binding_uri, texture_id, texture_resolut
 pub(crate) use visibility::{ImportDag, ModuleNames, ModuleScope, TokenLinks, visibility};
 pub use visibility::{ImportItem, SymbolKind, Visibility, VisibleBinding};
 
-use crate::blueprint::{BlueprintError, Diagnostic, SourceSpan, UiBlueprint, invalid};
+use crate::blueprint::SourceSpan;
 use crate::macros::{accessors, data_records};
 #[cfg(feature = "source")]
 use crate::{
     SandboxPolicy,
-    blueprint::{BlueprintNode, SourceSnapshot, SourceStore, source_span},
+    blueprint::{
+        BlueprintError, BlueprintNode, Diagnostic, SourceSnapshot, SourceStore, UiBlueprint,
+        invalid, source_span,
+    },
 };
 use package::EMPTY_PACKAGE_ROOTS;
 #[cfg(feature = "source")]
@@ -36,6 +39,7 @@ use std::{collections::hash_map::Entry, rc::Rc};
 use std::{fmt, sync::Arc};
 use thiserror::Error;
 
+#[cfg(feature = "source")]
 fn conflict(
     blueprint: &UiBlueprint,
     span: SourceSpan,
@@ -63,21 +67,54 @@ const MAX_IMPORT_FILES: usize = 256;
 const MAX_IMPORT_PROJECTIONS: usize = 512;
 
 data_records! {
-    [Clone] pub enum AssetBytes { Static(&'static [u8]), Shared(Arc<[u8]>) }
-    [Clone] pub enum AssetStatus { Ready { bytes: AssetBytes, rev: u64 }, Pending, NotFound, Error(SmolStr) }
+    /// Asset bytes borrowed from a compiled registry or retained by a provider.
+    [Clone] pub enum AssetBytes {
+        /// Bytes stored for the lifetime of the program.
+        Static(&'static [u8]),
+        /// Reference-counted bytes from a mutable source.
+        Shared(Arc<[u8]>)
+    }
+    /// Result of requesting an asset from an injected provider.
+    [Clone] pub enum AssetStatus {
+        /// The requested revision is available.
+        Ready {
+            /// Contents of the asset.
+            bytes: AssetBytes,
+            /// Provider revision used to detect changes.
+            rev: u64
+        },
+        /// Loading has started and the asset is still pending.
+        Pending,
+        /// The provider has no asset at this URI.
+        NotFound,
+        /// The provider failed to read the asset.
+        Error(SmolStr)
+    }
+    /// A source module and the import projection through which it was loaded.
     [Clone, PartialEq, Eq] pub struct AssetDependency {
-        pub uri: AssetUri, pub rev: u64, pub file_id: u32, pub namespace: SmolStr,
+        /// Normalized URI of the source asset.
+        pub uri: AssetUri,
+        /// Revision resolved when this dependency was loaded.
+        pub rev: u64,
+        /// Blueprint-local file identifier.
+        pub file_id: u32,
+        /// Qualified namespace of this source projection.
+        pub namespace: SmolStr,
         /// Exact import edges and activation scope for this file projection.
         pub projection: ImportProjection,
     }
+    /// Import edges and theme ownership of one projection of a physical source file.
     [Clone, PartialEq, Eq] pub struct ImportProjection {
         /// The projected theme declaration that owns this activation, if any.
         pub activation: Option<SourceSpan>,
         /// Resolved edges in authored order. In a pending load only ready targets have edges.
         pub imports: Vec<ImportEdge>,
     }
+    /// An authored import resolved to a projection in the same blueprint.
     [Clone, PartialEq, Eq] pub struct ImportEdge {
+        /// Span of the importing declaration.
         pub directive: SourceSpan,
+        /// Local namespace alias supplied by the import.
         pub alias: Option<SmolStr>,
         /// Whether this is a public re-export outside a named theme activation.
         pub exported: bool,
@@ -89,8 +126,11 @@ data_records! {
         pub target: u32,
     }
     #[cfg(feature = "source")]
+    /// Status of a source load across the full import closure.
     [] pub enum LoadOutcome {
+        /// All source modules are available and the blueprint was linked.
         Ready(UiBlueprint),
+        /// The blueprint is waiting for one or more source modules.
         Pending {
             /// Distinct canonical URIs awaiting bytes, in discovery order.
             uris: Vec<AssetUri>,
@@ -128,6 +168,7 @@ pub struct AssetUri {
 #[error(
     "expected a portable asset path, `@org/pkg/path`, or `scheme://path` that stays within its root"
 )]
+/// An asset URI or reference violates the supported path grammar.
 pub struct InvalidAssetUri;
 
 impl AssetRef {
@@ -136,6 +177,7 @@ impl AssetRef {
         normalize_uri(reference, true).map(Self)
     }
 
+    /// Returns the reference as supplied to the resolver.
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
@@ -165,10 +207,12 @@ impl AssetUri {
         EMPTY_PACKAGE_ROOTS.resolve(uri)
     }
 
+    /// Returns the normalized URI string.
     pub fn as_str(&self) -> &str {
         self.path.as_str()
     }
 
+    /// Returns the URI scheme, if present.
     pub fn scheme(&self) -> Option<&str> {
         self.as_str().split_once("://").map(|(scheme, _)| scheme)
     }
@@ -178,6 +222,7 @@ impl AssetUri {
         self.as_str().split_once("://").map(|(_, path)| path)
     }
 
+    /// Returns the package identifier of a package-qualified URI.
     pub fn package_id(&self) -> Option<&str> {
         (self.package_end != 0).then(|| &self.path[..self.package_end])
     }
@@ -365,6 +410,7 @@ impl AsRef<[u8]> for AssetBytes {
         fn as_ref(&self) -> &[u8] = match self { Self::Static(bytes) => bytes, Self::Shared(bytes) => bytes };
     }
 }
+/// Injected asset lookup for source, image, and other retained resources.
 pub trait AssetProvider {
     /// Declares the package boundaries used by both the loader and this provider.
     fn package_roots(&self) -> &PackageRoots {
@@ -386,6 +432,7 @@ pub trait AssetProvider {
     /// A canonical URI and ready revision identify immutable bytes for this provider's lifetime,
     /// including across [`Self::release`] and reuse of the URI.
     fn fetch(&mut self, uri: &str) -> AssetStatus;
+    /// Returns the latest revision known to this provider.
     fn revision(&self, uri: &str) -> Option<u64>;
 
     /// Releases a canonical URI after its last consumer drops it.

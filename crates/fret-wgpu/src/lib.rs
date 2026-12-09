@@ -2,9 +2,14 @@
 //!
 //! Callers own `wgpu::Device`, `wgpu::Queue`, surfaces, and `wgpu::RenderPass`.
 //! Built-in shaders are explicitly allowlisted in `BUILTIN_WGSL_MANIFEST` (`ADR-0022`).
+//!
+//! [`WgpuUiRenderer::prepare_with_trace`] exposes each draw boundary as a [`BatchBreak`].
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 pub mod atlas;
-pub mod batch;
+mod batch;
 mod readback;
 pub mod renderer;
 mod sprite;
@@ -27,3 +32,12 @@ pub use vello_layer::{
     VelloLayerError, VelloLayerFormat, VelloLayerId, VelloLayerOptions, VelloLayerRenderer,
     VelloPrepass, VelloStagedPrepass,
 };
+
+#[doc(hidden)]
+mod public_boundary_contracts {
+    //! The draw boundary type is exposed at the crate root.
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_wgpu::batch::BatchBreak;
+    //! ```
+}

@@ -92,10 +92,12 @@ impl Bridge {
 }
 
 impl SafeCorridor {
+    /// Starts at a surface-local pointer position with a 300-millisecond stall deadline.
     pub fn new(apex: [f32; 2]) -> Self {
         Self::with_stall(apex, STALL)
     }
 
+    /// Starts at a surface-local pointer position with an explicit stall timeout.
     pub fn with_stall(apex: [f32; 2], stall: Duration) -> Self {
         let stall = stall.as_secs_f32();
         Self {
@@ -107,9 +109,11 @@ impl SafeCorridor {
         }
     }
 
+    /// Reports whether the stall deadline is still open.
     pub fn is_active(self) -> bool {
         self.remaining > 0.0
     }
+    /// Returns time remaining before the corridor expires, in seconds.
     pub fn remaining_seconds(self) -> f32 {
         self.remaining
     }
@@ -124,6 +128,8 @@ impl SafeCorridor {
         popup.contains(point[0], point[1]) || Bridge::between(anchor, popup, side).contains(point)
     }
 
+    /// Tests one surface-local pointer segment against the corridor toward `bounds`.
+    /// Infers the side when absent and renews the stall timeout on new forward progress.
     pub fn advance(
         &mut self,
         bounds: Rect,

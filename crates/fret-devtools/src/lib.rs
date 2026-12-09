@@ -11,6 +11,15 @@ mod views;
 mod why_not;
 pub mod workbench;
 
+#[doc(hidden)]
+mod public_boundary_contracts {
+    //! Literal scrubs enter through the document's override table.
+    //!
+    //! ```compile_fail,E0603
+    //! use fret_devtools::workbench::literals::LeasePreemptionGuard;
+    //! ```
+}
+
 use std::{
     fmt,
     num::NonZeroUsize,
@@ -107,17 +116,24 @@ impl DevToolsView {
     }
 }
 
+/// How the application should settle an action routed through the diagnostic panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DevToolsAction {
+    /// Continue dispatch through the application's usual handlers.
     Forward,
+    /// The diagnostic panel consumed the action.
     Handled,
+    /// The diagnostic panel closed while handling the action.
     Closed,
     /// Run [`DevTools::hard_reset_state`] for the identified mount.
     HardResetState {
+        /// Root of the mount whose local state should be reset.
         mount: NodeId,
     },
 }
 
+/// Failure to attach the diagnostic panel or inspect the selected surface.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DevToolsError {

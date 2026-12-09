@@ -31,29 +31,41 @@ use super::row_pool::VirtualWriteTargets;
 /// The size model supplied by a virtual adapter, in logical pixels.
 #[derive(Debug, Clone)]
 pub enum VirtualRowSize {
+    /// A fixed size shared by all rows.
     Fixed(f32),
+    /// Resolved size for each row in order.
     Measured(Arc<[f32]>),
 }
 
 #[derive(Debug, Error)]
+/// A windowed collection snapshot or update failed validation.
+#[non_exhaustive]
 pub enum VirtualAdapterError {
     #[error("invalid virtual adapter window or row size")]
+    /// The visible or pinned range falls outside the logical extent.
     InvalidWindow,
     #[error("virtual adapter keys must be unique nonempty strings or integers")]
+    /// A stable key is invalid or repeats in the supplied window.
     InvalidKey,
     #[error("virtual adapter generation or revision is stale")]
+    /// The snapshot would regress the provider generation or revision.
     StaleRevision,
     #[error("virtual window exceeds capacity")]
+    /// The snapshot exceeds its admitted occupant budget.
     Capacity,
     #[error(
         "two-dimensional virtual adapter snapshots require row and column axes matching the descriptor"
     )]
+    /// The snapshot axes do not match the configured dimensions.
     Dimensions,
     #[error("virtual snapshot is missing an admitted row or cell")]
+    /// A required visible, pinned, or sticky item has no value.
     MissingItem,
     #[error("invalid virtual grid geometry or missing admitted track offset")]
+    /// A size or offset is outside the supported geometry domain.
     InvalidGeometry,
     #[error("invalid or ambiguous virtual row write source")]
+    /// A field source does not identify an admitted writable target.
     InvalidWriteSource,
 }
 
@@ -77,10 +89,12 @@ pub struct VirtualKeyLease {
 }
 
 impl VirtualKeyLease {
+    /// Returns the generation of the provider that issued this handle.
     pub fn provider_generation(&self) -> u64 {
         self.generation
     }
 
+    /// Returns the stable item identity recorded by the handle.
     pub fn key(&self) -> &VirtualItemKey {
         &self.key
     }
@@ -113,6 +127,7 @@ struct EagerSnapshot {
 }
 
 impl VirtualAdapterSnapshot {
+    /// Creates a snapshot over a complete one-dimensional row sequence.
     pub fn new(
         generation: u64,
         revision: u64,
@@ -151,14 +166,17 @@ impl VirtualAdapterSnapshot {
         })
     }
 
+    /// Returns the provider generation pinned by the snapshot.
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
+    /// Returns the data revision pinned by the snapshot.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
+    /// Returns the full logical row count, including rows outside the window.
     pub fn row_count(&self) -> usize {
         match &self.data {
             SnapshotData::Eager(data) => data.rows.len(),
@@ -182,6 +200,7 @@ impl VirtualAdapterSnapshot {
         data.lookup.get(key).copied()
     }
 
+    /// Returns the supplied value at a logical row index, if available.
     pub fn row_at(&self, index: usize) -> Option<&UiValue> {
         match &self.data {
             SnapshotData::Eager(data) => Some(&data.rows.get(index)?.1),
@@ -189,6 +208,7 @@ impl VirtualAdapterSnapshot {
         }
     }
 
+    /// Returns the logical height at a row index, if known.
     pub fn row_size(&self, index: usize) -> Option<f32> {
         let SnapshotData::Eager(data) = &self.data else {
             return self.as_window()?.axis(VirtualAxis::Row)?.size_at(index);
@@ -200,6 +220,7 @@ impl VirtualAdapterSnapshot {
         }
     }
 
+    /// Returns the visible row indices.
     pub fn visible(&self) -> Range<usize> {
         match &self.data {
             SnapshotData::Eager(data) => data.visible.clone(),
@@ -209,6 +230,7 @@ impl VirtualAdapterSnapshot {
         }
     }
 
+    /// Returns the windowed snapshot when this adapter uses sparse data.
     pub fn as_window(&self) -> Option<&VirtualWindowSnapshot> {
         match &self.data {
             SnapshotData::Window(snapshot) => Some(snapshot),
@@ -267,6 +289,7 @@ struct AdapterEntry {
 }
 
 impl VirtualAdapters {
+    /// Publishes a checked snapshot under the named adapter.
     pub fn insert(
         &mut self,
         id: impl Into<SmolStr>,
@@ -317,6 +340,7 @@ impl VirtualAdapters {
         Ok(())
     }
 
+    /// Removes a registered adapter and reports whether it existed.
     pub fn remove(&mut self, id: &str) -> bool {
         self.entries.get_mut(id).is_some_and(|entry| {
             entry.leases.clear();
@@ -324,6 +348,7 @@ impl VirtualAdapters {
         })
     }
 
+    /// Returns the current snapshot for the registered adapter.
     pub fn get(&self, id: &str) -> Option<&VirtualAdapterSnapshot> {
         self.entries.get(id)?.snapshot.as_ref()
     }

@@ -9,15 +9,20 @@ use crate::value::PathId;
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteSource {
+    /// Write supplied by the host through the store.
     Host,
+    /// Write to authored UI-local state.
     Local,
+    /// Write drained from an external ingress queue.
     Ingress,
+    /// Write performed by the reactive runtime.
     Runtime,
 }
 
 /// The most recent cause of a published change to a public store path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteAttribution {
+    /// Source that last changed the value.
     pub source: WriteSource,
     /// The canonical source or runtime path that started the change.
     pub root: PathId,
@@ -27,6 +32,7 @@ pub struct WriteAttribution {
     pub caused_by: Option<PathId>,
     /// The local edit transaction, when the write came from a routed edit.
     pub transaction: Option<TransactionId>,
+    /// Store revision assigned to the write.
     pub revision: u64,
 }
 

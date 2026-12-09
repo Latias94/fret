@@ -18,6 +18,7 @@ pub(crate) struct LayoutTransitions {
 /// A FLIP sample in the layout parent's coordinates, before inherited transforms.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlipState {
+    /// Sampled border box in the layout parent's logical coordinates.
     pub bounds: Rect,
     /// Velocity of x, y, width, and height in logical pixels per second.
     pub velocity: [f32; 4],

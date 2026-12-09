@@ -33,9 +33,9 @@ impl NodeMut<'_> {
 }
 
 macro_rules! node_setters {
-    ($($name:ident($($parameter:ident: $ty:ty),* $(,)?) -> $out:ty;)+) => {
+    ($($(#[$doc:meta])* $name:ident($($parameter:ident: $ty:ty),* $(,)?) -> $out:ty;)+) => {
         impl NodeMut<'_> {
-            $(pub fn $name(&mut self, $($parameter: $ty),*) -> Result<$out, TreeError> {
+            $($(#[$doc])* pub fn $name(&mut self, $($parameter: $ty),*) -> Result<$out, TreeError> {
                 self.tree.$name(self.id, $($parameter),*)
             })+
         }
@@ -43,29 +43,49 @@ macro_rules! node_setters {
 }
 
 node_setters! {
+    /// Replaces the authored style and invalidates changed properties.
     set_style(style: NodeStyle) -> ();
+    /// Replaces the primitive payload and refreshes affected layout and semantics.
     set_kind(kind: NodeKind) -> ();
+    /// Sets the key used by subtree lookups.
     set_key(key: impl Into<SmolStr>) -> ();
+    /// Replaces the text authoritatively, retiring composition and draft history.
     set_text(text: impl Into<SmolStr>) -> ();
+    /// Sets the explicit text style, or restores defaults with `None`.
     set_text_style(style: Option<TextStyle>) -> ();
+    /// Changes the background fill with paint invalidation.
     set_background(color: Color) -> ();
+    /// Changes the default text foreground used during paint.
     set_text_color(color: Color) -> ();
+    /// Sets the node opacity, clamped to `[0, 1]`.
     set_opacity(opacity: f32) -> ();
+    /// Sets the uniform border width in logical pixels and its paint color.
     set_border(width: f32, color: Color) -> ();
+    /// Replaces the corner radii used by drawing and rounded hit geometry.
     set_corners(corners: Corners) -> ();
+    /// Replaces or clears the inline material payload. The maximum is 64 bytes.
     set_material_parameters(payload: Option<&[u8]>) -> ();
+    /// Updates the vertex count for a custom material. Zero skips the draw.
     set_custom_vertex_count(count: u32) -> ();
+    /// Updates the visual transform and reports whether transform state changed.
+    /// Non-finite values are rejected before reaching paint or hit testing.
     set_transform(transform: Transform2d) -> bool;
+    /// Sets the positive logical content extent used for fitting a viewport image and its input region.
+    /// Passing `None` clears the explicit extent.
     set_viewport_content_size(size: Option<[f32; 2]>) -> ();
+    /// Selects how the viewport content fits its box and reports whether the fit changed.
     set_viewport_fit(fit: TextureFit) -> bool;
+    /// Sets the divisor used for the viewport's target extent. Invalid factors reset it to one.
     set_viewport_stretch_shrink(factor: f32) -> bool;
 }
 
 impl NodeMut<'_> {
+    /// Returns the live node ID borrowed by this handle.
     pub fn id(&self) -> NodeId {
         self.id
     }
 
+    /// Edits a style snapshot and applies the resulting per-property invalidation.
     pub fn edit_style(&mut self, edit: impl FnOnce(&mut NodeStyle)) -> Result<(), TreeError> {
         self.tree.style_mut(self.id, edit)
     }
@@ -76,6 +96,7 @@ impl NodeMut<'_> {
         self.tree.apply_property(self.id, name, value)
     }
 
+    /// Writes finite layout bounds in surface-local logical pixels for caller-managed geometry.
     pub fn set_bounds(&mut self, bounds: Rect) -> Result<(), TreeError> {
         if ![bounds.x, bounds.y, bounds.width, bounds.height]
             .into_iter()
@@ -87,6 +108,7 @@ impl NodeMut<'_> {
         Ok(())
     }
 
+    /// Replaces or clears the authored semantics while preserving controller overrides.
     pub fn set_semantics(&mut self, semantics: Option<SemanticsNode>) -> Result<(), TreeError> {
         self.tree.set_semantics(self.id, semantics);
         Ok(())
@@ -119,6 +141,7 @@ impl NodeMut<'_> {
         Ok(true)
     }
 
+    /// Sets or clears the cursor override consulted during pointer routing.
     pub fn set_cursor(&mut self, cursor: Option<CursorIcon>) -> Result<(), TreeError> {
         self.tree.set_cursor(self.id, cursor);
         Ok(())

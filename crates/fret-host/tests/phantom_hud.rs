@@ -299,7 +299,7 @@ fn deterministic_smoke() {
     step(&mut hud, 1);
     assert_eq!(hud.ultimates, 1);
     key(&mut hud, KeyCode::GamepadSouth, false);
-    assert!(hud.cutin_active());
+    assert!(hud.node("cutin").is_some());
     step(&mut hud, 16);
     let cutin = hud.node("cutin").unwrap();
     let opacity = hud.tree.style(cutin).unwrap().opacity;

@@ -8,7 +8,10 @@ use fret_data::{
 use fret_render::Color;
 use serde_json::{Value, json};
 
-use fret_cli::dtcg::{Error, dtcg_to_fret, fret_to_dtcg, fret_to_dtcg_with_provider};
+use fret_cli::dtcg::{
+    Error, dtcg_to_fret, fret_to_dtcg, fret_to_dtcg_modes_with_provider,
+    fret_to_dtcg_with_provider, migrate_dtcg_to_fret,
+};
 
 fn import(tokens: &Value, theme: Option<&str>) -> String {
     dtcg_to_fret(&tokens.to_string(), theme).unwrap()
@@ -22,6 +25,112 @@ fn assert_round_trip(tokens: &Value) -> String {
     let source = import(tokens, None);
     assert_eq!(export(&source, None), *tokens);
     source
+}
+
+fn srgb(components: [f64; 3], alpha: f64) -> Value {
+    json!({ "colorSpace": "srgb", "components": components, "alpha": alpha })
+}
+
+#[test]
+fn strict_dtcg_conversion_requires_structured_colors() {
+    let color = json!({ "colorSpace": "srgb", "components": [0.2, 0.4, 0.6], "hex": "#336699" });
+    let tokens = json!({
+        "palette": { "$type": "color", "brand": { "$value": color } },
+        "gradient": { "$type": "gradient", "$value": [{ "color": color, "position": 0 }] },
+        "label": { "$type": "string", "$value": "#336699" },
+        "alias": { "$type": "color", "$value": "{palette.brand}" }
+    });
+    let source = assert_round_trip(&tokens);
+    assert!(source.contains("palette.brand: #336699"), "{source}");
+
+    for (case, path, diagnostic_path) in [
+        ("inherited type", "/palette/brand/$value", "palette.brand"),
+        (
+            "gradient stop",
+            "/gradient/$value/0/color",
+            "gradient[0].color",
+        ),
+    ] {
+        let mut legacy = tokens.clone();
+        *legacy.pointer_mut(path).unwrap() = json!("#336699");
+        let error = dtcg_to_fret(&legacy.to_string(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(diagnostic_path), "{case}: {error}");
+        assert!(
+            error.contains("expected a structured color"),
+            "{case}: {error}"
+        );
+    }
+}
+
+#[test]
+fn migration_upgrades_inherited_and_composite_colors_before_resolving_references() {
+    let input = json!({
+        "palette": { "$type": "color", "brand": { "$value": "#33669980" } },
+        "inherited": { "$extends": "{palette}" },
+        "label": { "$type": "string", "$value": "#33669980" },
+        "gradient": { "$type": "gradient", "$value": [
+            { "color": "#AABBCC40", "position": 0 },
+            { "color": "{inherited.brand}", "position": 1 }
+        ] },
+        "stop-alpha": { "$type": "number", "$ref": "#/gradient/$value/0/color/alpha" },
+        "alias": { "$ref": "#/palette/brand/$value" }
+    });
+    let source = migrate_dtcg_to_fret(&input.to_string(), None).unwrap();
+    assert!(source.contains("palette.brand: #33669980"), "{source}");
+    assert!(source.contains("alias: $(palette.brand)"), "{source}");
+    parse_blueprint(&source).unwrap().compile(&[]).unwrap();
+
+    let exported = export(&source, None);
+    let brand = &exported["palette"]["brand"]["$value"];
+    assert_eq!(brand["hex"], "#336699");
+    assert_eq!(brand["alpha"], 128.0 / 255.0);
+    assert_eq!(exported["inherited"]["brand"]["$value"], *brand);
+    assert_eq!(exported["label"]["$value"], "#33669980");
+    assert_eq!(exported["gradient"]["$value"][0]["color"]["hex"], "#aabbcc");
+    assert_eq!(
+        exported["gradient"]["$value"][1]["color"],
+        "{inherited.brand}"
+    );
+    assert_eq!(exported["stop-alpha"], input["stop-alpha"]);
+    assert_eq!(exported["alias"], input["alias"]);
+    assert_round_trip(&exported);
+}
+
+#[test]
+fn strict_export_rejects_raw_colors_in_round_trip_metadata_and_composite_payloads() {
+    let legacy_scalar = r##"@fret(1)
+@tokens {
+    brand: #336699
+    dtcg-metadata: "{\"tokens\":{\"brand\":{\"original\":\"#336699\",\"properties\":{\"$type\":\"color\"}}}}"
+}
+"##;
+    let legacy_composite = r##"@fret(1)
+@tokens {
+    gradient: "[{\"color\":\"#336699\",\"position\":0}]"
+    dtcg-metadata: "{\"tokens\":{\"gradient\":{\"json\":true,\"properties\":{\"$type\":\"gradient\"}}}}"
+}
+"##;
+    let root = AssetUri::new("tokens.fret").unwrap();
+    for (source, path) in [
+        (legacy_scalar, "brand"),
+        (legacy_composite, "gradient[0].color"),
+    ] {
+        let mut provider = MemoryAssetProvider::default();
+        provider
+            .insert(root.as_str(), AssetBytes::Shared(source.as_bytes().into()))
+            .unwrap();
+        for result in [
+            fret_to_dtcg(source, None),
+            fret_to_dtcg_with_provider(&mut provider, &root, None),
+            fret_to_dtcg_modes_with_provider(&mut provider, &root),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(path), "{error}");
+            assert!(error.contains("expected a structured color"), "{error}");
+        }
+    }
 }
 
 #[test]
@@ -45,7 +154,7 @@ fn nested_groups_inherit_types_and_preserve_metadata_and_alias_tiers() {
                     "$deprecated": false,
                     "$extensions": { "com.example.label": { "text": "{primitive.blue.600}" } }
                 },
-                "600": { "$value": "#202030b0" }
+                "600": { "$value": srgb([0.125, 0.125, 0.188], 0.69) }
             },
             "space": { "$type": "dimension", "sm": { "$value": { "value": 8, "unit": "px" } } }
         },
@@ -71,7 +180,7 @@ fn nested_groups_inherit_types_and_preserve_metadata_and_alias_tiers() {
 fn primitive_types_use_fret_literals_and_keep_their_dtcg_shape() {
     let tokens = json!({
         "black": { "$type": "color", "$value": { "colorSpace": "srgb", "components": [0, "none", 0] } },
-        "legacy": { "$type": "color", "$value": "#129aAF" },
+        "blue": { "$type": "color", "$value": srgb([0.071, 0.604, 0.686], 1.0) },
         "opacity": { "$type": "number", "$value": 0.25 },
         "offset": { "$type": "number", "$value": -7 },
         "pixel": { "$type": "dimension", "$value": { "value": -0.125, "unit": "px" } },
@@ -115,7 +224,7 @@ fn primitive_types_use_fret_literals_and_keep_their_dtcg_shape() {
         PropExpr::Literal(UiValue::Length(_))
     ));
     assert!(matches!(
-        value("legacy"),
+        value("blue"),
         PropExpr::Literal(UiValue::Color(_))
     ));
     assert_eq!(*value("slow"), PropExpr::Literal(UiValue::F64(1500.0)));
@@ -133,7 +242,7 @@ fn primitive_types_use_fret_literals_and_keep_their_dtcg_shape() {
 #[test]
 fn composites_keep_structure_order_and_typed_references() {
     let tokens = json!({
-        "paint": { "$type": "color", "$value": "#20202040" },
+        "paint": { "$type": "color", "$value": srgb([0.125; 3], 0.251) },
         "thin": { "$type": "dimension", "$value": { "value": 1.25, "unit": "px" } },
         "line": { "$type": "number", "$value": 1.5 },
         "font": { "$type": "fontFamily", "$value": ["Inter", "sans-serif"] },
@@ -184,7 +293,7 @@ fn composites_keep_structure_order_and_typed_references() {
 fn scalar_edits_override_the_original_lossless_metadata() {
     let tokens = json!({
         "paint": { "$type": "color", "$value": { "colorSpace": "srgb", "components": [0.001, 0.3, 1.0], "alpha": 0.7 } },
-        "other": { "$type": "color", "$value": "#abcdef" },
+        "other": { "$type": "color", "$value": srgb([0.671, 0.804, 0.937], 1.0) },
         "alias": { "$value": "{paint}" },
         "family": { "$type": "fontFamily", "$value": ["Inter", "sans-serif"] },
         "weight": { "$type": "fontWeight", "$value": "bold" },
@@ -335,24 +444,28 @@ fn a_named_import_round_trips_and_keeps_base_types_under_new_group_defaults() {
 
 #[test]
 fn direct_mode_extensions_preserve_a_dtcg_group_named_modes() {
+    let light_fill = srgb([1.0; 3], 1.0);
+    let dark_fill = srgb([0.094, 0.125, 0.2], 1.0);
+    let light_ink = srgb([0.071; 3], 1.0);
+    let dark_ink = srgb([0.945, 0.961, 0.976], 1.0);
     let tokens = json!({
         "$extensions": {
-            "modes": { "Dark": { "fill": { "$type": "color", "$value": "#182033" } } },
+            "modes": { "Dark": { "fill": { "$type": "color", "$value": dark_fill } } },
             "org.example": { "version": 1 }
         },
-        "fill": { "$type": "color", "$value": "#ffffff" },
-        "ink": { "$type": "color", "$value": "#121212", "$extensions": {
-            "modes": { "Dark": "#f1f5f9" }
+        "fill": { "$type": "color", "$value": light_fill },
+        "ink": { "$type": "color", "$value": light_ink, "$extensions": {
+            "modes": { "Dark": dark_ink }
         } },
         "modes": { "count": { "$type": "number", "$value": 2 } }
     });
     let source = import(&tokens, None);
     let base = export(&source, None);
     let dark = export(&source, Some("Dark"));
-    assert_eq!(base["fill"]["$value"], "#ffffff");
-    assert_eq!(dark["fill"]["$value"], "#182033");
-    assert_eq!(base["ink"]["$value"], "#121212");
-    assert_eq!(dark["ink"]["$value"], "#f1f5f9");
+    assert_eq!(base["fill"]["$value"], light_fill);
+    assert_eq!(dark["fill"]["$value"], dark_fill);
+    assert_eq!(base["ink"]["$value"], light_ink);
+    assert_eq!(dark["ink"]["$value"], dark_ink);
     assert_eq!(dark["modes"], tokens["modes"]);
     assert_eq!(base["modes"], tokens["modes"]);
     assert_eq!(
@@ -399,7 +512,7 @@ fn rejects_invalid_dtcg_shapes_values_and_references() {
         ),
         (
             json!({ "bad": { "$type": "color", "$value": "#123" } }),
-            "#rrggbb",
+            "expected a structured color",
         ),
         (
             json!({ "bad": { "$type": "color", "$value": { "colorSpace": "unrecognized", "components": [0, 0, 0] } } }),
@@ -730,7 +843,7 @@ fn rejects_bad_group_targets_and_pointer_paths_and_detects_cycles() {
 #[test]
 fn typed_gradients_and_transitions_preserve_their_references() {
     let tokens = json!({
-        "color": { "$type": "color", "$value": "#123456" },
+        "color": { "$type": "color", "$value": srgb([0.071, 0.204, 0.337], 1.0) },
         "duration": { "$type": "duration", "$value": { "value": 180, "unit": "ms" } },
         "ease": { "$type": "cubicBezier", "$value": [0.3, 0, 0.7, 1] },
         "start": { "$type": "gradient", "$value": [{ "color": "{color}", "position": -2 }] },

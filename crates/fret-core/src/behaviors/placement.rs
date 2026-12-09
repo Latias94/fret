@@ -8,9 +8,12 @@ use crate::{
     tree::LayerProjection,
 };
 
+/// Reference geometry used to place an independently presented layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlacementTarget {
+    /// Uses a live node's presented bounds as the reference rectangle.
     Anchor(NodeId),
+    /// Centers content in the logical viewport.
     ViewportCenter,
     /// Vertically offset from the top of the logical viewport.
     ViewportTop(f32),
@@ -19,11 +22,16 @@ pub enum PlacementTarget {
 }
 
 bitflags! {
+    /// Additional constraints on the measured border box of placed content.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct PlacementSize: u8 {
+        /// Requests the anchor's width as the layer width, subject to available space.
         const MATCH_ANCHOR_WIDTH = 1 << 0;
+        /// Requests at least the anchor's width when space permits.
         const MIN_ANCHOR_WIDTH = 1 << 1;
+        /// Caps measurement along the axis toward the resolved placement side.
         const FIT_AVAILABLE_MAIN = 1 << 2;
+        /// Caps measurement along the axis parallel to the resolved placement edge.
         const FIT_AVAILABLE_CROSS = 1 << 3;
     }
 }
@@ -44,13 +52,21 @@ impl PlacementSize {
     }
 }
 
+/// Resolved layout geometry for a placed layer, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct PlacedLayer {
+    /// Surface on which the layer is presented.
     pub surface: NodeId,
+    /// Reference used to place the layer.
     pub target: PlacementTarget,
+    /// Attachment point in the placement coordinate space.
     pub anchor_point: [f32; 2],
+    /// Resolved side after applying overflow adjustments.
     pub side: PlacementSide,
+    /// Resolved alignment along the attachment edge.
     pub align: PlacementAlign,
+    /// Arrow geometry when there is an anchor edge to point toward.
     pub arrow: Option<ArrowLayout>,
     /// Available width and height in logical pixels after accounting for the resolved side,
     /// viewport margin, and anchor gap.
@@ -88,12 +104,17 @@ impl PlacementConstraints {
     }
 }
 
+/// Physical side of the placement reference on which the layer opens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PlacementSide {
+    /// Place the layer above the reference.
     Above,
+    /// Place the layer below the reference.
     #[default]
     Below,
+    /// Place the layer to the left of the reference.
     Left,
+    /// Place the layer to the right of the reference.
     Right,
 }
 
@@ -125,11 +146,15 @@ impl PlacementSide {
     }
 }
 
+/// Aligns content parallel to the placement edge. Inline alignment follows layout direction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PlacementAlign {
+    /// Align with the starting edge of the reference.
     #[default]
     Start,
+    /// Align with the reference midpoint.
     Center,
+    /// Align with the ending edge of the reference.
     End,
 }
 
@@ -160,13 +185,20 @@ impl PlacementAlign {
 }
 
 bitflags! {
+    /// Adjustments allowed when a measured layer would overflow the viewport.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct PlacementAdjustments: u8 {
+        /// Try the opposite side for left or right placement.
         const FLIP_X = 1 << 0;
+        /// Try the opposite side for above or below placement.
         const FLIP_Y = 1 << 1;
+        /// Shift the layer horizontally into the viewport.
         const SLIDE_X = 1 << 2;
+        /// Shift the layer vertically into the viewport.
         const SLIDE_Y = 1 << 3;
+        /// Constrain the layer's width to the available viewport width.
         const RESIZE_X = 1 << 4;
+        /// Constrain the layer's height to the available viewport height.
         const RESIZE_Y = 1 << 5;
     }
 }
@@ -174,10 +206,15 @@ bitflags! {
 /// Positions measured popup content relative to an anchor rectangle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement {
+    /// Preferred side before overflow adjustments.
     pub side: PlacementSide,
+    /// Preferred alignment along the attachment edge.
     pub align: PlacementAlign,
+    /// Separation from the placement reference in logical pixels.
     pub gap: f32,
+    /// Inset from the viewport edges in logical pixels.
     pub margin: f32,
+    /// Permitted responses to overflow at the preferred position.
     pub adjustments: PlacementAdjustments,
 }
 

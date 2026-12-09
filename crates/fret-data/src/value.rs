@@ -7,8 +7,9 @@ pub use fret_core::value::{PathId, UiValue};
 use fret_render::{Color, TextureId};
 use rustc_hash::FxHashMap;
 use smol_str::{SmolStr, format_smolstr};
+#[cfg(feature = "source")]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem::discriminant,
@@ -21,6 +22,7 @@ pub(crate) const INPUT_DEVICE_PATH: &str = "ui.input.device";
 pub(crate) const REDUCED_MOTION_PATH: &str = "$env.reduced-motion";
 
 /// Removes separators between ASCII digits, leaving numeric syntax and units to the caller.
+#[cfg(feature = "source")]
 pub(crate) fn normalize_numeric(text: &str) -> Option<Cow<'_, str>> {
     let bytes = text.as_bytes();
     if !bytes.contains(&b'_') {
@@ -156,13 +158,43 @@ data_records! {
         temporary: FxHashMap<PathId, usize>, free: Vec<usize>, next_temporary: u32,
     }
     /// Ownership of a path in the shared value store.
-    [Clone, Copy, PartialEq, Eq, Hash, Default] pub enum PathOrigin { #[default] Host, Local, Token, Asset }
+    [Clone, Copy, PartialEq, Eq, Hash, Default] pub enum PathOrigin {
+        /// A host-managed source path.
+        #[default]
+        Host,
+        /// An authored local state path.
+        Local,
+        /// A path supplied by the token cascade.
+        Token,
+        /// A path projected by asset resolution.
+        Asset
+    }
     /// Visibility in declarative expressions and data inspection.
-    [Clone, Copy, PartialEq, Eq, Default] pub enum PathPrivacy { #[default] Public, Secret }
+    [Clone, Copy, PartialEq, Eq, Default] pub enum PathPrivacy {
+        /// A path visible to public reads and observations.
+        #[default]
+        Public,
+        /// A path protected by the store's privacy boundary.
+        Secret
+    }
     /// A value with stable equality and hashing for selectors and keyed rows.
-    [Clone, PartialEq, Eq, Hash] pub enum ValueKey { Null, Bool(bool), I64(i64), U64(u64), Str(Arc<str>), Texture(TextureId) }
+    [Clone, PartialEq, Eq, Hash] pub enum ValueKey {
+        /// A null collection key.
+        Null,
+        /// A boolean collection key.
+        Bool(bool),
+        /// A signed integer collection key.
+        I64(i64),
+        /// An unsigned integer collection key.
+        U64(u64),
+        /// A string collection key.
+        Str(Arc<str>),
+        /// A texture handle used as a collection key.
+        Texture(TextureId)
+    }
 }
 impl PathInterner {
+    /// Interns a path spelling and returns its stable identifier in this interner.
     pub fn intern(&mut self, path: &str) -> PathId {
         self.id(path).unwrap_or_else(|| self.insert(path, false).0)
     }
@@ -223,6 +255,7 @@ impl PathInterner {
         pub(crate) fn temporary_cursor(&self) -> u32 = self.next_temporary;
         pub(crate) fn temporary_since(id: PathId, cursor: u32) -> bool =
             id.0 & TEMPORARY_PATH != 0 && id.0 & !TEMPORARY_PATH >= cursor;
+        /// Finds an already interned path by its name.
         pub fn id(&self, path: &str) -> Option<PathId> =
             if path == LOCALE_REV_NAME { Some(PathId::LOCALE_REV) } else { self.ids.get(path).copied() };
         pub(crate) fn index(&self, id: PathId) -> Option<usize> = match id {
@@ -234,6 +267,7 @@ impl PathInterner {
                 (*stored == id).then_some(index)
             }
         };
+        /// Returns the spelling of a live path owned by this interner.
         pub fn resolve(&self, id: PathId) -> Option<&str> = {
             let index = self.index(id)?;
             if index == 0 { Some(LOCALE_REV_NAME) } else { self.names[index - 1].as_ref()?.1.as_deref() }
@@ -405,6 +439,7 @@ fn length_payload(length: Length) -> (Option<fret_core::layout::SafeEdge>, f32) 
 pub struct MountId(pub SmolStr);
 impl MountId {
     accessors! {
+        /// Prefixes a local path with this mount namespace.
         pub fn qualify(&self, path: &str) -> SmolStr = format_smolstr!("{}.{path}", self.0);
         pub(crate) fn contains(&self, path: &str) -> bool =
             path.strip_prefix(self.0.as_str()).is_some_and(|suffix| suffix.starts_with('.'));
@@ -436,25 +471,41 @@ impl<T> PathKey<T> {
     pub(crate) const fn new(id: PathId) -> Self {
         Self(id, PhantomData)
     }
+    /// Returns the underlying interned path identifier.
     pub const fn id(self) -> PathId {
         self.0
     }
 }
 
 macro_rules! value_kinds {
-    ($($kind:ident => $($name:literal)|+),+ $(,)?) => {
+    ($($(#[$doc:meta])* $kind:ident => $author:literal, $storage:literal $(| $alias:literal)*);+ $(;)?) => {
         /// The storage representation shared by codecs for the same value variant.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum ValueKind { $($kind),+ }
+        pub enum ValueKind { $($(#[$doc])* $kind),+ }
         impl From<&UiValue> for ValueKind {
             fn from(value: &UiValue) -> Self {
                 match value { $(UiValue::$kind { .. } => Self::$kind),+ }
             }
         }
         impl ValueKind {
+            pub(crate) const fn author_type_name(self) -> &'static str {
+                match self { $(Self::$kind => $author),+ }
+            }
+
+            pub(crate) fn from_author_type_name(name: &str) -> Option<Self> {
+                match name {
+                    $($author => Some(Self::$kind),)+
+                    _ => None,
+                }
+            }
+
+            pub(crate) const fn storage_name(self) -> &'static str {
+                match self { $(Self::$kind => $storage),+ }
+            }
+
             pub(crate) fn named(name: &str) -> Option<Self> {
                 match name {
-                    $($($name)|+ => Some(Self::$kind),)+
+                    $($storage $(| $alias)* => Some(Self::$kind),)+
                     _ => None,
                 }
             }
@@ -462,9 +513,34 @@ macro_rules! value_kinds {
     };
 }
 value_kinds!(
-    Null => "null", Bool => "bool", I64 => "int" | "i32" | "i64", U64 => "u64" | "usize", F64 => "float" | "f32" | "f64",
-    Vec2 => "vec2", Vec3 => "vec3", Vec4 => "vec4", Color => "color", Length => "length",
-    Str => "string" | "str", Texture => "texture", List => "list", Object => "object",
+    /// Absence of a value.
+    Null => "Null", "null";
+    /// A boolean.
+    Bool => "Bool", "bool";
+    /// A signed 64-bit integer.
+    I64 => "Int", "int" | "i32" | "i64";
+    /// An unsigned 64-bit integer.
+    U64 => "u64", "u64" | "usize";
+    /// A double-precision number.
+    F64 => "Number", "float" | "f32" | "f64";
+    /// Two single-precision components.
+    Vec2 => "Vec2", "vec2";
+    /// Three single-precision components.
+    Vec3 => "Vec3", "vec3";
+    /// Four single-precision components.
+    Vec4 => "Vec4", "vec4";
+    /// A linear RGBA color.
+    Color => "Color", "color";
+    /// A logical layout length.
+    Length => "Length", "length";
+    /// A UTF-8 string.
+    Str => "String", "string" | "str";
+    /// A retained texture handle.
+    Texture => "Texture", "texture";
+    /// An ordered collection of values.
+    List => "List<Value?>", "list";
+    /// A map from string keys to values.
+    Object => "Object", "object";
 );
 mod private {
     use super::{UiValue, UiValueCodec};
@@ -488,12 +564,15 @@ mod private {
 
 /// Converts a supported Rust type to and from its canonical value variant.
 pub trait UiValueCodec: private::Sealed + Sized {
+    /// Runtime kind carried by this codec.
     const KIND: ValueKind;
     /// A zero-copy view, or the decoded value itself for scalar and fixed-size types.
     type Borrowed<'a>;
     /// Returns `None` if the value cannot be represented by the storage kind.
     fn encode(self) -> Option<UiValue>;
+    /// Decodes an owned value when the representation matches the codec.
     fn decode(value: &UiValue) -> Option<Self>;
+    /// Borrows the value in the codec's native representation.
     fn borrow(value: &UiValue) -> Option<Self::Borrowed<'_>>;
 }
 
@@ -637,6 +716,7 @@ unsigned_codecs!(u64, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("{0:?} cannot be used as a selector or row key")]
+/// The source value kind cannot serve as a collection key.
 pub struct ValueKeyError(pub ValueKind);
 impl TryFrom<&UiValue> for ValueKey {
     type Error = ValueKeyError;

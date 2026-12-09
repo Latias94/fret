@@ -268,10 +268,12 @@ impl PendingSkin {
 }
 
 impl TreeView {
+    /// Returns the sticky header for the last realized viewport, when present.
     pub fn sticky_parent(&self) -> Option<&StickyParent> {
         self.rows.as_ref()?.sticky.as_ref()
     }
 
+    /// Borrows the blueprint mount currently serving the row's text address.
     pub fn row_mount(&self, key: &TextRowKey) -> Option<&MountedBlueprint> {
         self.rows
             .as_ref()?
@@ -292,10 +294,12 @@ impl TreeView {
         })
     }
 
+    /// Finds the resident semantic `item` node by text address.
     pub fn row_node(&self, key: &str) -> Option<NodeId> {
         self.row_node_by_key(&self.model.get_address(key)?.key)
     }
 
+    /// Finds the resident semantic `item` node by typed key. Unmounted rows return `None`.
     pub fn row_node_by_key(&self, key: &RowKey) -> Option<NodeId> {
         Some(self.rows.as_ref()?.live.get(key)?.item)
     }
@@ -314,10 +318,12 @@ impl TreeView {
         Some(&self.model.get(self.row_typed_key(part)?)?.row.key)
     }
 
+    /// Looks up the logical key currently bound to an indexed row part.
     pub fn row_typed_key(&self, part: NodeId) -> Option<&RowKey> {
         self.rows.as_ref()?.by_node.get(&part)
     }
 
+    /// Captures the current pooled assignment for a row's text address.
     pub fn slot_token(&self, key: &TextRowKey) -> Option<SlotToken> {
         self.slot_token_by_key(&self.model.get_address(key)?.key)
     }
@@ -326,16 +332,19 @@ impl TreeView {
         self.rows.as_ref()?.pool.slot_token(key)
     }
 
+    /// Checks that the token still names the same live assignment in this pool.
     pub fn accepts_slot_token(&self, token: SlotToken) -> bool {
         self.rows
             .as_ref()
             .is_some_and(|rows| rows.pool.accepts_slot_token(token))
     }
 
+    /// Resolves a mounted row's local field by text address.
     pub fn row_path(&self, key: &TextRowKey, field: &str) -> Option<PathId> {
         self.row_path_by_key(&self.model.get_address(key)?.key, field)
     }
 
+    /// Resolves a mounted row's local field by typed key. The path is tied to the slot.
     pub fn row_path_by_key(&self, key: &RowKey, field: &str) -> Option<PathId> {
         self.rows.as_ref()?.pool.row_path(key, field)
     }
@@ -350,10 +359,12 @@ impl TreeView {
         self.rows.as_ref()?.pool.guard_action(tree, store, action)
     }
 
+    /// Releases a deferred action only while all its captured endpoints are still current.
     pub fn validate_action(&self, tree: &UiTree, action: GuardedRowAction) -> Option<UiAction> {
         self.rows.as_ref()?.pool.validate_action(tree, action)
     }
 
+    /// Counts mounted row slots, including parked slots available for reuse.
     pub fn resident_slots(&self) -> usize {
         self.rows
             .as_ref()

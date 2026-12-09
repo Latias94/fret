@@ -14,20 +14,32 @@ use smallvec::SmallVec;
 /// A retained node event awaiting evaluation by the owner of its data bindings.
 #[derive(Debug, Clone)]
 pub struct AuthoredEvent {
+    /// Node on which the handler route was found.
     pub source: NodeId,
+    /// Original node that caused the event before routing to the handler.
     pub origin: NodeId,
     source_occupant: OccupantId,
     origin_occupant: OccupantId,
     surface_occupant: Option<OccupantId>,
+    /// Opaque handler ID assigned by the data owner.
     pub handler: u64,
+    /// Authored event argument, when configured.
     pub payload: Option<crate::UiValue>,
+    /// Input or application provenance of the event.
     pub source_kind: ChangeSource,
+    /// Seat on whose behalf the handler was invoked.
     pub seat: SeatId,
+    /// Presenting surface captured at dispatch.
     pub surface: SurfaceOrigin,
+    /// Transaction shared with related actions and edits.
     pub tx: TransactionId,
+    /// Surface-local logical point for a positioned event.
     pub point: Option<[f32; 2]>,
+    /// Captured command context, such as a context menu's opening route.
     pub command_context: Option<Arc<CommandContext>>,
+    /// Entity ID supplied by the caller, or zero for ordinary node events.
     pub entity: u64,
+    /// Captured presence transition epoch when this event completes a transition.
     pub transition_epoch: Option<u64>,
     pen: Option<Arc<PenInput>>,
     input_stamp: Option<InputStamp>,
@@ -38,7 +50,9 @@ pub struct AuthoredEvent {
 /// The editor and transaction whose applied receipt allows an authored event to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditReceiptDependency {
+    /// Editor occupancy that must still own the applied edit receipt.
     pub occupant: OccupantId,
+    /// Transaction that must settle before delivery.
     pub tx: TransactionId,
 }
 
@@ -67,12 +81,19 @@ enum AuthoredEventMetadata<'a> {
 /// Immutable input captured when a controller delivers a mounted event route.
 #[derive(Debug)]
 pub struct AuthoredEventInput {
+    /// Input or application provenance to forward to the handler.
     pub source_kind: ChangeSource,
+    /// Seat on whose behalf the controller delivers the event.
     pub seat: SeatId,
+    /// Surface at which the input was routed.
     pub surface: SurfaceOrigin,
+    /// Transaction carried by the originating dispatch.
     pub tx: TransactionId,
+    /// Optional point in surface-local logical pixels.
     pub point: Option<[f32; 2]>,
+    /// Optional captured command route associated with this input.
     pub command_context: Option<Arc<CommandContext>>,
+    /// Argument of the authored event, independent of any edit metadata.
     pub payload: Option<crate::UiValue>,
 }
 
@@ -90,13 +111,16 @@ impl AuthoredEventInput {
 }
 
 #[derive(Debug)]
+/// Shared association of an authored input role with a seat and binding generation.
 pub struct InputRoleBinding(Mutex<(SeatId, u64)>);
 
 impl InputRoleBinding {
+    /// Creates a role assigned to `seat`, with no prior binding generation.
     pub fn new(seat: SeatId) -> Self {
         Self(Mutex::new((seat, 0)))
     }
 
+    /// Changes the seat and invalidates previously stamped input when the binding changes.
     pub fn rebind(&self, seat: SeatId) -> bool {
         let mut state = self
             .0
@@ -116,15 +140,20 @@ impl InputRoleBinding {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Reads the seat currently bound to the role.
     pub fn seat(&self) -> SeatId {
         self.snapshot().0
     }
 }
 
 #[derive(Debug, Clone)]
+/// Generational admission checks for deferred authored input.
 pub struct AuthoredInputRoute {
+    /// Generation token shared with the owner of the presenting surface.
     pub surface_generation: Arc<AtomicU64>,
+    /// Requires the originating seat generation to remain current through delivery.
     pub origin_seat: bool,
+    /// Additional role bindings whose seat and generation must remain current.
     pub roles: SmallVec<[Arc<InputRoleBinding>; 2]>,
 }
 
@@ -176,22 +205,27 @@ impl AuthoredEvent {
         self.pen.as_deref()
     }
 
+    /// Returns the captured occupant of the node that owns the handler.
     pub fn source_occupant(&self) -> OccupantId {
         self.source_occupant
     }
 
+    /// Returns the captured occupant of the event's originating node.
     pub fn origin_occupant(&self) -> OccupantId {
         self.origin_occupant
     }
 
+    /// Borrows the edit intent attached to this event, if any.
     pub fn edit_proposal(&self) -> Option<&CoreEditProposal> {
         self.edit.as_ref()
     }
 
+    /// Returns the editor receipt required before this event may execute.
     pub fn edit_dependency(&self) -> Option<EditReceiptDependency> {
         self.dependency.map(|stamp| stamp.receipt)
     }
 
+    /// Revalidates the captured occupants, edit, surface, seat, and role generations before delivery.
     pub fn input_is_current(&self, tree: &UiTree) -> bool {
         source_is_current(
             tree,
@@ -315,13 +349,21 @@ pub type CompletionStamps = SmallVec<[(usize, NodeId, u64); 2]>;
 /// An authored edit or transition completion's provenance at an action queue position.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthoredActionStamp {
+    /// Position of the action in the drained queue.
     pub offset: usize,
+    /// Node associated with the stamped action.
     pub node: NodeId,
+    /// Presence transition generation captured for a completion.
     pub transition_epoch: Option<u64>,
+    /// Captured handler or writer occupancy, when stamped.
     pub occupant: Option<OccupantId>,
+    /// Captured occupancy of the originating node, when stamped.
     pub origin_occupant: Option<OccupantId>,
+    /// Captured occupancy of the presenting surface root, when stamped.
     pub surface_occupant: Option<OccupantId>,
+    /// Edit transaction this action belongs to, when stamped.
     pub tx: Option<TransactionId>,
+    /// Original edit proposal for delayed validation and settlement.
     pub edit: Option<CoreEditProposal>,
     pub(super) dependency: Option<EditDependencyStamp>,
     pub(super) session_commit: bool,
@@ -498,6 +540,7 @@ impl UiTree {
         self.motion.transition_epochs.remove(&node)
     }
 
+    /// Reports whether a queued action or event completes the specified transition generation.
     pub fn has_transition_completion(&self, node: NodeId, epoch: u64) -> bool {
         self.input
             .handlers
@@ -632,6 +675,7 @@ impl UiTree {
         );
     }
 
+    /// Emits a host path edit with explicit provenance in the current input transaction.
     pub fn emit_path_edit_with_reason(
         &mut self,
         source: NodeId,
@@ -812,6 +856,8 @@ impl UiTree {
         self.set_scoped_authored_event_handlers(node, handlers, owner, SmallVec::new());
     }
 
+    /// Replaces deferred routes and associates selected handlers with input admission stamps.
+    /// The handler IDs belong to `owner`. Expiring that owner invalidates the routes.
     pub fn set_scoped_authored_event_handlers(
         &mut self,
         node: NodeId,
@@ -840,12 +886,14 @@ impl UiTree {
         }
     }
 
+    /// Checks for an action, live authored handler, or built-in text-clear route for this event.
     pub fn has_node_event(&self, node: NodeId, event: &EventKind) -> bool {
         self.event_action(node, event).is_some()
             || self.authored_handler(node, event).is_some()
             || *event == EventKind::Click && self.text_clear_target(node).is_some()
     }
 
+    /// Returns the last matching handler ID while its data owner remains alive.
     pub fn authored_handler(&self, node: NodeId, event: &EventKind) -> Option<u64> {
         let handlers = self.input.handlers.nodes.get(node)?;
         if handlers.owner.strong_count() == 0 {

@@ -362,6 +362,7 @@ impl UiTree {
         }
     }
 
+    /// Returns a node's retained pointer-focus override or its default policy.
     pub fn focus_on_pointer(&self, node: NodeId) -> FocusOnPointer {
         self.input
             .control_pointer_focus
@@ -407,11 +408,14 @@ impl UiTree {
         pub(super) fn capture_for(&self, device: InputDeviceId, id: PointerId) -> Option<Capture> =
             self.input.captures.iter().find(|c| c.device == device && c.spec.id == id).copied();
         pub(super) fn capture(&self, id: PointerId) -> Option<Capture> = self.capture_for(InputDeviceId::DEFAULT, id);
+        /// Returns retained capture for a pointer on the default input device.
         pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
         /// Reports capture for an explicitly identified physical device.
         pub fn pointer_capture_for_device(&self, device: InputDeviceId, id: PointerId) -> Option<PointerCapture> =
             Some(self.capture_for(device, id)?.spec);
+        /// Returns the controller transaction owning capture on the default device, if any.
         pub fn controller_capture_token(&self, id: PointerId) -> Option<super::TransactionId> = self.capture(id)?.token;
+        /// Returns the controller transaction owning capture for this physical pointer, if any.
         pub fn controller_capture_token_for_device(&self, device: InputDeviceId, id: PointerId) -> Option<super::TransactionId> = self.capture_for(device, id)?.token;
         /// Reports retained captures with their owning surface, including ineligible captures.
         pub fn pointer_captures(&self) -> impl Iterator<Item = (NodeId, PointerCapture)> + '_ =
@@ -424,10 +428,12 @@ impl UiTree {
             self.input.captures.iter().copied().filter(|&capture| self.capture_available(capture)).map(|capture| capture.spec);
         /// Whether an active lock for this pointer asks the platform to hide the cursor.
         pub fn pointer_lock_hides_cursor(&self, id: PointerId) -> bool = self.pointer_lock_hides_cursor_for_device(InputDeviceId::DEFAULT, id);
+        /// Whether the specified device and pointer have a lock requesting a hidden cursor.
         pub fn pointer_lock_hides_cursor_for_device(&self, device: InputDeviceId, id: PointerId) -> bool = self.capture_for(device, id)
             .is_some_and(|capture| capture.spec.pointer_lock && capture.lock_cursor == PointerLockCursor::Hidden);
         /// Consecutive click count on the active implicit press for this pointer.
         pub fn pointer_press_count(&self, id: PointerId) -> Option<u8> = Some(self.capture(id)?.press?.count);
+        /// Consecutive click count on the specified device's active implicit press.
         pub fn pointer_press_count_for_device(&self, device: InputDeviceId, id: PointerId) -> Option<u8> = Some(self.capture_for(device, id)?.press?.count);
         /// Sets the logical-pixel travel required to begin drag and scrub gestures.
         pub fn set_gesture_slop(&mut self, slop: GestureSlop) -> () = {
@@ -435,6 +441,7 @@ impl UiTree {
             let default = GestureSlop::default();
             self.input.gesture_slop = GestureSlop { mouse: valid(slop.mouse, default.mouse), touch: valid(slop.touch, default.touch) };
         };
+        /// Returns the travel threshold for drag and scrub recognition in logical pixels.
         pub fn gesture_slop(&self, pointer: PointerId) -> f32 = if matches!(pointer, PointerId::Touch(_)) {
             self.input.gesture_slop.touch
         } else {
@@ -2602,6 +2609,7 @@ impl UiTree {
         }
     }
 
+    /// Resolves the seat assigned to a physical pointer device. Unassigned devices use the primary seat.
     pub fn pointer_device_seat(&self, device: InputDeviceId) -> SeatId {
         self.input
             .pointer_seats

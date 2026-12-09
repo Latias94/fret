@@ -9,8 +9,10 @@ use crate::{
 /// Selects the host-supplied clock for motion playback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ClockDomain {
+    /// Advances from elapsed real time supplied by the host.
     #[default]
     Real,
+    /// Advances from the host's simulation time, which may pause or step independently.
     Sim,
 }
 
@@ -32,6 +34,7 @@ pub struct MotionSampleLease {
 }
 
 impl MotionSampleLease {
+    /// Returns the generation-stamped occupant that owns the leased channel.
     pub fn occupant(self) -> OccupantId {
         self.owner
     }
@@ -55,14 +58,17 @@ impl ValueSmoother {
         }
     }
 
+    /// Returns the current smoothed value for display.
     pub fn value(&self) -> f32 {
         self.spring.pos
     }
 
+    /// Returns the current rate of change in value units per second.
     pub fn velocity(&self) -> f32 {
         self.spring.vel
     }
 
+    /// Reports whether another positive time step can move the value toward rest.
     pub fn is_active(&self) -> bool {
         self.spring.pos != self.spring.target || self.spring.vel != 0.0
     }

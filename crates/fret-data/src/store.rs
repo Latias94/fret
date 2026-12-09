@@ -79,18 +79,24 @@ use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
+/// A reactive graph update was rejected before publication.
 pub enum StoreError {
     #[error("invalid computed path {0:?}")]
+    /// The path is outside this store's interner.
     InvalidPath(PathId),
     #[error("computed paths contain a dependency cycle")]
+    /// The proposed computed dependencies contain a cycle.
     Cycle,
     #[error("computed path {0:?} reads node-local layout metrics")]
+    /// A node-local layout dependency would make the layout recursive.
     NodeLocalLayout(PathId),
     #[error("path {0:?} conflicts with an active extern contract")]
+    /// The computed declaration conflicts with a mounted extern contract.
     Extern(PathId),
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Identity of the store that owns paths and mounts.
 pub struct StoreId(u64);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -130,11 +136,17 @@ impl PathState {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Cumulative checked evaluation faults recorded by the store.
 pub struct EvaluationFaultCounts {
+    /// Number of operations with a zero divisor.
     pub zero_divisor: u64,
+    /// Number of checked integer overflows.
     pub integer_overflow: u64,
+    /// Number of non-finite arithmetic results.
     pub non_finite: u64,
+    /// Number of clamp calls with inverted bounds.
     pub inverted_clamp: u64,
+    /// Number of animation delays outside their admitted range.
     pub animation_delay_out_of_range: u64,
 }
 
@@ -245,7 +257,12 @@ data_records! {
     }
     /// Work performed during one call to [`DataStore::flush`].
     [Default, Clone, Copy, PartialEq, Eq] pub struct FlushStats {
-        pub derived_evaluated: usize, pub bindings_evaluated: usize, pub bindings_patched: usize,
+        /// Number of computed paths evaluated during the flush.
+        pub derived_evaluated: usize,
+        /// Number of dirty bindings evaluated during the flush.
+        pub bindings_evaluated: usize,
+        /// Number of evaluated bindings that patched their target.
+        pub bindings_patched: usize,
     }
     // Selector work records match changes relative to the last evaluation or seed.
     [Clone, Copy, PartialEq, Eq] enum Refresh { Forced, Toggle, Layout, Unchanged, }
@@ -482,7 +499,9 @@ pub(crate) struct EffectRead {
 /// A read binding's interned source or shared compiled expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindingExpr {
+    /// Reads a single path without running expression bytecode.
     Direct(PathId),
+    /// Evaluates shared expression bytecode.
     Expr(Arc<Expr>),
 }
 
@@ -519,9 +538,11 @@ impl BindingExpr {
     }
 
     accessors! {
+        /// Returns the path when the binding consists of a single whole-path read.
         pub fn direct_path(&self) -> Option<PathId> = match self {
             Self::Direct(path) => Some(*path), Self::Expr(expr) => expr.direct_path(),
         };
+        /// Iterates over the paths read by the binding.
         pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ = {
             let (direct, compiled) = match self {
                 Self::Direct(path) => (Some(*path), None),
@@ -1410,10 +1431,12 @@ impl DataStore {
         }
     }
 
+    /// Returns the retained material registration table.
     pub fn material_registry(&self) -> &MaterialRegistry {
         &self.materials
     }
 
+    /// Returns mutable access to the retained material registration table.
     pub fn material_registry_mut(&mut self) -> &mut MaterialRegistry {
         &mut self.materials
     }
@@ -1662,6 +1685,7 @@ impl DataStore {
             .sum()
     }
 
+    /// Maximum collection members exposed by a bounded inspection.
     pub const INSPECT_COLLECTION_LIMIT: usize = 50;
 
     pub(crate) fn register_mount_input(
@@ -2085,6 +2109,7 @@ impl DataStore {
         }
     }
 
+    /// Returns the environment path for this tree and presenting surface.
     pub fn surface_environment_path(
         &self,
         tree: TreeId,
@@ -2220,6 +2245,7 @@ impl DataStore {
         self.value_revision
     }
 
+    /// Returns the generation of the store's privacy policies.
     pub fn privacy_generation(&self) -> u64 {
         self.privacy_generation
     }
@@ -2317,12 +2343,19 @@ impl DataStore {
         true
     }
     accessors! {
+        /// Creates a store with no application paths or mounted trees.
         pub fn new() -> Self = Self::default();
+        /// Returns the identity used to associate a mount with this store.
         pub fn id(&self) -> StoreId = self.id;
+        /// Returns the action names and IDs registered in this store.
         pub fn action_interner(&self) -> &ActionInterner = &self.state.actions;
+        /// Returns the interner used to register additional application actions.
         pub fn action_interner_mut(&mut self) -> &mut ActionInterner = &mut self.state.actions;
+        /// Finds a path without interning a new entry.
         pub fn find_path(&self, path: &str) -> Option<PathId> = self.state.interner.id(path);
+        /// Resolves a live path ID to its interned spelling.
         pub fn resolve_path(&self, id: PathId) -> Option<&str> = self.state.interner.resolve(id);
+        /// Returns the source category of a live path.
         pub fn origin(&self, path: PathId) -> Option<PathOrigin> = Some(self.slot(path)?.origin);
         /// Whether edits may write directly to an interned host path.
         pub fn is_host_source(&self, path: PathId) -> bool = self.origin(path) == Some(Host) && self.is_writable(path);
@@ -2336,9 +2369,11 @@ impl DataStore {
             let index = self.state.interner.index(path)?;
             self.state.paths[index].secret.is_none().then(|| &self.state.values[index])
         };
+        /// Returns the observation policy of a live path.
         pub fn privacy(&self, path: PathId) -> Option<PathPrivacy> = Some(match self.slot(path)?.secret {
             Some(_) => PathPrivacy::Secret, None => PathPrivacy::Public,
         });
+        /// Returns the revision of the value at a live path.
         pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(path)?.revision);
         fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(self.state.interner.index(path)?);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
@@ -2388,8 +2423,11 @@ impl DataStore {
                     .then_some(binding.previous.as_ref()).flatten()
             })
         };
+        /// Interns a host path or returns the ID already associated with its name.
         pub fn path(&mut self, path: &str) -> PathId = self.path_with_origin(path, Host);
+        /// Interns a typed path for reads and writes using the `T` codec.
         pub fn key<T: UiValueCodec>(&mut self, path: &str) -> PathKey<T> = PathKey::new(self.path(path));
+        /// Interns a typed path after checking any live extern contract.
         pub fn try_key<T: UiValueCodec>(&mut self, path: &str) -> Result<PathKey<T>, StoreError> = {
             self.reap_dropped_mounts();
             if let Some(id) = self.find_path(path) && !self.accepts(id, T::KIND) {
@@ -2397,6 +2435,7 @@ impl DataStore {
             }
             Ok(self.key(path))
         };
+        /// Reads a host value and decodes it with the key's codec.
         pub fn get_typed<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T> = {
             let index = self.state.interner.index(key.id())?;
             if let Some(secret) = &self.state.paths[index].secret { return T::decode(secret); }
@@ -2419,9 +2458,11 @@ impl DataStore {
             let fault = self.slot(path)?.fault?;
             (!self.is_diagnostic_redacted(path)).then_some(fault)
         };
+        /// Encodes and sets a value through the typed host path.
         #[must_use]
         pub fn set_typed<T: UiValueCodec>(&mut self, key: PathKey<T>, value: T) -> bool =
             value.encode().is_some_and(|value| self.set(key.id(), value));
+        /// Sets a default only if the path has not been initialized.
         pub fn set_default(&mut self, path: PathId, default: UiValue) -> () = {
             self.reap_dropped_mounts();
             if !self.is_initialized(path) { let _ = self.set(path, default); }
@@ -3407,32 +3448,16 @@ impl DataStore {
             self.reap_dropped_mounts();
             self.replace_owned_bindings(tree, node, bindings, None, false);
         };
-        /// Adds missing property bindings while preserving existing subscriptions and queued work.
-        pub fn bind_defaults<E: Into<BindingExpr>>(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput<E>>) -> () = {
-            self.reap_dropped_mounts();
-            if tree.kind(node).is_none() { return; }
-            let mut bindings = bindings.into_iter().peekable();
-            if bindings.peek().is_none() { return; }
-            let values = self.state.value_slots();
-            let subscriptions = self.trees.entry(tree.id()).or_insert_with(|| TreeSubscriptions::new(tree));
-            subscriptions.prune(tree);
-            let TreeSubscriptions { nodes, subs, .. } = subscriptions;
-            let Some(entry) = nodes.entry(node) else { return; };
-            let links = entry.or_default();
-            for (property, expr, seed) in bindings {
-                if links.bindings.iter().any(|&id| subs.bindings[id].prop == property) { continue; }
-                let expr = expr.into();
-                subs.settle_binding(&expr, values);
-                links.bindings.extend(subs.insert(node, links.owner, (property, expr, seed), values, (false, self.privacy_generation, None)));
-            }
-            subs.track_layout(node, links);
-        };
+        /// Installs or clears the host's localizer and invalidates the cached locale revision.
         pub fn set_localizer(&mut self, localizer: Option<Box<dyn Localizer>>) -> () = {
             if localizer.is_some() || self.state.localizer.is_some() { self.state.environment.locale_revision = None; }
             self.state.localizer = localizer;
         };
+        /// Returns the current localizer, if one is installed.
         pub fn localizer(&self) -> Option<&dyn Localizer> = self.state.localizer.as_deref();
+        /// Returns the injected localizer for host catalog updates.
         pub fn localizer_mut(&mut self) -> Option<&mut (dyn Localizer + 'static)> = self.state.localizer.as_deref_mut();
+        /// Removes and returns the current localizer.
         pub fn take_localizer(&mut self) -> Option<Box<dyn Localizer>> = {
             let localizer = self.state.localizer.take();
             if localizer.is_some() { self.state.environment.locale_revision = None; }

@@ -596,6 +596,7 @@ impl CompiledModule {
         Ok(self.describe(reachable.into_iter(), ManifestScope::Entry(root)))
     }
 
+    #[cfg(feature = "source")]
     pub(super) fn document_manifest(&self) -> BlueprintManifest {
         let root = self.templates.get("Main").and_then(Template::index);
         self.describe(

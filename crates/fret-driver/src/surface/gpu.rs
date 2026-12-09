@@ -10,7 +10,7 @@ use std::time::Duration;
 use fret_render::{TextureId, UiSurface, UvRect};
 use fret_wgpu::{GammaParams, WgpuUiRenderer};
 
-use super::{GpuError, gpu_error};
+use super::{GpuError, TextureUploadError, TextureUploads, gpu_error, textures::GpuTextureCache};
 
 type DeviceWake = dyn Fn(Arc<DeviceErrorState>, Arc<str>, bool) + Send + Sync;
 
@@ -240,21 +240,36 @@ impl GpuOwnership {
     }
 }
 
+/// Device, renderer, and retained GPU uploads for presentation on a shared queue.
+///
+/// Apply retained uploads through [`Self::sync_uploads`] before preparing the frame.
+///
+/// ```compile_fail,E0432
+/// use fret_driver::surface::GpuTextureCache;
+/// ```
 #[derive(Debug)]
 pub struct SharedGpuContext {
+    /// Device backing the renderer, queue, and synchronized textures.
     pub device: wgpu::Device,
+    /// Queue used for texture uploads and frame submission.
     pub queue: wgpu::Queue,
+    /// UI renderer for this device and its shared attachments.
     pub renderer: WgpuUiRenderer,
+    /// Device-scoped validation and loss observation.
     pub errors: Arc<DeviceErrorState>,
+    /// Adapter used to initialize the device and select surface formats.
     pub adapter: wgpu::Adapter,
+    /// Presentation submission state for native windows sharing this context.
     pub submissions: WindowSubmissions,
-    pub textures: super::GpuTextureCache,
+    textures: GpuTextureCache,
 }
 
+/// Submission state shared by the windows using one context.
 #[derive(Debug, Default)]
 pub struct WindowSubmissions(u64);
 
 impl WindowSubmissions {
+    /// Submits a completed frame to the device's queue and returns its submission index.
     pub fn submit(
         &mut self,
         queue: &wgpu::Queue,
@@ -273,6 +288,12 @@ impl Drop for SharedGpuContext {
 }
 
 impl SharedGpuContext {
+    /// Publishes new texture views and queues changed pixels before frame preparation.
+    pub fn sync_uploads(&mut self, uploads: &TextureUploads) -> Result<(), TextureUploadError> {
+        self.textures
+            .sync(uploads, &self.device, &self.queue, &mut self.renderer)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn request(
         instance: &wgpu::Instance,

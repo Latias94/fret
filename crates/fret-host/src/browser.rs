@@ -40,7 +40,9 @@ use fret_render::Rect;
 /// CSS coordinates for the canvas content and `visualViewport` within the layout viewport.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct BrowserCoordinates {
+    /// Canvas content origin in layout-viewport CSS pixels.
     pub canvas_origin: [f32; 2],
+    /// Visual viewport origin in layout-viewport CSS pixels.
     pub visual_viewport_offset: [f32; 2],
 }
 
@@ -56,11 +58,14 @@ impl BrowserCoordinates {
 /// Per-canvas input state. Feed Tab and assistive entry here before reconciling projections.
 #[derive(Debug, Default)]
 pub struct BrowserInput {
+    /// Composition and text input state for this canvas.
     pub ime: ImeProxy,
+    /// Assistive projection state for this canvas.
     pub aria: AriaProjector,
 }
 
 impl BrowserInput {
+    /// Activates accessibility on a non-composing Tab press and routes the key through the IME.
     pub fn key_down(
         &mut self,
         stroke: KeyStroke,

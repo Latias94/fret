@@ -2,7 +2,12 @@
 
 use std::{collections::BTreeMap, fmt, ops::Range};
 
-use fret_data::{BlueprintError, BlueprintNode, asset::AssetUri, parse_blueprint};
+use fret_data::{
+    BlueprintError, BlueprintNode, SourceSpan,
+    asset::AssetUri,
+    blueprint::{StoryIdError, parse_story_id},
+    parse_blueprint,
+};
 use serde_json::Value;
 
 #[path = "stories/fixtures.rs"]
@@ -32,10 +37,20 @@ pub enum StoryError {
     InvalidField(&'static str),
     UnsupportedSchema(u64),
     UnknownFixture(String),
+    MissingDirective,
+    DuplicateDirective,
+    ConflictingId {
+        directive: String,
+        legacy: String,
+        span: SourceSpan,
+    },
     Source(BlueprintError),
     MissingEntry,
     DuplicateEntry,
-    DuplicateId { id: String, first: AssetUri },
+    DuplicateId {
+        id: String,
+        first: AssetUri,
+    },
 }
 
 impl fmt::Display for StoryError {
@@ -50,6 +65,16 @@ impl fmt::Display for StoryError {
                 write!(formatter, "unsupported story schema {schema}; expected 1")
             }
             Self::UnknownFixture(name) => write!(formatter, "unknown story fixture `{name}`"),
+            Self::MissingDirective => {
+                write!(formatter, "expected a module `@story(\"id\")` directive")
+            }
+            Self::DuplicateDirective => write!(formatter, "multiple module `@story` directives"),
+            Self::ConflictingId {
+                directive, legacy, ..
+            } => write!(
+                formatter,
+                "`@story` id `{directive}` conflicts with legacy story header id `{legacy}`"
+            ),
             Self::Source(error) => error.fmt(formatter),
             Self::MissingEntry => write!(formatter, "missing `export template {STORY_ENTRY}`"),
             Self::DuplicateEntry => write!(formatter, "multiple templates named `{STORY_ENTRY}`"),
@@ -81,54 +106,94 @@ impl std::error::Error for StoryCatalogError {
     }
 }
 
+/// Reads catalog metadata and requires a module `@story` directive to supply the ID.
 pub fn parse_story_header(source: &str) -> Result<StoryHeader, StoryError> {
-    let json = source
-        .trim_start_matches('\u{feff}')
-        .trim_start()
-        .split([
-            '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
-        ])
-        .next()
-        .and_then(|line| line.strip_prefix(HEADER))
-        .ok_or(StoryError::MissingHeader)?;
-    let header: Value = serde_json::from_str(json).map_err(StoryError::InvalidHeader)?;
-    let schema = header["schema"]
-        .as_u64()
-        .ok_or(StoryError::InvalidField("schema"))?;
-    if schema != 1 {
-        return Err(StoryError::UnsupportedSchema(schema));
-    }
-    let string = |field| {
-        header[field]
-            .as_str()
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or(StoryError::InvalidField(field))
-    };
-    let symbols: Vec<String> = serde_json::from_value(header["symbols"].clone())
-        .map_err(|_| StoryError::InvalidField("symbols"))?;
-    if symbols.is_empty() || symbols.iter().any(|symbol| symbol.trim().is_empty()) {
-        return Err(StoryError::InvalidField("symbols"));
-    }
-    let viewport: [u32; 2] = serde_json::from_value(header["viewport"].clone())
-        .map_err(|_| StoryError::InvalidField("viewport"))?;
-    if viewport.contains(&0) {
-        return Err(StoryError::InvalidField("viewport"));
-    }
-    let fixture = header
-        .get("fixture")
-        .map(|_| {
-            let name = string("fixture")?;
-            StoryFixture::named(&name).ok_or(StoryError::UnknownFixture(name))
+    StoryMetadata::parse(source)?.with_identity(source)
+}
+
+struct StoryMetadata {
+    legacy_id: Option<String>,
+    title: String,
+    symbols: Vec<String>,
+    viewport: [u32; 2],
+    fixture: Option<StoryFixture>,
+}
+
+impl StoryMetadata {
+    fn parse(source: &str) -> Result<Self, StoryError> {
+        let json = source
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .split([
+                '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+            ])
+            .next()
+            .and_then(|line| line.strip_prefix(HEADER))
+            .ok_or(StoryError::MissingHeader)?;
+        let header: Value = serde_json::from_str(json).map_err(StoryError::InvalidHeader)?;
+        let schema = header["schema"]
+            .as_u64()
+            .ok_or(StoryError::InvalidField("schema"))?;
+        if schema != 1 {
+            return Err(StoryError::UnsupportedSchema(schema));
+        }
+        let string = |field| {
+            header[field]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or(StoryError::InvalidField(field))
+        };
+        let symbols: Vec<String> = serde_json::from_value(header["symbols"].clone())
+            .map_err(|_| StoryError::InvalidField("symbols"))?;
+        if symbols.is_empty() || symbols.iter().any(|symbol| symbol.trim().is_empty()) {
+            return Err(StoryError::InvalidField("symbols"));
+        }
+        let viewport: [u32; 2] = serde_json::from_value(header["viewport"].clone())
+            .map_err(|_| StoryError::InvalidField("viewport"))?;
+        if viewport.contains(&0) {
+            return Err(StoryError::InvalidField("viewport"));
+        }
+        let fixture = header
+            .get("fixture")
+            .map(|_| {
+                let name = string("fixture")?;
+                StoryFixture::named(&name).ok_or(StoryError::UnknownFixture(name))
+            })
+            .transpose()?;
+        Ok(Self {
+            legacy_id: header.get("id").map(|_| string("id")).transpose()?,
+            title: string("title")?,
+            symbols,
+            viewport,
+            fixture,
         })
-        .transpose()?;
-    Ok(StoryHeader {
-        id: string("id")?,
-        title: string("title")?,
-        symbols,
-        viewport,
-        fixture,
-    })
+    }
+
+    fn with_identity(self, source: &str) -> Result<StoryHeader, StoryError> {
+        let (id, span) = parse_story_id(source)
+            .map_err(|error| match error {
+                StoryIdError::Duplicate => StoryError::DuplicateDirective,
+                _ => StoryError::InvalidField("@story"),
+            })?
+            .ok_or(StoryError::MissingDirective)?;
+        if let Some(legacy) = self.legacy_id
+            && id != legacy
+        {
+            return Err(StoryError::ConflictingId {
+                directive: id,
+                legacy,
+                span,
+            });
+        }
+        Ok(StoryHeader {
+            id,
+            title: self.title,
+            symbols: self.symbols,
+            viewport: self.viewport,
+            fixture: self.fixture,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -167,7 +232,7 @@ impl Story<'_> {
     }
 
     fn catalog_symbol(&self, symbol: &str) -> Option<&str> {
-        catalog_symbol(&self.uri, &self.header, symbol)
+        catalog_symbol(&self.uri, &self.header.symbols, symbol)
     }
 }
 
@@ -182,23 +247,38 @@ impl<'source> StoryCatalog<'source> {
         sources: impl IntoIterator<Item = (AssetUri, &'source str)>,
         symbol: &str,
     ) -> Result<Self, StoryCatalogError> {
-        Self::discover(sources.into_iter().filter(|(uri, source)| {
-            parse_story_header(source)
-                .is_ok_and(|header| catalog_symbol(uri, &header, symbol).is_some())
-        }))
+        Self::discover_matching(sources, Some(symbol))
     }
 
     pub fn discover(
         sources: impl IntoIterator<Item = (AssetUri, &'source str)>,
     ) -> Result<Self, StoryCatalogError> {
+        Self::discover_matching(sources, None)
+    }
+
+    fn discover_matching(
+        sources: impl IntoIterator<Item = (AssetUri, &'source str)>,
+        symbol: Option<&str>,
+    ) -> Result<Self, StoryCatalogError> {
         let mut sources: Vec<_> = sources.into_iter().collect();
         sources.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         let mut catalog = Self::default();
         for (uri, source) in sources {
-            let story = parse_story(&uri, source).map_err(|kind| StoryCatalogError {
-                uri: uri.clone(),
-                kind,
-            })?;
+            let metadata = StoryMetadata::parse(source);
+            if let Some(symbol) = symbol
+                && !metadata
+                    .as_ref()
+                    .is_ok_and(|metadata| catalog_symbol(&uri, &metadata.symbols, symbol).is_some())
+            {
+                continue;
+            }
+            let story = metadata
+                .and_then(|metadata| metadata.with_identity(source))
+                .and_then(|header| parse_story(&uri, source, header))
+                .map_err(|kind| StoryCatalogError {
+                    uri: uri.clone(),
+                    kind,
+                })?;
             match catalog.stories.entry(story.header.id.clone()) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(story);
@@ -234,10 +314,10 @@ impl<'source> StoryCatalog<'source> {
     }
 }
 
-fn catalog_symbol<'a>(uri: &AssetUri, header: &'a StoryHeader, symbol: &str) -> Option<&'a str> {
+fn catalog_symbol<'a>(uri: &AssetUri, symbols: &'a [String], symbol: &str) -> Option<&'a str> {
     let (namespace, local) = symbol_parts(symbol);
     let story_namespace = story_namespace(uri);
-    header.symbols.iter().find_map(|candidate| {
+    symbols.iter().find_map(|candidate| {
         let (declared, name) = symbol_parts(candidate);
         (namespace.is_none_or(|namespace| Some(namespace) == declared.or(story_namespace))
             && normalized_symbol(name).eq(normalized_symbol(local)))
@@ -265,8 +345,8 @@ fn normalized_symbol(symbol: &str) -> impl Iterator<Item = u8> + '_ {
 fn parse_story<'source>(
     uri: &AssetUri,
     source: &'source str,
+    header: StoryHeader,
 ) -> Result<Story<'source>, StoryError> {
-    let header = parse_story_header(source)?;
     let blueprint = parse_blueprint(source).map_err(StoryError::Source)?;
     let mut entries = blueprint.declarations.iter().filter(|node| {
         node.tag == "template"

@@ -10,6 +10,7 @@ const SLICE_EPSILON: f32 = 0.00001;
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AxisStretchMode {
+    /// Stretches one copy to fit the destination extent.
     #[default]
     Stretch,
     /// Repeat using the natural size in logical pixels, cropping the last tile.
@@ -18,10 +19,14 @@ pub enum AxisStretchMode {
     TileFit,
 }
 
+/// Repetition and center coverage for a nine-sliced sprite.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct NineSliceStyle {
+    /// How slices spanning the middle column fit along X.
     pub horizontal_stretch: AxisStretchMode,
+    /// How slices spanning the middle row fit along Y.
     pub vertical_stretch: AxisStretchMode,
+    /// Whether to leave the middle cell transparent.
     pub omit_center: bool,
 }
 
@@ -32,10 +37,12 @@ pub struct SpriteRadialFill {
     pub amount: f32,
     /// Radians clockwise from the top (negative Y).
     pub start_angle: f32,
+    /// Whether the sweep advances clockwise from `start_angle`.
     pub clockwise: bool,
 }
 
 impl SpriteRadialFill {
+    /// Clamps the visible fraction and wraps the start angle into one turn.
     #[must_use]
     pub fn sanitized(self) -> Self {
         let start_angle = if self.start_angle.is_finite() {

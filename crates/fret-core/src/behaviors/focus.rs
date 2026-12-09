@@ -28,28 +28,94 @@ use seats::FocusSeats;
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum Interaction { Pointer, Focus, Restore, Activate, Read, Edit }
+    /// Activity to authorize against a surface's current interaction scope.
+    pub enum Interaction {
+        /// Route a pointer to a hit target.
+        Pointer,
+        /// Move focus to a new target.
+        Focus,
+        /// Recover focus after a lifecycle change.
+        Restore,
+        /// Invoke an available control or action.
+        Activate,
+        /// Inspect an available node or its semantic content.
+        Read,
+        /// Send input that can change a control's value.
+        Edit,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub enum FocusCause { Pointer, Navigated, #[default] Programmatic, Restored, Accessibility }
+    /// Origin of the most recent focus assignment for a seat.
+    pub enum FocusCause {
+        /// A pointer interaction focused the target.
+        Pointer,
+        /// Sequential or directional navigation moved focus.
+        Navigated,
+        /// An explicit runtime or host request assigned focus.
+        #[default]
+        Programmatic,
+        /// Focus was recovered after a presentation or occupant change.
+        Restored,
+        /// An accessibility action assigned focus.
+        Accessibility,
+    }
     #[derive(Default, Clone, Copy)]
-    pub struct FocusRecovery { pub target: Option<NodeId>, }
+    /// Preferred recovery when a focused occupant becomes unavailable.
+    pub struct FocusRecovery {
+        /// Explicit fallback target to try when still live and eligible.
+        pub target: Option<NodeId>,
+    }
     #[derive(Default, Clone, PartialEq, Eq)]
+    /// An override for resolving a node's directional neighbor.
     pub enum NavTarget {
-        #[default] Auto, Block, Node(NodeId), Key(SmolStr),
+        /// Score eligible neighbors by their spatial geometry.
+        #[default]
+        Auto,
+        /// Stop navigation in this direction at the current node.
+        Block,
+        /// Prefer this node and fall back to spatial navigation when ineligible.
+        Node(NodeId),
+        /// Look up an authored node key within the navigation scope.
+        Key(SmolStr),
         /// Prevents spatial fallback when the explicit neighbor cannot receive focus.
         NodeOrBlock(NodeId),
         /// Identifies a neighbor by its click action within the focus scope.
         Action(ActionId),
     }
     #[derive(Default, Clone, PartialEq, Eq)]
+    /// Per-direction overrides. Unspecified directions use spatial navigation.
     pub struct NavNeighbors {
-        pub up: NavTarget, pub down: NavTarget, pub left: NavTarget, pub right: NavTarget,
-        pub up_left: NavTarget, pub up_right: NavTarget, pub down_left: NavTarget, pub down_right: NavTarget,
+        /// Override for upward navigation.
+        pub up: NavTarget,
+        /// Override for downward navigation.
+        pub down: NavTarget,
+        /// Override for leftward navigation.
+        pub left: NavTarget,
+        /// Override for rightward navigation.
+        pub right: NavTarget,
+        /// Override for the upper-left diagonal.
+        pub up_left: NavTarget,
+        /// Override for the upper-right diagonal.
+        pub up_right: NavTarget,
+        /// Override for the lower-left diagonal.
+        pub down_left: NavTarget,
+        /// Override for the lower-right diagonal.
+        pub down_right: NavTarget,
     }
     #[derive(Default)]
+    /// Sequential navigation and focus recovery rules for a retained subtree.
     pub struct FocusScope {
-        pub trap: bool, pub remember_last: bool, pub tab_order: Vec<NodeId>, pub last_focused: Option<NodeId>,
-        pub return_focus: Option<NodeId>, pub trap_pointer: bool,
+        /// Confines sequential navigation to this scope while it owns focus.
+        pub trap: bool,
+        /// Remembers the previously focused descendant for reentry.
+        pub remember_last: bool,
+        /// Explicit order of candidate nodes within the scope.
+        pub tab_order: Vec<NodeId>,
+        /// Remembered primary-seat target, when one is available.
+        pub last_focused: Option<NodeId>,
+        /// Preferred focus target when leaving the scope through lifecycle recovery.
+        pub return_focus: Option<NodeId>,
+        /// Restricts pointer interaction outside this scope while it traps input.
+        pub trap_pointer: bool,
         /// Includes only the active member of `tab_order` in sequential navigation.
         pub roving: bool,
     }
@@ -122,10 +188,14 @@ struct LogicalFocusRequest {
     origin: LogicalFocusOrigin,
 }
 
+/// Stable identity and position of a row that may be recycled by a virtual collection.
 #[derive(Debug, Clone)]
 pub struct LogicalFocusRow {
+    /// Row key independent of the current retained node.
     pub key: SmolStr,
+    /// Current zero-based index in the collection order.
     pub index: usize,
+    /// Logical parent row key for hierarchical collections.
     pub parent: Option<SmolStr>,
 }
 
@@ -145,18 +215,27 @@ pub(super) struct FocusAddress {
     logical: Option<LogicalFocusItem>,
 }
 
+/// Focus recovery request for a collection whose row became unavailable.
 #[derive(Debug, Clone)]
 pub struct LogicalFocusRestore {
+    /// Surface on which recovery was requested.
     pub surface: NodeId,
+    /// Seat whose focus was affected.
     pub seat: SeatId,
+    /// Collection owner that currently holds focus.
     pub owner: NodeId,
+    /// Stable key of the previously focused row.
     pub key: SmolStr,
+    /// Last known row index for choosing a fallback.
     pub previous_index: usize,
+    /// Last known parent row key for a hierarchical fallback.
     pub previous_parent: Option<SmolStr>,
     occupant: OccupantId,
 }
 
 impl LogicalFocusRestore {
+    /// Checks that the owner is still live, focused on the same surface and seat, and
+    /// eligible to restore focus. Check again after deferring a request.
     pub fn is_current(&self, tree: &UiTree) -> bool {
         self.occupant.is_live_in(tree)
             && tree.focused_for_seat(self.seat) == Some(self.owner)
@@ -189,22 +268,31 @@ impl FocusState {
     }
 }
 
+/// Steps through a caller-supplied ordered set of focus candidates.
 #[derive(Debug)]
 pub struct RovingFocus;
 
+/// Direction of travel through a sequential focus order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusDirection {
+    /// Visit indices in increasing order.
     Forward,
+    /// Visit indices in decreasing order.
     Backward,
 }
 
+/// Rules for a single step through an ordered set of focus candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FocusStep {
+    /// Direction to move through the list.
     pub direction: FocusDirection,
+    /// Continue from the opposite end when stepping past a boundary.
     pub wrap: bool,
 }
 
 impl RovingFocus {
+    /// Steps from the first occurrence of `current`. If it is absent, starts at the
+    /// leading end in the requested direction.
     pub fn step<T: Copy + PartialEq>(
         order: &[T],
         current: Option<T>,
@@ -213,6 +301,8 @@ impl RovingFocus {
         let current = current.and_then(|id| order.iter().position(|&item| item == id));
         Self::step_index(order.len(), current, step).map(|i| order[i])
     }
+    /// Returns the next index, or `None` for an empty list or a non-wrapping boundary.
+    /// A missing or out-of-range index starts at the leading end of the requested order.
     pub fn step_index(len: usize, index: Option<usize>, step: FocusStep) -> Option<usize> {
         let index = index.filter(|&index| index < len);
         let backwards = step.direction == FocusDirection::Backward;
@@ -260,6 +350,7 @@ impl UiTree {
         true
     }
 
+    /// Disarms the Space activation owned by `target` and refreshes its pressed state.
     pub fn cancel_control_space_press(&mut self, target: NodeId) {
         self.clear_space_press_where(|_, _, owner| owner == target);
     }
@@ -269,6 +360,7 @@ impl UiTree {
         self.release_control_space(surface, stroke).is_some()
     }
 
+    /// Reports whether `target` currently owns an active Space press.
     pub fn control_space_pressed(&self, target: NodeId) -> bool {
         self.space_press_target() == Some(target)
     }
@@ -360,6 +452,7 @@ impl UiTree {
         );
     }
 
+    /// Associates a live resident node and collection owner with a logical row, including its parent key.
     pub fn set_logical_focus_row(&mut self, node: NodeId, owner: NodeId, row: LogicalFocusRow) {
         if let Some(occupant) = self.occupant_id(node)
             && let Some(owner) = self.occupant_id(owner)
@@ -375,6 +468,7 @@ impl UiTree {
         }
     }
 
+    /// Removes a resident node's logical row address from future focus recovery.
     pub fn clear_logical_focus_item(&mut self, node: NodeId) {
         self.focus.logical_items.remove(&node);
     }
@@ -585,6 +679,8 @@ impl UiTree {
                 .is_some()
     }
 
+    /// Replaces a collection owner's logical recovery cursors. An explicit seat cursor
+    /// takes precedence over the fallback when the collection owner holds focus.
     pub fn set_logical_focus_cursors(
         &mut self,
         owner: NodeId,
@@ -599,10 +695,13 @@ impl UiTree {
         cursors.seats.extend(seats);
     }
 
+    /// Clears both the fallback and per-seat recovery cursors for a collection owner.
     pub fn clear_logical_focus_cursors(&mut self, owner: NodeId) {
         self.focus.logical_cursors.remove(&owner);
     }
 
+    /// Drains queued recovery requests for collection owners accepted by `owns`.
+    /// Use [`LogicalFocusRestore::is_current`] before acting on a request.
     pub fn take_logical_focus_restores(
         &mut self,
         mut owns: impl FnMut(NodeId) -> bool,
@@ -686,7 +785,9 @@ impl UiTree {
             .all(|node| self.available_style(node).is_some());
         /// Returns the system keyboard and accessibility focus.
         pub fn focused(&self) -> Option<NodeId> = self.focused_for_seat(SeatId::PRIMARY);
+        /// Returns the current focus target for one seat, if assigned.
         pub fn focused_for_seat(&self, seat: SeatId) -> Option<NodeId> = self.focus.seats.get(seat)?.target;
+        /// Iterates the seats that currently have a focus target, with the primary seat first.
         pub fn focused_seats(&self) -> impl Iterator<Item = (SeatId, NodeId)> + '_ =
             self.focus.seats.iter().filter_map(|(seat, focus)| Some((seat, focus.target?)));
         pub(crate) fn focus_seats(&self) -> impl Iterator<Item = SeatId> + '_ = self.focus.seats.iter().map(|(seat, _)| seat);
@@ -698,15 +799,23 @@ impl UiTree {
         /// Changes when focus is explicitly moved, excluding lifecycle restoration.
         pub fn focus_intent_revision_for_seat(&self, seat: SeatId) -> u64 =
             self.focus.seats.get(seat).map_or(0, |focus| focus.intent_revision);
+        /// Reports the primary seat's retained focus origin.
         pub fn focus_cause(&self) -> FocusCause = self.focus.seats.primary.cause;
+        /// Reports the retained focus origin for a known seat.
         pub fn focus_cause_for_seat(&self, seat: SeatId) -> Option<FocusCause> =
             self.focus.seats.get(seat).map(|focus| focus.cause);
+        /// Whether the primary focus target should display visible focus treatment.
         pub fn focus_visible(&self) -> bool = self.focus_visible_for_seat(SeatId::PRIMARY);
+        /// Whether this seat currently has a target with visible focus treatment.
         pub fn focus_visible_for_seat(&self, seat: SeatId) -> bool =
             self.focus.seats.get(seat).is_some_and(|focus| focus.target.is_some() && focus.visible);
+        /// Returns the primary seat's current input modality.
         pub fn active_input_device(&self) -> ActiveInputDevice = self.active_input_device_for_seat(SeatId::PRIMARY);
+        /// Returns the seat's current input modality, defaulting to mouse for an unknown seat.
         pub fn active_input_device_for_seat(&self, seat: SeatId) -> ActiveInputDevice =
             self.focus.seats.get(seat).map_or(ActiveInputDevice::default(), |focus| focus.device);
+        /// Attempts programmatic focus on the target's surface for the primary seat.
+        /// Pass `None` to clear primary focus.
         pub fn set_focus(&mut self, id: Option<NodeId>) -> () = {
             if let Some(id) = id { let _ = self.set_focus_for_seat(self.interaction_root(id), SeatId::PRIMARY, id); }
             else { self.clear_focus_for_seat(SeatId::PRIMARY); }
@@ -718,6 +827,8 @@ impl UiTree {
                 .or_else(|| self.tab_candidate(scope, None, false, true, seat, &eligible));
             self.focus_in(surface, seat, next, FocusCause::Restored);
         };
+        /// Installs focus rules for a subtree. Removing the scope can recover focus
+        /// to its live return target for seats that were focused inside it.
         pub fn set_focus_scope(&mut self, id: NodeId, mut scope: Option<FocusScope>) -> () = {
             let previous = self.focus_scope(id);
             let return_focus = scope.is_none().then(|| self.scope_return_target(id)).flatten();
@@ -758,6 +869,7 @@ impl UiTree {
                 }
             }
         };
+        /// Records a generation-stamped focus recovery target for this node.
         pub fn set_focus_recovery(&mut self, id: NodeId, recovery: FocusRecovery) -> () = {
             let target = recovery.target.and_then(|target| self.occupant_id(target));
             if let Some(rules) = self.focus_rules_mut(id, target.is_some()) {
@@ -765,6 +877,7 @@ impl UiTree {
                 self.prune_focus_rules(id);
             }
         };
+        /// Replaces a node's directional navigation overrides. `None` clears them.
         pub fn set_nav_neighbors(&mut self, id: NodeId, links: Option<NavNeighbors>) -> () = {
             if let Some(rules) = self.focus_rules_mut(id, links.is_some()) {
                 rules.neighbors = links;
@@ -959,6 +1072,7 @@ impl UiTree {
         self.focus_in(root, seat, Some(id), FocusCause::Navigated)
     }
 
+    /// Clears the target for one seat through the normal focus transition path.
     pub fn clear_focus_for_seat(&mut self, seat: SeatId) {
         let surface = self.focus_surface(seat);
         if surface.is_some() || self.focused_for_seat(seat).is_some() {
@@ -2029,6 +2143,7 @@ impl UiTree {
         /// Returns the retained focus policy of a node.
         pub fn focus_mode(&self, id: NodeId) -> FocusMode = self.input.control_focus_modes.get(id).copied()
             .unwrap_or_else(|| self.styles.flags.get(id).map_or(FocusMode::None, |style| style.focus_mode()));
+        /// Sets a controller's focus-policy override. `None` restores the node's authored policy.
         pub fn set_control_focus_mode(&mut self, id: NodeId, mode: Option<FocusMode>) -> () = {
             if self.kind(id).is_none() || self.input.control_focus_modes.get(id).copied() == mode { return; }
             let previous = self.focus_mode(id);

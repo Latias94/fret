@@ -21,8 +21,10 @@ impl Default for Typeahead {
 }
 
 impl Typeahead {
+    /// Default interval between inputs in the same prefix query.
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(700);
 
+    /// Starts an empty buffer with the supplied interval between inputs.
     pub const fn with_timeout(timeout: Duration) -> Self {
         Self {
             query: String::new(),
@@ -33,6 +35,7 @@ impl Typeahead {
         }
     }
 
+    /// Discards the buffered query and releases its occupant association.
     pub fn clear(&mut self) {
         self.query.clear();
         self.owner = None;

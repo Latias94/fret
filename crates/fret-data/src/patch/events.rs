@@ -29,10 +29,12 @@ use crate::{
 /// The route selected for an event on a live mounted node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventRoute {
+    /// A named authored event route identified by its linked handle.
     Authored(u64),
 }
 
 impl EventRoute {
+    /// Submits the event to the matching authored routes for this mounted node.
     pub fn dispatch(
         self,
         tree: &mut UiTree,

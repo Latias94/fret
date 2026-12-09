@@ -40,10 +40,15 @@ struct Contour {
 /// Arc lengths are cumulative across the path and do not include moves between subpaths.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlattenedEdge {
+    /// Chord start and end in path coordinates.
     pub points: [Point; 2],
+    /// Start and end parameters on the source segment.
     pub t: [f32; 2],
+    /// Cumulative flattened lengths at the start and end.
     pub arc_length: [f64; 2],
+    /// Zero-based index of the contour containing the edge.
     pub subpath_index: usize,
+    /// Zero-based index of the original segment in that contour.
     pub segment_index: usize,
 }
 
@@ -56,14 +61,17 @@ pub struct VectorPath {
 }
 
 impl VectorPath {
+    /// Conservative bounds of the segments, or `None` if empty or unrepresentable.
     pub fn bounds(&self) -> Option<Rect> {
         self.control_bounds?.rect()
     }
 
+    /// Number of subpaths, including any with no recorded segments.
     pub fn subpath_count(&self) -> usize {
         self.contours.len()
     }
 
+    /// Whether the given subpath has an explicit close command.
     pub fn subpath_is_closed(&self, subpath_index: usize) -> Option<bool> {
         self.contours
             .get(subpath_index)
@@ -123,10 +131,12 @@ pub struct PathBuilder {
 }
 
 impl PathBuilder {
+    /// Creates a builder with no active subpath.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Drops all recorded segments while retaining their storage.
     pub fn clear(&mut self) -> &mut Self {
         self.path.contours.clear();
         self.path.segments.clear();
@@ -135,14 +145,17 @@ impl PathBuilder {
         self
     }
 
+    /// Borrows the path recorded so far for immediate queries or drawing.
     pub fn as_path(&self) -> &VectorPath {
         &self.path
     }
 
+    /// Transfers the finished path out of the builder.
     pub fn build(self) -> VectorPath {
         self.path
     }
 
+    /// Starts a new subpath at a finite point.
     pub fn move_to(&mut self, point: Point) -> &mut Self {
         if finite(point) {
             self.path.contours.push(Contour {
@@ -155,6 +168,7 @@ impl PathBuilder {
         self
     }
 
+    /// Appends a straight segment from the current point to `end`.
     pub fn line_to(&mut self, end: Point) -> &mut Self {
         if let Some(start) = self.cursor.filter(|_| finite(end)) {
             self.push(Curve::Line([start, end]));
@@ -162,6 +176,7 @@ impl PathBuilder {
         self
     }
 
+    /// Appends a quadratic Bézier segment to the current subpath.
     pub fn quad_to(&mut self, control: Point, end: Point) -> &mut Self {
         if let Some(start) = self.cursor.filter(|_| finite(control) && finite(end)) {
             self.push(Curve::Bezier(Bezier::quad([start, control, end])));
@@ -169,6 +184,7 @@ impl PathBuilder {
         self
     }
 
+    /// Appends a cubic Bézier segment with two interior controls in traversal order.
     pub fn cubic_to(&mut self, first: Point, second: Point, end: Point) -> &mut Self {
         if let Some(cubic) = self
             .cursor
@@ -198,6 +214,7 @@ impl PathBuilder {
         self
     }
 
+    /// Closes the active contour back to its starting point and ends its recording.
     pub fn close(&mut self) -> &mut Self {
         if self.cursor.take().is_some()
             && let Some(contour) = self.path.contours.last_mut()

@@ -1,4 +1,6 @@
-use super::{UniformDescriptor, UniformType, WireValue};
+use super::UniformType;
+#[cfg(feature = "source")]
+use super::{UniformDescriptor, WireValue};
 use crate::UiValue;
 
 /// A validated reflected field, encoded in an internal property key after linking.
@@ -12,6 +14,7 @@ pub(crate) struct UniformField {
 impl UniformField {
     const PREFIX: &str = "@material-uniform:";
 
+    #[cfg(feature = "source")]
     pub(crate) fn reflected(uniform: &UniformDescriptor) -> Self {
         Self {
             kind: uniform.kind,
@@ -20,6 +23,7 @@ impl UniformField {
         }
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn type_name(self) -> &'static str {
         match (self.kind, self.color) {
             (UniformType::Float, _) => "Number",
@@ -31,6 +35,7 @@ impl UniformField {
         }
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn key(self) -> String {
         format!("{}{}:{}", Self::PREFIX, self.type_name(), self.offset)
     }
@@ -65,6 +70,7 @@ impl UniformField {
         }
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn vector(self, components: &[f32]) -> Option<UiValue> {
         match (self.kind, self.color, components) {
             (UniformType::Vec2, _, &[x, y]) => Some(UiValue::Vec2([x, y])),
@@ -74,6 +80,7 @@ impl UniformField {
         }
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn initial(self, default: Option<&WireValue>) -> Option<UiValue> {
         let components = match default {
             Some(WireValue::Number(value)) => {

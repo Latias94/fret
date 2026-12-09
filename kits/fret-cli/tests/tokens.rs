@@ -423,7 +423,8 @@ fn cli_round_trips_all_dtcg_modes_and_selects_one_by_name() {
         dark["brand-opacity"]["$ref"],
         "#/palette/brand/$value/alpha"
     );
-    assert_eq!(dark["surface"]["$value"], "#141821");
+    assert_eq!(dark["surface"]["$value"]["colorSpace"], "srgb");
+    assert_eq!(dark["surface"]["$value"]["hex"], "#141821");
     assert_eq!(dark["outline"], base["outline"]);
     let authored = fret(dir, &["tokens", "dtcg-to-fret", "modes.json"], true);
     assert!(
@@ -514,7 +515,9 @@ fn tokens_studio_modes_use_selected_sets_and_precedence() {
         modes["Day"]["accent"]["primary"]["$extensions"]["studio.tokens"]["originalType"],
         "color"
     );
-    assert_eq!(modes["Night"]["accent"]["primary"]["$value"], "#334455");
+    let night_accent = &modes["Night"]["accent"]["primary"]["$value"];
+    assert_eq!(night_accent["colorSpace"], "srgb");
+    assert_eq!(night_accent["hex"], "#334455");
     assert!(modes["Night"].get("day-only").is_none());
     fret(
         dir,

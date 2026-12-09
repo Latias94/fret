@@ -587,6 +587,10 @@ impl PortTransaction<'_> {
 }
 
 /// The built-in primary value protocol for an independently mounted controller.
+///
+/// Synchronize [`MountedParts`] and then call [`Self::sync`] after mount changes or
+/// store flushes. A transition can inspect [`Self::view`] and submit a proposal
+/// through this port. Keep the returned edit key when the host will settle the write.
 #[derive(Debug)]
 pub struct ControlledPort {
     id: ControlId,
@@ -601,6 +605,9 @@ pub struct ControlledPort {
 }
 
 impl ControlledPort {
+    /// Creates a port for a custom root. Call [`Self::sync`] before admitting edits.
+    ///
+    /// The fallback supplies the initial local value when the mount provides no default.
     pub fn new(root: NodeId, spec: ControlPortSpec, fallback: UiValue) -> Self {
         let id = ControlId::from(root.data());
         Self {
@@ -624,22 +631,28 @@ impl ControlledPort {
         }
     }
 
+    /// Returns the value source and write route resolved on the last sync.
     pub fn port(&self) -> &ValuePort {
         &self.state.port
     }
+    /// Returns the revision of the current accepted value.
     pub fn revision(&self) -> u64 {
         self.state.revision
     }
+    /// Returns the key of the active or submitted edit for later phases and receipts.
     pub fn edit_key(&self) -> Option<EditKey> {
         self.state.edit_key()
     }
+    /// Returns a retained rejection or conflict for the controller to project.
     pub fn issue(&self) -> Option<&WriteIssue> {
         self.state.issue.as_ref()
     }
+    /// Returns the current edit phase, including while waiting for a receipt.
     pub fn draft_phase(&self) -> Option<DraftPhase> {
         Some(self.state.draft.as_ref()?.phase)
     }
 
+    /// Supplies the accepted value, visible preview, and write eligibility to a transition.
     pub fn view(&self) -> crate::ControlReadView<'_> {
         crate::ControlReadView {
             accepted: &self.state.accepted,
@@ -652,6 +665,7 @@ impl ControlledPort {
         }
     }
 
+    /// Borrows the accepted value and any draft still visible in this frame.
     pub fn controlled_value(&self) -> ControlledValue<&UiValue> {
         self.state.controlled_value()
     }
@@ -763,6 +777,10 @@ impl ControlledPort {
         true
     }
 
+    /// Admits a Begin proposal, captures the accepted baseline, and pins its writer.
+    ///
+    /// Use the returned key with [`Self::live`], [`Self::capture`], or [`Self::commit`].
+    /// An ineligible origin, stale binding, or unavailable writer returns `None`.
     pub fn begin(
         &mut self,
         tree: &mut UiTree,
@@ -843,6 +861,9 @@ impl ControlledPort {
         Some(token)
     }
 
+    /// Applies a Live proposal for the same edit and forwards it to the writer when routed.
+    ///
+    /// Returns `None` if the proposal or edit key is no longer admissible.
     pub fn live(
         &mut self,
         tree: &mut UiTree,
@@ -860,6 +881,10 @@ impl ControlledPort {
         self.transaction().preview(tree, proposal)
     }
 
+    /// Submits a Commit proposal for the given edit key before releasing its capture.
+    ///
+    /// Local writes can settle immediately. For a pending host write, use the returned
+    /// key to deliver the receipt through [`Self::acknowledge_write`].
     pub fn commit(
         &mut self,
         tree: &mut UiTree,
@@ -930,6 +955,7 @@ impl ControlledPort {
                 || matches!(self.spec.kind, PortKind::Number | PortKind::Scalar))
     }
 
+    /// Advances the frame number. Returns whether a submitted preview retired in this frame.
     pub fn tick(&mut self, frame: u64) -> bool {
         if frame <= self.frame {
             return false;
@@ -941,6 +967,9 @@ impl ControlledPort {
         draft.advance(frame)
     }
 
+    /// Cancels an edit after its active capture has been lost.
+    ///
+    /// Pass the token from [`Self::capture`]. A stale token or one that is still held is ignored.
     pub fn capture_lost(
         &mut self,
         tree: &mut UiTree,
@@ -984,6 +1013,10 @@ impl ControlledPort {
         }
     }
 
+    /// Releases capture and cancels any tracked edit, returning its retired key.
+    ///
+    /// Use `invalidate` when retiring the binding to also rotate its generation and
+    /// discard readbacks for it.
     pub fn cancel(
         &mut self,
         tree: &mut UiTree,
@@ -999,6 +1032,7 @@ impl ControlledPort {
             .map(|draft| draft.key)
     }
 
+    /// Retires the attachment, cancels its edit, and releases ownership of the tree and store.
     pub fn unmount(&mut self, tree: &mut UiTree) {
         if !self.owns_tree(tree) {
             return;

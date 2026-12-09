@@ -22,60 +22,117 @@ pub struct ArenaCandidateId(pub u32);
 /// Stamps one registration in the owning tree's gesture arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OwnerStamp {
+    /// Node to which the arena delivers the gesture.
     pub node: NodeId,
+    /// Occupancy at registration time. Reusing the node retires the old owner.
     pub occupant: OccupantEpoch,
+    /// Controller registration generation within that occupancy.
     pub registration_gen: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Local axis on which a drag candidate measures movement.
 pub enum DragAxis {
+    /// Match motion on the local x axis.
     Horizontal,
+    /// Match motion on the local y axis.
     Vertical,
+    /// Match motion in any direction.
     Both,
 }
 
 /// Participation rules for one gesture candidate. Slop is in surface-local logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GestureSpec {
+    /// Claims on eligible release, provided no earlier gesture won.
     Tap,
-    AxisDrag { axis: DragAxis, slop: f32 },
-    FreeDrag { slop: f32 },
-    Hold { min_duration_ms: u64 },
-    PressDragPick { slop: f32 },
-    ScrollPan { horizontal: bool, vertical: bool },
-    TransferDrag { kind: DragKindId, slop: f32 },
+    /// Claims when motion on an allowed local axis exceeds the slop threshold.
+    AxisDrag {
+        /// Axis or axes on which the candidate can claim motion.
+        axis: DragAxis,
+        /// Minimum displacement before the drag can claim.
+        slop: f32,
+    },
+    /// Claims on sufficiently large motion in any direction.
+    FreeDrag {
+        /// Minimum displacement from the press.
+        slop: f32,
+    },
+    /// Claims after a sustained press within the allowed excursion.
+    Hold {
+        /// Elapsed press time required before the hold can claim.
+        min_duration_ms: u64,
+    },
+    /// Claims a drag used to choose an item under the continuing press.
+    PressDragPick {
+        /// Minimum displacement before pick-by-drag can claim.
+        slop: f32,
+    },
+    /// Claims direct panning for an eligible scroll container.
+    ScrollPan {
+        /// Horizontal scrolling can claim this press.
+        horizontal: bool,
+        /// Vertical scrolling can claim this press.
+        vertical: bool,
+    },
+    /// Claims a payload drag that can continue across surfaces.
+    TransferDrag {
+        /// Kind advertised to drop targets when ownership is established.
+        kind: DragKindId,
+        /// Minimum displacement before the transfer can claim.
+        slop: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// State of a candidate in one gesture sequence.
 pub enum CandidateState {
+    /// Still competing for ownership of the gesture.
     Pending,
+    /// No longer eligible for delivery.
     Rejected,
+    /// Owns the gesture and receives its subsequent samples.
     Claimed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Lifecycle of a physical press sequence inside the arena.
 pub enum SequencePhase {
+    /// The press route is open for candidate registration.
     Collecting,
+    /// Collection is sealed and candidates are competing.
     Pending,
+    /// One candidate has claimed the sequence.
     Won,
+    /// The initiating pointer released.
     Ended,
+    /// The sequence was cancelled before normal release.
     Cancelled,
 }
 
 /// Source identity retained by the host while a winning transfer drag crosses surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferDragHandoff {
+    /// Device on which the transfer originated.
     pub device: InputDeviceId,
+    /// Pointer identity on `device`.
     pub pointer: PointerId,
+    /// Button that initiated the drag.
     pub button: PointerButton,
+    /// Serial retained until source completion, including across surfaces.
     pub sequence: PhysicalSequenceId,
+    /// Seat that owns the transfer.
     pub seat: SeatId,
+    /// Occupant recorded when the source drag won.
     pub source: OccupantId,
+    /// Payload kind offered to destination targets.
     pub kind: DragKindId,
+    /// Currently requested drop operation, which may change with modifiers.
     pub effect: DragEffect,
 }
 
 impl TransferDragHandoff {
+    /// Reconstructs the physical press credential for this handoff.
     pub const fn key(self) -> PointerSequenceKey {
         PointerSequenceKey {
             device: self.device,
@@ -98,21 +155,29 @@ impl TransferDragHandoff {
 /// Correlates a physical transfer's handoff, drop, and source completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TransferDragIdentity {
+    /// Press credential shared by source and destination.
     pub key: PointerSequenceKey,
+    /// Seat that initiated the transfer.
     pub seat: SeatId,
+    /// Source occupancy at admission time.
     pub source: OccupantId,
 }
 
 /// A press credential supplied by the input adapter. Pointer IDs may repeat across devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PointerSequenceKey {
+    /// Device on which the pointer ID is scoped.
     pub device: InputDeviceId,
+    /// Pointer that made the press.
     pub pointer: PointerId,
+    /// Button that began the sequence.
     pub button: PointerButton,
+    /// Adapter serial distinguishing successive presses on this device.
     pub sequence: PhysicalSequenceId,
 }
 
 impl PointerSequenceKey {
+    /// Projects the credential to the key used for pan and scroll ownership.
     pub fn scroll_source(self) -> super::ScrollSourceId {
         super::ScrollSourceId {
             device: self.device,
@@ -123,22 +188,37 @@ impl PointerSequenceKey {
 }
 
 #[derive(Debug, Clone, Copy)]
+/// Read-only observation of a retained sequence, including terminal state until its slot is reused.
+#[non_exhaustive]
 pub struct PointerSequence {
+    /// Physical identity captured at press time.
     pub key: PointerSequenceKey,
+    /// Seat whose pointer route owns the sequence.
     pub seat: SeatId,
+    /// Presenting root that admitted the press.
     pub surface: NodeId,
+    /// Initial press point in surface-local logical pixels.
     pub down: [f32; 2],
+    /// Most recent point in surface-local logical pixels.
     pub last: [f32; 2],
+    /// Greatest observed distance from the press point, including coalesced samples.
     pub max_excursion: f32,
+    /// Most recent sample's monotonic timestamp in nanoseconds.
     pub time_ns: u64,
+    /// Current or terminal arbitration phase.
     pub phase: SequencePhase,
+    /// Candidate selected to receive gesture delivery, when one claimed the sequence.
     pub winner: Option<ArenaCandidateId>,
+    /// Whether the gesture suppressed the built-in click route.
     pub click_suppressed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
+/// Candidate submitted while a press route is being collected.
 pub struct GestureRegistration {
+    /// Delivery endpoint with live occupancy and controller registration stamps.
     pub owner: OwnerStamp,
+    /// Rule that determines when the candidate is ready to claim.
     pub spec: GestureSpec,
     /// Distance from the surface root. The deepest ready candidate wins a tie.
     pub depth: usize,
@@ -149,28 +229,51 @@ pub struct GestureRegistration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Reason a gesture sequence or candidate could not be admitted.
 pub enum GestureAdmissionError {
+    /// The arena's sequence or per-sequence candidate capacity is exhausted.
     Full,
+    /// An active gesture already uses this physical press credential.
     DuplicateSequence,
+    /// Collection is closed for this gesture.
     Sealed,
+    /// The sequence or registration target is unavailable, or the press point is invalid.
     Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// Notification delivered to a gesture candidate after arbitration or sampling.
 pub enum GestureDelivery {
+    /// The candidate lost ownership or its sequence was cancelled.
     Cancel,
+    /// The built-in click for this press should be suppressed.
     SuppressClick,
-    Begin { delta: [f32; 2] },
-    Update { delta: [f32; 2] },
+    /// Grants ownership and delivers movement accumulated since the press.
+    Begin {
+        /// Cumulative displacement in the recipient's local coordinates.
+        delta: [f32; 2],
+    },
+    /// Delivers movement to the winning candidate.
+    Update {
+        /// Displacement since the previous sample in the recipient's local coordinates.
+        delta: [f32; 2],
+    },
+    /// The winning candidate's physical sequence ended normally.
     End,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// One notification addressed to a specific candidate registration.
 pub struct GestureEvent {
+    /// Arena generation that identifies the gesture.
     pub gesture: GestureId,
+    /// Candidate index scoped to `gesture`.
     pub candidate: ArenaCandidateId,
+    /// Registered endpoint, including occupancy and registration generations.
     pub owner: OwnerStamp,
+    /// Participation rule registered by the recipient.
     pub spec: GestureSpec,
+    /// Notification for this stage of the gesture.
     pub delivery: GestureDelivery,
 }
 
@@ -185,6 +288,7 @@ impl GestureEvent {
     }
 }
 
+/// Buffered deliveries from an arena operation, in notification order.
 pub type GestureEvents = SmallVec<[GestureEvent; CANDIDATE_CAPACITY + 2]>;
 
 #[derive(Debug, Clone, Copy)]
@@ -354,9 +458,10 @@ pub struct GestureArena {
 }
 
 impl GestureArena {
-    pub const MAX_SEQUENCES: usize = SEQUENCE_CAPACITY;
-    pub const MAX_CANDIDATES: usize = CANDIDATE_CAPACITY;
+    pub(super) const MAX_SEQUENCES: usize = SEQUENCE_CAPACITY;
 
+    /// Opens candidate collection at a finite surface-local press point and timestamp.
+    /// Returns an error for a duplicate press credential or when all sequence slots are reserved.
     pub fn begin(
         &mut self,
         key: PointerSequenceKey,
@@ -477,6 +582,7 @@ impl GestureArena {
             .map(|slot| slot.id)
     }
 
+    /// Looks up an active gesture by its full physical press credential.
     pub fn active_id(&self, key: PointerSequenceKey) -> Option<GestureId> {
         self.slots
             .iter()
@@ -484,6 +590,7 @@ impl GestureArena {
             .map(|slot| slot.id)
     }
 
+    /// Borrows the sequence observation while its arena generation is retained.
     pub fn sequence(&self, id: GestureId) -> Option<&PointerSequence> {
         self.slot(id).map(|slot| &slot.sequence)
     }
@@ -535,6 +642,7 @@ impl GestureArena {
         })
     }
 
+    /// Reads a candidate's state while both the gesture and candidate index remain available.
     pub fn candidate_state(
         &self,
         id: GestureId,
@@ -558,6 +666,7 @@ impl GestureArena {
             .filter(|slot| slot.id == id)
     }
 
+    /// Adds a candidate to an open press collection and returns its index in that sequence.
     pub fn register(
         &mut self,
         id: GestureId,
@@ -615,6 +724,7 @@ impl GestureArena {
         Ok((candidate, registration.immediate))
     }
 
+    /// Closes collection and immediately resolves any ready explicit handle.
     pub fn seal(&mut self, id: GestureId) -> GestureEvents {
         let mut events = GestureEvents::new();
         if let Some(slot) = self
@@ -687,6 +797,8 @@ impl GestureArena {
         events
     }
 
+    /// Processes the final position, optionally claims a pending tap, and ends the sequence.
+    /// A tap must have survived excursion checks and click suppression.
     pub fn release(
         &mut self,
         id: GestureId,
@@ -720,6 +832,7 @@ impl GestureArena {
         events
     }
 
+    /// Cancels an active sequence and returns the resulting candidate notifications.
     pub fn cancel(&mut self, id: GestureId) -> GestureEvents {
         let mut events = GestureEvents::new();
         if let Some(slot) = self.slot_mut(id).filter(|slot| slot.active()) {
@@ -1152,7 +1265,7 @@ mod tests {
             begin(&mut arena, third),
         ];
         for id in ids {
-            for index in 0..GestureArena::MAX_CANDIDATES {
+            for index in 0..CANDIDATE_CAPACITY {
                 let mut handle = candidate(GestureSpec::FreeDrag { slop: 100.0 }, index);
                 handle.immediate = true;
                 arena.register(id, handle).unwrap();

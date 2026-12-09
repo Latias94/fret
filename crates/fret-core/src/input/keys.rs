@@ -7,12 +7,22 @@ use super::{KeyStroke, Modifiers, NavDirection, ShortcutStroke};
 use crate::{UiTree, tree::records};
 
 macro_rules! named_keys {
-    ($($key:ident),+ $(,)?) => {
+    ($($(#[$doc:meta])* $key:ident),+ $(,)?) => {
         records! {
             #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
+            /// Logical key as reported by the host after layout and device mapping.
             pub enum KeyCode {
-                Character(SmolStr), Arrow(NavDirection), Function(u8), Dead(Option<char>), Unidentified,
-                $($key,)+
+                /// Text associated with a key in the current keyboard layout.
+                Character(SmolStr),
+                /// Directional arrow key.
+                Arrow(NavDirection),
+                /// Numbered function key, with `1` denoting F1.
+                Function(u8),
+                /// Dead key, with its composing character when the platform exposes one.
+                Dead(Option<char>),
+                /// The adapter has no logical meaning for this key.
+                Unidentified,
+                $($(#[$doc])* $key,)+
             }
         }
 
@@ -34,20 +44,117 @@ macro_rules! named_keys {
 }
 
 named_keys! {
-    Tab, Enter, Escape, Space, Backspace, Delete, Home, End, PageUp, PageDown, ContextMenu,
-    Modifier, CapsLock, NumLock, Insert, PrintScreen,
-    Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9,
-    NumpadAdd, NumpadSubtract, NumpadMultiply, NumpadDivide, NumpadDecimal, NumpadEnter,
-    MediaPlayPause, MediaStop, MediaNext, MediaPrev, VolumeUp, VolumeDown, VolumeMute,
-    GamepadSouth, GamepadEast, GamepadWest, GamepadNorth, GamepadL1, GamepadR1, GamepadL2, GamepadR2,
-    GamepadStart, GamepadSelect, GamepadL3, GamepadR3,
+    /// Tab, commonly used for sequential focus traversal.
+    Tab,
+    /// Return or main keyboard Enter.
+    Enter,
+    /// Escape, commonly used to cancel the active interaction.
+    Escape,
+    /// Space bar.
+    Space,
+    /// Backward deletion key.
+    Backspace,
+    /// Forward deletion key.
+    Delete,
+    /// Navigate to the start of a line or range.
+    Home,
+    /// Navigate to the end of a line or range.
+    End,
+    /// Navigate one page upward.
+    PageUp,
+    /// Navigate one page downward.
+    PageDown,
+    /// Dedicated context menu key.
+    ContextMenu,
+    /// Modifier-only key. Use the accompanying modifier state to distinguish it.
+    Modifier,
+    /// Capitalization lock key.
+    CapsLock,
+    /// Numeric keypad lock key.
+    NumLock,
+    /// Insert key.
+    Insert,
+    /// Print Screen or screenshot key.
+    PrintScreen,
+    /// Zero on the numeric keypad.
+    Numpad0,
+    /// One on the numeric keypad.
+    Numpad1,
+    /// Two on the numeric keypad.
+    Numpad2,
+    /// Three on the numeric keypad.
+    Numpad3,
+    /// Four on the numeric keypad.
+    Numpad4,
+    /// Five on the numeric keypad.
+    Numpad5,
+    /// Six on the numeric keypad.
+    Numpad6,
+    /// Seven on the numeric keypad.
+    Numpad7,
+    /// Eight on the numeric keypad.
+    Numpad8,
+    /// Nine on the numeric keypad.
+    Numpad9,
+    /// Addition key on the numeric keypad.
+    NumpadAdd,
+    /// Subtraction key on the numeric keypad.
+    NumpadSubtract,
+    /// Multiplication key on the numeric keypad.
+    NumpadMultiply,
+    /// Division key on the numeric keypad.
+    NumpadDivide,
+    /// Decimal separator on the numeric keypad.
+    NumpadDecimal,
+    /// Enter on the numeric keypad.
+    NumpadEnter,
+    /// Toggle playback.
+    MediaPlayPause,
+    /// Stop playback.
+    MediaStop,
+    /// Skip to the next item.
+    MediaNext,
+    /// Skip to the previous item.
+    MediaPrev,
+    /// Increase audio volume.
+    VolumeUp,
+    /// Decrease audio volume.
+    VolumeDown,
+    /// Toggle audio mute.
+    VolumeMute,
+    /// Bottom face button, independent of its printed label.
+    GamepadSouth,
+    /// Right face button, independent of its printed label.
+    GamepadEast,
+    /// Left face button, independent of its printed label.
+    GamepadWest,
+    /// Top face button, independent of its printed label.
+    GamepadNorth,
+    /// Left shoulder button.
+    GamepadL1,
+    /// Right shoulder button.
+    GamepadR1,
+    /// Digital press of the left trigger.
+    GamepadL2,
+    /// Digital press of the right trigger.
+    GamepadR2,
+    /// Start or menu button.
+    GamepadStart,
+    /// Select, back, or view button.
+    GamepadSelect,
+    /// Left stick click.
+    GamepadL3,
+    /// Right stick click.
+    GamepadR3,
 }
 
 impl KeyCode {
+    /// Reports whether this key represents a modifier or a lock key.
     pub fn is_modifier(&self) -> bool {
         matches!(self, Self::Modifier | Self::CapsLock | Self::NumLock)
     }
 
+    /// Reports whether this key denotes a mapped gamepad button.
     pub fn is_gamepad(&self) -> bool {
         matches!(
             self,
@@ -70,7 +177,9 @@ impl KeyCode {
 /// The keyboard conventions supplied by the host for this UI tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutPlatform {
+    /// Command is the primary modifier and editing follows macOS conventions.
     MacOs,
+    /// Control is the primary modifier and editing uses PC-style conventions.
     Control,
 }
 
@@ -83,6 +192,7 @@ impl ShortcutPlatform {
         }
     }
 
+    /// Returns the primary modifier with all other modifier and lock bits clear.
     pub const fn primary_modifiers(self) -> Modifiers {
         Modifiers {
             shift: false,
@@ -94,6 +204,7 @@ impl ShortcutPlatform {
         }
     }
 
+    /// Tests for the platform's primary modifier while ignoring Shift and lock state.
     pub fn is_primary(self, modifiers: Modifiers) -> bool {
         Modifiers {
             shift: false,
@@ -125,6 +236,7 @@ impl UiTree {
         }
     }
 
+    /// Returns the host override, falling back to conventions for the build target.
     pub fn shortcut_platform(&self) -> ShortcutPlatform {
         self.input.keyboard_platform.unwrap_or_default()
     }
@@ -136,6 +248,7 @@ impl UiTree {
 pub struct PhysicalKey(pub u16);
 
 impl PhysicalKey {
+    /// Maps a USB HID keypad position to its logical keypad key, when recognized.
     pub fn numpad_key(self) -> Option<KeyCode> {
         use KeyCode::*;
         Some(match self.0 {
@@ -159,6 +272,7 @@ impl PhysicalKey {
         })
     }
 
+    /// Maps supported ASCII keys to their positions on the USB US keyboard layout.
     pub const fn from_ascii(key: u8) -> Option<Self> {
         let usage = match key.to_ascii_lowercase() {
             b'a'..=b'z' => 0x04 + (key.to_ascii_lowercase() - b'a') as u16,
@@ -186,10 +300,12 @@ impl Modifiers {
     /// Primary modifier on the build target. Use `UiTree::shortcut_platform` for a host override.
     pub const PRIMARY: Self = ShortcutPlatform::from_os(std::env::consts::OS).primary_modifiers();
 
+    /// Reports whether Control, Alt, or Meta is held, which can indicate a shortcut.
     pub fn shortcut(self) -> bool {
         self.ctrl || self.alt || self.meta
     }
 
+    /// Clears the lock bits while preserving the held modifiers.
     pub fn without_locks(self) -> Self {
         Self {
             caps_lock: false,
@@ -198,6 +314,7 @@ impl Modifiers {
         }
     }
 
+    /// Tests for the build target's primary modifier, ignoring Shift and lock state.
     pub fn primary(self) -> bool {
         Self {
             shift: false,
@@ -207,6 +324,7 @@ impl Modifiers {
 }
 
 impl KeyStroke {
+    /// Constructs a logical keystroke without hardware position information.
     pub fn logical(key: KeyCode, modifiers: Modifiers) -> Self {
         Self {
             key,
@@ -215,6 +333,7 @@ impl KeyStroke {
         }
     }
 
+    /// Constructs a physical keystroke whose logical key is unidentified.
     pub fn physical(key: PhysicalKey, modifiers: Modifiers) -> Self {
         Self {
             key: KeyCode::Unidentified,

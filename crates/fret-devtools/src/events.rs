@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 use std::{collections::VecDeque, num::NonZeroUsize};
 
 use fret_core::{
@@ -6,31 +8,55 @@ use fret_core::{
 };
 use fret_data::{DataStore, store::StoreId};
 
+/// Payload-free classification of a normalized input event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InputKind {
+    /// Pointer position update.
     PointerMove,
+    /// Pointer press.
     PointerDown,
+    /// Pointer release.
     PointerUp,
+    /// Pointer left the surface.
     PointerLeave,
+    /// Platform canceled the pointer sequence.
     PointerCancel,
+    /// Discrete wheel delta.
     Wheel,
+    /// Trackpad or momentum scroll update.
     TrackpadScroll,
+    /// Pinch magnification.
     Pinch,
+    /// Rotation gesture update.
     Rotate,
+    /// Two taps recognized as one gesture.
     DoubleTap,
+    /// External file drag moved over the surface.
     ExternalFileHover,
+    /// External file drag was dropped on the surface.
     ExternalFileDrop,
+    /// External file drag left the surface.
     ExternalFileLeave,
+    /// Native window focus changed.
     WindowFocus,
+    /// Key press, including repeats.
     KeyDown,
+    /// Key release.
     KeyUp,
+    /// IME composition changed.
     ImePreedit,
+    /// Text was committed.
     TextCommit,
+    /// Directional or sequential navigation request.
     Navigate,
+    /// Analog gamepad axis update.
     GamepadAxis,
+    /// Confirm request from normalized input.
     Confirm,
+    /// Cancel request from normalized input.
     Cancel,
+    /// Input without a dedicated diagnostic classification.
     Other,
 }
 
@@ -64,77 +90,127 @@ impl From<&InputEvent> for InputKind {
     }
 }
 
+/// Redacted classification of a routed UI action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActionKind {
+    /// Application action identified by its registered ID.
     Trigger(ActionId),
+    /// One phase of a typed value edit.
     Edit {
         /// Retained only when the path and its backing source are public.
         path: Option<PathId>,
+        /// Phase of the edit transaction.
         phase: EditPhase,
     },
+    /// Drop routed to a destination.
     DragDrop,
+    /// Source notification that a drag completed.
     DragEnd,
+    /// Source notification that a drag was canceled.
     DragCancel,
+    /// Drop from the platform's file drag path.
     ExternalFileDrop,
+    /// Action without a dedicated diagnostic classification.
     Other,
 }
 
+/// Dispatch stage that selected a target or handled an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteKind {
+    /// Picked by geometric hit testing.
     HitTest,
+    /// Routed to the pointer capture owner.
     PointerCapture,
+    /// Routed to the focused element.
     Focus,
+    /// Pointer hover routing.
     Hover,
+    /// Routed through a retained input layer.
     Layer,
+    /// Routed through the accessibility semantics path.
     Semantic,
+    /// Reported by the embedding host.
     Host,
 }
 
 /// Fixed-size routing metadata supplied by the host at its dispatch or action boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteTrace {
+    /// Surface that dispatched the event.
     pub surface: SurfaceOrigin,
+    /// Selected target if the route has one.
     pub target: Option<NodeId>,
+    /// Seat from which the event originated.
     pub seat: SeatId,
+    /// Dispatch stage that supplied the observation.
     pub kind: RouteKind,
+    /// Whether dispatch consumed the event.
     pub consumed: bool,
 }
 
 /// An event observation contains identities and enum metadata only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EventTrace {
+    /// Result of dispatching a normalized input event.
     Input {
+        /// Input classification without its payload.
         kind: InputKind,
+        /// Node identified by the dispatch response.
         target: Option<NodeId>,
+        /// Originating input seat.
         seat: SeatId,
+        /// Whether the dispatch response consumed the event.
         consumed: bool,
     },
+    /// An observed routing decision.
     Route(RouteTrace),
+    /// A queued action and its redacted dispatch metadata.
     Action {
+        /// Classification of the action.
         kind: ActionKind,
+        /// Originating node when available.
         source: Option<NodeId>,
+        /// Destination node for actions addressed to one.
         destination: Option<NodeId>,
+        /// How the change was initiated, when supplied by the action.
         source_kind: Option<ChangeSource>,
+        /// Originating seat, when supplied by the action.
         seat: Option<SeatId>,
+        /// Transaction identity for application actions and typed edits.
         transaction: Option<TransactionId>,
     },
+    /// A feedback cue emitted by the retained UI.
     Cue {
+        /// Element that emitted the cue.
         source: NodeId,
+        /// Interaction that triggered the cue.
         trigger: CueTrigger,
+        /// Haptic category requested by the cue.
         haptic: HapticKind,
+        /// How the originating change was initiated.
         source_kind: ChangeSource,
+        /// Seat associated with the cue.
         seat: SeatId,
     },
 }
 
+/// Subset of the recording selected for inspection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EventFilter {
+    /// Every retained observation.
     #[default]
     All,
+    /// Normalized input events.
     Input,
+    /// Dispatch routing decisions.
     Routing,
+    /// All queued actions, including edits.
     Action,
+    /// Typed edit actions only.
     Edit,
+    /// Feedback cues.
     Cue,
 }
 
@@ -156,6 +232,7 @@ impl EventFilter {
         }
     }
 
+    /// Name used by the authored event filter control.
     pub fn name(self) -> &'static str {
         match self {
             Self::All => "all",
@@ -181,10 +258,15 @@ impl EventFilter {
     }
 }
 
+/// One observation in the event tap's bounded recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EventRecord {
+    /// Sequence number assigned when the observation entered the recording.
     pub sequence: u64,
+    /// Surface that originated the observation.
     pub surface: SurfaceOrigin,
+    /// Payload-free description of the observed event.
     pub trace: EventTrace,
 }
 
@@ -216,6 +298,7 @@ impl EventTap {
         }
     }
 
+    /// Records input classification and the dispatch response on the observed surface.
     pub fn record_input(
         &mut self,
         surface: SurfaceOrigin,
@@ -230,15 +313,18 @@ impl EventTap {
         });
     }
 
+    /// Records an explicit routing decision on the observed surface.
     pub fn record_route(&mut self, route: RouteTrace) {
         self.record(route.surface, || EventTrace::Route(route));
     }
 
+    /// Records action identities and redacts paths when their source is private or foreign.
     pub fn record_action(&mut self, store: &DataStore, action: &UiAction) {
         let trusted = (store.id() == self.store).then_some(store);
         self.record(action.surface(), || action_trace(trusted, action));
     }
 
+    /// Records the identities and trigger classification of a feedback cue.
     pub fn record_cue(&mut self, surface: SurfaceOrigin, cue: &UiCue) {
         self.record(surface, || EventTrace::Cue {
             source: cue.source,
@@ -249,6 +335,7 @@ impl EventTap {
         });
     }
 
+    /// Suspends recording and releases detailed routing observation when paused.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         if paused {
@@ -256,6 +343,7 @@ impl EventTap {
         }
     }
 
+    /// Whether incoming observations are currently skipped.
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -265,6 +353,7 @@ impl EventTap {
         self.dropped
     }
 
+    /// Iterates retained matching records in chronological order.
     pub fn records(&self, filter: EventFilter) -> impl DoubleEndedIterator<Item = &EventRecord> {
         self.records
             .iter()

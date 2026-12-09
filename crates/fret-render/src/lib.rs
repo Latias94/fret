@@ -3,6 +3,9 @@
 //! `fret-render` carries zero `wgpu`, `winit`, or OS dependencies.
 //! All commands use surface-local logical coordinates (`+x` right, `+y` down).
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 mod batching;
 #[doc(hidden)]
 pub mod capacity;

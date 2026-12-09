@@ -20,6 +20,7 @@ const ASSERTIVE_INTERVAL: Duration = Duration::from_millis(400);
 /// Publication policy for a controller's high-frequency semantic value.
 /// Ordinary changes to the tree keep their discrete publication behavior.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum A11yValueUpdate {
     /// Withhold telemetry value changes until the target receives accessibility focus.
     #[default]

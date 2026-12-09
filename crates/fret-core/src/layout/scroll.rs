@@ -101,6 +101,7 @@ pub struct OverscanPrewarmBudget {
 }
 
 impl OverscanPrewarmBudget {
+    /// Starts with no observations and the host's target duration for a complete frame.
     pub fn new(frame_budget: Duration) -> Self {
         Self {
             frame_budget,
@@ -120,14 +121,17 @@ impl OverscanPrewarmBudget {
         self.frames.record(elapsed);
     }
 
+    /// Returns the rolling 99th percentile of complete frame time.
     pub fn p99_frame_time(&self) -> Duration {
         self.frames.p99
     }
 
+    /// Returns the rolling 99th percentile of the measured cost per prewarm item.
     pub fn p99_work_time(&self) -> Duration {
         self.work.p99
     }
 
+    /// Counts missed presentations in the rolling window, including frames over budget.
     pub fn missed_frames(&self) -> u64 {
         self.missed_frames
     }
@@ -542,6 +546,7 @@ impl UiTree {
         )
     }
 
+    /// Dispatches a precise scroll sample with explicit modifiers and routing options.
     #[must_use]
     pub fn dispatch_scroll_sample_with_options(
         &mut self,
@@ -603,6 +608,8 @@ impl UiTree {
         })
     }
 
+    /// Offers a discrete wheel sample to `handle` before falling back to tree dispatch.
+    /// The sample's device and timestamp apply to either route.
     #[must_use]
     pub fn dispatch_discrete_scroll_with(
         &mut self,
@@ -644,6 +651,7 @@ impl UiTree {
         response
     }
 
+    /// Reports retained precise-scroll participation for a source on this surface.
     pub fn scroll_session_state(
         &self,
         root: NodeId,
@@ -763,6 +771,7 @@ impl UiTree {
         (now_ns.saturating_sub(last_ns) as f64 / 1e9) < f64::from(WHEEL_IDLE_SECONDS)
     }
 
+    /// Returns the live writer lease of an active scroll track on axis `0` (x) or `1` (y).
     pub fn scroll_write_lease(&self, node: NodeId, axis: u8) -> Option<ScrollWriteLease> {
         let motion = self
             .scroll_motion

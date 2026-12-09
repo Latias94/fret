@@ -4,41 +4,56 @@ use std::{collections::HashMap, ops::RangeInclusive};
 
 use super::{CanvasGesture, EditTransaction, SnapshotEdit};
 
+/// A key's identity within one curve, stable when its index changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CurveKeyId(u64);
 
+/// How the two handles at a curve key are derived or edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TangentMode {
+    /// Manual handles share a line through the key and may have different lengths.
     Linked,
+    /// Each manual handle can be edited independently.
     Broken,
+    /// Derive smooth handles from nearby keys and flatten at local extrema.
     Auto,
+    /// Derive each handle from the line to its neighboring key.
     Linear,
 }
 
+/// Which side of a key's time coordinate a handle controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TangentSide {
+    /// The handle pointing toward the preceding key.
     In,
+    /// The handle pointing toward the following key.
     Out,
 }
 
+/// The coordinates and authored tangents of one key.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CurveKey {
+    /// Identity used to address the key across edits.
     pub id: CurveKeyId,
     /// Single-precision coordinates for existing Canvas callers. Adjacent keys can share the
     /// same rounded horizontal coordinate. Use [`Self::position_f64`] for exact positions.
     pub position: [f32; 2],
+    /// Rule used to derive the effective segment handles.
     pub mode: TangentMode,
-    /// Authored offset from the key. Get the effective handles with `segment`.
+    /// Authored offset toward the preceding key. See [`BezierCurve::segment`] for its effective value.
     pub in_tangent: [f64; 2],
+    /// Authored offset toward the following key. See [`BezierCurve::segment`] for its effective value.
     pub out_tangent: [f64; 2],
     precise_x: f64,
 }
 
 impl CurveKey {
+    /// The exact horizontal coordinate, including positions that round to the same `f32`.
     pub fn x(&self) -> f64 {
         self.precise_x
     }
 
+    /// Exact time and the stored value widened to `f64`.
     pub fn position_f64(&self) -> [f64; 2] {
         [self.precise_x, f64::from(self.position[1])]
     }
@@ -52,6 +67,7 @@ impl CurveKey {
     }
 }
 
+/// The curve's ranges and keys captured for undo, replay, or edit validation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CurveSnapshot {
     domain: RangeInclusive<f64>,
@@ -59,8 +75,10 @@ pub struct CurveSnapshot {
     keys: Vec<CurveKey>,
 }
 
+/// A proposed edit to a curve's keys or tangents.
 pub type CurveTransaction = EditTransaction<CurveSnapshot>;
 
+/// A single-valued Bézier curve with strictly increasing time and bounded values.
 #[derive(Debug)]
 pub struct BezierCurve {
     edit: SnapshotEdit<CurveSnapshot>,
@@ -69,6 +87,7 @@ pub struct BezierCurve {
 }
 
 impl BezierCurve {
+    /// Creates an empty curve from finite, nonempty time and value ranges.
     pub fn new(domain: RangeInclusive<f32>, values: RangeInclusive<f32>) -> Option<Self> {
         if domain.is_empty() {
             return None;
@@ -97,14 +116,18 @@ impl BezierCurve {
         })
     }
 
+    /// Keys in ascending time order.
     pub fn keys(&self) -> &[CurveKey] {
         &self.edit.current.keys
     }
 
+    /// Inserts a key from single-precision coordinates using [`Self::add_key_f64`].
     pub fn add_key(&mut self, position: [f32; 2]) -> Option<CurveKeyId> {
         self.add_key_f64(position.map(f64::from))
     }
 
+    /// Inserts an automatic key after clamping the coordinates to the curve's ranges.
+    /// Returns `None` for nonfinite coordinates or an occupied time.
     pub fn add_key_f64(&mut self, [horizontal, value]: [f64; 2]) -> Option<CurveKeyId> {
         if !horizontal.is_finite() || !value.is_finite() {
             return None;
@@ -135,6 +158,7 @@ impl BezierCurve {
         Some(id)
     }
 
+    /// Removes a key by ID, returning `true` if it was present.
     pub fn delete_key(&mut self, id: CurveKeyId) -> bool {
         let Some(index) = self.indices.remove(&id) else {
             return false;
@@ -232,10 +256,13 @@ impl BezierCurve {
         true
     }
 
+    /// Applies a drag using the clamping rules of [`Self::set_key_position`].
     pub fn drag_key(&mut self, id: CurveKeyId, position: [f32; 2]) -> bool {
         self.set_key_position(id, position)
     }
 
+    /// Changes the handle rule. Switching from derived to manual tangents starts from
+    /// the current handles and aligns them when entering linked mode.
     pub fn set_tangent_mode(&mut self, id: CurveKeyId, mode: TangentMode) -> bool {
         let Some(index) = self.key_index(id) else {
             return false;
@@ -317,10 +344,13 @@ impl BezierCurve {
         Some(self.segment_points(left))
     }
 
+    /// Evaluates the curve at a single-precision time.
     pub fn sample(&self, x: f32) -> f32 {
         self.sample_f64(f64::from(x))
     }
 
+    /// Evaluates the curve at an exact time. Outside the key range, uses the nearest endpoint.
+    /// An empty curve returns zero clamped to the allowed values.
     pub fn sample_f64(&self, horizontal: f64) -> f32 {
         let Some(first) = self.keys().first() else {
             return self.clamp_value(0.0);
@@ -347,10 +377,12 @@ impl BezierCurve {
         self.clamp_value(cubic(segment.map(|point| point[1]), parameter))
     }
 
+    /// Copies the current keys and ranges, including any live draft.
     pub fn snapshot(&self) -> CurveSnapshot {
         self.edit.current.clone()
     }
 
+    /// Checks whether the current curve has the same keys and ranges as a captured snapshot.
     pub fn matches_snapshot(&self, snapshot: &CurveSnapshot) -> bool {
         &self.edit.current == snapshot
     }
@@ -366,6 +398,7 @@ impl BezierCurve {
         self.reindex_from(0);
     }
 
+    /// Captures the current curve as the baseline if no gesture is already open.
     pub fn begin_gesture(&mut self) -> bool {
         self.edit.begin()
     }

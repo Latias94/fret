@@ -512,18 +512,25 @@ fn restore_pin_editor(tree: &mut UiTree, editor: PinEditor) {
 /// Identifies one host validation request for a retained field and port binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ValidationKey {
+    /// Field that requested validation.
     pub control: ControlId,
+    /// Binding generation observed when validation began.
     pub binding_generation: u32,
+    /// Request generation that distinguishes later validations on the same binding.
     pub validation_generation: u64,
 }
 
 /// The host validation state of the current field value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum FieldValidationState {
+    /// There is no current host validation result or request.
     #[default]
     Idle,
+    /// The field awaits a result for the given request key.
     Pending(ValidationKey),
+    /// The host accepted the current field value.
     Valid,
+    /// The host rejected the current field value with validation feedback.
     Invalid(WriteRejection),
 }
 

@@ -13,9 +13,13 @@ use crate::{
 /// Authoritative value and the local draft currently shown by a control.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlledValue<V> {
+    /// Latest canonical value accepted from the model.
     pub accepted: V,
+    /// Monotonic model revision associated with the accepted value.
     pub revision: u64,
+    /// Provenance of the accepted value, independent of the draft.
     pub source: ChangeSource,
+    /// Local value shown while editing or awaiting settlement.
     pub draft: Option<V>,
     last_commit: Option<ValueCommit>,
 }
@@ -28,6 +32,7 @@ struct ValueCommit {
 }
 
 impl<V> ControlledValue<V> {
+    /// Initializes an accepted value at revision zero without an active draft.
     pub fn new(accepted: V, source: ChangeSource) -> Self {
         Self {
             accepted,
@@ -50,6 +55,7 @@ impl<V> ControlledValue<V> {
         true
     }
 
+    /// Stages a local draft and makes it independent of any commit already in flight.
     pub fn stage_draft(&mut self, draft: V) {
         self.draft = Some(draft);
         if let Some(commit) = &mut self.last_commit {
@@ -57,6 +63,7 @@ impl<V> ControlledValue<V> {
         }
     }
 
+    /// Borrows the accepted value and draft while preserving their settlement metadata.
     pub fn as_ref(&self) -> ControlledValue<&V> {
         ControlledValue {
             accepted: &self.accepted,
@@ -67,6 +74,7 @@ impl<V> ControlledValue<V> {
         }
     }
 
+    /// Reports whether the matching transaction still has an unconsumed receipt.
     pub fn awaits_receipt(&self, tx: TransactionId) -> bool {
         self.last_commit
             .is_some_and(|commit| commit.pending && commit.tx == tx)
@@ -140,6 +148,7 @@ impl<V> ControlledValue<V> {
         }
     }
 
+    /// Returns the visible draft when present, otherwise the accepted value.
     pub fn displayed(&self) -> &V {
         self.draft.as_ref().unwrap_or(&self.accepted)
     }
@@ -149,15 +158,24 @@ impl<V> ControlledValue<V> {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum EditSession<Baseline, Draft> {
     #[default]
+    /// No gesture has started.
     Idle,
+    /// A transaction is holding its original baseline and current draft.
     Active {
+        /// Serial shared by each phase of the active interaction.
         tx: TransactionId,
+        /// Authoritative value captured when the transaction began.
         baseline: Baseline,
+        /// Most recent local proposal, cumulative for relative editing.
         draft: Draft,
+        /// Most recent active phase, either Begin or Live.
         phase: EditPhase,
     },
     /// Keeps the last retired transaction ID without retaining either value.
-    Finished { tx: TransactionId },
+    Finished {
+        /// Last finalized transaction, used to reject older or duplicate begins.
+        tx: TransactionId,
+    },
 }
 
 impl<Baseline, Draft> EditSession<Baseline, Draft> {
@@ -213,10 +231,12 @@ impl<Baseline, Draft> EditSession<Baseline, Draft> {
         self.commit(tx).map(|(baseline, _)| baseline)
     }
 
+    /// Reports whether a gesture currently owns the draft.
     pub fn is_active(&self) -> bool {
         self.active_tx().is_some()
     }
 
+    /// Returns the active transaction ID, when a gesture is open.
     pub fn active_tx(&self) -> Option<TransactionId> {
         match self {
             Self::Active { tx, .. } => Some(*tx),
@@ -224,6 +244,7 @@ impl<Baseline, Draft> EditSession<Baseline, Draft> {
         }
     }
 
+    /// Returns the live phase of the active gesture.
     pub fn phase(&self) -> Option<EditPhase> {
         match self {
             Self::Active { phase, .. } => Some(*phase),
@@ -231,6 +252,7 @@ impl<Baseline, Draft> EditSession<Baseline, Draft> {
         }
     }
 
+    /// Borrows the immutable value captured at Begin.
     pub fn baseline(&self) -> Option<&Baseline> {
         match self {
             Self::Active { baseline, .. } => Some(baseline),
@@ -238,6 +260,7 @@ impl<Baseline, Draft> EditSession<Baseline, Draft> {
         }
     }
 
+    /// Borrows the current local proposal.
     pub fn draft(&self) -> Option<&Draft> {
         match self {
             Self::Active { draft, .. } => Some(draft),
@@ -249,13 +272,18 @@ impl<Baseline, Draft> EditSession<Baseline, Draft> {
 /// The port or data location addressed by a proposal before host target resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EditAddress {
+    /// A named control port held by a live occupant.
     Port {
+        /// The occupant that owns the control port.
         owner: OccupantId,
+        /// Static port name in the controller's descriptor.
         port: &'static str,
     },
     /// A path in the resolving store, optionally addressing one component of its value.
     Path {
+        /// Resolved path in the owner's data store.
         path: PathId,
+        /// Optional component of a vector-valued path.
         channel: Option<VectorChannel>,
     },
 }
@@ -263,27 +291,43 @@ pub enum EditAddress {
 /// Phase and origin shared by proposals from headless controllers and editors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriterAuthority {
+    /// The controller applies the edit to its own local state.
     LocalSlot,
+    /// The mounted runtime owns the authoritative path.
     MountedLocalPath(PathId),
     /// The projection used by the control and the row source arbitrated by the host.
     ProjectedHostPath {
+        /// Instance-local path driving the controller's projection.
         local: PathId,
+        /// Host-owned path holding the authoritative row value.
         host: PathId,
     },
+    /// The host arbitrates edits to this path directly.
     HostPath(PathId),
+    /// The control sends a request through an authored port and awaits settlement.
     ControlledRequest,
+    /// The edit target has no writable authority.
     ReadOnly,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Proposed change from a headless controller or editor, before host settlement.
 pub struct CoreEditProposal {
+    /// Serial used to correlate all phases and the eventual receipt.
     pub tx: TransactionId,
+    /// Whether the proposal opens, updates, commits, or cancels the transaction.
     pub phase: EditPhase,
+    /// Replacement value or cumulative change from the Begin baseline.
     pub mode: EditMode,
+    /// Interaction cause preserved when delivering the resulting `SetPath`.
     pub reason: ChangeReason,
+    /// Seat that owns the editing interaction.
     pub seat: SeatId,
+    /// Presenting surface from which the proposal originated.
     pub surface: SurfaceOrigin,
+    /// Captured writer occupancy for validating delayed delivery.
     pub occupant: Option<OccupantId>,
+    /// Route selected to arbitrate or apply the proposal.
     pub writer: Option<WriterAuthority>,
     /// Version of the mounted local address captured when the controller began editing.
     pub address_revision: Option<u64>,
@@ -292,6 +336,7 @@ pub struct CoreEditProposal {
 }
 
 impl CoreEditProposal {
+    /// Creates an unstamped proposal with explicit transaction, edit cause, and input origin.
     pub fn new(
         tx: TransactionId,
         phase: EditPhase,
@@ -314,6 +359,7 @@ impl CoreEditProposal {
         }
     }
 
+    /// Proposes replacing the value directly for the supplied phase.
     pub fn absolute(
         tx: TransactionId,
         phase: EditPhase,
@@ -325,6 +371,7 @@ impl CoreEditProposal {
         Self::new(tx, phase, EditMode::Absolute(value), reason, seat, surface)
     }
 
+    /// Proposes a cumulative delta from the value captured at Begin.
     pub fn relative(
         tx: TransactionId,
         phase: EditPhase,
@@ -343,15 +390,18 @@ impl CoreEditProposal {
         )
     }
 
+    /// Attaches a writer credential so queued delivery can validate its occupancy.
     pub fn with_occupant(mut self, occupant: OccupantId) -> Self {
         self.occupant = Some(occupant);
         self
     }
 
+    /// Reports whether this phase commits or cancels the transaction.
     pub fn is_terminal(&self) -> bool {
         matches!(self.phase, EditPhase::Commit | EditPhase::Cancel)
     }
 
+    /// Returns the cumulative numeric delta when the proposal is relative.
     pub fn relative_delta(&self) -> Option<f64> {
         match self.mode {
             EditMode::RelativeDelta(delta) => Some(delta),
@@ -359,6 +409,7 @@ impl CoreEditProposal {
         }
     }
 
+    /// Borrows the replacement value when the proposal is absolute.
     pub fn absolute_value(&self) -> Option<&UiValue> {
         match &self.mode {
             EditMode::Absolute(value) => Some(value),
@@ -371,22 +422,33 @@ impl CoreEditProposal {
 /// as the origin even after any number of Live proposals.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransactionEntry<Addr, Val> {
+    /// Canonical address to resolve within the host transaction.
     pub address: Addr,
+    /// Value expected in the authoritative model before staging this operation.
     pub expected_baseline: Val,
+    /// Replacement value or relative change to resolve against the baseline.
     pub mode: EditMode,
+    /// Lifecycle phase the host should apply to this target.
     pub phase: EditPhase,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Collection of resolved edit targets to prepare and publish atomically.
 pub struct TransactionBatch<Addr, Val> {
+    /// Proposal transaction shared by all target entries.
     pub tx: TransactionId,
+    /// Seat that originated the edit.
     pub seat: SeatId,
+    /// Presenting surface that originated the edit.
     pub surface: SurfaceOrigin,
+    /// Interaction cause carried from the proposal.
     pub reason: ChangeReason,
+    /// Targets in settlement order. Each canonical address may occur once.
     pub entries: SmallVec<[TransactionEntry<Addr, Val>; 2]>,
 }
 
 impl<Addr, Val> TransactionBatch<Addr, Val> {
+    /// Wraps resolved targets with the originating proposal's transaction metadata.
     pub fn new(
         proposal: &CoreEditProposal,
         entries: impl IntoIterator<Item = TransactionEntry<Addr, Val>>,
@@ -456,30 +518,43 @@ impl<Addr: Eq + Hash + Clone, Val: PartialEq> TransactionBatch<Addr, Val> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Per-address outcome reported during atomic settlement.
 pub enum TransactionTargetStatus {
+    /// The target edit was accepted.
     Accepted,
+    /// The target or another member of its atomic batch was rejected.
     Rejected,
+    /// The authoritative value differed from the expected baseline or the target disappeared.
     Conflict,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Outcome and authoritative value associated with one resolved address.
 pub struct TransactionTargetReceipt<Addr, Val> {
+    /// Address this receipt refers to.
     pub address: Addr,
     /// The authoritative value after settlement, if the address is still live.
     pub canonical: Option<Val>,
+    /// Settlement outcome for the target.
     pub status: TransactionTargetStatus,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Canonical receipt for an atomic transaction attempt.
 pub struct TransactionReceipt<Addr, Val> {
+    /// Transaction ID used to match the receipt to the originating proposal.
     pub tx: TransactionId,
+    /// Outcomes in the submitted entry order.
     pub targets: SmallVec<[TransactionTargetReceipt<Addr, Val>; 2]>,
+    /// Whether the host recorded an undo entry for the settled batch.
     pub undo_recorded: bool,
 }
 
 /// Settles a host-owned batch after the runtime releases its publication guard.
 pub trait TransactionSink<Batch> {
+    /// Successful settlement returned by the host.
     type Receipt;
+    /// Failure or conflict returned by the host.
     type Rejection;
 
     /// Applies the batch atomically and returns the host's canonical receipt.

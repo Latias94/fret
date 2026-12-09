@@ -76,14 +76,17 @@ impl SurfaceMapping {
         self
     }
 
+    /// Returns the number of linear attachment units representing SDR white.
     pub fn sdr_white_scale(self) -> f32 {
         self.sdr_white_scale
     }
 
+    /// Returns the display peak as a multiple of SDR white.
     pub fn hdr_headroom(self) -> f32 {
         self.hdr_headroom
     }
 
+    /// Returns the content width and height in logical pixels.
     pub fn logical_size(self) -> [f32; 2] {
         [
             self.content.width / self.scale,
@@ -91,6 +94,7 @@ impl SurfaceMapping {
         ]
     }
 
+    /// Tests whether a logical point is inside the content, with exclusive far edges.
     pub fn contains_logical_point(self, point: [f32; 2]) -> bool {
         self.logical_size()
             .into_iter()
@@ -103,14 +107,17 @@ impl SurfaceMapping {
         self.logical_safe_insets
     }
 
+    /// Returns the content rectangle in physical attachment pixels.
     pub fn physical_content_rect(self) -> Rect {
         self.content
     }
 
+    /// Returns the display DPI scale supplied by the host.
     pub fn dpi(self) -> f32 {
         self.dpi
     }
 
+    /// Returns physical pixels per logical content pixel.
     pub fn scale(self) -> f32 {
         self.scale
     }
@@ -136,6 +143,7 @@ impl SurfaceMapping {
             .then(|| self.logical_point(point))
     }
 
+    /// Maps a logical point to physical attachment coordinates.
     pub fn physical_point(self, [x, y]: [f32; 2]) -> [f32; 2] {
         [
             x * self.scale + self.content.x,
@@ -143,6 +151,7 @@ impl SurfaceMapping {
         ]
     }
 
+    /// Maps logical bounds to fractional physical attachment coordinates.
     pub fn physical_rect(self, rect: Rect) -> Rect {
         let [x, y] = self.physical_point([rect.x, rect.y]);
         Rect::new(x, y, rect.width * self.scale, rect.height * self.scale)
@@ -159,6 +168,7 @@ impl SurfaceMapping {
         }
     }
 
+    /// Reports whether any part of the attachment lies outside the content rectangle.
     pub fn has_letterbox(self) -> bool {
         self.attachment != [self.content.width, self.content.height]
     }
@@ -189,28 +199,39 @@ impl SurfaceMapping {
 pub enum UiSurface {
     /// Standard screen-aligned overlay (`0..width`, `0..height` logical pixels).
     ScreenOverlay {
+        /// Logical width of the overlay.
         width: f32,
+        /// Logical height of the overlay.
         height: f32,
+        /// Physical pixels per logical pixel.
         scale_factor: f32,
     },
     /// Offscreen render target (e.g., diegetic 3D screen texture or cached layer).
     Offscreen {
+        /// Logical width of the offscreen surface.
         width: f32,
+        /// Logical height of the offscreen surface.
         height: f32,
+        /// Target texels per logical pixel.
         scale_factor: f32,
     },
     /// Rendered directly inside a 3D render pass using a column-major 4x4 model matrix.
     WorldSpace3D {
+        /// Logical width of the panel.
         width: f32,
+        /// Logical height of the panel.
         height: f32,
+        /// Logical pixels per unit of the panel's local 3D space.
         pixels_per_unit: f32,
         /// Physical glyph raster pixels per logical pixel. See [`UiSurface::world_raster_scale`].
         raster_scale: f32,
+        /// Column-major transform from panel space to world space.
         model_matrix: [[f32; 4]; 4],
     },
 }
 
 impl UiSurface {
+    /// Returns the logical width and height of this surface.
     #[inline]
     pub fn logical_size(&self) -> (f32, f32) {
         match *self {
@@ -220,6 +241,7 @@ impl UiSurface {
         }
     }
 
+    /// Returns the screen or offscreen pixel scale, or the world-space glyph raster scale.
     #[inline]
     pub fn scale_factor(&self) -> f32 {
         match *self {

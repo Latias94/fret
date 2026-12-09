@@ -52,10 +52,12 @@ impl MountedParts {
         parts
     }
 
+    /// Returns the node originally attached as the custom control root.
     pub fn root(&self) -> NodeId {
         self.root
     }
 
+    /// Returns the generation used to invalidate work after a binding or session reset.
     pub fn binding_generation(&self) -> u32 {
         self.generation
     }
@@ -64,6 +66,7 @@ impl MountedParts {
         self.source
     }
 
+    /// Checks whether the node is the live root or a currently bound part occupant.
     pub fn owns(&self, tree: &UiTree, node: NodeId) -> bool {
         self.projection_occupants(tree, node).is_some()
     }
@@ -93,10 +96,12 @@ impl MountedParts {
             })
     }
 
+    /// Returns the first node bound to a role. Use [`Self::nodes`] for repeating parts.
     pub fn part(&self, part: PartId) -> Option<NodeId> {
         self.nodes(part).next()
     }
 
+    /// Iterates the cached bindings for a role. Call [`Self::sync`] after mount changes.
     pub fn nodes(&self, part: PartId) -> impl Iterator<Item = NodeId> + '_ {
         self.bindings
             .iter()
@@ -218,6 +223,7 @@ impl MountedParts {
         true
     }
 
+    /// Retires this attachment and clears its owned projections in the same tree.
     pub fn clear(&mut self, tree: &mut UiTree, projector: &ControlProjector) {
         if self.tree != tree.id() {
             return;

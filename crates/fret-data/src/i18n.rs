@@ -8,7 +8,9 @@ use crate::value::UiValue;
 /// A message lookup with borrowed metadata and evaluated arguments.
 #[derive(Debug, Clone, Copy)]
 pub struct L10nRequest<'a> {
+    /// Message key passed to the injected catalog.
     pub key: &'a str,
+    /// Optional attribute within the catalog message.
     pub attr: Option<&'a str>,
     /// The optional message catalog name.
     pub domain: Option<&'a str>,
@@ -35,6 +37,7 @@ pub trait Localizer: Send + Sync {
     /// Returns the active BCP 47 language tag.
     fn locale(&self) -> &str;
 
+    /// Returns the current base direction of localized text.
     fn direction(&self) -> Direction;
 
     /// Formats into an empty, reusable buffer. Returns `false` to use the fallback.
@@ -57,15 +60,22 @@ pub trait Localizer: Send + Sync {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// One formatted fragment of a localized rich-text message.
 pub enum LocalizedPart {
+    /// Text fragment to shape in the current run.
     Text(SmolStr),
+    /// Name of an inline placeholder to place in the run.
     Inline(SmolStr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Size and alternate text of an injected input prompt.
 pub struct InputPrompt {
+    /// Logical width reserved for the prompt.
     pub width: f32,
+    /// Logical height reserved for the prompt.
     pub height: f32,
+    /// Accessible text describing the prompt.
     pub alt: SmolStr,
 }
 
@@ -102,6 +112,7 @@ impl std::fmt::Debug for PseudoLocalizer {
 }
 
 impl PseudoLocalizer {
+    /// Wraps a catalog with the host's current base text direction.
     pub fn new(source: impl Localizer + 'static, direction: Direction) -> Self {
         Self {
             source: Box::new(source),

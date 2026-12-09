@@ -250,6 +250,11 @@ jobs:
       - name: Run fret-wgpu GPU pixel tests
         run: cargo test --locked -p fret-wgpu --test pixel_tests
 
+      - name: Run renderer upload, atlas & shader regressions
+        env:
+          FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
+        run: cargo test --locked -p fret-wgpu --test wave5c_upload_scroll --test wave6_plan15a --test wave6_plan15c_wesl
+
       - name: Run registry GPU pixel tests and CPU/GPU parity
         env:
           FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts

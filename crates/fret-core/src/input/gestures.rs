@@ -77,18 +77,23 @@ impl std::fmt::Debug for GestureCollector<'_> {
 }
 
 impl GestureCollector<'_> {
+    /// Borrows the retained tree for candidate admission and geometry queries.
     pub fn tree(&self) -> &UiTree {
         self.tree
     }
 
+    /// Returns the opened arena sequence that receives registrations.
     pub fn gesture(&self) -> GestureId {
         self.gesture
     }
 
+    /// Returns the routed hit target of the initiating press.
     pub fn target(&self) -> NodeId {
         self.target
     }
 
+    /// Registers a candidate while the collection window is open. Returns the admission
+    /// error if the owner is ineligible or the arena cannot admit it.
     pub fn register(
         &mut self,
         candidate: GestureRegistration,
@@ -238,6 +243,7 @@ impl UiTree {
         Ok(sequence.surface)
     }
 
+    /// Closes registration, validates live candidates, and returns any events emitted on seal.
     pub fn seal_pointer_sequence(&mut self, id: GestureId) -> GestureEvents {
         let mut events = self.validate_gesture(id);
         let sealed = self.input.arena.seal(id);
@@ -467,6 +473,7 @@ impl UiTree {
         events
     }
 
+    /// Cancels the live sequence for this physical press and returns the resulting events.
     pub fn cancel_pointer_sequence(&mut self, key: PointerSequenceKey) -> GestureEvents {
         self.input
             .arena
@@ -474,6 +481,8 @@ impl UiTree {
             .map_or_else(GestureEvents::new, |id| self.cancel_gesture(id))
     }
 
+    /// Revokes gestures that belong to this exact occupant and retires its drag and scroll state.
+    /// Returns the number of gesture sequences affected.
     pub fn cancel_gestures_for_occupant(&mut self, occupant: crate::OccupantId) -> usize {
         if occupant.tree != self.id() {
             return 0;
@@ -498,6 +507,8 @@ impl UiTree {
             })
     }
 
+    /// Revokes candidates blocked by current interaction policy, or cancels all sequences
+    /// on an unavailable surface. Returns the number of sequences affected.
     pub fn cancel_blocked_gestures(&mut self, surface: NodeId) -> usize {
         if !self.is_available(surface) {
             return self.cancel_sequences_where(|_, _, sequence| sequence.surface == surface);

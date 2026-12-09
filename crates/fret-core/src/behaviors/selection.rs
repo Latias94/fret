@@ -13,26 +13,35 @@ bitflags! {
     /// Live eligibility shared by pointer, keyboard, range, and accessibility selection.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct ItemEligibility: u8 {
+        /// Key identifies an item in the current collection.
         const EXISTS     = 1 << 0;
+        /// Item participates in the collection's current visible order.
         const VISIBLE    = 1 << 1;
+        /// Item accepts navigation focus when it exists and is visible.
         const FOCUSABLE  = 1 << 2;
+        /// Item accepts selection when it exists and is visible.
         const SELECTABLE = 1 << 3;
     }
 }
 
 impl ItemEligibility {
+    /// Requires an existing, visible key with selection permission.
     pub fn is_selectable(self) -> bool {
         self.contains(Self::EXISTS | Self::VISIBLE | Self::SELECTABLE)
     }
 
+    /// Requires an existing, visible key with navigation focus permission.
     pub fn is_focusable(self) -> bool {
         self.contains(Self::EXISTS | Self::VISIBLE | Self::FOCUSABLE)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Seat-local endpoints for extending selection across a keyed collection.
 pub struct SeatSelectionCursor<K> {
+    /// Starting key retained across successive range operations.
     pub anchor: Option<K>,
+    /// Current end of the most recent range operation.
     pub range_head: Option<K>,
 }
 
@@ -48,7 +57,9 @@ impl<K> Default for SeatSelectionCursor<K> {
 /// Keys whose selection membership changed in one operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionDelta<K> {
+    /// Keys that joined the selection in this update.
     pub added: Vec<K>,
+    /// Keys that left the selection in this update.
     pub removed: Vec<K>,
 }
 
@@ -62,6 +73,7 @@ impl<K> Default for SelectionDelta<K> {
 }
 
 impl<K> SelectionDelta<K> {
+    /// Reports whether selection membership changed.
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty()
     }
@@ -75,6 +87,7 @@ impl<K> SelectionDelta<K> {
 
 /// A borrowed view of the current collection, including keys without realized nodes.
 pub trait CollectionTopology<K> {
+    /// Reports the current presence, exposure, and selection or focus permissions for a key.
     fn eligibility(&self, key: &K) -> ItemEligibility;
 
     /// Yields unique keys in presentation order, including every selectable or focusable key.
@@ -82,6 +95,7 @@ pub trait CollectionTopology<K> {
     where
         K: 'a;
 
+    /// Finds the key's zero-based presentation index, if present.
     fn presentation_index(&self, key: &K) -> Option<usize>
     where
         K: Eq,
@@ -106,8 +120,10 @@ pub trait CollectionTopology<K> {
 
 /// Chooses a key with the statically dispatched navigation policy of a collection.
 pub trait NavDelegate<K> {
+    /// Topology that supplies candidate keys and eligibility for this delegate.
     type Topology: CollectionTopology<K> + ?Sized;
 
+    /// Resolves a directional step from the given key, or enters the collection when absent.
     fn navigate<'a>(
         &self,
         topology: &'a Self::Topology,
@@ -198,6 +214,7 @@ impl<K> Default for SelectionCore<K> {
 }
 
 impl<K> SelectionCore<K> {
+    /// Starts an empty selection with the specified cardinality policy.
     pub fn new(mode: SelectionMode) -> Self {
         Self {
             mode,
@@ -211,22 +228,27 @@ impl<K> SelectionCore<K> {
         }
     }
 
+    /// Returns the configured cardinality policy.
     pub fn mode(&self) -> SelectionMode {
         self.mode
     }
 
+    /// Iterates selected keys in unspecified order.
     pub fn iter(&self) -> impl Iterator<Item = &K> {
         self.selected.iter()
     }
 
+    /// Counts selected keys, including keys without a realized node.
     pub fn len(&self) -> usize {
         self.selected.len()
     }
 
+    /// Reports whether any key is currently selected.
     pub fn is_empty(&self) -> bool {
         self.selected.is_empty()
     }
 
+    /// Borrows the seat's current endpoints, when present.
     pub fn cursor(&self, seat: SeatId) -> Option<&SeatSelectionCursor<K>> {
         self.cursors.get(&seat)
     }
@@ -242,6 +264,7 @@ impl<K> SelectionCore<K> {
 }
 
 impl<K: Eq + Hash + Clone> SelectionCore<K> {
+    /// Tests membership using a borrowed form of the key.
     pub fn contains<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -340,12 +363,14 @@ impl<K: Eq + Hash + Clone> SelectionCore<K> {
         }
     }
 
+    /// Removes a key and appends its membership change to `delta` if selected.
     pub fn remove(&mut self, key: &K, delta: &mut SelectionDelta<K>) {
         delta.clear();
         self.contributions.remove(key);
         delta.removed.extend(self.selected.take(key));
     }
 
+    /// Clears selected keys and appends the removals to `delta`.
     pub fn clear(&mut self, delta: &mut SelectionDelta<K>) {
         delta.clear();
         self.cursors.clear();
@@ -567,6 +592,8 @@ pub struct LinearNavDelegate<T: ?Sized> {
 }
 
 impl<T: ?Sized> LinearNavDelegate<T> {
+    /// Configures the axis, edge wrapping, and page distance in presentation slots.
+    /// Page distance is at least one.
     pub fn new(orientation: Orientation, wrap: bool, page_size: usize) -> Self {
         Self {
             orientation,
@@ -663,11 +690,15 @@ fn linear_step<'a, K: Eq + 'a>(
 /// Zero-based coordinates of an occupied grid slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridCell {
+    /// Zero-based row coordinate.
     pub row: usize,
+    /// Zero-based column coordinate.
     pub column: usize,
 }
 
+/// Adds grid position lookup to the logical collection topology.
 pub trait GridTopology<K>: CollectionTopology<K> {
+    /// Returns the occupied grid slot for a key, when present.
     fn cell(&self, key: &K) -> Option<GridCell>;
 }
 
@@ -685,12 +716,16 @@ impl<T: ?Sized> Default for GridNavDelegate<T> {
 /// A logical grid step distinguishes a true edge from blocked cells in that direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridNavStep<'a, K> {
+    /// An eligible key was found in the requested direction.
     Target(&'a K),
+    /// The grid contains no cell in the requested direction.
     Boundary,
+    /// No eligible destination was found among the available cells.
     Blocked,
 }
 
 impl<T: ?Sized> GridNavDelegate<T> {
+    /// Resolves a grid step to an eligible key and updates the desired column.
     pub fn navigate_with_column<'a, K>(
         &self,
         topology: &'a T,
@@ -707,6 +742,8 @@ impl<T: ?Sized> GridNavDelegate<T> {
         }
     }
 
+    /// Resolves a grid step while preserving the preferred column during vertical navigation.
+    /// Distinguishes an empty direction from one whose cells are all ineligible.
     pub fn step_with_column<'a, K>(
         &self,
         topology: &'a T,

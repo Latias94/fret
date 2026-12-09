@@ -19,15 +19,15 @@ use super::source::{
 use crate::{
     ValueKind,
     action_wire::MAX_WIRE_DEPTH,
-    expr::{EnumCase, ExprType, ExpressionScope, MatchDomain, TypedPattern},
+    expr::{EnumCase, ExprType, MatchDomain, TypedPattern},
     patch::CustomTagSpec,
 };
 #[cfg(feature = "source")]
 use crate::{
     blueprint::parameter_name,
     expr::{
-        CasePayload, CompiledExpr, ExprOptions, LinkContext, PathAccess, PathAccessError,
-        PatternType, index_key_error, parse_body,
+        CasePayload, CompiledExpr, ExprOptions, ExpressionScope, LinkContext, PathAccess,
+        PathAccessError, PatternType, index_key_error, parse_body,
     },
 };
 use fret_core::layout::Length;
@@ -60,34 +60,55 @@ pub(crate) fn context_id(node: &Node) -> Option<ContextId> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Opaque type identifier scoped to one linked type graph.
 pub struct TypeId(usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FactId(usize);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// A linked `.fret` type and its author-facing shape.
 pub enum Type {
+    /// A named scalar with its runtime representation.
     Scalar(SmolStr, ValueKind),
+    /// A generic dynamically represented value.
     Value,
+    /// A stable row identifier.
     RowKey,
+    /// A lexical reference to an authored node handle.
     NodeRef,
+    /// A homogeneous list of values of the identified type.
     List(TypeId),
+    /// A homogeneous map with the identified value type.
     Map(TypeId),
+    /// A structural record of named fields.
     Record(Vec<(SmolStr, TypeId)>),
+    /// Named fields used as a case payload.
     PayloadFields(Vec<(SmolStr, TypeId)>),
+    /// The `auto` layout value.
     Auto,
+    /// An authored layout size.
     Size,
+    /// A grid track size.
     TrackSize,
+    /// A type that also admits null.
     Nullable(TypeId),
+    /// An application action with its optional payload type.
     Action(Option<TypeId>),
+    /// A closed union of string literals.
     Union(Vec<SmolStr>),
+    /// An index into the nominal declaration table of the linked graph.
     Nominal(usize),
+    /// The consensus projection of a reflected channel.
     Consensus(TypeId),
 }
 
 #[derive(Clone, Debug)]
+/// Declared members of a linked nominal type.
 pub enum Members {
+    /// Case names with optional payload types.
     Enum(Vec<(SmolStr, Option<TypeId>)>),
+    /// Tag field and named payload types of a discriminated union.
     Tagged(SmolStr, Vec<(SmolStr, TypeId)>),
     /// Each field carries its name, type and requiredness.
     Struct(Vec<(SmolStr, TypeId, bool)>),
@@ -101,7 +122,9 @@ pub struct TypeGraph {
     nominal_modules: FxHashMap<usize, SmolStr>,
     nominal_qualified: FxHashMap<usize, SmolStr>,
     nominal_arguments: FxHashMap<usize, Vec<TypeId>>,
+    #[cfg(feature = "source")]
     generic_qualifiers: FxHashMap<(u32, SmolStr), (usize, bool)>,
+    #[cfg(feature = "source")]
     generic_origins: FxHashMap<TypeId, usize>,
     declarations: FxHashMap<SourceSpan, TypeId>,
     event_codecs: FxHashMap<SourceSpan, crate::action_wire::WireCodec>,
@@ -117,7 +140,9 @@ pub struct TypeGraph {
     match_columns: FxHashMap<SourceSpan, Vec<Option<TypeId>>>,
     material_layouts: FxHashMap<SmolStr, crate::asset::material::MaterialLayoutDigest>,
     controller_outputs: FxHashMap<(SourceSpan, SmolStr), TypeId>,
+    #[cfg(feature = "source")]
     constants: FxHashMap<(u32, SmolStr), (UiValue, bool)>,
+    #[cfg(feature = "source")]
     functions: FxHashMap<(u32, SmolStr), (Arc<ExpressionScope>, bool)>,
     #[cfg(feature = "source")]
     generic_calls: FxHashMap<(SourceSpan, TextRange), Arc<ExpressionScope>>,
@@ -125,6 +150,7 @@ pub struct TypeGraph {
     generic_defaults: FxHashMap<(SourceSpan, TextRange), Vec<(SmolStr, UiValue)>>,
     authored_spans: BTreeMap<(u32, usize), SourceSpan>,
     context_defaults: Vec<Option<UiValue>>,
+    #[cfg(feature = "source")]
     module_scopes: Arc<[crate::asset::ModuleScope]>,
     #[cfg(feature = "source")]
     expr_types: FxHashMap<(SourceSpan, TextRange), TypeId>,
@@ -572,22 +598,7 @@ impl TypeGraph {
         let base = match &self.types[id_.0] {
             Type::Scalar(name, _) if name.starts_with(TYPE_PARAMETER) => "any",
             Type::Scalar(name, _) if name == "RichText" => "any",
-            Type::Scalar(_, kind) => match kind {
-                ValueKind::Null => "null",
-                ValueKind::Bool => "bool",
-                ValueKind::I64 => "int",
-                ValueKind::U64 => "u64",
-                ValueKind::F64 => "float",
-                ValueKind::Str => "string",
-                ValueKind::Length => "length",
-                ValueKind::Color => "color",
-                ValueKind::Vec2 => "vec2",
-                ValueKind::Vec3 => "vec3",
-                ValueKind::Vec4 => "vec4",
-                ValueKind::Texture => "texture",
-                ValueKind::List => "list",
-                ValueKind::Object => "object",
-            },
+            Type::Scalar(_, kind) => kind.storage_name(),
             Type::Action(_) => "action",
             Type::Union(_) | Type::NodeRef => "string",
             Type::List(_) => "list",
@@ -631,6 +642,7 @@ impl TypeGraph {
         }
     }
 
+    #[cfg(feature = "source")]
     pub(crate) fn has_cases(&self, id: TypeId) -> bool {
         matches!(self.types[self.nonnull(id).0], Type::Consensus(_))
             || matches!(self.types[self.nonnull(id).0], Type::Nominal(index) if matches!(self.nominal[index].1, Members::Enum(_)))
@@ -810,6 +822,7 @@ struct Linker {
     pattern_references: FxHashMap<SourceSpan, Vec<PatternReference>>,
     module_scopes: Arc<[crate::asset::ModuleScope]>,
     module_names: Vec<SmolStr>,
+    #[cfg(feature = "source")]
     module_uris: Vec<SmolStr>,
     #[cfg(feature = "source")]
     generic_symbols: FxHashMap<(u32, SmolStr), (usize, bool)>,
@@ -875,6 +888,7 @@ struct Linker {
     grid_receivers: FxHashSet<usize>,
     #[cfg(feature = "source")]
     event_signatures: FxHashMap<usize, FxHashMap<SmolStr, Option<TypeId>>>,
+    #[cfg(feature = "source")]
     action_aliases: FxHashMap<(u32, SmolStr), SmolStr>,
     action_signatures: FxHashMap<SmolStr, Option<TypeId>>,
     #[cfg(feature = "source")]
@@ -1097,13 +1111,12 @@ impl Linker {
     }
 
     fn scalar_type(&mut self, name: &str) -> Option<TypeId> {
+        let kind = scalar(name)?;
         let name = match name {
-            "UInt" | "U64" => "u64",
-            "Float" | "F64" => "Number",
-            "I64" => "Int",
+            "UInt" | "U64" | "Float" | "F64" | "I64" => crate::schema::author_type_name(kind),
             _ => name,
         };
-        Some(self.intern(Type::Scalar(name.into(), scalar(name)?)))
+        Some(self.intern(Type::Scalar(name.into(), kind)))
     }
 
     fn reserve(&mut self, span: SourceSpan, name: &str, exported: bool) -> Parsed<usize> {
@@ -1169,23 +1182,15 @@ impl Linker {
 
 fn scalar(name: &str) -> Option<ValueKind> {
     Some(match name {
-        "Bool" => ValueKind::Bool,
-        "Int" | "I64" | "Material" => ValueKind::I64,
-        "u64" | "U64" | "UInt" => ValueKind::U64,
-        "Number" | "Angle" | "Duration" | "Float" | "F64" => ValueKind::F64,
-        "String" | "Filter" | "Role" | "PartName" | "RichText" | "Asset" => ValueKind::Str,
-        "Length" => ValueKind::Length,
-        "Color" => ValueKind::Color,
-        "Vec2" => ValueKind::Vec2,
-        "Vec3" => ValueKind::Vec3,
-        "Vec4" => ValueKind::Vec4,
-        "Texture" => ValueKind::Texture,
-        "Null" => ValueKind::Null,
-        "Object" => ValueKind::Object,
-        _ => return None,
+        "I64" | "Material" => ValueKind::I64,
+        "U64" | "UInt" => ValueKind::U64,
+        "Angle" | "Duration" | "Float" | "F64" => ValueKind::F64,
+        "Filter" | "Role" | "PartName" | "RichText" | "Asset" => ValueKind::Str,
+        _ => ValueKind::from_author_type_name(name).filter(|kind| *kind != ValueKind::List)?,
     })
 }
 
+#[cfg(feature = "source")]
 pub(crate) fn is_reserved_type_name(name: &str) -> bool {
     scalar(name).is_some()
         || matches!(

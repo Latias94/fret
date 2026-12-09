@@ -1,14 +1,20 @@
+#![warn(missing_docs)]
+
 use fret_base::BaseRuntime;
 use fret_core::{CursorIcon, NodeId, SurfaceWakeDemand, UiTree, WakeDemand};
 use fret_data::DataStore;
 
 /// A synchronous operation on the window presenting the current input or frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum PlatformEffect {
+    /// Release the current platform pointer capture.
     ReleasePointerCapture,
+    /// Apply the cursor selected by hit testing and input handling.
     SetCursor(CursorIcon),
     /// Window-logical `[x, y, width, height]`.
     SetImeCursorArea([f64; 4]),
+    /// Schedule a presentation on the current surface.
     RequestRedraw,
 }
 
@@ -57,6 +63,7 @@ impl super::HostSessionDriver {
         }
     }
 
+    /// Requests presentation if the wake demand admits a frame at the supplied time.
     pub fn frame_effects(demand: WakeDemand, monotonic_ns: u64) -> PlatformEffects {
         Self::platform_effects(
             None,
@@ -82,6 +89,7 @@ impl super::HostSessionDriver {
         )
     }
 
+    /// Packs a turn's platform operations in the order the shell should apply them.
     pub fn platform_effects(
         cursor: Option<CursorIcon>,
         ime_cursor_area: Option<[f64; 4]>,
@@ -97,6 +105,7 @@ impl super::HostSessionDriver {
     }
 }
 
+/// Whether input processing or pending retained work requires a redraw.
 pub fn redraw_after_input(tree: &UiTree, changed: bool) -> bool {
     changed
         || tree.has_dirty_visuals()

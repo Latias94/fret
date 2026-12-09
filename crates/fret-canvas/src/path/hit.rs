@@ -6,23 +6,35 @@ use super::super::geometry::{
 };
 use super::{Bezier, Curve, FlattenedEdge, Span, VectorPath};
 
+/// Closest point on a tested centerline within the caller's distance threshold.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PathHit {
+    /// Picked point in path coordinates.
     pub point: Point,
+    /// Euclidean distance to the query in the same units as the path.
     pub distance: f32,
     /// Local parameter on the original segment.
     pub t: f32,
+    /// Approximate length from the beginning of the path to the picked point.
     pub arc_length: f64,
+    /// Zero-based subpath containing the point.
     pub subpath_index: usize,
+    /// Zero-based segment within that subpath.
     pub segment_index: usize,
 }
 
+/// Position and frame evaluated at one point on a cubic Bézier curve.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PathSample {
+    /// Point on the curve in path coordinates.
     pub point: Point,
+    /// Unit direction of travel, or zero for a constant curve.
     pub tangent: Point,
+    /// Perpendicular unit direction, or zero for a constant curve.
     pub normal: Point,
+    /// Parameter in the inclusive range from zero to one.
     pub t: f32,
+    /// Approximate length measured from the start of the curve.
     pub arc_length: f64,
 }
 
@@ -93,6 +105,8 @@ pub fn hit_test_cubic(
     nearest.hit
 }
 
+/// Finds the nearest point on a multi-subpath centerline within `max_distance`.
+/// Both the distance threshold and chord tolerance use path coordinates.
 pub fn hit_test_path(
     path: &VectorPath,
     query: Point,

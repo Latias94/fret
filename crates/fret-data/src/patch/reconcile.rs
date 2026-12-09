@@ -273,8 +273,11 @@ pub(super) type ActiveProps = SmallVec<[(SmolStr, UiValue); 2]>;
 /// Controller policy for bindings inside a retained subtree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubtreeBindings {
+    /// Follow the authored presence value when admitting input.
     FollowVisibility,
+    /// Keep input active while the presence presentation changes.
     KeepActive,
+    /// Suspend input independently of the current visual sample.
     Suspend,
 }
 
@@ -875,7 +878,9 @@ impl MountedBlueprint {
     }
 
     accessors! {
+        /// Returns the retained root of this mount.
         pub fn root(&self) -> NodeId = self.root;
+        /// Returns the surface root supplying presentation and input preferences.
         pub fn presenting_surface(&self) -> NodeId = self.surface;
         /// Returns the stateful instance in scope at an authored node, including projected slots.
         pub fn instance(&self, node: NodeId) -> Option<InstanceId> = self.node_instances.get(node).copied();
@@ -897,29 +902,36 @@ impl MountedBlueprint {
             (self.instances.owner(instance)? == template).then_some(())?;
             self.local_path(instance, name)
         };
+        /// Reads local state only for an instance owned by the named template.
         pub fn get_local_for<'a>(&self, store: &'a DataStore, template: &str, instance: InstanceId, name: &str) -> Option<&'a UiValue> = {
             self.ensure_mounted(store).ok()?;
             store.get(self.local_path_for(template, instance, name)?)
         };
+        /// Writes local state only for an instance owned by the named template.
         #[must_use]
         pub fn set_local_for(&self, store: &mut DataStore, template: &str, instance: InstanceId, name: &str, value: UiValue) -> bool =
             self.ensure_mounted(store).is_ok()
                 && self.local_path_for(template, instance, name).is_some_and(|path| store.set(path, value));
+        /// Reads a live instance's local state from the owning store.
         pub fn get_local<'a>(&self, store: &'a DataStore, instance: InstanceId, name: &str) -> Option<&'a UiValue> = {
             self.check_store(store).ok()?;
             store.mount_changes(self.token)?;
             store.get(self.local_path(instance, name)?)
         };
+        /// Writes local state to a live instance in the owning store.
         #[must_use]
         pub fn set_local(&self, store: &mut DataStore, instance: InstanceId, name: &str, value: UiValue) -> bool =
             self.check_store(store).is_ok() && store.mount_changes(self.token).is_some()
                 && self.local_path(instance, name).is_some_and(|path| store.set(path, value));
+        /// Returns the identity of the tree that owns the mount.
         pub fn tree_id(&self) -> TreeId = self.tree;
+        /// Reports whether this mount records controller deltas in the supplied store.
         pub fn tracks_changes(&self, store: &DataStore) -> bool =
             self.store == store.id() && store.mount_changes(self.token).is_some_and(|changes| changes.track_changes);
         /// Enumerates live authored nodes for initial attachment. Animation exits are excluded.
         pub fn live_nodes(&self) -> impl Iterator<Item = NodeId> + '_ =
             self.nodes.keys().filter(|id| !self.exit_paint.contains(id));
+        /// Reports whether the node is owned by the mount and has not entered exit paint.
         pub fn is_live_node(&self, id: NodeId) -> bool =
             self.nodes.contains_key(id) && !self.exit_paint.contains(&id);
         pub(crate) fn surface_token_path(&self, store: &DataStore, name: &str) -> Option<PathId> = {
@@ -934,18 +946,22 @@ impl MountedBlueprint {
             fallback.and_then(|name| scope.find_path(store, &self.namespace, name)).or(primary)
         };
         pub(crate) fn source(&self) -> &Arc<UiBlueprint> = self.program.authored_source.as_ref().unwrap_or(&self.program.source);
+        /// Returns the shared compiled module currently mounted.
         pub fn module(&self) -> &Arc<CompiledModule> = &self.program;
         /// The prefix for this mount's local declarations and design tokens.
         pub fn namespace(&self) -> &MountId = &self.namespace;
         pub(crate) fn sandbox(&self) -> Option<&Sandbox> = self.program.sandbox.as_ref();
+        /// Resolves the authored provenance of a mounted node.
         pub fn source_span(&self, id: NodeId) -> Option<Span> =
             Some(self.program.type_tables.authored_span(self.nodes.get(id)?.span));
+        /// Returns the active decorator attachments resolved by the mount.
         pub fn decorator_attachments(&self) -> &[super::DecoratorAttachment] = &self.decorators;
         /// Provides or clears the host-registered domain hit named by a portal opener.
         pub fn set_portal_domain_hit(&mut self, name: impl Into<SmolStr>, hit: Option<fret_core::behaviors::DomainHit>) -> () = self.portals.set_domain_hit(name.into(), hit);
         /// Whether this node has a lexical subscriber path for the controller output.
         pub fn has_controller_output(&self, id: NodeId, name: &str) -> bool =
             self.controller_output_path(id, name).is_some();
+        /// Returns the authored tag of a mounted node.
         pub fn tag(&self, id: NodeId) -> Option<&str> = Some(self.nodes.get(id)?.tag.as_str());
         /// Resolves the write contract after template arguments and keyed row paths are projected.
         pub fn write_binding(&self, id: NodeId, property: &str) -> Option<fret_core::WriteBinding> = {
@@ -976,9 +992,10 @@ impl MountedBlueprint {
         };
         /// Returns this element's currently authored component part.
         pub fn part(&self, id: NodeId) -> Option<&str> = self.nodes.get(id)?.style.part.as_deref();
-        /// Finds an explicitly declared host slot by ID. Repeated IDs resolve in slot order.
-        pub fn host_slot(&self, id: &str) -> Option<NodeId> = self.nodes.iter().find_map(|(node, mounted)|
-            (mounted.tag == "host_slot" && mounted.identity.key == id).then_some(node));
+        /// Finds a declared host slot by its literal key. Repeated keys resolve in slot order.
+        pub fn host_slot(&self, key: &str) -> Option<NodeId> = self.nodes.iter().find_map(|(node, mounted)|
+            (mounted.tag == "host_slot" && mounted.identity.key == key).then_some(node));
+        /// Reports whether a mounted node admits host-owned children.
         pub fn is_host_container(&self, id: NodeId) -> bool = self.nodes.get(id).is_some_and(|node| node.host_container);
         /// Reports undeclared Rust attachments in node and sibling order on demand.
         pub fn check_ownership(&self, tree: &UiTree) -> impl Iterator<Item = MountOwnership> =
@@ -1243,6 +1260,7 @@ impl MountedBlueprint {
         store.live_mount_input_role_seat(tree, self.token, self.input_seat_role(node)?)
     }
 
+    /// Rebinds a declared input role to a seat for this mounted instance.
     pub fn set_input_role(
         &self,
         tree: &UiTree,
@@ -1279,11 +1297,13 @@ impl MountedBlueprint {
         self.flush(tree, store)
     }
 
+    /// Reads the settled presence value for a node in this mount.
     pub fn presence_value<'a>(&self, store: &'a DataStore, id: NodeId) -> Option<&'a UiValue> {
         let changes = store.mount_changes(self.token)?;
         changes.prop(id, changes.presence_property(id)?)
     }
 
+    /// Settles bindings and structural changes owned by this mount.
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<FlushStats> {
         store.reap_dropped_mounts();
         if self.can_flush_layout_directly(tree, store)
@@ -1479,6 +1499,7 @@ impl MountedBlueprint {
         )
     }
 
+    /// Checks that a virtual writer still belongs to the live projected scope.
     pub fn accepts_virtual_write_scope(
         &self,
         tree: &UiTree,
@@ -1903,6 +1924,7 @@ impl UiBlueprint {
         self.compile(&tags)
     }
 
+    /// Compiles this blueprint against the supplied extension tags.
     pub fn compile(self, custom_tags: &[CustomTagSpec]) -> Result<Arc<CompiledModule>> {
         let source = Arc::new(self);
         CompiledModule::lower(Arc::clone(&source), custom_tags, None, None)
@@ -1950,6 +1972,7 @@ impl CompiledModule {
         Ok(())
     }
 
+    /// Returns host tag contracts linked into this module.
     pub fn custom_tags(&self) -> &[CustomTagSpec] {
         &self.custom_tags
     }
@@ -2146,7 +2169,9 @@ impl CompiledModule {
             }
         }
         Ok(super::MountSchemaAdmission {
+            #[cfg(feature = "source")]
             pins,
+            #[cfg(feature = "source")]
             schema,
             reads,
             warnings,

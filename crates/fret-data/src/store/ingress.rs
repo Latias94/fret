@@ -19,10 +19,12 @@ impl std::fmt::Debug for StoreIngressQueue {
 }
 
 impl StoreIngressQueue {
+    /// Queues an owned value for application when the store drains the ingress queue.
     pub fn submit(&self, path: PathId, value: UiValue) {
         self.pending().insert(path, value);
     }
 
+    /// Reports whether the queue currently has pending writes.
     pub fn is_empty(&self) -> bool {
         self.pending().is_empty()
     }

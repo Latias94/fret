@@ -3,21 +3,29 @@
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 
-/// Linear RGBA color stored in `f32` channels (`0.0..=1.0`).
+/// Linear RGB color with straight alpha.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable, Serialize, Deserialize)]
 pub struct Color {
+    /// Linear red channel.
     pub r: f32,
+    /// Linear green channel.
     pub g: f32,
+    /// Linear blue channel.
     pub b: f32,
+    /// Opacity, from `0.0` to `1.0`.
     pub a: f32,
 }
 
 impl Color {
+    /// Transparent black.
     pub const TRANSPARENT: Self = Self::from_linear(0.0, 0.0, 0.0, 0.0);
+    /// Opaque black.
     pub const BLACK: Self = Self::from_linear(0.0, 0.0, 0.0, 1.0);
+    /// Opaque white at unit intensity.
     pub const WHITE: Self = Self::from_linear(1.0, 1.0, 1.0, 1.0);
 
+    /// Stores the supplied linear RGB and straight alpha channel values.
     #[inline]
     #[must_use]
     pub const fn from_linear(r: f32, g: f32, b: f32, a: f32) -> Self {
@@ -37,6 +45,7 @@ impl Color {
         Self::from_linear(decode(r), decode(g), decode(b), a)
     }
 
+    /// Decodes byte RGB as sRGB and scales alpha from `0..=255` to `0.0..=1.0`.
     #[must_use]
     pub fn from_srgb8(r: u8, g: u8, b: u8, a: u8) -> Self {
         let [r, g, b, a] = [r, g, b, a].map(|value| f32::from(value) / 255.0);
@@ -66,11 +75,13 @@ impl Color {
         Some(Self::from_srgb8(r, g, b, a))
     }
 
+    /// Applies the `opacity` multiplier to the alpha channel only.
     #[must_use]
     pub const fn modulate_alpha(self, opacity: f32) -> Self {
         Self::from_linear(self.r, self.g, self.b, self.a * opacity)
     }
 
+    /// Returns the channels in `[red, green, blue, alpha]` order.
     #[inline]
     #[must_use]
     pub const fn to_array(self) -> [f32; 4] {
@@ -78,17 +89,22 @@ impl Color {
     }
 }
 
-/// Axis-aligned rectangle in surface-local logical pixels.
+/// Axis-aligned rectangle in the caller's coordinate space.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable, Serialize, Deserialize)]
 pub struct Rect {
+    /// Left edge in the current coordinate space.
     pub x: f32,
+    /// Top edge in the current coordinate space.
     pub y: f32,
+    /// Width along the X axis.
     pub width: f32,
+    /// Height along the Y axis.
     pub height: f32,
 }
 
 impl Rect {
+    /// Constructs a rectangle from its top-left corner and size.
     #[inline]
     #[must_use]
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
@@ -146,6 +162,7 @@ impl Rect {
         )
     }
 
+    /// Tests whether the point is inside the rectangle, including each edge.
     #[inline]
     #[must_use]
     pub fn contains(&self, px: f32, py: f32) -> bool {
@@ -173,6 +190,7 @@ impl Rect {
         (width > 0.0 && height > 0.0).then_some(Self::new(x, y, width, height))
     }
 
+    /// Translates the rectangle by the supplied offset.
     #[inline]
     #[must_use]
     pub fn translated(self, [x, y]: [f32; 2]) -> Self {
@@ -197,30 +215,36 @@ impl Rect {
 pub struct Affine2d([[f32; 2]; 3]);
 
 impl Affine2d {
+    /// Identity transform.
     pub const IDENTITY: Self = Self([[1.0, 0.0], [0.0, 1.0], [0.0; 2]]);
 
+    /// Takes the transformed unit X and Y axes followed by the origin's translation.
     #[must_use]
     pub const fn from_cols(x: [f32; 2], y: [f32; 2], translation: [f32; 2]) -> Self {
         Self([x, y, translation])
     }
 
+    /// Returns the two basis columns followed by the translation as six scalars.
     #[must_use]
     pub const fn to_cols_array(self) -> [f32; 6] {
         let [[a, b], [c, d], [e, f]] = self.0;
         [a, b, c, d, e, f]
     }
 
+    /// Creates a translation by `[x, y]` logical units.
     #[must_use]
     pub const fn translation(offset: [f32; 2]) -> Self {
         Self([[1.0, 0.0], [0.0, 1.0], offset])
     }
 
+    /// Maps a point through the affine transform.
     #[must_use]
     pub fn point(self, [x, y]: [f32; 2]) -> [f32; 2] {
         let [[a, b], [c, d], [e, f]] = self.0;
         [a * x + c * y + e, b * x + d * y + f]
     }
 
+    /// Embeds the transform in a column-major 4×4 matrix acting on the XY plane.
     #[must_use]
     pub fn matrix(self) -> [[f32; 4]; 4] {
         let [[a, b], [c, d], [e, f]] = self.0;
@@ -232,6 +256,7 @@ impl Affine2d {
         ]
     }
 
+    /// Composes two transforms by applying `rhs` first, then `self`.
     #[must_use]
     pub fn compose(self, rhs: Self) -> Self {
         let [[a, b], [c, d], _] = self.0;
@@ -240,6 +265,7 @@ impl Affine2d {
         Self([vector(x), vector(y), self.point(t)])
     }
 
+    /// Inverts the transform when the determinant magnitude meets `min_det` and the inverse is finite.
     #[must_use]
     pub fn inverse(self, min_det: f32) -> Option<Self> {
         let [[a, b], [c, d], t] = self.0;
@@ -252,6 +278,7 @@ impl Affine2d {
         let finite = inverse.0.into_iter().flatten().all(f32::is_finite);
         finite.then_some(inverse)
     }
+    /// Returns axis-aligned bounds for the transformed rectangle.
     #[must_use]
     pub fn bounds(self, r: Rect) -> Rect {
         let [[a, b], [c, d], _] = self.0;
@@ -267,13 +294,18 @@ impl Affine2d {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable, Serialize, Deserialize)]
 pub struct Corners {
+    /// Top-left radius in logical pixels.
     pub top_left: f32,
+    /// Top-right radius in logical pixels.
     pub top_right: f32,
+    /// Bottom-right radius in logical pixels.
     pub bottom_right: f32,
+    /// Bottom-left radius in logical pixels.
     pub bottom_left: f32,
 }
 
 impl Corners {
+    /// Uses the same radius at every corner.
     #[inline]
     #[must_use]
     pub const fn all(radius: f32) -> Self {
@@ -292,11 +324,13 @@ impl Corners {
 pub struct BorderWidths(pub [f32; 4]);
 
 impl BorderWidths {
+    /// Uses the same width on all four sides.
     #[must_use]
     pub const fn all(width: f32) -> Self {
         Self([width; 4])
     }
 
+    /// Replaces negative or non-finite widths with zero.
     #[must_use]
     pub fn sanitized(self) -> Self {
         Self(self.0.map(|width| {
@@ -351,9 +385,13 @@ impl TextureFit {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct NineSliceInsets {
+    /// Left inset in source texels.
     pub left: f32,
+    /// Right inset in source texels.
     pub right: f32,
+    /// Top inset in source texels.
     pub top: f32,
+    /// Bottom inset in source texels.
     pub bottom: f32,
     /// Source texels per logical pixel for a 9-slice sprite. Defaults to 1.0.
     #[serde(default = "NineSliceInsets::unit_scale")]
@@ -371,6 +409,7 @@ impl NineSliceInsets {
         1.0
     }
 
+    /// Uses one source texel width on all four sides, with unit inset scale.
     #[inline]
     #[must_use]
     pub const fn all(v: f32) -> Self {
@@ -427,9 +466,13 @@ impl NineSliceInsets {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct UvRect {
+    /// U coordinate at the destination's left edge.
     pub u0: f32,
+    /// V coordinate at the destination's top edge.
     pub v0: f32,
+    /// U coordinate at the destination's right edge.
     pub u1: f32,
+    /// V coordinate at the destination's bottom edge.
     pub v1: f32,
 }
 
@@ -440,6 +483,7 @@ impl Default for UvRect {
 }
 
 impl UvRect {
+    /// The full texture, from `(0, 0)` to `(1, 1)`.
     pub const FULL: Self = Self {
         u0: 0.0,
         v0: 0.0,
@@ -475,8 +519,10 @@ pub enum ColorTransfer {
 /// Whether the sampled RGB is associated with its alpha channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AlphaMode {
+    /// RGB channels are stored independently of alpha.
     #[default]
     Straight,
+    /// RGB channels have already been multiplied by alpha.
     Premultiplied,
 }
 
@@ -488,7 +534,9 @@ pub struct MaterialId(pub u32);
 /// Opaque font/glyph handle emitted inside a glyph run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct GlyphKey {
+    /// Font instance ID within the draw list's font scope.
     pub font_id: u32,
+    /// Glyph index within the font face.
     pub glyph_id: u16,
     /// Physical font size in sixteenths of a pixel, before local transforms.
     pub size_px_q4: u16,
@@ -497,8 +545,11 @@ pub struct GlyphKey {
 /// Positioned glyph instance in logical coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PositionedGlyph {
+    /// The glyph, font instance, and raster size.
     pub key: GlyphKey,
+    /// Horizontal pen position in logical pixels.
     pub x: f32,
+    /// Vertical pen position in logical pixels.
     pub y: f32,
 }
 
@@ -507,14 +558,17 @@ pub struct PositionedGlyph {
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct GlyphModulation {
+    /// Multipliers in `[red, green, blue, alpha]` order.
     pub color_scale: [f32; 4],
 }
 
 impl GlyphModulation {
+    /// Unit multipliers that preserve every channel.
     pub const IDENTITY: Self = Self {
         color_scale: [1.0; 4],
     };
 
+    /// Scales alpha for every pass and RGB for the fill pass.
     pub fn apply(self, color: Color, fill: bool) -> Color {
         let [red, green, blue, alpha] = self.color_scale;
         let color = color.modulate_alpha(alpha);

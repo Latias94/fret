@@ -73,13 +73,18 @@ impl AnchorGeometry {
 /// Resolved CSS boxes in surface coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxModel {
+    /// Outer rectangle including margins.
     pub margin: Rect,
+    /// Rectangle extending to the outside edge of the border.
     pub border: Rect,
+    /// Rectangle inside the border, including padding.
     pub padding: Rect,
+    /// Rectangle available for content inside padding.
     pub content: Rect,
 }
 
 impl BoxModel {
+    /// Returns the boxes from outermost to innermost.
     pub fn rects(self) -> [Rect; 4] {
         [self.margin, self.border, self.padding, self.content]
     }
@@ -101,55 +106,164 @@ use solve::{
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
     /// The retained node's box generation and child layout.
-    pub enum Display { #[default] Flex, Grid, None, Contents }
+    pub enum Display {
+        /// Generates a box and lays out children along a flex axis.
+        #[default]
+        Flex,
+        /// Generates a box and places children on grid tracks.
+        Grid,
+        /// Removes the node and descendants from presentation and layout.
+        None,
+        /// Lets children participate in the ancestor's layout without generating a box.
+        Contents,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
     /// Overflow policy for one axis. `Auto` reserves a gutter only when needed.
-    pub enum Overflow { #[default] Visible, Clip, Hidden, Scroll, Auto }
+    pub enum Overflow {
+        /// Allows paint outside the box on this axis.
+        #[default]
+        Visible,
+        /// Clips overflow without establishing a scroll container on this axis.
+        Clip,
+        /// Clips overflow and allows programmatic scrolling, without user scroll routing.
+        Hidden,
+        /// Clips overflow and admits user scrolling when the content exceeds the viewport.
+        Scroll,
+        /// Admits scrolling and a gutter when content overflows.
+        Auto,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     /// Positions a node relative to its parent or the viewport for a root.
-    pub enum Position { #[default] Relative, Absolute, Sticky, }
+    pub enum Position {
+        /// Participates in parent layout, with optional offsets.
+        #[default]
+        Relative,
+        /// Positions the node by its insets outside normal flow.
+        Absolute,
+        /// Participates in layout and clamps presentation against the scroll viewport.
+        Sticky,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     /// Whether an exhausted scroll view passes motion to outer scroll views.
-    pub enum OverscrollBehavior { #[default] Auto, Contain }
+    pub enum OverscrollBehavior {
+        /// Allows an ancestor to use unconsumed displacement.
+        #[default]
+        Auto,
+        /// Stops chaining at the edge of an axis with a positive scroll range.
+        Contain,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     /// Controls scroll availability and whether the layout reserves scrollbar space.
-    pub enum ScrollMode { #[default] Auto, Always, Never, Reserve }
+    pub enum ScrollMode {
+        /// Lets the per-axis overflow policy determine scrollbar space.
+        #[default]
+        Auto,
+        /// Reserves scrollbar space even before overflow is measured.
+        Always,
+        /// Disables routed scrolling and suppresses the scrollbar gutter.
+        Never,
+        /// Reserves a stable scrollbar gutter for scroll-capable axes.
+        Reserve,
+    }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     /// Controls preservation of the visible content when a scroll view relayouts.
-    pub enum OverflowAnchor { #[default] Auto, None }
+    pub enum OverflowAnchor {
+        /// Preserves the visible anchor across eligible relayouts.
+        #[default]
+        Auto,
+        /// Leaves the scroll offset unadjusted for anchor movement.
+        None,
+    }
     #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
     /// A logical length. `Percent` and viewport-relative units use CSS percentages.
     pub enum Length {
-        #[default] Auto,
-        Px(f32), Percent(f32), Vw(f32), Vh(f32), Vmin(f32), Vmax(f32), Rem(f32), SafeInset(SafeEdge, f32),
-        MinContent, MaxContent, Calc(CalcId),
+        /// Uses the layout algorithm's automatic size or inset.
+        #[default]
+        Auto,
+        /// Absolute length in logical pixels.
+        Px(f32),
+        /// Percentage of the applicable containing size, where `100.0` is the full size.
+        Percent(f32),
+        /// Percentage of the presenting viewport's width.
+        Vw(f32),
+        /// Percentage of the presenting viewport's height.
+        Vh(f32),
+        /// Percentage of the smaller viewport dimension.
+        Vmin(f32),
+        /// Percentage of the larger viewport dimension.
+        Vmax(f32),
+        /// Multiple of the viewport's root font size.
+        Rem(f32),
+        /// Safe-area inset plus an offset in logical pixels.
+        SafeInset(SafeEdge, f32),
+        /// Minimum intrinsic content size.
+        MinContent,
+        /// Maximum intrinsic content size.
+        MaxContent,
+        /// Expression handle local to the [`crate::NodeStyle`] that allocated it.
+        Calc(CalcId),
     }
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    pub enum SafeEdge { Top, Right, Bottom, Left, InlineStart, InlineEnd, }
+    /// Edge selected when resolving a safe-area length.
+    pub enum SafeEdge {
+        /// Physical top edge.
+        Top,
+        /// Physical right edge.
+        Right,
+        /// Physical bottom edge.
+        Bottom,
+        /// Physical left edge.
+        Left,
+        /// Left in left-to-right layout and right in right-to-left layout.
+        InlineStart,
+        /// Right in left-to-right layout and left in right-to-left layout.
+        InlineEnd,
+    }
     #[derive(Clone, Copy, PartialEq)]
+    /// Host-supplied logical viewport data for unit resolution during layout.
     pub struct ViewportMetrics {
-        pub size: [f32; 2], pub safe_area: Edges<f32>, pub root_font_size: f32,
+        /// Width and height of the presenting viewport in logical pixels.
+        pub size: [f32; 2],
+        /// Insets from the four viewport edges in logical pixels.
+        pub safe_area: Edges<f32>,
+        /// Reference font size in logical pixels used to resolve `rem`.
+        pub root_font_size: f32,
     }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub enum LayoutDirection { #[default] Inherit, Ltr, Rtl, }
+    /// Authored direction used to resolve logical horizontal edges.
+    pub enum LayoutDirection {
+        /// Uses the parent's resolved direction or the tree default at the root.
+        #[default]
+        Inherit,
+        /// Places inline start at the left edge.
+        Ltr,
+        /// Places inline start at the right edge.
+        Rtl,
+    }
     #[derive(Clone, Copy, PartialEq, Default)]
     /// Logical horizontal edges with optional physical overrides.
     pub struct EdgeInsets {
-        pub start: Length, pub end: Length, pub top: Length, pub bottom: Length,
-        pub left: Option<Length>, pub right: Option<Length>,
+        /// Leading horizontal inset in the resolved layout direction.
+        pub start: Length,
+        /// Trailing horizontal inset in the resolved layout direction.
+        pub end: Length,
+        /// Inset at the top edge.
+        pub top: Length,
+        /// Inset at the bottom edge.
+        pub bottom: Length,
+        /// Physical left override, subject to authored cascade precedence.
+        pub left: Option<Length>,
+        /// Physical right override, subject to authored cascade precedence.
+        pub right: Option<Length>,
     }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    /// Cascade precedence between physical and logical horizontal insets.
     pub struct InlineEdgePrecedence(u8);
 }
 
 impl Display {
+    /// Default display mode for an authored node.
     pub const DEFAULT: Self = Self::Flex;
-}
-
-impl Overflow {
-    pub fn is_scroll_container(self) -> bool {
-        matches!(self, Self::Hidden | Self::Scroll | Self::Auto)
-    }
 }
 
 pub(crate) const DEFAULT_ROOT_FONT_SIZE: f32 = 16.0;
@@ -157,14 +271,21 @@ pub(crate) const DEFAULT_ROOT_FONT_SIZE: f32 = 16.0;
 /// Constraints for a presented root or a slot within an existing layout.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum RootSizing {
+    /// Uses the full supplied surface extent as the root's definite size.
     #[default]
     Surface,
     /// Resolves authored dimensions against the pane's definite content extent.
     Pane,
     /// Fills the cross axis and measures an auto main axis from content.
-    IntrinsicCrossFill { axis: FlexDirection },
+    IntrinsicCrossFill {
+        /// Main axis along which the root can measure its intrinsic extent.
+        axis: FlexDirection,
+    },
     /// Measures content, with an optional cap in logical pixels. An infinite axis is uncapped.
-    Intrinsic { max: Option<[f32; 2]> },
+    Intrinsic {
+        /// Optional maximum width and height in logical pixels.
+        max: Option<[f32; 2]>,
+    },
 }
 
 impl RootSizing {
@@ -242,6 +363,8 @@ fn horizontal(axis: FlexDirection) -> bool {
 
 impl ViewportMetrics {
     accessors! {
+        /// Creates metrics with no safe-area insets and a 16-pixel root font.
+        /// Negative or non-finite extents are replaced with zero.
         pub fn new(size: [f32; 2]) -> Self = Self { size, safe_area: Edges::default(), root_font_size: DEFAULT_ROOT_FONT_SIZE }.normalized();
     }
 }
@@ -292,8 +415,10 @@ impl LayoutDirection {
 }
 
 impl EdgeInsets {
+    /// Zero logical insets on all sides, with no physical overrides.
     pub const ZERO: Self = Self::all(Length::Px(0.0));
 
+    /// Applies a length to all four edges without adding physical overrides.
     pub const fn all(value: Length) -> Self {
         Self {
             start: value,
@@ -1718,6 +1843,7 @@ impl std::fmt::Debug for LayoutPass<'_> {
 }
 
 impl<'a> LayoutPass<'a> {
+    /// Begins a layout pass using the supplied viewport metrics.
     pub fn new(metrics: ViewportMetrics) -> Self {
         Self {
             metrics,
@@ -1729,6 +1855,7 @@ impl<'a> LayoutPass<'a> {
         }
     }
 
+    /// Uses the caller's text cache and physical pixels per logical pixel for text measurement.
     #[must_use]
     pub fn with_text(mut self, cache: &'a mut TextLayoutCache, scale: f32) -> Self {
         self.text = Some((cache, scale));

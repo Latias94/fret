@@ -1156,6 +1156,10 @@ fn relation_lists_resolve_in_order_and_promote_the_next_live_target() {
                 labelled-by: "#primary #heading #primary"
                 described-by: "#hint #missing #error #hint"
             }
+            text_input &malformed {
+                labelled-by: "#primary #"
+                described-by: "#hint error"
+            }
             text &primary { value: "Name" }
             text &heading { value: "Contact" }
             if (show_hint == true) @key("hint-branch") {
@@ -1167,12 +1171,15 @@ fn relation_lists_resolve_in_order_and_promote_the_next_live_target() {
         &mut tree,
         &mut store,
     );
-    let [entry, primary, heading, hint, error] = children(&tree, mounted.root());
+    let [entry, malformed, primary, heading, hint, error] = children(&tree, mounted.root());
     let semantic = tree.semantic_node(entry).unwrap();
     assert_eq!(semantic.labelled_by, Some(primary));
     assert_eq!(semantic.described_by, Some(hint));
     assert!(semantic.labelled_by_targets().eq([primary, heading]));
     assert!(semantic.described_by_targets().eq([hint, error]));
+    let malformed = tree.semantic_node(malformed).unwrap();
+    assert_eq!(malformed.labelled_by, None);
+    assert_eq!(malformed.described_by, None);
 
     assert!(store.set_typed(show, false));
     mounted.flush(&mut tree, &mut store).unwrap();

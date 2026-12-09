@@ -9,25 +9,32 @@ use crate::{Affine2d, Color, GlyphKey, PositionedGlyph, Rect};
 /// Largest default raster extent, excluding the transparent atlas filter border.
 pub const MAX_MASK_EXTENT: u32 = 1022;
 /// Largest nominal glyph size, in sixteenths of a physical pixel.
-pub const MAX_GLYPH_Q4: u16 = (MAX_MASK_EXTENT as u16 / 2 - 1) * 16;
+const MAX_GLYPH_Q4: u16 = (MAX_MASK_EXTENT as u16 / 2 - 1) * 16;
 const MAX_HINTED_Q4: u16 = 18 * 16;
 
 /// Raster density and pen snapping in the active transform.
 #[derive(Debug, Clone, Copy)]
 pub struct GlyphRaster {
+    /// Base physical pixels per logical pixel before the local transform.
     pub scale: f32,
+    /// Additional raster density multiplier for the transformed glyph run.
     pub zoom: f32,
     /// Physical translation applied when snapping the pen.
     pub offset: [f32; 2],
+    /// Whether to snap the baseline and quantize the horizontal pen position.
     pub snap: bool,
 }
 
 /// Metrics that affect a glyph's raster image within its font scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphVariant {
+    /// Font, glyph, and raster size for this mask.
     pub glyph: GlyphKey,
+    /// Full outline width in sixteenths of a physical pixel. Zero requests a fill.
     pub stroke_q4: u16,
+    /// Horizontal pen offset in quarter-pixel steps.
     pub subpixel_x: u8,
+    /// Whether vertical outline hinting is requested.
     pub hint_mode: bool,
 }
 
@@ -44,6 +51,7 @@ impl GlyphVariant {
 /// Quantized raster metrics and their placement relative to the local pen.
 #[derive(Debug, Clone, Copy)]
 pub struct GlyphPlacement {
+    /// Raster variant to look up or generate for this placement.
     pub variant: GlyphVariant,
     pen: [f32; 2],
     offset: [f32; 2],

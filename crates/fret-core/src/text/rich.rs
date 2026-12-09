@@ -16,10 +16,14 @@ pub struct RichToken {
 }
 
 impl RichToken {
+    /// Unicode object replacement character that occupies the inline box.
     pub const PLACEHOLDER: char = '\u{fffc}';
+    /// Word joiner placed on both sides of the replacement character.
     pub const JOINER: char = '\u{2060}';
     const JOINED_SLOT: &str = "\u{2060}\u{fffc}\u{2060}";
 
+    /// Creates a slot with positive finite dimensions in logical pixels and a nonblank
+    /// accessible label. Labels cannot contain the reserved placeholder or joiner.
     pub fn new(id: u64, size: [f32; 2], alt: SmolStr) -> Option<Self> {
         (size
             .into_iter()
@@ -29,6 +33,7 @@ impl RichToken {
         .then_some(Self { id, size, alt })
     }
 
+    /// Borrows the localized text that represents the token in the semantic string.
     pub fn alt(&self) -> &str {
         &self.alt
     }
@@ -54,54 +59,78 @@ impl RichToken {
     }
 }
 
+/// Controls horizontal mirroring of a prompt sprite in right-to-left paragraphs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MirrorPolicy {
+    /// Uses the atlas region as supplied.
     #[default]
     None,
+    /// Flips the sprite for a right-to-left paragraph.
     Directional,
 }
 
 /// Optional progress sweep over a prompt, sampling a transparent ring from an atlas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoldAction {
+    /// Atlas texture containing the transparent progress ring.
     pub texture: TextureId,
+    /// Normalized subregion for the ring image.
     pub uv: UvRect,
+    /// Color multiplied into the sampled ring.
     pub tint: Color,
+    /// Completed fraction of the sweep, clamped to `0..=1` for paint.
     pub progress: f32,
 }
 
 /// Paint data for a slot, in its existing layout bounds.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RichTokenVisual {
+    /// Paints an atlas sprite inside the measured slot.
     Sprite {
+        /// Texture containing the prompt image.
         texture: TextureId,
+        /// Normalized subregion for the prompt image.
         uv: UvRect,
+        /// Color multiplied into the prompt image.
         tint: Color,
+        /// Whether the image is reflected for right-to-left text.
         mirror: MirrorPolicy,
+        /// Optional progress sweep painted over the sprite.
         hold: Option<HoldAction>,
     },
+    /// Paints a keycap with a text label in the slot.
     Keycap {
+        /// Label shaped within the keycap bounds.
         caption: SmolStr,
+        /// Background fill of the keycap.
         fill: Color,
+        /// Foreground color of the label.
         ink: Color,
     },
 }
 
+/// Paint data associated with a rich-text inline slot by its retained ID.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RichTokenPaint {
+    /// ID matching the inline box in the source layout.
     pub slot: u64,
+    /// Frame paint for the existing slot bounds.
     pub visual: RichTokenVisual,
 }
 
 /// A link projected from a styled text span, resolved to a logical source range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RichSpan {
+    /// Half-open UTF-8 source range of the link.
     pub range: Range<usize>,
+    /// Link identifier from the authored span.
     pub link_id: SmolStr,
 }
 
+/// A hit on a rich-text link with geometry for the shaped fragment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RichSpanHit {
+    /// Logical link identity and source range.
     pub span: RichSpan,
     /// Shaped cluster bounds in node-local logical pixels, suitable as a tooltip anchor.
     pub bounds: Rect,

@@ -21,6 +21,8 @@ pub struct SegmentTree {
 }
 
 impl SegmentTree {
+    /// Builds prefix sums from the supplied band sizes in order.
+    /// Returns `None` for invalid sizes or unrepresentable counts or sums.
     pub fn new(sizes: Vec<f64>) -> Option<Self> {
         if !sizes.iter().copied().all(valid_size) {
             return None;
@@ -35,18 +37,22 @@ impl SegmentTree {
         sums[1].is_finite().then_some(Self { sums, leaves, len })
     }
 
+    /// Returns the number of bands represented by the tree.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Reports whether the tree represents zero bands.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Returns the sum of all band sizes in the caller's units.
     pub fn total(&self) -> f64 {
         self.sums[1]
     }
 
+    /// Returns the size of a zero-based band, or `None` beyond the last band.
     pub fn size(&self, band: usize) -> Option<f64> {
         (band < self.len).then(|| self.sums[self.leaves + band])
     }
@@ -162,29 +168,42 @@ fn valid_size(size: f64) -> bool {
     size.is_finite() && size > 0.0
 }
 
+/// Source of main-axis band sizes in a [`VirtualAxis`].
 #[derive(Debug, Clone)]
 pub enum SizeModel {
+    /// Every band has the same positive, finite size.
     Uniform(f64),
+    /// Each band has an independent size and participates in prefix-sum lookup.
     Variable(SegmentTree),
 }
 
+/// How a revealed band should align within the available viewport.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ScrollAlign {
+    /// Align its leading edge with the viewport start.
     Start,
+    /// Align its center with the viewport center.
     Center,
+    /// Align its trailing edge with the viewport end.
     End,
+    /// Use the smallest scroll change that shows as much of the band as possible.
     #[default]
     Nearest,
 }
 
+/// Which reading position to preserve across geometry changes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ScrollAnchor {
+    /// Preserves the leading band and intra-band offset where possible.
     #[default]
     Start,
     /// Follows the end when the viewport was already at its scroll limit.
     End,
 }
 
+/// Viewport and reading position captured before geometry changes.
+///
+/// Create it with [`VirtualAxis::begin_frame`] and pass it to the splice and planning methods.
 #[derive(Debug)]
 pub struct ScrollFrame {
     original: f64,
@@ -194,24 +213,35 @@ pub struct ScrollFrame {
     follow_end: bool,
 }
 
+/// Item and viewport position of the sticky header selected by a plan.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StickyHeader {
+    /// Zero-based item index of the header.
     pub index: usize,
     /// Offset from the viewport start. The next header can make this negative.
     pub offset: f64,
 }
 
+/// A viewport's realized item window, extra pins, and corrected scroll position.
 #[derive(Debug, PartialEq)]
+#[non_exhaustive]
 pub struct VirtualPlan {
+    /// Half-open range of items whose bands intersect the viewport.
     pub visible: Range<usize>,
+    /// Half-open range including visible items and admitted overscan.
     pub window: Range<usize>,
+    /// Sorted, unique item indices to keep resident outside `window`.
     pub pinned_indices: Vec<usize>,
+    /// Active sticky header, if the viewport intersects its section.
     pub sticky: Option<StickyHeader>,
+    /// Corrected scroll position in content coordinates, clamped to the viewport's scroll limit.
     pub scroll_offset: f64,
+    /// Corrected position minus the offset captured at the start of the frame.
     pub scroll_delta: f64,
 }
 
 impl VirtualPlan {
+    /// Iterates each planned item once, with the contiguous window before extra pins.
     pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.window
             .clone()
@@ -257,13 +287,19 @@ impl VirtualPlan {
 /// The reading position of a logical key before the bands are reordered or replaced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadingAnchor<K> {
+    /// Logical key to find after the model changes.
     pub key: K,
+    /// Original band index, used as a fallback if the key cannot be resolved.
     pub index: usize,
+    /// Main-axis distance from the start of the original band.
     pub within_row_offset: f64,
+    /// Whether end anchoring should follow the new scroll limit.
     pub at_tail: bool,
 }
 
 impl<K> ReadingAnchor<K> {
+    /// Records a logical key and its band at the viewport's current reading position.
+    /// Supply the band index and key corresponding to the original model.
     pub fn capture(
         axis: &VirtualAxis,
         offset: f64,
@@ -312,11 +348,16 @@ pub(crate) enum VirtualFocusOutcome<T> {
     Rejected,
 }
 
+/// Pending focus of a logical item, tied to its seat, live owner, and presentation.
 #[derive(Debug)]
 pub struct VirtualFocusRequest<K> {
+    /// Logical item to reveal and focus, even if it has no resident slot yet.
     pub key: K,
+    /// Surface that received the request.
     pub surface: NodeId,
+    /// Seat whose focus ownership must still match.
     pub seat: SeatId,
+    /// Sequence assigned by [`VirtualFocus`] when the request was admitted.
     pub sequence: u64,
     owner: OccupantId,
     presenting: NodeId,
@@ -331,6 +372,7 @@ impl<K> VirtualFocusRequest<K> {
         self.owner.node
     }
 
+    /// Verifies the owner occupant, seat focus, and surface before using the request.
     pub fn is_current(&self, tree: &UiTree, owner: NodeId) -> bool {
         !self.invalidated
             && self.owner.node == owner
@@ -386,6 +428,7 @@ impl<K> VirtualFocusRequest<K> {
         }
     }
 
+    /// Returns the resident item node if both the request and its captured slot are still live.
     pub fn resolve_slot(
         &self,
         tree: &UiTree,
@@ -421,6 +464,9 @@ impl<K> Default for VirtualFocus<K> {
 }
 
 impl<K> VirtualFocus<K> {
+    /// Moves focus to the live collection owner and records a request for the logical item.
+    ///
+    /// A successfully admitted request replaces the seat's previous request.
     pub fn request(
         &mut self,
         tree: &mut UiTree,
@@ -470,14 +516,17 @@ impl<K> VirtualFocus<K> {
         true
     }
 
+    /// Borrows the pending request for a seat. Validate it before publishing focus.
     pub fn get(&self, seat: SeatId) -> Option<&VirtualFocusRequest<K>> {
         self.pending.iter().find(|request| request.seat == seat)
     }
 
+    /// Borrows the first stored request, when any seat has a pending reveal.
     pub fn first(&self) -> Option<&VirtualFocusRequest<K>> {
         self.pending.first()
     }
 
+    /// Iterates the stored requests across seats, including any awaiting validation.
     pub fn iter(&self) -> impl Iterator<Item = &VirtualFocusRequest<K>> {
         self.pending.iter()
     }
@@ -559,14 +608,17 @@ impl<K> VirtualFocus<K> {
         }
     }
 
+    /// Discards the pending reveal for one seat.
     pub fn cancel(&mut self, seat: SeatId) {
         self.retain(|request| request.seat != seat);
     }
 
+    /// Discards each request for which `keep` returns `false`.
     pub fn retain(&mut self, mut keep: impl FnMut(&VirtualFocusRequest<K>) -> bool) {
         self.pending.retain(|request| keep(request));
     }
 
+    /// Discards all pending reveals without changing the tree's focus.
     pub fn clear(&mut self) {
         self.pending.clear();
     }
@@ -585,6 +637,7 @@ fn presenting_root(tree: &UiTree, mut node: NodeId) -> NodeId {
 }
 
 /// Items fill cross-axis lanes in order. Each band has one main-axis size.
+/// Use the same units for sizes, viewport extents, and offsets, typically logical pixels.
 #[derive(Debug, Clone)]
 pub struct VirtualAxis {
     items: usize,
@@ -592,9 +645,12 @@ pub struct VirtualAxis {
     sizes: SizeModel,
 }
 
+/// Whole bands to insert into an axis using its existing size model.
 #[derive(Debug, Clone, Copy)]
 pub enum BandInsert<'a> {
+    /// Number of bands to add at the axis's uniform size.
     Uniform(usize),
+    /// Sizes of the new bands, in order.
     Variable(&'a [f64]),
 }
 
@@ -607,11 +663,16 @@ impl BandInsert<'_> {
     }
 }
 
+/// Invalid range, size, or count when inserting or replacing virtual bands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtualAxisError {
+    /// Band range was reversed or extended past the end of the axis.
     BandRange,
+    /// The inserted bands use a different size model than the axis.
     SizeModel,
+    /// An inserted band size was non-finite or non-positive.
     InvalidSize,
+    /// The resulting item count, size, or band storage cannot be represented.
     Overflow,
 }
 
@@ -646,18 +707,22 @@ impl VirtualAxis {
         })
     }
 
+    /// Returns the logical item count, including items in a partial final band.
     pub fn item_count(&self) -> usize {
         self.items
     }
 
+    /// Returns the number of bands after packing items into cross-axis lanes.
     pub fn band_count(&self) -> usize {
         self.items.div_ceil(self.lanes)
     }
 
+    /// Returns the full main-axis extent of all bands.
     pub fn total_size(&self) -> f64 {
         self.prefix(self.band_count())
     }
 
+    /// Returns the leading offset of a band, or the total extent past the end.
     pub fn prefix(&self, band: usize) -> f64 {
         match &self.sizes {
             SizeModel::Uniform(size) => band.min(self.band_count()) as f64 * size,
@@ -665,6 +730,7 @@ impl VirtualAxis {
         }
     }
 
+    /// Finds the band containing the content offset, returning `band_count()` at or beyond the end.
     pub fn lookup(&self, offset: f64) -> usize {
         let offset = offset.max(0.0);
         match &self.sizes {
@@ -686,10 +752,13 @@ impl VirtualAxis {
         }
     }
 
+    /// Returns the largest nonnegative scroll offset for the given viewport extent.
     pub fn scroll_limit(&self, viewport: f64) -> f64 {
         (self.total_size() - viewport.max(0.0)).max(0.0)
     }
 
+    /// Returns the clamped offset to reveal an item's band with the requested alignment.
+    /// An item index outside the axis returns `None`.
     pub fn scroll_to_index(
         &self,
         index: usize,
@@ -754,6 +823,7 @@ impl VirtualAxis {
         Some(next.clamp(0.0, limit))
     }
 
+    /// Moves by signed multiples of the viewport extent, clamped to the scroll range.
     pub fn page_offset(&self, offset: f64, viewport: f64, pages: f64) -> f64 {
         let viewport = viewport.max(0.0);
         let limit = self.scroll_limit(viewport);
@@ -785,6 +855,7 @@ impl VirtualAxis {
         }
     }
 
+    /// Resizes a variable band and returns the size change. Invalid requests return `None`.
     pub fn resize(&mut self, band: usize, size: f64) -> Option<f64> {
         match &mut self.sizes {
             SizeModel::Variable(tree) => tree.resize(band, size),
@@ -792,11 +863,13 @@ impl VirtualAxis {
         }
     }
 
+    /// Adds the item capacity of the supplied bands after the existing items.
     pub fn append(&mut self, insert: BandInsert<'_>) -> Result<(), VirtualAxisError> {
         let end = self.band_count();
         self.replace_bands(end..end, insert)
     }
 
+    /// Inserts whole bands at the start and shifts the captured reading position with its content.
     pub fn prepend(
         &mut self,
         insert: BandInsert<'_>,
@@ -974,13 +1047,20 @@ impl VirtualAxis {
 /// subscriptions, and transient state. Selection and other durable state stay keyed externally.
 #[derive(Debug)]
 pub enum PoolChange<'a, K> {
+    /// Populate a slot for a new key or refresh a surviving key's slot.
     Bind {
+        /// Logical key the node will represent.
         key: &'a K,
+        /// Retained node assigned to the item.
         node: NodeId,
+        /// Prior key when reusing the node, or the same key when refreshing it.
         previous: Option<&'a K>,
     },
+    /// Release the previous item's state because its slot is leaving the pool.
     Remove {
+        /// Logical key bound before removal.
         key: &'a K,
+        /// Node that is being discarded or has already retired.
         node: NodeId,
     },
 }
@@ -990,10 +1070,12 @@ pub enum PoolChange<'a, K> {
 pub struct NodeSlotToken(OccupantId);
 
 impl NodeSlotToken {
+    /// Returns the captured occupant generation, which changes when the node is recycled.
     pub fn generation(self) -> u64 {
         self.0.epoch.get()
     }
 
+    /// Returns the captured tree, node, and occupant epoch.
     pub fn occupant(self) -> OccupantId {
         self.0
     }
@@ -1030,18 +1112,22 @@ impl<K> Default for NodePool<K> {
 }
 
 impl<K: Eq + Hash> NodePool<K> {
+    /// Returns the number of currently assigned slots.
     pub fn len(&self) -> usize {
         self.live.len()
     }
 
+    /// Reports whether the pool has any assigned slots.
     pub fn is_empty(&self) -> bool {
         self.live.is_empty()
     }
 
+    /// Looks up a key's current node. Use a slot token to validate deferred work.
     pub fn get(&self, key: &K) -> Option<NodeId> {
         Some(self.live.get(key)?.node)
     }
 
+    /// Iterates the assigned nodes in unspecified order.
     pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.slots().map(|(_, node)| node)
     }
