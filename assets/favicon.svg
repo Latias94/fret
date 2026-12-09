@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <style>
+    path, rect { fill: #2563EB; }
+    @media (prefers-color-scheme: dark) {
+      path, rect { fill: #38BDF8; }
+    }
+  </style>
+  <path d="M27 18H98C102.2 18 104.8 22.6 102.5 26.2L95.2 38C93.8 40.2 91.4 41.5 88.8 41.5H24C21.8 41.5 20 39.7 20 37.5V25C20 21.1 23.1 18 27 18Z" />
+  <rect x="20" y="51" width="24" height="60" rx="5" />
+  <path d="M58 51H84C88.1 51 90.6 55.5 88.4 59L81.8 69.6C80.4 71.8 78 73 75.4 73H58C55.2 73 53 70.8 53 68V56C53 53.2 55.2 51 58 51Z" />
+</svg>

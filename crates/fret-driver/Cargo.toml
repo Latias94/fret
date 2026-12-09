@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Normalized Fret input, frame scheduling, and presentation for caller-owned surfaces."
 exclude = ["/tests/"]
 

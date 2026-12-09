@@ -4,6 +4,8 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/fret-ui/fret"
+homepage = "https://fret-ui.dev"
 description = "Host-owned C ABI for Fret's retained UI and backend-neutral render packets"
 publish = false
 
