@@ -728,9 +728,21 @@ def self_test() -> int:
     if len(hygiene_errors) != 2:
         print(f"base seat hygiene self-test expected 2 findings, got {hygiene_errors}", file=sys.stderr)
         failed = True
+    taffy_errors: list[str] = []
+    check_taffy_encapsulation(
+        {"workspace": {"dependencies": {"taffy": {"version": "0.16", "default-features": True, "features": ["taffy_tree"]}}}},
+        {
+            ROOT / "crates" / "fret-core" / "src" / "layout.rs": "pub use taffy::style::Direction;\n",
+            ROOT / "crates" / "fret-data" / "src" / "bad.rs": "fn f() { let _ = taffy::style::Direction::Ltr; }\n",
+        },
+        taffy_errors,
+    )
+    if len(taffy_errors) != 5:
+        print(f"taffy encapsulation self-test expected 5 findings, got {taffy_errors}", file=sys.stderr)
+        failed = True
     if failed:
         return 1
-    print(f"Hostless runtime source self-test passed ({len(cases) + 3} cases).")
+    print(f"Hostless runtime source self-test passed ({len(cases) + 4} cases).")
     return 0
 
 
@@ -759,6 +771,39 @@ def check_base_seat_hygiene(sources: dict[Path, str], errors: list[str]) -> None
                 errors.append(f"{report_path}:{line}: {message}")
 
 
+def check_taffy_encapsulation(root_manifest: dict, sources: dict[Path, str], errors: list[str]) -> None:
+    """Ratchet: exact taffy pin without unused features, zero external taffy:: leakage, and no Direction re-export."""
+    taffy_dep = root_manifest.get("workspace", {}).get("dependencies", {}).get("taffy")
+    version = taffy_dep if isinstance(taffy_dep, str) else taffy_dep.get("version", "") if isinstance(taffy_dep, dict) else ""
+    if not version.startswith("="):
+        errors.append(
+            f"Cargo.toml: taffy must use an exact version pin (e.g. '=0.16.1'), got {version!r}"
+        )
+    if isinstance(taffy_dep, dict):
+        if taffy_dep.get("default-features", True):
+            errors.append("Cargo.toml: taffy must set default-features = false")
+        forbidden_features = sorted(set(taffy_dep.get("features", [])) & {"taffy_tree", "block_layout"})
+        if forbidden_features:
+            errors.append(f"Cargo.toml: taffy must exclude unused features {forbidden_features}")
+
+    core_src = (ROOT / "crates" / "fret-core" / "src").resolve()
+    direction_reexport = re.compile(r"\bpub\s+use\s+taffy::(?:style::)?Direction\b")
+    for path in sorted(sources):
+        resolved = path.resolve()
+        prod = sources[path].split("#[cfg(test)]", 1)[0]
+        report_path = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else str(path)
+        if resolved.is_relative_to(core_src):
+            for match in direction_reexport.finditer(prod):
+                line = prod.count("\n", 0, match.start()) + 1
+                errors.append(f"{report_path}:{line}: do not re-export taffy::style::Direction; use fret_core::Direction")
+        else:
+            for token, offset in rust_tokens(prod):
+                if token == "taffy":
+                    line = prod.count("\n", 0, offset) + 1
+                    errors.append(f"{report_path}:{line}: taffy must remain encapsulated inside crates/fret-core")
+                    break
+
+
 def main() -> int:
     cargo = CargoQueries()
     errors: list[str] = []
@@ -778,6 +823,14 @@ def main() -> int:
     check_host_sources({path: path.read_text(encoding="utf-8") for path in host.rglob("*.rs")}, errors)
     base = ROOT / "crates" / "fret-base" / "src"
     check_base_seat_hygiene({path: path.read_text(encoding="utf-8") for path in base.rglob("*.rs")}, errors)
+    taffy_sources = {
+        path: path.read_text(encoding="utf-8")
+        for base_dir in (ROOT / "crates", ROOT / "kits")
+        for crate_dir in base_dir.iterdir()
+        if (crate_dir / "src").is_dir()
+        for path in (crate_dir / "src").rglob("*.rs")
+    }
+    check_taffy_encapsulation(read_manifest(ROOT / "Cargo.toml"), taffy_sources, errors)
 
     # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0002 / ADR-0022)
     wgpu_root = ROOT / "crates" / "fret-wgpu"
