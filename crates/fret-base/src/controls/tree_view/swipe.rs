@@ -1,20 +1,16 @@
 use fret_core::{
     PointerId,
-    input::{DragAxis, GestureId, GestureSpec, PointerCapture, PointerLockCursor},
+    input::{DragAxis, GestureSpec},
 };
 
-use crate::runtime::input::pointer_segment_crossing;
+use crate::{controls::pointer_lease::PointerLease, runtime::input::pointer_segment_crossing};
 
 use super::*;
 
 #[derive(Debug)]
 pub(super) struct RowSwipe {
-    contact: PointerContact,
-    surface: NodeId,
-    seat: SeatId,
-    source: OccupantId,
+    lease: PointerLease,
     slot: SlotToken,
-    gesture: GestureId,
     checked: bool,
     last: [f32; 2],
     // Use business keys so a row that comes back into the window stays visited.
@@ -22,19 +18,10 @@ pub(super) struct RowSwipe {
 }
 
 impl RowSwipe {
-    fn has_capture(&self, tree: &UiTree) -> bool {
-        let (device, pointer) = self.contact;
-        tree.pointer_gesture_for_device(self.surface, device, pointer, PointerButton::Primary)
-            == Some(self.gesture)
-            && tree
-                .pointer_capture_for_device(device, pointer)
-                .is_some_and(|capture| capture.target == self.source.node)
-    }
-
     pub(super) fn is_current(&self, tree: &UiTree, pool: &VirtualRowPool<RowKey>) -> bool {
-        self.source.is_live_in(tree)
+        self.lease.is_live(tree)
             && pool.accepts_slot_token_in(tree, self.slot)
-            && self.has_capture(tree)
+            && self.lease.has_capture(tree)
     }
 }
 
@@ -59,9 +46,10 @@ impl TreeView {
     ) -> Option<SmallVec<[(f32, RowKey, NodeId); 4]>> {
         let swipe = self.rows.as_mut()?.swipe.as_mut()?;
         let arena = input.tree.gesture_arena();
-        let point = arena.sequence(swipe.gesture)?.last;
+        let gesture = swipe.lease.gesture?;
+        let point = arena.sequence(gesture)?.last;
         let from = std::mem::replace(&mut swipe.last, point);
-        let [_, vertical] = arena.last_sample(swipe.gesture)?.local_delta()?;
+        let [_, vertical] = arena.last_sample(gesture)?.local_delta()?;
         if !input.physical_pointer || from == point || vertical == 0.0 {
             return None;
         }
@@ -88,7 +76,8 @@ impl TreeView {
                     .tree
                     .hit_test_with(input.surface, sample, input.hit_filter)
                 && within(input.tree, hit, parts.item)
-                && let Some(target) = self.toggle_target(input.tree, input.surface, swipe.seat, key)
+                && let Some(target) =
+                    self.toggle_target(input.tree, input.surface, swipe.lease.seat(), key)
             {
                 crossed.push((entry, key.clone(), target));
             }
@@ -104,11 +93,8 @@ impl TreeView {
 
 impl Rows {
     pub(super) fn retire_swipe(&mut self, tree: &mut UiTree) {
-        if let Some(swipe) = self.swipe.take()
-            && swipe.has_capture(tree)
-        {
-            let (device, pointer) = swipe.contact;
-            let _ = tree.release_pointer_capture_for_device(device, pointer, swipe.source.node);
+        if let Some(swipe) = self.swipe.take() {
+            swipe.lease.release(tree);
         }
     }
 }
@@ -141,14 +127,9 @@ impl BaseRuntime {
         {
             return None;
         }
-        let source = input.tree.occupant_id(node)?;
+        let mut lease = PointerLease::new(input.tree, input.pointer_route(), node)?;
         let slot = rows.pool.slot_token(key)?;
-        let gesture = input.tree.pointer_gesture_for_device(
-            surface,
-            input.pointer_device,
-            pointer,
-            PointerButton::Primary,
-        )?;
+        let gesture = lease.gesture?;
         let last = input.tree.gesture_arena().sequence(gesture)?.last;
         let candidate = self
             .register_control_gesture(
@@ -163,29 +144,16 @@ impl BaseRuntime {
                 true,
             )
             .ok()?;
-        if !input.tree.capture_gesture_edit_pointer(
-            gesture,
-            candidate,
-            PointerCapture {
-                id: pointer,
-                target: node,
-                button: PointerButton::Primary,
-                pointer_lock: false,
-                cancel_on_escape: true,
-            },
-            PointerLockCursor::Visible,
-        ) {
-            input.tree.cancel_gesture_candidate(gesture, candidate);
+        if !lease.claim(input.tree, Some(candidate)) {
+            lease.cancel_candidate(input.tree, candidate);
             return None;
         }
         let checked = !input.tree.pseudo_state(node).contains(PseudoState::CHECKED);
-        self.tree_view_mut(id)?.rows.as_mut()?.swipe = Some(RowSwipe {
-            contact: (input.pointer_device, pointer),
-            surface,
-            seat,
-            source,
+        let rows = self.tree_view_mut(id)?.rows.as_mut()?;
+        rows.retire_swipe(input.tree);
+        rows.swipe = Some(RowSwipe {
+            lease,
             slot,
-            gesture,
             checked,
             last,
             visited: std::iter::once(key.clone()).collect(),
@@ -210,24 +178,23 @@ impl BaseRuntime {
         let pointer = match *input.event {
             InputEvent::PointerMove { id, .. }
             | InputEvent::PointerCancel { id }
+            | InputEvent::PointerLeave { id }
             | InputEvent::PointerUp {
                 id,
                 button: PointerButton::Primary,
                 ..
             } => id,
             InputEvent::WindowFocus(false) => {
-                self.cancel_tree_swipes(input.tree, surface, None);
+                self.cancel_tree_swipes(input);
                 return false;
             }
-            InputEvent::Cancel { .. } => {
-                return self.cancel_tree_swipes(input.tree, surface, Some(input.seat));
-            }
+            InputEvent::Cancel { .. } => return self.cancel_tree_swipes(input),
             InputEvent::KeyDown { ref stroke, .. }
                 if stroke.key == KeyCode::Escape
                     && !stroke.modifiers.shortcut()
                     && !input.composing =>
             {
-                return self.cancel_tree_swipes(input.tree, surface, Some(input.seat));
+                return self.cancel_tree_swipes(input);
             }
             _ => return false,
         };
@@ -248,8 +215,8 @@ impl BaseRuntime {
             return false;
         };
         let Some(swipe) = rows.swipe.as_ref().filter(|swipe| {
-            (swipe.surface, swipe.contact, swipe.source.node)
-                == (surface, (input.pointer_device, pointer), capture.target)
+            swipe.lease.matches_input(input.pointer_route())
+                && swipe.lease.owner.node == capture.target
         }) else {
             return false;
         };
@@ -262,7 +229,7 @@ impl BaseRuntime {
             }
         }
         let checked = swipe.checked;
-        let seat = swipe.seat;
+        let seat = swipe.lease.seat();
         let Some(crossed) = view.visit_swipe_rows(input) else {
             return true;
         };
@@ -283,21 +250,17 @@ impl BaseRuntime {
         true
     }
 
-    fn cancel_tree_swipes(
-        &mut self,
-        tree: &mut UiTree,
-        surface: NodeId,
-        seat: Option<SeatId>,
-    ) -> bool {
+    fn cancel_tree_swipes(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let mut cancelled = false;
         for &id in &self.tree_views {
             if let Behavior::TreeView(view) = &mut self.controls[id].behavior
                 && let Some(rows) = &mut view.rows
-                && rows.swipe.as_ref().is_some_and(|swipe| {
-                    swipe.surface == surface && seat.is_none_or(|owner| owner == swipe.seat)
-                })
+                && rows
+                    .swipe
+                    .as_ref()
+                    .is_some_and(|swipe| swipe.lease.matches_cancel(input.pointer_route()))
             {
-                rows.retire_swipe(tree);
+                rows.retire_swipe(input.tree);
                 cancelled = true;
             }
         }

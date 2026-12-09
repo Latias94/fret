@@ -134,7 +134,7 @@ impl Layers {
         let mut placement = self.placement;
         let cursor = self
             .follow_cursor
-            .then_some(self.hover.follow_point)
+            .then_some(self.hover.follow_point())
             .flatten();
         let target = if self.at_edge() {
             let extent = tree
@@ -329,6 +329,7 @@ impl BaseRuntime {
         let revision = control.revision;
         let key = control.edit_key();
         let issue = control.issue.is_some();
+        let draft_busy = hover::hover_draft_busy(control);
         let bound = matches!(control.port, crate::ValuePort::TwoWay { .. });
         let writable = control.writable();
         let public = !control.value_state.secret;
@@ -337,14 +338,14 @@ impl BaseRuntime {
         };
         let was_presented = layers.opening.is_some();
         let was_requested = layers.requested_open;
+        layers.reconcile_swipe(tree, content);
         if layers.content != content {
             if let Some(previous) = layers.content {
                 tree.unregister_layer(previous);
             }
             layers.content = content;
             layers.opening = None;
-            cancel_swipe(tree, &mut layers.swipe);
-            layers.recovery = None;
+            layers.reset_swipe(tree);
         }
         let Some(content) = content else {
             self.anchored_overlays.remove(&id);
@@ -400,6 +401,9 @@ impl BaseRuntime {
         if !requested {
             layers.retired = false;
             layers.trigger = None;
+            if was_requested || !draft_busy {
+                layers.opening_seat = None;
+            }
             if was_requested && layers.hover_kind() {
                 layers.hover.automatic = false;
                 layers.hover.suppressed = layers.hover.interested();
@@ -454,7 +458,7 @@ impl BaseRuntime {
             .truncation_allows_presentation(tree, trigger)
             .unwrap_or(live);
         if !permitted {
-            layers.hover.dwell = None;
+            layers.hover.clear_dwell();
         }
         if requested
             && !blocked
@@ -489,11 +493,11 @@ impl BaseRuntime {
                 {
                     let _ = tree.close_layer(content);
                 }
-                if present_managed_layer(tree, surface, layer).is_ok() {
+                if present_managed_layer(tree, surface, layer, layers.opening_seat).is_ok() {
                     layers.opening = LayerOpening::current(tree, content);
                     layers.trigger = trigger_identity;
                     if layers.hover_kind() {
-                        layers.hover.dwell = None;
+                        layers.hover.clear_dwell();
                         layers.hover.patient_after = Some(now.saturating_add(PATIENT_CLICK));
                         layers.hover.warm = None;
                     }
@@ -537,7 +541,7 @@ impl BaseRuntime {
                 layers.recovery = None;
             }
         } else {
-            layers.schedule_hover(&mut self.timed, tree, id, root, now);
+            layers.schedule_hover(&mut self.timed, tree, id, root, now, draft_busy);
         }
         if layers.modal() && presented && !live {
             self.validate_pending_layer_closes(tree, surface);
@@ -630,7 +634,7 @@ impl BaseRuntime {
         for sibling in tips {
             let control = &mut self.controls[sibling];
             if let Behavior::Layers(layers) = &mut control.behavior {
-                layers.hover.dwell = None;
+                layers.hover.clear_dwell();
                 layers.hover.suppressed = true;
                 if !matches!(control.port, crate::ValuePort::TwoWay { .. }) {
                     control.value_state.accepted = UiValue::Bool(false);

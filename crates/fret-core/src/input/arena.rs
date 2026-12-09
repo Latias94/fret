@@ -6,7 +6,7 @@ use super::{
     DragEffect, DragKindId, InputDeviceId, PenSample, PhysicalSequenceId, PointerButton, PointerId,
     drag::ActiveTransfer,
 };
-use crate::{NodeId, OccupantEpoch, OccupantId, SeatId};
+use crate::{NodeId, OccupantEpoch, OccupantId, SeatId, spatial::TransformSpace};
 
 const SEQUENCE_CAPACITY: usize = 16;
 const CANDIDATE_CAPACITY: usize = 16;
@@ -39,6 +39,19 @@ pub enum DragAxis {
     Vertical,
     /// Match motion in any direction.
     Both,
+}
+
+/// Direction and settlement limits for a single-axis controller drag.
+#[derive(Debug, Clone, Copy)]
+pub struct AxisDragOptions {
+    /// Allow travel in the negative direction along the drag's local axis.
+    pub negative: bool,
+    /// Allow travel in the positive direction along the drag's local axis.
+    pub positive: bool,
+    /// Let the release sample claim an otherwise unresolved press.
+    pub claim_on_release: bool,
+    /// Remain eligible for a handoff when a descendant pan wins and reaches its edge.
+    pub scroll_handoff: bool,
 }
 
 /// Participation rules for one gesture candidate. Slop is in surface-local logical pixels.
@@ -298,6 +311,31 @@ struct Candidate {
     hold_slop: Option<f32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AxisDragPolicy {
+    candidate: usize,
+    axis: DragAxis,
+    options: AxisDragOptions,
+    release_space: Option<TransformSpace>,
+}
+
+impl AxisDragPolicy {
+    fn allows(self, [x, y]: [f32; 2]) -> bool {
+        let step = match self.axis {
+            DragAxis::Horizontal => x,
+            DragAxis::Vertical => y,
+            DragAxis::Both => return false,
+        };
+        step < 0.0 && self.options.negative || step > 0.0 && self.options.positive
+    }
+
+    fn can_follow_pan(self, spec: GestureSpec) -> bool {
+        self.options.scroll_handoff
+            && matches!(spec, GestureSpec::ScrollPan { horizontal, vertical }
+                if self.axis == DragAxis::Horizontal && horizontal || self.axis == DragAxis::Vertical && vertical)
+    }
+}
+
 impl Candidate {
     fn event(self, gesture: GestureId, index: usize, delivery: GestureDelivery) -> GestureEvent {
         GestureEvent {
@@ -320,6 +358,7 @@ struct SequenceSlot {
     sampled: bool,
     last_sample: Option<GestureEvent>,
     candidates: SmallVec<[Candidate; CANDIDATE_CAPACITY]>,
+    axis_drags: SmallVec<[AxisDragPolicy; 2]>,
     transfer: Option<ActiveTransfer>,
 }
 
@@ -391,9 +430,14 @@ impl SequenceSlot {
     }
 
     fn claim(&mut self, index: usize, delta: [f32; 2], events: &mut GestureEvents) {
-        let suppress = self.candidates[index].registration.spec != GestureSpec::Tap;
+        let winner = self.candidates[index].registration;
+        let suppress = winner.spec != GestureSpec::Tap;
         for loser in 0..self.candidates.len() {
-            if loser != index {
+            let awaits_edge = self.candidates[loser].registration.depth < winner.depth
+                && self
+                    .axis_drag_policy(loser)
+                    .is_some_and(|policy| policy.can_follow_pan(winner.spec));
+            if loser != index && !awaits_edge {
                 self.reject(loser, events, suppress);
             }
         }
@@ -430,7 +474,7 @@ impl SequenceSlot {
 
     fn choose(
         &self,
-        mut ready: impl FnMut(GestureRegistration) -> Option<[f32; 2]>,
+        mut ready: impl FnMut(usize, GestureRegistration) -> Option<[f32; 2]>,
     ) -> Option<(usize, [f32; 2])> {
         self.candidates
             .iter()
@@ -440,11 +484,35 @@ impl SequenceSlot {
                 Some((
                     index,
                     candidate.registration.depth,
-                    ready(candidate.registration)?,
+                    ready(index, candidate.registration)?,
                 ))
             })
             .max_by_key(|&(index, depth, _)| (depth, std::cmp::Reverse(index)))
             .map(|(index, _, delta)| (index, delta))
+    }
+
+    fn axis_drag_policy(&self, index: usize) -> Option<AxisDragPolicy> {
+        self.axis_drags
+            .iter()
+            .copied()
+            .find(|policy| policy.candidate == index)
+    }
+
+    fn has_two_axis_scroll_chain(&self) -> bool {
+        let (horizontal, vertical) = self
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.state == CandidateState::Pending)
+            .fold((false, false), |(x, y), candidate| {
+                match candidate.registration.spec {
+                    GestureSpec::ScrollPan {
+                        horizontal,
+                        vertical,
+                    } => (x || horizontal, y || vertical),
+                    _ => (x, y),
+                }
+            });
+        horizontal && vertical
     }
 }
 
@@ -510,6 +578,7 @@ impl GestureArena {
             sampled: false,
             last_sample: None,
             candidates: SmallVec::new(),
+            axis_drags: SmallVec::new(),
             transfer: None,
         };
         if index == self.slots.len() {
@@ -690,6 +759,65 @@ impl GestureArena {
         }
     }
 
+    pub(super) fn configure_axis_drag(
+        &mut self,
+        id: GestureId,
+        candidate: ArenaCandidateId,
+        options: AxisDragOptions,
+        space: TransformSpace,
+    ) -> bool {
+        let index = candidate.0 as usize;
+        let Some(slot) = self.slot_mut(id).filter(|slot| !slot.sampled) else {
+            return false;
+        };
+        let Some(candidate) = slot.candidates.get(index) else {
+            return false;
+        };
+        let GestureSpec::AxisDrag { axis, .. } = candidate.registration.spec else {
+            return false;
+        };
+        if candidate.state != CandidateState::Pending
+            || axis == DragAxis::Both
+            || slot.axis_drag_policy(index).is_some()
+        {
+            return false;
+        }
+        slot.axis_drags.push(AxisDragPolicy {
+            candidate: index,
+            axis,
+            options,
+            release_space: options.claim_on_release.then_some(space),
+        });
+        true
+    }
+
+    pub(super) fn handoff_scroll_pan(
+        &mut self,
+        id: GestureId,
+        candidate: ArenaCandidateId,
+        delta: [f32; 2],
+        distance: f32,
+    ) -> GestureEvents {
+        let mut events = GestureEvents::new();
+        let index = candidate.0 as usize;
+        if let Some(slot) = self.slot_mut(id)
+            && slot.sequence.phase == SequencePhase::Won
+            && let Some(policy) = slot.axis_drag_policy(index)
+            && slot.sequence.winner.is_some_and(|winner| {
+                policy.can_follow_pan(slot.candidates[winner.0 as usize].registration.spec)
+            })
+            && slot.candidates.get(index).is_some_and(|candidate| {
+                let spec = candidate.registration.spec;
+                candidate.state == CandidateState::Pending
+                    && policy.allows(delta)
+                    && gesture_ready(spec, delta, distance, slot.tap_slop, 0)
+            })
+        {
+            slot.claim(index, delta, &mut events);
+        }
+        events
+    }
+
     pub(super) fn register_control(
         &mut self,
         id: GestureId,
@@ -732,7 +860,7 @@ impl GestureArena {
             .filter(|slot| slot.sequence.phase == SequencePhase::Collecting)
         {
             slot.sequence.phase = SequencePhase::Pending;
-            if let Some((index, delta)) = slot.choose(|candidate| {
+            if let Some((index, delta)) = slot.choose(|_, candidate| {
                 (candidate.immediate && candidate.spec != GestureSpec::Tap).then_some([0.0; 2])
             }) {
                 slot.claim(index, delta, &mut events);
@@ -782,13 +910,34 @@ impl GestureArena {
             let elapsed = sequence.time_ns.saturating_sub(slot.down_time_ns);
             let [dx, dy] = difference(sequence.down, sequence.last);
             let distance = dx.hypot(dy);
-            let ready = slot.choose(|candidate| {
+            let ready = slot.choose(|index, candidate| {
                 let delta =
                     project(candidate.owner, sequence.down, sequence.last).or_else(|| {
                         matches!(candidate.spec, GestureSpec::Hold { .. }).then_some([0.0; 2])
                     })?;
-                gesture_ready(candidate.spec, delta, distance, slot.tap_slop, elapsed)
-                    .then_some(delta)
+                (gesture_ready(candidate.spec, delta, distance, slot.tap_slop, elapsed)
+                    && slot
+                        .axis_drag_policy(index)
+                        .is_none_or(|policy| policy.allows(delta)))
+                .then_some(delta)
+            });
+            // A scroll chain can expose both axes through separate viewports.
+            // Resolve a balanced diagonal at its deepest pan when no directional
+            // candidate is ready, so each axis still reaches its own receiver.
+            let ready = ready.or_else(|| {
+                if distance <= slot.tap_slop
+                    || !distance.is_finite()
+                    || !slot.has_two_axis_scroll_chain()
+                {
+                    return None;
+                }
+                slot.choose(|_, candidate| {
+                    if !matches!(candidate.spec, GestureSpec::ScrollPan { .. }) {
+                        return None;
+                    }
+                    let [x, y] = project(candidate.owner, sequence.down, sequence.last)?;
+                    (x.is_finite() && x != 0.0 && x.abs() == y.abs()).then_some([x, y])
+                })
             });
             if let Some((index, delta)) = ready {
                 slot.claim(index, delta, &mut events);
@@ -813,15 +962,38 @@ impl GestureArena {
         slot.observe(point, time_ns);
         slot.reject_excursion(&mut events);
         if slot.sequence.phase == SequencePhase::Pending
+            && !slot.axis_drags.is_empty()
+            && point.into_iter().all(f32::is_finite)
+        {
+            let down = slot.sequence.down;
+            let [dx, dy] = difference(down, point);
+            let ready = slot.choose(|index, candidate| {
+                let policy = slot.axis_drag_policy(index)?;
+                let space = policy.release_space?;
+                let delta = difference(space.unproject(down)?, space.unproject(point)?);
+                (policy.allows(delta)
+                    && gesture_ready(candidate.spec, delta, dx.hypot(dy), slot.tap_slop, 0))
+                .then_some(delta)
+            });
+            if let Some((index, delta)) = ready {
+                slot.claim(index, delta, &mut events);
+            }
+        }
+        if slot.sequence.phase == SequencePhase::Pending
             && allow_tap
             && !slot.sequence.click_suppressed
             && let Some((index, delta)) =
-                slot.choose(|candidate| (candidate.spec == GestureSpec::Tap).then_some([0.0; 2]))
+                slot.choose(|_, candidate| (candidate.spec == GestureSpec::Tap).then_some([0.0; 2]))
         {
             slot.claim(index, delta, &mut events);
         }
         if let Some(winner) = slot.sequence.winner {
             let index = winner.0 as usize;
+            for loser in 0..slot.candidates.len() {
+                if loser != index {
+                    slot.reject(loser, &mut events, false);
+                }
+            }
             events.push(slot.candidates[index].event(id, index, GestureDelivery::End));
         } else {
             for index in 0..slot.candidates.len() {
@@ -1037,7 +1209,15 @@ fn gesture_ready(
         GestureSpec::ScrollPan {
             horizontal,
             vertical,
-        } => distance > tap_slop && (horizontal && x != 0.0 || vertical && y != 0.0),
+        } => {
+            distance > tap_slop
+                && match (horizontal, vertical) {
+                    (true, true) => x != 0.0 || y != 0.0,
+                    (true, false) => x.abs() > y.abs(),
+                    (false, true) => y.abs() > x.abs(),
+                    (false, false) => false,
+                }
+        }
     }
 }
 
@@ -1076,6 +1256,41 @@ mod tests {
 
     fn project(_: OwnerStamp, from: [f32; 2], to: [f32; 2]) -> Option<[f32; 2]> {
         Some(difference(from, to))
+    }
+
+    #[test]
+    fn single_axis_scroll_requires_dominance_and_two_axis_scroll_accepts_diagonals() {
+        for (horizontal, vertical, delta, claims) in [
+            (true, false, [1.0, 60.0], false),
+            (true, false, [-60.0, 1.0], true),
+            (false, true, [60.0, 1.0], false),
+            (false, true, [1.0, -60.0], true),
+            (false, true, [60.0, 60.0], false),
+            (true, true, [60.0, 60.0], true),
+        ] {
+            let mut arena = GestureArena::default();
+            let id = begin(&mut arena, key(2, PointerButton::Primary, 3));
+            arena
+                .register(
+                    id,
+                    candidate(
+                        GestureSpec::ScrollPan {
+                            horizontal,
+                            vertical,
+                        },
+                        1,
+                    ),
+                )
+                .unwrap();
+            assert!(arena.seal(id).is_empty());
+            let events = arena.advance(id, delta, 1, project);
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|event| matches!(event.delivery, GestureDelivery::Begin { .. })),
+                claims
+            );
+        }
     }
 
     #[test]

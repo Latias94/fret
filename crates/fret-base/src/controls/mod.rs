@@ -3,6 +3,7 @@ pub(crate) use crate::runtime::input_capture;
 pub(crate) use crate::runtime::slot_transfer;
 pub(crate) use crate::runtime::typewriter;
 pub(crate) mod drag_number;
+pub(crate) mod pointer_lease;
 pub(crate) mod tabs;
 pub(crate) mod toggle;
 

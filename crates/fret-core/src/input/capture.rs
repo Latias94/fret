@@ -3,11 +3,13 @@ use bitflags::bitflags;
 use super::{
     ActionId, Capture, CaptureMode, ChangeSource, InputResponse, PointerButton, PointerCapture,
     PointerId, PointerInput, PointerPhase, ScrollSourceId,
-    arena::{GestureDelivery, GestureEvent, GestureSpec},
+    arena::{
+        ArenaCandidateId, AxisDragOptions, GestureDelivery, GestureEvent, GestureId, GestureSpec,
+    },
 };
-use crate::{NodeId, UiTree};
+use crate::{NodeId, UiTree, behaviors::Interaction};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TouchScroll {
     Pending,
     Active(ScrollSourceId),
@@ -38,6 +40,77 @@ pub struct CaptureRule {
 }
 
 impl UiTree {
+    /// Sets direction and release policy before an axis-drag candidate receives its first sample.
+    pub fn configure_axis_drag(
+        &mut self,
+        gesture: GestureId,
+        candidate: ArenaCandidateId,
+        options: AxisDragOptions,
+    ) -> bool {
+        let space = self
+            .input
+            .arena
+            .candidate_registration(gesture, candidate)
+            .and_then(|registration| self.node_to_surface(registration.owner.node));
+        space.is_some_and(|space| {
+            self.input
+                .arena
+                .configure_axis_drag(gesture, candidate, options, space)
+        })
+    }
+
+    /// Hands an active descendant pan to a registered edge drag. The controller supplies
+    /// the point at which it reached its dismissal edge as the new slop origin.
+    pub fn handoff_scroll_pan(
+        &mut self,
+        gesture: GestureId,
+        candidate: ArenaCandidateId,
+        edge: [f32; 2],
+    ) -> bool {
+        let arena = &self.input.arena;
+        let Some(sequence) = arena.sequence(gesture).copied() else {
+            return false;
+        };
+        let key = sequence.key;
+        let Some(owner) = arena
+            .candidate_registration(gesture, candidate)
+            .map(|registration| registration.owner)
+        else {
+            return false;
+        };
+        if self.occupant_epoch(owner.node) != Some(owner.occupant)
+            || !self.can_interact_for_seat(
+                sequence.surface,
+                sequence.seat,
+                owner.node,
+                Interaction::Edit,
+            )
+            || !self
+                .capture_for(key.device, key.pointer)
+                .is_some_and(|capture| {
+                    capture.surface == sequence.surface
+                        && capture.touch_scroll == Some(TouchScroll::Active(key.scroll_source()))
+                        && self.is_within(capture.spec.target, owner.node)
+                })
+        {
+            return false;
+        }
+        let Some((from, to)) = self
+            .layout_point(owner.node, edge)
+            .zip(self.layout_point(owner.node, sequence.last))
+        else {
+            return false;
+        };
+        let delta = [to[0] - from[0], to[1] - from[1]];
+        let distance = (sequence.last[0] - edge[0]).hypot(sequence.last[1] - edge[1]);
+        let events = self
+            .input
+            .arena
+            .handoff_scroll_pan(gesture, candidate, delta, distance);
+        self.publish_gesture_events(&events, [0.0; 2]);
+        !events.is_empty()
+    }
+
     /// Replaces the node's capture rules in evaluation order. Pass an empty slice to clear them.
     pub fn set_capture_rules(&mut self, id: NodeId, rules: &[CaptureRule]) {
         self.set_node_list(id, rules, |node| &mut node.capture);
