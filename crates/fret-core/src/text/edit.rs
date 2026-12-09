@@ -371,6 +371,7 @@ impl UiTree {
         };
         pub(super) fn text_state_mut(&mut self, id: NodeId) -> Option<&mut TextEditState> = {
             self.refresh_text_occupant(id);
+            self.materialize_cached_text_for_editor(id);
             let epoch = self.occupant_epoch(id)?;
             let text = match self.kinds.get(id)? {
                 NodeKind::Text(text) => text,

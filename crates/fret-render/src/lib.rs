@@ -34,9 +34,9 @@ pub use clip::{
 pub use color_matrix::ColorMatrix;
 pub use damage::{DamageHistory, DamageRegion};
 pub use draw_list::{
-    ClipPolygonId, ColorMatrixId, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphModulation,
-    GlyphRunSource, MaterialPayload, QuadDecorationId, QuadPaint, QuadPaintId, TexturePaint,
-    TexturePaintId, TransformId, next_font_namespace,
+    BgImagePaint, ClipPolygonId, ColorMatrixId, DrawCmd, DrawList, DrawListCacheKey, FontScope,
+    GlyphModulation, GlyphRunSource, MaterialPayload, QuadDecorationId, QuadPaint, QuadPaintId,
+    TexturePaint, TexturePaintId, TransformId, next_font_namespace,
 };
 pub use font::{FontResolver, FontSource, font_resolver};
 pub use homography::Homography2d;
@@ -44,15 +44,17 @@ pub use icon::{Icon, IconId, IconPath, IconStyle, StrokeLineCap, StrokeLineJoin}
 pub use oklab::{linear_srgb_to_oklab, oklab_to_linear_srgb};
 pub use paint_payload::{
     BgImagePayloadIndex, BgImageRomTemplate, GpuBgImagePayload, GpuGradientPayload,
-    GradientPayloadIndex, GradientRomTemplate, PaintInkRef, PaintPayloadBuffer, PaintTemplateId,
-    PaintThemeContextId, clamp_nine_slice_insets, premultiply_linear_rgba,
+    GradientPayloadIndex, GradientRomTemplate, PaintInkRef, PaintPayloadBuffer,
+    PaintPayloadCacheKey, PaintTemplateId, PaintThemeContextId, clamp_nine_slice_insets,
+    premultiply_linear_rgba,
 };
 pub use quad_shader::{
     FRAME_SHADER_PRELUDE, QUAD_SHADER_PRELUDE, ShaderComposeError, ShaderComposer,
     ShaderFeatureFlags, ShaderModuleSource,
 };
 pub use sprite::{
-    AlphaHitMask, AxisStretchMode, NineSliceStyle, SpriteRadialFill, map_sprite_local_to_uv,
+    AlphaHitMask, AxisStretchMode, NineSliceStyle, SpriteRadialFill, map_bg_image_local_to_uv,
+    map_sprite_local_to_uv,
 };
 pub use surface::{SurfaceMapping, UiSurface};
 pub use types::{

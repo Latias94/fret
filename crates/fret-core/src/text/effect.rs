@@ -3,7 +3,7 @@ use std::{f64::consts::TAU, time::Duration};
 use fret_render::Color;
 
 use super::{ResolvedTextStyle, TextPresentation};
-use crate::{DirtyFlags, NodeId, NodeKind, UiTree};
+use crate::{DirtyFlags, NodeId, UiTree};
 
 /// Units used to locate a modifier in logical reading order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -304,7 +304,7 @@ impl UiTree {
         id: NodeId,
         modifier: Option<TextModifierRange>,
     ) -> bool {
-        if self.kind(id).and_then(NodeKind::text_content).is_none()
+        if self.text_content(id).is_none()
             || self
                 .text_style(id)
                 .and_then(|style| style.text_modifier_range)
@@ -349,7 +349,7 @@ impl UiTree {
         if (animated_only && !effect.animated()) || !self.has_painted_text_branch(id) {
             return false;
         }
-        let Some(content) = self.kind(id).and_then(NodeKind::text_content) else {
+        let Some(content) = self.text_content(id) else {
             return false;
         };
         let (text, rich) = match content {
@@ -363,6 +363,7 @@ impl UiTree {
             return false;
         }
         let style = self.text_layout_inputs(id).1;
+        let foreground = self.node_foreground(id);
         let presentation = self.text_presentation(id);
         let limit = presentation
             .reveal_allowed()
@@ -372,15 +373,10 @@ impl UiTree {
             TextPresentation::placeholder(self.text_edit(id), self.authored_semantics(id))
         {
             !hint.trim().is_empty()
-                && visible_ink(
-                    style,
-                    style
-                        .placeholder_color
-                        .unwrap_or(self.styles.visual[id].text_color),
-                )
+                && visible_ink(style, style.placeholder_color.unwrap_or(foreground))
         } else {
             !text[..limit.unwrap_or(text.len())].trim().is_empty()
-                && (visible_ink(style, self.styles.visual[id].text_color)
+                && (visible_ink(style, foreground)
                     || rich.is_some_and(|rich| {
                         rich.spans
                             .iter()

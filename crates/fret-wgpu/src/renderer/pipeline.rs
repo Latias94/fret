@@ -1,6 +1,10 @@
 //! Built-in pipeline creation and layer blend states.
 
-use super::{PassTargetKey, WgpuUiRenderer, primitive_shader::PRIMITIVE_SHADER_PRELUDE};
+use super::{
+    PassTargetKey, WgpuUiRenderer,
+    indexed_paint::{IndexedPaint, PaintLayout},
+    primitive_shader::PRIMITIVE_SHADER_PRELUDE,
+};
 use fret_render::glyph::{GLYPH_MATH_WGSL, glyph_mask_wgsl};
 use fret_render::{BlendMode, FRAME_SHADER_PRELUDE};
 use std::sync::OnceLock;
@@ -13,6 +17,37 @@ pub(super) struct PipelineSet {
     pub(super) glyph: wgpu::RenderPipeline,
     pub(super) distance_glyph: OnceLock<wgpu::RenderPipeline>,
     pub(super) external: wgpu::RenderPipeline,
+    paint: [OnceLock<wgpu::RenderPipeline>; 2],
+}
+
+impl PipelineSet {
+    pub(super) fn paint(
+        &self,
+        renderer: &WgpuUiRenderer,
+        target: PassTargetKey,
+        kind: IndexedPaint,
+    ) -> &wgpu::RenderPipeline {
+        self.paint[kind as usize].get_or_init(|| {
+            let layout = renderer.shaders.paint_layout(renderer, kind);
+            let (module_index, label, entry) = match kind {
+                IndexedPaint::Gradient => (0, "Fret indexed gradient", "fs_gradient"),
+                IndexedPaint::BgImage => (1, "Fret indexed background image", "fs_bg_image"),
+            };
+            pipeline(
+                &renderer.device,
+                &layout.pipeline,
+                &renderer.shaders.shaders[module_index].0,
+                label,
+                target,
+                "vs_main",
+                (
+                    entry,
+                    Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    false,
+                ),
+            )
+        })
+    }
 }
 
 const COLOR_MATRIX_CONSTANTS: &[(&str, f64)] = &[("FRET_COLOR_MATRIX", 1.0)];
@@ -27,6 +62,7 @@ pub(super) struct LayerBlendPipelines {
 pub(super) struct BuiltinShaders {
     shaders: [(wgpu::ShaderModule, wgpu::PipelineLayout); 4],
     distance_layout: wgpu::PipelineLayout,
+    paint_layouts: [OnceLock<PaintLayout>; 2],
 }
 
 impl BuiltinShaders {
@@ -78,6 +114,7 @@ impl BuiltinShaders {
         Self {
             shaders,
             distance_layout,
+            paint_layouts: Default::default(),
         }
     }
 
@@ -107,7 +144,16 @@ impl BuiltinShaders {
             glyph,
             distance_glyph: OnceLock::new(),
             external,
+            paint: Default::default(),
         }
+    }
+
+    pub(super) fn paint_layout(
+        &self,
+        renderer: &WgpuUiRenderer,
+        kind: IndexedPaint,
+    ) -> &PaintLayout {
+        self.paint_layouts[kind as usize].get_or_init(|| PaintLayout::new(renderer, kind))
     }
 
     pub(super) fn distance_glyph_pipeline(
@@ -371,7 +417,7 @@ fn w2a_layer_blends_match_fixed_function_contract() {
 #[test]
 fn shaders_validate_with_default_naga_capabilities() {
     use wgpu::naga::{
-        ShaderStage,
+        AddressSpace, ShaderStage, StorageAccess, TypeInner,
         back::pipeline_constants::process_overrides,
         front::wgsl,
         valid::{Capabilities, ValidationFlags, Validator},
@@ -409,6 +455,53 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
             assert!(module.entry_points.iter().any(|point| {
                 point.stage == ShaderStage::Fragment && point.name == "fs_simple"
             }));
+        }
+        let paint = match index {
+            0 => Some((
+                "gradients",
+                "fs_gradient",
+                1,
+                size_of::<fret_render::GpuGradientPayload>(),
+                [0, 4, 8, 16, 144],
+            )),
+            1 => Some((
+                "bg_images",
+                "fs_bg_image",
+                2,
+                size_of::<fret_render::GpuBgImagePayload>(),
+                [0, 4, 8, 16, 32],
+            )),
+            _ => None,
+        };
+        if let Some((storage, entry, group, row_size, offsets)) = paint {
+            let (handle, data) = module
+                .global_variables
+                .iter()
+                .find(|(_, data)| data.name.as_deref() == Some(storage))
+                .unwrap();
+            assert_eq!(
+                data.space,
+                AddressSpace::Storage {
+                    access: StorageAccess::LOAD
+                }
+            );
+            let binding = data.binding.unwrap();
+            assert_eq!((binding.group, binding.binding), (group, 0));
+            let TypeInner::Array { base, stride, .. } = module.types[data.ty].inner else {
+                panic!("{storage} must be a storage array");
+            };
+            let TypeInner::Struct { ref members, span } = module.types[base].inner else {
+                panic!("{storage} must contain structured rows");
+            };
+            assert_eq!((stride, span), (row_size as u32, row_size as u32));
+            assert!(members.iter().map(|member| member.offset).eq(offsets));
+            let used_by = module
+                .entry_points
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !info.get_entry_point(*index)[handle].is_empty())
+                .map(|(_, point)| (point.stage, point.name.as_str()));
+            assert!(used_by.eq([(ShaderStage::Fragment, entry)]));
         }
         if index == 3 {
             let constants = COLOR_MATRIX_CONSTANTS

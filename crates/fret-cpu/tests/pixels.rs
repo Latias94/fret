@@ -1,12 +1,15 @@
 use fret_cpu::{
     BackdropPolicy, CpuFrameStats, CpuMaterialHook, CpuMaterialSample, CpuPixelFormat,
-    CpuRenderError, CpuSampler, CpuTarget, CpuTexture, CpuTextureFilter, CpuUiRenderer,
+    CpuRenderError, CpuSampler, CpuTarget, CpuTexture, CpuTextureAddress, CpuTextureFilter,
+    CpuUiRenderer,
 };
 use fret_render::{
-    Affine2d, AxisStretchMode, BlendMode, BorderWidths, ClipPolygon, ClipShape, Color, ColorMatrix,
-    Corners, DamageRegion, DrawCmd, DrawList, MaterialId, NineSliceInsets, NineSliceStyle,
-    QuadDecoration, QuadPaint, Rect, SpriteRadialFill, TextureFit, TextureId, TexturePaint, UvRect,
-    font_resolver,
+    Affine2d, AxisStretchMode, BgImagePayloadIndex, BgImageRomTemplate, BlendMode, BorderWidths,
+    ClipPolygon, ClipShape, Color, ColorMatrix, Corners, DamageRegion, DrawCmd, DrawList,
+    GpuGradientPayload, Gradient, GradientColorSpace, GradientRomTemplate, GradientStop,
+    MAX_GRADIENT_STOPS, MaterialId, NineSliceInsets, NineSliceStyle, PaintInkRef, PaintTemplateId,
+    PaintThemeContextId, QuadDecoration, QuadPaint, Rect, SpriteRadialFill, TextureFit, TextureId,
+    TexturePaint, UvRect, font_resolver, premultiply_linear_rgba,
 };
 
 const RED: Color = Color::from_linear(1.0, 0.0, 0.0, 1.0);
@@ -276,6 +279,456 @@ fn texture_fit_and_radial_fill_restrict_the_sampled_area() {
     assert_eq!(pixel(&pixels, size[0], 6, 5), colors[3]);
     assert_eq!(pixel(&pixels, size[0], 1, 5), [0; 4]);
     assert_eq!(pixel(&pixels, size[0], 6, 10), [0; 4]);
+}
+
+#[test]
+fn indexed_gradients_match_legacy_geometry_and_eight_stop_interpolation() {
+    let size = [17, 11];
+    let bounds = Rect::new(0.0, 0.0, 17.0, 11.0);
+    let center = [0.31, 0.67];
+    let angle = -std::f32::consts::FRAC_PI_4;
+    let offsets = [0.0, 0.1, 0.25, 0.25, 0.6, 0.8, 0.9, 1.0];
+    let colors = [
+        BLUE,
+        GREEN.modulate_alpha(0.25),
+        Color::WHITE,
+        Color::BLACK,
+        RED.modulate_alpha(0.5),
+        BLUE,
+        Color::TRANSPARENT,
+        GREEN,
+    ];
+    let stops = || {
+        colors
+            .into_iter()
+            .zip(offsets)
+            .map(|(color, offset)| GradientStop { color, offset })
+            .collect()
+    };
+    let color_space = GradientColorSpace::Linear;
+    let gradients = [
+        Gradient::Linear {
+            angle,
+            stops: stops(),
+            color_space,
+        },
+        Gradient::Radial {
+            center,
+            radius: [0.5; 2],
+            stops: stops(),
+            color_space,
+        },
+        Gradient::Conic {
+            center,
+            start_angle: angle,
+            stops: stops(),
+            color_space,
+        },
+    ];
+    let paint = QuadPaint {
+        border_color: Color::WHITE,
+        corners: Corners::all(2.0),
+        ..Default::default()
+    };
+    let border = BorderWidths::all(1.0);
+    let opacity = 0.75;
+    let mut renderer = CpuUiRenderer::new();
+    let mut expected = blank(size);
+    let mut actual = blank(size);
+    for (kind, gradient) in gradients.into_iter().enumerate() {
+        let mut legacy = DrawList::new();
+        let decoration = legacy.push_decoration(&QuadDecoration {
+            gradient: Some(gradient),
+            ..Default::default()
+        });
+        legacy.push_quad(
+            bounds,
+            Color::TRANSPARENT,
+            border,
+            opacity,
+            QuadPaint {
+                decoration: Some(decoration),
+                ..paint
+            },
+        );
+        let mut indexed = DrawList::new();
+        let gradient = indexed
+            .paint_payloads_mut()
+            .push_dynamic_gradient(GpuGradientPayload {
+                header_packed: (8 << 8) | kind as u32,
+                angle_or_from_rad: angle,
+                center_x: center[0],
+                center_y: center[1],
+                stop_colors: colors.map(|color| premultiply_linear_rgba(color.to_array())),
+                stop_positions: offsets,
+            })
+            .unwrap();
+        indexed.push_gradient_quad(bounds, gradient, border, opacity, paint);
+        render(
+            &mut renderer,
+            &legacy,
+            &mut expected,
+            size,
+            DamageRegion::FULL,
+        );
+        render(
+            &mut renderer,
+            &indexed,
+            &mut actual,
+            size,
+            DamageRegion::FULL,
+        );
+        assert_eq!(actual, expected, "gradient kind {kind}");
+    }
+}
+
+#[test]
+fn indexed_gradient_oklab_weights_straight_stop_colors_by_alpha() {
+    let size = [9, 2];
+    let mut list = DrawList::new();
+    let mut payload = GpuGradientPayload::default();
+    payload.stop_positions[1] = 1.0;
+    payload.stop_colors[0] = RED.to_array();
+    payload.stop_colors[1] = [0.0, 0.0, 0.25, 0.25];
+    for row in 0..2 {
+        payload.header_packed = (2 << 8) | (row << 16);
+        let index = list
+            .paint_payloads_mut()
+            .push_dynamic_gradient(payload)
+            .unwrap();
+        list.push_gradient_quad(
+            Rect::new(0.0, row as f32, 9.0, 1.0),
+            index,
+            BorderWidths::default(),
+            1.0,
+            QuadPaint::default(),
+        );
+    }
+    let mut pixels = blank(size);
+    render(
+        &mut CpuUiRenderer::new(),
+        &list,
+        &mut pixels,
+        size,
+        DamageRegion::FULL,
+    );
+    // At the midpoint, the opaque red contributes 80% of the straight color.
+    for (row, rgb) in [[231_u8, 0, 124], [209, 68, 96]].into_iter().enumerate() {
+        let actual = pixel(&pixels, size[0], 4, row as u32);
+        assert_eq!(actual[3], 159);
+        for (channel, expected) in actual.into_iter().zip(rgb) {
+            assert!(
+                channel.abs_diff(expected) <= 1,
+                "midpoint {actual:?}, expected RGB {rgb:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_oklab_gradient_clamps_negative_rgb_before_compositing() {
+    let size = [9, 1];
+    let bounds = Rect::new(0.0, 0.0, 9.0, 1.0);
+    let mut list = DrawList::new();
+    quad(&mut list, bounds, RED);
+    let mut payload = GpuGradientPayload {
+        header_packed: (2 << 8) | (1 << 16),
+        ..Default::default()
+    };
+    payload.stop_colors[0] = GREEN.to_array();
+    payload.stop_colors[1] = BLUE.to_array();
+    payload.stop_positions[1] = 1.0;
+    let index = list
+        .paint_payloads_mut()
+        .push_dynamic_gradient(payload)
+        .unwrap();
+    list.push_gradient_quad(
+        bounds,
+        index,
+        BorderWidths::default(),
+        0.5,
+        QuadPaint::default(),
+    );
+    let mut pixels = blank(size);
+    render(
+        &mut CpuUiRenderer::new(),
+        &list,
+        &mut pixels,
+        size,
+        DamageRegion::FULL,
+    );
+    // The Oklab midpoint has negative red before clipping to linear sRGB.
+    assert_eq!(pixel(&pixels, size[0], 4, 0)[0], 188);
+}
+
+fn bg_image_template() -> BgImageRomTemplate {
+    BgImageRomTemplate {
+        asset_id: 1,
+        tint: PaintInkRef(0),
+        fit: 0,
+        repeat: 0,
+        sampling: 1,
+        flags: 0,
+        slice_insets: [0.0; 4],
+    }
+}
+
+#[test]
+fn indexed_paint_isolated_between_themes_after_one_theme_changes() {
+    let gradient = GradientRomTemplate {
+        kind: 0,
+        stop_count: 2,
+        flags: 0,
+        angle_or_from_rad: 0.0,
+        center: [0.5; 2],
+        stops_ink: [PaintInkRef(0); MAX_GRADIENT_STOPS],
+        stops_pos: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    };
+    let (light, dark) = (PaintThemeContextId(1), PaintThemeContextId(2));
+    let template_id = PaintTemplateId(0);
+    let mut list = DrawList::new();
+    let mut renderer = CpuUiRenderer::new();
+    renderer.register_texture(
+        TextureId(1),
+        CpuTexture::from_rgba8(1, 1, &[255; 4]).unwrap(),
+    );
+    let size = [8, 8];
+    let mut pixels = blank(size);
+    for (color, expected) in [(RED, [255, 0, 0, 255]), (GREEN, [0, 255, 0, 255])] {
+        list.clear();
+        list.paint_payloads_mut().invalidate_theme(light);
+        for (x, theme, color) in [(0.0, light, color), (4.0, dark, BLUE)] {
+            let buffer = list.paint_payloads_mut();
+            let gradient = buffer
+                .resolve_gradient(template_id, theme, &gradient, |_, _| color.to_array())
+                .unwrap();
+            let image = buffer
+                .resolve_bg_image(template_id, theme, &bg_image_template(), |_, _| {
+                    color.to_array()
+                })
+                .unwrap();
+            list.push_gradient_quad(
+                Rect::new(x, 0.0, 4.0, 4.0),
+                gradient,
+                BorderWidths::default(),
+                1.0,
+                QuadPaint::default(),
+            );
+            assert!(list.push_bg_image(
+                Rect::new(x, 4.0, 4.0, 4.0),
+                image,
+                Corners::default(),
+                1.0,
+                false
+            ));
+        }
+        render(&mut renderer, &list, &mut pixels, size, DamageRegion::FULL);
+        for y in [1, 5] {
+            assert_eq!(pixel(&pixels, size[0], 1, y), expected);
+            assert_eq!(pixel(&pixels, size[0], 5, y), [0, 0, 255, 255]);
+        }
+    }
+}
+
+fn grid_texel(x: u8, y: u8) -> [u8; 4] {
+    [x * 20, y * 20, 0, 255]
+}
+
+fn grid_texture(width: u8, height: u8) -> CpuTexture {
+    let texels: Vec<_> = (0..height)
+        .flat_map(|y| (0..width).flat_map(move |x| grid_texel(x, y)))
+        .collect();
+    CpuTexture::from_rgba8(width.into(), height.into(), &texels).unwrap()
+}
+
+fn resolve_white_bg_image(
+    list: &mut DrawList,
+    id: u32,
+    template: BgImageRomTemplate,
+) -> BgImagePayloadIndex {
+    list.paint_payloads_mut()
+        .resolve_bg_image(
+            PaintTemplateId(id),
+            PaintThemeContextId(0),
+            &template,
+            |_, _| Color::WHITE.to_array(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn indexed_background_image_uses_each_fit_mode() {
+    let mut renderer = CpuUiRenderer::new();
+    renderer.register_texture(TextureId(1), grid_texture(4, 2));
+    let mut list = DrawList::new();
+    for fit in 0..4 {
+        let index = resolve_white_bg_image(
+            &mut list,
+            fit.into(),
+            BgImageRomTemplate {
+                fit,
+                ..bg_image_template()
+            },
+        );
+        let bounds = Rect::new(f32::from(fit) * 8.0, 0.0, 8.0, 8.0);
+        assert!(list.push_bg_image(bounds, index, Corners::default(), 1.0, false));
+    }
+    let size = [32, 8];
+    let mut pixels = blank(size);
+    render(&mut renderer, &list, &mut pixels, size, DamageRegion::FULL);
+    for (fit, expected) in [
+        [
+            grid_texel(0, 0),
+            grid_texel(0, 0),
+            grid_texel(1, 0),
+            grid_texel(2, 1),
+            grid_texel(3, 1),
+        ],
+        [
+            [0; 4],
+            grid_texel(0, 0),
+            grid_texel(1, 0),
+            grid_texel(2, 1),
+            [0; 4],
+        ],
+        [
+            grid_texel(1, 0),
+            grid_texel(1, 0),
+            grid_texel(1, 0),
+            grid_texel(2, 1),
+            grid_texel(2, 1),
+        ],
+        [[0; 4], [0; 4], grid_texel(0, 0), grid_texel(3, 1), [0; 4]],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for ((x, y), expected) in [(0, 0), (0, 2), (2, 3), (5, 4), (7, 7)]
+            .into_iter()
+            .zip(expected)
+        {
+            assert_eq!(
+                pixel(&pixels, size[0], fit as u32 * 8 + x, y),
+                expected,
+                "fit {fit} at ({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_background_image_clamps_nine_slice_insets_proportionally_in_both_directions() {
+    let mut renderer = CpuUiRenderer::new();
+    renderer.register_texture(TextureId(1), grid_texture(12, 12));
+    let mut list = DrawList::new();
+    let index = resolve_white_bg_image(
+        &mut list,
+        0,
+        BgImageRomTemplate {
+            slice_insets: [6.0, 3.0, 3.0, 6.0],
+            ..bg_image_template()
+        },
+    );
+    for (x, rtl) in [(0.0, false), (3.0, true)] {
+        assert!(list.push_bg_image(
+            Rect::new(x, 0.0, 3.0, 3.0),
+            index,
+            Corners::default(),
+            1.0,
+            rtl
+        ));
+    }
+    let size = [6, 3];
+    let mut pixels = blank(size);
+    render(&mut renderer, &list, &mut pixels, size, DamageRegion::FULL);
+    for (y, row) in [1, 4, 10].into_iter().enumerate() {
+        for (x, column) in [1, 7, 10, 1, 4, 10].into_iter().enumerate() {
+            assert_eq!(
+                pixel(&pixels, size[0], x as u32, y as u32),
+                grid_texel(column, row),
+                "({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_background_image_repeats_only_the_middle_of_each_requested_axis() {
+    let mut renderer = CpuUiRenderer::new();
+    renderer.register_texture(TextureId(1), grid_texture(4, 4));
+    let mut list = DrawList::new();
+    for repeat in 0..4 {
+        let index = resolve_white_bg_image(
+            &mut list,
+            repeat.into(),
+            BgImageRomTemplate {
+                repeat,
+                slice_insets: [1.0; 4],
+                ..bg_image_template()
+            },
+        );
+        let bounds = Rect::new(f32::from(repeat) * 7.0, 0.0, 7.0, 7.0);
+        assert!(list.push_bg_image(bounds, index, Corners::default(), 1.0, false));
+    }
+    let size = [28, 7];
+    let mut pixels = blank(size);
+    render(&mut renderer, &list, &mut pixels, size, DamageRegion::FULL);
+    let stretch = [0, 1, 1, 2, 2, 2, 3];
+    let tile = [0, 1, 2, 1, 2, 1, 3];
+    for (repeat, (columns, rows)) in [
+        (stretch, stretch),
+        (tile, stretch),
+        (stretch, tile),
+        (tile, tile),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (y, row) in rows.into_iter().enumerate() {
+            for (x, column) in columns.into_iter().enumerate() {
+                assert_eq!(
+                    pixel(&pixels, size[0], (repeat * 7 + x) as u32, y as u32),
+                    grid_texel(column, row),
+                    "repeat {repeat} at ({x}, {y})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_background_image_uses_payload_sampler_and_premultiplied_tint() {
+    let mut renderer = CpuUiRenderer::new();
+    renderer.register_texture(
+        TextureId(1),
+        CpuTexture::from_rgba8(2, 1, &[255, 255, 255, 255, 0, 255, 0, 0])
+            .unwrap()
+            .with_sampler(CpuSampler {
+                filter: CpuTextureFilter::Nearest,
+                address: [CpuTextureAddress::Repeat; 2],
+            }),
+    );
+    let mut list = DrawList::new();
+    let image = list
+        .paint_payloads_mut()
+        .resolve_bg_image(
+            PaintTemplateId(0),
+            PaintThemeContextId(0),
+            &BgImageRomTemplate {
+                sampling: 0,
+                ..bg_image_template()
+            },
+            |_, _| [1.0, 0.25, 0.0, 0.5],
+        )
+        .unwrap();
+    let size = [5, 1];
+    let bounds = Rect::new(0.0, 0.0, 5.0, 1.0);
+    assert!(list.push_bg_image(bounds, image, Corners::default(), 0.5, false));
+    let mut pixels = blank(size);
+    render(&mut renderer, &list, &mut pixels, size, DamageRegion::FULL);
+    assert_eq!(pixel(&pixels, size[0], 0, 0), [255, 137, 0, 64]);
+    assert_eq!(pixel(&pixels, size[0], 2, 0), [255, 137, 0, 32]);
+    assert_eq!(pixel(&pixels, size[0], 4, 0), [0; 4]);
 }
 
 #[test]

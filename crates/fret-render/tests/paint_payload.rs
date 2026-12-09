@@ -1,9 +1,9 @@
 use std::mem::{align_of, offset_of, size_of};
 
 use fret_render::{
-    BgImageRomTemplate, GpuBgImagePayload, GpuGradientPayload, GradientRomTemplate, PaintInkRef,
-    PaintPayloadBuffer, PaintTemplateId, PaintThemeContextId, clamp_nine_slice_insets,
-    premultiply_linear_rgba,
+    BgImageRomTemplate, DrawCmd, DrawList, GpuBgImagePayload, GpuGradientPayload,
+    GradientRomTemplate, PaintInkRef, PaintPayloadBuffer, PaintTemplateId, PaintThemeContextId,
+    Rect, clamp_nine_slice_insets, premultiply_linear_rgba,
 };
 
 const TEMPLATE: PaintTemplateId = PaintTemplateId(0);
@@ -444,4 +444,63 @@ fn nine_slice_clamps_each_axis_proportionally_and_handles_invalid_extents() {
         clamp_nine_slice_insets([f32::MAX, f32::MAX, 0.0, 0.0], 0.0, 8.0),
         [4.0, 4.0, 0.0, 0.0]
     );
+}
+
+#[test]
+fn cloned_and_recycled_draw_lists_keep_their_payloads_and_track_ink_changes() {
+    let mut list = DrawList::new();
+    let emit = |list: &mut DrawList, revision, color| {
+        let bounds = Rect::new(0.0, 0.0, 24.0, 8.0);
+        let payloads = list.paint_payloads_mut();
+        let gradient = payloads
+            .resolve_gradient_at_revision(
+                TEMPLATE,
+                LIGHT,
+                &gradient_template(),
+                revision,
+                |_, _| color,
+            )
+            .unwrap();
+        let background = payloads
+            .resolve_bg_image(TEMPLATE, LIGHT, &image_template(), white)
+            .unwrap();
+        list.push_gradient_quad(
+            bounds,
+            gradient,
+            Default::default(),
+            1.0,
+            Default::default(),
+        );
+        assert!(list.push_bg_image(bounds, background, Default::default(), 1.0, false));
+        list.paint_payloads().unwrap().cache_key()
+    };
+    let key = emit(&mut list, 0, [1.0; 4]);
+    let fingerprint = list.fingerprint();
+    let clone = list.clone();
+    assert_eq!(clone.fingerprint(), fingerprint);
+    assert_ne!(clone.paint_payloads().unwrap().cache_key().id, key.id);
+    let [
+        DrawCmd::SdfQuad {
+            paint: Some(quad), ..
+        },
+        DrawCmd::Sprite {
+            paint: Some(image), ..
+        },
+    ] = *clone.commands()
+    else {
+        panic!("expected two indexed commands")
+    };
+    assert!(clone.quad_gradient(quad).is_some());
+    assert!(clone.texture_bg_image(image).is_some());
+
+    list.clear();
+    assert!(list.paint_payloads().is_none());
+    assert_eq!(emit(&mut list, 1, [1.0; 4]), key);
+    assert_eq!(list.fingerprint(), fingerprint);
+
+    list.clear();
+    let changed = emit(&mut list, 2, [0.5, 0.0, 1.0, 1.0]);
+    assert_ne!(changed.revisions[0], key.revisions[0]);
+    assert_eq!(changed.revisions[1], key.revisions[1]);
+    assert_ne!(list.fingerprint(), fingerprint);
 }

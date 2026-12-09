@@ -154,6 +154,16 @@ pub enum TextContent<'a> {
     /// Shared rich text with spans and inline boxes.
     Rich(&'a Arc<RichText>),
 }
+
+impl<'a> TextContent<'a> {
+    /// Borrows the UTF-8 text in a plain or rich display value.
+    pub fn as_str(self) -> &'a str {
+        match self {
+            Self::Plain(text) => text,
+            Self::Rich(rich) => &rich.text,
+        }
+    }
+}
 impl<'a> From<&'a str> for TextContent<'a> {
     fn from(text: &'a str) -> Self {
         Self::Plain(text)
@@ -395,6 +405,8 @@ impl ResolvedTextStyle<'_> {
             self.word_spacing = 0.0;
         }
         self = self.for_measurement();
+        self.stroke = None;
+        self.shadow = None;
         self.visible_chars = None;
         self.visible_ratio = None;
         self.visible_chars_mode = VisibleCharsMode::AfterShaping;

@@ -12,7 +12,7 @@ mod theme_and_text;
 pub use layout_kernel::{
     AUTO_TRACK_SLICE, AspectRatioSizing, AxisSizing, AxisSizingColumns, CLAMPED_FIT_TRACK_SLICE,
     CellPlacement, CompactAxisSizing, ContainerTopology, ExitSnapshotId, ExitingSnapshotQueue,
-    FR1_TRACK_SLICE, LayoutAxis, MINMAX_ZERO_FR1_TRACK_SLICE, ModRuntimeDiagnostic,
+    FR1_TRACK_SLICE, LayoutAxis, MINMAX_ZERO_FR1_TRACK_SLICE, ModBlurBreach, ModRuntimeDiagnostic,
     ModRuntimeLedger, ModRuntimeState, ModRuntimeUsage, SplitCachePool, SplitScopeConfig,
     SplitScopeFrame, derive_aspect_ratio_known_dimensions, finalize_child_placement,
     single_cell_track,
@@ -25,6 +25,6 @@ pub use str_scratch::{CachedLeafText, FrameScratchBytes, STR_REF_SCRATCH_BIT, St
 pub use theme_and_text::{
     ENV_TOKEN_SCHEMA, InkSlotId, LexicalScopeFrame, MetricField, NodeTypographySlots,
     OmegaNodeFlags, TextLeafPayload, TextMetrics, TextMetricsPool, TextOutline, TextShadow,
-    ThemeContextId, ThemeScopeEntry, ThemeScopeId, ThemeScopePool, TokenSchemaId, TokenSlotId,
-    VIEW_TOKEN_SCHEMA,
+    ThemeContextId, ThemeMetricValue, ThemeScopeDiff, ThemeScopeEntry, ThemeScopeId,
+    ThemeScopePool, TokenSchemaId, TokenSlotId, VIEW_TOKEN_SCHEMA,
 };

@@ -76,7 +76,12 @@ impl UiTree {
                     self.mark_layer_retiring(root);
                 }
                 self.close_layers_in(root, keep);
-                self.recover_focus(root);
+                if keep.is_some() {
+                    self.recover_focus_where(root, |tree, id| tree.is_lexically_within(id, root));
+                    self.cancel_unavailable_input();
+                } else {
+                    self.recover_focus(root);
+                }
                 self.retire_node_input(root);
             }
             Transition::NodeReadOnly(root) => {

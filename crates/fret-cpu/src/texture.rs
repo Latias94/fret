@@ -1,9 +1,12 @@
 use std::sync::OnceLock;
 
-use fret_render::{Color, Rect, TextureFit, TexturePaint, UvRect, map_sprite_local_to_uv};
+use fret_render::{
+    BgImagePaint, Color, GpuBgImagePayload, Rect, TextureFit, TexturePaint, UvRect,
+    map_bg_image_local_to_uv, map_sprite_local_to_uv,
+};
 
 use crate::CpuRenderError;
-use crate::pixel::{Pixel, lerp, linear_to_srgb, premultiply, quantize, srgb_to_linear};
+use crate::pixel::{Pixel, lerp, linear_to_srgb, premultiply, quantize, srgb_to_linear, unit};
 
 static SRGB_DECODING: OnceLock<[f32; 256]> = OnceLock::new();
 
@@ -91,10 +94,10 @@ impl CpuTexture {
         self.size
     }
 
-    fn sample(&self, uv: [f32; 2]) -> Pixel {
+    fn sample(&self, uv: [f32; 2], sampler: CpuSampler) -> Pixel {
         let coords = std::array::from_fn(|axis| {
             let value = uv[axis];
-            let value = match self.sampler.address[axis] {
+            let value = match sampler.address[axis] {
                 CpuTextureAddress::ClampToEdge => value.clamp(0.0, 1.0),
                 CpuTextureAddress::Repeat => value.rem_euclid(1.0),
                 CpuTextureAddress::MirrorRepeat => 1.0 - (value.rem_euclid(2.0) - 1.0).abs(),
@@ -105,7 +108,7 @@ impl CpuTexture {
         let texel = |coords: [i64; 2]| {
             let [x, y] = std::array::from_fn(|axis| {
                 let extent = i64::from(self.size[axis]);
-                (match self.sampler.address[axis] {
+                (match sampler.address[axis] {
                     CpuTextureAddress::Repeat => coords[axis].rem_euclid(extent),
                     _ => coords[axis].clamp(0, extent - 1),
                 }) as usize
@@ -118,7 +121,7 @@ impl CpuTexture {
                 f32::from(a) / 255.0,
             ]
         };
-        if self.sampler.filter == CpuTextureFilter::Nearest {
+        if sampler.filter == CpuTextureFilter::Nearest {
             return texel(coords.map(|value| value.floor() as i64));
         }
         let [x, y] = coords.map(|value| value - 0.5);
@@ -174,8 +177,35 @@ impl Sprite<'_> {
         if !uv.into_iter().all(f32::is_finite) {
             return [0.0; 4];
         }
-        let texel = self.texture.sample(uv);
+        let texel = self.texture.sample(uv, self.texture.sampler);
         let tint = premultiply(self.tint);
         std::array::from_fn(|i| texel[i] * tint[i])
+    }
+
+    pub(crate) fn sample_bg_image(
+        &self,
+        point: [f32; 2],
+        payload: &GpuBgImagePayload,
+        paint: BgImagePaint,
+    ) -> Pixel {
+        let size = self.texture.size().map(|value| value as f32);
+        let Some(uv) = map_bg_image_local_to_uv(point, self.bounds, size, payload, paint.rtl)
+        else {
+            return [0.0; 4];
+        };
+        let filter = if payload.modes_packed.to_le_bytes()[2] == 1 {
+            CpuTextureFilter::Nearest
+        } else {
+            CpuTextureFilter::Linear
+        };
+        let texel = self.texture.sample(
+            uv,
+            CpuSampler {
+                filter,
+                address: [CpuTextureAddress::ClampToEdge; 2],
+            },
+        );
+        let opacity = unit(paint.opacity);
+        std::array::from_fn(|i| texel[i] * payload.tint_rgba[i] * opacity)
     }
 }

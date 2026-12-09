@@ -3,8 +3,8 @@
 use std::sync::PoisonError;
 
 use fret_render::{
-    Color, DrawCmd, DrawList, FontSource, GlyphRunSource, Icon, PositionedGlyph, Rect, TextureId,
-    UvRect,
+    Color, DrawCmd, DrawList, FontSource, GlyphRunSource, GradientPayloadIndex, Icon,
+    PositionedGlyph, QuadPaintId, Rect, TextureId, UvRect,
 };
 
 use super::instances::{
@@ -29,7 +29,10 @@ pub(super) type GlyphCollection<'a> = (
 use crate::TextureSamplerDesc;
 use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphInkCache, GlyphPagePin};
 
-fn quad_pipeline(effects: [f32; 4]) -> Pipeline {
+pub(super) fn quad_pipeline(effects: [f32; 4], gradient: Option<GradientPayloadIndex>) -> Pipeline {
+    if gradient.is_some() {
+        return Pipeline::GradientQuad;
+    }
     // Use the flag from the same packing routine that sets it on plain quads.
     let simple = quad_style::plain_quad_style(1.0)[1].to_bits();
     if effects[1].to_bits() & simple != 0 {
@@ -37,6 +40,22 @@ fn quad_pipeline(effects: [f32; 4]) -> Pipeline {
     } else {
         Pipeline::Quad
     }
+}
+
+pub(super) fn quad_gradient(
+    list: &DrawList,
+    paint: Option<QuadPaintId>,
+) -> Result<Option<GradientPayloadIndex>, RenderError> {
+    let gradient = paint.and_then(|id| list.quad_gradient(id));
+    if let Some(index) = gradient
+        && list
+            .paint_payloads()
+            .and_then(|rows| rows.gradient(index))
+            .is_none()
+    {
+        return Err(RenderError::InvalidDrawPayload);
+    }
+    Ok(gradient)
 }
 
 fn opaque_quad_cover(
@@ -176,6 +195,7 @@ impl WgpuUiRenderer {
                             }));
                         continue;
                     }
+                    let gradient = quad_gradient(list, paint)?;
                     let paint = paint
                         .map(|id| {
                             list.quad_paint(id)
@@ -185,7 +205,10 @@ impl WgpuUiRenderer {
                         .transpose()?
                         .unwrap_or_default();
                     let decoration = if let Some(id) = paint.decoration {
-                        let data = list.decoration(id).ok_or(RenderError::InvalidDecoration)?;
+                        let mut data = list.decoration(id).ok_or(RenderError::InvalidDecoration)?;
+                        if gradient.is_some() {
+                            data.gradient = None;
+                        }
                         let ring_visible = data.ring_width > 0.0
                             && data.ring_color.a > 0.0
                             && geometry
@@ -204,7 +227,7 @@ impl WgpuUiRenderer {
                         snap,
                         projected,
                     );
-                    let mut key = BatchKey::quad(quad_pipeline(style.effects), transform);
+                    let mut key = BatchKey::quad(quad_pipeline(style.effects, gradient), transform);
                     key.opaque_cover =
                         opaque_quad_cover(key, fill, style.effects[2], clip, depthless);
                     let cull_clip = if style.has_ring() { surface_clip } else { clip };
@@ -248,7 +271,7 @@ impl WgpuUiRenderer {
                             });
                             QuadInstance {
                                 bounds,
-                                fill: fill.to_array(),
+                                fill: QuadInstance::fill_word(fill, gradient),
                                 effects: style.effects,
                                 meta: [clip, contour, decoration, 0],
                             }
@@ -319,8 +342,24 @@ impl WgpuUiRenderer {
                         bounds = snap.rect(bounds);
                     }
                     let sprite = matches!(cmd, DrawCmd::Sprite { .. });
+                    let background = if sprite {
+                        paint.and_then(|id| list.texture_bg_image(id))
+                    } else {
+                        None
+                    };
+                    if let Some(background) = background
+                        && list
+                            .paint_payloads()
+                            .and_then(|rows| rows.bg_image(background.index))
+                            .is_none()
+                    {
+                        return Err(RenderError::InvalidDrawPayload);
+                    }
                     let mut flags = self.texture_flags(texture, revisions)?;
-                    if sprite && let Some(fit) = paint.and_then(|id| list.texture_fit(id)) {
+                    if sprite
+                        && background.is_none()
+                        && let Some(fit) = paint.and_then(|id| list.texture_fit(id))
+                    {
                         flags |= (fit as u32) << 3;
                     }
                     let paint = paint
@@ -339,7 +378,9 @@ impl WgpuUiRenderer {
                         screen_scale,
                         limits.max_clip_paths,
                     )?;
-                    let pipeline = if sprite {
+                    let pipeline = if background.is_some() {
+                        Pipeline::BgImage(texture.0)
+                    } else if sprite {
                         Pipeline::Sprite(texture.0)
                     } else {
                         Pipeline::External(texture.0)
@@ -350,7 +391,9 @@ impl WgpuUiRenderer {
                         clip,
                         |geometry, clip| {
                             let image = ImageInstance::new(bounds, tint, uv, clip, flags);
-                            if sprite {
+                            if let Some(background) = background {
+                                image.with_bg_image(background)
+                            } else if sprite {
                                 image.with_sprite_paint(paint, &mut geometry.instances)
                             } else {
                                 image

@@ -1071,8 +1071,9 @@ const SEMANTIC: P = FROM_SOURCES.union(P::FOCUSED).union(P::EXITING);
 impl UiTree {
     /// Whether the node is retained inside a paint-only exit.
     pub fn is_exiting_subtree(&self, id: NodeId) -> bool {
-        successors(Some(id), |&node| self.parent(node))
-            .any(|node| self.pseudo_state(node).contains(P::EXITING))
+        self.is_exiting_snapshot(id)
+            || successors(Some(id), |&node| self.parent(node))
+                .any(|node| self.pseudo_state(node).contains(P::EXITING))
     }
 
     /// Tracks changes to the state bits used by an authored selector on this node.
@@ -1225,6 +1226,9 @@ impl UiTree {
         if changed.is_empty() {
             return changed;
         }
+        if changed.contains(P::EXITING) && state.contains(P::EXITING) {
+            self.freeze_exit_presentation(id);
+        }
         if state.is_empty() {
             self.pseudo.remove(id);
         } else {
@@ -1234,6 +1238,7 @@ impl UiTree {
             if state.contains(P::EXITING) {
                 self.visual_links.paused.entry(id).or_default();
             } else {
+                self.thaw_exit_presentation(id);
                 self.resume_visual_subtree(id);
             }
         }
@@ -1280,10 +1285,10 @@ impl UiTree {
             return false;
         }
         let entered = self.pseudo_state(id) & input;
-        let transition = if entered.contains(P::DISABLED) {
-            Some(Transition::NodeDisabled(id))
-        } else if entered.contains(P::EXITING) {
+        let transition = if entered.contains(P::EXITING) {
             Some(Transition::NodeExiting(id))
+        } else if entered.contains(P::DISABLED) {
+            Some(Transition::NodeDisabled(id))
         } else if entered.contains(P::READ_ONLY) {
             Some(Transition::NodeReadOnly(id))
         } else {

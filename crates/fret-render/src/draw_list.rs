@@ -7,9 +7,10 @@ use std::{
 };
 
 use crate::{
-    BackgroundClip, BlendMode, BorderStyle, BoxShadow, ClipContour, ClipPolygon, ClipShape,
-    ColorMatrix, GradientStop, GradientView, Icon, NineSliceStyle, PixelSnap, QuadDecoration,
-    QuadDecorationView, SpriteRadialFill,
+    BackgroundClip, BgImagePayloadIndex, BlendMode, BorderStyle, BoxShadow, ClipContour,
+    ClipPolygon, ClipShape, ColorMatrix, GradientPayloadIndex, GradientStop, GradientView, Icon,
+    NineSliceStyle, PaintPayloadBuffer, PixelSnap, QuadDecoration, QuadDecorationView,
+    SpriteRadialFill,
     types::{
         BorderWidths, Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect,
         TextureFit, TextureId, UvRect,
@@ -127,6 +128,12 @@ pub struct QuadPaint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuadPaintId(NonZeroU32);
 
+#[derive(Debug, Clone, Copy)]
+struct QuadPaintRecord {
+    paint: QuadPaint,
+    gradient: Option<GradientPayloadIndex>,
+}
+
 /// Optional texture clipping and sprite source insets.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TexturePaint {
@@ -144,6 +151,17 @@ pub struct TexturePaint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TexturePaintId(NonZeroU32);
 
+/// Indexed background image and the draw-local properties needed to sample it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BgImagePaint {
+    /// Background image row in the same draw list.
+    pub index: BgImagePayloadIndex,
+    /// Effective opacity to apply to the sampled and tinted image.
+    pub opacity: f32,
+    /// Resolves the logical start inset to the right side.
+    pub rtl: bool,
+}
+
 /// Frame-local reference to a clip polygon in the same [`DrawList`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipPolygonId(NonZeroU32);
@@ -152,6 +170,7 @@ pub struct ClipPolygonId(NonZeroU32);
 struct TexturePaintRecord {
     paint: TexturePaint,
     fit: TextureFit,
+    bg_image: Option<BgImagePaint>,
 }
 
 /// Byte range of the material payload inside its draw list.
@@ -292,15 +311,22 @@ pub struct DrawList {
     box_shadows: Vec<BoxShadow>,
     gradient_stops: Vec<GradientStop>,
     color_matrices: Vec<ColorMatrix>,
-    quad_paint: Vec<QuadPaint>,
+    quad_paint: Vec<QuadPaintRecord>,
     texture_paint: Vec<TexturePaintRecord>,
     clip_polygons: Vec<ClipPolygon>,
     material_bytes: Vec<u8>,
     transforms: Vec<[[f32; 4]; 4]>,
+    themed_paint: Option<Box<ThemedPaint>>,
     id: u64,
     revision_base: u64,
     font_scope: FontScope,
     capacity_window: crate::capacity::CapacityWindow<13>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ThemedPaint {
+    payloads: PaintPayloadBuffer,
+    active: bool,
 }
 
 /// Identifies the font cache and its current database revision.
@@ -355,6 +381,7 @@ impl Clone for DrawList {
             clip_polygons: self.clip_polygons.clone(),
             material_bytes: self.material_bytes.clone(),
             transforms: self.transforms.clone(),
+            themed_paint: self.themed_paint.clone(),
             id: next_id(&DRAW_LIST_IDS),
             revision_base: self.revision_base,
             font_scope: self.font_scope,
@@ -385,6 +412,7 @@ impl DrawList {
             clip_polygons: Vec::new(),
             material_bytes: Vec::new(),
             transforms: Vec::new(),
+            themed_paint: None,
             id: next_id(&DRAW_LIST_IDS),
             revision_base: 0,
             font_scope: FontScope::new(next_font_namespace(), 0),
@@ -478,7 +506,14 @@ impl DrawList {
 
     /// Returns the quad paint referenced by this ID, if present in the list.
     pub fn quad_paint(&self, id: QuadPaintId) -> Option<&QuadPaint> {
-        self.quad_paint.get(id.0.get() as usize - 1)
+        self.quad_paint
+            .get(id.0.get() as usize - 1)
+            .map(|record| &record.paint)
+    }
+
+    /// Returns the indexed gradient fill associated with this quad paint record.
+    pub fn quad_gradient(&self, id: QuadPaintId) -> Option<GradientPayloadIndex> {
+        self.quad_paint.get(id.0.get() as usize - 1)?.gradient
     }
 
     /// Returns the texture paint referenced by this ID, if present in the list.
@@ -493,6 +528,27 @@ impl DrawList {
         self.texture_paint
             .get(id.0.get() as usize - 1)
             .map(|record| record.fit)
+    }
+
+    /// Returns the background image associated with this sprite paint record.
+    pub fn texture_bg_image(&self, id: TexturePaintId) -> Option<BgImagePaint> {
+        self.texture_paint.get(id.0.get() as usize - 1)?.bg_image
+    }
+
+    /// Borrows the themed paint rows available to the current frame.
+    pub fn paint_payloads(&self) -> Option<&PaintPayloadBuffer> {
+        self.themed_paint
+            .as_ref()
+            .filter(|paint| paint.active)
+            .map(|paint| &paint.payloads)
+    }
+
+    /// Exposes the retained payload cache for the current extraction and advances the list revision.
+    pub fn paint_payloads_mut(&mut self) -> &mut PaintPayloadBuffer {
+        self.bump_revision();
+        let paint = self.themed_paint.get_or_insert_with(Box::default);
+        paint.active = true;
+        &mut paint.payloads
     }
 
     /// Records a polygon clip in the active transform, keeping its geometry outside the command.
@@ -546,8 +602,15 @@ impl DrawList {
         opacity: f32,
         paint: QuadPaint,
     ) {
-        let paint = (paint != QuadPaint::default())
-            .then(|| QuadPaintId(push_side_record(&mut self.quad_paint, paint)));
+        let paint = (paint != QuadPaint::default()).then(|| {
+            QuadPaintId(push_side_record(
+                &mut self.quad_paint,
+                QuadPaintRecord {
+                    paint,
+                    gradient: None,
+                },
+            ))
+        });
         self.push(DrawCmd::SdfQuad {
             bounds,
             fill,
@@ -555,6 +618,77 @@ impl DrawList {
             paint,
             opacity,
         });
+    }
+
+    /// Records a quad with a fill from the indexed gradient storage buffer.
+    pub fn push_gradient_quad(
+        &mut self,
+        bounds: Rect,
+        gradient: GradientPayloadIndex,
+        border_width: BorderWidths,
+        opacity: f32,
+        paint: QuadPaint,
+    ) {
+        if let Some(themed) = &mut self.themed_paint {
+            themed.active = true;
+        }
+        let paint = QuadPaintId(push_side_record(
+            &mut self.quad_paint,
+            QuadPaintRecord {
+                paint,
+                gradient: Some(gradient),
+            },
+        ));
+        self.push(DrawCmd::SdfQuad {
+            bounds,
+            fill: Color::TRANSPARENT,
+            border_width,
+            paint: Some(paint),
+            opacity,
+        });
+    }
+
+    /// Records a sprite that samples an indexed background image across `bounds`.
+    /// Returns false if the payload index does not refer to a visible row.
+    pub fn push_bg_image(
+        &mut self,
+        bounds: Rect,
+        index: BgImagePayloadIndex,
+        corners: Corners,
+        opacity: f32,
+        rtl: bool,
+    ) -> bool {
+        let Some(themed) = &mut self.themed_paint else {
+            return false;
+        };
+        let Some(row) = themed.payloads.bg_image(index) else {
+            return false;
+        };
+        let texture = TextureId(row.asset_id);
+        themed.active = true;
+        let paint = TexturePaintId(push_side_record(
+            &mut self.texture_paint,
+            TexturePaintRecord {
+                paint: TexturePaint {
+                    corners,
+                    ..TexturePaint::default()
+                },
+                fit: TextureFit::Fill,
+                bg_image: Some(BgImagePaint {
+                    index,
+                    opacity,
+                    rtl,
+                }),
+            },
+        ));
+        self.push(DrawCmd::Sprite {
+            bounds,
+            texture,
+            uv: UvRect::FULL,
+            tint: Color::WHITE,
+            paint: Some(paint),
+        });
+        true
     }
 
     /// Records a sprite stretched to `bounds` with optional nine-slice and radial paint.
@@ -619,7 +753,11 @@ impl DrawList {
         paint: TexturePaint,
         fit: TextureFit,
     ) -> Option<TexturePaintId> {
-        let record = TexturePaintRecord { paint, fit };
+        let record = TexturePaintRecord {
+            paint,
+            fit,
+            bg_image: None,
+        };
         (record != TexturePaintRecord::default())
             .then(|| TexturePaintId(push_side_record(&mut self.texture_paint, record)))
     }
@@ -736,6 +874,10 @@ impl DrawList {
         self.clip_polygons.clear();
         self.material_bytes.clear();
         self.transforms.clear();
+        if let Some(paint) = &mut self.themed_paint {
+            paint.active = false;
+            paint.payloads.begin_frame();
+        }
     }
 
     /// Starts a new extraction, retaining the previous frames' capacity high-water marks.
@@ -813,6 +955,12 @@ impl DrawList {
                 hash.write(bytemuck::bytes_of(border_width));
                 opacity.to_bits().hash(hash);
                 paint.is_some().hash(hash);
+                let gradient = paint.and_then(|id| self.quad_gradient(id));
+                gradient.is_some().hash(hash);
+                if let Some(row) = gradient.and_then(|index| self.paint_payloads()?.gradient(index))
+                {
+                    hash.write(bytemuck::bytes_of(row));
+                }
                 if let Some(paint) = paint.and_then(|id| self.quad_paint(id)) {
                     hash.write(bytemuck::bytes_of(&paint.border_color));
                     hash.write(bytemuck::bytes_of(&paint.corners));
@@ -838,6 +986,16 @@ impl DrawList {
             } => {
                 hash_texture(hash, bounds, *texture, uv, tint);
                 paint.is_some().hash(hash);
+                if let Some(image) = paint.and_then(|id| self.texture_bg_image(id)) {
+                    image.opacity.to_bits().hash(hash);
+                    image.rtl.hash(hash);
+                    if let Some(row) = self
+                        .paint_payloads()
+                        .and_then(|rows| rows.bg_image(image.index))
+                    {
+                        hash.write(bytemuck::bytes_of(row));
+                    }
+                }
                 paint
                     .and_then(|id| self.texture_fit(id))
                     .unwrap_or_default()

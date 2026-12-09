@@ -4,6 +4,7 @@ use std::sync::{Arc, PoisonError};
 
 use fret_render::{BlendMode, ColorTransfer, Homography2d, Rect};
 
+use super::indexed_paint::IndexedPaint;
 use super::layers::RecordTarget;
 use super::snap::screen_plane;
 use super::uniforms::Globals;
@@ -586,13 +587,20 @@ impl WgpuUiRenderer {
             }
             if active_pipeline != Some(pipeline) {
                 let pipelines = pipelines.expect("pipelines for a drawable batch");
+                let indexed = match pipeline {
+                    Pipeline::GradientQuad => Some(IndexedPaint::Gradient),
+                    Pipeline::BgImage(_) => Some(IndexedPaint::BgImage),
+                    _ => None,
+                };
                 match resources {
                     BatchResources::Quad => {
-                        pass.set_pipeline(if pipeline == Pipeline::SimpleQuad {
-                            &pipelines.simple_quad
-                        } else {
-                            &pipelines.quad
-                        })
+                        pass.set_pipeline(match pipeline {
+                            Pipeline::SimpleQuad => &pipelines.simple_quad,
+                            Pipeline::GradientQuad => {
+                                pipelines.paint(self, target.key, IndexedPaint::Gradient)
+                            }
+                            _ => &pipelines.quad,
+                        });
                     }
                     BatchResources::Sprite(id) | BatchResources::External(id) => {
                         let binding = state.revisions.textures[id]
@@ -604,10 +612,12 @@ impl WgpuUiRenderer {
                             retained.textures.retain(owner);
                         }
                         pass.set_bind_group(1, &binding.group, &[]);
-                        pass.set_pipeline(if matches!(resources, BatchResources::Sprite(_)) {
-                            &pipelines.sprite
-                        } else {
-                            &pipelines.external
+                        pass.set_pipeline(match pipeline {
+                            Pipeline::Sprite(_) => &pipelines.sprite,
+                            Pipeline::BgImage(_) => {
+                                pipelines.paint(self, target.key, IndexedPaint::BgImage)
+                            }
+                            _ => &pipelines.external,
                         });
                     }
                     BatchResources::Glyph { binding, distance } => {
@@ -692,6 +702,13 @@ impl WgpuUiRenderer {
                         }
                     }
                     BatchResources::Inactive | BatchResources::RenderSlot(_) => continue,
+                }
+                if let Some(indexed) = indexed {
+                    let buffers = state
+                        .paint_buffers
+                        .as_ref()
+                        .expect("prepared indexed paint");
+                    pass.set_bind_group(indexed.group(), buffers.binding(indexed), &[]);
                 }
                 active_pipeline = Some(pipeline);
             }

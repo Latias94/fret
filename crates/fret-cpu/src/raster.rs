@@ -281,6 +281,21 @@ impl Frame<'_> {
                 let Some(texture) = self.textures.get(&texture) else {
                     return;
                 };
+                let external = matches!(command, DrawCmd::ExternalTexture { .. });
+                let bg_image = if !external
+                    && let Some(image) = paint.and_then(|id| self.list.texture_bg_image(id))
+                {
+                    let Some(payload) = self
+                        .list
+                        .paint_payloads()
+                        .and_then(|buffer| buffer.bg_image(image.index))
+                    else {
+                        return;
+                    };
+                    Some((image, payload))
+                } else {
+                    None
+                };
                 let paint_params = paint
                     .and_then(|id| self.list.texture_paint(id))
                     .copied()
@@ -296,7 +311,7 @@ impl Frame<'_> {
                     fit: paint
                         .and_then(|id| self.list.texture_fit(id))
                         .unwrap_or_default(),
-                    external: matches!(command, DrawCmd::ExternalTexture { .. }),
+                    external,
                 };
                 paint_pixels(canvas, pixels, |x, y| {
                     let point = local(x, y);
@@ -304,8 +319,12 @@ impl Frame<'_> {
                         return [0.0; 4];
                     }
                     let coverage = clip(x, y).min(clip_coverage(contour, point, derivative));
-                    let color = scale(sprite.sample(point), coverage);
-                    if root && sprite.external {
+                    let sample = match bg_image {
+                        Some((image, payload)) => sprite.sample_bg_image(point, payload, image),
+                        None => sprite.sample(point),
+                    };
+                    let color = scale(sample, coverage);
+                    if root && external {
                         dither_srgb(color, x, y)
                     } else {
                         color

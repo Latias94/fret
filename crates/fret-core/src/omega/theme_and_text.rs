@@ -21,6 +21,66 @@ pub const ENV_TOKEN_SCHEMA: TokenSchemaId = TokenSchemaId(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TokenSlotId(pub u16);
 
+/// Host token values used by retained layout and text shaping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum ThemeMetricValue {
+    /// A self-contained logical length.
+    Length(Length),
+    /// A font weight or line-height multiplier.
+    Number(f32),
+    /// A font family registered with the tree.
+    FontFamily(u32),
+    /// Inline alignment.
+    Alignment(Alignment),
+    /// Font slant.
+    FontStyle(FontStyle),
+    /// An OpenType numeric feature selection.
+    Bool(bool),
+    /// A language registered with the tree, or no language.
+    Locale(Option<u16>),
+    /// The text's overflow wrapping policy.
+    OverflowWrap(OverflowWrap),
+}
+
+/// The affected property classes and schema masks for a theme context switch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeScopeDiff {
+    /// Paint depends on the switched context.
+    pub paint: bool,
+    /// Schemas with changed shaping or measurement tokens.
+    pub metrics: [u64; 4],
+    /// Schemas with changed layout tokens.
+    pub layout: [u64; 4],
+}
+
+impl ThemeScopeDiff {
+    /// Affects only paint. Direct paint tokens are resolved during extraction.
+    pub const PAINT: Self = Self {
+        paint: true,
+        metrics: [0; 4],
+        layout: [0; 4],
+    };
+
+    pub(crate) fn has_geometry(self) -> bool {
+        self.metrics != [0; 4] || self.layout != [0; 4]
+    }
+
+    pub(crate) fn exclude_schemas(&mut self, schemas: [u64; 4]) {
+        for (index, excluded) in schemas.into_iter().enumerate() {
+            self.metrics[index] &= !excluded;
+            self.layout[index] &= !excluded;
+        }
+    }
+}
+
+impl TokenSchemaId {
+    /// Tests this schema's bit in a theme schema mask.
+    pub const fn is_in(self, mask: [u64; 4]) -> bool {
+        mask[(self.0 >> 6) as usize] & (1 << (self.0 & 63)) != 0
+    }
+}
+
 const TOKEN_INK_BIT: u32 = 1 << 30;
 const DYNAMIC_INK_BIT: u32 = 1 << 31;
 const INK_TAG_MASK: u32 = TOKEN_INK_BIT | DYNAMIC_INK_BIT;
@@ -212,6 +272,22 @@ impl Default for TextMetrics {
 }
 
 impl TextMetrics {
+    pub(crate) fn depends_on(self, mask: [u64; 4]) -> bool {
+        fn changed(field: MetricField<impl Copy>, mask: [u64; 4]) -> bool {
+            matches!(field, MetricField::Token(schema, _) if schema.is_in(mask))
+        }
+        changed(self.font_family, mask)
+            || changed(self.font_size, mask)
+            || changed(self.font_weight, mask)
+            || changed(self.line_height, mask)
+            || changed(self.text_align, mask)
+            || changed(self.font_style, mask)
+            || changed(self.font_numeric, mask)
+            || changed(self.letter_spacing, mask)
+            || changed(self.lang, mask)
+            || changed(self.overflow_wrap, mask)
+    }
+
     /// Inherits each unoverridden field from the parent, including its token provenance.
     pub fn inherit(self, parent: Self, overrides: OmegaNodeFlags) -> Self {
         macro_rules! field {
@@ -256,28 +332,43 @@ impl TextMetrics {
 /// Interns structurally equal typography records. Existing records retain their indices.
 #[derive(Debug, Default)]
 pub struct TextMetricsPool {
-    entries: Vec<TextMetrics>,
+    entries: Vec<(TextMetrics, OmegaNodeFlags)>,
 }
 
 impl TextMetricsPool {
     /// Returns the index for these metrics, inserting a record only when no equal one exists.
     /// Non-finite literals, node-local `Length::Calc` handles, and allocation failures return `None`.
     pub fn intern(&mut self, metrics: TextMetrics) -> Option<u32> {
+        self.intern_masked(metrics, OmegaNodeFlags::TYPOGRAPHY_OVERRIDES)
+    }
+
+    pub(crate) fn intern_masked(
+        &mut self,
+        metrics: TextMetrics,
+        present: OmegaNodeFlags,
+    ) -> Option<u32> {
         if !metrics.is_pool_valid() {
             return None;
         }
-        if let Some(index) = self.entries.iter().position(|entry| *entry == metrics) {
+        let entry = (metrics, present);
+        if let Some(index) = self.entries.iter().position(|existing| *existing == entry) {
             return Some(index as u32);
         }
         let index = u32::try_from(self.entries.len()).ok()?;
         self.entries.try_reserve(1).ok()?;
-        self.entries.push(metrics);
+        self.entries.push(entry);
         Some(index)
     }
 
     /// Reads an interned metrics record by its pool index.
     pub fn get(&self, id: u32) -> Option<&TextMetrics> {
-        self.entries.get(id as usize)
+        self.entries.get(id as usize).map(|entry| &entry.0)
+    }
+
+    pub(crate) fn present(&self, id: u32) -> OmegaNodeFlags {
+        self.entries
+            .get(id as usize)
+            .map_or_else(OmegaNodeFlags::empty, |entry| entry.1)
     }
 
     /// Interns the ten effective metrics and inherits the parent's ink unless color is overridden.
@@ -329,7 +420,7 @@ pub struct ThemeScopeEntry {
 impl ThemeScopeEntry {
     /// Tests the override bit for a token schema.
     pub const fn overrides_schema(&self, schema: TokenSchemaId) -> bool {
-        self.overridden_schemas[(schema.0 >> 6) as usize] & (1 << (schema.0 & 63)) != 0
+        schema.is_in(self.overridden_schemas)
     }
 
     /// Returns whether this scope masks every changed schema in its lexical parent.
@@ -448,16 +539,43 @@ impl ThemeScopePool {
     /// Resolves a schema against the nearest overriding scope or the root token tables.
     pub fn context_for_schema(
         &self,
-        mut id: ThemeScopeId,
+        id: ThemeScopeId,
         schema: TokenSchemaId,
     ) -> Option<ThemeContextId> {
+        Some(self.get(self.scope_for_schema(id, schema)?)?.ctx)
+    }
+
+    pub(crate) fn scope_for_schema(
+        &self,
+        mut id: ThemeScopeId,
+        schema: TokenSchemaId,
+    ) -> Option<ThemeScopeId> {
         loop {
             let entry = self.get(id)?;
             match entry.parent {
                 Some(parent) if !entry.overrides_schema(schema) => id = parent,
-                _ => return Some(entry.ctx),
+                _ => return Some(id),
             }
         }
+    }
+
+    pub(crate) fn set_parent(&mut self, id: ThemeScopeId, parent: Option<ThemeScopeId>) -> bool {
+        let mut ancestor = parent;
+        while let Some(scope) = ancestor {
+            if scope == id {
+                return false;
+            }
+            let Some(entry) = self.get(scope) else {
+                return false;
+            };
+            ancestor = entry.parent;
+        }
+        let Some(ThemeScopeSlot::Live { entry, .. }) = self.entries.get_mut(usize::from(id.0))
+        else {
+            return false;
+        };
+        entry.parent = parent;
+        true
     }
 
     /// Reclaims a scope with no child scopes and zero active holder references (`retain`/`release`).
@@ -566,6 +684,8 @@ bitflags! {
 }
 
 impl OmegaNodeFlags {
+    pub(crate) const TYPOGRAPHY_OVERRIDES: Self = Self::from_bits_retain(((1 << 11) - 1) << 9);
+
     /// Marks theme-dependent geometry and returns whether the lexical parent still needs marking.
     pub fn mark_subtree_uses_theme_geom(&mut self) -> bool {
         let already_marked = self.contains(Self::SUBTREE_USES_THEME_GEOM);

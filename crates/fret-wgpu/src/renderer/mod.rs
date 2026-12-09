@@ -4,6 +4,7 @@ mod admission;
 mod backdrop;
 mod clip;
 mod geometry;
+mod indexed_paint;
 mod instances;
 mod layers;
 mod pipeline;
@@ -22,7 +23,8 @@ use std::sync::{Arc, Mutex};
 
 use fret_render::glyph::DEFAULT_GLYPH_DISPLAY_TRANSFER;
 use fret_render::{
-    BatchBreakCounts, BlendMode, ColorTransfer, DrawListCacheKey, MaterialId, TextureId, UiSurface,
+    BatchBreakCounts, BlendMode, ColorTransfer, DrawListCacheKey, MaterialId, PaintPayloadCacheKey,
+    TextureId, UiSurface,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
@@ -36,6 +38,7 @@ pub use backdrop::BackdropSource;
 use backdrop::{BackdropDraw, BackdropPipelines, BackdropState};
 use clip::ClipState;
 pub use fret_render::{QUAD_SHADER_PRELUDE, glyph::GammaParams};
+use indexed_paint::PaintBuffers;
 pub use layers::LayerPrepass;
 pub(crate) use layers::bucket_extent;
 use layers::{LayerGeometry, LayerState};
@@ -54,12 +57,21 @@ use uniforms::Uniforms;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn noop_device() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+    noop_device_with_limits(wgpu::Limits::default())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn noop_device_with_limits(limits: wgpu::Limits) -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::NOOP;
     desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
     let instance = wgpu::Instance::new(desc);
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .unwrap();
     (adapter, device, queue)
 }
 
@@ -164,6 +176,9 @@ pub enum RenderError {
     /// The frame exceeds the device's storage binding limit for instance data.
     #[error("the frame's instance data exceeds the device storage binding limit")]
     InstanceBufferFull,
+    /// The frame exceeds the device's storage binding limit for an indexed paint table.
+    #[error("an indexed paint table exceeds the device storage binding limit")]
+    PaintBufferFull,
     /// The frame exceeds a device limit for uniform storage or dynamic offsets.
     #[error("the frame uniforms exceed the device buffer or dynamic offset limit")]
     UniformBufferFull,
@@ -206,6 +221,9 @@ pub enum RenderError {
     /// The adapter or device lacks the renderer's required bindings or limits.
     #[error("adapter or device lacks the storage and dynamic uniform bindings required by Fret")]
     UnsupportedDevice,
+    /// The device lacks bindings required by an indexed paint pipeline.
+    #[error("the device lacks the additional bindings required for indexed paint")]
+    UnsupportedIndexedPaint,
     /// The device has no suitable compositing target for isolated layers.
     #[error("no supported blendable and filterable color target for isolated layers")]
     UnsupportedLayerTarget,
@@ -288,7 +306,7 @@ pub struct FrameStats {
     pub draw_calls: u32,
     /// Counts grouped by the reason for each draw boundary.
     pub batch_breaks: BatchBreakCounts,
-    /// Bytes uploaded to instance storage, including shared clip and decoration records.
+    /// Bytes uploaded to instance, clip, decoration, and indexed paint storage.
     pub instance_upload_bytes: u64,
     /// Public text and vector icon rasterizations, including attempts producing no ink.
     pub atlas_rasterizations: u32,
@@ -393,6 +411,7 @@ struct Geometry {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PrepareSignature {
     draw_list: DrawListCacheKey,
+    paint_payloads: Option<PaintPayloadCacheKey>,
     logical_size: (f32, f32),
     scale: f32,
     world_space: bool,
@@ -446,6 +465,7 @@ impl PreparedPass {
 pub struct UiPassState {
     renderer_id: Arc<()>,
     frame_buffers: FrameBuffers,
+    paint_buffers: Option<Box<PaintBuffers>>,
     uniforms: Mutex<Uniforms>,
     geometry: Geometry,
     resources: Vec<BatchResources>,
@@ -475,6 +495,7 @@ impl UiPassState {
     /// Prepare again before recording. Commands already submitted retain their resources.
     pub fn purge_vram(&mut self) {
         self.prepared = None;
+        self.paint_buffers = None;
         self.drop_compositing_targets();
         self.resources.clear();
         self.revisions.textures.clear();
@@ -639,6 +660,7 @@ impl WgpuUiRenderer {
         UiPassState {
             renderer_id: Arc::clone(&self.id),
             frame_buffers: FrameBuffers::new(&self.device),
+            paint_buffers: None,
             uniforms: Mutex::default(),
             geometry: Geometry::default(),
             resources: Vec::new(),

@@ -823,6 +823,10 @@ impl NodeId {
 }
 
 impl UiTree {
+    pub(crate) fn clear_semantic_announcement_for_exit(&mut self, id: NodeId) {
+        self.a11y_changes.announcements.clear(id);
+    }
+
     /// Associates a controller-owned description (such as a tooltip) with its anchor.
     /// Changing or removing this edge leaves authored and primary-controller links intact.
     pub fn set_control_description_anchor(&mut self, description: NodeId, anchor: Option<NodeId>) {
@@ -1489,7 +1493,7 @@ impl UiTree {
                 }
             }
         }
-        if let Some(text) = kind.text_content() {
+        if let Some(text) = self.text_content(id) {
             let rich_text = matches!(text, crate::text::TextContent::Rich(_));
             let text = || match text {
                 crate::text::TextContent::Plain(text) => SmolStr::new(text),
