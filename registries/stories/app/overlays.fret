@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "app.overlays", "title": "App overlays", "symbols": ["AlertDialog", "CommandPalette", "ContextMenu", "Button", "Submenu", "ToastViewport", "Toast"], "viewport": [720, 760]}
+// fret-story {"schema": 1, "id": "app.overlays", "title": "App overlays", "symbols": ["AlertDialog", "CommandPalette", "ContextMenu", "Button", "Submenu", "ToastViewport", "Toast", "UndoToast"], "viewport": [720, 760]}
 @fret(1)
 
 @story("app.overlays")
@@ -12,6 +12,7 @@ import "_themes.fret"
 
 state alert_open: Bool = false
 state toast_open: Bool = true
+state undo_open: Bool = true
 state selection: RowKey = "None"
 state commands: List<CommandItem> = [
     { id: "save", label: "Save draft" },
@@ -45,6 +46,17 @@ export template Story {
             font-family: $(font.ui)
         }
         ToastViewport
-        Toast(open: toast_open, title: "Draft saved")
+        Toast(open: toast_open, title: "Draft saved", tone: Success)
+        UndoToast(
+            open: undo_open,
+            title: "Archived 'fret-native-studio'",
+            remaining: 0.65,
+        ) {
+            on undo => {
+                set selection = "undo"
+                set undo_open = false
+            }
+            on dismiss => set undo_open = false
+        }
     }
 }

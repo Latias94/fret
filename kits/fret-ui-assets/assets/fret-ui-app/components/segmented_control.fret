@@ -79,7 +79,7 @@ style (.app-segments-item:is(:invalid, .invalid, [data-visual-invalid]):focus-vi
 }
 style (.app-segments-caption) {
     min-width: 0px
-    color: $(text.primary)
+    color: $(text.secondary)
     font-family: $(font.ui)
     font-size: $(font.size-sm)
     font-weight: 500
@@ -87,6 +87,9 @@ style (.app-segments-caption) {
     wrap: false
     text-box-trim: "cap-alphabetic"
     pointer-filter: "ignore-tree"
+}
+style (.app-segments-caption[data-state="checked"]) {
+    color: $(text.primary)
 }
 style (.app-segments-caption:disabled) {
     color: $(text.disabled)

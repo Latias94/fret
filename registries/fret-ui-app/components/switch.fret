@@ -63,8 +63,8 @@ style (.app-switch-track) {
     pointer-filter: "ignore-tree"
 }
 style (.app-switch-track[data-state="on"]) {
-    bg: $(accent.primary)
-    border-color: $(accent.primary)
+    bg: $(accent.selection)
+    border-color: $(accent.selection)
 }
 style (.app-switch-track:disabled) {
     bg: $(surface.elevated)
@@ -81,7 +81,8 @@ style (.app-switch-thumb) {
 // Track width minus thumb width, both borders, and combined inline padding.
 style (.app-switch-thumb[data-state="on"]) {
     translate-x: 18 - $(space.xs)
-    bg: $(text.on-accent)
+    bg: $(text.on-selection)
+    box-shadow: "none"
 }
 style (.app-switch-thumb[data-state="on"]:rtl) {
     translate-x: $(space.xs) - 18

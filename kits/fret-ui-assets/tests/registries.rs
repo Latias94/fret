@@ -1687,6 +1687,10 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
             pack.load("@fret-ui/stories/app/tag_input.fret"),
             (560.0, 420.0),
         ),
+        (
+            pack.load("@fret-ui/stories/app/overlays.fret"),
+            (720.0, 760.0),
+        ),
     ];
     let story_manifests: Vec<_> = stories
         .iter()
@@ -2539,11 +2543,11 @@ fn official_checkbox_and_switch_parts_follow_the_shared_value() {
     assert!(checked_x > rest_x);
     assert_eq!(
         tester.tree.style(indicator).unwrap().background,
-        token(&tester, "$accent.primary")
+        token(&tester, "$accent.selection")
     );
     assert_eq!(
         tester.tree.style(thumb).unwrap().background,
-        token(&tester, "$text.on-accent")
+        token(&tester, "$text.on-selection")
     );
     assert!(tester.tree.kind(keyed(&tester, "checkbox_glyph")).is_some());
     for control in [checkbox, switch] {

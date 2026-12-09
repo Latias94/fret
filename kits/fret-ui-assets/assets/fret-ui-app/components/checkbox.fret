@@ -57,8 +57,8 @@ style (.app-checkbox-mark) {
     pointer-filter: "ignore-tree"
 }
 style (.app-checkbox-mark:not([data-state="unchecked"])) {
-    bg: $(accent.primary)
-    border-color: $(accent.primary)
+    bg: $(accent.selection)
+    border-color: $(accent.selection)
 }
 style (.app-checkbox-mark:is(.invalid, [data-visual-invalid])) {
     border-color: $(status.danger)
@@ -89,7 +89,7 @@ style (.app-checkbox-glyph-slot[data-state="unchecked"]) {
 style (.app-checkbox-glyph) {
     width: 12px
     height: 12px
-    color: $(text.on-accent)
+    color: $(text.on-selection)
     display: "none"
 }
 style (.app-checkbox-glyph.check[data-state="checked"]) {

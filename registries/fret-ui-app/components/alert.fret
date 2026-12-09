@@ -9,6 +9,10 @@ style (.app-status-tint[tone=Success]) { bg: $(status.success-tint) }
 style (.app-status-tint[tone=Warning]) { bg: $(status.warning-tint) }
 style (.app-status-tint[tone=Danger]) { bg: $(status.danger-tint) }
 style (.app-status-tint[tone=Info]) { bg: $(status.info-tint) }
+style (.app-status-border[tone=Success]) { border-color: $(status.success-border) }
+style (.app-status-border[tone=Warning]) { border-color: $(status.warning-border) }
+style (.app-status-border[tone=Danger]) { border-color: $(status.danger-border) }
+style (.app-status-border[tone=Info]) { border-color: $(status.info-border) }
 style (.app-status-ink[tone=Success]) { color: $(status.success-ink) }
 style (.app-status-ink[tone=Warning]) { color: $(status.warning-ink) }
 style (.app-status-ink[tone=Danger]) { color: $(status.danger-ink) }
@@ -49,7 +53,7 @@ export template Alert {
     param tone: StatusTone = Info
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &alert export @part(root) ...root @fact(tone, tone) {
-        class: "app-alert app-status-tint"
+        class: "app-alert app-status-tint app-status-border"
         role: match (tone) { Danger => "alert", _ => "status" }
         aria-live: match (tone) { Danger => "assertive", _ => "polite" }
         labelled-by: "#alert_title"
@@ -71,6 +75,14 @@ export template Alert {
                 }
             }
             slot default
+        }
+        if (has_slot("actions")) {
+            row &alert_actions @part(actions) {
+                flex-shrink: 0
+                align-items: "center"
+                gap: $(space.xs)
+                slot actions
+            }
         }
     }
 }

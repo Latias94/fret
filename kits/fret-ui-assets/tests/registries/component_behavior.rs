@@ -1389,6 +1389,7 @@ fn app_button_variants_press_immediately_and_keep_legible_affordances() {
             Button &outline(label: "Outline", variant: Outline)
             Button &ghost(label: "Ghost", variant: Ghost, size: Lg)
             Button &danger(label: "Delete", variant: Destructive)
+            Button &danger_solid(label: "Purge", variant: DestructiveSolid)
             "#,
             DataStore::new(),
         );
@@ -1424,6 +1425,7 @@ fn app_button_variants_press_immediately_and_keep_legible_affordances() {
             ("outline", "Outline"),
             ("ghost", "Ghost"),
             ("danger", "Delete"),
+            ("danger_solid", "Purge"),
         ] {
             let finder = Finder::Label(label).and(Finder::Role(SemanticsRole::Button));
             let id = only(&tester, &finder);
@@ -1438,7 +1440,7 @@ fn app_button_variants_press_immediately_and_keep_legible_affordances() {
                 assert!(contrast_over(ink, fill) >= 4.5, "{theme}/{which}");
                 match which {
                     "ghost" => assert_eq!(style.border_color.a, 0.0),
-                    "solid" | "danger" => {
+                    "solid" | "danger_solid" => {
                         assert!(
                             contrast_over(style.background, raised) >= 3.0,
                             "{theme}/{which}"
@@ -1450,6 +1452,15 @@ fn app_button_variants_press_immediately_and_keep_legible_affordances() {
             };
             assert_paint(&tester);
             if which == "danger" {
+                let style = tester.tree.style(id).unwrap();
+                assert_eq!(style.background, token(&tester, "$status.danger-tint"));
+                assert_eq!(style.border_color, token(&tester, "$status.danger-border"));
+                assert_eq!(
+                    tester.tree.style(caption).unwrap().text_color,
+                    token(&tester, "$status.danger-ink")
+                );
+            }
+            if which == "danger_solid" {
                 let style = tester.tree.style(id).unwrap();
                 assert_eq!(style.background, token(&tester, "$status.danger-solid"));
                 assert_eq!(
