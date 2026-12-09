@@ -1,7 +1,8 @@
-# Plan 23: Route Ω `@fret(1)` Language, Binary ABI (`v1.0-final`) and Runtime Cutover
+# Plan 23: Route Ω `@fret(1)` Full-Repository, Layout, Component Library & Ecosystem Cutover
 
 > **Status**: Active (`feat/omega-v1`)
-> **Authoritative Specs**:
+> **Policy**: Pre-release fearless refactor — **zero legacy dual-track**, **zero compatibility forks**, **delete obsolete code**, **collapse all pre-release `v2`/`v3`/legacy version forks back to canonical `v1`**, **Fix Once, Ratchet Forever** (every authoring/migration friction point is captured immediately into `fret check` lints, `fret fmt`, `fret preview --check` oracles, or `tools/check_boundaries.py`), and periodically `git fetch origin main` & merge upstream `origin/main` improvements cleanly.
+> **Authoritative Frozen Specs**:
 > - [Core Language and Layout Specification (`v1.0-final`)](../fret-language-spec.md)
 > - [Package Manifest, Binary Container ABI, and Mod Evolution Specification (`v1.0-final`)](../fret-pkg-abi-spec.md)
 
@@ -14,51 +15,111 @@
    - Zero `taffy::*` re-exports in public host APIs (`ViewportMetrics.direction` uses `fret_core::Direction { Ltr = 0, Rtl = 1 }`).
    - Exact version pin `taffy = "=0.16.1"` with `default-features = false, features = ["std", "flexbox", "grid", "calc"]`.
    - Dedicated `crates/fret-core/tests/taffy_invariants_canary.rs` verifying all 6 white-box assumptions in `< 50 ms` on every CI run.
-3. **Delegation & Boundary Discipline**:
-   - Register every new crate (`crates/fret-loader`) in root `Cargo.toml` and `tools/check_boundaries.py`.
-   - High-cyber binary/sandbox/crypto/security validation (`fret-loader`, two-level `Secret` audit) receives line-by-line review and adversarial regression tests; cohesive low-cyber waves execute via isolated worktrees (`--no-incremental --target-dir <worktree>/target`, keeping `sccache` active).
+   - Enforced mechanically by `check_taffy_encapsulation` in `tools/check_boundaries.py`.
+3. **Zero Legacy Tech Debt & Version Unification**:
+   - Remove legacy CSS-like selector/cascade authoring (`layer base`, `style (.cls:hover)`, `@style-facts`, `$(token)`, multi-slot `min-width`/`width`/`max-width`, `flex-direction`) instead of maintaining dual models.
+   - Collapse all pre-release `v2`/`v3` or compatibility version suffixes cleanly back to canonical `v1` (single `@fret(1)` language revision and single `.fretb`/`.fretpak` ABI v1).
+   - Record every migration friction point into `fret check` lints, `fret fmt`, `fret preview --check` oracles, or `tools/check_boundaries.py` ratchets in the same change.
+4. **Delegation, Boundary & Remote Verification Discipline**:
+   - Register every new crate (`crates/fret-loader`, `crates/fret-compiler`) in root `Cargo.toml` and `tools/check_boundaries.py`.
+   - High-cyber binary/sandbox/crypto/security code receives line-by-line review and adversarial regression tests; orthogonal waves run in parallel T0 worktrees with `--no-incremental --target-dir <worktree>/target` while keeping persistent `sccache` active.
+   - All real-GPU/window tests (`pixel_tests`, `pixel_goldens`, `wave5c_upload_scroll`, `wave6_plan15a`) run via remote Metal verification on a display-equipped macOS host and undergo visual screenshot inspection before locking baselines.
 
 ## Execution Waves
 
 ```mermaid
 flowchart TD
-  W0["Wave 0: English Specs & Plan Cutover (Done)"] --> W1A["Wave 1A: fret-syntax Route Omega Lexer & Typed CST"]
-  W0 --> W1B["Wave 1B: crates/fret-loader Zero-Unsafe .fretb/.fretpak Verifier"]
-  W1A --> W2["Wave 2: fret-data Manifest, Two-Level Secret Typechecker, Theme/Skin Compiler & .fretb Emitter"]
-  W1B --> W2
-  W2 --> W3["Wave 3: fret-core + fret-wgpu/fret-cpu (Direction, StrRef Scratch, ThemeScopePool, SSBO, 12-Pool Watermark, Taffy 6-Probe Canary)"]
-  W3 --> W4["Wave 4: fret-base + kits/{fret-bindgen, fret-cli, fret-lsp, fret-tooling}"]
-  W4 --> W5["Wave 5: Registries, Examples, GPU Goldens, Fuzz Corpus & Main Merge Gate"]
+  W0["Wave 0: Frozen Specs & Plan (Done)"] --> W1A["Wave 1A: fret-syntax Route Omega CST (Done)"]
+  W0 --> W1B["Wave 1B: fret-loader Zero-Unsafe ABI v1 Verifier (Done)"]
+  W0 --> W3A["Wave 3A: fret-core::omega + Taffy Canary + Boundary Ratchet (Done)"]
+  W0 --> W3B["Wave 3B: fret-render PaintPayloadBuffer SSBO (Done)"]
+  W0 --> W6A["Wave 6A: Editors (tree-sitter-fret, VS Code, Zed)"]
+  W1A --> W2A["Wave 2A: fret-compiler Foundation (BLAKE3, fret.toml, Lints) (Done)"]
+  W1B --> W2A
+  W2A --> W2B["Wave 2B: fret-compiler Linker, Secret, .fretb/.fretpak Emitter, semver-check"]
+  W3A --> W3C["Wave 3C: UiTree Omega Runtime & GPU/CPU SSBO Pipeline"]
+  W3B --> W3C
+  W3C --> SYNC["Sync origin/main (Wave C0 + R7-A/B/C)"]
+  W2B --> SYNC
+  SYNC --> W3D["Wave 3D: fret-core Route Omega Layout Solver Cutover (solve.rs + NodeStyle)"]
+  W3D --> W2C["Wave 2C: fret-data Clean Cutover + fret-base/a11y/devtools/inspector/driver/host"]
+  W2C --> W4["Wave 4: CLI (check, build, fmt, semver-check), LSP, Bindgen, Test & Domain Kits"]
+  W4 --> W5["Wave 5: 177 Registries (4 Batches) + Examples + MacBook Metal GPU Goldens"]
+  W5 --> W6B["Wave 6B: Bridges (Bevy), FFI (fret-ffi) & Site/WASM Demos"]
+  W6A --> W7["Wave 7: Fuzz, Benches, Anti-Legacy Ratchet, Docs/ADRs/Skills & Main Merge Gate"]
+  W6B --> W7
 ```
 
-### Wave 1A — `crates/fret-syntax` (Route Ω `@fret(1)` Frontend)
-- **Owned**: `crates/fret-syntax/`
-- **Scope**:
-  - Frozen lexical envelope (`§1.1`–`§1.2`): UTF-8 BOM, Bidi/zero-width/C0/C1 rejection, nested block comments (`HardNL` when multi-line in `Hard` mode, `E105`), closed 22 reserved words (`V`, `T`, `BindableV`, `SymId`, `MemberId`), whole-word `COLOR` (`E103`) and 16 closed numeric unit suffixes (`E104`), balanced-delimiter `f"..."` with `FMT_PRECISION`, `?.` maximal munch, `>=` / `>>=` angle-list splitting.
-  - Complete self-contained 122-production lossless typed CST parser (`§1.3`–`§1.4`) obeying the 4-delimiter `nl_mode` stack and 9 exact LL(2) points, zero `Trees` token soup for `@fret(1)` (tolerant `TokenTree` only for unknown `@fret(N)`).
-  - Full unit test matrix parsing all 3 production exemplars (`StudioWorkbench`, `InventoryTransfer` + `@mod override` + `StreamerLobbyBadge`, `PhantomHud`) round-trip losslessly, plus negative tests for `E103`/`E104`/`E105`/`E108` and lookahead boundaries.
+### Completed Waves
+- **Wave 0 (`b73f6aca`)**: Frozen English [Language Spec](../fret-language-spec.md) & [Pkg/ABI Spec](../fret-pkg-abi-spec.md), cleaned legacy plans.
+- **Wave 1A (`34de5a11`)**: `crates/fret-syntax` — complete `@fret(1)` lexer, lossless typed CST (148 EBNF defs, all 17 directives, 9 LL(2) points, incremental `delimiter_depth`, 3 production exemplars).
+- **Wave 1B (`8e400e93`, `9f57e89a`)**: `crates/fret-loader` — zero-`unsafe`, zero-panic, zero-ambient-I/O `.fretb`/`.fretpak` verifier covering `0x01..=0x0E`, `0x0A` 5-table `HostBusBindings`, `0x04` non-recursive `TypeTable`, all 32 `0x0D` opcodes, and adversarial regression tests.
+- **Wave 2A (`9c6f79b9`)**: `crates/fret-compiler` foundation — pure-Rust zero-panic `blake3.rs` (cross-verified 0 B..100 KiB against official C reference), hostless `PackageFs`, `fret.toml` (`E601`/`E603`/`E604`/`E507`/`E608`/`E609`), Cargo-style `[lints]`/`[workspace.lints]` + priority/`forbid`, manifest health lints, and `fret-syntax` bridge.
+- **Wave 3A (`abfec441`, `f00da320`)**: `crates/fret-core::omega` kernel, exact `taffy = "=0.16.1"` pin, zero-leakage `fret_core::Direction`, 6-probe `taffy_invariants_canary.rs`, `allocation_counter == 0` 120Hz test, and `check_taffy_encapsulation` ratchet.
+- **Wave 3B (`6e4be994`)**: `crates/fret-render::PaintPayloadBuffer` (`GpuGradientPayload` 176 B, `GpuBgImagePayload` 48 B, dual-`@theme` cache, interleaved slot reuse, HDR premultiply, `f64`-safe nine-slice clamping).
 
-### Wave 1B — `crates/fret-loader` (Zero-`unsafe` `.fretb` / `.fretpak` Container Verifier)
-- **Owned**: `crates/fret-loader/` (+ workspace registration in `Cargo.toml` and `tools/check_boundaries.py`)
-- **Scope**:
-  - Hostless `#![forbid(unsafe_code)]`, zero-panic, zero-ambient-I/O crate depending solely on `core`/`std` (no `fret-syntax`, no `taffy`, no `wgpu`).
-  - Full implementation of `docs/fret-pkg-abi-spec.md` `§3`–`§5`: `SafeBytes`, `verify_fretpak_envelope`, `verify_fretb_envelope`, `StaticAdmissionSummary::decode_48b`, `check_mod_admission_and_semver`, `verify_static_rgba_slot`, `verify_mod_motion_timing`, `InkSlotId` & `verify_and_relocate_rom_ink`, `TextStyleTokenSlots::decode_verify_and_relocate`, frozen `TypeId(0..=21)` & `builtin_coarse_ty`, `verify_type_table` (non-recursive `O(N+E)` acyclicity + fixed-point taint), `relocate_type_id`, `ImportedTokenSlotDesc` & `verify_imported_token_slot`, `verify_flat_expr_dag_directory`, `verify_single_flat_expr_dag` (all 32 opcodes `0x01..=0x20`, `ABI-R7-1`..`R7-4`, `ABI-F1`..`F4`), plus `0x0A HostBusBindings` 5-table parser (`EntryPortDesc`) and 12-pool `PoolRelocationBase`.
-  - Complete adversarial test suite (including all round 1–7 & `ABI-F1`–`F4` penetration PoCs) + `wasm32-unknown-unknown` target check.
+### Active & Upcoming Waves
 
-### Wave 2 — `crates/fret-data` (Manifest, Semantic Linker, Two-Level `Secret`, `.fretb` Emitter)
-- `fret.toml` / `fret.lock` exact-case discovery (`E601`), `[exports]`/`[fonts]`/`[assets]`/`[i18n]`/`[lints]` (`E602`–`E607`), `[workspace.lints]` + `allow | warn | deny | forbid` + `priority` inheritance (never downgrading `E1xx`–`E6xx` hard errors), three-role `library|app|mod` checks (`E507`, `E615`, `E616`).
-- Cargo-grade manifest health lints: `unused_dependency`, `unused_workspace_dependency`, `unused_asset_glob`, `unused_font_family`, `unused_i18n_key`, `missing_font_fallback`, `missing_locale_font_override`, `overbroad_mod_target_version`, and `--locked` lockfile drift checks.
-- Two-level `Secret<U>` / `ContainsSecret(τ)` monomorphized taint audit (`E501`, `E506`), expression-level `Theme` inheritance (`E409`, `E413`), pure-static `Skin`/`Keyframes` (`E504`, `E505`, `E416`, `E417`), three-state `inout` & HIR `<=>?` spine stripping (`E407`, `E414`, `E415`), `E410` slot cardinality & repetition, `E412` strict-subset forwarding, `HostSchemaHash` / `TargetPkgIdHash`, ABI evolution diff data (`fret semver-check`), and deterministic `.fretb` / `.fretpak` emission validated round-trip by `fret-loader`.
+#### Wave 2B — `crates/fret-compiler` Full Compilation Pipeline *(In Progress)*
+- `src/linker.rs` (intra/cross-package import resolution, `[exports]`, role matrix `E507`, cycles `E602`, diamond major conflict `E615`, `BLAKE3_64` collision `E616`, cross-package `enum` `E213`).
+- `src/typecheck.rs` (two-level `Secret<U>` / `ContainsSecret(τ)` lattice `E501`/`E506`, expression-level `Theme` `E409`/`E413`, pure-static `Skin`/`Keyframes` `E504`/`E505`/`E416`/`E417`, three-state `inout` `<=>?`, `E410`/`E412`, `E210` `f"..."`, and Route Ω source lints wired through `manifest.lints`).
+- `src/emit.rs` (deterministic `.fretb` + `.fretpak` emitter verified round-trip by `fret-loader`, compiling all 3 frozen §6 production exemplars).
+- `src/semver_check.rs` (`AbiSnapshot` & `diff_app_abi` for `fret semver-check`).
 
-### Wave 3 — `crates/fret-core`, `crates/fret-render`, `crates/fret-wgpu`, `crates/fret-cpu`
-- Pin `taffy = "=0.16.1"`, introduce `fret_core::Direction` (zero `taffy::*` leakage), add `crates/fret-core/tests/taffy_invariants_canary.rs` (all 6 white-box probes), and add Taffy exact-pin / zero-leakage checks to `tools/check_boundaries.py`.
-- Land `StrRef` + `frame_scratch_bytes` zero-alloc steady-state string formatting, 8 B/node 11-property typography inheritance + leaf `TextLeafPayload`, four-state `InkSlotId`, `ThemeScopePool(u16)` + `LexicalScopeFrame` + `SUBTREE_USES_THEME_GEOM`, single-pass `@portal`/`@anchor_to` overlay plane, `split_scope` 9-slot anti-ghosting, `IS_EXITING_SNAPSHOT`, 12-pool Mod mount/rollback & `ModRuntimeLedger`, and `(TemplateId, ThemeContextId)` `PaintPayloadBuffer` SSBO in `fret-wgpu` / `fret-cpu`.
-- Enforce compiler-checked zero-panic clippy gates (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing`) on `fret-loader` and `fret-core::omega`, plus `[workspace.lints.cargo]` `unused_dependencies = "warn"` on the Fret Rust workspace.
+#### Wave 3C — `UiTree` Omega Runtime & GPU/CPU SSBO Pipeline *(In Progress)*
+- Wire `FrameScratchBytes`/`StrRef` zero-alloc text updates, `ThemeScopePool`, `TextMetricsPool`, `NodeTypographySlots`, `IS_EXITING_SNAPSHOT` input/a11y isolation, `SplitCachePool`, and `ModRuntimeLedger` into `UiTree`.
+- Carry `PaintPayloadBuffer` SSBO slices in `DrawList`, add dirty-gated SSBO upload caching in `fret-wgpu` (`QuadInstance <= 64 B`, fixed 5-shader `BUILTIN_WGSL_MANIFEST`), and matching software raster parity in `fret-cpu`.
+- Verify `fret-wgpu` shaders/uploads on remote Metal GPU (`pixel_tests`, `wave5c_upload_scroll`, `wave6_plan15a`).
 
-### Wave 4 & Wave 5 — `fret-base`, `kits/*`, `registries/`, `examples/`, and Full Gate
-- Update `fret-base`, `fret-bindgen` (5-table `0x0A` including `EntryPortDesc`), `fret-cli`, `fret-lsp`, `fret-tooling`, and `fret-test` to Route Ω `@fret(1)` and `.fretb` ABI v1.
-- Redesign `fret-tooling` / `fret check` / `fret semver-check` for Route Ω:
-  - Retire the 7 legacy lints eliminated by construction (`W138`, `W139`, `W140`, `W143`, `W144`, `W145`/`W146`, `W149`);
-  - Retain high-value accessibility/control/protocol checks (`W113`, `W114`, `W118`–`W122`, `W125`–`W130`, `W134`, `W137`, `W142`, `W147`, `W148`);
-  - Add Route Ω lint groups (`layout`: `empty_stretch_in_fit`, `truncate_with_inline_margin`, `unbounded_scroll_viewport`, `aspect_ratio_overconstrained`, `split_scope_unbounded_lead`, `physical_edge_in_rtl_project`; `perf`: `theme_geom_invalidation_hotspot`, `mod_quota_near_default_profile`, `exit_snapshot_long_duration`, `hot_list_dynamic_gradient`; `security`: `overbroad_secret_struct`, `redundant_coalesce_or_opt_chain`, `unreachable_match_arm`, `redundant_secret_wrap`; `a11y`: `redundant_accessible_role`, `small_coarse_touch_target`; `mod_compat`: `fret semver-check` catching `mod_breaking_part_removed`, `mod_breaking_cap_narrowed`, `mod_breaking_token_abi`, `host_schema_hash_changed`).
-- Migrate `registries/`, `kits/fret-ui-assets`, and `examples/` to Route Ω `.fret`, run full workspace/kits/fuzz/GPU-golden/WASM/boundary/doc gates, and merge to `main`.
+#### Upstream Sync Checkpoint (`origin/main`)
+- Merge latest `origin/main` (including Wave C0 CI/MSVC fixes and Wave R7-A/B/C RTL, per-axis reveal, monotonic wake, and 8 vertical kits ownership fixes) into `feat/omega-v1` immediately after Wave 2B + Wave 3C land, and repeat periodic `git fetch origin main` checkpoints before Waves 4, 5, and 7.
+
+#### Wave 3D — `crates/fret-core` Route Ω Layout Solver Cutover (`solve.rs` & `NodeStyle`)
+- **Clean break — delete legacy CSS-style layout assumptions** (`flex-direction`, competing `min-width`/`width`/`max-width` three-slot sizing, unguarded `aspect-ratio` reverse inflation).
+- Wire the full Route Ω layout specification (`docs/fret-language-spec.md` §§2, 3.1, 7.2) directly into `crates/fret-core/src/layout/solve.rs` and `crates/fret-core/src/tree/style.rs`:
+  1. Six unique container topologies (`row` / `col` / `flow` / `grid` / `stack` / `frame`) + `DisplayMode(.auto | .none | .contents)` projected onto Taffy 0.16.1 + 4 static 1×1 Grid track slices (`AUTO`, `CLAMPED_FIT`, `FR1`, `MINMAX_ZERO_FR1`);
+  2. Single-slot `AxisSizing` algebra (`fit`/`fill`/`fr`/`%`/`clamp(min, val, max)`/`calc`) with strict `Extrinsic` vs `Intrinsic` `available_space` contract;
+  3. `compute_child_layout` hooks: `pre_resolve_direct_split_lead_children` (`split_scope` effective-parent pre-pass writeback + `IS_SPLIT_SCOPE_ROOT` 9-slot anti-ghosting), `derive_aspect_ratio_known_dimensions` (dual-axis lock), `resolve_definite_border_box`, and `finalize_child_placement` (RTL subtree `Direction` propagation & `inset.right` sign);
+  4. Single-pass `@portal` / `@anchor_to` overlay plane (8-anchor flip & viewport clamping) and `@container` preorder query invalidation;
+  5. End-to-end `UiTree::layout` regression test matrix verifying every layout primitive and invariant.
+
+#### Wave 2C — `fret-data` Clean Cutover & Core Runtime Crates (`fret-base`, `fret-a11y`, `fret-inspector`, `fret-devtools`, `fret-driver`, `fret-host`)
+- Delete legacy CSS-like selector/cascade/lowering in `crates/fret-data`; cut over cleanly to single `.fretb` ABI v1 compilation (`fret-compiler`) and zero-trust runtime mounting (`fret-loader`) into `UiTree` (including 12-pool Mod mount/rollback `W601`/`W602`/`W603`/`E612` and `FlatExprDag` evaluation using `FrameScratchBytes` `StrRef`).
+- Collapse all pre-release `v2`/`v3` or compatibility forks across `crates/` cleanly to canonical `v1`.
+- Align `fret-base` headless controls (`@wraps` protocols), `fret-a11y`, `fret-inspector` / `fret-devtools` (exposing `@theme` scopes, typography slots, `IS_EXITING_SNAPSHOT`, `export part` caps, Mod quotas), `fret-driver`, and `fret-host`.
+- **Gate**: Root `cargo test --workspace` compiles and passes 100%.
+
+#### Wave 4 — Toolchain (`check`, `build`, `fmt`, `semver-check`, `LSP`, `bindgen`, `test`) & Domain Kits (`kits/*`)
+- **`fret-tooling` & `fret-cli`**:
+  - Redesign `fret check` around `fret-compiler` + `fret.toml [lints]`/`[workspace.lints]` (retire obsolete `W138`/`W139`/`W140`/`W143`/`W144`/`W145`/`W146`/`W149`; retain control/a11y protocol checks; ship `manifest`/`layout`/`perf`/`security`/`a11y`/`mod_compat` groups);
+  - Ship **`fret fmt`** (deterministic lossless Route Ω `@fret(1)` CST formatter preserving trivia & comments with `--check` CI mode);
+  - Ship `fret build` (`.fretb` / `.fretpak`), `fret semver-check` (App → Mod ABI diff), and updated `fret preview --check` visual/layout oracles.
+- **`fret-bindgen` & `fret-derive`**: Consume `0x0A HostBusBindings` 5-table ABI (incl. `EntryPortDesc`), preserve `HostSchemaHash` zero-second rebuild isolation, zero `taffy::*` leakage.
+- **`fret-lsp`**: Single source of truth via `fret.toml`, Route Ω CST completion/hover/goto/diagnostics/Quick-Fixes (`E601` rename, `@mod override` completions, `fret fmt` formatting provider).
+- **`fret-test` & Domain Kits**: Update `fret-test` (RTL, multi-`@theme`, Mod rollback, `Secret` firewall matrix) and migrate `fret-dockspace`, `fret-grid`, `fret-table`, `fret-datetime`, `fret-fluent`, `fret-game`, `fret-graph`, `fret-timeline` cleanly to Route Ω (collapsing any legacy `v2`/`v3` forks to `v1`).
+
+#### Wave 5 — Fearless Component Library (`registries/`, 177 Files) & `examples/` Refactor + Metal GPU Goldens
+- Refactor all 177 `registries/` files natively into Route Ω `@fret(1)` + `fret.toml` packages (no mechanical CSS translation — native `tokens`, `theme for`, `skin<...>`, `PseudoState`, `export part`, `@wraps`, `<=>`/`<=>?`, `@portal`/`@anchor_to`, `split_scope`, `Secret<String>`, logical `start`/`end` RTL) in 4 verifiable batches:
+  1. **Batch 1 (Foundations)**: `fret-ui-icons` + all 4 theme/token suites (`app`, `studio`, `game`, `hud`);
+  2. **Batch 2 (Primitives & Forms)**: `button`, `input`, `password_input` (`Secret<String>`), `checkbox`, `switch`, `slider`, `tabs`, `tooltip`, `popover`, `badge`, `card`, etc.;
+  3. **Batch 3 (Composite, Studio & Game)**: `dialog`, `combobox`, `command_palette`, `data_table`, `data_grid`, `dockspace`, `date_picker`, `timeline`, `graph`, `fret-ui-studio` (`split_scope` + `flow` + multi-`@theme`), `fret-ui-game` & `recipes/hud` (120Hz `phase: .enter/.exit` + real `@mod override` `.fretpak` skin pack);
+  4. **Batch 4 (Stories, Parity & Examples)**: All `registries/stories/*` + full mirror to `kits/fret-ui-assets/assets/` (`parity` test green) + all `examples/` (`editor.fret`, `hud.fret`, `phantom_hud.fret`, `three_kingdoms_menu.fret`, `settings-starter`, `egui-coexistence`, `embedded_3d_sandbox`).
+- **Friction-to-Infrastructure Ratchet**: Every authoring/layout/skin friction hit during Batches 1–4 is immediately codified as a new `fret check` lint, `fret fmt` rule, `fret preview --check` oracle, or `check_boundaries.py` check and recorded in `docs/component-craft-standards.md` §5.
+- **Visual Verification**: Run `fret-wgpu` `pixel_tests` and `fret-ui-assets` `pixel_goldens` on remote Metal GPU (`macbook --gui`), inspect rendered PNGs visually via `read_file`, and refresh golden baselines only after confirming visual craft parity/improvement.
+
+#### Wave 6 — Surrounding Ecosystem Refactor (`editors/`, `bridges/`, `ffi/`, `site/`)
+- **Wave 6A — Editors** *(Can run in parallel early!)*:
+  - `editors/tree-sitter-fret/`: Rewrite `grammar.js`, highlight/indent/fold/locals queries, and corpus tests for frozen `@fret(1)` Route Ω (17 directives, 6 layout primitives, `skin`, `tokens`, `theme for`, `@mod override`, `f"..."`, `Secret<T>`, `<=>`/`<=>?`, `?.`/`??`).
+  - `editors/vscode/`: Update TextMate grammar (`syntaxes/`), `language-configuration.json`, `package.json` (`fret.toml` schema/triggers, `fret fmt`), and `extension.test.cjs`.
+  - `editors/zed/`: Align language grammar/highlights/LSP hook to `@fret(1)` and `fret.toml`.
+- **Wave 6B — Bridges, FFI & Site** *(After Wave 4/5)*:
+  - `bridges/fret-bevy/`: Align to Route Ω `UiTree`, `fret_core::Direction`, and `.fretb` mount API.
+  - `ffi/fret-ffi/`: Align C/C++ FFI surface to `0x0A` 5-table ABI + `fret_core::Direction` (zero `taffy` leakage), clean `v1` naming.
+  - `site/`: Migrate `site/demos/`, `site/wasm-demos/`, and landing copy to Route Ω `@fret(1)` and verify `site/verify_site.py`.
+
+#### Wave 7 — Fuzzing, Benchmarks, Anti-Legacy Ratchets, Docs/ADRs/Skills & Main Merge Gate
+- **`fuzz/`**: Update/add targets for `@fret(1)` lexer + incremental CST, `fret-loader` `.fretb`/`.fretpak` zero-trust decoder, and `fret-compiler` DAG/Secret verifier; update corpus & verify `cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus`.
+- **`benches/fret-bench`**: Add Route Ω 10k-node memory guardrail, 120Hz `0 B` steady-state allocation, `split_scope`/multi-`@theme`, and `.fretb` mount benchmarks.
+- **`tools/`**: Add anti-legacy-syntax ratchet in `tools/check_boundaries.py` (forbidding `@style-facts`, `layer base`, `style (.`, `$(` in `registries/` and `examples/`), update `tools/check_package.py` & `tools/smoke_packaged_crates.py` for `fret-loader`/`fret-compiler`.
+- **Docs, ADRs & Skills**: Rewrite `skills/fret-authoring/SKILL.md`, `skills/fret-component-craft/SKILL.md`, `docs/ai/`, `docs/ai-authoring-eval/`, core `docs/*.md`, and update/add `docs/adr/` entries to reflect unified Route Ω v1 with zero legacy DSL drift.
+- **Final Merge Gate**: Re-sync `origin/main` and pass every check in `AGENTS.md` (root `--workspace`, `kits/` `--workspace`, `fuzz/` corpus, `fmt`, Clippy `-D warnings`, `wasm32-unknown-unknown`, `check_boundaries.py`, `check_docs.py`, and MacBook Metal `gpu-goldens`).
