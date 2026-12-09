@@ -275,21 +275,25 @@ fn touch_scroll_and_palm_rejection_close_the_child_press_once() {
 
 #[test]
 fn touch_action_restricts_finger_pan_without_capturing_stylus() {
-    for (policy, expected) in [
-        (TouchAction::None, [false, false]),
-        (TouchAction::PanX, [true, false]),
-        (TouchAction::PanY, [false, true]),
-        (TouchAction::Manipulation, [true, true]),
+    for (policy, delta, expected) in [
+        (TouchAction::None, [-30.0, -20.0], [false, false]),
+        (TouchAction::None, [-20.0, -30.0], [false, false]),
+        (TouchAction::PanX, [-30.0, -20.0], [true, false]),
+        (TouchAction::PanX, [-20.0, -30.0], [false, false]),
+        (TouchAction::PanY, [-30.0, -20.0], [false, false]),
+        (TouchAction::PanY, [-20.0, -30.0], [false, true]),
+        (TouchAction::Manipulation, [-30.0, -20.0], [true, true]),
+        (TouchAction::Manipulation, [-20.0, -30.0], [true, true]),
     ] {
         let (mut tree, scroller, _) = scroll_fixture(policy);
         let start = [40.0; 2];
-        let move_to = [20.0, 10.0];
+        let move_to = [start[0] + delta[0], start[1] + delta[1]];
         for pointer in [PointerId::Pen(7), PointerId::Touch(7)] {
             let _ = tree.dispatch(scroller, press(pointer, start), Default::default());
             let moved = InputEvent::PointerMove {
                 id: pointer,
                 point: move_to,
-                delta: [-20.0, -30.0],
+                delta,
             };
             let _ = tree.dispatch(scroller, moved, Default::default());
             assert_eq!(
@@ -299,7 +303,7 @@ fn touch_action_restricts_finger_pan_without_capturing_stylus() {
                 } else {
                     [false; 2]
                 },
-                "{policy:?} {pointer:?}"
+                "{policy:?} {delta:?} {pointer:?}"
             );
             let _ = tree.dispatch(
                 scroller,

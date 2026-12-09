@@ -1178,8 +1178,8 @@ impl BaseRuntime {
         snapshot: ControlInputSnapshot,
         defer_dismissals: bool,
     ) -> bool {
-        self.retire_stale_edits(tree);
         self.cancel_lost_scrubs(tree, store, event);
+        self.retire_stale_edits(tree);
         let window_blurred =
             matches!(event, InputEvent::WindowFocus(false)) && !tree.window_has_focus(surface);
         let mut input = RoutedInput {
@@ -2546,9 +2546,7 @@ impl BaseRuntime {
             }
         }
         let control = &self.controls[id];
-        let Some(editor) = control.part(INPUT) else {
-            return;
-        };
+        let editor = control.part(INPUT);
         let Some(draft) = control
             .draft
             .as_ref()
@@ -2556,14 +2554,19 @@ impl BaseRuntime {
         else {
             return;
         };
-        let surface = tree.interaction_root(editor);
+        let surface = tree.interaction_root(editor.unwrap_or(control.root));
         let seat = draft.key.seat;
-        let text_blurred = self.number_text_pending(id, seat)
-            && (tree.focused_for_seat(seat) != Some(editor) || !tree.window_has_focus(surface));
+        let text_blurred = editor.is_some_and(|editor| {
+            self.number_text_pending(id, seat)
+                && (tree.focused_for_seat(seat) != Some(editor) || !tree.window_has_focus(surface))
+        });
+        let editor_blocked = editor.is_some_and(|editor| {
+            !tree.can_interact_for_seat(surface, seat, editor, Interaction::Edit)
+        });
         if text_blurred && matches!(control.issue(), Some(WriteIssue::Rejected(_))) {
             self.end_blurred_number_edit(tree, id, seat);
         } else if !control.writable()
-            || !tree.can_interact_for_seat(surface, seat, editor, Interaction::Edit)
+            || editor_blocked
             || draft.scrub.is_some_and(|scrub| {
                 self.captured_scrub(tree, (scrub.press.device, scrub.press.pointer))
                     .is_none()

@@ -411,11 +411,12 @@ impl BaseRuntime {
     }
 
     pub(in crate::runtime) fn reconcile_pending_layer_hover(&mut self, tree: &mut UiTree) {
+        let refresh_geometry =
+            !self.anchored_overlays.is_empty() && tree.has_pending_pointer_hover();
         if !self.anchored_overlays.is_empty() {
-            let refresh_geometry = tree.has_pending_pointer_hover();
             tree.reconcile_active_pointer_hover();
-            self.sync_layer_hover_interest(tree, None, refresh_geometry);
         }
+        self.sync_layer_hover_interest(tree, None, refresh_geometry);
     }
 
     pub(super) fn sync_layer_hover_interest(
@@ -424,36 +425,71 @@ impl BaseRuntime {
         surface: Option<NodeId>,
         refresh_geometry: bool,
     ) {
+        let mut candidates: SmallVec<[ControlId; 8]> =
+            self.anchored_overlays.iter().copied().collect();
+        for (_, focused) in tree.focused_seats() {
+            for ancestor in std::iter::successors(Some(focused), |&node| tree.parent(node)) {
+                let owners = self
+                    .part_owner(ancestor)
+                    .filter(|owner| matches!(owner.part, TRIGGER | CONTENT))
+                    .map(|owner| owner.control)
+                    .into_iter()
+                    .chain(self.part_decorators(ancestor).iter().copied());
+                for id in owners {
+                    if !candidates.contains(&id)
+                        && self.controls.get(id).is_some_and(|control| {
+                            matches!(&control.behavior, Behavior::Layers(layers) if layers.hover_kind())
+                        })
+                    {
+                        candidates.push(id);
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
         let mut repositions = SmallVec::<[ControlId; 4]>::new();
-        for &id in &self.anchored_overlays {
+        for id in candidates {
             let Some(control) = self.controls.get_mut(id) else {
                 continue;
             };
-            let targets = if refresh_geometry {
-                let Some(targets) = control.part(TRIGGER).zip(control.part(CONTENT)) else {
-                    continue;
-                };
-                Some(targets)
-            } else {
-                None
-            };
+            let parts = control.part(TRIGGER).zip(control.part(CONTENT));
             let draft_busy = hover_draft_busy(control);
             let Behavior::Layers(layers) = &mut control.behavior else {
                 continue;
             };
-            if !layers.hover_kind()
-                || !(layers.hover.interested()
-                    || layers.hover.suppressed_focus.is_some()
-                    || refresh_geometry && layers.requested_open)
-            {
+            if !layers.hover_kind() {
                 continue;
             }
             let owner = layers.surface(tree, control.root);
             if surface.is_some_and(|surface| surface != owner) {
                 continue;
             }
+            let presented = layers.presented(tree);
+            let next_focus = parts.and_then(|(trigger, content)| {
+                hover_focus(
+                    tree,
+                    owner,
+                    trigger,
+                    content,
+                    layers.interactive && presented,
+                    layers.hover.suppressed_focus,
+                )
+            });
+            let focus_changed = layers.hover.focus != next_focus;
+            if focus_changed {
+                layers.hover.focus = next_focus;
+            }
+            if !(focus_changed
+                || layers.hover.interested()
+                || layers.hover.suppressed_focus.is_some()
+                || refresh_geometry && layers.requested_open)
+            {
+                continue;
+            }
             let cursor = layers.cursor_follow_point();
-            let changed = if let Some((trigger, content)) = targets {
+            let changed = if let Some((trigger, content)) = parts.filter(|_| refresh_geometry) {
                 layers
                     .hover
                     .reconcile_interest(tree, owner, trigger, content, !layers.interactive)
@@ -463,6 +499,10 @@ impl BaseRuntime {
             };
             if layers.cursor_needs_projection(tree, cursor) {
                 repositions.push(id);
+            } else if focus_changed {
+                let now = self.timed.now(tree);
+                self.timed
+                    .schedule_deadline(tree, id, control.root, WakeReason::Tooltip, now);
             } else if changed || refresh_geometry && layers.requested_open {
                 let now = self.timed.now(tree);
                 layers.schedule_hover(&mut self.timed, tree, id, control.root, now, draft_busy);
@@ -823,7 +863,9 @@ pub(super) fn hover_focus(
     }
     tree.focused_seats().find_map(|(seat, node)| {
         let stamp = tree.seat_stamp(seat);
-        (tree.focus_visible_for_seat(seat)
+        ((tree.focus_visible_for_seat(seat)
+            || tree.focus_cause_for_seat(seat)
+                == Some(fret_core::behaviors::FocusCause::Accessibility))
             && within(tree, node, trigger)
             && tree.focus_cause_for_seat(seat) != Some(fret_core::behaviors::FocusCause::Restored)
             && suppressed_focus != Some((stamp, tree.focus_revision_for_seat(seat)))

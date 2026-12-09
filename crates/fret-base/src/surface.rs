@@ -459,8 +459,11 @@ fn solve_control_layout(
     input: SurfaceFrameInput,
     mut layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
 ) {
-    layout(input, tree, text);
-    controls.sync_layout_with_text(tree, text);
+    tree.with_deferred_pointer_hover(|tree| {
+        layout(input, tree, text);
+        controls.sync_control_geometry(tree, Some(text));
+    });
+    controls.sync_control_hover_after_layout(tree);
     let mut pass = LayoutPass::new(input.viewport)
         .for_surface(input.render_surface())
         .for_root(input.root, input.root_sizing)
@@ -469,8 +472,11 @@ fn solve_control_layout(
         pass = pass.with_mapping(mapping);
     }
     if tree.needs_layout(&pass) {
-        layout(input, tree, text);
-        controls.sync_layout_with_text(tree, text);
+        tree.with_deferred_pointer_hover(|tree| {
+            layout(input, tree, text);
+            controls.sync_control_geometry(tree, Some(text));
+        });
+        controls.sync_control_hover_after_layout(tree);
     }
 }
 

@@ -10,8 +10,7 @@ export enum StatusTone { Neutral, Info, Success, Warning, Danger, Custom(Color) 
 style (.app-badge) {
     min-width: 0px
     min-height: $(control.height-xs)
-    padding-top: 3px
-    padding-bottom: 3px
+    padding-y: $(space.xs) - $(space.hairline)
     padding-start: $(space.sm)
     padding-end: $(space.sm)
     align-items: "center"

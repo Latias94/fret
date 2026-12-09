@@ -1595,7 +1595,7 @@ records! {
     #[derive(Default)]
     pub(crate) struct InputState {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(HoverKey, InputPath); 4]>, hover_path: InputPath,
-        pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool,
+        pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool, hover_reconcile_defer_depth: u32,
         gesture_slop: GestureSlop,
         gestures: gestures::GestureClock,
         arena: GestureArena,

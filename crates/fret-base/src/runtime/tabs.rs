@@ -1163,6 +1163,15 @@ impl BaseRuntime {
     }
 
     fn sync_control_layout(&mut self, tree: &mut UiTree, text: Option<&mut TextLayoutCache>) {
+        self.sync_control_geometry(tree, text);
+        self.sync_control_hover_after_layout(tree);
+    }
+
+    pub(crate) fn sync_control_geometry(
+        &mut self,
+        tree: &mut UiTree,
+        text: Option<&mut TextLayoutCache>,
+    ) {
         if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
             return;
         }
@@ -1171,6 +1180,12 @@ impl BaseRuntime {
         self.sync_accessibility_tab_focus(tree);
         self.sync_tooltip_truncation(tree, text);
         self.sync_overlay_anchors(tree, None);
+    }
+
+    pub(crate) fn sync_control_hover_after_layout(&mut self, tree: &mut UiTree) {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
+            return;
+        }
         self.reconcile_menu_pointer_focus(tree);
         self.sync_paused_toasts(tree);
         let locked: SmallVec<[_; 4]> = self.tab_close_width_locks.keys().copied().collect();

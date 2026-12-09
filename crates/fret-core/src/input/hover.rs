@@ -122,9 +122,23 @@ impl UiTree {
         self.input.hover_dirty
     }
 
+    /// Defers active pointer hover reconciliation across coupled layout and controller geometry
+    /// passes so transient pre-sync bounds never emit phantom hover transitions.
+    pub fn with_deferred_pointer_hover<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.input.hover_reconcile_defer_depth =
+            self.input.hover_reconcile_defer_depth.saturating_add(1);
+        let result = f(self);
+        self.input.hover_reconcile_defer_depth =
+            self.input.hover_reconcile_defer_depth.saturating_sub(1);
+        if self.input.hover_reconcile_defer_depth == 0 {
+            self.reconcile_active_pointer_hover();
+        }
+        result
+    }
+
     /// Publishes pending hover, cursor, and capture changes at a frame boundary.
     pub fn reconcile_active_pointer_hover(&mut self) {
-        if !self.has_pending_pointer_hover() {
+        if self.input.hover_reconcile_defer_depth > 0 || !self.has_pending_pointer_hover() {
             return;
         }
         let mut roots = smallvec::SmallVec::<[NodeId; 4]>::new();

@@ -1629,9 +1629,17 @@ impl TextLayoutCache {
         }
         let outer = tree.bounds(id).unwrap_or_default();
         let (entry, content) = self.geometry(tree, id, false)?;
+        let local_content = tree.local_content_bounds(id).unwrap_or_else(|| {
+            Rect::new(
+                content.x - outer.x,
+                content.y - outer.y,
+                content.width,
+                content.height,
+            )
+        });
         let runs = (!entry.presentation.is_masked()).then(|| {
-            let [x, y] = entry.projected_origin(tree, id, content);
-            let origin = Rect::new(x - outer.x, y - outer.y, content.width, content.height);
+            let [x, y] = entry.projected_origin(tree, id, local_content);
+            let origin = Rect::new(x, y, local_content.width, local_content.height);
             shape_runs(
                 &entry.text,
                 &entry.layout,

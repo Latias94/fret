@@ -1818,6 +1818,27 @@ impl UiTree {
         ))
     }
 
+    /// Content box relative to the node's own outer layout box, independent of translation.
+    pub(crate) fn local_content_bounds(&self, id: NodeId) -> Option<Rect> {
+        let entry = self.layout.nodes.get(id)?;
+        if entry.contents {
+            return None;
+        }
+        let outer = self.bounds(id)?;
+        let (width, height) = self
+            .layout
+            .reveal_natural_boxes
+            .get(id)
+            .map_or((outer.width, outer.height), |natural| {
+                (natural.size.width, natural.size.height)
+            });
+        let layout = entry.measured;
+        Some(inset_rect(
+            Rect::new(0.0, 0.0, width, height),
+            layout.padding + self.viewport_insets(id),
+        ))
+    }
+
     pub(crate) fn text_content_clip(
         &self,
         id: NodeId,

@@ -383,6 +383,8 @@ records! {
         pub description: Option<SmolStr>,
         /// Priority for announcing changes to the controller's live region.
         pub live: Option<LiveRegion>,
+        /// Explicitly suppresses inherited live-region announcements for this subtree.
+        pub live_off: bool,
         /// Advertises support for selecting more than one item.
         pub multiselectable: bool,
         /// Reports disabled semantics without removing a discoverable item from roving focus.
@@ -447,6 +449,8 @@ bitflags! {
         const INVALID = 1 << 13;
         /// An explicitly collapsed disclosure, even when it has no expand action.
         const COLLAPSED = 1 << 14;
+        /// Explicitly suppresses inherited live-region announcements for this subtree.
+        const LIVE_OFF = 1 << 15;
     }
     /// Capabilities that may be advertised by a semantic node and requested by a host.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -1105,6 +1109,11 @@ impl UiTree {
             if owned.contains(PseudoState::OPEN) { flags.set(F::COLLAPSED, !state.contains(PseudoState::OPEN)); }
             if flags.contains(F::COLLAPSED) { flags.remove(F::EXPANDED); }
             if self.control_semantics.get(id).is_some_and(|control| control.aria_disabled) { flags.insert(F::DISABLED); }
+            if self.control_semantics.get(id).is_some_and(|control| control.live_off && control.live.is_none())
+                && self.authored_semantics(id).is_none_or(|sem| sem.live.is_none())
+            {
+                flags.insert(F::LIVE_OFF);
+            }
             if self.control_semantic_feedback.get(id).is_some_and(|feedback| feedback.invalid) { flags.insert(F::INVALID); }
             let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay_for(root, Some(id)))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);

@@ -2197,6 +2197,8 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
     }
     if let Some(live) = semantic.live {
         node.set_live(live_priority(live));
+    } else if semantic.flags.contains(F::LIVE_OFF) {
+        node.set_live(accesskit::Live::Off);
     }
     let static_separator = static_separator(semantic);
     if let Some(orientation) = semantic

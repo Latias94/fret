@@ -920,11 +920,16 @@ impl Deck {
             match part {
                 ITEM => {
                     let Some(card) = card.filter(|card| card.node == Some(node)) else {
+                        next.semantics.live_off = true;
                         tree.set_control_hidden(node, true);
                         tree.set_touch_drag(node, false);
                         projector.project(tree, control.spec, node, Some(part), next);
                         continue;
                     };
+                    if card.toast.urgent {
+                        // Urgent toasts are announced via their dedicated assertive alert node.
+                        next.semantics.live_off = true;
+                    }
                     tree.set_control_hidden(node, false);
                     tree.set_touch_drag(node, card.interactive);
                     next.semantics.inert = !card.interactive;
@@ -970,6 +975,8 @@ impl Deck {
                     next.semantics.label = Some(card.toast.message.clone());
                 }
                 MESSAGE => {
+                    // The owning ITEM status node already announces the toast message once.
+                    next.semantics.live_off = true;
                     if let Some(tone) = entry.and_then(|(_, entry)| entry.tone.as_ref()) {
                         next.attr("data-tone", tone.as_str());
                     }
@@ -986,6 +993,7 @@ impl Deck {
                     }
                 }
                 TOAST_ACTION | TOAST_DISMISS => {
+                    next.semantics.live_off = true;
                     let active = card
                         .is_some_and(|card| part == TOAST_DISMISS || card.toast.action.is_some());
                     tree.set_control_hidden(node, !active);

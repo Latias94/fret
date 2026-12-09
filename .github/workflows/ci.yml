@@ -211,6 +211,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
         with:
@@ -247,6 +250,7 @@ jobs:
           FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
         run: |
           cargo nextest run --locked --manifest-path kits/Cargo.toml -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-table -p fret-timeline -p fret-grid -p fret-derive -p fret-bindgen -p fret-cli -p fret-fluent -p fret-lsp -p fret-tooling -p fret-ui-assets -p fret-test
+          cargo nextest run --locked --manifest-path kits/Cargo.toml -p fret-test --features stateful --test stateful_t1
           cargo test --locked --doc --manifest-path kits/Cargo.toml --workspace
 
       - name: Replay parser, sandbox & stateful fuzz corpus
@@ -335,18 +339,10 @@ jobs:
       - name: Build workspace and companion archives without compiling them
         run: |
           cargo package --workspace --locked --no-verify --target-dir target/ci-package \
-            --config 'patch.crates-io.fret-dockspace.path="kits/fret-dockspace"' \
-            --config 'patch.crates-io.dockspace.git="https://github.com/Latias94/dockspace.git"' \
-            --config 'patch.crates-io.dockspace.branch="main"' \
-            --config 'patch.crates-io.dockspace_chrome.git="https://github.com/Latias94/dockspace.git"' \
-            --config 'patch.crates-io.dockspace_chrome.branch="main"'
+            --config 'patch.crates-io.fret-dockspace.path="kits/fret-dockspace"'
           # Core crates and sibling kits are unpublished until release; resolve normalized manifests locally.
           cargo package --manifest-path kits/Cargo.toml -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-timeline -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-lsp -p fret-table -p fret-grid -p fret-test -p fret-tooling \
             --locked --no-verify --target-dir target/ci-package-kits \
-            --config 'patch.crates-io.dockspace.git="https://github.com/Latias94/dockspace.git"' \
-            --config 'patch.crates-io.dockspace.branch="main"' \
-            --config 'patch.crates-io.dockspace_chrome.git="https://github.com/Latias94/dockspace.git"' \
-            --config 'patch.crates-io.dockspace_chrome.branch="main"' \
             --config 'patch.crates-io.fret-base.path="crates/fret-base"' \
             --config 'patch.crates-io.fret-a11y.path="crates/fret-a11y"' \
             --config 'patch.crates-io.fret-cpu.path="crates/fret-cpu"' \

@@ -71,6 +71,7 @@ impl Collection {
         self.result_offset = 0;
         self.results.clear();
         self.command_indices.clear();
+        self.last_announced_filter = None;
     }
 
     fn apply_query(&mut self, tree: &UiTree, query: SmolStr) {
@@ -239,6 +240,28 @@ impl BaseRuntime {
             seat,
             tree.active_input_device_for_seat(seat).source(),
         );
+        if let Some(collection) = self.collection_mut(id) {
+            let filtered = !collection.filter_query.is_empty();
+            let count = if collection.registered_palette() {
+                collection.results.len()
+            } else {
+                collection
+                    .visible
+                    .as_ref()
+                    .map_or(collection.items.len(), Vec::len)
+            };
+            let next = (count, filtered);
+            if (filtered || collection.last_announced_filter.is_some())
+                && collection.last_announced_filter != Some(next)
+            {
+                collection.last_announced_filter = filtered.then_some(next);
+                let message = match count {
+                    1 => "1 result available".to_owned(),
+                    n => format!("{n} results available"),
+                };
+                tree.announce(surface, message, fret_core::semantics::LiveRegion::Polite);
+            }
+        }
         self.project(tree, id);
         true
     }

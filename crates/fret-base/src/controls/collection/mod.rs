@@ -456,6 +456,7 @@ pub struct Collection {
     command_aliases: FxHashMap<ActionId, Vec<SmolStr>>,
     result_offset: usize,
     result_slots: FxHashMap<NodeId, ActionId>,
+    last_announced_filter: Option<(usize, bool)>,
 }
 
 impl Collection {
@@ -528,6 +529,7 @@ impl Collection {
             command_aliases: FxHashMap::default(),
             result_offset: 0,
             result_slots: FxHashMap::default(),
+            last_announced_filter: None,
         }
     }
 

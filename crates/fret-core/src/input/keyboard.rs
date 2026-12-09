@@ -588,7 +588,10 @@ impl UiTree {
                 let editor_overlay = editing.zip(dismiss).is_some_and(|(editor, layer)| {
                     self.has_edit_control_keys(editor)
                         && layer.needs_dismiss_receipt()
-                        && (self.is_within(editor, layer.root) || layer.anchor == Some(editor))
+                        && (self.is_within(editor, layer.root)
+                            || layer
+                                .anchor
+                                .is_some_and(|anchor| self.is_within(editor, anchor)))
                 });
                 let mount = target
                     .or(scope)
