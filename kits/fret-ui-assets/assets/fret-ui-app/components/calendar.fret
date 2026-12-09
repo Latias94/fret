@@ -64,7 +64,6 @@ style (.app-calendar-title) {
     text-align: "center"
     text-direction: "auto"
     overflow-wrap: "anywhere"
-    selectable: false
 }
 style (.app-calendar-nav) {
     width: $(control.height-sm)
@@ -108,7 +107,6 @@ style (.app-calendar-weekday) {
     letter-spacing: -0.025rem
     text-align: "center"
     overflow-wrap: "anywhere"
-    selectable: false
 }
 style (.app-calendar-grid-scroll) {
     width: 100%
@@ -142,7 +140,6 @@ style (.app-calendar-day) {
     font-variant-numeric: "tabular"
     text-align: "center"
     vertical-align: "center"
-    selectable: false
     cursor: "pointer"
     @transition(bg, 80ms, "ease-out")
 

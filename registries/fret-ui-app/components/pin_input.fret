@@ -46,7 +46,6 @@ style (.app-pin-slot) {
     text-align: "center"
     vertical-align: "center"
     wrap: false
-    selectable: false
 }
 style (.app-pin-slot[data-filled="true"]) {
     bg: $(surface.raised)
@@ -70,7 +69,6 @@ style (.app-pin-separator) {
     color: $(text.secondary)
     font-family: $(font.ui)
     font-size: $(font.size-sm)
-    selectable: false
 }
 style (.app-pin-editor) {
     position: "absolute"

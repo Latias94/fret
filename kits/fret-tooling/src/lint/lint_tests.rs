@@ -1704,3 +1704,62 @@ fn w144_full_width_flow_child_in_horizontal_box_warns_while_column_wrap_and_abso
         0,
     );
 }
+
+#[test]
+fn w145_selectable_in_style_rule_warns_while_direct_text_prop_passes() {
+    let check = |body: &str| {
+        let source = format!("@fret(1)\n{body}\n");
+        let blueprint = parse_blueprint(&source).unwrap();
+        let mut provider = MemoryAssetProvider::default();
+        let (compiled, diagnostics) = check_blueprint(&blueprint, &mut provider, &standard_tags());
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        diagnostics
+            .into_iter()
+            .filter(|issue| {
+                issue.code == "W145_SELECTABLE_IN_STYLE_RULE" && issue.severity == Severity::Warning
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 1. `selectable: true` in a top-level style rule warns with move-to-text hint.
+    let hits = check(
+        r#"style (.err) {
+    selectable: true
+}
+template Main {
+    text("Invalid") { class: "err" }
+}"#,
+    );
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(
+        hits[0].message.contains("has no effect"),
+        "unexpected message: {:?}",
+        hits[0]
+    );
+
+    // 2. `selectable: false` in a style rule and nested selector rule both warn.
+    let hits = check(
+        r#"style (.chip) {
+    selectable: false
+    [data-state="open"] {
+        selectable: true
+    }
+}
+template Main {
+    text("Tag") { class: "chip" }
+}"#,
+    );
+    assert_eq!(hits.len(), 2, "{hits:?}");
+
+    // 3. Direct `selectable: true` / `selectable: false` on `text` nodes produces 0 warnings.
+    let hits = check(
+        r#"style (.err) {
+    overflow-wrap: "anywhere"
+}
+template Main {
+    text("Label") { selectable: false }
+    text("Invalid") { class: "err"; selectable: true }
+}"#,
+    );
+    assert!(hits.is_empty(), "{hits:?}");
+}

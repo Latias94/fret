@@ -39,7 +39,6 @@ style (.app-carousel-dot) {
     vertical-align: "center"
     color: $(text.secondary)
     radius: $(radius.sm)
-    selectable: false
     cursor: "pointer"
     :hover:not(:disabled) { bg: $(surface.hover) }
     :active:not(:disabled) { bg: $(surface.pressed) }

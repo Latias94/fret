@@ -75,7 +75,6 @@ style (.app-checkbox-label) {
     font-weight: 500
     line-height: "1.428571x"
     overflow-wrap: "anywhere"
-    selectable: false
 }
 style (.app-checkbox-label:disabled) {
     color: $(text.disabled)

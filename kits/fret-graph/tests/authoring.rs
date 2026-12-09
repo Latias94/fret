@@ -238,6 +238,35 @@ fn keyboard_wiring_uses_the_same_preview_validation_and_transaction() {
 }
 
 #[test]
+fn keyboard_wiring_accepts_numpad_enter_to_start_and_commit() {
+    let mut graph = wiring(false);
+    let mut host = Host::default();
+    send(&mut graph, &mut host, key(KeyCode::Tab, false, true));
+    send(
+        &mut graph,
+        &mut host,
+        key(KeyCode::NumpadEnter, false, true),
+    );
+    send(&mut graph, &mut host, key(KeyCode::Tab, false, true));
+    let target = graph.connection_preview().unwrap().target.as_ref().unwrap();
+    assert_eq!(target.port(), PortRef::new(B, IN));
+    send(
+        &mut graph,
+        &mut host,
+        key(KeyCode::NumpadEnter, false, true),
+    );
+    assert_phases(
+        &host,
+        &[EditPhase::Begin, EditPhase::Live, EditPhase::Commit],
+    );
+    assert!(
+        matches!(&host.phases[2].edit, GraphEdit::Connect { candidate: Some(draft), .. }
+        if draft.from == PortRef::new(A, OUT) && draft.to == PortRef::new(B, IN))
+    );
+    assert!(graph.connection_preview().is_none());
+}
+
+#[test]
 fn keyboard_wiring_can_connect_a_bidirectional_port_to_itself() {
     struct SelfLoops;
     impl GraphValidator for SelfLoops {
