@@ -648,7 +648,7 @@ enum SlotBinding {
 }
 
 #[derive(Debug)]
-enum CandidateBinding {
+pub(super) enum CandidateBinding {
     Pending(TextureBinding),
     // After commit, passes prepared before and during a same-mode swap share this binding.
     Published(PublishedBinding),
@@ -699,13 +699,13 @@ impl TextureSlot {
         drop(replace_texture_binding(&published, binding));
     }
 
-    pub(super) fn publish(&self, original: Option<&Self>) {
+    pub(super) fn publish(&self, original: Option<&Self>) -> Option<TextureBinding> {
         let SlotBinding::Candidate(candidate) = &self.binding else {
-            return;
+            return None;
         };
         let mut candidate = candidate.lock().unwrap_or_else(PoisonError::into_inner);
         if !matches!(*candidate, CandidateBinding::Pending(_)) {
-            return;
+            return None;
         }
         let CandidateBinding::Pending(binding) =
             std::mem::replace(&mut *candidate, CandidateBinding::Invalidated)
@@ -719,19 +719,22 @@ impl TextureSlot {
             let old = replace_texture_binding(&shared, binding);
             *candidate = CandidateBinding::Published(shared);
             drop(candidate);
-            drop(old);
+            Some(old)
         } else {
             *candidate = CandidateBinding::Published(Arc::new(Mutex::new(binding)));
+            None
         }
     }
 
-    pub(super) fn invalidate(&self) {
+    pub(super) fn invalidate(&self) -> Option<CandidateBinding> {
         if let SlotBinding::Candidate(candidate) = &self.binding {
             let old = std::mem::replace(
                 &mut *candidate.lock().unwrap_or_else(PoisonError::into_inner),
                 CandidateBinding::Invalidated,
             );
-            drop(old);
+            Some(old)
+        } else {
+            None
         }
     }
 

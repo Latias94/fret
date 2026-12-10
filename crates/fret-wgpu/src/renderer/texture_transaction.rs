@@ -28,8 +28,10 @@ pub struct TextureTransaction<'a> {
     aborted: bool,
 }
 
+const MAX_TEXTURE_CHANGE_SCRATCH_CAP: usize = 64;
+
 #[derive(Debug)]
-struct TextureChange {
+pub(super) struct TextureChange {
     id: TextureId,
     original: Option<Arc<TextureSlot>>,
     candidate: Option<Arc<TextureSlot>>,
@@ -38,9 +40,10 @@ struct TextureChange {
 impl WgpuUiRenderer {
     /// Opens a scoped texture registry for staging and publishing a batch of changes.
     pub fn texture_transaction(&mut self) -> TextureTransaction<'_> {
+        let changes = std::mem::take(&mut self.texture_changes);
         TextureTransaction {
             renderer: self,
-            changes: Vec::new(),
+            changes,
             aborted: false,
         }
     }
@@ -122,11 +125,18 @@ impl TextureTransaction<'_> {
         if self.aborted {
             return Err(RenderError::TextureTransactionAborted);
         }
-        for change in self.changes.drain(..) {
-            if let Some(candidate) = change.candidate {
-                candidate.publish(change.original.as_deref());
+        // Defer dropping replaced bindings and old slots until all candidates are published
+        // so a panicking caller owner destructor cannot split batch atomicity.
+        let mut displaced = Vec::new();
+        for change in &self.changes {
+            if let Some(candidate) = &change.candidate
+                && let Some(old) = candidate.publish(change.original.as_deref())
+            {
+                displaced.push(old);
             }
         }
+        self.changes.clear();
+        drop(displaced);
         Ok(())
     }
 
@@ -196,16 +206,28 @@ impl TextureTransaction<'_> {
     }
 
     fn rollback(&mut self) {
-        for change in self.changes.drain(..) {
-            if let Some(candidate) = change.candidate {
-                candidate.invalidate();
+        // Complete every candidate invalidation and registry restore before dropping any
+        // displaced bindings or slots so panicking owner destructors leave consistent state.
+        let mut displaced_bindings = Vec::new();
+        let mut displaced_slots = Vec::new();
+        for change in &mut self.changes {
+            if let Some(candidate) = &change.candidate
+                && let Some(old) = candidate.invalidate()
+            {
+                displaced_bindings.push(old);
             }
-            if let Some(original) = change.original {
-                self.renderer.textures.insert(change.id, original);
+            let replaced = if let Some(original) = change.original.take() {
+                self.renderer.textures.insert(change.id, original)
             } else {
-                self.renderer.textures.remove(&change.id);
+                self.renderer.textures.remove(&change.id)
+            };
+            if let Some(slot) = replaced {
+                displaced_slots.push(slot);
             }
         }
+        self.changes.clear();
+        drop(displaced_slots);
+        drop(displaced_bindings);
     }
 }
 
@@ -220,6 +242,9 @@ impl Deref for TextureTransaction<'_> {
 impl Drop for TextureTransaction<'_> {
     fn drop(&mut self) {
         self.rollback();
+        if self.changes.is_empty() && self.changes.capacity() <= MAX_TEXTURE_CHANGE_SCRATCH_CAP {
+            self.renderer.texture_changes = std::mem::take(&mut self.changes);
+        }
     }
 }
 

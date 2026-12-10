@@ -44,7 +44,7 @@ pub(crate) use layers::bucket_extent;
 use layers::{LayerGeometry, LayerState};
 use pipeline::{BuiltinShaders, LayerBlendPipelines, PipelineSet};
 pub use prepare::{InstanceUpload, StagingUploadToken};
-use record::RenderSlotEntry;
+use record::{PassPinPool, RenderSlotEntry};
 pub use record::{RenderSlotCall, UiRenderPass};
 pub(crate) use resources::texture_binding;
 pub use resources::{ExternalTextureDesc, TextureLease, TextureSamplerDesc};
@@ -52,6 +52,7 @@ use resources::{FrameBuffers, TextureSlot, frame_layout, texture_layout};
 pub use snap::ortho_projection;
 use snap::{affine_xy, mul, transformed_bounds};
 pub use target::{BackdropCapabilities, PassTargetKey, RendererCapabilities};
+use texture_transaction::TextureChange;
 pub use texture_transaction::TextureTransaction;
 use uniforms::Uniforms;
 
@@ -570,6 +571,8 @@ impl UiPassState {
     }
 }
 
+pub(super) const MAX_GLYPH_PIN_SCRATCH_CAP: usize = 64;
+
 /// Device-shared pipelines, glyph atlas, textures, and custom materials.
 #[derive(Debug)]
 pub struct WgpuUiRenderer {
@@ -587,8 +590,9 @@ pub struct WgpuUiRenderer {
     admission_limits: GpuAdmissionLimits,
     admission_geometry: Geometry,
     admission_revisions: ResourceRevisions,
-    admission_glyph_pins: Vec<crate::atlas::GlyphPagePin>,
+    glyph_pin_scratch: Vec<crate::atlas::GlyphPagePin>,
     textures: FxHashMap<TextureId, Arc<TextureSlot>>,
+    texture_changes: Vec<TextureChange>,
     material_names: FxHashMap<Box<str>, MaterialId>,
     materials: FxHashMap<(MaterialId, PassTargetKey), Arc<Material>>,
     atlas: GlyphAtlas,
@@ -597,6 +601,7 @@ pub struct WgpuUiRenderer {
     registration_serial: u64,
     next_material_id: u32,
     pipeline_owners: FxHashMap<PassTargetKey, Arc<()>>,
+    pass_pin_pool: Arc<PassPinPool>,
 }
 
 impl WgpuUiRenderer {
@@ -636,8 +641,9 @@ impl WgpuUiRenderer {
             admission_limits: GpuAdmissionLimits::default(),
             admission_geometry: Geometry::default(),
             admission_revisions: ResourceRevisions::default(),
-            admission_glyph_pins: Vec::new(),
+            glyph_pin_scratch: Vec::new(),
             textures: FxHashMap::default(),
+            texture_changes: Vec::new(),
             material_names: FxHashMap::default(),
             materials: FxHashMap::default(),
             atlas,
@@ -646,6 +652,7 @@ impl WgpuUiRenderer {
             registration_serial: 0,
             next_material_id: 1,
             pipeline_owners: FxHashMap::default(),
+            pass_pin_pool: Arc::default(),
         })
     }
 
@@ -731,24 +738,47 @@ impl WgpuUiRenderer {
         let atlas = &mut self.atlas;
         atlas.collect_retired_pages();
         atlas.begin_frame();
-        let saved = std::mem::replace(&mut atlas.max_new_glyphs, u32::MAX);
-        let mut pins = Vec::new();
+        struct PrewarmGuard<'a> {
+            atlas: &'a mut GlyphAtlas,
+            saved_max: u32,
+            scratch: &'a mut Vec<crate::atlas::GlyphPagePin>,
+            pins: Vec<crate::atlas::GlyphPagePin>,
+        }
+        impl Drop for PrewarmGuard<'_> {
+            fn drop(&mut self) {
+                self.atlas.max_new_glyphs = self.saved_max;
+                self.pins.clear();
+                if self.pins.capacity() <= MAX_GLYPH_PIN_SCRATCH_CAP {
+                    *self.scratch = std::mem::take(&mut self.pins);
+                }
+            }
+        }
+        let saved_max = std::mem::replace(&mut atlas.max_new_glyphs, u32::MAX);
+        let pins = std::mem::take(&mut self.glyph_pin_scratch);
+        let mut guard = PrewarmGuard {
+            atlas,
+            saved_max,
+            scratch: &mut self.glyph_pin_scratch,
+            pins,
+        };
         let mut ink = ClippedInk::default();
         let result = glyphs.into_iter().try_for_each(|glyph| {
-            atlas
+            guard
+                .atlas
                 .tile(
                     &self.device,
                     (scope, glyph, 0.0),
                     (raster, distance),
                     &|id| fonts.resolve_font(id),
-                    (&mut pins, &mut ink),
+                    (&mut guard.pins, &mut ink),
                     |_| true,
                 )
                 .map(|_| ())
         });
-        atlas.max_new_glyphs = saved;
-        atlas.flush(queue);
-        result.map(|()| atlas.rasterizations)
+        guard.atlas.flush(queue);
+        let rasterizations = guard.atlas.rasterizations;
+        drop(guard);
+        result.map(|()| rasterizations)
     }
 
     /// Clears cached glyphs and invalidates prepare signatures.

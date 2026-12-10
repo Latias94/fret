@@ -62,8 +62,15 @@ fn setup() -> (TextLayoutCache, (TreeId, NodeId), TextStyle) {
 #[test]
 fn changing_tabular_counters_reuse_proven_pen_advances() {
     let (mut cache, key, style) = setup();
-    let reference = style.with(|style| style.wrap = false);
-    let numeric = reference.clone().with(|style| style.tabular_nums = true);
+    let numeric = style.with(|style| {
+        style.wrap = false;
+        style.tabular_nums = true;
+    });
+    // Explicit font features bypass the numeric fast path so the reference runs Parley.
+    let reference = numeric.clone().with(|style| {
+        style.tabular_nums = false;
+        style.font_features.push((*b"tnum", 1));
+    });
     let strings = ["-12.34 ms", "-90.78 ms", " 7.25 ms", "-19.05 ms"];
     let scale = 1.5;
     let glyphs = cache.shape_glyph_runs(key, strings[0], resolved(&numeric), None, scale);

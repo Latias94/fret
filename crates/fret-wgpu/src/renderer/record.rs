@@ -1,6 +1,9 @@
 //! Record prepared batches into an externally owned pass.
 
-use std::sync::{Arc, PoisonError};
+use std::{
+    any::Any,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use fret_render::{BlendMode, ColorTransfer, Homography2d, Rect};
 
@@ -12,7 +15,6 @@ use super::{
     BatchKey, BatchResources, Bounds, IDENTITY, Matrix, PassTargetKey, Pipeline, RenderError,
     UiPassState, WgpuUiRenderer, mul, ortho_projection,
 };
-use crate::atlas::GlyphPins;
 
 /// Geometry and effective scissor for a caller draw at a render-slot command.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,51 +106,69 @@ pub struct UiRenderPass<'pass, 'encoder> {
     completed_fences: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
+type ResourcePin = Arc<dyn Any + Send + Sync>;
+
+const MAX_POOLED_PIN_VECS: usize = 16;
+const MAX_POOLED_PIN_CAP: usize = 64;
+
+#[derive(Debug, Default)]
+pub(super) struct PassPinPool(Mutex<Vec<Vec<ResourcePin>>>);
+
 #[derive(Debug, Default)]
 struct PassResources {
-    uniforms: PassPins<()>,
-    glyphs: PassPins<GlyphPins>,
-    textures: PassPins<dyn std::any::Any + Send + Sync>,
+    inline: [Option<ResourcePin>; 3],
+    overflow: Option<(Arc<PassPinPool>, Vec<ResourcePin>)>,
 }
 
-#[derive(Debug)]
-struct PassPins<T: ?Sized> {
-    first: Option<Arc<T>>,
-    additional: Vec<Arc<T>>,
-}
+impl PassResources {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inline.iter().flatten().count()
+            + self.overflow.as_ref().map_or(0, |(_, pins)| pins.len())
+    }
 
-impl<T: ?Sized> Default for PassPins<T> {
-    fn default() -> Self {
-        Self {
-            first: None,
-            additional: Vec::new(),
+    fn is_empty(&self) -> bool {
+        self.inline[0].is_none()
+    }
+
+    fn retain(&mut self, resource: ResourcePin, pool: &Arc<PassPinPool>) {
+        // A surface with one uniform range, glyph set, and texture needs no pooled storage.
+        for slot in &mut self.inline {
+            match slot {
+                Some(pin) if Arc::ptr_eq(pin, &resource) => return,
+                Some(_) => (),
+                None => {
+                    *slot = Some(resource);
+                    return;
+                }
+            }
+        }
+        let (_, pins) = self.overflow.get_or_insert_with(|| {
+            let pins = pool
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop()
+                .unwrap_or_default();
+            (Arc::clone(pool), pins)
+        });
+        if !pins.iter().any(|pin| Arc::ptr_eq(pin, &resource)) {
+            pins.push(resource);
         }
     }
 }
 
-impl<T: ?Sized> PassPins<T> {
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        usize::from(self.first.is_some()) + self.additional.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.first.is_none()
-    }
-
-    fn retain(&mut self, resource: Arc<T>) {
-        match &self.first {
-            None => self.first = Some(resource),
-            Some(first)
-                if !Arc::ptr_eq(first, &resource)
-                    && !self
-                        .additional
-                        .iter()
-                        .any(|item| Arc::ptr_eq(item, &resource)) =>
-            {
-                self.additional.push(resource);
+impl Drop for PassResources {
+    fn drop(&mut self) {
+        if let Some((pool, mut pins)) = self.overflow.take() {
+            // Drop pins before taking the lock. A texture owner can run caller code on drop.
+            pins.clear();
+            if pins.capacity() <= MAX_POOLED_PIN_CAP {
+                let mut pooled = pool.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if pooled.len() < MAX_POOLED_PIN_VECS {
+                    pooled.push(pins);
+                }
             }
-            Some(_) => {}
         }
     }
 }
@@ -204,10 +224,7 @@ impl<'pass, 'encoder> UiRenderPass<'pass, 'encoder> {
 impl Drop for UiRenderPass<'_, '_> {
     fn drop(&mut self) {
         let retained = std::mem::take(&mut self.retained);
-        if !retained.uniforms.is_empty()
-            || !retained.glyphs.is_empty()
-            || !retained.textures.is_empty()
-        {
+        if !retained.is_empty() {
             #[cfg(test)]
             let completed = self.completed_fences.take();
             self.pass.on_submitted_work_done(move || {
@@ -572,7 +589,7 @@ impl WgpuUiRenderer {
                         (&self.frame_layout, &state.frame_buffers),
                         globals,
                     )?;
-                retained.uniforms.retain(Arc::clone(&range.pin));
+                retained.retain(range.pin.clone(), &self.pass_pin_pool);
                 uniforms = Some(range);
             }
             if active_scissor != scissor {
@@ -609,7 +626,7 @@ impl WgpuUiRenderer {
                             .expect("prepared texture binding")
                             .current_binding()?;
                         if let Some(owner) = binding.owner {
-                            retained.textures.retain(owner);
+                            retained.retain(owner, &self.pass_pin_pool);
                         }
                         pass.set_bind_group(1, &binding.group, &[]);
                         pass.set_pipeline(match pipeline {
@@ -621,7 +638,7 @@ impl WgpuUiRenderer {
                         });
                     }
                     BatchResources::Glyph { binding, distance } => {
-                        retained.glyphs.retain(Arc::clone(&state.glyph_pins));
+                        retained.retain(state.glyph_pins.clone(), &self.pass_pin_pool);
                         let pipeline = if *distance {
                             pipelines.distance_glyph.get_or_init(|| {
                                 self.shaders
@@ -646,7 +663,7 @@ impl WgpuUiRenderer {
                             layer_blend = Some(blend);
                             let backdrop = state.backdrop.as_ref().expect("backdrop state");
                             let binding = backdrop.binding(*index);
-                            retained.uniforms.retain(Arc::clone(&binding.pin));
+                            retained.retain(binding.pin.clone(), &self.pass_pin_pool);
                             pass.set_bind_group(1, &binding.group, &[]);
                         }
                     }
@@ -801,6 +818,61 @@ mod tests {
     use crate::{ExternalTextureDesc, TextureSamplerDesc};
 
     #[test]
+    fn recorded_passes_recycle_pins_after_they_are_released() {
+        let pins = [(); 4].map(Arc::new);
+        let pool = Arc::new(PassPinPool::default());
+        let record = || {
+            let mut retained = PassResources::default();
+            for pin in pins.iter().chain(&pins) {
+                retained.retain(pin.clone(), &pool);
+            }
+            assert_eq!(retained.len(), pins.len());
+            retained
+        };
+        let frame = || {
+            let passes = [record(), record()];
+            assert!(pins.iter().all(|pin| Arc::strong_count(pin) == 3));
+            drop(passes);
+            assert!(pins.iter().all(|pin| Arc::strong_count(pin) == 1));
+        };
+        frame();
+        let allocations = allocation_counter::measure(|| {
+            for _ in 0..200 {
+                frame();
+            }
+        });
+        println!(
+            "Recording pins: {} B per pair of passes",
+            allocations.bytes_total / 200
+        );
+        assert_eq!(allocations.bytes_total, 0);
+    }
+
+    #[test]
+    fn pass_pin_pool_caps_burst_vector_count_and_capacity() {
+        let pool = Arc::new(PassPinPool::default());
+        let burst: Vec<_> = (0..(MAX_POOLED_PIN_VECS + 8))
+            .map(|_| {
+                let mut retained = PassResources::default();
+                for _ in 0..4 {
+                    retained.retain(Arc::new(()), &pool);
+                }
+                retained
+            })
+            .collect();
+        drop(burst);
+        assert_eq!(pool.0.lock().unwrap().len(), MAX_POOLED_PIN_VECS);
+
+        let mut oversized = PassResources::default();
+        for _ in 0..(MAX_POOLED_PIN_CAP + 8) {
+            oversized.retain(Arc::new(()), &pool);
+        }
+        drop(oversized);
+        let pooled = pool.0.lock().unwrap();
+        assert!(pooled.iter().all(|v| v.capacity() <= MAX_POOLED_PIN_CAP));
+    }
+
+    #[test]
     fn one_completion_fence_releases_all_draws_in_the_native_pass() {
         let instance = wgpu::Instance::default();
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
@@ -890,9 +962,7 @@ mod tests {
             renderer
                 .render_with_projection(&state, &mut ui, projection)
                 .unwrap();
-            assert_eq!(ui.retained.uniforms.len(), 2);
-            assert_eq!(ui.retained.glyphs.len(), 1);
-            assert_eq!(ui.retained.textures.len(), 1);
+            assert_eq!(ui.retained.len(), 4);
         }
         assert!(renderer.unregister_external_texture(id));
         drop(state);

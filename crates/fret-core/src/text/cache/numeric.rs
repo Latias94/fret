@@ -3,7 +3,7 @@ mod font_proof;
 use std::collections::VecDeque;
 
 use fret_render::{GlyphKey, PositionedGlyph};
-use parley::{PositionedLayoutItem, layout::Glyph};
+use parley::{PositionedLayoutItem, fontique::QueryFont, layout::Glyph};
 use smallvec::SmallVec;
 
 use super::{
@@ -81,7 +81,9 @@ impl TextShaper {
         }
         let repertoire = repertoire(text)?;
         let index = self.numeric_profiles.0.iter().position(|profile| {
-            profile.repertoire == repertoire
+            // A failed proof for a larger alphabet says nothing about its subsets.
+            (profile.repertoire == repertoire
+                || (profile.glyphs.is_some() && profile.repertoire & repertoire == repertoire))
                 && profile.scale == scale
                 && profile.style.font_size == Length::Px(style.font_size)
                 && profile.style.resolved(style.font_size) == style
@@ -115,6 +117,8 @@ impl TextShaper {
         }
         let mut pen = 0.0;
         out.clear();
+        // Keep room for a short counter to cross a digit boundary or add a sign or suffix.
+        out.reserve(text.len().max(8));
         out.extend(glyphs().map(|glyph| {
             let x = (glyph.x + pen) / line.scale;
             pen += glyph.advance;
@@ -159,10 +163,25 @@ impl TextShaper {
         }
         font_proof::independent(face, &mut ids)?;
 
-        let mut layout = TextLayout::new();
+        let mut layout = std::mem::take(&mut self.probe_layout);
         self.record_reshape(key);
         self.build(&mut layout, text, None, None, style, scale);
         layout.break_all_lines(None);
+        let glyphs = self.numeric_glyphs(&layout, text, style, &primary, &ids);
+        self.probe_layout = layout;
+        glyphs
+    }
+
+    fn numeric_glyphs(
+        &mut self,
+        layout: &TextLayout,
+        text: &str,
+        style: ResolvedTextStyle<'_>,
+        primary: &QueryFont,
+        ids: &[u16],
+    ) -> Option<NumericGlyphs> {
+        let scale = layout.scale();
+        let bytes = text.as_bytes();
         let line = layout.get(0)?;
         let mut items = line.items();
         let PositionedLayoutItem::GlyphRun(run) = items.next()? else {
@@ -209,8 +228,8 @@ impl TextShaper {
             size_px_q4: (run.run().font_size() * 16.0).round() as u16,
         };
         let baseline = run.baseline();
-        let trim = self.cap_trim(&layout, text, style, Default::default());
-        let block = text_block(&layout, 1, trim);
+        let trim = self.cap_trim(layout, text, style, Default::default());
+        let block = text_block(layout, 1, trim);
         Some(NumericGlyphs {
             key,
             table,
@@ -249,7 +268,7 @@ fn repertoire(text: &str) -> Option<u128> {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' => letters += 1,
             b' ' if !space => (),
-            b'0'..=b'9' | b'.' | b'-' | b'+' | b':' | b'%' | b'/' => (),
+            b'0'..=b'9' | b'.' | b'-' | b'+' | b':' | b'%' | b'/' | b'!' | b',' => (),
             _ => return None,
         }
         seen |= 1 << byte;
