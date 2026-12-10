@@ -2,7 +2,7 @@
 
 use fret_core::{
     NodeId, UiTree,
-    layout::{EdgeInsets, Edges, Length, Position, ViewportMetrics},
+    layout::{AxisSizing, EdgeInsets, Edges, Length, Position, ViewportMetrics},
 };
 use fret_render::Rect;
 
@@ -61,8 +61,8 @@ impl HudRoot {
                     top: Length::Px(safe.y),
                     ..EdgeInsets::default()
                 };
-                style.width = Length::Px(safe.width);
-                style.height = Length::Px(safe.height);
+                style.w = Some(AxisSizing::Length(Length::Px(safe.width)));
+                style.h = Some(AxisSizing::Length(Length::Px(safe.height)));
             })
             .ok()?;
         Some(safe)

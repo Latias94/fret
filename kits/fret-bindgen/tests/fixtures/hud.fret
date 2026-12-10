@@ -1,52 +1,21 @@
 @fret(1)
 
+/// Current hit points supplied by the host.
 extern readonly player_health: Number = "player.health"
 extern player_level: Int = "player.level"
 extern player_score: Int = "player.score"
 extern readonly player_name: String = "player.name"
-extern player_items: List<Value> = "player.items"
-extern readonly player_metadata: Map<Value> = "player.metadata"
-extern camera_offset: Vec2 = "camera.offset"
-extern camera_position: Vec3 = "camera.position"
-extern camera_rotation: Vec4 = "camera.rotation"
-extern card_icon: Texture = "card.icon"
 extern card_tint: Color = "card.tint"
 extern card_width: Length = "card.width"
 extern hud_zoom: Number = "hud.zoom"
-extern ready: Bool = "ready"
-action type() = "type"
+extern ready: Bool
+action type_intent() = "type"
 action hud_cast() = "hud.cast"
-action gen() = "gen"
-state draft: String = "Draft"
-computed caption: Value = host.message
-@tokens {
-    draft: "Theme draft"
-}
-export theme night {
-    @tokens {
-        draft: "Night draft"
-    }
-}
-export template Hud {
-    text {
-        value: host.message
-    }
-    text_input {
-        value <=> host.message
-    }
-    button {
-        value: "Cast"
-        on click => emit hud_cast()
-    }
-    text {
-        value: $(draft)
-    }
-    text {
-        value: host.hint
-    }
-    host_slot { key: "hud_tools"; }
-    slot footer
-    custom {
-        @material("fx/glow.wgsl")
+action gen()
+
+export component Hud() {
+    row &card(w: card_width, bg: card_tint) as export part player_card {
+        text &name(player_name)
+        text &stats(f"HP {player_health:.1} Score {player_score}")
     }
 }

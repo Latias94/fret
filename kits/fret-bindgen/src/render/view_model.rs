@@ -5,8 +5,7 @@ use crate::paths::{PathHandle, PathType};
 pub(super) fn render(out: &mut String, paths: &[PathHandle]) {
     let fields = paths
         .iter()
-        .filter(|path| path.public_extern && path.channel.is_none())
-        .filter_map(|path| Some((path, path.ty.as_ref()?)))
+        .map(|path| (path, &path.ty))
         .collect::<Vec<_>>();
     if fields.is_empty() {
         return;
@@ -50,8 +49,8 @@ pub struct ViewModel {{
 #[allow(dead_code)]
 impl ViewModel {{
     /// Binds this model to the store that owns the extern paths.
-    pub fn bind(module: &::fret_data::patch::CompiledModule, store: &mut ::fret_data::DataStore) -> ::core::result::Result<Self, SchemaMismatch> {{
-        Bindings::verify_schema(module)?;
+    pub fn bind(bundle: &::fret_data::runtime::FretBundle, store: &mut ::fret_data::DataStore) -> ::core::result::Result<Self, SchemaMismatch> {{
+        Bindings::verify_schema(bundle)?;
         ::core::result::Result::Ok(Self {{
             store: store.id(),
             state: ViewModelState::default(),
@@ -66,7 +65,7 @@ impl ViewModel {{
         let _ = writeln!(
             out,
             "            key_{index}: store.{intern}({:?}),",
-            path.base
+            path.name.source
         );
     }
     out.push_str("        })\n    }\n");
@@ -95,7 +94,7 @@ impl ViewModel {{
     out.push_str(SYNC_START);
     for (index, (path, ty)) in fields.iter().enumerate() {
         let name = &path.name.ident;
-        let base = &path.base;
+        let base = &path.name.source;
         let (key, encode) = match ty {
             PathType::Stored(ty) => (
                 format!("self.key_{index}.id()"),

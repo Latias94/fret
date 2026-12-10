@@ -1,0 +1,15 @@
+@fret(1)
+
+struct Telemetry {
+    ready: Bool
+    counter: u64
+    tint: Color
+    weight: Number
+    value: Int
+}
+
+extern readonly telemetry: Telemetry
+
+export component Dashboard(inout! zoom: Number) {
+    row
+}

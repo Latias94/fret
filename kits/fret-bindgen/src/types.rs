@@ -1,36 +1,18 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
 
-use fret_data::{
-    BlueprintNode, UiBlueprint, ValueKind, VisibleBinding,
-    schema::{Members, Type, TypeGraph, TypeId},
-};
+use fret_data::{ValueKind, patch::CompiledModule, runtime::FretBundle};
 
-use crate::{
-    Attributes, BindingManifest, BindingPayload, Error, RustEdition, default_identifier,
-    symbol_index::{Offsets, Origin},
-    type_identifier, unique,
-};
+use crate::{BindingManifest, Error, RustEdition, default_identifier, type_identifier, unique};
 
-mod declarations;
 pub(crate) mod payload;
-mod source;
 
-use declarations::{DERIVES, MARKER_FIELD, MARKER_VARIANT};
-use payload::{
-    Field, Payload, authored_type, decode_fields, encode_fields, enum_object, field_pattern,
-};
-use source::{Arguments, Definitions, TypeRef, virtual_cell_value};
+use payload::{Field, Payload, decode_fields, field_pattern};
 
 const VALUE: &str = "::fret_data::UiValue";
-const STRING: &str = "::std::sync::Arc<::core::primitive::str>";
-const KEY: &str = "::fret_data::reflect::SmolStr";
 const OPTION: &str = "::core::option::Option";
-const NULLABLE: &str = "__fret_types::__FretNullable";
-const VIRTUAL_CELL: &str = "::fret_data::patch::VirtualCell";
-const VIRTUAL_REGION: &str = "::fret_data::patch::VirtualRegion";
 
 #[derive(Clone, Debug)]
 pub(super) struct Codec {
@@ -56,816 +38,429 @@ impl AsRef<str> for Codec {
 }
 
 pub(super) struct Codecs<'a> {
-    blueprint: &'a UiBlueprint,
-    graph: &'a TypeGraph,
+    compiled: &'a CompiledModule,
+    bundle: &'a FretBundle,
     edition: RustEdition,
-    definitions: Definitions<'a>,
-    pending: BTreeSet<usize>,
-    emitted: BTreeSet<usize>,
-    used_names: BTreeMap<String, String>,
-    manifest_types: BTreeMap<String, String>,
-    type_signatures: BTreeMap<String, String>,
-    enum_payloads: BTreeMap<String, BTreeMap<String, BindingPayload>>,
-    codecs: HashMap<TypeId, Codec>,
+    names: BTreeSet<String>,
+    types: BTreeMap<u16, Codec>,
+    signatures: BTreeMap<String, String>,
     code: String,
-    offsets: Offsets,
-    hidden: String,
-    hidden_offsets: Offsets,
-    nullable_impls: BTreeSet<(String, String)>,
-    nullable_parameter: bool,
-    erased_alias: bool,
-    action_ref: bool,
-    dynamic: bool,
-    consensus: bool,
-    size: bool,
 }
 
 impl<'a> Codecs<'a> {
-    pub fn new(
-        blueprint: &'a UiBlueprint,
-        graph: &'a TypeGraph,
-        edition: RustEdition,
-        bindings: &[(VisibleBinding<'a>, &'a BlueprintNode)],
-        helper_groups: impl Iterator<Item = &'static str>,
-    ) -> Self {
-        let used_names = [
-            "Action",
-            "ActionRef",
-            "Actions",
-            "Assets",
-            "Bindings",
-            "Consensus",
-            "Dependencies",
-            "Locals",
-            "Parts",
-            "Paths",
-            "PathWriter",
-            "ReadKey",
-            "ReadPath",
-            "ReadSchemaPath",
-            "Schema",
-            "SchemaHash",
-            "SchemaLocalPath",
-            "SchemaMismatch",
-            "SchemaPath",
-            "Size",
-            "Slots",
-            "Templates",
-            "Themes",
-            "ViewModel",
-            "ViewModelState",
-            "ViewModelSyncError",
-            "VirtualSliceOracle",
-        ]
-        .into_iter()
-        .chain(helper_groups)
-        .map(|name| (name.to_owned(), format!("generated {name}")))
-        .collect();
+    pub fn new(compiled: &'a CompiledModule, bundle: &'a FretBundle, edition: RustEdition) -> Self {
         Self {
-            blueprint,
-            graph,
+            compiled,
+            bundle,
             edition,
-            definitions: Definitions::new(blueprint, graph, bindings),
-            pending: BTreeSet::new(),
-            emitted: BTreeSet::new(),
-            used_names,
-            manifest_types: BTreeMap::new(),
-            type_signatures: BTreeMap::new(),
-            enum_payloads: BTreeMap::new(),
-            codecs: HashMap::new(),
+            names: [
+                "Action",
+                "Actions",
+                "Bindings",
+                "Entries",
+                "EntryPort",
+                "EntryPortKind",
+                "HostSchemaHash",
+                "Paths",
+                "PathWriter",
+                "ReadKey",
+                "ReadSchemaPath",
+                "SchemaMismatch",
+                "SchemaPath",
+                "ViewModel",
+                "ViewModelState",
+                "ViewModelSyncError",
+                "VirtualSliceOracle",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            types: BTreeMap::new(),
+            signatures: BTreeMap::new(),
             code: String::new(),
-            offsets: Vec::new(),
-            hidden: String::new(),
-            hidden_offsets: Vec::new(),
-            nullable_impls: BTreeSet::new(),
-            nullable_parameter: false,
-            erased_alias: false,
-            action_ref: false,
-            dynamic: false,
-            consensus: false,
-            size: false,
         }
     }
 
-    pub fn get(&self, id: TypeId) -> &Type {
-        self.graph.get_type(id).expect("type ID from this graph")
+    pub fn finish(self, manifest: &mut BindingManifest) -> String {
+        manifest.type_signatures = self.signatures;
+        self.code
     }
 
-    pub fn codec(&mut self, id: TypeId) -> Result<Codec, Error> {
-        if let Some(codec) = self.codecs.get(&id) {
-            return Ok(codec.clone());
+    pub fn scalar_kind(&self, id: u16) -> Option<ValueKind> {
+        let view = self.compiled.bundle_host_type(id)?;
+        if view.nonnull.is_some() {
+            return None;
         }
-        let (rust, encode, decode) = self.codec_body(id)?;
-        let signature = self.signature(id, &rust);
-        let codec = self.emit_codec(rust, signature, &encode, &decode);
-        if matches!(self.get(id), Type::Nominal(_))
-            && !codec.rust.starts_with("::")
-            && !codec.rust.contains('<')
-        {
-            let ty = &codec.rust;
-            let encode_name = codec.encode();
-            let decode_name = codec.decode();
-            let _ = writeln!(
-                self.code,
-                "\n#[allow(dead_code)]\nimpl {ty} {{
-    pub fn from_ui_value(value: &{VALUE}) -> {OPTION}<Self> {{
-        {decode_name}(value)
-    }}
-
-    pub fn into_ui_value(self) -> {OPTION}<{VALUE}> {{
-        {encode_name}(self)
-    }}
-}}"
-            );
-        }
-        self.codecs.insert(id, codec.clone());
-        Ok(codec)
-    }
-
-    fn codec_body(&mut self, id: TypeId) -> Result<(String, String, String), Error> {
-        let ty = self.get(id).clone();
-        Ok(match ty {
-            Type::Scalar(_, kind) => self.scalar(kind),
-            Type::Auto => self.scalar(ValueKind::Length),
-            Type::Size => self.size(),
-            Type::TrackSize | Type::Record(_) | Type::PayloadFields(_) => {
-                return Err(fret_data::BlueprintError::new(
-                    Default::default(), "linked type has no Rust wire codec"
-                ).into());
-            }
-            Type::NodeRef => {
-                return Err(fret_data::BlueprintError::new(
-                    Default::default(), "NodeRef has no generic Rust wire codec"
-                ).into());
-            }
-            Type::Value => {
-                self.dynamic = true;
-                (
-                    VALUE.to_owned(),
-                    "fret_valid_wire_value(&value, 0).then_some(value)".to_owned(),
-                    "fret_valid_wire_value(value, 0).then(|| value.clone())".to_owned(),
-                )
-            }
-            Type::RowKey => (
-                "::fret_data::ValueKey".to_owned(),
-                format!(
-                    "match value {{
-                    ::fret_data::ValueKey::Str(value) => ::core::option::Option::Some({VALUE}::Str(value)),
-                    ::fret_data::ValueKey::I64(value) => ::core::option::Option::Some({VALUE}::I64(value)),
-                    ::fret_data::ValueKey::U64(value) => ::core::option::Option::Some({VALUE}::U64(value)),
-                    _ => ::core::option::Option::None,
-                }}"
-                ),
-                format!(
-                    "match value {{
-                    {VALUE}::Str(value) => ::core::option::Option::Some(::fret_data::ValueKey::Str(value.clone())),
-                    {VALUE}::I64(value) => ::core::option::Option::Some(::fret_data::ValueKey::I64(*value)),
-                    {VALUE}::U64(value) => ::core::option::Option::Some(::fret_data::ValueKey::U64(*value)),
-                    _ => ::core::option::Option::None,
-                }}"
-                ),
-            ),
-            Type::List(item) => {
-                let item = self.codec(item)?;
-                (
-                    format!("::std::vec::Vec<{}>", item.rust),
-                    format!(
-                        "let items: ::std::vec::Vec<_> = value.into_iter().map({}).collect::<{OPTION}<_>>()?;\n{OPTION}::Some({VALUE}::List(items.into()))",
-                        item.encode()
-                    ),
-                    format!("value.as_list()?.iter().map({}).collect()", item.decode()),
-                )
-            }
-            Type::Map(item) => {
-                let item = self.codec(item)?;
-                (
-                    format!("::std::collections::BTreeMap<{KEY}, {}>", item.rust),
-                    format!(
-                        "let fields: ::fret_data::value::UiObject = value.into_iter().map(|(key, value)| {OPTION}::Some((key, {}(value)?))).collect::<{OPTION}<_>>()?;\n{OPTION}::Some({VALUE}::Object(fields.into()))",
-                        item.encode()
-                    ),
-                    format!(
-                        "value.as_object()?.iter().map(|(key, value)| {OPTION}::Some((key.clone(), {}(value)?))).collect()",
-                        item.decode()
-                    ),
-                )
-            }
-            Type::Nullable(inner) => nullable_codec(&self.codec(inner)?),
-            Type::Action(payload) => {
-                self.action_ref = true;
-                let ty = payload.map(|id| self.codec(id)).transpose()?;
-                (
-                    format!("ActionRef<{}>", ty.as_ref().map_or("()", |ty| ty.rust.as_str())),
-                    format!("{OPTION}::Some({VALUE}::Str(value.name))"),
-                    format!("{OPTION}::Some(ActionRef::new(value.as_str()?.into()))"),
-                )
-            }
-            Type::Union(names) => {
-                let labels = names
-                    .iter()
-                    .map(|name| format!("{name:?}"))
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                (
-                    STRING.to_owned(),
-                    format!("matches!(value.as_ref(), {labels}).then_some({VALUE}::Str(value))"),
-                    format!(
-                        "let name = value.as_str()?;\nmatches!(name, {labels}).then(|| ::std::sync::Arc::from(name))"
-                    ),
-                )
-            }
-            Type::Nominal(_) => self.nominal(id)?,
-            Type::Consensus(inner) => self.consensus(inner)?,
+        view.scalar.or(match id {
+            6 | 20 => Some(ValueKind::Length),
+            9 => Some(ValueKind::Color),
+            14 | 16..=19 => Some(ValueKind::U64),
+            _ => None,
         })
     }
 
-    fn emit_codec(&mut self, rust: String, signature: String, encode: &str, decode: &str) -> Codec {
-        let codec = Codec {
-            signature,
-            rust,
-            index: self.codecs.len(),
+    pub fn payload(&mut self, ty: Option<u16>, hint: &str) -> Result<Payload<Codec>, Error> {
+        let Some(id) = ty else {
+            return Ok(Payload::Unit);
         };
-        let ty = &codec.rust;
-        let encode_name = codec.encode();
-        let decode_name = codec.decode();
-        let _ = writeln!(
-            self.code,
-            "\n#[allow(dead_code)]\nfn {encode_name}(value: {ty}) -> {OPTION}<{VALUE}> {{"
-        );
-        indent(&mut self.code, encode, &mut self.offsets, Vec::new());
-        let _ = writeln!(
-            self.code,
-            "}}\n\n#[allow(dead_code)]\nfn {decode_name}(value: &{VALUE}) -> {OPTION}<{ty}> {{"
-        );
-        indent(&mut self.code, decode, &mut self.offsets, Vec::new());
-        self.code.push_str("}\n");
+        let view = self
+            .compiled
+            .bundle_host_type(id)
+            .ok_or(Error::InvalidHostMetadata("payload type"))?;
+        if let Some((fields, true)) = view.fields()
+            && view.nonnull.is_none()
+        {
+            return self.fields(fields, hint).map(Payload::NamedFields);
+        }
+        let ty = self.codec(id, hint)?;
+        let source_type = ty.signature.clone();
+        Ok(Payload::Tuple { ty, source_type })
+    }
+
+    pub fn codec(&mut self, id: u16, hint: &str) -> Result<Codec, Error> {
+        if let Some(codec) = self.types.get(&id) {
+            return Ok(codec.clone());
+        }
+        let view = self
+            .compiled
+            .bundle_host_type(id)
+            .ok_or(Error::InvalidHostMetadata("public type"))?;
+        if let Some(base) = view.nonnull {
+            let inner = self.codec(base, hint)?;
+            let rust = format!("{OPTION}<{}>", inner.rust);
+            let signature = format!("{}?", inner.signature);
+            let encode = format!(
+                "match value {{\n    Some(value) => {}(value),\n    None => Some({VALUE}::Null),\n}}",
+                inner.encode(),
+            );
+            let decode = format!(
+                "match value {{\n    {VALUE}::Null => Some(None),\n    value => {}(value).map(Some),\n}}",
+                inner.decode(),
+            );
+            return Ok(self.emit(id, rust, signature, &encode, &decode));
+        }
+        if let Some(kind) = self.scalar_kind(id) {
+            let rust = scalar_rust(kind);
+            let signature = primitive_name(id);
+            let codec = format!("<{rust} as ::fret_data::UiValueCodec>");
+            let (encode, decode) = if id == 4 {
+                (
+                    format!(
+                        "(value.is_finite() && (0.0..=1.0).contains(&value)).then_some({VALUE}::F64(value))"
+                    ),
+                    format!(
+                        "match value {{\n    {VALUE}::F64(value) if value.is_finite() && (0.0..=1.0).contains(value) => Some(*value),\n    {VALUE}::I64(value @ 0..=1) => Some(*value as f64),\n    _ => None,\n}}"
+                    ),
+                )
+            } else if id == 5 {
+                (
+                    format!("(value.is_finite() && value >= 0.0).then_some({VALUE}::F64(value))"),
+                    format!(
+                        "match value {{\n    {VALUE}::F64(value) if value.is_finite() && *value >= 0.0 => Some(*value),\n    {VALUE}::I64(value) if *value >= 0 && value.unsigned_abs() <= 1 << 53 => Some(*value as f64),\n    _ => None,\n}}"
+                    ),
+                )
+            } else if kind == ValueKind::F64 {
+                (
+                    format!("value.is_finite().then_some({VALUE}::F64(value))"),
+                    format!(
+                        "match value {{\n    {VALUE}::F64(value) if value.is_finite() => Some(*value),\n    {VALUE}::I64(value) if value.unsigned_abs() <= 1 << 53 => Some(*value as f64),\n    _ => None,\n}}"
+                    ),
+                )
+            } else {
+                (
+                    format!("{codec}::encode(value)"),
+                    format!("{codec}::decode(value)"),
+                )
+            };
+            return Ok(self.emit(id, rust.to_owned(), signature.to_owned(), &encode, &decode));
+        }
+        if let Some((authored, cases)) = view.cases() {
+            let source = authored
+                .rsplit("::")
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(hint);
+            let name = self.nominal_name(source);
+            let codec = self.reserve(id, name.clone(), name.clone());
+            self.render_enum(&codec, cases)?;
+            return Ok(codec);
+        }
+        if let Some((fields, _)) = view.fields() {
+            let name = self.nominal_name(hint);
+            let codec = self.reserve(id, name.clone(), name);
+            self.render_record(&codec, fields)?;
+            return Ok(codec);
+        }
+        if let Some(element) = view.element() {
+            let elem = self.codec(element, hint)?;
+            let rust = format!("::std::vec::Vec<{}>", elem.rust);
+            let signature = format!("List<{}>", elem.signature);
+            let encode = format!(
+                "let values = value.into_iter().map({}).collect::<{OPTION}<::std::vec::Vec<_>>>()?;\nSome({VALUE}::List(values.into()))",
+                elem.encode(),
+            );
+            let decode = format!(
+                "let {VALUE}::List(values) = value else {{ return None }};\nvalues.iter().map({}).collect()",
+                elem.decode()
+            );
+            return Ok(self.emit(id, rust, signature, &encode, &decode));
+        }
+        if let Some(count) = self.bundle.child_count(id) {
+            let mut codecs = Vec::with_capacity(count.into());
+            for slot in 0..count {
+                let child = self
+                    .bundle
+                    .child_type(id, slot)
+                    .ok_or(Error::InvalidHostMetadata("tuple"))?;
+                codecs.push(self.codec(child, &format!("{hint}_{slot}"))?);
+            }
+            let mut rust = String::from("(");
+            let mut signature = String::from("(");
+            let mut encode = String::from("Some(");
+            let _ = write!(encode, "{VALUE}::List([");
+            let mut decode = format!(
+                "let {VALUE}::List(fields) = value else {{ return None }};\nif fields.len() != {count} {{ return None; }}\nSome(("
+            );
+            for (index, child) in codecs.iter().enumerate() {
+                let _ = write!(rust, "{}, ", child.rust);
+                let _ = write!(signature, "{}, ", child.signature);
+                let _ = write!(encode, "{}(value.{index})?, ", child.encode());
+                let _ = write!(decode, "{}(&fields[{index}])?, ", child.decode());
+            }
+            rust.push(')');
+            signature.push(')');
+            encode.push_str("].into()))");
+            decode.push_str("))");
+            return Ok(self.emit(id, rust, signature, &encode, &decode));
+        }
+        Ok(self.emit(
+            id,
+            VALUE.to_owned(),
+            primitive_name(id).to_owned(),
+            "Some(value)",
+            "Some(value.clone())",
+        ))
+    }
+
+    fn nominal_name(&mut self, hint: &str) -> String {
+        let base = type_identifier(hint);
+        if self.names.insert(base.clone()) {
+            return base;
+        }
+        (2..)
+            .map(|suffix| format!("{base}{suffix}"))
+            .find(|name| self.names.insert(name.clone()))
+            .expect("finite set of Rust names")
+    }
+
+    fn reserve(&mut self, id: u16, rust: String, signature: String) -> Codec {
+        let codec = Codec {
+            rust,
+            signature,
+            index: self.types.len(),
+        };
+        self.types.insert(id, codec.clone());
         codec
     }
 
-    fn signature(&self, id: TypeId, rust: &str) -> String {
-        match self.get(id) {
-            Type::Scalar(name, _) => format!("{name} ({rust})"),
-            Type::Size => format!("Size ({rust})"),
-            Type::List(inner) => format!("List<{}>", self.codecs[inner].signature),
-            Type::Map(inner) => format!("Map<{}>", self.codecs[inner].signature),
-            Type::Nullable(inner) => format!("{}?", self.codecs[inner].signature),
-            Type::Consensus(inner) => format!("Consensus<{}>", self.codecs[inner].signature),
-            Type::Action(Some(inner)) => format!("Action<{}>", self.codecs[inner].signature),
-            Type::Action(None) => "Action".to_owned(),
-            Type::Union(labels) => format!("{labels:?} ({rust})"),
-            Type::Nominal(_) if self.definitions.instances.contains_key(&id) => {
-                let (name, _) = self
-                    .graph
-                    .nominal_type(id)
-                    .expect("linked generic instance");
-                format!("{name} ({rust})")
+    fn emit(
+        &mut self,
+        id: u16,
+        rust: String,
+        signature: String,
+        encode: &str,
+        decode: &str,
+    ) -> Codec {
+        if let Some(codec) = self.types.get(&id) {
+            return codec.clone();
+        }
+        let codec = self.reserve(id, rust, signature);
+        self.render_codec(&codec, encode, decode);
+        codec
+    }
+
+    fn render_codec(&mut self, codec: &Codec, encode: &str, decode: &str) {
+        let Codec { rust, .. } = codec;
+        for (name, input, output, body) in [
+            (codec.encode(), rust.clone(), VALUE, encode),
+            (codec.decode(), format!("&{VALUE}"), rust.as_str(), decode),
+        ] {
+            let _ = writeln!(
+                self.code,
+                "\n#[allow(dead_code)]\nfn {name}(value: {input}) -> {OPTION}<{output}> {{"
+            );
+            for line in body.lines() {
+                let _ = writeln!(self.code, "    {line}");
             }
-            _ => rust.to_owned(),
+            self.code.push_str("}\n");
         }
     }
 
-    pub fn manifest_types(&mut self, manifest: &mut BindingManifest) -> Result<(), Error> {
-        self.finish_declarations()?;
-        manifest.types = std::mem::take(&mut self.manifest_types);
-        manifest.type_signatures = std::mem::take(&mut self.type_signatures);
-        manifest.enum_payloads = std::mem::take(&mut self.enum_payloads);
+    fn fields(
+        &mut self,
+        fields: &[(String, Option<u16>)],
+        hint: &str,
+    ) -> Result<Vec<Field<Codec>>, Error> {
+        let mut names = BTreeMap::new();
+        fields
+            .iter()
+            .map(|(source, ty)| {
+                let ident = default_identifier(source, self.edition);
+                unique(&mut names, "field", source, &ident)?;
+                let id = ty.ok_or(Error::InvalidHostMetadata("record field"))?;
+                let ty = self.codec(id, &format!("{hint}_{source}"))?;
+                let source_type = ty.signature.clone();
+                Ok(Field {
+                    source: source.clone(),
+                    ident,
+                    source_type,
+                    ty,
+                })
+            })
+            .collect()
+    }
+
+    fn render_record(
+        &mut self,
+        codec: &Codec,
+        members: &[(String, Option<u16>)],
+    ) -> Result<(), Error> {
+        let rust = &codec.rust;
+        let fields = self.fields(members, rust)?;
+        let mut signature = String::new();
+        let _ = writeln!(
+            self.code,
+            "\n#[derive(Debug, Clone, PartialEq)]\npub struct {rust} {{"
+        );
+        let mut encode = format!("Some({VALUE}::List([");
+        for field in &fields {
+            let _ = writeln!(self.code, "    pub {}: {},", field.ident, field.ty.rust);
+            let _ = writeln!(
+                signature,
+                "{}:{}={}",
+                field.source, field.ident, field.ty.signature
+            );
+            let _ = write!(encode, "{}(value.{})?, ", field.ty.encode(), field.ident);
+        }
+        encode.push_str("].into()))");
+        self.code.push_str("}\n");
+        let mut decode = String::new();
+        decode_fields(&mut decode, &fields, rust, "");
+        self.signatures.insert(rust.clone(), signature);
+        self.render_codec(codec, &encode, &decode);
+        self.render_conversions(codec);
         Ok(())
     }
 
-    pub fn finish(mut self) -> (String, Offsets) {
-        if self.action_ref {
-            self.code.push_str(ACTION_REF);
-        }
-        if self.dynamic {
-            self.code.push_str(DYNAMIC);
-        }
-        if self.consensus {
-            self.code.push_str(CONSENSUS);
-        }
-        if self.size {
-            self.code.push_str(SIZE);
-        }
-        if self.nullable_parameter {
-            self.finish_nullable_impls();
-        }
-        if self.erased_alias {
-            self.hidden.push_str(
-                "\npub trait AliasTarget<Parameters> { type Target; }\nimpl<T, Parameters> AliasTarget<Parameters> for T { type Target = T; }\n",
-            );
-        }
-        if !self.hidden.is_empty() {
-            self.code.push_str("\n#[doc(hidden)]\npub mod __fret_types {\n    #[allow(unused_imports)]\n    use super::*;\n");
-            indent(
-                &mut self.code,
-                &self.hidden,
-                &mut self.offsets,
-                self.hidden_offsets,
-            );
-            self.code.push_str("}\n");
-        }
-        (self.code, self.offsets)
-    }
-
-    fn scalar(&mut self, kind: ValueKind) -> (String, String, String) {
-        self.register_nullable_builtin(scalar_rust(kind));
-        if matches!(kind, ValueKind::List | ValueKind::Object) {
-            self.dynamic = true;
-            let (ty, encode, decode) = scalar(kind);
-            return (
-                ty,
-                format!(
-                    "let value = {encode}?;\nfret_valid_wire_value(&value, 0).then_some(value)"
-                ),
-                format!(
-                    "if !fret_valid_wire_value(value, 0) {{ return ::core::option::Option::None; }}\n{decode}"
-                ),
-            );
-        }
-        scalar(kind)
-    }
-
-    fn size(&mut self) -> (String, String, String) {
-        self.size = true;
-        (
-            "Size".to_owned(),
-            format!(
-                "match value {{
-    Size::Length(length) if !matches!(length, ::fret_core::layout::Length::Calc(_)) => {{
-        let value = {VALUE}::Length(length);
-        value.length().map(|_| value)
-    }}
-    Size::Calc(text) => ::fret_data::ActionWireEnvelope::encode_payload_with_codec(\"length-text\", {VALUE}::Str(text)),
-    Size::Length(_) => {OPTION}::None,
-}}"
-            ),
-            format!(
-                "match ::fret_data::ActionWireEnvelope::decode_payload_with_codec(\"length-text\", value)? {{
-    {VALUE}::Length(length) => {OPTION}::Some(Size::Length(length)),
-    {VALUE}::Str(text) => {OPTION}::Some(Size::Calc(text)),
-    _ => {OPTION}::None,
-}}"
-            ),
-        )
-    }
-
-    fn register_nullable_builtin(&mut self, rust: &str) {
-        if rust.starts_with("::fret_core::") || rust.starts_with("::fret_render::") {
-            self.nullable_impls.insert((String::new(), rust.to_owned()));
-        }
-    }
-
-    fn finish_nullable_impls(&mut self) {
-        const BOUNDS: &str = "::core::fmt::Debug + ::core::clone::Clone + ::core::cmp::PartialEq";
+    fn render_enum(&mut self, codec: &Codec, cases: &[(String, Option<u16>)]) -> Result<(), Error> {
+        let rust = &codec.rust;
+        let mut variants = BTreeMap::new();
+        let cases = cases
+            .iter()
+            .map(|(label, ty)| {
+                let variant = type_identifier(label);
+                unique(&mut variants, "enum variant", label, &variant)?;
+                let payload = self.payload(*ty, &format!("{rust}_{variant}"))?;
+                Ok((label, variant, payload))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut signature = String::new();
+        let mut encode = String::from("match value {\n");
+        let mut decode = String::new();
         let _ = writeln!(
-            self.hidden,
-            "\n#[allow(dead_code)]\npub trait __FretNullable: {BOUNDS} {{
-    type Repr: __FretNullable<Repr = Self::Repr>;
-}}
-
-impl __FretNullable for () {{ type Repr = Self; }}
-impl<T> __FretNullable for {OPTION}<T> where Self: {BOUNDS} {{ type Repr = Self; }}"
+            decode,
+            "let (tag, payload) = match value {{\n    {VALUE}::U64(tag) => (*tag, None),\n    {VALUE}::List(values) => {{\n        let [{VALUE}::U64(tag), payload] = values.as_ref() else {{ return None }};\n        (*tag, Some(payload))\n    }}\n    _ => return None,\n}};\nmatch (tag, payload) {{"
         );
-        for ty in [
-            "::core::primitive::bool",
-            "::core::primitive::i64",
-            "::core::primitive::u64",
-            "::core::primitive::f64",
-            "[::core::primitive::f32; 2]",
-            "[::core::primitive::f32; 3]",
-            "[::core::primitive::f32; 4]",
-            VALUE,
-            "::fret_data::ValueKey",
-            VIRTUAL_REGION,
-        ]
-        .into_iter()
-        .chain(self.size.then_some("Size"))
-        {
-            self.nullable_impls.insert((String::new(), ty.to_owned()));
-        }
-        for (params, ty) in [
-            ("<T: ?Sized>", "::std::sync::Arc<T>".to_owned()),
-            ("<T>", "::std::vec::Vec<T>".to_owned()),
-            ("<T>", format!("::std::collections::BTreeMap<{KEY}, T>")),
-            ("<T>", format!("{VIRTUAL_CELL}<T>")),
-        ]
-        .into_iter()
-        .chain(self.consensus.then(|| ("<T>", "Consensus<T>".to_owned())))
-        .chain(self.action_ref.then(|| ("<T>", "ActionRef<T>".to_owned())))
-        {
-            self.nullable_impls.insert((params.to_owned(), ty));
-        }
-        for (params, ty) in &self.nullable_impls {
-            let _ = writeln!(
-                self.code,
-                "\nimpl{params} {NULLABLE} for {ty} where Self: {BOUNDS} {{
-    type Repr = {OPTION}<Self>;
-}}"
-            );
-        }
-    }
-
-    fn nominal(&mut self, id: TypeId) -> Result<(String, String, String), Error> {
-        let (name, members) = self
-            .graph
-            .nominal_type(id)
-            .expect("nominal index from this graph");
-        let instance = self.definitions.instances.get(&id).cloned();
-        let definition = match &instance {
-            Some(TypeRef::Definition(index, _)) => Some(*index),
-            _ => self.definitions.nominals.get(&id).copied(),
-        };
-        let runtime = match name {
-            "VirtualCell" => Some(VIRTUAL_CELL),
-            "VirtualRegion" => Some(VIRTUAL_REGION),
-            _ => None,
-        };
-        let (node, base, ident) = if let Some(index) = definition {
-            let item = &self.definitions.items[index];
-            (Some(item.node), item.rust.clone(), item.ident.clone())
-        } else if let Some(runtime) = runtime {
-            (None, runtime.to_owned(), name.to_owned())
-        } else {
-            let rust = type_identifier(name);
-            unique(&mut self.used_names, "type", name, &rust)?;
-            (None, rust.clone(), rust)
-        };
-        let rust = if let Some(reference) = &instance {
-            self.reference_rust(reference, &Arguments::new())?
-        } else if let Some(value) = virtual_cell_value(self.graph, id) {
-            format!("{base}<{}>", self.codec(value)?.rust)
-        } else {
-            base.clone()
-        };
-        let marker = definition.is_some_and(|index| !self.unused_parameters(index).is_empty());
-        let mut declaration = String::new();
-        let declaration_offset;
-        let mut manifests = None;
-        let (encode, decode, signature) = match members.clone() {
-            Members::Enum(cases) => {
-                let mut used = Default::default();
-                let cases = cases
-                    .into_iter()
-                    .map(|(name, payload)| {
-                        let variant = type_identifier(&name);
-                        unique(&mut used, "enum variant", &name, &variant)?;
-                        let member = child_named(node, &name);
-                        let payload = self.payload(payload, member)?;
-                        Ok((name, variant, payload, member))
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?;
-                let mut encode = String::from("match value {\n");
-                let mut strings = String::new();
-                let mut objects = String::new();
-                let mut signature = format!("enum {ident}");
-                declaration_offset =
-                    declare(&mut declaration, "enum", &ident, self.blueprint, node);
-                let mut variants = BTreeMap::new();
-                for (name, variant, payload, member) in cases {
-                    attributes(&mut declaration, self.blueprint, member, "    ");
-                    payload.render_variant(&mut declaration, &variant);
-                    variants.insert(name.to_string(), payload.manifest());
-                    let _ = write!(signature, " {name:?}={variant}");
-                    if let Some(payload) = payload.signature() {
-                        let _ = write!(signature, "({payload})");
-                    }
-                    match payload {
-                        Payload::Tuple { ty: payload, .. } => {
-                            let _ = writeln!(
-                                encode,
-                                "    {base}::{variant}(value) => ::core::option::Option::Some({VALUE}::Object(::std::collections::BTreeMap::from([({name:?}.into(), {}(value)?)]).into())),",
-                                payload.encode()
-                            );
-                            let _ = writeln!(
-                                objects,
-                                "            {name:?} => {}(value).map({base}::{variant}),",
-                                payload.decode()
-                            );
-                        }
-                        Payload::Unit => {
-                            let _ = writeln!(
-                                encode,
-                                "    {base}::{variant} => ::core::option::Option::Some({VALUE}::from({name:?})),"
-                            );
-                            let _ = writeln!(
-                                strings,
-                                "        {name:?} => ::core::option::Option::Some({base}::{variant}),"
-                            );
-                        }
-                        Payload::NamedFields(fields) => {
-                            let case = format!("{base}::{variant}");
-                            let pattern = field_pattern(&fields);
-                            let _ = writeln!(encode, "    {case} {pattern} => {{");
-                            encode_fields(&mut encode, &fields, "        ", "?");
-                            let wrapped = format!(
-                                "{VALUE}::Object(::std::collections::BTreeMap::from([(\"fields\".into(), {VALUE}::Object(fields.into()))]).into())"
-                            );
-                            let _ = writeln!(
-                                encode,
-                                "        {}\n    }},",
-                                enum_object(&name, &wrapped)
-                            );
-                            let _ = writeln!(
-                                objects,
-                                "            {name:?} => {{\n                let value = value.as_object().filter(|wrapper| wrapper.len() == 1)?.get(\"fields\")?;"
-                            );
-                            decode_fields(&mut objects, &fields, &case, "                ");
-                            objects.push_str("            },\n");
-                        }
-                    }
+        let _ = writeln!(
+            self.code,
+            "\n#[derive(Debug, Clone, PartialEq)]\npub enum {rust} {{"
+        );
+        for (tag, (label, variant, payload)) in cases.iter().enumerate() {
+            payload.render_variant(&mut self.code, variant);
+            let constructor = format!("{rust}::{variant}");
+            let _ = writeln!(signature, "{label}={variant}:{:?}", payload.signature());
+            match payload {
+                Payload::Unit => {
+                    let _ = writeln!(encode, "    {constructor} => Some({VALUE}::U64({tag})),");
+                    let _ = writeln!(decode, "    ({tag}, None) => Some({constructor}),");
                 }
-                let mut decode = String::from("match value {\n");
-                if !strings.is_empty() {
-                    let _ = write!(
-                        decode,
-                        "    {VALUE}::Str(name) => match name.as_ref() {{\n{strings}        _ => ::core::option::Option::None,\n    }},\n"
-                    );
-                }
-                if !objects.is_empty() {
-                    let _ = write!(
-                        decode,
-                        "    {VALUE}::Object(fields) if fields.len() == 1 => {{\n        let (name, value) = fields.first_key_value()?;\n        match name.as_str() {{\n{objects}            _ => ::core::option::Option::None,\n        }}\n    }},\n"
-                    );
-                }
-                if marker {
+                Payload::Tuple { ty, .. } => {
                     let _ = writeln!(
                         encode,
-                        "    {base}::{MARKER_VARIANT}(never, _) => match never {{}},"
+                        "    {constructor}(value) => Some({VALUE}::List([{VALUE}::U64({tag}), {}(value)?].into())),",
+                        ty.encode(),
                     );
-                }
-                declaration.push_str("}\n");
-                encode.push('}');
-                decode.push_str("    _ => ::core::option::Option::None,\n}");
-                manifests = Some(variants);
-                (encode, decode, signature)
-            }
-            Members::Struct(fields) => {
-                let mut used = Default::default();
-                let fields = fields
-                    .into_iter()
-                    .map(|(name, id, required)| {
-                        let field = default_identifier(&name, self.edition);
-                        unique(&mut used, "record field", &name, &field)?;
-                        let codec = self.codec(id)?;
-                        Ok((name, field, codec, required))
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?;
-                let mut encode = format!(
-                    "let {}fields = ::fret_data::value::UiObject::new();\n",
-                    if fields.is_empty() { "" } else { "mut " }
-                );
-                let mut decode = String::from("let fields = value.as_object()?;\n");
-                if fields.is_empty() {
-                    decode.push_str(
-                        "if !fields.is_empty() { return ::core::option::Option::None; }\n",
-                    );
-                } else {
-                    let names = fields
-                        .iter()
-                        .map(|(name, ..)| format!("{name:?}"))
-                        .collect::<Vec<_>>()
-                        .join(" | ");
                     let _ = writeln!(
                         decode,
-                        "if fields.keys().any(|key| !matches!(key.as_str(), {names})) {{ return ::core::option::Option::None; }}"
+                        "    ({tag}, Some(value)) => {}(value).map({constructor}),",
+                        ty.decode(),
                     );
                 }
-                let _ = writeln!(decode, "::core::option::Option::Some({base} {{");
-                let mut signature = format!("struct {ident}");
-                declaration_offset =
-                    declare(&mut declaration, "struct", &ident, self.blueprint, node);
-                for (name, field, codec, required) in fields {
-                    attributes(
-                        &mut declaration,
-                        self.blueprint,
-                        child_named(node, &name),
-                        "    ",
-                    );
+                Payload::NamedFields(fields) => {
+                    let pattern = field_pattern(fields);
                     let _ = write!(
-                        signature,
-                        " {name:?}={field}:{} required={required}",
-                        codec.signature
-                    );
-                    let Codec { rust: ty, .. } = &codec;
-                    let (encoder, decoder) = (codec.encode(), codec.decode());
-                    if required {
-                        let _ = writeln!(declaration, "    pub {field}: {ty},");
-                        let _ = writeln!(
-                            encode,
-                            "fields.insert({name:?}.into(), {encoder}(value.{field})?);"
-                        );
-                        let _ = writeln!(decode, "    {field}: {decoder}(fields.get({name:?})?)?,");
-                    } else {
-                        let _ = writeln!(declaration, "    pub {field}: {OPTION}<{ty}>,");
-                        let _ = writeln!(
-                            encode,
-                            "if let ::core::option::Option::Some(value) = value.{field} {{\n    fields.insert({name:?}.into(), {encoder}(value)?);\n}}"
-                        );
-                        let _ = writeln!(
-                            decode,
-                            "    {field}: match fields.get({name:?}) {{\n        ::core::option::Option::Some(value) => ::core::option::Option::Some({decoder}(value)?),\n        ::core::option::Option::None => ::core::option::Option::None,\n    }},"
-                        );
-                    }
-                }
-                if marker {
-                    let _ = writeln!(decode, "    {MARKER_FIELD}: ::core::marker::PhantomData,");
-                }
-                declaration.push_str("}\n");
-                let _ = write!(
-                    encode,
-                    "::core::option::Option::Some({VALUE}::Object(fields.into()))"
-                );
-                decode.push_str("})");
-                (encode, decode, signature)
-            }
-            Members::Tagged(tag, cases) => {
-                let mut used = Default::default();
-                let mut encode = String::from("match value {\n");
-                let mut decode = format!("match value.as_object()?.get({tag:?})?.as_str()? {{\n");
-                let mut signature = format!("tagged {ident} {tag:?}");
-                let cases = cases
-                    .into_iter()
-                    .map(|(name, id)| {
-                        let variant = type_identifier(&name);
-                        unique(&mut used, "enum variant", &name, &variant)?;
-                        Ok((name, variant, self.codec(id)?))
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?;
-                declaration_offset =
-                    declare(&mut declaration, "enum", &ident, self.blueprint, node);
-                for (name, variant, payload) in cases {
-                    let _ = writeln!(declaration, "    {variant}({}),", payload.rust);
-                    let _ = write!(signature, " {name:?}={variant}({})", payload.signature);
-                    let _ = writeln!(
                         encode,
-                        "    {base}::{variant}(record) => {}(record).filter(|value| value.as_object().and_then(|fields| fields.get({tag:?})).and_then({VALUE}::as_str) == {OPTION}::Some({name:?})),",
-                        payload.encode()
+                        "    {constructor} {pattern} => Some({VALUE}::List([{VALUE}::U64({tag}), {VALUE}::List([",
                     );
-                    let _ = writeln!(
-                        decode,
-                        "    {name:?} => {}(value).map({base}::{variant}),",
-                        payload.decode()
-                    );
-                }
-                declaration.push_str("}\n");
-                encode.push('}');
-                let _ = write!(decode, "    _ => {OPTION}::None,\n}}");
-                (encode, decode, signature)
-            }
-        };
-        if instance.is_none() && runtime.is_none() {
-            if let Some(index) = definition {
-                self.publish_definition(
-                    index,
-                    &declaration,
-                    declaration_offset,
-                    &signature,
-                    manifests,
-                );
-            } else {
-                self.code.push_str(&declaration);
-                self.nullable_impls.insert((String::new(), rust.clone()));
-                self.manifest_types.insert(name.to_owned(), rust.clone());
-                self.type_signatures.insert(name.to_owned(), signature);
-                if let Some(manifests) = manifests {
-                    self.enum_payloads.insert(name.to_owned(), manifests);
+                    for (index, field) in fields.iter().enumerate() {
+                        let _ = write!(encode, "{}(field_{index})?, ", field.ty.encode());
+                    }
+                    encode.push_str("].into())].into())),\n");
+                    let _ = writeln!(decode, "    ({tag}, Some(value)) => {{");
+                    decode_fields(&mut decode, fields, &constructor, "        ");
+                    decode.push_str("    }\n");
                 }
             }
         }
-        Ok((rust, encode, decode))
+        self.code.push_str("}\n");
+        encode.push('}');
+        decode.push_str("    _ => None,\n}");
+        self.signatures.insert(rust.clone(), signature);
+        self.render_codec(codec, &encode, &decode);
+        self.render_conversions(codec);
+        Ok(())
     }
 
-    pub fn payload(
-        &mut self,
-        id: Option<TypeId>,
-        node: Option<&'a BlueprintNode>,
-    ) -> Result<Payload<Codec>, Error> {
-        let Some(id) = id else {
-            return Ok(Payload::Unit);
-        };
-        if let Type::PayloadFields(fields) = self.get(id) {
-            let mut used = BTreeMap::new();
-            let fields = fields
-                .clone()
-                .into_iter()
-                .map(|(name, id)| {
-                    let ident = default_identifier(&name, self.edition);
-                    unique(&mut used, "payload field", &name, &ident)?;
-                    let member = child_named(node, &name);
-                    let codec = self.codec(id)?;
-                    let signature = codec.signature.clone();
-                    Ok(Field::new(
-                        name.to_string(),
-                        ident,
-                        codec,
-                        &signature,
-                        self.blueprint,
-                        member,
-                    ))
-                })
-                .collect::<Result<_, Error>>()?;
-            Ok(Payload::NamedFields(fields))
-        } else {
-            let ty = self.codec(id)?;
-            let source_type = authored_type(node).unwrap_or(&ty.signature).to_owned();
-            Ok(Payload::Tuple { ty, source_type })
-        }
-    }
-
-    fn consensus(&mut self, inner: TypeId) -> Result<(String, String, String), Error> {
-        self.consensus = true;
-        let inner = self.codec(inner)?;
-        Ok((
-            format!("Consensus<{}>", inner.rust),
-            format!("match value {{
-    Consensus::Same(value) => {{
-        let value = {}(value)?;
-        if value == {VALUE}::Null {{ return ::core::option::Option::None; }}
-        ::core::option::Option::Some({VALUE}::Object(::std::collections::BTreeMap::from([(\"Same\".into(), value)]).into()))
-    }}
-    Consensus::SameNull => ::core::option::Option::Some({VALUE}::from(\"SameNull\")),
-    Consensus::Mixed => ::core::option::Option::Some({VALUE}::from(\"Mixed\")),
-    Consensus::Unavailable(reason) => ::core::option::Option::Some({VALUE}::Object(::std::collections::BTreeMap::from([(\"Unavailable\".into(), {VALUE}::Str(reason))]).into())),
-}}", inner.encode()),
-            format!("match value {{
-    {VALUE}::Str(name) => match name.as_ref() {{
-        \"SameNull\" => ::core::option::Option::Some(Consensus::SameNull),
-        \"Mixed\" => ::core::option::Option::Some(Consensus::Mixed),
-        _ => ::core::option::Option::None,
-    }},
-    {VALUE}::Object(fields) if fields.len() == 1 => {{
-        let (name, value) = fields.first_key_value()?;
-        match name.as_str() {{
-            \"Same\" if value != &{VALUE}::Null => {}(value).map(Consensus::Same),
-            \"Unavailable\" => ::core::option::Option::Some(Consensus::Unavailable(value.as_str()?.into())),
-            _ => ::core::option::Option::None,
-        }}
-    }}
-    _ => ::core::option::Option::None,
-}}", inner.decode()),
-        ))
+    fn render_conversions(&mut self, codec: &Codec) {
+        let rust = &codec.rust;
+        let decode = codec.decode();
+        let encode = codec.encode();
+        let _ = writeln!(
+            self.code,
+            "\n#[allow(dead_code)]\nimpl {rust} {{\n    pub fn from_ui_value(value: &{VALUE}) -> {OPTION}<Self> {{ {decode}(value) }}\n    pub fn into_ui_value(self) -> {OPTION}<{VALUE}> {{ {encode}(self) }}\n}}"
+        );
     }
 }
 
-fn nullable_codec(inner: &Codec) -> (String, String, String) {
-    (
-        format!("{OPTION}<{}>", inner.rust),
-        format!(
-            "match value {{\n    ::core::option::Option::Some(value) => {}(value).filter(|value| value != &{VALUE}::Null),\n    ::core::option::Option::None => ::core::option::Option::Some({VALUE}::Null),\n}}",
-            inner.encode()
-        ),
-        format!(
-            "match value {{\n    {VALUE}::Null => ::core::option::Option::Some(::core::option::Option::None),\n    value => {}(value).map(::core::option::Option::Some),\n}}",
-            inner.decode()
-        ),
-    )
+fn primitive_name(id: u16) -> &'static str {
+    [
+        "Bool",
+        "Int",
+        "u64",
+        "Number",
+        "Ratio",
+        "RatioScale",
+        "Length",
+        "Angle",
+        "Duration",
+        "Color",
+        "Gradient",
+        "String",
+        "RichSpan",
+        "RichText",
+        "AssetRef<Icon>",
+        "Null",
+        "AssetRef<Image>",
+        "AssetRef<Cue>",
+        "AssetRef<Font>",
+        "AssetRef<Cursor>",
+        "Size",
+        "TrackSize",
+    ]
+    .get(usize::from(id))
+    .copied()
+    .unwrap_or("UiValue")
 }
-
-fn attributes(
-    out: &mut String,
-    blueprint: &UiBlueprint,
-    node: Option<&BlueprintNode>,
-    indent: &str,
-) {
-    if let Some(node) = node {
-        Attributes::new(blueprint, node).render(out, indent);
-    }
-}
-
-fn declare(
-    out: &mut String,
-    kind: &str,
-    rust: &str,
-    blueprint: &UiBlueprint,
-    node: Option<&BlueprintNode>,
-) -> usize {
-    out.push('\n');
-    attributes(out, blueprint, node, "");
-    out.push_str(DERIVES);
-    let offset = out.len();
-    let _ = writeln!(out, "pub {kind} {rust} {{");
-    offset
-}
-
-fn child_named<'a>(node: Option<&'a BlueprintNode>, name: &str) -> Option<&'a BlueprintNode> {
-    node?
-        .children
-        .iter()
-        .find(|child| child.arg(0).and_then(|entry| entry.as_str()) == Some(name))
-}
-
-const ACTION_REF: &str = r#"
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActionRef<T> {
-    pub name: ::std::sync::Arc<::core::primitive::str>,
-    payload: ::core::marker::PhantomData<fn(T)>,
-}
-
-impl<T> ActionRef<T> {
-    pub fn new(name: ::std::sync::Arc<::core::primitive::str>) -> Self {
-        Self { name, payload: ::core::marker::PhantomData }
-    }
-}
-"#;
 
 pub(super) fn scalar_rust(kind: ValueKind) -> &'static str {
     match kind {
@@ -873,111 +468,9 @@ pub(super) fn scalar_rust(kind: ValueKind) -> &'static str {
         ValueKind::I64 => "::core::primitive::i64",
         ValueKind::U64 => "::core::primitive::u64",
         ValueKind::F64 => "::core::primitive::f64",
-        ValueKind::Str => STRING,
-        ValueKind::Vec2 => "[::core::primitive::f32; 2]",
-        ValueKind::Vec3 => "[::core::primitive::f32; 3]",
-        ValueKind::Vec4 => "[::core::primitive::f32; 4]",
+        ValueKind::Str => "::std::sync::Arc<::core::primitive::str>",
         ValueKind::Color => "::fret_render::Color",
         ValueKind::Length => "::fret_core::layout::Length",
-        ValueKind::Texture => "::fret_render::TextureId",
-        ValueKind::Null => "()",
-        ValueKind::List => "::std::sync::Arc<[::fret_data::UiValue]>",
-        ValueKind::Object => "::std::sync::Arc<::fret_data::value::UiObject>",
+        _ => unreachable!("not a public v1 scalar"),
     }
 }
-
-fn scalar(kind: ValueKind) -> (String, String, String) {
-    let ty = scalar_rust(kind);
-    let codec = format!("<{ty} as ::fret_data::UiValueCodec>");
-    let (encode, decode) = match kind {
-        ValueKind::F64 => (
-            format!("value.is_finite().then_some({VALUE}::F64(value))"),
-            format!(
-                "match value {{\n    {VALUE}::F64(value) if value.is_finite() => ::core::option::Option::Some(*value),\n    {VALUE}::I64(value) if value.unsigned_abs() <= 1 << 53 => ::core::option::Option::Some(*value as f64),\n    _ => ::core::option::Option::None,\n}}"
-            ),
-        ),
-        ValueKind::Length => (
-            format!("let value = {codec}::encode(value)?;\nvalue.length().map(|_| value)"),
-            format!(
-                "if matches!(value, {VALUE}::Length(_)) {{ value.length() }} else {{ ::core::option::Option::None }}"
-            ),
-        ),
-        ValueKind::Vec2 | ValueKind::Vec3 | ValueKind::Vec4 | ValueKind::Color => {
-            let channels = if kind == ValueKind::Color {
-                "value.to_array()"
-            } else {
-                "value"
-            };
-            let finite = format!("{channels}.iter().all(|channel| channel.is_finite())");
-            (
-                format!(
-                    "if !{finite} {{ return ::core::option::Option::None; }}\n{codec}::encode(value)"
-                ),
-                format!("let value = {codec}::decode(value)?;\n{finite}.then_some(value)"),
-            )
-        }
-        _ => (
-            format!("{codec}::encode(value)"),
-            format!("{codec}::decode(value)"),
-        ),
-    };
-    (ty.to_owned(), encode, decode)
-}
-
-fn indent(out: &mut String, source: &str, offsets: &mut Offsets, hidden_offsets: Offsets) {
-    let mut hidden = hidden_offsets.into_iter().peekable();
-    let mut start = 0;
-    for raw_line in source.split_inclusive('\n') {
-        while let Some((_, origin, symbol)) = hidden.next_if(|(offset, ..)| *offset == start) {
-            offsets.push((out.len(), origin, symbol));
-        }
-        start += raw_line.len();
-        let line = raw_line.lines().next().unwrap_or_default();
-        if line.is_empty() {
-            out.push('\n');
-        } else {
-            let _ = writeln!(out, "    {}", line.trim_end());
-        }
-    }
-    debug_assert!(hidden.next().is_none());
-}
-
-const DYNAMIC: &str = r#"
-fn fret_valid_wire_value(value: &::fret_data::UiValue, depth: usize) -> bool {
-    use ::fret_data::UiValue;
-    depth < 126 && match value {
-        UiValue::List(values) => values.iter().all(|value| fret_valid_wire_value(value, depth + 1)),
-        UiValue::Object(fields) => fields.iter().all(|(key, value)| key != "$u64" && fret_valid_wire_value(value, depth + 1)),
-        UiValue::Null | UiValue::Bool(_) | UiValue::I64(_) | UiValue::U64(_) | UiValue::Str(_) => true,
-        UiValue::F64(value) => value.is_finite(),
-        _ => false,
-    }
-}
-"#;
-
-const CONSENSUS: &str = r#"
-#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
-pub enum Consensus<T> {
-    Same(T),
-    SameNull,
-    Mixed,
-    Unavailable(::std::sync::Arc<::core::primitive::str>),
-}
-"#;
-
-const SIZE: &str = r#"
-/// A layout size carried by the runtime wire codec.
-#[allow(dead_code)]
-#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
-pub enum Size {
-    Length(::fret_core::layout::Length),
-    /// The original text of a checked `calc(...)` expression.
-    Calc(::std::sync::Arc<::core::primitive::str>),
-}
-
-impl ::core::convert::From<::fret_core::layout::Length> for Size {
-    fn from(length: ::fret_core::layout::Length) -> Self {
-        Self::Length(length)
-    }
-}
-"#;

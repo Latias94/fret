@@ -1,9 +1,7 @@
 mod support;
 
-use fret_core::{
-    Modifiers, SeatId, UiValue,
-    layout::{Direction, Length},
-};
+use fret_base::PartId;
+use fret_core::{Direction, Modifiers, SeatId, UiValue, layout::Length};
 use fret_render::{DrawCmd, Rect};
 use fret_test::{Finder, golden::CpuGoldenRenderer};
 use fret_timeline::{KeyId, TimeSnapMode, TimelineMount, TimelineSelectId, TrackId};
@@ -17,12 +15,12 @@ const _: fn() = {
 #[test]
 fn split_pane_container_switches_toolbar_and_inspector_and_settles() {
     let mut scene = SplitScene::new(WIDE);
-    let panes = ["dope-sheet", "curve-editor"].map(|key| scene.node(key));
+    let panes = ["dope_sheet", "curve_editor"].map(|name| scene.node(name));
     let mut cpu = CpuGoldenRenderer::default();
     for width in [WIDE, NARROW, WIDE] {
         let [dope, curve] = scene.settle(width);
         assert_eq!(
-            ["dope-sheet", "curve-editor"].map(|key| scene.node(key)),
+            ["dope_sheet", "curve_editor"].map(|name| scene.node(name)),
             panes
         );
         assert_eq!([dope.x, dope.width], [curve.x, curve.width]);
@@ -30,9 +28,23 @@ fn split_pane_container_switches_toolbar_and_inspector_and_settles() {
         let time = scene
             .tester
             .tree
-            .bounds(scene.node("time-readout"))
+            .bounds(scene.node("time_readout"))
             .unwrap();
         let title = scene.tester.tree.bounds(scene.node("title")).unwrap();
+        for (handle, expected) in [
+            ("view_mode", "Split view"),
+            ("time_text", "1.75 s  /  24 fps"),
+            ("selection_count", "2 selected"),
+        ] {
+            assert_eq!(
+                scene
+                    .tester
+                    .tree
+                    .text_content(scene.node(handle))
+                    .map(|text| text.as_str()),
+                Some(expected)
+            );
+        }
         if width == WIDE {
             assert!(inspector.x >= dope.x + dope.width);
             assert!(time.y < title.y + title.height);
@@ -87,17 +99,13 @@ fn split_pane_container_switches_toolbar_and_inspector_and_settles() {
         );
     }
     let [dope, curve] = scene.bounds();
-    assert!(
-        scene
-            .tester
-            .base
-            .control(scene.node("split-panes"))
-            .is_some()
-    );
-    scene
-        .tester
-        .drag(&Finder::Key("pane-divider"), [0.0, -34.0], true)
-        .unwrap();
+    let base = &scene.tester.base;
+    let root = scene.node("split_panes");
+    let split = base.state(base.control(root).unwrap()).unwrap();
+    let handle = split.part(PartId("handle")).unwrap();
+    let divider = Finder::Label("Resize timeline panes");
+    assert_eq!(divider.find(&scene.tester.snapshot()), [handle]);
+    scene.tester.drag(&divider, [0.0, -34.0], true).unwrap();
     let [shorter, taller] = scene.settle(WIDE);
     assert_eq!([shorter.x, shorter.width], [taller.x, taller.width]);
     assert!(shorter.height < dope.height && taller.height > curve.height);
@@ -211,6 +219,15 @@ fn mounted_rows_and_ruler_allocate_nothing_during_live_key_updates() {
     assert_eq!(
         paths.map(|path| scene.tester.store.revision(path)),
         revisions
+    );
+    scene.tester.pump(std::time::Duration::ZERO).unwrap();
+    assert_eq!(
+        scene
+            .tester
+            .tree
+            .text_content(scene.node("time_text"))
+            .map(|text| text.as_str()),
+        Some("1.80 s  /  24 fps")
     );
     assert!(scene.timeline.time_axis_mut().pan_by(3.0));
     assert!(

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use fret_core::{
-    layout::Direction,
+    Direction,
     text::{TextLayoutCache, TextStyle},
 };
 use fret_dockspace::{

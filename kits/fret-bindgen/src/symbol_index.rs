@@ -95,37 +95,19 @@ fn json_string(out: &mut String, value: &str) {
 #[derive(Clone)]
 pub(super) struct Origin {
     span: SourceSpan,
-    name: String,
     kind: &'static str,
 }
 
 impl Origin {
     pub fn new(node: &BlueprintNode) -> Option<Self> {
         let kind = match node.tag.as_str() {
-            "@struct" => "struct",
-            "@enum" => "enum",
-            "@alias" => "type",
-            "@const" => "constant",
-            "@fn" => "function",
-            "@context" => "context",
             "extern" => "extern",
-            "state" => "state",
-            "computed" => "computed",
             "action" => "action",
-            "template" => "template",
-            "theme" => "theme",
-            "keyframes" => "keyframes",
+            "component" => "component",
             _ => return None,
         };
-        let entry = node.arg(0)?;
-        let name = if matches!(kind, "extern" | "action") {
-            entry.annotation.as_deref().or_else(|| entry.as_str())?
-        } else {
-            entry.as_str()?
-        };
         Some(Self {
-            span: node.span,
-            name: name.to_owned(),
+            span: node.arg(0)?.span,
             kind,
         })
     }
@@ -137,12 +119,9 @@ impl Origin {
         rust_line: usize,
     ) -> Option<SymbolAnchor> {
         let snapshot = blueprint.source_snapshot(self.span.file_id)?;
-        let end = self.span.start.checked_add(self.span.len)?;
-        let source = std::str::from_utf8(snapshot.bytes().get(self.span.start..end)?).ok()?;
-        let (name, suffix) = declaration_name(source, self.kind == "extern")?;
-        (name == self.name).then(|| SymbolAnchor {
+        Some(SymbolAnchor {
             fret_uri: snapshot.uri().cloned(),
-            fret_offset: self.span.start + (source.len() - suffix.len()),
+            fret_offset: self.span.start,
             symbol,
             kind: self.kind,
             rust_line,
@@ -159,66 +138,4 @@ pub(super) fn record(out: &str, offsets: &mut Offsets, origins: &[Origin], symbo
             .cloned()
             .map(|origin| (out.len(), origin, symbol.to_owned())),
     );
-}
-
-// Lowered spans cover whole declarations. Scan the validated prefix for the name token.
-fn declaration_name(mut source: &str, external: bool) -> Option<(&str, &str)> {
-    if ident(&mut source)?.0 == "export" {
-        source = trivia(source)?;
-        if let Some(rest) = source.strip_prefix('(') {
-            source = rest;
-            if ident(&mut source)?.0 != "package" {
-                return None;
-            }
-            source = trivia(source)?.strip_prefix(')')?;
-        }
-        ident(&mut source)?;
-    }
-    let mut name = ident(&mut source)?;
-    while external && matches!(name.0, "readonly" | "secret") {
-        name = ident(&mut source)?;
-    }
-    Some(name)
-}
-
-fn ident<'a>(source: &mut &'a str) -> Option<(&'a str, &'a str)> {
-    let rest = *source;
-    let start = trivia(rest)?;
-    let count = start
-        .bytes()
-        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        .count();
-    let (name, tail) = start.split_at(count);
-    *source = tail;
-    (!name.is_empty()).then_some((name, start))
-}
-
-fn trivia(mut source: &str) -> Option<&str> {
-    loop {
-        source = source.trim_start_matches([' ', '\t', '\r', '\n']);
-        if let Some(rest) = source.strip_prefix("//") {
-            source = rest.split_once('\n')?.1;
-        } else if let Some(rest) = source.strip_prefix("/*") {
-            source = block_comment_end(rest)?;
-        } else {
-            return Some(source);
-        }
-    }
-}
-
-fn block_comment_end(mut source: &str) -> Option<&str> {
-    let mut depth = 1;
-    while depth > 0 {
-        let delimiter = source
-            .as_bytes()
-            .windows(2)
-            .position(|bytes| matches!(bytes, b"/*" | b"*/"))?;
-        if source.as_bytes()[delimiter] == b'/' {
-            depth += 1;
-        } else {
-            depth -= 1;
-        }
-        source = &source[delimiter + 2..];
-    }
-    Some(source)
 }

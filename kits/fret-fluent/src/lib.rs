@@ -14,8 +14,11 @@ use fluent_bundle::{
 };
 use fluent_langneg::{NegotiationStrategy, negotiate_languages};
 use fluent_syntax::{ast, parser::ParserError};
-use fret_core::layout::Direction;
-use fret_data::i18n::{L10nRequest, Localizer};
+use fret_core::Direction;
+use fret_data::{
+    UiValue,
+    i18n::{L10nRequest, Localizer},
+};
 use intl_memoizer::concurrent::IntlLangMemoizer;
 use intl_pluralrules::{PluralRuleType, PluralRules};
 use thiserror::Error;
@@ -31,6 +34,15 @@ pub type Formatter = fn(&FluentValue<'_>, &IntlLangMemoizer) -> Option<String>;
 
 type MissingKeyHandler = dyn Fn(&str, Option<&str>) + Send + Sync;
 type PatternUpdates = Vec<(Box<str>, Option<CompiledMessage>)>;
+
+#[derive(Default)]
+struct Message<'a> {
+    key: &'a str,
+    attr: Option<&'a str>,
+    domain: Option<&'a str>,
+    context: Option<&'a str>,
+    plural: Option<&'a UiValue>,
+}
 
 /// A failure while loading a catalog. Resource indices are zero-based.
 #[derive(Debug, Error)]
@@ -285,14 +297,19 @@ impl FluentCatalog {
         Ok(())
     }
 
-    fn write<'a>(&'a self, req: &L10nRequest<'_>, out: &mut String) -> Result<(), FormatError<'a>> {
-        if let Some(pattern) = self
-            .patterns
-            .get(req.key)
-            .and_then(|msg| msg.pattern(req.attr))
-        {
+    fn write<'catalog, 'value, Args>(
+        &'catalog self,
+        key: &str,
+        attr: Option<&str>,
+        args: &impl Fn() -> Args,
+        out: &mut String,
+    ) -> Result<(), FormatError<'catalog>>
+    where
+        Args: Iterator<Item = (&'value str, Argument<'value>)>,
+    {
+        if let Some(pattern) = self.patterns.get(key).and_then(|msg| msg.pattern(attr)) {
             return pattern.write(
-                req,
+                &|name: &str| args().find_map(|(key, argument)| (key == name).then_some(argument)),
                 out,
                 &RenderOptions {
                     rules: &self.rules,
@@ -307,15 +324,13 @@ impl FluentCatalog {
             return Err(FormatError::MissingPattern);
         }
         let bundle = &self.bundle;
-        let message = bundle
-            .get_message(req.key)
-            .ok_or(FormatError::MissingPattern)?;
-        let pattern = match req.attr {
+        let message = bundle.get_message(key).ok_or(FormatError::MissingPattern)?;
+        let pattern = match attr {
             Some(name) => message.get_attribute(name).map(|attr| attr.value()),
             None => message.value(),
         }
         .ok_or(FormatError::MissingPattern)?;
-        let args = Argument::request_args(req)
+        let args = args()
             .map(|(name, argument)| (name, argument.into_fluent()))
             .collect::<FluentArgs<'_>>();
         let mut errors = Vec::new();
@@ -478,14 +493,37 @@ impl FluentLocalizer {
         req: &L10nRequest<'_>,
         out: &mut String,
     ) -> Result<(), FormatError<'a>> {
+        self.try_format_message(
+            Message {
+                key: req.key,
+                attr: req.attr,
+                domain: req.domain,
+                context: req.context,
+                plural: req.plural,
+            },
+            || req.args(),
+            out,
+        )
+    }
+
+    fn try_format_message<'catalog, 'value, Args>(
+        &'catalog self,
+        message: Message<'value>,
+        named: impl Fn() -> Args,
+        out: &mut String,
+    ) -> Result<(), FormatError<'catalog>>
+    where
+        Args: Iterator<Item = (&'value str, &'value UiValue)>,
+    {
         let start = out.len();
         let mut failure = FormatError::MissingPattern;
-        let chain = match req.domain {
+        let args = || Argument::request_args(message.context, message.plural, named());
+        let chain = match message.domain {
             Some(domain) => self.domains.get(domain),
             None => Some(&self.default),
         };
         for catalog in chain.into_iter().flat_map(CatalogChain::iter) {
-            match catalog.write(req, out) {
+            match catalog.write(message.key, message.attr, &args, out) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     out.truncate(start);
@@ -498,7 +536,7 @@ impl FluentLocalizer {
         if matches!(failure, FormatError::MissingPattern)
             && let Some(handler) = &self.missing_key
         {
-            handler(req.key, req.attr);
+            handler(message.key, message.attr);
         }
         Err(failure)
     }
@@ -521,3 +559,6 @@ impl Localizer for FluentLocalizer {
         self.try_format(req, out).is_ok()
     }
 }
+
+#[cfg(test)]
+mod tests;

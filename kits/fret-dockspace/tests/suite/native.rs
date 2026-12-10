@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use fret_core::{
-    PointerButton,
-    layout::Direction,
+    Direction, PointerButton,
     text::{TextLayoutCache, TextStyle},
 };
 use fret_dockspace::dockspace::{

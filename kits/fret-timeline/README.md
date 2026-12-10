@@ -87,9 +87,10 @@ latest gesture phase, including cancellation on rejection, is available from `tr
 Register `TIMELINE_TAGS` alongside the host's Base tags. `TimelineMount::publish` seeds the
 skin's read-only externs before mounting. Pass the laid-out DopeSheet content rectangle to
 `TimelineMount::flush` to refresh the keyed row window and ruler alongside playhead, zoom,
-selection count, and view mode. Ruler `tick.x` offsets are physical and use `inset-left` in
-both LTR and RTL layouts. See the [split-pane fixture](tests/fixtures/split_pane.fret)
-for the row and ruler schemas and a vertical `split_pane` with container-responsive chrome.
+selection count, and view mode. Ruler `tick.x` offsets are physical. Set `direction: .ltr`
+on the ruler stack and place each tick with `anchor: .top_start` and `offset_x: tick.x`.
+The fixture shows the row and ruler schemas, a vertical `headless::SplitPane` skin, and
+container-responsive chrome. [Split-pane fixture](tests/fixtures/split_pane.fret)
 
 Transport skins can declare these additional read-only paths under the mount namespace.
 

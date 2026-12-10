@@ -7,7 +7,7 @@ use fret_base::{
     ProjectionSpec, WriteOutcome,
 };
 use fret_core::{
-    FocusMode, KeyStroke, NodeId, NodeKind, OccupantId, PseudoState, SeatId, TransactionId, UiTree,
+    FocusMode, KeyStroke, NodeId, OccupantId, PseudoState, SeatId, TransactionId, UiTree,
     behaviors::{DismissAttempt, DismissReason, Interaction},
     input::{ControlKeys, KeyCode, NavDirection},
     semantics::{
@@ -34,13 +34,13 @@ use crate::{
 const GRID: PartId = PartId("grid");
 const ROW: PartId = PartId("week");
 const CELL: PartId = PartId("day");
-const DRILL_UP: PartId = PartId("drill-up");
+const DRILL_UP: PartId = PartId("drill_up");
 const YEAR: PartId = PartId("year");
 const MONTH: PartId = PartId("month");
-const DATE_DAY: PartId = PartId("date-day");
+const DATE_DAY: PartId = PartId("date_day");
 const ERROR: PartId = PartId("error");
-const DATE_ERROR: PartId = PartId("date-error");
-const TIME_ERROR: PartId = PartId("time-error");
+const DATE_ERROR: PartId = PartId("date_error");
+const TIME_ERROR: PartId = PartId("time_error");
 const INPUT: PartId = PartId("input");
 const DIALOG: PartId = PartId("dialog");
 const TRIGGER: PartId = PartId("trigger");
@@ -48,10 +48,10 @@ const HOUR: PartId = PartId("hour");
 const MINUTE: PartId = PartId("minute");
 const SECOND: PartId = PartId("second");
 const MERIDIEM: PartId = PartId("meridiem");
-const PREVIOUS_MONTH: PartId = PartId("previous-month");
-const NEXT_MONTH: PartId = PartId("next-month");
-const PREVIOUS_YEAR: PartId = PartId("previous-year");
-const NEXT_YEAR: PartId = PartId("next-year");
+const PREVIOUS_MONTH: PartId = PartId("previous_month");
+const NEXT_MONTH: PartId = PartId("next_month");
+const PREVIOUS_YEAR: PartId = PartId("previous_year");
+const NEXT_YEAR: PartId = PartId("next_year");
 const NAVIGATION: [(PartId, bool, bool, &str); 4] = [
     (PREVIOUS_MONTH, false, false, "Previous month"),
     (NEXT_MONTH, true, false, "Next month"),
@@ -1136,10 +1136,7 @@ impl DateTimeMount {
     /// The editor text after Core has applied a text, IME commit, or paste event.
     pub fn editor_text<'a>(&self, tree: &'a UiTree) -> Option<&'a str> {
         let input = self.date_input(tree)?;
-        match tree.kind(input) {
-            Some(NodeKind::Text(text)) => Some(text),
-            _ => None,
-        }
+        tree.text_content(input).map(|text| text.as_str())
     }
 
     pub fn project_date_picker(&self, tree: &mut UiTree, state: &DatePickerState) -> bool {
@@ -1943,7 +1940,7 @@ fn edit_time_segment(
 }
 
 fn part_key(store: &DataStore, mount: &MountedBlueprint, node: NodeId) -> Option<UiValue> {
-    mount.active_prop(store, node, "item-key")
+    mount.active_prop(store, node, "item_key")
 }
 
 fn calendar_cell_keys(

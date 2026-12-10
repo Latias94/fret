@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod attributes;
+mod host_bus;
 mod manifest;
 mod paths;
 mod push_constants;
@@ -20,22 +21,23 @@ use std::{
 };
 
 use fret_data::{
-    BlueprintError, BlueprintNode, SourceSpan, SymbolKind, UiBlueprint, VisibleBinding,
+    BlueprintError, BlueprintNode, UiBlueprint,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
     patch::{CompiledModule, CustomTagSpec},
+    runtime::{BundleError, FretBundle},
     schema::{DescriptorCatalog, EngineRegistryPins, EngineSchemaManifest},
 };
 use thiserror::Error;
 
 use attributes::Attributes;
 pub use manifest::{
-    BindingManifest, BindingPath, BindingPayload, BindingPayloadField, DependencyPin,
-    ParameterContract, ParameterMode, TemplateContract,
+    BindingManifest, BindingPath, BindingPayload, BindingPayloadField, DependencyPin, EntryPort,
+    EntryPortKind,
 };
 pub use symbol_index::{SymbolAnchor, write_symbol_index};
 
-/// The 64-bit fingerprint of the module's linked host wire contracts.
-pub type SchemaHash = u64;
+/// The complete ABI v1 fingerprint of an App bundle's five host bus tables.
+pub type HostSchemaHash = [u8; 16];
 
 /// Output language for one generation run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,11 +54,11 @@ pub enum TargetLanguage {
 pub struct Options {
     /// Rust bindings by default. The native targets emit fixed-layout read-only externs.
     pub target: TargetLanguage,
-    /// Canonical template name to generate for. `None` describes the whole document.
+    /// Selects one exported entry for the Rust name catalog. The host bus is always App-wide.
     pub entry: Option<String>,
     /// Wraps the output in a public Rust module with this snake-case identifier.
     pub module: Option<String>,
-    /// Rust types with a `UiValueCodec` implementation. Instance state uses `local:Template::state`.
+    /// Extern overrides using Rust types with a `UiValueCodec` implementation.
     pub path_types: BTreeMap<String, String>,
     /// Field names for paths. Constants use the corresponding uppercase names.
     pub path_names: BTreeMap<String, String>,
@@ -201,18 +203,16 @@ pub enum Error {
     Descriptor(#[from] fret_data::schema::DescriptorError),
     #[error("engine schema manifest mismatch: expected {expected}, linked {actual}")]
     EngineSchemaMismatch { expected: String, actual: String },
-    #[error("load imports through an AssetProvider before generating bindings ({span:?})")]
-    UnresolvedImports { span: SourceSpan },
-    #[error("conflicting extern declarations for {name:?}: {first:?} and {second:?}")]
-    ConflictingExtern {
-        name: String,
-        first: SourceSpan,
-        second: SourceSpan,
-    },
+    #[error(transparent)]
+    Bundle(#[from] BundleError),
+    #[error("binding generation requires a compiled ABI v1 App")]
+    MissingAppBundle,
+    #[error("ABI v1 host metadata does not match the verified {0} table")]
+    InvalidHostMetadata(&'static str),
+    #[error("unknown exported entry component {0:?}")]
+    UnknownEntry(String),
     #[error("invalid Rust type {ty:?} for path {path:?}")]
     InvalidType { path: String, ty: String },
-    #[error("vector component {path:?} requires f32 or f64, got {ty:?}")]
-    InvalidChannelType { path: String, ty: String },
     #[error("invalid snake-case identifier {identifier:?} for {kind} {name:?}")]
     InvalidIdentifier {
         kind: &'static str,
@@ -228,8 +228,6 @@ pub enum Error {
     },
     #[error("the manifest has no {kind} named {name:?} for this override")]
     UnusedOverride { kind: &'static str, name: String },
-    #[error("more than one override for vector component {path:?}")]
-    DuplicateOverride { path: String },
 }
 
 /// Generates Rust handles for a single document or a blueprint with loaded imports.
@@ -259,32 +257,20 @@ fn generate_with(
     )
         -> Result<std::sync::Arc<fret_data::patch::CompiledModule>, BlueprintError>,
 ) -> Result<Generated, Error> {
-    if blueprint.dependencies.is_empty()
-        && let Some(import) = blueprint.declarations("import").next().or_else(|| {
-            blueprint
-                .declarations("theme")
-                .flat_map(|theme| &theme.children)
-                .find(|node| node.tag == "import")
-        })
-    {
-        return Err(Error::UnresolvedImports { span: import.span });
-    }
-    let compiled = compile(blueprint.clone()).map_err(|error| compile_error(blueprint, error))?;
+    let compiled = compile(blueprint.clone())?;
     let mut prepared = prepare(&compiled, options)?;
     let code = match options.target {
         TargetLanguage::Rust => {
-            let (code, symbols) = render::code(
-                options.module.as_deref(),
-                compiled.documents(),
-                &mut prepared,
-            );
+            let (code, symbols) =
+                render::code(options.module.as_deref(), compiled.documents(), &prepared);
             prepared.manifest.symbols = symbols;
             code
         }
         target => push_constants::render_native(
-            &prepared.paths.paths,
+            &prepared.paths,
             options.module.as_deref(),
             prepared.manifest.schema_hash,
+            &prepared.manifest.entry_ports,
             target,
         )?,
     };
@@ -317,11 +303,11 @@ pub fn abi_signatures(
 
 struct Prepared {
     manifest: BindingManifest,
-    paths: paths::Handles,
+    paths: Vec<paths::PathHandle>,
     actions: Vec<ActionHandle>,
-    catalog: Vec<(&'static str, Vec<Name>)>,
+    entries: Vec<Name>,
+    bus_signatures: BTreeMap<String, String>,
     codec_code: String,
-    codec_offsets: symbol_index::Offsets,
 }
 
 fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Error> {
@@ -341,129 +327,53 @@ fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Err
         .as_ref()
         .map(|expected| check_engine_schema(compiled, expected))
         .transpose()?;
-    let graph = compiled.type_graph();
-    let bindings = root_bindings(blueprint);
-    let mut helpers = Vec::new();
-    for (group, tag, kind) in [
-        ("Keyframes", "keyframes", "keyframes"),
-        ("Constants", "@const", "constant"),
-        ("Functions", "@fn", "function"),
-        ("Contexts", "@context", "context"),
-    ] {
-        let nodes = visible_declarations(&bindings, tag);
-        if !nodes.is_empty() {
-            helpers.push((
-                group,
-                declaration_names(blueprint, &nodes, kind, options.edition)?,
-            ));
-        }
-    }
-    let mut codecs = types::Codecs::new(
-        blueprint,
-        graph,
-        options.edition,
-        &bindings,
-        helpers.iter().map(|(group, _)| *group),
-    );
-    codecs.source_types()?;
-    let manifest = match &options.entry {
-        Some(entry) => compiled.manifest(entry)?,
-        None => compiled.manifest_all()?,
-    };
-    let paths = paths::Handles::collect(blueprint, &manifest, graph, &mut codecs, options)?;
-
-    let actions = actions(
-        blueprint,
-        graph,
-        &mut codecs,
-        &options.action_names,
-        names(
-            manifest
-                .actions
-                .iter()
-                .map(|entry| entry.name.as_str())
-                .collect(),
-            Some(&options.action_names),
-            "action",
-            options.edition,
-        )?,
+    let bundle = FretBundle::from_fretb(
+        compiled.fretb_bytes().ok_or(Error::MissingAppBundle)?,
+        &Default::default(),
     )?;
-    let reachable: BTreeSet<_> = manifest
-        .templates
-        .iter()
-        .map(|entry| paths::span_key(entry.span))
+    let bus = host_bus::HostBus::read(&bundle)?;
+    let mut codecs = types::Codecs::new(compiled, &bundle, options.edition);
+    let paths = paths::collect(compiled, &bus, &mut codecs, options)?;
+    let actions = actions(compiled, bus.public_action_count, &mut codecs, options)?;
+    let declarations: BTreeMap<_, _> = blueprint
+        .declarations("component")
+        .filter(|node| node.exported && node.prop("@export-package").is_none())
+        .filter_map(|node| Some((node.arg(0)?.as_str()?, node)))
+        .filter(|(name, _)| compiled.is_entry_template(name))
+        .filter(|(name, _)| options.entry.as_deref().is_none_or(|entry| entry == *name))
         .collect();
-    let mut slots = BTreeSet::new();
-    for node in blueprint.declarations("template") {
-        if reachable.contains(&paths::span_key(node.span)) {
-            collect_slots(&node.children, false, &mut slots);
-        }
+    if let Some(entry) = &options.entry
+        && declarations.is_empty()
+    {
+        return Err(Error::UnknownEntry(entry.clone()));
     }
-    let templates: BTreeMap<_, _> = bindings
-        .iter()
-        .filter(|(binding, node)| {
-            binding.kind == SymbolKind::Template
-                && reachable.contains(&paths::span_key(node.span))
-                && compiled.is_entry_template(binding.spelling)
-        })
-        .map(|(binding, node)| (binding.spelling, *node))
-        .collect();
-    let slots = names(slots, None, "slot", options.edition)?;
-    let assets = names(
-        manifest
-            .assets
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect(),
-        None,
-        "asset",
-        options.edition,
-    )?;
-    let mut manifest = BindingManifest::new(blueprint, &paths, &actions, &slots, &assets);
-    manifest.schema_hash = compiled.host_schema_hash();
-    manifest.engine_schema_digest = engine_digest;
-    codecs.manifest_types(&mut manifest)?;
-    let mut catalog = vec![
-        (
-            "Templates",
-            declaration_names(blueprint, &templates, "template", options.edition)?,
-        ),
-        (
-            "Themes",
-            declaration_names(
-                blueprint,
-                &visible_declarations(&bindings, "theme"),
-                "theme",
-                options.edition,
-            )?,
-        ),
-        ("Slots", slots),
-        ("Assets", assets),
-    ];
-    catalog.extend(helpers);
-    manifest.templates = templates
+    let mut entries = BTreeMap::new();
+    let entries = declarations
         .into_iter()
-        .map(|(name, node)| {
-            (
-                name.to_owned(),
-                TemplateContract::from_template(node, graph),
-            )
+        .map(|(source, node)| {
+            let mut name = name(source, source, None, "entry", options.edition, &mut entries)?;
+            name.annotate(blueprint, node);
+            Ok(name)
         })
-        .collect();
-    let (codec_code, codec_offsets) = codecs.finish();
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut manifest = BindingManifest::new(blueprint, &paths, &actions);
+    manifest.schema_hash = bundle.header().binding_hash;
+    manifest.engine_schema_digest = engine_digest;
+    manifest.entry_ports = bus.entry_ports;
+    let codec_code = codecs.finish(&mut manifest);
     Ok(Prepared {
         manifest,
         paths,
         actions,
-        catalog,
+        entries,
+        bus_signatures: bus.signatures,
         codec_code,
-        codec_offsets,
     })
 }
 
 impl Prepared {
     fn abi_signatures(&self, options: &Options) -> BTreeMap<String, String> {
-        let mut signatures = BTreeMap::new();
+        let mut signatures = self.bus_signatures.clone();
         if let Some(module) = &options.module {
             signatures.insert("module".into(), module.clone());
         }
@@ -473,55 +383,36 @@ impl Prepared {
         for (name, shape) in &self.manifest.type_signatures {
             signatures.insert(format!("type:{name}"), shape.clone());
         }
-        for path in &self.paths.paths {
+        for path in &self.paths {
             signatures.insert(
-                format!("path:{:?}:{:?}", path.base, path.channel),
+                format!("path:{}", path.name.source),
                 format!(
-                    "{} {:?} writable={} scope={:?} codec={:?}",
+                    "{} {} writable={}",
                     path.name.ident,
-                    path.ty.as_ref().map(paths::PathType::signature),
-                    path.writable,
-                    path.scope,
-                    path.wire_codec,
+                    path.ty.signature(),
+                    path.writable
                 ),
             );
             if let Some(block) = &path.push_constants {
                 signatures.insert(
-                    format!("push-constants:{}", path.base),
+                    format!("push-constants:{}", path.name.source),
                     block.signature(&path.name.ident),
                 );
             }
-        }
-        for path in &self.paths.locals {
-            signatures.insert(
-                format!("local:{:?}:{:?}:{:?}", path.owner, path.state, path.channel),
-                format!(
-                    "{} {:?} writable={}",
-                    path.name.constant,
-                    path.ty.as_ref().map(paths::PathType::signature),
-                    path.writable
-                ),
-            );
         }
         for action in &self.actions {
             signatures.insert(
                 format!("action:{}", action.name.source),
                 format!(
-                    "{} {} {:?} codec={:?}",
+                    "{} {} {:?}",
                     action.name.ident,
                     action.variant,
                     action.payload.signature(),
-                    action.wire_codec,
                 ),
             );
         }
-        for (name, template) in &self.manifest.templates {
-            signatures.insert(format!("template:{name}"), format!("{template:?}"));
-        }
-        for (group, entries) in &self.catalog {
-            for name in entries {
-                signatures.insert(format!("{group}:{}", name.source), name.constant.clone());
-            }
+        for name in &self.entries {
+            signatures.insert(format!("entry:{}", name.source), name.constant.clone());
         }
         signatures
     }
@@ -537,85 +428,6 @@ pub fn generate_with_provider(
         LoadOutcome::Ready(blueprint) => generate(&blueprint, options).map(Some),
         LoadOutcome::Pending { .. } => Ok(None),
     }
-}
-
-fn canonical_name<'a>(blueprint: &UiBlueprint, node: &'a BlueprintNode) -> Option<Cow<'a, str>> {
-    Some(blueprint.canonical_name(node.span.file_id, node.arg(0)?.as_str()?))
-}
-
-fn root_bindings(blueprint: &UiBlueprint) -> Vec<(VisibleBinding<'_>, &BlueprintNode)> {
-    let nodes: BTreeMap<_, _> = blueprint
-        .declarations
-        .iter()
-        .map(|node| (paths::span_key(node.span), node))
-        .collect();
-    blueprint
-        .visible_bindings(0)
-        .into_iter()
-        .filter_map(|binding| Some((binding, *nodes.get(&paths::span_key(binding.declaration))?)))
-        .collect()
-}
-
-fn visible_declarations<'a>(
-    bindings: &[(VisibleBinding<'a>, &'a BlueprintNode)],
-    tag: &str,
-) -> BTreeMap<&'a str, &'a BlueprintNode> {
-    bindings
-        .iter()
-        .filter(|(_, node)| {
-            node.tag == tag && (node.exported || matches!(tag, "theme" | "keyframes"))
-        })
-        .map(|(binding, node)| (binding.spelling, *node))
-        .collect()
-}
-
-fn declaration_names(
-    blueprint: &UiBlueprint,
-    declarations: &BTreeMap<&str, &BlueprintNode>,
-    kind: &'static str,
-    edition: RustEdition,
-) -> Result<Vec<Name>, Error> {
-    let mut names = names(declarations.keys().copied().collect(), None, kind, edition)?;
-    for name in &mut names {
-        let node = declarations[name.source.as_str()];
-        name.attributes = Attributes::new(blueprint, node);
-        name.origins.extend(symbol_index::Origin::new(node));
-    }
-    Ok(names)
-}
-
-fn collect_slots<'a>(nodes: &'a [BlueprintNode], use_body: bool, slots: &mut BTreeSet<&'a str>) {
-    for node in nodes {
-        let name = match node.tag.as_str() {
-            "slot" if !use_body => node.arg(0),
-            "host_slot" => node.prop("key").or_else(|| node.prop("id")),
-            _ => None,
-        };
-        if let Some(name) = name.and_then(|entry| entry.as_str()) {
-            slots.insert(name);
-        }
-        collect_slots(&node.children, node.tag == "use", slots);
-    }
-}
-
-fn compile_error(blueprint: &UiBlueprint, error: BlueprintError) -> Error {
-    if error.message == "conflicting extern declarations" {
-        let mut externs = blueprint.declarations("extern");
-        if let Some(second) = externs.find(|node| node.span == error.span)
-            && let Some(name) = second.arg(0).and_then(|entry| entry.as_str())
-            && let Some(first) = blueprint
-                .declarations("extern")
-                .take_while(|node| node.span != second.span)
-                .find(|node| node.arg(0).and_then(|entry| entry.as_str()) == Some(name))
-        {
-            return Error::ConflictingExtern {
-                name: name.to_owned(),
-                first: first.span,
-                second: second.span,
-            };
-        }
-    }
-    error.into()
 }
 
 fn check_engine_schema(
@@ -649,56 +461,65 @@ struct Name {
     origins: Vec<symbol_index::Origin>,
 }
 
+impl Name {
+    fn annotate(&mut self, blueprint: &UiBlueprint, node: &BlueprintNode) {
+        self.attributes = Attributes::new(blueprint, node);
+        self.origins.extend(symbol_index::Origin::new(node));
+    }
+}
+
 struct ActionHandle {
     name: Name,
     variant: String,
     payload: types::payload::Payload<types::Codec>,
-    wire_codec: Option<String>,
 }
 
-fn actions<'a>(
-    blueprint: &'a UiBlueprint,
-    graph: &fret_data::schema::TypeGraph,
-    codecs: &mut types::Codecs<'a>,
-    overrides: &BTreeMap<String, String>,
-    names: Vec<Name>,
+fn actions(
+    compiled: &CompiledModule,
+    public_count: usize,
+    codecs: &mut types::Codecs<'_>,
+    options: &Options,
 ) -> Result<Vec<ActionHandle>, Error> {
+    let blueprint = compiled.documents();
     let declarations = declarations_by_name(blueprint, "action");
+    let public: BTreeMap<_, _> = declarations
+        .keys()
+        .filter_map(|&name| {
+            let desc = compiled.action_descriptor(name)?;
+            host_bus::action_is_public(desc.flags).then_some((name, desc))
+        })
+        .collect();
+    if public.len() != public_count {
+        return Err(Error::InvalidHostMetadata("action"));
+    }
+    let names = names(
+        public.keys().copied().collect(),
+        Some(&options.action_names),
+        "action",
+        options.edition,
+    )?;
     let mut used = BTreeMap::new();
     names
         .into_iter()
         .map(|mut name| {
-            let origins = declarations.get(name.source.as_str());
-            let declaration = origins.and_then(|nodes| nodes.last()).copied();
-            if let Some(node) = declaration {
-                name.attributes = Attributes::new(blueprint, node);
+            if let Some(node) = declarations.get(name.source.as_str()) {
+                name.annotate(blueprint, node);
             }
-            name.origins.extend(
-                origins
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter_map(symbol_index::Origin::new),
-            );
-            let alias = declaration
-                .and_then(|node| node.arg(0)?.annotation.as_deref())
-                .filter(|_| !overrides.contains_key(&name.source));
-            let mut variant = pascal_case(alias.unwrap_or(&name.ident));
+            let mut variant = pascal_case(&name.ident);
             if variant == "Self" {
                 variant.push_str("Action");
             }
             unique(&mut used, "action variant", &name.source, &variant)?;
-            let payload = codecs.payload(
-                declaration.and_then(|node| graph.declaration_type(node.span)),
-                declaration,
-            )?;
+            let ty = compiled.bundle_action_type(&name.source);
+            let desc = public[name.source.as_str()];
+            if ty.is_none() != (desc.payload_layout_hash == 0) {
+                return Err(Error::InvalidHostMetadata("action payload"));
+            }
+            let payload = codecs.payload(ty, &variant)?;
             Ok(ActionHandle {
                 name,
                 variant,
                 payload,
-                wire_codec: declaration
-                    .and_then(|node| node.prop("@codec")?.as_str())
-                    .map(str::to_owned),
             })
         })
         .collect()
@@ -723,14 +544,11 @@ fn pascal_case(name: &str) -> String {
 fn declarations_by_name<'a>(
     blueprint: &'a UiBlueprint,
     tag: &str,
-) -> BTreeMap<&'a str, Vec<&'a BlueprintNode>> {
-    let mut declarations = BTreeMap::<_, Vec<_>>::new();
-    for node in blueprint.declarations(tag) {
-        if let Some(name) = node.arg(0).and_then(|entry| entry.as_str()) {
-            declarations.entry(name).or_default().push(node);
-        }
-    }
-    declarations
+) -> BTreeMap<&'a str, &'a BlueprintNode> {
+    blueprint
+        .declarations(tag)
+        .filter_map(|node| Some((node.arg(0)?.as_str()?, node)))
+        .collect()
 }
 
 fn names(
@@ -774,9 +592,6 @@ fn name(
                 name: source.to_owned(),
                 identifier: ident.clone(),
             });
-        }
-        None if kind == "path" && source.starts_with('$') => {
-            default_identifier(&format!("token {hint}"), edition)
         }
         None => default_identifier(hint, edition),
     };

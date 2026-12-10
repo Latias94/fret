@@ -10,6 +10,10 @@ description = "Hostless node graph and state machine canvas shell for Fret"
 readme = "README.md"
 exclude = ["/tests/"]
 
+[features]
+# Live Metal integration tests require an explicit opt-in.
+gpu-tests = []
+
 [dependencies]
 fret-base.workspace = true
 fret-canvas.workspace = true

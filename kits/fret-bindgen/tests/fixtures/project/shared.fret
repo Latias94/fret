@@ -1,4 +1,3 @@
 @fret(1)
 
-export theme project {
-}
+export(package) extern shared: Bool = "project.shared"

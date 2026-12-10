@@ -9,18 +9,15 @@ use std::{
 use accesskit_consumer::{Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, GraftTarget, accesskit};
 use fret_core::{
-    DirtyFlags, NodeId, NodeKind, NodeStyle,
-    layout::{Edges, Length, Position, ViewportMetrics},
+    Direction, DirtyFlags, NodeId, NodeKind, NodeStyle,
+    layout::{AxisSizing, Edges, Length, Position, ViewportMetrics},
     observe::{CoreFrameStats, UiObserver},
     paint::PaintCache,
     text::TextLayoutCache,
 };
 use fret_data::{
-    ColorScheme, DataStore, SurfaceEnvironment, UiBlueprint,
-    asset::{
-        AssetBytes, AssetProvider, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
+    DataStore, SurfaceEnvironment, UiBlueprint,
+    asset::{AssetBytes, AssetProvider, LoadOutcome, MemoryAssetProvider, load_blueprint},
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
     patch::MountOptions,
@@ -35,7 +32,6 @@ use fret_game::{
 };
 use fret_render::{Color, DrawList};
 use fret_test::{FretTester, golden::CpuGoldenRenderer, measure_allocations};
-use fret_ui_assets::BuiltinAssetProvider;
 
 const SIZE: (f32, f32) = (960.0, 540.0);
 const MOTION: DamageNumberMotion = DamageNumberMotion {
@@ -49,24 +45,52 @@ const DAMAGE: DamageNumberEvent = DamageNumberEvent {
 };
 const FORWARD: [f32; 3] = [0.0, 0.0, -1.0];
 
-fn fixture(source: &'static [u8]) -> UiBlueprint {
-    let builtin = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    memory
-        .insert("play_in_editor.fret", AssetBytes::Static(source))
+fn fixture() -> UiBlueprint {
+    let mut assets = MemoryAssetProvider::default();
+    macro_rules! registry_sources {
+        ($package:literal, $alias:literal, $($file:literal),+ $(,)?) => {
+            $(assets.insert(
+                concat!($alias, "/", $file),
+                AssetBytes::Static(include_bytes!(
+                    concat!("../../../registries/", $package, "/src/", $file)
+                )),
+            ).unwrap();)+
+        };
+    }
+    registry_sources!(
+        "fret-ui-studio",
+        "studio",
+        "components/status_bar.fret",
+        "themes/dark.fret",
+        "themes/density.fret",
+        "themes/light.fret",
+        "themes/high_contrast.fret",
+    );
+    registry_sources!(
+        "fret-ui-game",
+        "game",
+        "tokens.fret",
+        "components/primitives.fret",
+        "components/objective_banner.fret",
+        "themes/desktop.fret",
+        "themes/tv.fret",
+        "themes/high_contrast.fret",
+    );
+    assets
+        .insert(
+            "play_in_editor.fret",
+            AssetBytes::Static(include_bytes!("fixtures/play_in_editor.fret")),
+        )
         .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
     let uri = assets
         .package_roots()
         .resolve("play_in_editor.fret")
         .unwrap();
     let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("built-in assets are available synchronously");
+        panic!("fixture sources are available synchronously");
     };
     blueprint
 }
-
-const SKIN: &[u8] = include_bytes!("fixtures/play_in_editor.fret");
 
 fn hud(bar: &ResourceBar) -> (FretTester, ResourceBarPaths) {
     let mut store = DataStore::new();
@@ -76,8 +100,12 @@ fn hud(bar: &ResourceBar) -> (FretTester, ResourceBarPaths) {
     let status = store.path("editor.status");
     assert!(store.set_typed(progress, 0.25_f64));
     assert!(store.set(status, "Scene ready".into()));
+    let light = store.key("editor.light_palette");
+    let tv = store.key("play.tv");
+    assert!(store.set_typed(light, false));
+    assert!(store.set_typed(tv, false));
     let mut ui = FretTester::mount_with_options(
-        fixture(SKIN),
+        fixture(),
         "PlayInEditor",
         SIZE,
         GAME_TAGS,
@@ -96,10 +124,15 @@ fn hud(bar: &ResourceBar) -> (FretTester, ResourceBarPaths) {
     (ui, paths)
 }
 
-fn node(ui: &FretTester, key: &str) -> NodeId {
-    ui.tree
-        .find_by_key(ui.root(), key)
-        .unwrap_or_else(|| panic!("missing {key}"))
+fn node(ui: &FretTester, handle: &str) -> NodeId {
+    ui.mounted()
+        .unwrap()
+        .named_node(handle)
+        .unwrap_or_else(|| panic!("missing {handle}"))
+}
+
+fn text(ui: &FretTester, node: NodeId) -> &str {
+    ui.tree.text_content(node).unwrap().as_str()
 }
 
 fn attach(ui: &mut FretTester, key: &str) -> GameHudMount {
@@ -112,24 +145,13 @@ fn attach(ui: &mut FretTester, key: &str) -> GameHudMount {
 fn pooled_text_hud(tag: &str) -> FretTester {
     let source = format!(
         r#"@fret(1)
-style (.hidden) {{ opacity: 0 }}
-template Main {{
-    {tag} {{
-        key: "pool"
-        text("") @part(slot) {{
-            key: "active"; item-key: "0"; width: 120px; height: 24px
-            clip-children: true; white-space: "nowrap"; class: "hidden"
+export component Main() {{
+    {tag} &pool {{
+        text &active("", item_key: 0u64, w: 120px, h: 24px, overflow: .clip, opacity: 0) as part slot
+        frame &faded(item_key: 1u64, w: 120px, h: 24px, opacity: 0.25) as part slot {{
+            text &faded_text("", w: 120px, h: 24px, overflow: .clip)
         }}
-        box @part(slot) {{
-            key: "faded"; item-key: "1"; width: 120px; height: 24px; opacity: 0.25
-            text("") {{
-                key: "faded-text"; width: 120px; height: 24px
-                clip-children: true; white-space: "nowrap"
-            }}
-        }}
-        text("Placeholder") @part(slot) {{
-            key: "unused"; item-key: "2"; width: 120px; height: 24px; class: "hidden"
-        }}
+        text &unused("Placeholder", item_key: 2u64, w: 120px, h: 24px, opacity: 0) as part slot
     }}
 }}"#,
     );
@@ -155,7 +177,7 @@ fn damage_numbers_detach_clears_active_and_expired_slots() {
     let mut mount = attach(&mut ui, "pool");
     let active = node(&ui, "active");
     let faded = node(&ui, "faded");
-    let faded_text = node(&ui, "faded-text");
+    let faded_text = node(&ui, "faded_text");
     let unused = node(&ui, "unused");
     let active_bounds = ui.tree.paint_bounds(active).unwrap();
 
@@ -179,8 +201,8 @@ fn damage_numbers_detach_clears_active_and_expired_slots() {
     assert_eq!(ui.tree.style(faded).unwrap().opacity, 1.0);
     pool.tick(0.25);
     assert!(mount.project_damage(&mut ui.tree, &pool));
-    assert_eq!(ui.tree.kind(active), Some(&NodeKind::Text("18!".into())));
-    assert_eq!(ui.tree.kind(faded_text), Some(&NodeKind::Text("18".into())));
+    assert_eq!(text(&ui, active), "18!");
+    assert_eq!(text(&ui, faded_text), "18");
     assert!(ui.tree.style(active).unwrap().opacity > 0.0);
     assert_eq!(ui.tree.style(faded).unwrap().opacity, 0.0);
     assert_eq!(ui.tree.state_attr(active, "data-critical"), Some("true"));
@@ -188,12 +210,9 @@ fn damage_numbers_detach_clears_active_and_expired_slots() {
 
     mount.detach(&mut ui.tree);
 
-    assert_eq!(ui.tree.kind(active), Some(&NodeKind::Text("".into())));
-    assert_eq!(ui.tree.kind(faded_text), Some(&NodeKind::Text("".into())));
-    assert_eq!(
-        ui.tree.kind(unused),
-        Some(&NodeKind::Text("Placeholder".into()))
-    );
+    assert_eq!(text(&ui, active), "");
+    assert_eq!(text(&ui, faded_text), "");
+    assert_eq!(text(&ui, unused), "Placeholder");
     assert_eq!(ui.tree.style(active).unwrap().opacity, 0.0);
     assert_eq!(ui.tree.style(faded).unwrap().opacity, 0.25);
     assert_eq!(ui.tree.state_attr(active, "data-critical"), None);
@@ -207,7 +226,7 @@ fn combat_feed_detach_clears_active_and_expired_slots() {
     let mut mount = attach(&mut ui, "pool");
     let active = node(&ui, "active");
     let faded = node(&ui, "faded");
-    let faded_text = node(&ui, "faded-text");
+    let faded_text = node(&ui, "faded_text");
     let unused = node(&ui, "unused");
 
     let lane = FeedLane::Regular;
@@ -223,11 +242,8 @@ fn combat_feed_detach_clears_active_and_expired_slots() {
     assert_eq!(ui.tree.state_attr(faded, "data-state"), Some("active"));
     feed.tick(0.25);
     assert!(mount.project_combat_feed(&mut ui.tree, &feed, lane, format));
-    assert_eq!(ui.tree.kind(active), Some(&NodeKind::Text("Loot".into())));
-    assert_eq!(
-        ui.tree.kind(faded_text),
-        Some(&NodeKind::Text("Assist".into()))
-    );
+    assert_eq!(text(&ui, active), "Loot");
+    assert_eq!(text(&ui, faded_text), "Assist");
     assert_eq!(ui.tree.style(active).unwrap().opacity, 1.0);
     assert_eq!(ui.tree.style(faded).unwrap().opacity, 0.0);
     assert_eq!(ui.tree.state_attr(active, "data-state"), Some("active"));
@@ -235,12 +251,9 @@ fn combat_feed_detach_clears_active_and_expired_slots() {
 
     mount.detach(&mut ui.tree);
 
-    assert_eq!(ui.tree.kind(active), Some(&NodeKind::Text("".into())));
-    assert_eq!(ui.tree.kind(faded_text), Some(&NodeKind::Text("".into())));
-    assert_eq!(
-        ui.tree.kind(unused),
-        Some(&NodeKind::Text("Placeholder".into()))
-    );
+    assert_eq!(text(&ui, active), "");
+    assert_eq!(text(&ui, faded_text), "");
+    assert_eq!(text(&ui, unused), "Placeholder");
     assert_eq!(ui.tree.style(active).unwrap().opacity, 0.0);
     assert_eq!(ui.tree.style(faded).unwrap().opacity, 0.25);
     assert_eq!(ui.tree.state_attr(active, "data-state"), None);
@@ -252,7 +265,7 @@ fn combat_feed_detach_clears_active_and_expired_slots() {
 fn vacant_combat_feed_slots_leave_accesskit_without_losing_layout_or_occupancy() {
     let mut ui = pooled_text_hud("game_combat_feed");
     let carrier = node(&ui, "faded");
-    let text = node(&ui, "faded-text");
+    let text_node = node(&ui, "faded_text");
     let unused = node(&ui, "unused");
     let bounds = ui.tree.bounds(carrier).unwrap();
     let occupant = ui.tree.occupant_id(carrier).unwrap();
@@ -280,7 +293,7 @@ fn vacant_combat_feed_slots_leave_accesskit_without_losing_layout_or_occupancy()
         consumer.update_and_process_changes(update, &mut changes);
     }
     assert!(bridge.published_id(unused).is_none());
-    assert!(bridge.published_id(text).is_none());
+    assert!(bridge.published_id(text_node).is_none());
 
     assert!(feed.record(lane, 1, "Loot", 1, 2.0));
     for (key, label) in [(2, "Assist"), (3, "Shield")] {
@@ -289,14 +302,14 @@ fn vacant_combat_feed_slots_leave_accesskit_without_losing_layout_or_occupancy()
         for update in bridge.update(&ui.tree, root, &mut layout, graft) {
             consumer.update_and_process_changes(update, &mut changes);
         }
-        let live_id = bridge.published_id(text).unwrap();
+        let live_id = bridge.published_id(text_node).unwrap();
         assert!(
             consumer
                 .state()
                 .node_by_tree_local_id(live_id, accesskit::TreeId::ROOT)
                 .is_some()
         );
-        assert_eq!(ui.tree.kind(text), Some(&NodeKind::Text(label.into())));
+        assert_eq!(text(&ui, text_node), label);
         feed.tick(0.25);
         assert!(mount.project_combat_feed(&mut ui.tree, &feed, lane, format));
         for update in bridge.update(&ui.tree, root, &mut layout, graft) {
@@ -332,8 +345,7 @@ fn resource_bar_mirrors_all_four_physical_intervals_in_rtl() {
     assert!(mount.project_resource(&mut ui.tree, bar.project()));
     ui.pump(Duration::ZERO).unwrap();
     let ltr = nodes.map(|node| ui.tree.paint_bounds(node).unwrap());
-    ui.tree
-        .set_root_language(fret_core::layout::Direction::Rtl, None);
+    ui.tree.set_root_language(Direction::Rtl, None);
     ui.pump(Duration::ZERO).unwrap();
     assert!(mount.project_resource(&mut ui.tree, bar.project()));
     ui.pump(Duration::ZERO).unwrap();
@@ -399,10 +411,10 @@ fn mounted_120_hz_game_telemetry_paints_without_allocating_or_relayout() {
         "current",
         "ghost",
         "preview",
-        "shield-ink",
+        "shield_ink",
         "waypoint",
         "bearing",
-        "damage-number",
+        "damage_number",
     ]
     .map(|key| node(&ui, key));
     let [
@@ -498,7 +510,7 @@ fn mounted_120_hz_game_telemetry_paints_without_allocating_or_relayout() {
     assert!(ui.tree.paint_bounds(damage_number).unwrap().y < initial_damage.y);
     assert_ne!(ui.tree.paint_bounds(bearing).unwrap(), initial_threat);
     assert!(ui.tree.style(damage_number).unwrap().opacity < 0.5);
-    assert!(ui.check_layout_anomalies().is_empty());
+    assert_eq!(ui.check_layout_anomalies(), []);
 
     ui.tree.mark_dirty(ui.root(), DirtyFlags::PAINT);
     ui.pump(Duration::ZERO).unwrap();
@@ -510,8 +522,8 @@ fn mounted_120_hz_game_telemetry_paints_without_allocating_or_relayout() {
         .unwrap();
     for (key, backdrop) in [
         ("waypoint", tape_backdrop),
-        ("bearing-ink", hud_backdrop),
-        ("damage-number", hud_backdrop),
+        ("bearing_ink", hud_backdrop),
+        ("damage_number", hud_backdrop),
     ] {
         let bounds = ui.tree.paint_bounds(node(&ui, key)).unwrap();
         assert!(rendered.ink_bounds(bounds, backdrop, 3).is_some(), "{key}");
@@ -523,11 +535,11 @@ fn hud_layout_keeps_content_inside_the_local_safe_area_in_rtl() {
     let mut ui = FretTester::mount(
         parse_blueprint(
             r#"@fret(1)
-template Main {
-    row { width: 960px; height: 320px
-        box { width: 640px; height: 320px }
-        box { key: "pane"; width: 320px; height: 320px; direction: "rtl"
-            box { key: "safe"; box { key: "fill"; width: 100%; height: 100% } }
+export component Main() {
+    row(w: 960px, h: 320px) {
+        frame(w: 640px, h: 320px)
+        frame &pane(w: 320px, h: 320px, direction: .rtl) {
+            host_slot &hud(key: "hud", w: .fill, h: .fill)
         }
     }
 }"#,
@@ -538,7 +550,23 @@ template Main {
         &[],
     )
     .unwrap();
-    let content = node(&ui, "safe");
+    let host = node(&ui, "hud");
+    assert!(ui.mounted().unwrap().is_host_container(host));
+    let content = ui
+        .tree
+        .spawn_child(host, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let fill = ui
+        .tree
+        .spawn_child(
+            content,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.w = Some(AxisSizing::Percent(100.0));
+                style.h = Some(AxisSizing::Percent(100.0));
+            }),
+        )
+        .unwrap();
     let mut pane_metrics = ViewportMetrics::new([320.0, 320.0]);
     pane_metrics.safe_area = Edges {
         left: 40.0,
@@ -553,8 +581,9 @@ template Main {
     ui.pump(Duration::ZERO).unwrap();
     let pane = ui.tree.bounds(node(&ui, "pane")).unwrap();
     let laid_out = ui.tree.bounds(content).unwrap();
+    assert_eq!(ui.tree.resolved_layout_direction(content), Direction::Rtl);
     assert_eq!(laid_out, local.translated([pane.x, pane.y]));
-    assert_eq!(ui.tree.bounds(node(&ui, "fill")), Some(laid_out));
+    assert_eq!(ui.tree.bounds(fill), Some(laid_out));
     assert_eq!(local.width, 224.0);
     assert_eq!(local.height, 280.0);
 }
@@ -649,8 +678,12 @@ fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
     let (mut ui, _) = hud(&bar);
     let health = attach(&mut ui, "health");
     let health_node = node(&ui, "health");
-    let studio = ui.tree.parent(node(&ui, "indicator")).unwrap();
-    let objective = node(&ui, "game-objective");
+    let studio = node(&ui, "studio");
+    let objective = node(&ui, "objective_banner");
+    let [banner] = ui.tree.children(objective) else {
+        panic!("expected one objective banner");
+    };
+    let banner = *banner;
     let objective_meter = ui
         .mounted()
         .unwrap()
@@ -664,7 +697,6 @@ fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
         .unwrap();
     let mut environment = SurfaceEnvironment::new(ViewportMetrics::new(SIZE.into()), 1.0, 1.0);
     let root = ui.root();
-    environment.color_scheme = Some(ColorScheme::Dark);
     ui.store
         .set_surface_environment(&ui.tree, root, environment);
     assert!(health.project_resource(&mut ui.tree, bar.project()));
@@ -672,7 +704,7 @@ fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
     let background = |ui: &FretTester, node| ui.tree.style(node).unwrap().background;
     let game_panel = Color::from_hex("#0B1420F5").unwrap();
     assert_eq!(background(&ui, studio), Color::from_hex("#1B1B1B").unwrap());
-    assert_eq!(background(&ui, objective), game_panel);
+    assert_eq!(background(&ui, banner), game_panel);
     let width = ui.tree.bounds(objective).unwrap().width;
 
     let mut bridge = Accessibility::default();
@@ -706,12 +738,10 @@ fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
         Some(25.0)
     );
 
-    ui.with_mount(|tree, store, _, mount| mount.set_themes(tree, store, ["game::tv".into()]))
-        .unwrap()
-        .unwrap();
-    environment.color_scheme = Some(ColorScheme::Light);
-    ui.store
-        .set_surface_environment(&ui.tree, root, environment);
+    let light = ui.store.key("editor.light_palette");
+    let tv = ui.store.key("play.tv");
+    assert!(ui.store.set_typed(light, true));
+    assert!(ui.store.set_typed(tv, true));
     let status = ui.store.path("editor.status");
     let progress = ui.store.key("play.objective");
     assert!(ui.store.set(status, "Running simulation".into()));
@@ -721,7 +751,7 @@ fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.bounds(objective).unwrap().width, width * 1.5);
     assert_eq!(background(&ui, studio), Color::from_hex("#DFDFE3").unwrap());
-    assert_eq!(background(&ui, objective), game_panel);
+    assert_eq!(background(&ui, banner), game_panel);
     changes = Changes::default();
     for update in bridge.update(&ui.tree, root, &mut text, graft) {
         consumer.update_and_process_changes(update, &mut changes);
@@ -742,10 +772,11 @@ fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
         .set_surface_environment(&ui.tree, root, environment);
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(background(&ui, studio), Color::from_hex("#050506").unwrap());
-    assert_eq!(background(&ui, objective), Color::BLACK);
-    assert_eq!(node(&ui, "game-objective"), objective);
-    assert_eq!(ui.tree.parent(node(&ui, "indicator")), Some(studio));
-    assert!(ui.check_layout_anomalies().is_empty());
+    assert_eq!(background(&ui, banner), Color::BLACK);
+    assert_eq!(node(&ui, "objective_banner"), objective);
+    assert_eq!(ui.tree.parent(banner), Some(objective));
+    assert_eq!(node(&ui, "studio"), studio);
+    assert_eq!(ui.check_layout_anomalies(), []);
 }
 
 #[test]
@@ -787,12 +818,11 @@ fn mount_binding_rejects_foreign_trees_and_releases_removed_parts() {
 
 #[test]
 fn empty_hud_accepts_only_the_store_for_its_mount() {
-    let blueprint = parse_blueprint(
-        "@fret(1)\ntemplate Main { game_damage_numbers { key: \"empty-damage\" } }",
-    )
-    .unwrap();
+    let blueprint =
+        parse_blueprint("@fret(1)\nexport component Main() { game_damage_numbers &empty_damage }")
+            .unwrap();
     let mut ui = FretTester::mount(blueprint, "Main", SIZE, GAME_TAGS).unwrap();
-    let root = node(&ui, "empty-damage");
+    let root = node(&ui, "empty_damage");
     let foreign = DataStore::new();
     ui.with_mount(|tree, store, _, mount| {
         assert!(matches!(

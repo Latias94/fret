@@ -6,44 +6,18 @@ export struct Report {
     status: Status
     note: String?
     aliases: List<String?>
-    known: String? = null
 }
 
-extern report: Report = "hud.report"
+extern report: Report
 extern readonly pending: Status? = "hud.pending"
 action pause()
 action cast_skill(u64) = "hud.cast"
 action set_note(String?) = "editor.note"
 action update(Report) = "hud.update"
+action rename(gen: Int, name: String) = "hud.rename"
 
-extern readonly logical_length: Length = "host.length"
-action set_length(Length?) = "codec.length" @codec("length-text")
-action set_px(Length) = "codec.px" @codec("logical-px")
-action set_filter(String) = "codec.filter" @codec("filter-text")
-action set_material(Int) = "codec.material" @codec("registered-material-id")
-
-export template Main {
-    state snapshot: Status = Status::Ready
-    button("Update") {
+export component Main() {
+    row &update(w: 80dp, h: 24dp) {
         on click => emit update(report)
-    }
-}
-
-export template CodecActions {
-    col {
-        button("Encode") {
-            key: "codec-encode"
-            on click => {
-                emit set_length(37.5%);
-                emit set_px(12.5px);
-                emit set_filter("saturate(125%)");
-                emit set_material(4294967295);
-                emit set_length(null);
-            }
-        }
-        button("Reject") {
-            key: "codec-reject"
-            on click => emit set_px(logical_length)
-        }
     }
 }

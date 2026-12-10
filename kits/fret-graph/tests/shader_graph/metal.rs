@@ -112,7 +112,6 @@ fn surface() -> UiSurface {
 }
 
 #[test]
-#[ignore = "requires a live Metal adapter on the host"]
 fn analytic_curves_match_the_cpu_oracle_on_metal() {
     let (adapter, device, queue) = metal_device();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();

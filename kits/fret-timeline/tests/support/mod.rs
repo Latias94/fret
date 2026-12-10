@@ -7,7 +7,7 @@ use fret_core::{
     layout::ViewportMetrics,
     paint::{PaintCache, extract_draw_list_with_overlay},
 };
-use fret_data::{DataStore, blueprint::parse_blueprint};
+use fret_data::{DataStore, parse_blueprint};
 use fret_render::{DrawList, Rect};
 use fret_test::FretTester;
 use fret_timeline::{
@@ -157,7 +157,8 @@ impl SplitScene {
                 .unwrap()
                 .stats
                 .layout_passes,
-            0
+            0,
+            "idle SplitPane frame must not relayout after resizing"
         );
         let [dope, curve] = self.bounds();
         assert!(
@@ -188,22 +189,26 @@ impl SplitScene {
                 <= 1
         );
         let idle = self.tester.pump(Duration::ZERO).unwrap();
-        assert_eq!(idle.stats.layout_passes, 0);
+        assert_eq!(
+            idle.stats.layout_passes, 0,
+            "idle SplitPane frame must not relayout after publishing"
+        );
         assert_eq!(idle.stats.spawned, 0);
         assert!(!idle.repainted);
         assert_eq!(self.bounds(), [dope, curve]);
         [dope, curve]
     }
 
-    pub fn node(&self, key: &str) -> NodeId {
+    pub fn node(&self, handle: &str) -> NodeId {
         self.tester
-            .tree
-            .find_by_key(self.tester.root(), key)
+            .mounted()
             .unwrap()
+            .named_node(handle)
+            .unwrap_or_else(|| panic!("missing handle &{handle}"))
     }
 
     pub fn bounds(&self) -> [Rect; 2] {
-        ["dope-sheet", "curve-editor"].map(|key| self.tester.tree.bounds(self.node(key)).unwrap())
+        ["dope_sheet", "curve_editor"].map(|name| self.tester.tree.bounds(self.node(name)).unwrap())
     }
 
     pub fn extract(&mut self) -> DrawList {
@@ -211,8 +216,8 @@ impl SplitScene {
         let panes = TimelinePanes::bind(
             &self.tester.tree,
             self.tester.mounted().unwrap(),
-            Some(self.node("dope-sheet")),
-            Some(self.node("curve-editor")),
+            Some(self.node("dope_sheet")),
+            Some(self.node("curve_editor")),
         );
         let mut overlay = self.renderer.overlay(&self.timeline, panes);
         // Keep the test harness's injected fonts while lending the tree to the extractor.
