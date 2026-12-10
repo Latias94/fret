@@ -617,29 +617,50 @@ fn text_loss(
     }
     let bounds = tree.content_bounds(node)?;
     let available = [bounds.width, bounds.height];
-    let locale = tree.root_locale().map(Into::into);
-    let mut style = style.resolve(direction, locale.as_ref(), root_font_size);
-    style.text_overflow = TextOverflow::Clip;
-    let max_lines = style.max_lines.take().filter(|_| edit.is_none());
+    let mut actual = 0;
+    let mut width = 0.0_f32;
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for (_, line) in text.semantic_lines(tree, node) {
+        actual += 1;
+        width = width.max(line.width);
+        top = top.min(line.y);
+        bottom = bottom.max(line.y + line.height);
+    }
+    if actual == 0 {
+        return None;
+    }
+    let lines = style
+        .max_lines
+        .filter(|_| edit.is_none())
+        .map(|limit| [actual, limit.get() as usize]);
     let optical_button = style.text_box_trim == TextBoxTrim::Auto
+        && actual == 1
         && tree.children(node).is_empty()
         && role == Some(SemanticsRole::Button);
-    let lines = if optical_button || max_lines.is_some() {
-        let actual = text.semantic_lines(tree, node).count();
-        if optical_button && actual == 1 {
+    let height = if optical_button
+        || matches!(
+            style.text_box_trim,
+            TextBoxTrim::CapAlphabetic | TextBoxTrim::CapBaseline
+        ) {
+        let locale = tree.root_locale().map(Into::into);
+        let mut style = style.resolve(direction, locale.as_ref(), root_font_size);
+        style.text_overflow = TextOverflow::Clip;
+        style.max_lines = None;
+        if optical_button {
             style.text_box_trim = TextBoxTrim::CapAlphabetic;
         }
-        max_lines.map(|limit| [actual, limit.get() as usize])
+        text.measure_intrinsic(
+            (tree.id(), node),
+            content,
+            style,
+            AvailableSpace::Definite(bounds.width),
+            scale,
+        )
+        .1
     } else {
-        None
+        bottom - top
     };
-    let (width, height) = text.measure_intrinsic(
-        (tree.id(), node),
-        content,
-        style,
-        AvailableSpace::Definite(bounds.width),
-        scale,
-    );
     (lines.is_some_and(|[actual, limit]| actual > limit)
         || width > bounds.width + TOLERANCE
         || height > bounds.height + TOLERANCE)

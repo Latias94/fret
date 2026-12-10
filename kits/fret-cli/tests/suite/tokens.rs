@@ -177,7 +177,7 @@ fn derives_distinct_semantic_states_that_pass_the_contrast_gate() {
         assert!(source.starts_with("@fret(1)\n"));
         let report = check(dir, "brand.fret", true);
         let pairs = report["pairs"].as_array().unwrap();
-        for mode in ["light", "dark"] {
+        for mode in ["app_palette_light", "app_palette_dark"] {
             for background in [
                 "surface.base",
                 "surface.raised",
@@ -240,7 +240,10 @@ fn imports_shadcn_cssvars_as_app_semantic_color_layers() {
     assert!(source.contains("base: Color = #f6fbff"), "{source}");
     assert!(source.contains("on_accent: Color = #ffffff"), "{source}");
     assert!(source.contains("focus: Color = #1670cabf"), "{source}");
-    assert!(source.contains("theme dark for AppPalette"), "{source}");
+    assert!(
+        source.contains("theme app_palette_dark for AppPalette"),
+        "{source}"
+    );
     assert!(source.contains("base = #101828"), "{source}");
     assert!(!source.contains("chart-1"), "{source}");
 
@@ -323,7 +326,7 @@ fn imported_and_derived_palettes_color_the_builtin_app_button() {
         true,
     );
     let report = check(dir, "brand.fret", true);
-    let fills = ["light", "dark"].map(|mode| {
+    let fills = ["app_palette_light", "app_palette_dark"].map(|mode| {
         let pair = report["pairs"]
             .as_array()
             .unwrap()

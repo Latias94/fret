@@ -202,9 +202,9 @@ pub(super) fn import_shadcn(source: &str) -> CliResult<String> {
 fn write(light: &Palette, dark: &Palette) -> CliResult<String> {
     let mut output = String::from("@fret(1)\n\nexport tokens AppPalette {\n");
     write_fields(&mut output, light, ": Color")?;
-    output.push_str("}\n\nexport theme light for AppPalette {}\n");
+    output.push_str("}\n\nexport theme app_palette_light for AppPalette {}\n");
     if !dark.is_empty() {
-        output.push_str("\nexport theme dark for AppPalette {\n");
+        output.push_str("\nexport theme app_palette_dark for AppPalette {\n");
         write_fields(&mut output, dark, "")?;
         output.push_str("}\n");
     }

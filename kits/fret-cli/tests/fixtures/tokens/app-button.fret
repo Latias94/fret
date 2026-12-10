@@ -1,20 +1,25 @@
 @fret(1)
-
 import { Button } from "./app-base.fret"
-import { AppPalette, light, dark } from "./brand.fret"
+
+import { AppPalette, app_palette_light, app_palette_dark } from "./brand.fret"
 
 component BrandedButton() {
-    Button(label: "Continue", w: 160dp, bg: $AppPalette.accent.primary, color: $AppPalette.text.on_accent)
+    Button(
+        label: "Continue",
+        w: 160dp,
+        bg: $AppPalette.accent.primary,
+        color: $AppPalette.text.on_accent,
+    )
 }
 
 export component LightButton() {
-    col() @theme(apply: light) {
+    col() @theme(apply: app_palette_light) {
         BrandedButton()
     }
 }
 
 export component DarkButton() {
-    col() @theme(apply: dark) {
+    col() @theme(apply: app_palette_dark) {
         BrandedButton()
     }
 }

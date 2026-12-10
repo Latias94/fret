@@ -1,16 +1,28 @@
 @fret(1)
-
-import { StatusBar, StudioTokens, studio_high_contrast, studio_light } from "@fret_ui/studio"
-import { Story as Editors } from "@fret_ui/stories/studio/editors.fret"
+import {
+    OutlinerRow,
+    StatusBar,
+    StudioTokens,
+    studio_high_contrast,
+    studio_light,
+} from "@fret_ui/studio"
 
 component Panel() {
     col(w: 100vw, h: 100vh, bg: $StudioTokens.surface.frame) {
-        StatusBar(label: "Scene ready", metric: "16 ms", tone: .Success)
+        StatusBar(
+            label: "Scene ready",
+            metric: "16 ms",
+            tone: .Success,
+            role: .status,
+            a11y_label: "Scene ready",
+        )
     }
 }
 
 export component Light() {
-    frame @theme(apply: studio_light) { Panel() }
+    frame @theme(apply: studio_light) {
+        Panel()
+    }
 }
 
 export component Dark() {
@@ -19,6 +31,10 @@ export component Dark() {
     }
 }
 
-export component Outliner() {
-    Editors()
+export component Outliner() wraps headless::TreeView {
+    col(w: 1fr, a11y_label: "Scene outliner") {
+        col(w: 1fr, h: .fit) as part content {
+            OutlinerRow(row_key: 1u64, label: "Scene", indent: 0dp, h: 24dp) as part item = item
+        }
+    }
 }

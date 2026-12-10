@@ -6,4 +6,3 @@ entry = "src/studio.fret"
 
 [dependencies]
 "@fret_ui/studio" = { path = "../../../../../../registries/fret-ui-studio" }
-"@fret_ui/stories" = { path = "../../../../../../registries/stories" }

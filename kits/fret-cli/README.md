@@ -201,6 +201,11 @@ the library. [fret-bindgen](../fret-bindgen/README.md)
 
 `fret tokens dtcg-to-fret` and `fret tokens fret-to-dtcg` convert between W3C DTCG 2025.10 JSON and `@fret(1)` typed `tokens` blocks. Use `--theme` to select a named layer, including a theme re-exported by the entry. When imported schemas overlap, their declared aliases or names keep their token paths distinct. Asset references export as path strings. Fret-specific values without a portable DTCG equivalent, such as a partial `TextStyle`, export as authored source strings.
 
+`fret tokens import --from shadcn` and `fret tokens derive` emit `AppPalette`
+with `app_palette_light` and, when dark colors are present, `app_palette_dark`.
+These names let the generated themes coexist with the built-in App's `light`
+and `dark` themes.
+
 File-writing options accept `-o`, `--output`, and `--out`. For `add`, the output path is the lockfile.
 
 ## Localization

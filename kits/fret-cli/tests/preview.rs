@@ -380,6 +380,7 @@ export component Main() {
             .iter()
             .any(|finding| finding["rule_id"] == rule && finding["verdict"] == verdict)
     };
+    assert!(oracle_has(&baseline, "FRT-RT-008", "pass"));
     assert!(oracle_has(&baseline, "focus_indicator", "pass"));
     assert!(oracle_has(&baseline, "text-scale-2x", "needs_review"));
     for draft in ["x", "A long private draft with e\u{301} and 🦊"] {

@@ -27,6 +27,13 @@ pub(super) struct Settlement {
     pub idle: WakeObservation,
 }
 
+#[derive(Default)]
+struct PublicPaintSample {
+    cache: PaintCache,
+    draw: DrawList,
+    fingerprint: Option<u64>,
+}
+
 impl PreviewProbe<'_> {
     pub(super) fn extract_public(&mut self, paint: &mut PaintCache, draw: &mut DrawList) {
         extract_public_draw_list(
@@ -55,23 +62,11 @@ impl PreviewProbe<'_> {
         )
     }
 
-    fn step(&mut self) -> Result<WakeObservation, BlueprintError> {
+    fn step(
+        &mut self,
+        public: Option<&mut PublicPaintSample>,
+    ) -> Result<WakeObservation, BlueprintError> {
         let root = self.input.root;
-        let tree = &mut *self.runtime.tree;
-        let was_dirty = tree.has_dirty_surface_visuals(root);
-        let private_blink = tree.tick_caret(self.input.delta_seconds)
-            && !was_dirty
-            && tree
-                .focused()
-                .is_some_and(|node| !presents_public_text(tree, node));
-        // A private caret can invalidate live paint while the public frame stays identical.
-        let before = private_blink.then(|| {
-            let mut paint = PaintCache::new();
-            let mut draw = DrawList::new();
-            self.extract_public(&mut paint, &mut draw);
-            let fingerprint = draw.fingerprint();
-            (paint, draw, fingerprint)
-        });
         if let Some(work) = &self.work {
             work.begin_frame(self.runtime.text);
         }
@@ -81,9 +76,10 @@ impl PreviewProbe<'_> {
             work.end_frame(self.runtime.tree, self.runtime.text, frame.repainted);
         }
         let repainted = frame.repainted
-            && before.is_none_or(|(mut paint, mut draw, fingerprint)| {
-                self.extract_public(&mut paint, &mut draw);
-                draw.fingerprint() != fingerprint
+            && public.is_none_or(|sample| {
+                self.extract_public(&mut sample.cache, &mut sample.draw);
+                let fingerprint = sample.draw.fingerprint();
+                sample.fingerprint.replace(fingerprint) != Some(fingerprint)
             });
         let observed =
             WakeObservation::capture(self.runtime.tree, root, repainted, frame.motion_busy)
@@ -101,10 +97,15 @@ impl PreviewProbe<'_> {
     pub(super) fn settle(&mut self, warmup: u32) -> Result<Settlement, BlueprintError> {
         const SETTLING_FRAMES: u32 = 120;
         debug_assert!(warmup <= SETTLING_FRAMES - 2);
+        let tree = &*self.runtime.tree;
+        let mut public = tree
+            .node_ids()
+            .any(|node| !presents_public_text(tree, node))
+            .then(PublicPaintSample::default);
         let mut active = None;
         let mut previous = None;
         for frame in 1..=SETTLING_FRAMES {
-            let current = self.step()?;
+            let current = self.step(public.as_mut())?;
             if active.is_none() && current.active_redraw() {
                 active = Some(current.clone());
             }
@@ -333,10 +334,10 @@ export component Main() {
         };
         probe.settle(3).unwrap();
         probe.runtime.tree.request_anim_frame(root);
-        let previous = probe.step().unwrap();
+        let previous = probe.step(None).unwrap();
         assert!(!probe.runtime.tree.has_anim_frame_request());
         probe.runtime.tree.request_anim_frame(root);
-        let current = probe.step().unwrap();
+        let current = probe.step(None).unwrap();
         assert_eq!(
             inspect_idle(&previous, current).verdict,
             OracleVerdict::Fail
