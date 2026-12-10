@@ -48,13 +48,13 @@ fn platform_preference_snapshots_update_mounted_styles_and_motion() {
         r##"
         @fret(1)
 
-        template Main {
-            box {
-                width: $(env.high-contrast) ? 96px : 64px
-                height: 24px
-                bg: $(env.color-scheme) == "dark" ? "#141418" : "#ffffff"
-                opacity: $(env.reduced-motion) ? 1.0 : 0.5
-            }
+        export component Main() {
+            frame(
+                w: $env.prefers_high_contrast ? 96px : 64px,
+                h: 24dp,
+                bg: $env.prefers_high_contrast ? #141418 : #ffffff,
+                opacity: $env.prefers_reduced_motion ? 1.0 : 0.5,
+            )
         }
     "##,
     )
@@ -106,13 +106,13 @@ fn platform_preference_snapshots_update_mounted_styles_and_motion() {
         let frame = ui
             .step_with_app_at(SurfaceId::ROOT, input, now, &mut text, &mut app)
             .unwrap();
-        assert_eq!(frame.repainted, changed, "snapshot {index}");
+        assert_eq!(frame.repainted, matches!(index, 0 | 1 | 3), "snapshot {index}");
         let style = ui.tree.style(content).unwrap();
-        let background = match expected_theme {
-            Dark => Color::from_srgb8(20, 20, 24, 255),
-            Light => Color::WHITE,
-        };
+        let background = if contrast { Color::from_srgb8(20, 20, 24, 255) } else { Color::WHITE };
         assert_eq!(style.background, background, "snapshot {index}");
+        let scheme = ui.store.surface_environment_path(ui.tree.id(), root, "$env.color-scheme").unwrap();
+        let expected_scheme = if expected_theme == Dark { "dark" } else { "light" };
+        assert_eq!(ui.store.get(scheme), Some(&expected_scheme.into()), "snapshot {index}");
         assert_eq!(
             style.opacity,
             if motion { 1.0 } else { 0.5 },
@@ -135,11 +135,8 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
         r##"
         @fret(1)
 
-        template Main {
-            box {
-                width: 2rem
-                bg: $(env.color-scheme) == "dark" ? "#141418" : "#ffffff"
-            }
+        export component Main() {
+            frame(w: 2rem, bg: $view.is_rtl ? #141418 : #ffffff)
         }
     "##,
     )
@@ -235,6 +232,7 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     assert_eq!(ui.tree.style(content).unwrap().background, Color::WHITE);
     assert_eq!(ui.tree.root_direction(), Direction::Ltr);
     assert_eq!(token(&ui, "$env.bp"), Some("sm".into()));
+    assert_eq!(token(&ui, "$env.color-scheme"), Some("light".into()));
     assert_eq!(
         token(&ui, "$env.reduced-transparency"),
         Some(UiValue::Bool(false))

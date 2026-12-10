@@ -384,11 +384,8 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
                 @fret(1)
 
                 action test_cancel() = "test.cancel"
-                template Main {
-                    box {
-                        draggable: true
-                        drag-kind: 7
-                        drag-handle: 42
+                export component Main() {
+                    frame(draggable: true, drag_kind: 7, drag_handle: 42) {
                         on drag_cancel => emit test_cancel()
                     }
                 }

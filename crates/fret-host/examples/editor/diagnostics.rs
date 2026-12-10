@@ -5,41 +5,18 @@ use fret_core::{
     UiTree,
     paint::{PaintOverlay, PaintOverlayContext},
 };
-use fret_data::{
-    DataStore,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
-    patch::MountedBlueprint,
-};
+use fret_data::{DataStore, parse_blueprint, patch::MountedBlueprint};
 use fret_devtools::{
     BatchTrace, DevTools, DevToolsAction, DevToolsError, DevToolsParts, DevToolsSkin, DevToolsView,
     OverlayDescriptor, RouteKind, RouteTrace, TimingDevice,
 };
 use fret_host::session::HostedSurface;
 use fret_render::{BorderWidths, ClipShape, Color, DrawCmd, DrawList, QuadPaint, Rect};
-use fret_ui_assets::BuiltinAssetProvider;
 use fret_wgpu::BatchBreak;
 
 use super::{Result, set_value};
 
-const SOURCE: &str = "editor-devtools.fret";
 const OPEN_PATH: &str = "editor.devtools_open";
-const SKIN: &[u8] = br#"
-    @fret(1)
-    import "@fret-ui/studio/components/devtools.fret" as studio
-    import "@fret-ui/studio/themes/dark.fret"
-    theme dark @theme(palette: "dark") {
-        import "@fret-ui/studio/themes/dark.fret"
-    }
-    theme light @theme(palette: "light") {
-        import "@fret-ui/studio/themes/light.fret"
-    }
-    theme high_contrast @theme(contrast: true) {
-        import "@fret-ui/studio/themes/high_contrast.fret"
-    }
-"#;
 
 #[derive(Debug)]
 pub(super) struct Diagnostics {
@@ -54,22 +31,16 @@ pub(super) struct Diagnostics {
 
 impl Diagnostics {
     pub(super) fn new(parent: NodeId) -> Result<Self> {
-        let mut source = MemoryAssetProvider::default();
-        source.insert(SOURCE, AssetBytes::Static(SKIN))?;
-        let mut assets = CompositeAssetProvider::new(source, BuiltinAssetProvider::new())?;
-        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &AssetUri::new(SOURCE)?)?
-        else {
-            return Err("Studio DevTools skin is pending".into());
-        };
-        let module = blueprint.compile(&[DevToolsParts::TAGS, CONTROL_TAGS].concat())?;
+        let module = parse_blueprint(include_str!("../../src/session/devtools.fret"))?
+            .compile(&[DevToolsParts::TAGS, CONTROL_TAGS].concat())?;
         Ok(Self {
             tools: DevTools::default(),
             skin: DevToolsSkin::new(
                 module,
-                "studio::DevTools",
-                "studio::DevToolsElement",
-                22.0,
-                24,
+                "HostDevTools",
+                "HostDevToolsRow",
+                24.0,
+                32,
             ),
             parent,
             surface: None,
@@ -250,6 +221,12 @@ impl Diagnostics {
         let Some(surface) = self.surface else {
             return Ok(());
         };
+        let light = store
+            .surface_environment_path(tree.id(), surface.root, "$env.color-scheme")
+            .and_then(|path| store.get(path))
+            .and_then(fret_core::UiValue::as_str)
+            == Some("light");
+        set_value(store, "host.devtools.light", light.into());
         self.tools.sync(tree, store, mounts)?;
         let marks = self.tools.overlay_descriptors(tree, store);
         if marks != self.marks {
@@ -339,11 +316,11 @@ impl PaintOverlay for Diagnostics {
 mod tests {
     use super::*;
     use fret_core::{
-        ChangeSource, EventKind, NodeKind, PointerButton, PointerId,
+        ChangeSource, EventKind, PointerButton, PointerId,
         layout::{LayoutPass, ViewportMetrics},
         semantics::SemanticsFlags,
     };
-    use fret_data::{ColorScheme, SurfaceEnvironment, parse_blueprint, patch::mount_blueprint};
+    use fret_data::{ColorScheme, SurfaceEnvironment, patch::mount_blueprint};
     use fret_devtools::{ActionKind, EventFilter, EventTrace, InputKind};
 
     struct Scene {
@@ -365,23 +342,15 @@ mod tests {
 
                     extern readonly devtools_open: Bool? = "editor.devtools_open"
                     action fixture_activate() = "fixture.activate"
-                    template DiagnosticScene {
-                        box {
-                            width: 560px
-                            height: 360px
-                            flex-direction: "column"
-                            button &subject {
-                                key: "subject"
-                                width: 112px
-                                height: 24px
-                                label: "Subject"
+                    export component DiagnosticScene() {
+                        col(w: 560dp, h: 360dp) {
+                            button(key: "subject", w: 112dp, h: 24dp, a11y_label: "Subject") {
                                 on click => emit fixture_activate()
                             }
-                            host_slot &devtools_slot {
-                                key: "devtools_slot"
-                                width: 100%
-                                display: devtools_open == true ? "flex" : "none"
-                            }
+                            host_slot &devtools_slot(
+                                key: "devtools_slot", w: .fill, h: 1fr,
+                                display: devtools_open == true ? .auto : .none,
+                            )
                         }
                     }
                     "#,
@@ -466,22 +435,25 @@ mod tests {
             action
         }
 
-        fn rendered_event_count(&self) -> &str {
-            let count = self.control("devtools-event-count");
-            let Some(NodeKind::Text(label)) = self.ui.tree.kind(count) else {
-                panic!("missing event count label");
-            };
-            label
+        fn rendered_event_count(&self) -> usize {
+            let root = self.diagnostics.tools.parts().unwrap().events;
+            let mut pending = vec![root];
+            let mut count = 0;
+            while let Some(node) = pending.pop() {
+                count += usize::from(self.ui.tree.key(node) == Some("event_row"));
+                pending.extend(self.ui.tree.children(node));
+            }
+            count
         }
     }
 
     #[test]
-    fn studio_skin_switches_all_five_views_and_inherits_surface_theme() {
+    fn diagnostic_skin_switches_all_five_views_and_inherits_surface_theme() {
         let mut scene = Scene::new();
         let parts = scene.diagnostics.tools.parts().unwrap();
         let subject = scene.ui.tree.find_by_key(scene.ui.root, "subject").unwrap();
         let row = scene.diagnostics.tools.element_row_root(subject).unwrap();
-        let inspect = scene.ui.tree.find_by_key(row, "inspect-node").unwrap();
+        let inspect = scene.ui.tree.find_by_key(row, "inspect_node").unwrap();
         let action = scene.trigger(inspect);
         assert!(
             scene
@@ -492,7 +464,7 @@ mod tests {
         assert_eq!(scene.diagnostics.tools.selected(), Some(subject));
 
         for view in DevToolsView::ALL {
-            scene.click(&format!("devtools-tab-{}", view.name()));
+            scene.click(&format!("show_{}", view.name()));
             assert_eq!(scene.diagnostics.tools.view(), Some(view));
             for pane in DevToolsView::ALL {
                 assert_eq!(
@@ -507,7 +479,7 @@ mod tests {
         }
 
         for (scheme, high_contrast, panel) in [
-            (ColorScheme::Dark, false, "#212121"),
+            (ColorScheme::Dark, false, "#171c26"),
             (ColorScheme::Light, false, "#ECECEF"),
             (ColorScheme::Dark, true, "#111114"),
         ] {
@@ -527,9 +499,9 @@ mod tests {
     }
 
     #[test]
-    fn studio_event_trace_records_input_routes_and_actions() {
+    fn diagnostic_event_trace_records_input_routes_and_actions() {
         let mut scene = Scene::new();
-        scene.click("devtools-tab-events");
+        scene.click("show_events");
         let subject = scene.ui.tree.find_by_key(scene.ui.root, "subject").unwrap();
         let bounds = scene.ui.tree.bounds(subject).unwrap();
         let event = InputEvent::PointerDown {
@@ -563,11 +535,12 @@ mod tests {
             EventTrace::Route(RouteTrace { target: Some(route), kind: RouteKind::PointerCapture, .. }),
             EventTrace::Action { kind: ActionKind::Trigger(_), source: Some(source), .. },
         ] if *target == subject && *route == subject && *source == subject));
-        assert_eq!(scene.rendered_event_count(), "3 events \u{b7} 0 dropped");
-        scene.click("devtools-filter-routing");
-        assert_eq!(scene.rendered_event_count(), "1 events \u{b7} 0 dropped");
+        assert_eq!(log.dropped(), 0);
+        assert_eq!(scene.rendered_event_count(), 3);
+        scene.click("filter_routing");
+        assert_eq!(scene.rendered_event_count(), 1);
 
-        scene.click("devtools-pause");
+        scene.click("pause_events");
         scene.diagnostics.record_action(&scene.ui.store, &action);
         let log = scene.diagnostics.tools.event_log().unwrap();
         assert!(log.is_paused());
@@ -575,7 +548,7 @@ mod tests {
         let panel = scene.diagnostics.tools.root().unwrap();
         let slot = scene.diagnostics.parent;
         assert!(scene.ui.tree.bounds(slot).unwrap().height > 0.0);
-        scene.click("devtools-close");
+        scene.click("close");
         assert!(scene.ui.tree.kind(panel).is_none());
         assert!(scene.diagnostics.tools.event_log().is_none());
         assert!(scene.ui.tree.observer().is_none());

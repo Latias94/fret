@@ -24,6 +24,7 @@ backend-wgpu = ["fret-driver/backend-wgpu", "dep:fret-wgpu", "dep:wgpu", "dep:po
 bundled-fonts = ["fret-core/bundled-fonts", "dep:ttf-noto-sans"]
 complex-scripts = ["fret-core/complex-scripts"]
 devtools = ["dep:fret-devtools"]
+desktop-tests = []
 hot-reload = ["dep:notify"]
 system-fonts = ["fret-core/system-fonts", "dep:fontique", "dep:fonttide"]
 vello = ["backend-wgpu", "fret-wgpu/vello", "fret-driver/vello"]
@@ -130,8 +131,6 @@ fret-devtools = { workspace = true }
 fret-grid = { path = "../../kits/fret-grid" }
 fret-inspector = { workspace = true }
 fret-table = { path = "../../kits/fret-table" }
-fret-test = { path = "../../kits/fret-test", default-features = false }
-fret-ui-assets = { path = "../../kits/fret-ui-assets" }
 png = { workspace = true }
 tempfile = "3"
 wgpu = { workspace = true, features = ["noop"] }

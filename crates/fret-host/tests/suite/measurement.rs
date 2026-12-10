@@ -57,19 +57,19 @@ fn hosted_frames_measure_new_and_resized_custom_leaves_before_extracting_paint()
         r#"
             @fret(1)
 
-            template Main {
-                if (chart_visible) {
-                    box {
-                        @material(9)
-                        width: chart_width
-                        padding-left: 8px
-                        padding-right: 8px
-                    }
+            extern readonly chart_visible: Bool
+            extern readonly chart_width: Int
+
+            export component Main() {
+                if chart_visible {
+                    frame(w: 1dp * chart_width, pad_x: 8dp) @material("measurement.chart")
                 }
             }
             "#,
     )
     .unwrap();
+    let material = store.path("$asset::measurement.chart");
+    assert!(store.set(material, UiValue::I64(i64::from(CHART.0))));
     let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
     let root = mount.root();
     let mut app = ChartApp { mount };

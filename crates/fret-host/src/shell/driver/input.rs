@@ -1395,24 +1395,13 @@ fn host_veto_leaves_modal_open_and_acceptance_settles_its_base_port() {
                 r#"
             @fret(1)
 
-            state shown: Bool = true
-            template Main {
-                dialog &dialog {
-                    key: "dialog"
-                    open <=> shown
-                    button &trigger @part(trigger) {
-                        value: "Open"
-                    }
-                    box &panel @part(content) {
-                        key: "panel"
-                        width: 180px
-                        height: 100px
-                        text_input &editor {
-                            key: "editor"
-                            width: 120px
-                            height: 30px
-                            autofocus: true
-                        }
+            export component Main() {
+                state shown: Bool = true
+
+                dialog &dialog(key: "dialog", open <=> shown) {
+                    button &trigger(a11y_label: "Open") as part trigger
+                    frame &panel(key: "panel", w: 180dp, h: 100dp) as part content {
+                        text_input &editor(key: "editor", w: 120dp, h: 30dp, autofocus: true)
                     }
                 }
             }
@@ -1427,9 +1416,7 @@ fn host_veto_leaves_modal_open_and_acceptance_settles_its_base_port() {
     let [dialog, panel, editor] =
         ["dialog", "panel", "editor"].map(|key| tree.find_by_key(root, key).unwrap());
     let control = controls.control(dialog).unwrap();
-    let path = store
-        .find_path(&mount.namespace().qualify("shown"))
-        .unwrap();
+    let path = mount.local_path(mount.root_instance(), "shown").unwrap();
     let mut ui = HostedSurface::new(tree, store, controls, root);
     let mut text = TextLayoutCache::new();
     ui.tree
@@ -1588,26 +1575,14 @@ fn disabling_a_scrubber_in_the_admitted_batch_releases_its_native_lock() {
         r#"
         @fret(1)
 
-        template Scrubber {
-            box {
-                width: 120px
-                height: 32px
-                drag_number {
-                    value <=> amount
-                    min: 0
-                    max: 100
-                    width: 120px
-                    height: 32px
-                    disabled: disabled
-                    hide-scrub-cursor: false
-                    box @part(handle) {
-                        width: 60px
-                        height: 32px
-                    }
-                    text_input @part(input) {
-                        width: 60px
-                        height: 32px
-                    }
+        extern amount: Number
+        extern readonly disabled: Bool
+
+        export component Scrubber() {
+            drag_number(value <=> amount, min: 0, max: 100, w: 120dp, h: 32dp, disabled: disabled, hide_scrub_cursor: false) {
+                row {
+                    frame(w: 60dp, h: 32dp) as part handle
+                    text_input(w: 60dp, h: 32dp) as part input
                 }
             }
         }

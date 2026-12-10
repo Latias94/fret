@@ -1,0 +1,109 @@
+@fret(1)
+
+import { Icon, Icons } from "@fret_ui/icons"
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+import { OutlinerRow } from "@fret_ui/studio/components/outliner_row.fret"
+import { IconButton } from "@fret_ui/studio/components/icon_button.fret"
+
+export { studio_dark as dark, studio_light as light, studio_high_contrast as high_contrast } from "@fret_ui/studio"
+
+extern outliner_query: String = "editor.outliner_query"
+extern outliner_selection: List<RowKey> = "editor.outliner_selection"
+
+struct RenameRequest {
+    key: RowKey
+    label: String
+}
+
+action commit_rename(RenameRequest) = "editor.outliner_commit"
+action visibility(RowKey) = "editor.outliner_eye"
+action lock(RowKey) = "editor.outliner_lock"
+action layer(RowKey) = "editor.outliner_layer"
+
+export component EditorOutliner() {
+    computed guide_color: Color = $StudioTokens.border.subtle
+    computed match_color: Color = $StudioTokens.accent.primary
+
+    Outline {
+        on rename(key, label) => emit commit_rename({ key: key, label: label })
+    }
+}
+
+component Outline() wraps headless::TreeView {
+    event rename(key: RowKey, label: String)
+
+    col(
+        key: "outline",
+        w: .fill,
+        h: .fill,
+        bg: $StudioTokens.surface.panel,
+        text_style: $StudioTokens.font.body,
+        a11y_label: "Outliner",
+        value <=> outliner_selection,
+        selection_mode: .multiple,
+        row_template: "EditorOutlinerRow",
+        row_height: 22,
+        row_capacity: 160,
+        drag_kind: 1179796820,
+    ) {
+        row(w: .fill, pad: $StudioTokens.space.sm, gap: $StudioTokens.space.sm, align_y: .center) {
+            text("Outliner", font_weight: 600, selectable: false)
+            text_input(
+                w: 1fr,
+                h: clamp(24dp, .fit, 60dp),
+                bg: $StudioTokens.surface.input,
+                border: { width: 1dp, color: $StudioTokens.border.control },
+                radius: $StudioTokens.radius.sm,
+                pad_x: $StudioTokens.space.sm,
+                value <=> outliner_query using .change,
+                a11y_label: "Search objects",
+                placeholder: "Search objects…",
+            )
+        }
+        stack(w: .fill, h: 1fr) {
+            scroll_view(key: "rows", w: .fill, h: .fill, axis: .y, focusable: false) as part viewport {
+                host_slot(key: "outline-content", w: .fill, h: .fit) as part content
+            }
+            text(
+                "",
+                key: "outline-sticky",
+                w: .fill,
+                h: 22dp,
+                anchor: .top_start,
+                bg: $StudioTokens.surface.section,
+                font_weight: 600,
+                hit: .none,
+                selectable: false,
+                a11y: .decorative,
+            )
+        }
+    }
+}
+
+export component EditorOutlinerRow() {
+    state row_key: RowKey = 0u64
+    state label: String = ""
+
+    OutlinerRow(row_key: row_key, label: label, pooled: true, compact: true, key: "outline-row", h: 22dp)
+        as export part item = item: Skin<Paint> {
+        export part indent = indent: Skin<Paint>
+        export part trigger = trigger: Skin<Paint>
+        export part input = input: Skin<Paint, Typography>
+        export part label = label: Skin<Paint, Typography>
+
+        fill guides {
+            frame(key: "indent-guides", w: .fill, h: .fill, hit: .none, a11y: .decorative)
+        }
+        fill accessories {
+            IconButton(key: "outline-eye", label: "Toggle visibility", icon: $Icons.eye) {
+                on activate => emit visibility(row_key)
+            }
+            IconButton(key: "outline-lock", label: "Toggle lock", icon: $Icons.lock) {
+                on activate => emit lock(row_key)
+            }
+            IconButton(key: "outline-layer", label: "Change layer", icon: $Icons.layers) {
+                on activate => emit layer(row_key)
+            }
+        }
+    }
+}

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use fret_core::input::{Modifiers, PointerPhase};
 use fret_core::observe::SnapshotMode;
 use fret_core::{
-    ActiveInputDevice, ChangeSource, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
+    ActiveInputDevice, ChangeSource, NavDirection, NodeId, PointerButton, PointerId,
     PseudoState, UiAction,
 };
 use fret_data::{
@@ -174,7 +174,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         &mut live,
         &wake,
         &blueprint_file,
-        b"@fret(1)\ntemplate DifferentHud {}\n",
+        b"@fret(1)\n\nexport component DifferentHud() { frame }\n",
     )?;
     reject(rejected, "blueprint missing PlayerHud")?;
     output.draw(&mut live, now)?;
@@ -226,7 +226,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
     let updated = output.pixels(&live.gpu)?;
     let title = live.hud.node("title").ok_or("no title after reload")?;
     if updated == before
-        || !matches!(live.hud.tree.kind(title), Some(NodeKind::Text(text)) if text == "Field operations LIVE")
+        || !live.hud.tree.text_content(title).is_some_and(|text| text.as_str() == "Field operations LIVE")
     {
         return Err("valid blueprint reload did not update the retained title and frame".into());
     }
@@ -247,7 +247,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         edited_shader.as_bytes(),
         Some(edited_glow),
     )?;
-    if !matches!(live.hud.tree.kind(title), Some(NodeKind::Text(text)) if text == "Field operations")
+    if !live.hud.tree.text_content(title).is_some_and(|text| text.as_str() == "Field operations")
     {
         return Err("fixed shader did not commit the pending blueprint in place".into());
     }
@@ -491,7 +491,7 @@ fn verify_inspector(
         return Err("DevTools did not disable batch tracing".into());
     }
     for (control, view) in [
-        ("show_cascade", DevToolsView::Cascade),
+        ("show_style", DevToolsView::Style),
         ("show_events", DevToolsView::Events),
         ("show_perf", DevToolsView::Perf),
         ("show_store", DevToolsView::Store),

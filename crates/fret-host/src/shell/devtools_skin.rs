@@ -3,7 +3,7 @@ use fret_core::{
     NodeId, UiTree,
     paint::{PaintOverlay, PaintOverlayContext},
 };
-use fret_data::{BlueprintError, parse_blueprint};
+use fret_data::{BlueprintError, DataStore, UiValue, parse_blueprint};
 use fret_devtools::{DevToolsParts, DevToolsSkin, OverlayDescriptor};
 use fret_render::{BorderWidths, ClipShape, Color, DrawCmd, DrawList, QuadPaint, Rect};
 
@@ -17,6 +17,16 @@ pub(crate) fn skin() -> Result<DevToolsSkin, BlueprintError> {
         24.0,
         32,
     ))
+}
+
+pub(crate) fn sync_appearance(tree: &UiTree, store: &mut DataStore, root: NodeId) {
+    let light = store
+        .surface_environment_path(tree.id(), root, "$env.color-scheme")
+        .and_then(|path| store.get(path))
+        .and_then(UiValue::as_str)
+        == Some("light");
+    let path = store.path("host.devtools.light");
+    let _ = store.set(path, light.into());
 }
 
 pub(crate) struct DiagnosticOverlay<'a> {

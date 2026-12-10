@@ -14,7 +14,7 @@ use fret_data::asset::{
     AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint,
 };
 use fret_data::atlas::{AtlasPage, ResourceMap};
-use fret_data::patch::{MountedBlueprint, mount_blueprint, patch_blueprint};
+use fret_data::patch::MountedBlueprint;
 use fret_data::{DataStore, UiBlueprint, UiValue};
 use fret_devtools::{BatchTrace, DevTools, DevToolsAction, FrameTiming, StageTiming, TimingStage};
 use fret_host::session::NativeKey;
@@ -78,7 +78,9 @@ impl Hud {
         let shader = store.path(&format!("$asset::{SHADER}"));
         let _ = store.set(shader, UiValue::I64(i64::from(material.0)));
         set(&mut store, "hud.status", UiValue::Str("Ready".into()));
-        let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "PlayerHud", None)?;
+        let mut controls = BaseRuntime::default();
+        let mounted =
+            controls.mount(&mut tree, &mut store, blueprint, "PlayerHud", Default::default())?;
         let mut hud = Self {
             tree,
             store,
@@ -91,7 +93,7 @@ impl Hud {
             fired_at: None,
             motion_time: None,
             amber_theme: false,
-            controls: BaseRuntime::default(),
+            controls,
             tools: DevTools::default(),
             batches: Vec::new(),
             batches_changed: false,
@@ -101,18 +103,11 @@ impl Hud {
     }
 
     pub fn node(&self, key: &str) -> Option<NodeId> {
-        let mut pending = vec![self.mounted.root()];
-        while let Some(id) = pending.pop() {
-            if self.tree.key(id) == Some(key) {
-                return Some(id);
-            }
-            pending.extend_from_slice(self.tree.children(id));
-        }
-        None
+        self.tree.find_by_key(self.mounted.root(), key)
     }
 
     pub fn patch(&mut self, blueprint: UiBlueprint) -> Result<()> {
-        patch_blueprint(
+        self.controls.reload(
             &mut self.tree,
             &mut self.store,
             &mut self.mounted,
@@ -217,7 +212,8 @@ impl Hud {
             tap.record_input(origin, &event, &response);
         }
         let forwarded = self.drain_actions(now)?;
-        self.mounted.flush(&mut self.tree, &mut self.store)?;
+        self.controls
+            .flush(&mut self.tree, &mut self.store, &mut self.mounted)?;
         Ok((response, forwarded))
     }
 
@@ -336,7 +332,8 @@ impl Hud {
         } else {
             1.0
         };
-        self.mounted.flush(&mut self.tree, &mut self.store)?;
+        self.controls
+            .flush(&mut self.tree, &mut self.store, &mut self.mounted)?;
         if let Some(node) = self.cooldown
             && matches!(self.tree.kind(node), Some(NodeKind::Custom { .. }))
         {
@@ -415,10 +412,8 @@ impl Hud {
     }
 
     pub fn mounted_value(&self, name: &str) -> Option<&UiValue> {
-        self.store.get(
-            self.store
-                .find_path(&self.mounted.namespace().qualify(name))?,
-        )
+        self.store
+            .get(self.mounted.local_path(self.mounted.root_instance(), name)?)
     }
 
     fn layout(&mut self, surface: UiSurface) {
@@ -487,7 +482,7 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
 
         action hud_repair() = "hud.repair"
         action hud_scan() = "hud.scan"
-        state finished: Bool = false
+
         keyframes appear {
             from {
                 opacity: 0
@@ -499,15 +494,12 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
                 opacity: 1
             }
         }
-        style (.enter) {
-            @animation(track: "appear", frames: appear, duration: 120.0ms, curve: "linear")
-        }
-        template PlayerHud {
-            box &panel {
-                key: "panel"
-                class: "enter"
-                width: 80px
-                height: 40px
+
+        export component PlayerHud() {
+            state finished: Bool = false
+
+            frame &panel(key: "panel", w: 80dp, h: 40dp)
+                @animation(track: "appear", frames: appear, duration: 120ms, curve: .linear) {
                 on animation_end => {
                     set finished = true
                     emit hud_repair()

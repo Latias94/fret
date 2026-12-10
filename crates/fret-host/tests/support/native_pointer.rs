@@ -39,25 +39,11 @@ fn number_surface() -> (HostedSurface, NodeId, SurfaceCoordinates) {
                 r#"
     @fret(1)
 
-    template Surface {
-        box {
-            flex-direction: "column"
-            drag_number {
-                default-value: 4.0
-                min: 0
-                max: 100
-                drag-speed: 1
-                width: 60px
-                height: 30px
-                box &handle @part(handle) {
-                    key: "handle"
-                    width: 30px
-                    height: 30px
-                }
-                text_input @part(input) {
-                    width: 30px
-                    height: 30px
-                }
+    export component Surface() {
+        drag_number(default_value: 4.0, min: 0, max: 100, drag_speed: 1, w: 60dp, h: 30dp) {
+            row {
+                frame &handle(key: "handle", w: 30dp, h: 30dp) as part handle
+                text_input(w: 30dp, h: 30dp) as part input
             }
         }
     }

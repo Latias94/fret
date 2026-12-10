@@ -80,13 +80,14 @@ impl HostApp for SettingsApp {
         }
         if changes.changed.iter().any(|uri| self.live.watches(uri)) {
             let root = self.mount.root();
-            // Failed saves leave the current mount live and display a diagnostic banner.
-            if let Err(error) = self.live.reload(
+            let controls = &mut *runtime.controls;
+            if let Err(error) = self.live.reload_with(
                 &mut self.assets,
                 runtime.frame.tree,
                 root,
                 runtime.frame.store,
                 &mut self.mount,
+                |tree, store, mount, replacement| controls.reload(tree, store, mount, replacement),
             ) {
                 eprintln!("Reload error: {error}");
             }
@@ -187,7 +188,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use std::fs;
 
-    use fret_core::{KeyCode, KeyStroke, NodeKind, layout::ViewportMetrics};
+    use fret_core::{KeyCode, KeyStroke, layout::ViewportMetrics, text::TextContent};
     use fret_data::{
         asset::{AssetBytes, MemoryAssetProvider},
         frame::SurfaceFrameInput,
@@ -247,9 +248,37 @@ mod tests {
         assert_eq!(ui.store.get_typed(show_details), Some(true));
         ui.step(input, &mut text, [&mut mount]).unwrap();
         assert_eq!(
-            ui.tree.kind(status),
-            Some(&NodeKind::Text("Connection: online".into()))
+            ui.tree.text_content(status).map(TextContent::as_str),
+            Some("Connection: online")
         );
+
+        assets
+            .insert(
+                uri.as_str(),
+                AssetBytes::Static(b"@fret(1)\nexport component Settings() {"),
+            )
+            .unwrap();
+        let root = mount.root();
+        assert!(
+            live.reload_with(
+                &mut assets,
+                &mut ui.tree,
+                root,
+                &mut ui.store,
+                &mut mount,
+                |tree, store, mount, replacement| {
+                    ui.controls.reload(tree, store, mount, replacement)
+                },
+            )
+            .is_err()
+        );
+        assert!(live.banner_diagnostic().is_some());
+        assert_eq!(ui.tree.focused(), Some(toggle));
+        assert_eq!(
+            ui.tree.text_content(heading).map(TextContent::as_str),
+            Some("Settings")
+        );
+        assert_eq!(ui.store.get_typed(show_details), Some(true));
 
         fs::write(
             &path,
@@ -262,24 +291,26 @@ mod tests {
                 AssetBytes::Shared(fs::read(&path).unwrap().into()),
             )
             .unwrap();
-        live.reload(
+        live.reload_with(
             &mut assets,
             &mut ui.tree,
-            mount.root(),
+            root,
             &mut ui.store,
             &mut mount,
+            |tree, store, mount, replacement| ui.controls.reload(tree, store, mount, replacement),
         )
         .unwrap();
+        assert!(live.banner_diagnostic().is_none());
         ui.step(input, &mut text, [&mut mount]).unwrap();
         assert_eq!(
-            ui.tree.kind(heading),
-            Some(&NodeKind::Text("Network settings".into()))
+            ui.tree.text_content(heading).map(TextContent::as_str),
+            Some("Network settings")
         );
         assert_eq!(ui.tree.focused(), Some(toggle));
         assert_eq!(ui.store.get_typed(show_details), Some(true));
         assert_eq!(
-            ui.tree.kind(status),
-            Some(&NodeKind::Text("Connection: online".into()))
+            ui.tree.text_content(status).map(TextContent::as_str),
+            Some("Connection: online")
         );
     }
 }

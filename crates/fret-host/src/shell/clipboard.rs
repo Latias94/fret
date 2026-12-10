@@ -1030,8 +1030,8 @@ mod linux {
         Err(native_error("X11 clipboard transfer timed out"))
     }
 
+    #[cfg(all(test, feature = "desktop-tests"))]
     #[test]
-    #[ignore = "requires a private X11 display"]
     fn x11_custom_mime_and_primary_selection_round_trip() {
         use crate::ClipboardService;
 

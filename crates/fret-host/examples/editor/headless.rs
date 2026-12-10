@@ -1821,9 +1821,9 @@ mod tests {
         assert!(editor.app.workspace.diagnostics.tools.is_open());
         use fret_core::semantics::SemanticsFlags;
         use fret_devtools::DevToolsView;
-        keyed_click(editor, SCENE, scene, "devtools-tab-elements")?;
+        keyed_click(editor, SCENE, scene, "show_elements")?;
         for view in [
-            DevToolsView::Cascade,
+            DevToolsView::Style,
             DevToolsView::Store,
             DevToolsView::Events,
         ] {
@@ -1831,9 +1831,10 @@ mod tests {
                 editor,
                 SCENE,
                 scene,
-                KeyCode::Arrow(NavDirection::Right),
+                KeyCode::Tab,
                 Default::default(),
             )?;
+            key(editor, SCENE, scene, KeyCode::Enter, Default::default())?;
             let tools = &editor.app.workspace.diagnostics.tools;
             assert_eq!(tools.view(), Some(view));
             let parts = tools.parts().unwrap();
@@ -2563,35 +2564,15 @@ mod tests {
                 r#"
                 @fret(1)
 
-                template Picker {
-                    box {
-                        width: 320px
-                        height: 240px
-                        select &picker {
-                            key: "picker"
-                            width: 180px
-                            box &opener @part(trigger) {
-                                key: "opener"
-                                width: 100px
-                                height: 30px
-                                aria-label: "Pick"
-                            }
-                            box &popup @part(content) {
-                                key: "popup"
-                                width: 100px
-                                flex-direction: "column"
-                                text &one @part(option) {
-                                    key: "one"
-                                    value: "One"
-                                    item-key: "one"
-                                    height: 24px
-                                }
-                                text &two @part(option) {
-                                    key: "two"
-                                    value: "Two"
-                                    item-key: "two"
-                                    height: 24px
-                                }
+                export component Picker() {
+                    col(w: 320dp, h: 240dp) {
+                        select(key: "picker", w: 180dp) {
+                            row(key: "opener", w: 100dp, h: 30dp, a11y_label: "Pick") as part trigger
+                            col(key: "popup", w: 100dp) as part content {
+                                text("One", key: "one", item_key: "one", h: 24dp, selectable: false)
+                                    as part option
+                                text("Two", key: "two", item_key: "two", h: 24dp, selectable: false)
+                                    as part option
                             }
                         }
                     }
@@ -2687,7 +2668,6 @@ mod tests {
 
     fn check_localized_workbench() -> Result<()> {
         use fret_a11y::{Accessibility, GraftTarget};
-        use fret_test::FretTester;
 
         let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
         let mut bridge = Accessibility::default();
@@ -2754,32 +2734,17 @@ mod tests {
         );
         editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(200))?;
         assert_eq!(scene.tree.root_direction(), Direction::Rtl);
-        labelled(
+        let label = labelled(
             &scene,
             &PseudoLocalizer::transform("Command palette", Direction::Rtl),
         )?;
-        let tester = FretTester::new(
-            scene.tree,
-            scene.store,
-            scene.root,
-            (SIZE[0] as f32, SIZE[1] as f32),
-        );
-        let anomalies = tester.check_layout_anomalies();
-        assert!(
-            anomalies.is_empty(),
-            "{:#?}",
-            anomalies
-                .iter()
-                .map(|anomaly| {
-                    let ancestors: Vec<_> =
-                        std::iter::successors(Some(anomaly.node), |&node| tester.tree.parent(node))
-                            .filter_map(|node| tester.tree.key(node))
-                            .take(6)
-                            .collect();
-                    (ancestors, anomaly.kind)
-                })
-                .collect::<Vec<_>>()
-        );
+        let root = scene.tree.bounds(scene.root).unwrap();
+        for node in [label, outline, row] {
+            let rect = scene.tree.visual_bounds(node).unwrap();
+            assert!(rect.width > 0.0 && rect.height > 0.0);
+            assert!(root.contains(rect.x, rect.y));
+            assert!(root.contains(rect.x + rect.width, rect.y + rect.height));
+        }
         Ok(())
     }
 

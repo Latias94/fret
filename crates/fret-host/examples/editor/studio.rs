@@ -6,19 +6,17 @@ use std::{
     },
 };
 
-use fret_base::{
-    BaseRuntime, ControlId, ControlInputSnapshot, PartId, TreeViewSkin, UiSurfaceRuntime,
-};
-use fret_core::input::{DragPayload, DropZone, ShortcutPlatform};
-use fret_core::semantics::SemanticsRole;
+use fret_base::{ControlId, PartId};
+use fret_core::input::{DropTarget, DropZone, ShortcutPlatform};
+use fret_core::semantics::{SemanticActionRequest, SemanticsActions, SemanticsRole};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    CommandAvailability, CommandContext, CommandDescriptor, EditMode, EditPhase, InputEvent,
+    CommandAvailability, CommandContext, CommandDescriptor,
     InputResponse, NodeId, SeatId, UiAction, UiTree, UiValue,
 };
 use fret_data::{
-    BlueprintError, DataStore, FieldKind, PathId, UiBlueprint, UiReflect,
-    frame::{AuthoredEdit, PublishedAction},
+    DataStore, FieldKind, PathId, UiBlueprint, UiReflect,
+    frame::PublishedAction,
     patch::{EnvironmentScope, MountOptions, MountedBlueprint},
     reflect::SmolStr,
 };
@@ -26,7 +24,7 @@ use fret_host::session::{ClipboardService, HostedSurface};
 use fret_inspector::{
     InspectorController,
     asset::{
-        ASSET_DRAG, ASSET_PICK_ACTION, AssetCatalog, AssetId, AssetInfo, AssetPicker,
+        ASSET_DRAG, AssetAssignment, AssetCatalog, AssetId, AssetInfo, AssetPicker,
         AssetPickerConfig,
     },
 };
@@ -637,15 +635,12 @@ pub(super) struct Preview {
     skin: MountedBlueprint,
     inspector: InspectorController,
     picker: AssetPicker,
-    base: BaseRuntime,
     field: FieldKind,
     pub(super) trigger: NodeId,
     panel: NodeId,
     suggestions: NodeId,
     search: ControlId,
-    results: ControlId,
     open: PathId,
-    input: Option<ControlInputSnapshot>,
     reference: SmolStr,
     query: SmolStr,
     revision: u64,
@@ -673,7 +668,7 @@ impl Preview {
         let skin = module.mount(
             &mut ui.tree,
             &mut ui.store,
-            "preview::PreviewInspector",
+            "PreviewInspector",
             MountOptions {
                 track_changes: true,
                 environment: EnvironmentScope::Shared(ui.root),
@@ -681,36 +676,33 @@ impl Preview {
             },
         )?;
         ui.tree.append_child(fields, skin.root())?;
-        let root = find(&ui, "preview-inspector")?;
-        let mut base = BaseRuntime::default();
-        base.attach(&mut ui.tree, &mut ui.store, &skin)?;
+        let panel = find(&ui, "asset-picker-panel")?;
+        let trigger = find(&ui, "preview-mesh")?;
+        ui.tree.set_drop_target(
+            trigger,
+            Some(DropTarget {
+                accepts: [ASSET_DRAG].into_iter().collect(),
+                ..Default::default()
+            }),
+        );
+        ui.controls.attach(&mut ui.tree, &mut ui.store, &skin)?;
         let picker = AssetPicker::attach(
             &mut ui.tree,
             &mut ui.store,
-            &mut base,
+            &mut ui.controls,
             &skin,
-            root,
-            TreeViewSkin::new(module, "preview::PreviewAssetRow", 8),
+            panel,
             AssetPickerConfig::default(),
         )?;
-        let search = base
+        let search = ui.controls
             .control(picker.parts().search)
             .ok_or("Missing asset search control")?;
-        let results = base
-            .control(picker.parts().results)
-            .ok_or("Missing asset results control")?;
-        let suggestions = base
+        let suggestions = ui.controls
             .state(search)
             .and_then(|state| state.part(PartId("content")))
             .ok_or("Missing asset suggestions")?;
-        let trigger = picker
-            .parts()
-            .drop_target
-            .ok_or("Missing Preview Mesh field")?;
-        let panel = find(&ui, "asset-picker-panel")?;
         let open = skin
-            .instance(panel)
-            .and_then(|instance| skin.local_path(instance, "open"))
+            .local_path(skin.root_instance(), "open")
             .ok_or("Missing asset picker open state")?;
         let field = document
             .targets
@@ -726,15 +718,12 @@ impl Preview {
             skin,
             inspector,
             picker,
-            base,
             field,
             trigger,
             panel,
             suggestions,
             search,
-            results,
             open,
-            input: None,
             reference: SmolStr::default(),
             query: SmolStr::default(),
             revision: 0,
@@ -748,54 +737,21 @@ impl Preview {
         [&mut self.mount, &mut self.skin]
     }
 
-    pub fn flush_surface_mounts(
-        &mut self,
-        runtime: &mut UiSurfaceRuntime<'_>,
-    ) -> std::result::Result<(), BlueprintError> {
-        runtime.flush_with_controller_mount([&mut self.mount], (&mut self.skin, &mut self.base))?;
-        let _ = self.base.take_delta();
-        Ok(())
-    }
-
-    pub fn capture_input(&mut self, ui: &HostedSurface, event: &InputEvent) {
-        self.input = Some(self.base.capture_input(&ui.tree, event));
-    }
-
     pub fn route_input(
         &mut self,
         ui: &mut HostedSurface,
         catalog: &AssetCatalog,
-        event: &InputEvent,
         response: &mut InputResponse,
     ) -> Result<()> {
-        let Some(input) = self.input.take() else {
-            return Ok(());
-        };
-        let revision = self.base.state(self.results).map(|state| state.revision());
-        self.base
-            .route_input(&mut ui.tree, &mut ui.store, ui.root, event, input, response);
         for attempt in ui
             .tree
             .take_matching_dismiss_attempts(|attempt| attempt.root == self.suggestions)
         {
             response.consumed |=
-                self.base
+                ui.controls
                     .resolve_collection_dismissal(&mut ui.tree, &ui.store, attempt, true);
         }
-        if let Some(state) = self.base.state(self.results)
-            && Some(state.revision()) != revision
-        {
-            let value = state.accepted_value().clone();
-            let pick = ui.store.action_interner_mut().intern(ASSET_PICK_ACTION);
-            let seat = ui
-                .tree
-                .seat_for_input(event, fret_core::InputDeviceId::DEFAULT);
-            let source = ui.tree.active_input_device_for_seat(seat).source();
-            ui.tree
-                .emit_trigger(self.picker.parts().results, pick, Some(value), source, seat);
-        }
-        if self
-            .base
+        if ui.controls
             .collection(self.search)
             .is_some_and(|state| state.filter_query() != self.query)
         {
@@ -803,22 +759,21 @@ impl Preview {
         }
         if ui.tree.layers().contains(self.panel) {
             self.picker
-                .refresh_layout(&mut ui.tree, &mut ui.store, &mut self.base)?;
+                .refresh_layout(&mut ui.tree, &mut ui.store, &mut ui.controls, &mut self.skin)?;
         }
-        let _ = self.base.take_delta();
         Ok(())
     }
 
-    pub fn allows_drop(
-        &self,
-        ui: &HostedSurface,
+    pub fn semantic(
+        &mut self,
+        ui: &mut HostedSurface,
         catalog: &AssetCatalog,
-        target: NodeId,
-        payload: &DragPayload,
-        zone: DropZone,
+        request: SemanticActionRequest,
     ) -> bool {
-        self.picker
-            .allows_drop(&ui.tree, catalog, target, payload, zone)
+        ui.tree.layers().contains(self.panel)
+            && self.picker.dispatch_semantic(
+                &mut ui.tree, &mut ui.store, &mut ui.controls, catalog, SeatId::PRIMARY, request,
+            )
     }
 
     pub fn prepare(
@@ -832,9 +787,8 @@ impl Preview {
         }
         if ui.tree.layers().contains(self.panel) {
             self.picker
-                .refresh_layout(&mut ui.tree, &mut ui.store, &mut self.base)?;
+                .refresh_layout(&mut ui.tree, &mut ui.store, &mut ui.controls, &mut self.skin)?;
         }
-        let _ = self.base.take_delta();
         Ok(())
     }
 
@@ -851,13 +805,12 @@ impl Preview {
             if !published.is_deliverable_in(&ui.tree) {
                 continue;
             }
-            let mut action = published.action;
+            let action = published.action;
             if let UiAction::Trigger {
                 source,
                 action: id,
-                payload,
                 ..
-            } = &mut action
+            } = &action
             {
                 match ui.store.action_interner().resolve(*id) {
                     Some("editor.preview_asset_open") if *source == self.trigger => {
@@ -875,56 +828,69 @@ impl Preview {
                         self.close_picker(ui);
                         continue;
                     }
-                    Some(ASSET_PICK_ACTION) if *source == self.picker.parts().search => {
-                        let Some(AuthoredEdit {
-                            phase: EditPhase::Commit,
-                            mode: EditMode::Absolute(value),
-                            ..
-                        }) = published.edit
-                        else {
-                            continue;
-                        };
-                        *payload = Some(value);
-                    }
                     _ => {}
                 }
             }
-            if let UiAction::DragDrop {
-                target,
-                payload,
-                zone,
-                ..
-            } = &action
-                && self.picker.parts().drop_target == Some(*target)
-                && !self.allows_drop(ui, catalog, *target, payload, *zone)
-            {
-                self.feedback(ui, "Drop an available Mesh asset");
-                continue;
-            }
-            let Some(request) = self.picker.request(&ui.tree, &self.base, &action) else {
+            let request = self.picker.request(&ui.tree, &ui.controls, &action);
+            let assignment = match &action {
+                UiAction::DragDrop { target, payload, zone: DropZone::Inside, .. }
+                    if *target == self.trigger && payload.kind == ASSET_DRAG =>
+                {
+                    let [handle] = payload.handles.as_slice() else {
+                        self.feedback(ui, "Drop one available Mesh asset");
+                        continue;
+                    };
+                    Some(AssetAssignment::Set(AssetId(*handle)))
+                }
+                UiAction::Trigger { source, action, seat, .. }
+                    if ui.store.action_interner().resolve(*action) == Some("editor.preview_result") =>
+                {
+                    let semantics_id = ui.tree.semantics_id(*source);
+                    self.picker.dispatch_semantic(
+                        &mut ui.tree,
+                        &mut ui.store,
+                        &mut ui.controls,
+                        catalog,
+                        *seat,
+                        SemanticActionRequest {
+                            target: *source,
+                            semantics_id,
+                            action: SemanticsActions::ACTIVATE,
+                            numeric: None,
+                        },
+                    );
+                    continue;
+                }
+                _ => request.map(|request| request.assignment),
+            };
+            let Some(assignment) = assignment else {
                 replays.extend(HistoryDirection::from_action(&ui.store, &action));
                 continue;
             };
             self.inspector.refresh(&document.targets);
             match document.edit(|sink| {
                 self.inspector
-                    .assign_asset(MESH, catalog, request.assignment, sink)
+                    .assign_asset(MESH, catalog, assignment, sink)
             }) {
                 Ok(receipt) => {
                     changed |= !receipt.applied.changes.is_empty();
-                    request.acknowledge(
+                    if let Some(request) = request {
+                        request.acknowledge(
                         &mut ui.tree,
                         &mut ui.store,
-                        &mut self.base,
+                        &mut ui.controls,
                         Ok(document.targets.preview.mesh_revision),
-                    );
+                        );
+                    }
                     self.close_picker(ui);
                     self.feedback(ui, "");
                     self.refresh_reference(ui, catalog, document)?;
                 }
                 Err(issue) => {
                     self.feedback(ui, issue.message.as_str());
-                    request.acknowledge(&mut ui.tree, &mut ui.store, &mut self.base, Err(issue));
+                    if let Some(request) = request {
+                        request.acknowledge(&mut ui.tree, &mut ui.store, &mut ui.controls, Err(issue));
+                    }
                 }
             }
         }
@@ -967,14 +933,13 @@ impl Preview {
         self.picker.refresh(
             &mut ui.tree,
             &mut ui.store,
-            &mut self.base,
+            &mut ui.controls,
             &mut self.skin,
             catalog,
             &self.field,
             &self.reference,
         )?;
-        self.query = self
-            .base
+        self.query = ui.controls
             .collection(self.search)
             .ok_or("Missing asset search state")?
             .filter_query()

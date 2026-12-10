@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fret_base::{BaseRuntime, CONTROL_TAGS, Toast, ToastTimer, TreeViewSkin, UiSurfaceRuntime};
+use fret_base::{BaseRuntime, CONTROL_TAGS, Toast, ToastTimer, UiSurfaceRuntime};
 use fret_core::{
     ActionId, ChangeSource, CommandAvailability, CommandContext, CommandDescriptor, EditPhase,
     InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree, UiValue,
@@ -16,10 +16,6 @@ use fret_core::{
 };
 use fret_data::{
     BlueprintError, ColorScheme, DataStore, SurfaceEnvironment, UiBlueprint,
-    asset::{
-        AssetBytes, AssetProvider, AssetStatus, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
     frame::SurfaceFrameInput,
     patch::{CustomTagSpec, EnvironmentScope, MountOptions, MountedBlueprint},
 };
@@ -33,19 +29,18 @@ use fret_host::{
 };
 use fret_render::{Color, UiSurface};
 use fret_table::DATA_TABLE_TAG;
-use fret_ui_assets::BuiltinAssetProvider;
 use winit::window::Theme;
 
 mod collections;
+#[path = "../support/package.rs"]
+mod package;
 mod settings;
-#[allow(dead_code)]
-#[path = "../../../../kits/fret-tooling/src/stories.rs"]
 mod stories;
 mod verification;
 
 use collections::GalleryCollections;
 use settings::SettingsForm;
-use stories::{STORY_ENTRY, StoryCatalog, StoryFixture, StoryMotion};
+use stories::{StoryCatalog, StoryFixture, StoryMotion};
 use verification::{gallery_key, select_page, verify_settings, verify_staples};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -68,295 +63,12 @@ const OPEN_STORY: &str = "showcase.story.";
 
 const GALLERY_CHROME: &str = include_str!("chrome.fret");
 
-const STORY_CHROME: &str = r#"
-import "gallery_chrome.fret"
-import "@fret-ui/app/components/toast.fret" as app
-import "@fret-ui/stories/app/_command_palette.fret" as commands
-style (.story-shell) {
-    width: 100vw
-    height: 100vh
-    flex-direction: "column"
-}
-style (.story-stage) {
-    width: 100%
-    height: 0px
-    min-height: 0px
-    flex-grow: 1
-    flex-direction: "column"
-    bg: $(surface.base)
-}
-style (.story-scroll) {
-    width: 100%
-    height: 0px
-    min-height: 0px
-    flex-grow: 1
-    flex-direction: "column"
-}
-"#;
-
-const APP_SHELL_FRET: &str = r#"
-@fret(1)
-
-import "gallery_chrome.fret"
-import "@fret-ui/app/gallery.fret" as app
-extern render_quality: String? = "gallery.render_quality"
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
-}
-theme light @theme(palette: "light") {
-    import "@fret-ui/app/themes/light.fret" as app
-}
-theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high_contrast.fret" as app
-}
-style (.showcase-root) {
-    width: 100vw
-    height: 100vh
-    flex-direction: "column"
-    clip-children: true
-    bg: $(app::surface.base)
-}
-template Showcase {
-    box &showcase_root {
-        key: "showcase_root"
-        class: "showcase-root"
-        direction: $(locale.dir)
-        ShowcaseBar &showcase_chrome(view: "app")
-        app::Gallery &gallery(hosted_collections: true, selected_render_quality <=> render_quality)
-    }
-}
-"#;
-
-const STUDIO_SHELL_FRET: &str = r#"
-@fret(1)
-
-import "gallery_chrome.fret"
-import "@fret-ui/studio/gallery.fret"
-import "@fret-ui/stories/app/_command_palette.fret" as commands
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/studio/themes/dark.fret"
-    import "@fret-ui/app/themes/dark.fret" as app
-    import "@fret-ui/app/themes/dark.fret" as commands
-}
-theme light @theme(palette: "light") {
-    import "@fret-ui/studio/themes/light.fret"
-    import "@fret-ui/app/themes/light.fret" as app
-    import "@fret-ui/app/themes/light.fret" as commands
-}
-theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high_contrast.fret"
-    import "@fret-ui/app/themes/high_contrast.fret" as app
-    import "@fret-ui/app/themes/high_contrast.fret" as commands
-}
-style (.showcase-root) {
-    width: 100vw
-    height: 100vh
-    flex-direction: "column"
-    clip-children: true
-    bg: $(surface.base)
-}
-style (.showcase-stage) {
-    width: 100%
-    height: 0px
-    flex-grow: 1
-    padding: 8px
-}
-template Showcase {
-    box &showcase_root {
-        key: "showcase_root"
-        class: "showcase-root"
-        direction: $(locale.dir)
-        ShowcaseBar &showcase_chrome(view: "studio")
-        box &showcase_stage {
-            class: "showcase-stage"
-            Gallery &gallery()
-        }
-        commands::GalleryCommandPalette &palette()
-    }
-}
-"#;
-
-const DUAL_SHELL_FRET: &str = r#"
-@fret(1)
-
-import "gallery_chrome.fret"
-import "@fret-ui/app/index.fret" as app
-import "@fret-ui/stories/app/_command_palette.fret" as commands
-import "@fret-ui/studio/gallery.fret" as studio
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
-    import "@fret-ui/app/themes/dark.fret" as commands
-    import "@fret-ui/studio/themes/dark.fret" as studio
-}
-theme light @theme(palette: "light") {
-    import "@fret-ui/app/themes/light.fret" as app
-    import "@fret-ui/app/themes/light.fret" as commands
-    import "@fret-ui/studio/themes/light.fret" as studio
-}
-theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high_contrast.fret" as app
-    import "@fret-ui/app/themes/high_contrast.fret" as commands
-    import "@fret-ui/studio/themes/high_contrast.fret" as studio
-}
-action preview_settings_open() = "preview.settings.open"
-action preview_settings_reload() = "preview.settings.reload"
-action preview_settings_close() = "preview.settings.close"
-action preview_settings_save() = "preview.settings.save"
-action preview_settings_undo() = "preview.settings.undo"
-struct ShowcaseSettings {
-    name: String
-    samples: Int
-}
-extern readonly committed_settings: ShowcaseSettings = "showcase.settings"
-extern readonly settings_can_undo: Bool? = "showcase.settings_can_undo"
-state settings_open: Bool = false
-state settings_dirty: Bool = false
-state settings_stale: Bool = false
-state settings_error: String = ""
-state draft_name: String = ""
-state draft_samples: String = ""
-state live_sync: Bool = true
-style (.showcase-root) {
-    width: 100vw
-    height: 100vh
-    flex-direction: "column"
-    clip-children: true
-    bg: $(studio::surface.base)
-}
-style (.showcase-dual-stage) {
-    width: 100%
-    height: 0px
-    min-height: 0px
-    flex-grow: 1
-    padding: 12px
-    gap: 12px
-    align-items: "stretch"
-}
-style (.showcase-dual-app-pane) {
-    width: clamp(230px, 28vw, 336px)
-    flex-shrink: 0
-    flex-direction: "column"
-    gap: $(app::space.md)
-    padding: $(app::space.md)
-    bg: $(app::surface.base)
-    border-width: 1
-    border-color: $(app::border.subtle)
-    radius: $(app::radius.lg)
-}
-style (.showcase-settings-body) {
-    flex-direction: "column"
-    gap: $(app::space.md)
-}
-style (.showcase-settings-summary) {
-    color: $(app::text.primary)
-    font-family: $(app::font.ui)
-    font-size: $(app::font.size-md)
-    font-variant-numeric: "tabular"
-}
-style (.showcase-settings-warning) {
-    color: $(app::status.warning)
-    font-family: $(app::font.ui)
-    font-size: $(app::font.size-md)
-}
-style (.showcase-dual-studio-pane) {
-    width: 0px
-    min-width: 0px
-    height: 100%
-    flex-grow: 1
-    border-width: 1
-    border-color: $(studio::border.subtle)
-    radius: $(studio::radius.sm)
-    padding: 6px
-    bg: $(studio::surface.base)
-}
-template Showcase {
-    box &showcase_root {
-        key: "showcase_root"
-        class: "showcase-root"
-        direction: $(locale.dir)
-        ShowcaseBar &showcase_chrome(view: "dual")
-        box &dual_stage {
-            class: "showcase-dual-stage"
-            box &dual_app_pane {
-                class: "showcase-dual-app-pane"
-                app::CardFrame &dual_app_card(title: "Project settings", description: "App workspace settings alongside the Studio inspector.") {
-                    slot default {
-                        app::Badge &dual_badge(label: "Ready", tone: Success)
-                        text &committed_name {
-                            key: "committed_name"
-                            class: "showcase-settings-summary"
-                            value: f"Project: {(committed_settings).name}"
-                        }
-                        text &committed_samples {
-                            key: "committed_samples"
-                            class: "showcase-settings-summary"
-                            value: f"Samples: {(committed_settings).samples}"
-                        }
-                        app::Switch &dual_sync(label: "Live preview sync", checked <=> live_sync)
-                        app::Dialog &settings(
-                            open: settings_open,
-                            title: "Project settings",
-                            trigger_label: "Edit project settings",
-                            confirm_label: "Save",
-                            request_open: true,
-                            request_dismiss: true,
-                            show_cancel: true,
-                            show_confirm: true,
-                        ) {
-                            on open => emit preview_settings_open()
-                            on close => emit preview_settings_close()
-                            on dismiss => emit preview_settings_close()
-                            on confirm => emit preview_settings_save()
-                            slot body {
-                                box &settings_fields {
-                                    class: "showcase-settings-body"
-                                    if (settings_stale) {
-                                        text &settings_conflict {
-                                            key: "settings_conflict"
-                                            role: "alert"
-                                            aria-live: "assertive"
-                                            class: "showcase-settings-warning"
-                                            value: "Project settings changed elsewhere. Reload to edit the current values."
-                                        }
-                                        app::Button &settings_reload(label: "Reload settings", variant: Outline, test_id: "settings-reload") {
-                                            on activate => emit preview_settings_reload()
-                                        }
-                                    }
-                                    app::Input &settings_name(label: "Project name", value <=> draft_name, autofocus: true)
-                                    app::Input &settings_samples(label: "Samples", description: settings_error == "" ? "Range: 1–64 samples." : "", error: settings_error, value <=> draft_samples, numeric: true)
-                                    if (settings_dirty) {
-                                        text &settings_dirty {
-                                            key: "settings_dirty"
-                                            role: "status"
-                                            class: "showcase-settings-summary"
-                                            value: "Unsaved changes"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        app::Button &settings_undo(part: "trigger", label: "Undo settings change", variant: Ghost, disabled: !(settings_can_undo ?? false), test_id: "settings-undo") {
-                            on activate => emit preview_settings_undo()
-                        }
-                    }
-                }
-            }
-            box &dual_studio_wrap {
-                class: "showcase-dual-studio-pane"
-                studio::Gallery &studio_content()
-            }
-        }
-        commands::GalleryCommandPalette &palette()
-    }
-}
-"#;
-
-fn blueprint(assets: &mut impl AssetProvider, uri: &str) -> Result<UiBlueprint> {
-    match load_blueprint(assets, &AssetUri::new(uri)?)? {
-        LoadOutcome::Ready(blueprint) => Ok(blueprint),
-        LoadOutcome::Pending { uris, .. } => Err(format!("pending assets: {uris:?}").into()),
-    }
-}
+const SHOWCASE: &str = include_str!("showcase.fret");
+const REGISTRIES: &[(&str, &str)] = &[
+    ("app", "fret-ui-app"),
+    ("studio", "fret-ui-studio"),
+    ("stories", "stories"),
+];
 
 fn text(value: &str) -> UiValue {
     UiValue::Str(Arc::from(value))
@@ -406,23 +118,25 @@ fn seed_gallery_store() -> DataStore {
     let mut store = DataStore::new();
     seed_showcase_chrome(&mut store);
     SettingsForm::seed(&mut store);
-    for fixture in [
-        StoryFixture::AppWorkspace,
-        StoryFixture::AppCraft,
-        StoryFixture::AppCollections,
-        StoryFixture::StudioWorkspace,
-    ] {
-        fixture.seed(&mut store);
-    }
+    set_str(&mut store, "gallery.render_quality", "Balanced");
     set_list(
         &mut store,
-        "gallery.sections",
+        "gallery.menu_items",
         [
-            ("workspace", "Workspace & Settings"),
-            ("craft", "Craft & Overlays"),
-            ("data", "Data & Collections"),
-        ]
-        .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+            record([("id", text("duplicate")), ("label", text("Duplicate")), ("shortcut", text("D"))]),
+            record([("id", text("divider")), ("separator", true.into())]),
+            record([
+                ("id", text("grid")), ("label", text("Include grid")),
+                ("kind", text("checkbox")), ("default_checked", false.into()),
+            ]),
+            record([
+                ("id", text("export")), ("label", text("Export")),
+                ("items", UiValue::List([("png", "PNG"), ("jpeg", "JPEG")].map(|(id, label)| {
+                    record([("id", text(id)), ("label", text(label))])
+                }).into())),
+            ]),
+            record([("id", text("archive")), ("label", text("Archive")), ("disabled", true.into())]),
+        ],
     );
     store
 }
@@ -459,7 +173,12 @@ fn mount_showcase(
         id,
         blueprint,
         tags,
-        "Showcase",
+        match id {
+            APP_SURFACE => "AppShowcase",
+            STUDIO_SURFACE => "StudioShowcase",
+            DUAL_SURFACE => "DualShowcase",
+            _ => return Err("not a showcase surface".into()),
+        },
         seed_gallery_store(),
         EnvironmentScope::Surface,
     )
@@ -522,18 +241,10 @@ fn showcase_fonts(headless: bool) -> TextLayoutCache {
         text = TextLayoutCache::with_system_fonts();
     }
     text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
-    let mut assets = BuiltinAssetProvider::new();
-    for uri in [
-        "@fret-ui/app/fonts/InterVariable.ttf",
-        "@fret-ui/app/fonts/JetBrainsMonoVariable.ttf",
+    for bytes in [
+        include_bytes!("../../../../registries/fret-ui-app/fonts/InterVariable.ttf").as_slice(),
+        include_bytes!("../../../../registries/fret-ui-app/fonts/JetBrainsMonoVariable.ttf").as_slice(),
     ] {
-        let AssetStatus::Ready {
-            bytes: AssetBytes::Static(bytes),
-            ..
-        } = assets.fetch(uri)
-        else {
-            unreachable!("packaged gallery font {uri}");
-        };
         text.register_font_blob(Blob::new(Arc::new(bytes)));
     }
     if headless {
@@ -596,7 +307,6 @@ struct GalleryApp {
     toast_viewport: Option<fret_base::ControlId>,
     story_viewports: BTreeMap<SurfaceId, fret_base::ControlId>,
     motion: BTreeMap<SurfaceId, StoryMotion>,
-    story_fixtures: BTreeMap<SurfaceId, StoryFixture>,
     story_surfaces: BTreeMap<String, SurfaceId>,
     #[cfg(test)]
     errors: Vec<String>,
@@ -691,10 +401,16 @@ impl GalleryApp {
         name: &str,
     ) -> Option<fret_core::PathId> {
         let mount = self.mounts.get(&id)?;
-        ["workspace_page", "craft_page", "studio_gallery"]
+        ["workspace_page", "craft_page", "studio_gallery", "collections_page"]
             .into_iter()
-            .filter_map(|key| ui.tree.find_by_key(ui.root, key))
-            .find_map(|scope| mount.module_local_path(&ui.store, scope, name))
+            .filter_map(|key| find_node_by_key(&ui.tree, ui.root, key))
+            .find_map(|scope| {
+                mount.state_path(Some(scope), name)
+                    .or_else(|| mount.module_local_path(&ui.store, scope, name))
+            })
+            .or_else(|| {
+                mount.live_nodes().find_map(|node| mount.state_path(Some(node), name))
+            })
     }
 
     fn get_local_str<'a>(
@@ -774,18 +490,12 @@ impl HostApp for GalleryApp {
         if id == DUAL_SURFACE {
             self.settings.refresh(runtime.frame.store, mount);
         }
-        if self.story_surfaces.values().any(|&surface| surface == id) {
-            let themes: &[_] = match self.theme {
-                GalleryTheme::Dark => &["showcase_dark"],
-                GalleryTheme::Light => &["showcase_light"],
-                GalleryTheme::HighContrast => &["showcase_dark", "showcase_high_contrast"],
-            };
-            mount.set_themes(
-                runtime.frame.tree,
-                runtime.frame.store,
-                themes.iter().map(|&name| name.into()),
-            )?;
-        }
+        let themes = match self.theme {
+            GalleryTheme::Dark => ["app_dark", "studio_dark"],
+            GalleryTheme::Light => ["app_light", "studio_light"],
+            GalleryTheme::HighContrast => ["app_high_contrast", "studio_high_contrast"],
+        };
+        mount.set_themes(runtime.frame.tree, runtime.frame.store, themes.map(Into::into))?;
         let mut collection_error = None;
         runtime.flush_with_mount_deltas([&mut *mount], |tree, store, mount, delta| {
             if id == APP_SURFACE
@@ -943,31 +653,15 @@ impl HostApp for GalleryApp {
             else {
                 continue;
             };
-            if let Some(mount) = self.mounts.get(&id) {
-                for (fixture, key) in [
-                    (StoryFixture::AppWorkspace, "workspace_page"),
-                    (StoryFixture::AppCraft, "craft_page"),
-                ] {
-                    if (id == APP_SURFACE || self.story_fixtures.get(&id) == Some(&fixture))
-                        && let Some(scope) = ui.tree.find_by_key(ui.root, key)
-                    {
-                        fixture.apply_action_at(
-                            &mut ui.store,
-                            action_id,
-                            payload.as_ref(),
-                            |store, name| mount.module_local_path(store, scope, name),
-                        );
-                    }
-                }
-            }
             let Some(name) = ui.store.action_interner().resolve(action_id) else {
                 continue;
             };
+            let name = name.to_owned();
             let arg = payload.as_ref().and_then(UiValue::as_str).unwrap_or("");
             if let Some(motion) = self.motion.get_mut(&id) {
-                motion.apply_action(name, arg);
+                motion.apply_action(&name, arg);
             }
-            match name {
+            match name.as_str() {
                 story if story.starts_with(OPEN_STORY) => {
                     if let Some(&target) = self.story_surfaces.get(story) {
                         commands.push(HostCommand::Show(target));
@@ -999,12 +693,15 @@ impl HostApp for GalleryApp {
                     commands.push(HostCommand::Redraw(id));
                 }
                 "gallery.export" => {
+                    self.set_local(id, ui, "export_open", true.into());
                     self.status = "Opened Export Dialog".into();
                 }
                 "gallery.export.cancel" => {
+                    self.set_local(id, ui, "export_open", false.into());
                     self.status = "Export Dialog cancelled".into();
                 }
                 "gallery.export.confirm" => {
+                    self.set_local(id, ui, "export_open", false.into());
                     self.push_toast(id, ui, "Export prepared.", Some(Duration::from_secs(5)));
                     self.status = "Export confirmed".into();
                 }
@@ -1029,11 +726,17 @@ impl HostApp for GalleryApp {
                     }
                     .into();
                 }
-                "gallery.confirm.open" | "gallery.confirm.cancel" => {}
+                "gallery.confirm.open" => self.set_local(id, ui, "confirm_open", true.into()),
+                "gallery.confirm.cancel" => self.set_local(id, ui, "confirm_open", false.into()),
                 "gallery.confirm.apply" => {
+                    self.set_local(id, ui, "confirm_open", false.into());
+                    self.set_local(id, ui, "workspace_notes", "".into());
                     self.status = "Review notes cleared".into();
                 }
                 "gallery.menu.select" => {
+                    if let Some(value) = &payload {
+                        self.set_local(id, ui, "menu_selection", value.clone());
+                    }
                     self.status = format!("Menu action: {arg}");
                 }
                 "gallery.apply" => {
@@ -1108,7 +811,7 @@ impl HostApp for GalleryApp {
                         .get(&DUAL_SURFACE)
                         .filter(|_| id == DUAL_SURFACE)
                     {
-                        match name {
+                        match name.as_str() {
                             "preview.settings.open" | "preview.settings.reload" => {
                                 self.settings.open(&mut ui.store, mount)
                             }
@@ -1182,8 +885,8 @@ impl HostApp for GalleryApp {
                         set_list(&mut ui.store, "gallery.log", []);
                         set_str(&mut ui.store, "gallery.log_count", "000");
                         self.status = "Cleared Diagnostics log (click again to restore)".into();
-                    } else if let Some(rows) = StoryFixture::StudioWorkspace.log_rows() {
-                        set_list(&mut ui.store, "gallery.log", rows);
+                    } else {
+                        set_list(&mut ui.store, "gallery.log", StoryFixture::log_rows());
                         set_str(&mut ui.store, "gallery.log_count", "003");
                         self.status = "Restored Diagnostics log".into();
                     }
@@ -1209,30 +912,25 @@ impl HostApp for GalleryApp {
 }
 
 fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
-    let mut shells = MemoryAssetProvider::default();
-    for (uri, source) in [
-        ("gallery_chrome.fret", GALLERY_CHROME),
-        ("app_showcase.fret", APP_SHELL_FRET),
-        ("studio_showcase.fret", STUDIO_SHELL_FRET),
-        ("dual_showcase.fret", DUAL_SHELL_FRET),
-    ] {
-        shells.insert(uri, AssetBytes::Static(source.as_bytes()))?;
-    }
-    let mut assets = CompositeAssetProvider::new(shells, BuiltinAssetProvider::new())?;
+    let blueprint = package::compile(
+        "showcase.fret",
+        &[("showcase.fret", SHOWCASE), ("chrome.fret", GALLERY_CHROME)],
+        REGISTRIES,
+    )?;
     let tags = custom_tags();
     let (mut app_ui, mut app_mount) = mount_showcase(
         APP_SURFACE,
-        blueprint(&mut assets, "app_showcase.fret")?,
+        blueprint.clone(),
         &tags,
     )?;
     let (mut studio_ui, mut studio_mount) = mount_showcase(
         STUDIO_SURFACE,
-        blueprint(&mut assets, "studio_showcase.fret")?,
+        blueprint.clone(),
         &tags,
     )?;
     let (mut dual_ui, mut dual_mount) = mount_showcase(
         DUAL_SURFACE,
-        blueprint(&mut assets, "dual_showcase.fret")?,
+        blueprint,
         &tags,
     )?;
 
@@ -1242,12 +940,6 @@ fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
         (&mut dual_ui, &mut dual_mount),
     ] {
         ui.controls.attach(&mut ui.tree, &mut ui.store, mount)?;
-    }
-    for (ui, mount, template) in [
-        (&mut studio_ui, &studio_mount, "TreeOutlinerRow"),
-        (&mut dual_ui, &dual_mount, "studio::TreeOutlinerRow"),
-    ] {
-        mount_outliner(ui, mount, template, StoryFixture::StudioWorkspace)?;
     }
     let toast_viewport = app_mount
         .live_nodes()
@@ -1270,7 +962,6 @@ fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
         story_viewports: BTreeMap::new(),
         motion: BTreeMap::from([(APP_SURFACE, StoryMotion::default())]),
         story_surfaces: BTreeMap::new(),
-        story_fixtures: BTreeMap::new(),
         #[cfg(test)]
         errors: Vec::new(),
     };
@@ -1284,94 +975,40 @@ fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
     ))
 }
 
-fn mount_outliner(
-    ui: &mut HostedSurface,
-    mount: &MountedBlueprint,
-    template: &str,
-    fixture: StoryFixture,
-) -> Result<()> {
-    if let Some(rows) = fixture.outliner_rows() {
-        let outline = verification::required(ui, "outline")?;
-        let control = ui
-            .controls
-            .control(outline)
-            .ok_or("Scene Objects outliner control missing")?;
-        ui.controls.set_tree_view_skin(
-            &mut ui.tree,
-            &mut ui.store,
-            mount,
-            control,
-            TreeViewSkin::new(mount.module().clone(), template, 16),
-        )?;
-        ui.controls
-            .set_tree_view_rows(&mut ui.tree, &mut ui.store, control, rows)?;
-    }
-    Ok(())
-}
-
 fn mount_story(
     id: SurfaceId,
-    story: &stories::Story<'_>,
+    story: &stories::Story,
 ) -> Result<(Box<HostedSurface>, MountedBlueprint)> {
     let content = if story.header.fixture == Some(StoryFixture::StudioWorkspace) {
-        format!("{STORY_ENTRY}()")
+        "Story()"
     } else {
-        format!(r#"scroll_view &story_scroll {{ class: "story-scroll"; {STORY_ENTRY}() }}"#)
-    };
-    let theme_pkg = if story.uri.as_str().contains("/studio/") {
-        "@fret-ui/studio"
-    } else {
-        "@fret-ui/app"
+        r#"scroll_view(w: .fill, h: 1fr, axis: .y) { Story() }"#
     };
     let shell = format!(
         r#"@fret(1)
-import {:?}
-{STORY_CHROME}
-theme showcase_dark {{
-    import "@fret-ui/app/themes/dark.fret" as app
-    import "@fret-ui/app/themes/dark.fret" as commands
-    import "@fret-ui/studio/themes/dark.fret" as studio
-    import "{theme_pkg}/themes/dark.fret"
-}}
-theme showcase_light {{
-    import "@fret-ui/app/themes/light.fret" as app
-    import "@fret-ui/app/themes/light.fret" as commands
-    import "@fret-ui/studio/themes/light.fret" as studio
-    import "{theme_pkg}/themes/light.fret"
-}}
-theme showcase_high_contrast {{
-    import "@fret-ui/app/themes/high_contrast.fret" as app
-    import "@fret-ui/app/themes/high_contrast.fret" as commands
-    import "@fret-ui/studio/themes/high_contrast.fret" as studio
-    import "{theme_pkg}/themes/high_contrast.fret"
-}}
-template Showcase {{
-    box &story_shell {{
-        class: "story-shell"
-        direction: $(locale.dir)
-        ShowcaseBar &showcase_chrome(view: "story")
-        box &story_stage {{ key: "story_stage"; class: "story-stage"; {content} }}
-        commands::GalleryCommandPalette &palette()
-        app::ToastViewport &story_toasts()
+import {{ Story }} from {:?}
+import {{ ShowcaseBar }} from "./chrome.fret"
+import {{ AppTokens, ToastViewport }} from "@fret_ui/app"
+import {{ GalleryCommandPalette }} from "@fret_ui/stories/app/_command_palette.fret"
+export {{ dark as app_dark, light as app_light, high_contrast as app_high_contrast }} from "@fret_ui/app"
+export {{ studio_dark, studio_light, studio_high_contrast }} from "@fret_ui/studio"
+
+export component Showcase() {{
+    col(w: 100vw, h: 100vh) {{
+        ShowcaseBar(view: "story")
+        col(key: "story_stage", w: .fill, h: 1fr, bg: $AppTokens.surface.base) {{ {content} }}
+        GalleryCommandPalette()
+        ToastViewport()
     }}
 }}
 "#,
         story.uri.as_str(),
     );
-    let mut shells = MemoryAssetProvider::default();
-    shells.insert(
-        "gallery_chrome.fret",
-        AssetBytes::Static(GALLERY_CHROME.as_bytes()),
+    let document = package::compile(
+        "story.fret",
+        &[("story.fret", &shell), ("chrome.fret", GALLERY_CHROME)],
+        REGISTRIES,
     )?;
-    shells.insert(
-        "story_showcase.fret",
-        AssetBytes::Shared(shell.into_bytes().into()),
-    )?;
-    let mut assets = CompositeAssetProvider::new(shells, BuiltinAssetProvider::new())?;
-    let document = blueprint(&mut assets, "story_showcase.fret")?;
-    debug_assert!(document.source_snapshots.iter().any(|snapshot| {
-        snapshot.uri() == Some(&story.uri) && snapshot.bytes() == story.source.as_bytes()
-    }));
     let mut store = DataStore::new();
     seed_showcase_chrome(&mut store);
     if let Some(fixture) = story.header.fixture {
@@ -1389,8 +1026,18 @@ template Showcase {{
         EnvironmentScope::Initial(environment),
     )?;
     ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
-    if let Some(fixture) = story.header.fixture {
-        mount_outliner(&mut ui, &mount, "TreeOutlinerRow", fixture)?;
+    if story.header.fixture == Some(StoryFixture::StudioWorkspace) {
+        let control = mount
+            .live_nodes()
+            .find(|&node| mount.tag(node) == Some("tree_view"))
+            .and_then(|node| ui.controls.control(node))
+            .ok_or("Studio workspace is missing its TreeView")?;
+        ui.controls.set_tree_view_rows(
+            &mut ui.tree,
+            &mut ui.store,
+            control,
+            StoryFixture::outliner_rows(),
+        )?;
     }
     Ok((ui, mount))
 }
@@ -1398,7 +1045,7 @@ template Showcase {{
 fn mount_story_catalog(
     app: &mut GalleryApp,
     showcases: &mut GallerySurfaces,
-    catalog: &StoryCatalog<'_>,
+    catalog: &StoryCatalog,
 ) -> Result<Vec<GallerySurface>> {
     let mut views = Vec::new();
     let mut commands = Vec::new();
@@ -1415,11 +1062,8 @@ fn mount_story_catalog(
         let label = format!("Open story: {}", story.header.title);
         commands.push((action.clone(), label));
         app.story_surfaces.insert(action, id);
-        if let Some(fixture) = story.header.fixture {
-            app.story_fixtures.insert(id, fixture);
-            if fixture == StoryFixture::AppCraft {
-                app.motion.insert(id, StoryMotion::default());
-            }
+        if story.header.fixture == Some(StoryFixture::AppCraft) {
+            app.motion.insert(id, StoryMotion::default());
         }
         if let Some(viewport) = mount
             .live_nodes()
@@ -1748,8 +1392,7 @@ fn step_headless(
 
 fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
     let (mut gallery, mut surfaces) = HeadlessGallery::new()?;
-    let provider = BuiltinAssetProvider::new();
-    let catalog = StoryCatalog::discover(provider.story_sources())?;
+    let catalog = StoryCatalog::discover()?;
     let stories = mount_story_catalog(&mut gallery.app, &mut surfaces, &catalog)?;
     verify_headless(&mut gallery, &mut surfaces, stories, &catalog, dump_dir)
 }
@@ -1758,7 +1401,7 @@ fn verify_headless(
     gallery: &mut HeadlessGallery,
     surfaces: &mut GallerySurfaces,
     stories: Vec<GallerySurface>,
-    catalog: &StoryCatalog<'_>,
+    catalog: &StoryCatalog,
     dump_dir: Option<PathBuf>,
 ) -> Result<()> {
     let instance = wgpu::Instance::default();
@@ -2133,8 +1776,7 @@ pub(super) fn run() -> Result<()> {
 
 fn run_native() -> Result<()> {
     let (mut app, mut surfaces) = build_all()?;
-    let provider = BuiltinAssetProvider::new();
-    let catalog = StoryCatalog::discover(provider.story_sources())?;
+    let catalog = StoryCatalog::discover()?;
     let stories = mount_story_catalog(&mut app, &mut surfaces, &catalog)?;
     let [(_, app_ui), (studio_id, studio_ui), (dual_id, dual_ui)] = surfaces;
     let mut host = HostSession::new(
@@ -2268,8 +1910,7 @@ mod tests {
             .spawn(|| {
                 let (mut gallery, mut surfaces) =
                     HeadlessGallery::new().map_err(|error| error.to_string())?;
-                let provider = BuiltinAssetProvider::new();
-                let catalog = StoryCatalog::discover(provider.story_sources())
+                let catalog = StoryCatalog::discover()
                     .map_err(|error| error.to_string())?;
                 let mut stories = mount_story_catalog(&mut gallery.app, &mut surfaces, &catalog)
                     .map_err(|error| error.to_string())?;
@@ -2325,8 +1966,7 @@ mod tests {
     #[test]
     fn catalog_surfaces_keep_their_own_store_and_follow_the_showcase_theme() -> Result<()> {
         let (mut gallery, mut showcases) = HeadlessGallery::new()?;
-        let provider = BuiltinAssetProvider::new();
-        let catalog = StoryCatalog::discover(provider.story_sources())?;
+        let catalog = StoryCatalog::discover()?;
         let mut views = mount_story_catalog(&mut gallery.app, &mut showcases, &catalog)?;
         assert_eq!(views.len(), catalog.iter().count());
         assert_eq!(views.len(), 23);
@@ -2807,28 +2447,28 @@ mod tests {
         use fret_a11y::{Accessibility, GraftTarget};
 
         const SENTINEL: &str = "ExampleDraftOnly9";
-        let mut shell = MemoryAssetProvider::default();
-        shell.insert(
-            "password.fret",
-            AssetBytes::Static(
-                br#"
-            @fret(1)
-            import "@fret-ui/app/index.fret"
-            import "@fret-ui/app/themes/light.fret"
+        let source = r#"@fret(1)
+            import { PasswordInput } from "@fret_ui/app"
             action submit() = "audit.submit"
-            template Showcase {
-                PasswordInput(label: "Preview password", error: "Password is required", show_submit: true) {
+            export component PasswordAudit() {
+                state password: Secret<String> = ""
+                PasswordInput(value <=> password, label: "Preview password", error: "Password is required", show_submit: true) {
                     on submit => emit submit()
                 }
             }
-        "#,
-            ),
+        "#;
+        let blueprint = package::compile(
+            "password.fret",
+            &[("password.fret", source)],
+            &[("app", "fret-ui-app")],
         )?;
-        let mut provider = CompositeAssetProvider::new(shell, BuiltinAssetProvider::new())?;
-        let (mut ui, mut mount) = mount_showcase(
+        let (mut ui, mut mount) = mount_gallery(
             APP_SURFACE,
-            blueprint(&mut provider, "password.fret")?,
+            blueprint,
             &custom_tags(),
+            "PasswordAudit",
+            DataStore::new(),
+            EnvironmentScope::Surface,
         )?;
         let frame = SurfaceFrameInput::new(
             ui.root,

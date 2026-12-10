@@ -6,6 +6,8 @@ mod headless;
 mod inspector;
 mod lists;
 mod model;
+#[path = "../support/package.rs"]
+mod package;
 mod palette;
 mod scene;
 #[cfg(test)]
@@ -16,7 +18,7 @@ mod vector;
 use std::{
     cell::Cell,
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -32,10 +34,7 @@ use fret_core::semantics::SemanticActionRequest;
 use fret_core::text::{Blob, TextLayoutCache};
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputDeviceId, InputEvent, InputResponse, NodeId, NodeKind,
-    NodeStyle, UiAction, UiCue, UiTree, UiValue,
-};
-use fret_data::asset::{
-    AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider, load_blueprint,
+    NodeStyle, TextureResolution, TextureResource, UiAction, UiCue, UiTree, UiValue,
 };
 use fret_data::frame::SurfaceFrameInput;
 use fret_data::patch::{CompiledModule, MountOptions, MountedBlueprint};
@@ -49,7 +48,6 @@ use fret_host::{CloseDecision, ClosePlan, CloseReason, HostWindowId, SurfaceId, 
 use fret_inspector::MergeMode;
 use fret_inspector::TargetId;
 use fret_render::{Color, DrawList, Rect, UiSurface};
-use fret_ui_assets::BuiltinAssetProvider;
 use fret_wgpu::{BatchBreak, FrameStats, WgpuUiRenderer};
 
 use assets::AssetBrowser;
@@ -509,11 +507,7 @@ impl Workspace {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         let material = scene::register_color_material(device, renderer);
-        set_value(
-            &mut ui.store,
-            "editor.sv_material",
-            UiValue::I64(i64::from(material.0)),
-        );
+        report(self.inspector.publish_material(&mut ui.store, material));
         if self.scene_dirty {
             let scene = self
                 .gpu
@@ -633,14 +627,16 @@ impl Editor {
         palette::seed(&mut store);
         AssetBrowser::seed(&mut store);
         set_label(&mut store, "editor.selection_label", "1 selected");
-        set_value(
-            &mut store,
-            "editor.scene_texture",
-            UiValue::Texture(scene::TEXTURE),
-        );
         let (mut primary, mut mount) =
             mount_surface(blueprint.clone(), "EditorWorkspace", store, text)?;
         let viewport = find(&primary, "viewport")?;
+        primary.tree.set_texture_resource(
+            viewport,
+            TextureResource {
+                resolution: Some(TextureResolution::Ready(scene::TEXTURE)),
+                ..Default::default()
+            },
+        )?;
         primary
             .tree
             .node_mut(viewport)?
@@ -701,7 +697,7 @@ impl Editor {
             &console_ui,
             &console_mount,
             find(&console_ui, "console_list")?,
-            "studio::LogRow",
+            "ConsolePoolRow",
         )?;
         console_ui.layout(screen(SIZE), text);
         let (preview, mut preview_ui) = Preview::new(
@@ -991,7 +987,6 @@ impl HostApp for Editor {
                 ));
                 Ok(())
             }
-            PREVIEW => self.preview.flush_surface_mounts(runtime),
             _ => runtime.flush(self.frame_mounts(id)),
         }
     }
@@ -1076,9 +1071,6 @@ impl HostApp for Editor {
         device: InputDeviceId,
         event: &InputEvent,
     ) -> bool {
-        if id == PREVIEW {
-            self.preview.capture_input(ui, event);
-        }
         if id != SCENE {
             return false;
         }
@@ -1128,6 +1120,11 @@ impl HostApp for Editor {
         ui: &mut HostedSurface,
         request: SemanticActionRequest,
     ) -> bool {
+        if id == PREVIEW {
+            return self
+                .preview
+                .semantic(ui, &self.workspace.studio.catalog, request);
+        }
         if id != SCENE {
             return false;
         }
@@ -1165,14 +1162,11 @@ impl HostApp for Editor {
                     .unwrap_or_default();
             }
             PREVIEW => {
-                if let Some(event) = event {
-                    report(self.preview.route_input(
-                        ui,
-                        &self.workspace.studio.catalog,
-                        event,
-                        response,
-                    ));
-                }
+                report(self.preview.route_input(
+                    ui,
+                    &self.workspace.studio.catalog,
+                    response,
+                ));
                 let mut forwarded = Vec::new();
                 for published in ui.take_published_actions() {
                     if matches!(&published.action, UiAction::Trigger { action, .. } if ui.store.action_interner().resolve(*action) == Some("editor.preview_window"))
@@ -1438,74 +1432,54 @@ fn route_editor_binding(ui: &mut HostedSurface, action: UiAction) -> Option<fret
     Some(path)
 }
 
-const OUTLINER: &[u8] = br#"
-    @fret(1)
-    import "@fret-ui/studio/components/workbench_outliner.fret" as studio
-    import "@fret-ui/studio/themes/dark.fret"
-    theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" }
-    theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" }
-    theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high_contrast.fret" }
-    extern outliner_query: String = "editor.outliner_query"
-    action commit_rename(Value) = "editor.outliner_commit"
-    template EditorOutliner {
-        computed guide_color: Color = $(border.subtle)
-        computed match_color: Color = $(accent.primary)
-        studio::WorkbenchOutliner(query <=> outliner_query) {
-            on rename(request) => emit commit_rename(request)
-        }
-    }
-"#;
+const STUDIO_REGISTRY: &[(&str, &str)] = &[("studio", "fret-ui-studio")];
+const EDITOR_REGISTRIES: &[(&str, &str)] = &[
+    ("app", "fret-ui-app"),
+    ("studio", "fret-ui-studio"),
+    ("icons", "fret-ui-icons"),
+];
+const CONSOLE_ROW: &str = include_str!("console_row.fret");
 
-const INSPECTOR: &[u8] = br#"
-    @fret(1)
-    import "workbench_inspector.fret" as studio
-    import "@fret-ui/studio/components/workbench_preview.fret" as preview
-    import "@fret-ui/studio/themes/dark.fret"
-    import "@fret-ui/app/themes/dark.fret" as app
-    theme dark @theme(palette: "dark") {
-        import "@fret-ui/studio/themes/dark.fret"
-        import "@fret-ui/app/themes/dark.fret" as app
-    }
-    theme light @theme(palette: "light") {
-        import "@fret-ui/studio/themes/light.fret"
-        import "@fret-ui/app/themes/light.fret" as app
-    }
-    theme high_contrast @theme(contrast: true) {
-        import "@fret-ui/studio/themes/high_contrast.fret"
-        import "@fret-ui/app/themes/high_contrast.fret" as app
-    }
-"#;
+fn compile_editor(source: &str) -> Result<UiBlueprint> {
+    package::compile(
+        "workbench.fret",
+        &[
+            (
+                "workbench.fret",
+                "@fret(1)\nexport import \"./editor.fret\"\nexport import \"./console_row.fret\"\n",
+            ),
+            ("editor.fret", source),
+            ("console_row.fret", CONSOLE_ROW),
+        ],
+        STUDIO_REGISTRY,
+    )
+}
 
 fn load_editor_sources() -> Result<(UiBlueprint, Arc<CompiledModule>, UiBlueprint)> {
     let dir = std::env::var_os("FRET_EXAMPLES_DIR").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples"),
+        || package::repository().join("examples"),
         PathBuf::from,
     );
     let path = dir.join("editor.fret");
     let source = std::fs::read_to_string(&path)
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    let mut sources = MemoryAssetProvider::default();
-    sources.insert(
-        "editor.fret",
-        AssetBytes::Shared(source.into_bytes().into()),
-    )?;
-    sources.insert("outliner.fret", AssetBytes::Static(OUTLINER))?;
-    sources.insert("inspector.fret", AssetBytes::Static(INSPECTOR))?;
-    sources.insert(
-        "workbench_inspector.fret",
-        AssetBytes::Static(include_bytes!("workbench_inspector.fret")),
-    )?;
-    let mut assets = CompositeAssetProvider::new(sources, BuiltinAssetProvider::new())?;
-    let mut load = |path| -> Result<UiBlueprint> {
-        match load_blueprint(&mut assets, &AssetUri::new(path)?)? {
-            LoadOutcome::Ready(blueprint) => Ok(blueprint),
-            LoadOutcome::Pending { .. } => Err(format!("editor source {path} is pending").into()),
-        }
-    };
     Ok((
-        load("editor.fret")?,
-        load("outliner.fret")?.compile(fret_base::CONTROL_TAGS)?,
-        load("inspector.fret")?,
+        compile_editor(&source)?,
+        package::compile(
+            "outliner.fret",
+            &[("outliner.fret", include_str!("outliner.fret"))],
+            EDITOR_REGISTRIES,
+        )?
+        .compile(CONTROL_TAGS)?,
+        package::compile(
+            "workbench_inspector.fret",
+            &[
+                ("workbench_inspector.fret", include_str!("workbench_inspector.fret")),
+                ("inspector_color.fret", include_str!("inspector_color.fret")),
+                ("preview_inspector.fret", include_str!("preview_inspector.fret")),
+            ],
+            EDITOR_REGISTRIES,
+        )?,
     ))
 }
 

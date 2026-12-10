@@ -551,9 +551,8 @@ fn host_owned_recovery_rebuilds_the_instance_and_device() {
     assert_eq!(present_pixel(gpu), INK);
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "desktop-tests", any(target_os = "linux", target_os = "windows")))]
 #[test]
-#[ignore = "requires a native window system and a GPU adapter"]
 fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
     use winit::application::ApplicationHandler;
     use winit::event_loop::{ActiveEventLoop, EventLoop, run_on_demand::EventLoopExtRunOnDemand};

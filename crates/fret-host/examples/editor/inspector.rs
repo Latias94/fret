@@ -11,6 +11,8 @@ use fret_data::{
     BlueprintError, DataStore, FieldKind, PathId, UiBlueprint, WriterAuthority,
     frame::PublishedAction,
     patch::{CompiledModule, EnvironmentScope, MountOptions, MountedBlueprint},
+    runtime::BundleMaterialBinding,
+    schema::{UniformDescriptor, UniformType},
 };
 use fret_host::session::HostedSurface;
 use fret_inspector::{
@@ -19,31 +21,23 @@ use fret_inspector::{
     asset::ASSET_PICKER_TAG,
     color::{
         ColorEdit, ColorEditKind, ColorPicker, ColorPickerController, ColorPickerEvent,
-        ColorPickerParts, EyedropperRequest,
+        EyedropperRequest,
     },
 };
-use fret_render::Color;
+use fret_render::{Color, MaterialId};
 
 use super::{
     Result,
     model::{DOCUMENT, Document, SIZE, SIZE_SOFT_LIMITS},
 };
 
-const COLOR_TAG: &str = "hdr_color_picker";
 const NUMBER_INPUT: PartId = PartId("input");
+const COLOR_MATERIAL_PATH: &str = "editor.color_plane_material";
 
 pub(super) fn compile_skin(
     skin: UiBlueprint,
 ) -> std::result::Result<Arc<CompiledModule>, BlueprintError> {
-    let tags = [
-        CONTROL_TAGS,
-        &[
-            InspectorParts::TAG_SPEC,
-            ColorPickerParts::tag(COLOR_TAG),
-            ASSET_PICKER_TAG,
-        ],
-    ]
-    .concat();
+    let tags = [CONTROL_TAGS, &[InspectorParts::TAG_SPEC, ASSET_PICKER_TAG]].concat();
     skin.compile(&tags)
 }
 
@@ -55,6 +49,7 @@ pub(super) struct WorkbenchInspector {
     color: Option<ColorBinding>,
     previous_picker: Option<ColorPicker>,
     sampling_press: Option<(PointerId, EyedropperRequest)>,
+    material: BundleMaterialBinding,
 }
 
 struct ColorBinding {
@@ -76,16 +71,32 @@ impl WorkbenchInspector {
         document: &Document,
         selected: &[TargetId],
     ) -> Result<Self> {
-        let mount = compile_skin(skin)?.mount(
-            &mut ui.tree,
-            &mut ui.store,
-            "studio::PropertyInspector",
-            MountOptions {
-                track_changes: true,
-                environment: EnvironmentScope::Shared(ui.root),
-                ..Default::default()
-            },
-        )?;
+        let material_path = ui.store.path(COLOR_MATERIAL_PATH);
+        let _ = ui.store.set(material_path, 0.into());
+        let uniforms = [
+            ("mode", UniformType::Float, 0),
+            ("hue", UniformType::Float, 4),
+            ("linear", UniformType::Vec4, 16),
+        ]
+        .map(|(name, kind, offset)| UniformDescriptor {
+            name: name.into(),
+            kind,
+            offset,
+            required: true,
+            semantic: None,
+            default: None,
+        });
+        let material = BundleMaterialBinding::new("editor.color_plane", material_path, &uniforms)?;
+        let rows = ui.store.path("editor.inspector_rows");
+        let _ = ui.store.set(rows, UiValue::List(Default::default()));
+        let module = compile_skin(skin)?;
+        let mount = MountOptions {
+            track_changes: true,
+            environment: EnvironmentScope::Shared(ui.root),
+            ..Default::default()
+        }
+        .with_materials(vec![material.clone()])
+        .mount(&module, &mut ui.tree, &mut ui.store, "PropertyInspector")?;
         let mount_root = mount.root();
         ui.tree.node_mut(mount_root)?.edit_style(|style| {
             style.width = Length::Percent(100.0);
@@ -116,6 +127,7 @@ impl WorkbenchInspector {
             color: None,
             previous_picker: None,
             sampling_press: None,
+            material,
         };
         inspector.set_selection(ui, document, selected)?;
         Ok(inspector)
@@ -123,6 +135,15 @@ impl WorkbenchInspector {
 
     pub fn skin_mount(&mut self) -> &mut MountedBlueprint {
         &mut self.mount
+    }
+
+    pub fn publish_material(&self, store: &mut DataStore, id: MaterialId) -> Result<()> {
+        let path = store.path(COLOR_MATERIAL_PATH);
+        if store.get(path).and_then(UiValue::as_i64) != Some(i64::from(id.0)) {
+            let generation = store.material_registry_mut().register(id, self.material.layout().clone())?;
+            store.set_registered_material(path, id, generation)?;
+        }
+        Ok(())
     }
 
     pub fn retire_closed_color(&mut self, tree: &mut UiTree, store: &mut DataStore) {
@@ -550,7 +571,7 @@ impl WorkbenchInspector {
                     if self
                         .color
                         .as_ref()
-                        .is_some_and(|color| color.controller.parts().root() == *source)
+                        .is_some_and(|color| color.popup == *source)
                     {
                         self.cancel_color(ui)?;
                     }
@@ -589,7 +610,7 @@ impl WorkbenchInspector {
         if self
             .color
             .as_ref()
-            .is_some_and(|color| color.controller.parts().root() == panel)
+            .is_some_and(|color| color.popup == panel)
         {
             return self.cancel_color(ui);
         }
@@ -605,7 +626,7 @@ impl WorkbenchInspector {
         self.cancel_color(ui)?;
         let open = self
             .mount
-            .instance(panel)
+            .instance(scope)
             .and_then(|instance| self.mount.local_path(instance, "popup_open"))
             .ok_or("Missing color popup_open state")?;
         let picker = if let Some(mut picker) = self.previous_picker.take() {
@@ -615,7 +636,7 @@ impl WorkbenchInspector {
             ColorPicker::new(tint)?
         };
         let mut controller =
-            ColorPickerController::attach(&mut ui.tree, &mut ui.store, &self.mount, panel, picker)?;
+            ColorPickerController::attach(&mut ui.tree, &mut ui.store, &self.mount, scope, picker)?;
         controller.open(&mut ui.tree, &mut ui.store)?;
         let _ = ui.store.set(open, true.into());
         self.color = Some(ColorBinding {

@@ -88,11 +88,10 @@ fn axis(hud: &mut Hud, axis: GamepadAxis, value: f32) {
 
 fn text<'a>(hud: &'a Hud, name: &str) -> &'a str {
     let id = hud.node(name).unwrap();
-    match hud.tree.kind(id) {
-        Some(fret_core::NodeKind::Text(value)) => value.as_str(),
-        Some(fret_core::NodeKind::RichText(value)) => value.text.as_str(),
-        _ => panic!("expected text: {name}"),
-    }
+    hud.tree
+        .text_content(id)
+        .unwrap_or_else(|| panic!("expected text: {name}"))
+        .as_str()
 }
 
 fn dialogue_glyphs(hud: &Hud) -> &[PositionedGlyph] {
@@ -173,9 +172,20 @@ fn deterministic_smoke() {
 
     let strike = hud.node("strike").unwrap();
     let center = center(&hud, strike);
-    assert!(hud.tree.world_affine(strike).is_none());
-    assert_eq!(hud.tree.hit_test(hud.root(), center), Some(strike));
     let bounds = hud.tree.visual_bounds(strike).unwrap();
+    assert_eq!(Some(bounds), hud.tree.bounds(strike));
+    assert_eq!(hud.tree.hit_test(hud.root(), center), Some(strike));
+    for node in hud.tree.snapshot(fret_core::observe::SnapshotMode::Public).nodes {
+        if let Some(value) = hud.tree.kind(node.id).and_then(|kind| kind.text_content())
+            && let Some(runs) = hud.text.semantic_runs(&hud.tree, node.id)
+        {
+            assert!(
+                runs.iter().all(|run| value.as_str().get(run.bytes.clone()).is_some()),
+                "text geometry does not match node {:?} key {:?} kind {:?}: {:?}",
+                node.id, hud.tree.key(node.id), hud.tree.kind(node.id), runs
+            );
+        }
+    }
     let mut a11y = Accessibility::default();
     a11y.set_active(true);
     let updates = a11y.update(

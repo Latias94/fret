@@ -27,33 +27,34 @@ fn mount_modal_retires_its_drag_pan_and_momentum_during_native_popup_routing() {
     let mut base = BaseRuntime::default();
     let blueprint = parse_blueprint(r#"
 @fret(1)
-template Main {
-    box { width: 100%; height: 100%; gap: 10px; }
+extern amount: Number
+
+export component Main() {
+    row &panes(w: .fill, h: .fill, gap: 10dp)
 }
-template PaneA {
-    box {
-        width: 100px; height: 160px; flex-direction: "column";
-        drag_number {
-            value <=> amount
-            box @part(handle) { key: "drag"; width: 80px; height: 24px; }
-            text_input @part(input) { width: 14px; height: 24px; }
+export component PaneA() {
+    col(w: 100dp, h: 160dp) {
+        drag_number(value <=> amount) {
+            row {
+                frame(key: "drag", w: 80dp, h: 24dp) as part handle
+                text_input(w: 14dp, h: 24dp) as part input
+            }
         }
-        scroll_view { key: "pan-a"; scroll-axis: "vertical"; width: 90px; height: 48px; flex-direction: "column";
-            box { key: "click-a"; width: 90px; height: 200px; flex-shrink: 0; }
+        scroll_view(key: "pan-a", w: 90dp, h: 48dp, axis: .y) {
+            frame(key: "click-a", w: 90dp, h: 200dp, hit: .opaque)
         }
-        scroll_view { key: "momentum"; scroll-axis: "vertical"; width: 90px; height: 48px; flex-direction: "column";
-            box { width: 90px; height: 200px; flex-shrink: 0; }
+        scroll_view(key: "momentum", w: 90dp, h: 48dp, axis: .y) {
+            frame(w: 90dp, h: 200dp)
         }
     }
 }
-template PaneB {
-    box {
-        width: 100px; height: 160px; flex-direction: "column";
-        scroll_view { key: "pan-b"; scroll-axis: "vertical"; width: 90px; height: 48px; flex-direction: "column";
-            box { key: "click-b"; width: 90px; height: 200px; flex-shrink: 0; }
+export component PaneB() {
+    col(w: 100dp, h: 160dp) {
+        scroll_view(key: "pan-b", w: 90dp, h: 48dp, axis: .y) {
+            frame(key: "click-b", w: 90dp, h: 200dp, hit: .opaque)
         }
-        scroll_view { key: "wheel"; scroll-axis: "vertical"; width: 90px; height: 48px; flex-direction: "column";
-            box { width: 90px; height: 200px; flex-shrink: 0; }
+        scroll_view(key: "wheel", w: 90dp, h: 48dp, axis: .y) {
+            frame(w: 90dp, h: 200dp)
         }
     }
 }
@@ -80,7 +81,8 @@ template PaneB {
                 },
             )
             .unwrap();
-        tree.append_child(mount.root(), pane.root()).unwrap();
+        tree.append_child(mount.named_node("panes").unwrap(), pane.root())
+            .unwrap();
         pane
     });
     let [a, b] = panes.each_ref().map(|pane| pane.root());
@@ -140,7 +142,12 @@ template PaneB {
             ui.tree.bounds(target)
         );
         let down = dispatch(ui, PointerPhase::Down(primary).at(id, at));
-        assert_eq!(down.target, Some(target), "scroller {scroller:?} at {at:?}");
+        assert_eq!(
+            down.target,
+            Some(target),
+            "scroller {scroller:?} at {at:?}, hit key {:?}",
+            down.target.and_then(|node| ui.tree.key(node))
+        );
         let gesture = ui.tree.pointer_gesture(root, id, primary).unwrap();
         let to = [at[0], at[1] - 12.0];
         dispatch(ui, PointerPhase::Move([0.0, -12.0]).at(id, to));

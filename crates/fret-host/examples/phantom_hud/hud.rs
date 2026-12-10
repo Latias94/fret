@@ -7,15 +7,14 @@ use fret_core::{
     ChangeSource, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, PathId, PointerButton,
     PointerId, SeatId, UiAction, UiTree,
     input::{CueTrigger, DispatchOptions, GamepadAxis},
-    layout::ViewportMetrics,
+    layout::{Length, ViewportMetrics},
     paint::PaintCache,
     text::{Blob, TextLayoutCache},
 };
 use fret_data::{
-    DataStore, UiValue,
+    DataStore, SurfaceEnvironment, UiBlueprint, UiValue,
     frame::{SurfaceFrame, SurfaceFrameInput},
-    parse_blueprint,
-    patch::MountedBlueprint,
+    runtime::{BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_render::{AlphaHitMask, DrawList, SpriteRadialFill, UiSurface};
 
@@ -43,7 +42,7 @@ pub struct Hud {
     pub ultimates: u32,
     pub last_skill: Option<UiValue>,
     store: DataStore,
-    mount: MountedBlueprint,
+    mount: MountedBundle,
     base: BaseRuntime,
     paint: PaintCache,
     crest: NodeId,
@@ -83,6 +82,30 @@ fn set(store: &mut DataStore, path: &str, value: impl Into<UiValue>) -> PathId {
     path
 }
 
+fn sprite_bundle(sprites: &[SpriteArt; 5]) -> Result<FretBundle> {
+    let mut files = vec![
+        (
+            "fret.toml".into(),
+            b"[package]\nname = 'phantom_hud'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/hud.fret'\n[assets]\ninclude = ['assets/*.png']\n".to_vec(),
+        ),
+        ("src/hud.fret".into(), SOURCE.as_bytes().to_vec()),
+    ];
+    for sprite in sprites {
+        let [width, height] = sprite.size;
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(&sprite.rgba)?;
+        files.push((format!("assets/{}.png", sprite.id.0), bytes));
+    }
+    let module = UiBlueprint::from_package_files("", files)?.compile(fret_base::CONTROL_TAGS)?;
+    Ok(FretBundle::from_fretb(
+        module.fretb_bytes().ok_or("missing Phantom HUD bundle")?,
+        &Default::default(),
+    )?)
+}
+
 impl Hud {
     pub fn new() -> Result<Self> {
         let mut tree = UiTree::new();
@@ -93,21 +116,38 @@ impl Hud {
         let crest = &sprites[0];
         let crest_mask = AlphaHitMask::from_rgba8(crest.size[0], crest.size[1], &crest.rgba, 128)
             .ok_or("invalid crest art")?;
-        for (path, id) in [
+        let bundle = sprite_bundle(&sprites)?;
+        let mut extern_paths = Vec::new();
+        let mut textures = Vec::new();
+        for (path, texture) in [
             ("hud.crest", art::CREST),
             ("hud.ring", art::RING),
             ("hud.frame", art::FRAME),
             ("hud.portrait", art::PORTRAIT),
             ("hud.mask", art::MASK),
         ] {
-            set(&mut store, path, UiValue::Texture(id));
+            let name = format!("assets/{}.png", texture.0);
+            let (asset_id, descriptor) = (0..bundle.asset_count())
+                .filter_map(|id| bundle.asset(id).map(|descriptor| (id, descriptor)))
+                .find(|(_, descriptor)| bundle.string(descriptor.path_id) == Some(name.as_str()))
+                .ok_or("missing compiled Phantom HUD sprite")?;
+            extern_paths.push(set(&mut store, path, UiValue::U64(u64::from(asset_id))));
+            textures.push((descriptor.digest, texture));
         }
-        set(&mut store, "hud.frame_insets", UiValue::Vec4([7.0; 4]));
-        set(&mut store, "hud.line", LINE);
+        extern_paths.push(set(
+            &mut store,
+            "hud.frame_insets",
+            UiValue::List(vec![UiValue::Length(Length::Px(7.0)); 4].into()),
+        ));
+        extern_paths.push(set(&mut store, "hud.line", LINE));
         let paths = Paths {
-            hp_bar: set(&mut store, "hud.hp_bar", "87%"),
+            hp_bar: set(&mut store, "hud.hp_bar", UiValue::Length(Length::Percent(87.0))),
             hp_label: set(&mut store, "hud.hp_label", "087"),
-            sentinel_bar: set(&mut store, "hud.sentinel_bar", "74%"),
+            sentinel_bar: set(
+                &mut store,
+                "hud.sentinel_bar",
+                UiValue::Length(Length::Percent(74.0)),
+            ),
             filter: set(&mut store, "hud.filter", "none"),
             cooldown_label: set(&mut store, "hud.cooldown_label", "Recharging"),
             skill_label: set(&mut store, "hud.skill_label", "RIFT / EDGE"),
@@ -117,13 +157,23 @@ impl Hud {
             paused: set(&mut store, "hud.paused", UiValue::Bool(false)),
             wheel: set(&mut store, "hud.wheel", UiValue::Bool(false)),
         };
-        let mount = base.mount(
+        extern_paths.extend([
+            paths.hp_bar, paths.hp_label, paths.sentinel_bar, paths.filter, paths.cooldown_label,
+            paths.skill_label, paths.hold_bar, paths.dialogue, paths.cutin, paths.paused, paths.wheel,
+        ]);
+        let mount = bundle.mount(
+            "PhantomHud",
             &mut tree,
             &mut store,
-            parse_blueprint(SOURCE)?,
-            "PhantomHud",
-            Default::default(),
+            BundleMountOptions {
+                extern_paths: &extern_paths,
+                actions: &["phantom.strike", "phantom.relay", "phantom.wheel", "phantom.pause", "phantom.ultimate"],
+                tags: fret_base::CONTROL_TAGS,
+                textures: &textures,
+                ..Default::default()
+            },
         )?;
+        base.attach_bundle(&mut tree, &mut store, &mount)?;
         let mut text = TextLayoutCache::new();
         for font in [
             ttf_noto_sans::REGULAR,
@@ -203,6 +253,11 @@ impl Hud {
 
     pub fn advance(&mut self, surface: UiSurface, dt: Duration) -> Result<()> {
         self.frame += 1;
+        self.mount.set_surface_environment(SurfaceEnvironment::new(
+            ViewportMetrics::new(surface.logical_size().into()),
+            surface.scale_factor(),
+            1.0,
+        ));
         self.base
             .advance(&mut self.tree, &mut self.store, self.frame, dt);
         let seconds = dt.as_secs_f32();
@@ -275,7 +330,7 @@ impl Hud {
         )
         .for_surface(surface)
         .with_frame_epoch(self.frame);
-        let (runtime, _) = self.surface_runtime();
+        let runtime = self.surface_runtime();
         runtime.finish(input, |input, tree, text| {
             input.layout(tree, text);
             None
@@ -450,7 +505,7 @@ impl Hud {
         Ok(())
     }
 
-    fn surface_runtime(&mut self) -> (UiSurfaceRuntime<'_>, &mut MountedBlueprint) {
+    fn surface_runtime(&mut self) -> UiSurfaceRuntime<'_> {
         let frame = SurfaceFrame {
             tree: &mut self.tree,
             store: &mut self.store,
@@ -458,15 +513,12 @@ impl Hud {
             paint_cache: &mut self.paint,
             draw_list: &mut self.list,
         };
-        (
-            UiSurfaceRuntime::new(frame, &mut self.base),
-            &mut self.mount,
-        )
+        UiSurfaceRuntime::new(frame, &mut self.base)
     }
 
     fn drain_actions(&mut self) -> Result<()> {
-        let (mut runtime, mount) = self.surface_runtime();
-        let batch = runtime.publish([mount], |_, _, _, _| {})?;
+        let batch = self.store.publish_frame(&mut self.tree, [])?;
+        self.base.settle_bundle_edits(&mut self.tree, &mut self.store, &self.mount, &batch.settlements);
         for request in batch.confirmations {
             self.store.resolve_confirmation(&self.tree, request, false);
         }
@@ -488,9 +540,10 @@ impl Hud {
                     } else {
                         self.hp.saturating_sub(31)
                     };
-                    let _ = self
-                        .store
-                        .set(self.paths.hp_bar, format!("{}%", self.hp).as_str().into());
+                    let _ = self.store.set(
+                        self.paths.hp_bar,
+                        UiValue::Length(Length::Percent(self.hp as f32)),
+                    );
                     let _ = self.store.set(
                         self.paths.hp_label,
                         format!("{:03}", self.hp).as_str().into(),
@@ -505,7 +558,9 @@ impl Hud {
                     self.ultimates += 1;
                     self.cutin_time = Some(0.0);
                     let _ = self.store.set(self.paths.cutin, UiValue::Bool(true));
-                    let _ = self.store.set(self.paths.sentinel_bar, "22%".into());
+                    let _ = self
+                        .store
+                        .set(self.paths.sentinel_bar, UiValue::Length(Length::Percent(22.0)));
                     let point = self.tree.visual_bounds(source).map_or([0.0; 2], |bounds| {
                         [
                             bounds.x + bounds.width * 0.5,
@@ -543,7 +598,7 @@ impl Hud {
 
     fn flush(&mut self) -> Result<()> {
         self.base
-            .flush(&mut self.tree, &mut self.store, &mut self.mount)?;
+            .flush_bundle(&mut self.tree, &mut self.store, &mut self.mount)?;
         Ok(())
     }
 

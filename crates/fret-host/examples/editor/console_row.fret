@@ -1,0 +1,22 @@
+@fret(1)
+
+import { LogRow } from "@fret_ui/studio/components/log_console.fret"
+
+export component ConsolePoolRow() {
+    state time: String = ""
+    state level: String = "info"
+    state message: String = ""
+    state repeats: Int = 1
+    state detail: String = ""
+
+    LogRow(entry: {
+        time: time,
+        level: match level { "warning" => .Warning, "error" => .Error, "success" => .Success, _ => .Info },
+        message: message,
+        repeats: repeats,
+        detail: detail,
+    }) {
+        export part message = message: Skin<Paint, Typography>
+        export part repeats = repeats: Skin<Paint, Typography>
+    }
+}

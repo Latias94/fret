@@ -12,21 +12,18 @@ skin DetailsSwitch(checked: Bool) {
     when .focus_visible { outline: { color: #a1d4ff, width: 2px, offset: 2px } }
 }
 
-component ConnectionDetails(inout! checked: Bool) wraps headless::Switch {
-    row &details_toggle(
-        key: "details-toggle",
-        skin: DetailsSwitch(checked: checked),
-        value <=> checked,
-        a11y_label: "Show connection details",
-    ) as part trigger {
-        text("Show connection details", font_size: 15px, selectable: false, hit: .none)
-    }
-}
-
 export component Settings() {
     col &settings_page(w: 100vw, h: 100vh, pad: 28px, gap: 14px, bg: #151f2c, color: #f2f6fa) {
         text &settings_heading("Settings", key: "settings-heading", h: 38px, font_size: 26px)
-        ConnectionDetails &details(checked <=> settings_show_details)
+        switch &details(value <=> settings_show_details) {
+            row &details_toggle(
+                key: "details-toggle",
+                skin: DetailsSwitch(checked: settings_show_details),
+                a11y_label: "Show connection details",
+            ) as export part trigger: Skin<Paint, Typography> {
+                text("Show connection details", font_size: 15px, selectable: false, hit: .none)
+            }
+        }
         text &details_status(
             settings_show_details ? "Connection: online" : "Connection details are hidden",
             key: "details-status",

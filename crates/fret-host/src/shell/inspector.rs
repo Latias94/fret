@@ -41,6 +41,34 @@ impl std::fmt::Debug for InspectorOwner {
 }
 
 impl HostedSurface {
+    pub(super) fn capture_inspector_input(
+        &self,
+        event: &InputEvent,
+    ) -> Option<fret_base::ControlInputSnapshot> {
+        let owner = self.inspector.owner.as_ref()?;
+        if owner.store != self.store.id() || self.tree.occupant_id(self.root) != Some(owner.root) {
+            return None;
+        }
+        self.inspector.tools.capture_input(&self.tree, event)
+    }
+
+    pub(super) fn route_inspector_input(
+        &mut self,
+        event: &InputEvent,
+        snapshot: fret_base::ControlInputSnapshot,
+        mut response: InputResponse,
+    ) -> InputResponse {
+        if self
+            .inspector
+            .tools
+            .route_input(&mut self.tree, &mut self.store, event, snapshot, &mut response)
+            .is_err()
+        {
+            response.suppressed = true;
+        }
+        response
+    }
+
     pub(super) fn inspector_input(
         &mut self,
         surface: SurfaceId,
@@ -292,6 +320,9 @@ impl HostInspector {
         bindings: Duration,
         layout_start: Instant,
     ) -> Result<(), DevToolsError> {
+        if self.tools.is_open() {
+            super::devtools_skin::sync_appearance(frame.tree, frame.store, root);
+        }
         if let Some(tap) = self.tools.perf_tap() {
             let ordinal = tap.frames().next_back().map_or(0, |frame| frame.frame + 1);
             tap.record(FrameTiming {
@@ -444,26 +475,11 @@ mod tests {
             @fret(1)
 
             extern amount: Number = "amount"
-            template Scrubber {
-                box {
-                    width: 120px
-                    height: 32px
-                    drag_number &number {
-                        key: "number"
-                        value <=> amount
-                        min: 0
-                        max: 100
-                        width: 120px
-                        height: 32px
-                        box &handle @part(handle) {
-                            key: "handle"
-                            width: 60px
-                            height: 32px
-                        }
-                        text_input @part(input) {
-                            width: 60px
-                            height: 32px
-                        }
+            export component Scrubber() {
+                drag_number &number(key: "number", value <=> amount, min: 0, max: 100, w: 120dp, h: 32dp) {
+                    row {
+                        frame &handle(key: "handle", w: 60dp, h: 32dp) as part handle
+                        text_input(w: 60dp, h: 32dp) as part input
                     }
                 }
             }
@@ -574,7 +590,7 @@ mod tests {
         let revision = ui.store.value_revision();
         assert!(
             ui.tree
-                .trigger(reset, &EventKind::Click, ChangeSource::Mouse)
+                .trigger(reset, &EventKind::named("press"), ChangeSource::Mouse)
         );
         ui.tree.emit_action(UiAction::SetPath {
             source: number,

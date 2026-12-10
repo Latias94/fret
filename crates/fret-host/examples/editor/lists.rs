@@ -71,6 +71,8 @@ impl Hierarchy {
     ) -> Result<Self> {
         let query = ui.store.path("editor.outliner_query");
         let _ = ui.store.set(query, "".into());
+        let selection_path = ui.store.path("editor.outliner_selection");
+        let _ = ui.store.set(selection_path, UiValue::List(Default::default()));
         let mount = module.mount(
             &mut ui.tree,
             &mut ui.store,
@@ -93,10 +95,6 @@ impl Hierarchy {
                 .ok_or("Outliner skin part missing")
         };
         let (outline, panel, sticky) = (find("outline")?, find("rows")?, find("outline-sticky")?);
-        let selection_path = mount
-            .instance(outline)
-            .and_then(|instance| mount.local_path(instance, "selection"))
-            .ok_or("Outliner selection binding missing")?;
         ui.tree.append_child(parent, mount.root())?;
         let mut base = BaseRuntime::default();
         base.attach(&mut ui.tree, &mut ui.store, &mount)?;

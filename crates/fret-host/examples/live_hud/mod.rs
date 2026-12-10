@@ -293,12 +293,15 @@ mod tests {
             (
                 "hud.fret",
                 r#"@fret(1)
-import "old.fret" as one; import "old.fret" as two"#,
+import "./old.fret" as one
+import "./old.fret" as two
+
+export component PlayerHud() { text(f"{one::size} {two::size}") }"#,
             ),
             (
                 "old.fret",
                 r#"@fret(1)
-@tokens { size: 5 }"#,
+export const size: Int = 5"#,
             ),
         ]);
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root).unwrap() else {
@@ -309,7 +312,9 @@ import "old.fret" as one; import "old.fret" as two"#,
         assets.set(
             "hud.fret",
             r#"@fret(1)
-import "abandoned.fret""#,
+import { HudPanel } from "./abandoned.fret"
+
+export component PlayerHud() { HudPanel() }"#,
         );
         assert!(matches!(
             sources.load(&mut assets).unwrap(),
@@ -322,9 +327,11 @@ import "abandoned.fret""#,
         assets.set(
             "hud.fret",
             r#"@fret(1)
-import "lib/current.fret""#,
+import { HudPanel } from "./lib/current.fret"
+
+export component PlayerHud() { HudPanel() }"#,
         );
-        assets.set("lib/current.fret", "@fret(1)\ntemplate Broken {");
+        assets.set("lib/current.fret", "@fret(1)\nexport component Broken() {");
         assert!(sources.load(&mut assets).is_err());
         assert!(sources.contains(&replacement));
         assert!(!sources.contains(&abandoned));
@@ -334,7 +341,7 @@ import "lib/current.fret""#,
         assets.set(
             "lib/current.fret",
             r#"@fret(1)
-import "nested.fret""#,
+export import { HudPanel } from "./nested.fret""#,
         );
         assert!(matches!(
             sources.load(&mut assets).unwrap(),
@@ -348,7 +355,7 @@ import "nested.fret""#,
         assets.set(
             "lib/nested.fret",
             r#"@fret(1)
-template PlayerHud { }"#,
+export component HudPanel() { frame }"#,
         );
         assert!(matches!(
             sources.load(&mut assets).unwrap(),

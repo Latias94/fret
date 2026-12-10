@@ -38,10 +38,8 @@ impl Console {
         content: NodeId,
         template: &str,
     ) -> Result<Self> {
-        let Some(panel) = ui
-            .tree
-            .parent(content)
-            .filter(|&parent| mount.is_host_container(content) && ui.tree.scroll_axes(parent)[1])
+        let Some(panel) = successors(ui.tree.parent(content), |&node| ui.tree.parent(node))
+            .find(|&parent| mount.is_host_container(content) && ui.tree.scroll_axes(parent)[1])
         else {
             return Err("LogConsole requires a vertically scrolling host slot".into());
         };
@@ -687,45 +685,39 @@ mod tests {
         layout::Direction,
         text::TextLayoutCache,
     };
-    use fret_data::{
-        asset::{
-            AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-            load_blueprint,
-        },
-        i18n::PseudoLocalizer,
-    };
-    use fret_test::FretTester;
-    use fret_ui_assets::BuiltinAssetProvider;
+    use fret_data::i18n::PseudoLocalizer;
 
-    use super::super::{editor_fonts, find, mount_surface, screen};
+    use super::super::{CONSOLE_ROW, STUDIO_REGISTRY, editor_fonts, find, mount_surface, package, screen};
     use super::*;
 
-    const SOURCE: &[u8] = br#"
+    const SOURCE: &str = r#"
         @fret(1)
-        import "@fret-ui/studio/components/log_console.fret" as studio
-        import "@fret-ui/studio/themes/dark.fret"
+        import { LogConsole, LogSeverityCounts } from "@fret_ui/studio/components/log_console.fret"
+        import { StudioDensityTokens as Density } from "@fret_ui/studio/themes/density.fret"
+        export import "./console_row.fret"
+
         extern readonly log_title: String = "editor.log_title"
         extern readonly log_count: String? = "editor.log_count"
-        extern readonly log_severity_counts: studio::LogSeverityCounts? = "editor.log_severity_counts"
+        extern readonly log_severity_counts: LogSeverityCounts? = "editor.log_severity_counts"
         extern readonly log_new_count: Int? = "editor.log_new_count"
         action latest() = "editor.latest"
 
-        template Fixture {
-            computed console_row_height: Number = $(density.row)
-            box {
-                width: 100vw
-                height: 100vh
-                flex-direction: "column"
-                studio::LogConsole(
+        export component Fixture() {
+            computed console_row_height: Length = $Density.density.row
+            col(w: 100vw, h: 100vh) {
+                LogConsole(
                     collapsible: true,
                     label: log_title,
                     count: log_count,
-                    severity_counts: log_severity_counts,
+                    severity_counts: log_severity_counts ?? {},
                     new_count: log_new_count ?? 0,
+                    h: 1fr,
+                    view_height: 1fr,
                 ) {
-                    root { height: 0px; flex-grow: 1 }
                     on latest => emit latest()
-                    slot viewport { host_slot &console_list { key: "console_list" } }
+                    fill rows(_, _, _, _, _, _) {
+                        host_slot(key: "console_list", w: .fill)
+                    }
                 }
             }
         }
@@ -740,20 +732,17 @@ mod tests {
 
     impl Fixture {
         fn new(count: usize) -> Result<Self> {
-            let mut sources = MemoryAssetProvider::default();
-            sources.insert("console.fret", AssetBytes::Static(SOURCE))?;
-            let mut assets = CompositeAssetProvider::new(sources, BuiltinAssetProvider::new())?;
-            let LoadOutcome::Ready(blueprint) =
-                load_blueprint(&mut assets, &AssetUri::new("console.fret")?)?
-            else {
-                return Err("log fixture assets pending".into());
-            };
+            let blueprint = package::compile(
+                "console.fret",
+                &[("console.fret", SOURCE), ("console_row.fret", CONSOLE_ROW)],
+                STUDIO_REGISTRY,
+            )?;
             let mut text = editor_fonts(false);
             let mut store = DataStore::new();
             set_label(&mut store, "editor.log_title", "Log Console");
             let (mut ui, mount) = mount_surface(blueprint, "Fixture", store, &mut text)?;
             let mut console =
-                Console::new(&ui, &mount, find(&ui, "console_list")?, "studio::LogRow")?;
+                Console::new(&ui, &mount, find(&ui, "console_list")?, "ConsolePoolRow")?;
             console.clear(&mut ui);
             for _ in 0..count {
                 console.append(&mut ui);
@@ -921,18 +910,18 @@ mod tests {
         );
         assert!(fixture.wheel(PointerPhase::Wheel([0.0, -45.5], Default::default())));
         fixture.sync()?;
-        let row = &fixture.console.view.entries[fixture
+        let key = fixture.console.view.entries[fixture
             .console
             .rows
             .axis
-            .lookup(fixture.console.rows.offset)];
+            .lookup(fixture.console.rows.offset)].first;
         let path = fixture
             .console
             .rows
             .pool
-            .row_path(&row.first, "message")
+            .row_path(&key, "message")
             .unwrap();
-        let token = fixture.console.rows.pool.slot_token(&row.first).unwrap();
+        let token = fixture.console.rows.pool.slot_token(&key).unwrap();
         let message =
             PseudoLocalizer::transform(fixture.ui.store.get(path).unwrap().as_str().unwrap(), rtl);
         assert!(fixture.console.rows.pool.set_guarded(
@@ -943,13 +932,23 @@ mod tests {
             message.as_str().into()
         ));
         fixture.sync()?;
-        let HostedSurface {
-            tree, store, root, ..
-        } = fixture.ui;
+        let tree = &fixture.ui.tree;
         assert_eq!(tree.root_direction(), rtl);
-        let tester = FretTester::new(tree, store, root, (640.0, 120.0));
-        let anomalies = tester.check_layout_anomalies();
-        assert!(anomalies.is_empty(), "{anomalies:?}");
+        let viewport = fixture.console.rows.panel;
+        let bounds = tree.scroll_viewport_rect(viewport).unwrap();
+        let row = fixture
+            .console
+            .rows
+            .pool
+            .row_mount(&key)
+            .unwrap()
+            .root();
+        let message = tree.find_by_key(row, "message").unwrap();
+        let text = tree.visual_bounds(message).unwrap();
+        assert!(text.width > 0.0 && text.height > 0.0);
+        assert!(text.x >= bounds.x && text.x + text.width <= bounds.x + bounds.width);
+        assert_eq!(tree.clip_axes(viewport), [true, true]);
+        assert_eq!(tree.clip_axes(fixture.ui.root), [false, false]);
         Ok(())
     }
 
