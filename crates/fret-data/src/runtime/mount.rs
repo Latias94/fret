@@ -715,6 +715,7 @@ struct Retained {
     record: u32,
     tag: SmolStr,
     part_name: Option<SmolStr>,
+    self_part: Option<SmolStr>,
     input_role: Option<SmolStr>,
     host_slot: Option<SmolStr>,
     host_container: bool,
@@ -1739,6 +1740,15 @@ impl MountedBundle {
             .iter()
             .find(|retained| retained.node == node)?
             .part_name
+            .as_deref()
+    }
+
+    /// Returns the part role a `wraps headless::*` control root declares for itself.
+    pub fn self_part(&self, node: NodeId) -> Option<&str> {
+        self.nodes
+            .iter()
+            .find(|retained| retained.node == node)?
+            .self_part
             .as_deref()
     }
 

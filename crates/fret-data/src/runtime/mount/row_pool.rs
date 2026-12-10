@@ -512,6 +512,7 @@ impl MountedBundle {
                 old.identity == new.identity
                     && old.parent == new.parent
                     && old.part_name == new.part_name
+                    && old.self_part == new.self_part
                     && old.host_slot == new.host_slot
             })
     }
