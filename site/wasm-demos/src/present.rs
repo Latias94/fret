@@ -155,10 +155,14 @@ impl GpuPresenter {
         let device_error = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&device_error);
         device.on_uncaptured_error(Arc::new(move |_| signal.store(true, Relaxed)));
+        let capabilities = surface.get_capabilities(&adapter);
         let mut config = surface
             .get_default_config(&adapter, 1, 1)
             .ok_or_else(|| error("WebGPU canvas format unavailable"))?;
-        config.alpha_mode = transparent_alpha_mode(&surface.get_capabilities(&adapter).alpha_modes);
+        if capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        config.alpha_mode = transparent_alpha_mode(&capabilities.alpha_modes);
         let premultiplied = config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
         let srgb = config.format.add_srgb_suffix();
         if !premultiplied

@@ -3666,6 +3666,519 @@ fn mount_studio_component(component: &str, body: &str, store: DataStore) -> Fret
 }
 
 #[test]
+fn carousel_rotation_toggle_keeps_its_label_and_pause_across_temporary_stops() {
+    let mut store = DataStore::new();
+    let autoplay = store.path("autoplay");
+    let show_toggle = store.path("show_toggle");
+    assert!(store.set(autoplay, 100.into()));
+    assert!(store.set(show_toggle, false.into()));
+    let mut ui = mount_registry_fixture(
+        "app",
+        "Fixture",
+        r#"@fret(1)
+        import "themes/dark.fret"
+        import "components/carousel.fret"
+        extern readonly autoplay: Number
+        extern readonly show_toggle: Bool
+        template Fixture {
+            state page: Int = 1
+            col {
+                width: 480px
+                height: 240px
+                bg: $(surface.base)
+                Carousel(page <=> page, autoplay: autoplay, wrap: true, show_autoplay_toggle: show_toggle,
+                    slides: [{ id: "a", label: "First" }, { id: "b", label: "Second" }])
+                button { key: "outside"; label: "Outside" }
+            }
+        }
+        "#
+        .into(),
+        (480.0, 240.0),
+        store,
+    );
+    ui.dispatch(InputEvent::WindowFocus(true));
+    ui.pump(Duration::ZERO).unwrap();
+    let toggle = keyed(&ui, "carousel_autoplay_toggle");
+    let outside = keyed(&ui, "outside");
+    let carousel = ui.tree.parent(toggle).unwrap();
+    let rotation = |ui: &FretTester, paused| {
+        let semantics = ui.tree.semantic_node(toggle).unwrap();
+        assert_eq!(semantics.role, SemanticsRole::Button);
+        assert_eq!(semantics.pressed, Some(paused));
+        assert_eq!(
+            semantics.label.as_deref(),
+            Some(if paused {
+                "Start slide rotation"
+            } else {
+                "Pause slide rotation"
+            })
+        );
+    };
+    rotation(&ui, false);
+    key(&mut ui, KeyCode::Tab);
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.focused(), Some(toggle));
+    assert_eq!(
+        ui.tree.state_attr(carousel, "data-autoplay"),
+        Some("paused")
+    );
+    rotation(&ui, false);
+
+    key(&mut ui, KeyCode::Enter);
+    ui.pump(Duration::ZERO).unwrap();
+    rotation(&ui, true);
+    ui.hover(&Finder::Key("carousel_autoplay_toggle"), true)
+        .unwrap();
+    ui.dispatch(InputEvent::WindowFocus(false));
+    ui.pump(Duration::from_millis(250)).unwrap();
+    rotation(&ui, true);
+    ui.dispatch(InputEvent::WindowFocus(true));
+    assert!(ui.tree.set_focus_in(ui.root(), outside));
+    ui.hover(&Finder::Key("outside"), true).unwrap();
+    ui.pump(Duration::from_millis(250)).unwrap();
+    rotation(&ui, true);
+    let carousel = ui.base.control(carousel).unwrap();
+    let page = |ui: &FretTester| ui.base.state(carousel).unwrap().accepted_value().as_i64();
+    assert_eq!(page(&ui), Some(1));
+
+    ui.click(&Finder::Key("carousel_autoplay_toggle"), true)
+        .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    rotation(&ui, false);
+    assert!(ui.tree.set_focus_in(ui.root(), outside));
+    ui.hover(&Finder::Key("outside"), true).unwrap();
+    ui.pump(Duration::from_millis(100)).unwrap();
+    assert_eq!(page(&ui), Some(2));
+
+    assert!(ui.store.set(autoplay, 0.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(
+        Finder::Key("carousel_autoplay_toggle")
+            .find(&ui.snapshot())
+            .is_empty()
+    );
+    assert!(ui.store.set(show_toggle, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    let shown = keyed(&ui, "carousel_autoplay_toggle");
+    assert!(ui.tree.pseudo_state(shown).contains(PseudoState::DISABLED));
+    assert_eq!(
+        ui.tree.semantic_node(shown).unwrap().label.as_deref(),
+        Some("Slide rotation unavailable")
+    );
+}
+
+#[test]
+fn pagination_jumps_to_a_page_and_clamps_after_the_page_count_changes() {
+    use fret_core::{NodeKind, semantics::AriaCurrent};
+
+    let mut store = DataStore::new();
+    let count = store.path("count");
+    let show_pages = store.path("show_pages");
+    assert!(store.set(count, 12.into()));
+    assert!(store.set(show_pages, true.into()));
+    let mut ui = mount_registry_fixture(
+        "app",
+        "Fixture",
+        r#"@fret(1)
+        import "themes/light.fret"
+        import "components/pagination.fret"
+        extern readonly count: Int
+        extern readonly show_pages: Bool
+        template Fixture {
+            state current: Int = 6
+            col {
+                width: 560px
+                height: 180px
+                bg: $(surface.base)
+                Pagination(page <=> current, page_count: count, show_pages: show_pages)
+            }
+        }
+        "#
+        .into(),
+        (560.0, 180.0),
+        store,
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let button = |label| Finder::Role(SemanticsRole::Button).and(Finder::Label(label));
+    let assert_page = |ui: &FretTester, label, status: &str| {
+        let [current] = button(label).find(&ui.snapshot()).try_into().unwrap();
+        assert_eq!(
+            ui.tree
+                .semantic_node(current)
+                .unwrap()
+                .properties
+                .unwrap()
+                .current,
+            Some(AriaCurrent::Page)
+        );
+        assert_eq!(
+            ui.tree.kind(keyed(ui, "pagination_page")),
+            Some(&NodeKind::Text(status.into()))
+        );
+    };
+    let ellipses = |ui: &FretTester| {
+        Finder::Key("pagination_ellipsis")
+            .find(&ui.snapshot())
+            .len()
+    };
+    let assert_disabled = |ui: &FretTester, label| {
+        let [arrow] = button(label).find(&ui.snapshot()).try_into().unwrap();
+        assert!(ui.tree.pseudo_state(arrow).contains(PseudoState::DISABLED));
+    };
+
+    assert_page(&ui, "Page 6", "6 / 12");
+    assert_eq!(ellipses(&ui), 2);
+    assert!(button("Page 3").find(&ui.snapshot()).is_empty());
+    ui.click(&button("Page 12"), true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_page(&ui, "Page 12", "12 / 12");
+    assert_eq!(ellipses(&ui), 1);
+    assert_disabled(&ui, "Next");
+
+    assert!(ui.store.set(count, 4.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_page(&ui, "Page 4", "4 / 4");
+    assert_disabled(&ui, "Next");
+    assert_eq!(ellipses(&ui), 0);
+    ui.click(&button("Previous"), true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_page(&ui, "Page 3", "3 / 4");
+
+    assert!(ui.store.set(show_pages, false.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(button("Page 3").find(&ui.snapshot()).is_empty());
+    assert_eq!(
+        ui.tree.kind(keyed(&ui, "pagination_page")),
+        Some(&NodeKind::Text("3 / 4".into()))
+    );
+
+    assert!(ui.store.set(count, 0.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_disabled(&ui, "Previous");
+    assert_disabled(&ui, "Next");
+    assert!(button("Page 1").find(&ui.snapshot()).is_empty());
+    assert_eq!(
+        ui.tree.kind(keyed(&ui, "pagination_page")),
+        Some(&NodeKind::Text("0 / 0".into()))
+    );
+}
+
+#[test]
+fn select_respects_close_policy_and_still_dismisses_on_escape() {
+    use fret_core::semantics::SemanticsFlags;
+
+    for (policy, stays_open) in [("", false), (", close_on_select: false", true)] {
+        let mut ui = mount_registry_fixture(
+            "app",
+            "Fixture",
+            format!(
+                r#"@fret(1)
+                import "themes/dark.fret"
+                import "components/select.fret"
+                template Fixture {{
+                    state choice: RowKey? = "Pine"
+                    state open: Bool = false
+                    col {{
+                        width: 280px
+                        height: 280px
+                        bg: $(surface.base)
+                        Select(value <=> choice, open <=> open, items: ["Pine", "Oak", "Birch"]{policy})
+                    }}
+                }}"#
+            ),
+            (280.0, 280.0),
+            DataStore::new(),
+        );
+        ui.pump(Duration::ZERO).unwrap();
+        ui.click(&Finder::Key("select_trigger"), true).unwrap();
+        ui.pump(Duration::from_millis(160)).unwrap();
+        let panel = keyed(&ui, "select_options");
+        assert!(ui.tree.layers().contains(panel));
+        ui.click(
+            &Finder::Role(SemanticsRole::Option).and(Finder::Label("Oak")),
+            true,
+        )
+        .unwrap();
+        ui.pump(Duration::from_millis(160)).unwrap();
+        let select = ui.base.control(keyed(&ui, "select")).unwrap();
+        let trigger = keyed(&ui, "select_trigger");
+        let expanded = |ui: &FretTester| {
+            ui.tree
+                .semantic_node(trigger)
+                .unwrap()
+                .flags
+                .contains(SemanticsFlags::EXPANDED)
+        };
+        assert_eq!(
+            ui.base.state(select).unwrap().accepted_value().as_str(),
+            Some("Oak")
+        );
+        assert_eq!(expanded(&ui), stays_open);
+        if stays_open {
+            assert!(ui.tree.layers().contains(panel));
+            key(&mut ui, KeyCode::Escape);
+            ui.pump(Duration::from_millis(160)).unwrap();
+            assert!(!expanded(&ui));
+            assert_eq!(ui.tree.focused(), Some(trigger));
+        }
+    }
+}
+
+#[test]
+fn checkable_menu_entries_can_override_the_enclosing_close_policy() {
+    for (registry, module, template, label_param, radio, trigger_slot) in [
+        ("app", "menu", "Menu", "trigger_label", r#""radio""#, ""),
+        (
+            "studio",
+            "context_menu",
+            "ContextMenu",
+            "label",
+            "Radio",
+            r#"slot trigger { text("Options") }"#,
+        ),
+    ] {
+        let mut ui = mount_registry_fixture(
+            registry,
+            "Fixture",
+            format!(
+                r#"@fret(1)
+                import "themes/dark.fret"
+                import "components/{module}.fret"
+                template Fixture {{
+                    col {{
+                        width: 320px
+                        height: 240px
+                        bg: $(surface.base)
+                        {template}({label_param}: "Options", close_on_select: false, items: [
+                            {{ id: "check", label: "Show guides", default_checked: false }},
+                            {{ id: "radio", label: "Snap to grid", kind: {radio}, close_on_select: true }},
+                        ]) {{ {trigger_slot} }}
+                    }}
+                }}"#
+            ),
+            (320.0, 240.0),
+            DataStore::new(),
+        );
+        ui.pump(Duration::ZERO).unwrap();
+        ui.click(&Finder::Key("menu_trigger"), true).unwrap();
+        ui.pump(Duration::from_millis(160)).unwrap();
+        let [checkbox] = Finder::Role(SemanticsRole::MenuItemCheckBox)
+            .find(&ui.snapshot())
+            .try_into()
+            .unwrap();
+        let menu = Finder::Role(SemanticsRole::Menu);
+        assert_eq!(ui.tree.focused(), Some(checkbox));
+        key(&mut ui, KeyCode::Enter);
+        ui.pump(Duration::ZERO).unwrap();
+        assert!(
+            ui.tree
+                .pseudo_state(checkbox)
+                .contains(PseudoState::CHECKED)
+        );
+        assert_eq!(menu.find(&ui.snapshot()).len(), 1);
+
+        ui.click(&Finder::Role(SemanticsRole::MenuItemRadio), true)
+            .unwrap();
+        ui.pump(Duration::from_millis(160)).unwrap();
+        assert!(menu.find(&ui.snapshot()).is_empty());
+    }
+}
+
+#[test]
+fn number_field_formats_precision_and_commits_a_cleared_nullable_value() {
+    use fret_core::NodeKind;
+
+    let mut ui = mount_registry_fixture(
+        "app",
+        "Fixture",
+        r#"@fret(1)
+        import "themes/dark.fret"
+        import "components/field.fret"
+        template Fixture {
+            state amount: Number? = 1.5
+            col {
+                width: 260px
+                height: 120px
+                bg: $(surface.base)
+                NumberField(value <=> amount, precision: 2, allow_empty: true)
+            }
+        }"#
+        .into(),
+        (260.0, 120.0),
+        DataStore::new(),
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let editor = keyed(&ui, "number_input");
+    assert_eq!(ui.tree.kind(editor), Some(&NodeKind::Text("1.50".into())));
+    ui.click(&Finder::Key("number_input"), true).unwrap();
+    assert!(ui.tree.set_text_selection_utf16(editor, [0, 4]));
+    key(&mut ui, KeyCode::Backspace);
+    key(&mut ui, KeyCode::Enter);
+    ui.pump(Duration::ZERO).unwrap();
+    let number = ui.tree.parent(keyed(&ui, "number_frame")).unwrap();
+    let control = ui.base.control(number).unwrap();
+    assert_eq!(
+        ui.base.state(control).unwrap().accepted_value(),
+        &UiValue::Null
+    );
+}
+
+#[test]
+fn file_dropzone_keyboard_browse_and_invalid_drag_feedback_are_distinct() {
+    use fret_render::BorderStyle;
+
+    let mut store = DataStore::new();
+    let disabled = store.path("disabled");
+    let invalid = store.path("invalid");
+    assert!(store.set(disabled, false.into()));
+    assert!(store.set(invalid, false.into()));
+    let mut ui = mount_registry_fixture(
+        "app",
+        "Fixture",
+        r#"@fret(1)
+        import "themes/dark.fret"
+        import "components/file_dropzone.fret"
+        extern readonly disabled: Bool
+        extern readonly invalid: Bool
+        action browse()
+        template Fixture {
+            col {
+                width: 320px
+                height: 220px
+                bg: $(surface.base)
+                FileDropzone(show_browse: true, disabled: disabled, invalid: invalid) {
+                    on browse => emit browse()
+                }
+            }
+        }"#
+        .into(),
+        (320.0, 220.0),
+        store,
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let zone = keyed(&ui, "file_dropzone");
+    let [browse] = Finder::Role(SemanticsRole::Button)
+        .and(Finder::Label("Browse files"))
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap();
+    let hint = keyed(&ui, "file_dropzone_keyboard_hint");
+    assert_eq!(
+        ui.tree.semantic_node(browse).unwrap().described_by,
+        Some(hint)
+    );
+    key(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(browse));
+    key(&mut ui, KeyCode::Enter);
+    let actions = ui.take_output().actions;
+    assert_trigger(&ui, &actions, browse, "browse");
+
+    let hover = |ui: &mut FretTester| {
+        let bounds = ui.tree.bounds(zone).unwrap();
+        ui.dispatch(InputEvent::ExternalFileHover {
+            paths: vec![PathBuf::from("image.png")],
+            point: [bounds.x + 4.0, bounds.y + 4.0],
+        });
+        ui.pump(Duration::from_millis(100)).unwrap();
+    };
+    let border = |style: &fret_core::NodeStyle| {
+        style
+            .decoration
+            .as_ref()
+            .map_or(BorderStyle::Solid, |decoration| decoration.border_style)
+    };
+    let resting = ui.tree.style(zone).unwrap();
+    assert_eq!(border(&resting), BorderStyle::Dashed);
+    hover(&mut ui);
+    let dragging = ui.tree.style(zone).unwrap();
+    assert_ne!(dragging.background, resting.background);
+    assert_eq!(border(&dragging), BorderStyle::Solid);
+    assert!(ui.store.set(invalid, true.into()));
+    hover(&mut ui);
+    let invalid_drag = ui.tree.style(zone).unwrap();
+    assert_ne!(invalid_drag.background, dragging.background);
+    assert_eq!(border(&invalid_drag), BorderStyle::Solid);
+    assert!(ui.store.set(disabled, true.into()));
+    hover(&mut ui);
+    assert_ne!(
+        ui.tree.style(zone).unwrap().background,
+        invalid_drag.background
+    );
+    assert!(!ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
+}
+
+#[test]
+fn party_damage_trail_and_timeline_track_states_follow_host_updates() {
+    use fret_data::asset::{CompositeAssetProvider, MemoryAssetProvider};
+    use fret_ui_assets::BuiltinAssetProvider;
+
+    let source = r#"@fret(1)
+    import "@fret-ui/studio/themes/dark.fret"
+    import "@fret-ui/studio/components/timeline_editor.fret"
+    import "@fret-ui/game/components/party_frame.fret"
+    extern readonly downed: Bool
+    template Fixture {
+        row {
+            width: 704px
+            height: 220px
+            bg: $(surface.base)
+            PartyFrame(members: [{ id: "scout", name: "Avery", role_label: "Scout",
+                health: 0.4, ghost: 0.75, shield: 0.2, downed: downed }])
+            TimelineEditor(rows: [
+                { id: "muted", label: "Position", top: 0px, height: 28px, group: false,
+                  child: false, collapsed: false, muted: downed, locked: false, selected: false },
+                { id: "locked", label: "Rotation", top: 28px, height: 28px, group: false,
+                  child: false, collapsed: false, muted: false, locked: downed, selected: false },
+            ]) { root { width: 420px; height: 220px } }
+        }
+    }"#;
+    let mut memory = MemoryAssetProvider::default();
+    let uri = AssetUri::new("party_timeline_fixture.fret").unwrap();
+    memory
+        .insert(uri.as_str(), AssetBytes::Static(source.as_bytes()))
+        .unwrap();
+    let mut assets = CompositeAssetProvider::new(memory, BuiltinAssetProvider::new()).unwrap();
+    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
+        panic!("embedded registry fixture must load synchronously");
+    };
+    let mut store = DataStore::new();
+    let downed = store.path("downed");
+    assert!(store.set(downed, false.into()));
+    let mut ui = mount_registry_blueprint("studio", "Fixture", blueprint, (704.0, 220.0), store);
+    ui.pump(Duration::ZERO).unwrap();
+    let [health] = Finder::Role(SemanticsRole::ProgressIndicator)
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap();
+    let track = ui.tree.children(health)[1];
+    let ghost = ui.tree.children(track)[0];
+    let trail_fraction = |ui: &FretTester| {
+        let width = ui.tree.bounds(ghost).unwrap().width;
+        ui.tree.visual_bounds(ghost).map_or(0.0, |bar| bar.width) / width
+    };
+    let initial_trail = trail_fraction(&ui);
+    assert!((initial_trail - 0.75).abs() < 0.001, "{initial_trail}");
+
+    assert!(ui.store.set(downed, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(trail_fraction(&ui), 0.0);
+    assert_eq!(
+        ui.tree
+            .semantic_node(health)
+            .unwrap()
+            .numeric
+            .unwrap()
+            .value,
+        0.0
+    );
+    let snapshot = ui.snapshot();
+    for label in ["Downed", "Position, muted", "Rotation, locked"] {
+        assert_eq!(Finder::Label(label).find(&snapshot).len(), 1, "{label}");
+    }
+    assert_ne!(keyed(&ui, "timeline_mute"), keyed(&ui, "timeline_lock"));
+}
+
+#[test]
 fn menu_checks_settle_with_host_receipts_and_local_defaults() {
     use fret_base::{WriteOutcome, WriteRejection};
     use fret_core::semantics::{SemanticsFlags, SemanticsRole};

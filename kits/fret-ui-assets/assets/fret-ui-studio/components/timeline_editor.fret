@@ -1,5 +1,7 @@
 @fret(1)
 
+import "@fret-ui/icons/index.fret" as icons
+
 export struct TimelineTrackRow {
     id: String
     label: String
@@ -62,7 +64,7 @@ layer components {
         border-bottom-width: 1
         border-color: $(border.separator)
     }
-    style (.studio-timeline-readout, .studio-timeline-cue, .studio-timeline-mode-label, .studio-timeline-heading, .studio-timeline-track) {
+    style (.studio-timeline-readout, .studio-timeline-cue, .studio-timeline-mode-label, .studio-timeline-heading, .studio-timeline-track-label) {
         color: $(text.secondary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
@@ -193,7 +195,8 @@ layer components {
         position: "absolute"
         inset-start: 0px
         width: 100%
-        color: $(text.secondary)
+        align-items: "center"
+        gap: $(space.xs)
         padding-start: $(space.lg)
         padding-end: $(space.sm)
         border-bottom-width: 1
@@ -202,19 +205,33 @@ layer components {
     style (.studio-timeline-track.child) {
         padding-start: $(space.lg) * 2
     }
-    style (.studio-timeline-track.muted) {
-        color: $(text.muted)
-    }
     style (.studio-timeline-track.group) {
-        font-weight: 600
-        color: $(text.primary)
         bg: $(surface.section)
     }
     style (.studio-timeline-track.selected) {
-        color: $(text.primary)
         bg: $(accent.subtle)
         border-start-width: 1
         border-color: $(accent.text)
+    }
+    style (.studio-timeline-track-label.group) {
+        font-weight: 600
+    }
+    style (.studio-timeline-track-label.emphasized:not(.muted)) {
+        color: $(text.primary)
+    }
+    style (.studio-timeline-track-label.muted) {
+        color: $(text.muted)
+    }
+    style (.studio-timeline-track-mark) {
+        width: 12px
+        height: 12px
+        flex-shrink: 0
+        pointer-filter: "ignore-tree"
+        color: $(text.secondary)
+        stroke-width: 2.5
+    }
+    style (.studio-timeline-track-mark.locked) {
+        color: $(status.warning)
     }
     style (.studio-timeline-canvas) {
         bg: $(surface.input)
@@ -267,11 +284,38 @@ export template DopeSheet {
                 class: "studio-timeline-rail"
                 width: track_width
                 for track in (rows) key (track.id) {
-                    text(track.label) @class(group, track.group) @class(child, track.child) @class(selected, track.selected) @class(muted, track.muted || track.locked) {
+                    row &timeline_track @class(group, track.group) @class(child, track.child) @class(selected, track.selected) {
                         class: "studio-timeline-track"
                         inset-top: track.top
                         height: track.height
-                        aria-label: f"{track.label}{track.muted ? ", muted" : ""}{track.locked ? ", locked" : ""}{track.collapsed ? ", collapsed" : ""}"
+                        if (track.group || track.collapsed) {
+                            icon {
+                                key: "timeline_disclosure"
+                                class: "studio-timeline-track-mark"
+                                path: track.collapsed ? $(icons::icon.chevron-right) : $(icons::icon.chevron-down)
+                                mirror-rtl: track.collapsed
+                            }
+                        }
+                        text(track.label) @class(group, track.group) @class(emphasized, track.group || track.selected) @class(muted, track.muted) {
+                            class: "studio-timeline-track-label"
+                            width: 0px
+                            flex-grow: 1
+                            aria-label: f"{track.label}{track.muted ? ", muted" : ""}{track.locked ? ", locked" : ""}{track.collapsed ? ", collapsed" : ""}"
+                        }
+                        if (track.muted) {
+                            icon {
+                                key: "timeline_mute"
+                                class: "studio-timeline-track-mark"
+                                path: $(icons::icon.volume-off)
+                            }
+                        }
+                        if (track.locked) {
+                            icon {
+                                key: "timeline_lock"
+                                class: "studio-timeline-track-mark locked"
+                                path: $(icons::icon.lock)
+                            }
+                        }
                     }
                 }
             }
@@ -301,7 +345,7 @@ export template CurveEditor {
                 width: track_width
                 slot channels {
                     text("Value") {
-                        class: "studio-timeline-track"
+                        class: "studio-timeline-track studio-timeline-track-label"
                         inset-top: 0px
                         height: $(density.row)
                         padding-start: $(space.lg)

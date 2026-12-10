@@ -7,8 +7,11 @@ use std::{
 
 use serde_json::{Value, json};
 
-const SKILL: &str = include_str!("../../../skills/fret-authoring/SKILL.md");
-const QUICKREF: &str = include_str!("../../../skills/fret-authoring/references/ebnf-quickref.md");
+const SKILL: &str = include_str!("../../../.agents/skills/fret-authoring/SKILL.md");
+const BEST_PRACTICES: &str =
+    include_str!("../../../.agents/skills/fret-authoring/references/best-practices.md");
+const QUICKREF: &str =
+    include_str!("../../../.agents/skills/fret-authoring/references/ebnf-quickref.md");
 const CLI_README: &str = include_str!("../README.md");
 const ROUTING_SNIPPET: &str = include_str!("../../../docs/ai/AGENTS-snippet.md");
 const COOKBOOK: &str = include_str!("../../../docs/custom-controls-cookbook.md");
@@ -123,6 +126,52 @@ fn skill_is_under_300_lines_and_cli_examples_preview_cleanly() {
         check(dir.path(), &file);
         let report = preview(dir.path(), &file);
         assert_clean_preview(&report);
+    }
+}
+
+fn exported_entry(source: &str) -> Option<&str> {
+    source.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("export template ")?;
+        rest.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .next()
+            .filter(|name| !name.is_empty())
+    })
+}
+
+#[test]
+fn authoring_skill_and_best_practices_fret_blocks_check_and_preview_cleanly() {
+    for (doc_name, doc) in [("SKILL.md", SKILL), ("best-practices.md", BEST_PRACTICES)] {
+        let blocks = fenced_blocks(doc, "fret");
+        assert!(
+            !blocks.is_empty(),
+            "expected runnable fret blocks in {doc_name}"
+        );
+        for (index, source) in blocks.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let stem = doc_name.to_ascii_lowercase().replace(['.', '-'], "_");
+            let file = format!("{stem}_{}.fret", index + 1);
+            fs::write(dir.path().join(&file), source).unwrap();
+            let entry = exported_entry(source);
+            let mut check_args = vec!["check", &file, "--builtin", "--deny-warnings"];
+            let mut preview_args = vec![
+                "preview",
+                &file,
+                "--builtin",
+                "--check",
+                "--backend",
+                "cpu",
+                "--format",
+                "json",
+            ];
+            if let Some(entry) = entry {
+                check_args.extend(["--entry", entry]);
+                preview_args.extend(["--entry", entry]);
+            }
+            let output = fret(dir.path(), &check_args).output().unwrap();
+            stdout(&output, &check_args);
+            let report = fret_json(dir.path(), &preview_args);
+            assert_clean_preview(&report);
+        }
     }
 }
 
@@ -255,7 +304,7 @@ fn structured_content(response: &Value) -> &Value {
 
 #[test]
 fn downstream_hud_patch_can_be_previewed_committed_and_rolled_back() {
-    assert!(ROUTING_SNIPPET.contains("`skills/fret-authoring/SKILL.md`"));
+    assert!(ROUTING_SNIPPET.contains("`.agents/skills/fret-authoring/SKILL.md`"));
     let hud = fenced_blocks(CLI_README, "fret")
         .into_iter()
         .find(|block| block.contains("\ntemplate GameHud {"))

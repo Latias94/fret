@@ -1,4 +1,4 @@
-//! Offscreen `Rgba8UnormSrgb` rendering, golden fixtures, and pixel comparison.
+//! Offscreen rendering, straight-alpha sRGB golden fixtures, and pixel comparison.
 
 use std::{
     borrow::Cow,
@@ -174,12 +174,36 @@ pub struct RgbaImage {
 }
 
 impl RgbaImage {
-    /// Builds an expected image from RGBA8 sRGB bytes in top-to-bottom row order.
+    /// Builds an expected image from straight-alpha RGBA8 sRGB bytes in top-to-bottom row order.
     pub fn from_rgba8(size: [u32; 2], bytes: Vec<u8>) -> Result<Self, GoldenError> {
         if image_len(size)? != bytes.len() {
             return Err(GoldenError::Size(size));
         }
         Ok(Self { size, bytes })
+    }
+
+    #[cfg(feature = "golden")]
+    fn from_premultiplied_srgb(size: [u32; 2], mut bytes: Vec<u8>) -> Self {
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            let [r, g, b, a] = *pixel;
+            match a {
+                0 => *pixel = [0; 4],
+                255 => {}
+                alpha => {
+                    let [red, green, blue, opacity] = Color::from_srgb8(r, g, b, alpha).to_array();
+                    // RGB and alpha round independently. Preserve white at the low end of the alpha bin.
+                    let white_floor = encode_srgb8((f32::from(alpha) - 0.5) / 255.0);
+                    for (channel, linear) in pixel[..3].iter_mut().zip([red, green, blue]) {
+                        *channel = if *channel >= white_floor {
+                            255
+                        } else {
+                            encode_srgb8(linear / opacity)
+                        };
+                    }
+                }
+            }
+        }
+        Self { size, bytes }
     }
 
     pub fn size(&self) -> [u32; 2] {
@@ -276,6 +300,16 @@ impl RgbaImage {
         writer.finish()?;
         Ok(())
     }
+}
+
+#[cfg(feature = "golden")]
+fn encode_srgb8(linear: f32) -> u8 {
+    let encoded = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round() as u8
 }
 
 fn image_len([width, height]: [u32; 2]) -> Result<usize, GoldenError> {
@@ -411,7 +445,8 @@ impl Capture {
 
     /// Compares both renderers' sRGB bytes. Only edge pixels use the supplied outlier
     /// budget. Flat pixels must all meet a channel delta of at most two bytes.
-    /// Use an opaque surface for shared alpha semantics.
+    /// Both captures use straight alpha. Pixels from a translucent GPU target may lose
+    /// precision when recovering straight RGB from the quantized attachment.
     pub fn assert_cpu_parity(
         &self,
         scene: &str,
@@ -676,7 +711,7 @@ impl GoldenRenderer {
         }
         let bytes = readback.read(&self.device, &self.queue, encoder, &target)?;
         Ok(Capture {
-            image: RgbaImage { size, bytes },
+            image: RgbaImage::from_premultiplied_srgb(size, bytes),
             stats,
             logical_size: [width as f32 / scale, height as f32 / scale],
             adapter: self.adapter.clone(),
@@ -810,7 +845,7 @@ impl GoldenRenderer {
         }
         let bytes = readback.read(&self.device, &self.queue, encoder, &target)?;
         Ok(Capture {
-            image: RgbaImage { size, bytes },
+            image: RgbaImage::from_premultiplied_srgb(size, bytes),
             stats,
             logical_size: logical,
             adapter: self.adapter.clone(),
@@ -1080,6 +1115,62 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[cfg(feature = "golden")]
+    #[test]
+    fn gpu_readback_unpremultiplies_in_linear_light_and_preserves_alpha_endpoints() {
+        let image = RgbaImage::from_premultiplied_srgb(
+            [4, 1],
+            [
+                [1, 99, 137, 128],
+                [237, 137, 1, 217],
+                [1, 99, 137, 255],
+                [1, 2, 3, 0],
+            ]
+            .concat(),
+        );
+        assert_eq!(image.pixel(0, 0), Some([2, 137, 187, 128]));
+        assert_eq!(image.pixel(1, 0), Some([255, 148, 1, 217]));
+        assert_eq!(image.pixel(2, 0), Some([1, 99, 137, 255]));
+        assert_eq!(image.pixel(3, 0), Some([0; 4]));
+    }
+
+    #[cfg(all(feature = "golden", not(target_arch = "wasm32")))]
+    #[test]
+    fn transparent_canvas_capture_matches_straight_alpha_cpu_pixels() {
+        let source = r#"@fret(1)
+template Scene {
+    row {
+        width: 24px
+        height: 8px
+        box { width: 8px; height: 8px; bg: #fff; opacity: 0.85 }
+        box { width: 8px; height: 8px; bg: #0f0 }
+    }
+}
+"#;
+        let mut ui = FretTester::mount(
+            fret_data::parse_blueprint(source).unwrap(),
+            "Scene",
+            (24.0, 8.0),
+            &[],
+        )
+        .unwrap();
+        ui.pump(std::time::Duration::ZERO).unwrap();
+
+        let cpu = CpuGoldenRenderer::default().capture(&ui).unwrap().image;
+        assert_eq!(cpu.pixel(4, 4), Some([255, 255, 255, 217]));
+        assert_eq!(cpu.pixel(12, 4), Some([0, 255, 0, 255]));
+        assert_eq!(cpu.pixel(20, 4), Some([0, 0, 0, 0]));
+
+        let mut gpu = GoldenRenderer::new().unwrap();
+        let mounted = gpu.capture(&ui, cpu.size()).unwrap().image;
+        assert_eq!(mounted.pixel(4, 4), cpu.pixel(4, 4));
+        assert_eq!(mounted, cpu);
+        let raw = gpu
+            .capture_draw_list(ui.draw_list(), cpu.size(), 1.0)
+            .unwrap();
+        assert_eq!(raw.image, cpu);
+    }
 
     #[test]
     fn pixel_probes_respect_scale_clipping_and_channel_tolerance() {

@@ -42,6 +42,7 @@ DOC_SECTIONS = (
     ("Overview", (("Why Fret?", "why-fret.md"),)),
     ("Authoring", (
         ("Frozen `@fret(1)` EBNF quick reference", "ebnf-quickref.md"),
+        ("Layout & DSL best practices", "best-practices.md"),
         ("The `.fret` language specification", "fret-language-spec.md"),
         ("Authoring recipes", "recipes.md"),
         ("Design system", "design-system.md"),
@@ -149,8 +150,8 @@ def build_docs(out_dir: Path) -> None:
     docs = out_dir / "docs"
     for source in sorted((ROOT / "docs").rglob("*.md")):
         copy_file(source, docs / source.relative_to(ROOT / "docs"))
-    references = ROOT / "skills/fret-authoring/references"
-    for name in ("ebnf-quickref.md", "recipes.md"):
+    references = ROOT / ".agents/skills/fret-authoring/references"
+    for name in ("ebnf-quickref.md", "best-practices.md", "recipes.md"):
         copy_file(references / name, docs / name)
 
     index = [

@@ -31,11 +31,11 @@ style (.studio-outliner-row:selected) {
 style (.studio-outliner-row:selected:hover) {
     bg: mix($(surface.selected-secondary), $(surface.hover), 0.35)
 }
-style (.studio-outliner-row:selected:is(:focus, :focus-within)) {
+style (.studio-outliner-row:selected:is(:focus, :focus-within, [data-tree-focused="true"])) {
     bg: $(accent.subtle)
     border-color: $(accent.text)
 }
-style (.studio-outliner-row:selected:is(:focus, :focus-within):hover) {
+style (.studio-outliner-row:selected:is(:focus, :focus-within, [data-tree-focused="true"]):hover) {
     bg: mix($(accent.subtle), $(surface.hover), 0.35)
 }
 style (.studio-outliner-row[data-active="true"]:not(:focus-visible, [data-drop-zone])) {

@@ -45,6 +45,8 @@ export struct PartyMember {
     role_label: String
     status: String = ""
     health: Number = 1
+    /// Trailing health fraction supplied by the host during damage recovery.
+    ghost: Number? = null
     shield: Number = 0
     leader: Bool = false
     downed: Bool = false
@@ -85,7 +87,7 @@ export template PartyFrame {
                     }
                 }
                 VitalBar(
-                    label: health_label, current: health, ghost: health, shield: shield,
+                    label: health_label, current: health, ghost: downed ? 0 : member.ghost, shield: shield,
                     readout: f"{health * 100:.0}%",
                 )
             }

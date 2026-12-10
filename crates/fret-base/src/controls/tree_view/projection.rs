@@ -3,6 +3,16 @@ use crate::{ControlProjector, projector::Projection, runtime::ControlState};
 use super::*;
 
 impl TreeView {
+    fn focus_within(tree: &UiTree, root: NodeId) -> bool {
+        tree.window_has_focus(tree.interaction_root(root))
+            && (tree
+                .pseudo_state(root)
+                .intersects(PseudoState::FOCUSED | PseudoState::FOCUS_WITHIN)
+                || tree
+                    .focused_seats()
+                    .any(|(_, node)| tree.interaction_mount_live(node) && within(tree, node, root)))
+    }
+
     pub(crate) fn project(
         &self,
         projector: &ControlProjector,
@@ -23,6 +33,7 @@ impl TreeView {
         let Some(rows) = &self.rows else {
             return;
         };
+        let tree_focused = Self::focus_within(tree, control.root);
         let cursor = |entry: &Entry| {
             Some(LogicalFocusRow {
                 key: entry.row.key.clone(),
@@ -64,6 +75,9 @@ impl TreeView {
                 ..Default::default()
             };
             row.attr("data-depth", info.depth.to_string());
+            if tree_focused {
+                row.attr("data-tree-focused", "true");
+            }
             if editing == Some(key) {
                 row.attr("data-editing", "true");
             }
@@ -144,6 +158,28 @@ impl TreeView {
 }
 
 impl BaseRuntime {
+    pub(in crate::runtime) fn sync_tree_view_focus(&mut self, tree: &mut UiTree) {
+        let changed: smallvec::SmallVec<[ControlId; 2]> = self
+            .tree_views
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let Some(row) = self
+                    .tree_view(id)
+                    .and_then(|view| view.rows.as_ref())
+                    .and_then(|rows| rows.live.values().next())
+                else {
+                    return false;
+                };
+                (tree.state_attr(row.item, "data-tree-focused") == Some("true"))
+                    != TreeView::focus_within(tree, self.controls[id].root)
+            })
+            .collect();
+        for id in changed {
+            self.project(tree, id);
+        }
+    }
+
     pub(in crate::runtime) fn sync_tree_view(&mut self, tree: &mut UiTree, id: ControlId) {
         let control = &mut self.controls[id];
         let Behavior::TreeView(view) = &mut control.behavior else {

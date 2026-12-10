@@ -5,7 +5,7 @@
 
 use fret_base::{BaseRuntime, ControlKind, PartId};
 use fret_core::{
-    NodeId, OccupantId, PseudoState, SeatId, UiTree,
+    EditMode, NodeId, OccupantId, PseudoState, SeatId, UiTree,
     behaviors::{Interaction, LayerKind},
     paint::PaintCache,
     semantics::{SemanticsFlags, SemanticsRole},
@@ -266,6 +266,55 @@ fn inspect_focus_frame(
     Some(finding)
 }
 
+/// Companion check for `FRT-RT-009` after disabling a settled high-contrast control.
+/// Supply aligned RGBA8 samples of the same control on the same backdrop, with all
+/// other states held constant. Include the border, surface, and label in the crop.
+/// Samples can come from either renderer, including a surface with author-defined paint.
+pub fn inspect_high_contrast_disabled(
+    tree: &UiTree,
+    node: NodeId,
+    enabled: &[[u8; 4]],
+    disabled: &[[u8; 4]],
+) -> OracleFinding {
+    let mut guards = Vec::new();
+    if !tree.semantic_flags(node).contains(SemanticsFlags::DISABLED) {
+        guards.push("disabled_state_missing".into());
+    }
+    let opacity = tree.style(node).map(|style| style.opacity);
+    if !tree.is_painted(node) || opacity == Some(0.0) {
+        guards.push("disabled_control_hidden".into());
+    }
+    if enabled.is_empty() || enabled.len() != disabled.len() {
+        guards.push("incomparable_control_samples".into());
+    } else if enabled
+        .iter()
+        .zip(disabled)
+        .all(|(a, b)| a == b || (a[3] == 0 && b[3] == 0))
+    {
+        guards.push("no_visible_disabled_state_change".into());
+    }
+
+    let (verdict, message) = if guards.is_empty() {
+        (
+            OracleVerdict::Pass,
+            "High-contrast disabled paint differs from the enabled state",
+        )
+    } else {
+        (
+            OracleVerdict::Fail,
+            "High-contrast probe could not verify a visible disabled appearance",
+        )
+    };
+    OracleFinding::new(
+        "high-contrast-disabled-state",
+        verdict,
+        OracleStatus::Enforced,
+        message,
+        Measurements::Constraints { guards },
+    )
+    .at(tree, node)
+}
+
 /// Captured multi-channel scrub before/after values for `FRT-RT-010`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixedChannelScrubObservation {
@@ -286,11 +335,124 @@ pub fn inspect_mixed_channel_scrub(
     tree: Option<&UiTree>,
     node: Option<NodeId>,
 ) -> OracleFinding {
-    let tol = if observation.tolerance.is_finite() && observation.tolerance > 0.0 {
-        observation.tolerance
+    mixed_channel_finding(
+        mixed_channel_guards(observation),
+        "Mixed-channel scrub preserved initial offsets across all channels",
+        "Mixed-channel scrub failed to preserve per-channel relative edits",
+        tree.zip(node),
+    )
+}
+
+/// Companion check for `FRT-RT-010` for one keyboard, wheel, or accessibility step.
+/// Supply the emitted edit and the independently expected signed delta in `observation`.
+pub fn inspect_mixed_channel_step(
+    observation: &MixedChannelScrubObservation,
+    mode: &EditMode,
+    tree: Option<&UiTree>,
+    node: Option<NodeId>,
+) -> OracleFinding {
+    let mut guards = mixed_channel_guards(observation);
+    let tol = comparison_tolerance(observation.tolerance);
+    match (mode, observation.expected_delta, observation.expected_scale) {
+        (EditMode::RelativeDelta(delta), Some(expected), None)
+            if expected.is_finite() && delta.is_finite() && (*delta - expected).abs() <= tol => {}
+        _ => guards.push("expected_relative_step_delta".into()),
+    }
+    mixed_channel_finding(
+        guards,
+        "Mixed-channel step emitted a relative edit and preserved the channel offsets",
+        "Mixed-channel step intent or settled values differ from the expected relative edit",
+        tree.zip(node),
+    )
+}
+
+/// Captured values from a single-axis proportional drag with an unclamped preview and a vetoed
+/// commit. Include every axis in the same order in each sample, including zero-valued axes.
+#[derive(Debug, Clone, Copy)]
+pub struct ProportionalLockObservation<'a> {
+    pub initial_values: &'a [f64],
+    pub preview_values: &'a [f64],
+    pub accepted_while_pending: &'a [f64],
+    pub displayed_after_rejection: &'a [f64],
+    pub accepted_after_rejection: &'a [f64],
+    /// Ratio expected from the injected horizontal travel, independent of the observed edits.
+    pub expected_ratio: f64,
+    /// Per-axis absolute tolerance (defaults to `1e-4` if non-positive or non-finite).
+    pub tolerance: f64,
+}
+
+/// Companion check for `FRT-RT-010` for the group preview, pending truth, and rejection
+/// of a single-axis proportional drag. The pending and rejected samples are whole frames.
+pub fn inspect_proportional_lock(
+    observation: &ProportionalLockObservation<'_>,
+    tree: Option<&UiTree>,
+    node: Option<NodeId>,
+) -> OracleFinding {
+    let initial = observation.initial_values;
+    let samples = [
+        observation.preview_values,
+        observation.accepted_while_pending,
+        observation.displayed_after_rejection,
+        observation.accepted_after_rejection,
+    ];
+    let ratio = observation.expected_ratio;
+    let tol = comparison_tolerance(observation.tolerance);
+    let matches_initial = |values: &[f64]| {
+        initial
+            .iter()
+            .zip(values)
+            .all(|(initial, current)| (initial - current).abs() <= tol)
+    };
+    let mut guards = Vec::new();
+    if initial.len() < 2 || samples.iter().any(|sample| sample.len() != initial.len()) {
+        guards.push("channel_count_mismatch".into());
+    } else if !samples
+        .into_iter()
+        .chain([initial])
+        .flatten()
+        .all(|v| v.is_finite())
+    {
+        guards.push("non_finite_channel_value".into());
+    } else {
+        if !ratio.is_finite() || ratio <= 0.0 {
+            guards.push("invalid_scale_ratio".into());
+        } else if initial
+            .iter()
+            .zip(observation.preview_values)
+            .any(|(initial, preview)| (initial * ratio - preview).abs() > tol)
+        {
+            guards.push("scale_ratio_drift".into());
+        }
+        if matches_initial(observation.preview_values) {
+            guards.push("no_proportional_movement".into());
+        }
+        if !matches_initial(observation.accepted_while_pending) {
+            guards.push("accepted_axis_changed_before_receipt".into());
+        }
+        if !matches_initial(observation.displayed_after_rejection)
+            || !matches_initial(observation.accepted_after_rejection)
+        {
+            guards.push("axis_not_restored_after_rejection".into());
+        }
+    }
+    mixed_channel_finding(
+        guards,
+        "Single-axis drag scaled the group and rejection restored all axes together",
+        "Proportional drag failed its group preview or atomic rejection contract",
+        tree.zip(node),
+    )
+}
+
+fn comparison_tolerance(tolerance: f64) -> f64 {
+    if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance
     } else {
         1e-4
-    };
+    }
+}
+
+fn mixed_channel_guards(observation: &MixedChannelScrubObservation) -> Vec<String> {
+    let tol = comparison_tolerance(observation.tolerance);
     let mut guards = Vec::new();
     if observation.initial_values.len() < 2
         || observation.initial_values.len() != observation.edited_values.len()
@@ -363,16 +525,19 @@ pub fn inspect_mixed_channel_scrub(
         }
     }
 
+    guards
+}
+
+fn mixed_channel_finding(
+    guards: Vec<String>,
+    pass: &str,
+    fail: &str,
+    location: Option<(&UiTree, NodeId)>,
+) -> OracleFinding {
     let (verdict, message) = if guards.is_empty() {
-        (
-            OracleVerdict::Pass,
-            "Mixed-channel scrub preserved initial offsets across all channels",
-        )
+        (OracleVerdict::Pass, pass)
     } else {
-        (
-            OracleVerdict::Fail,
-            "Mixed-channel scrub failed to preserve per-channel relative edits",
-        )
+        (OracleVerdict::Fail, fail)
     };
     let mut finding = OracleFinding::new(
         "mixed-channel-scrub",
@@ -381,7 +546,7 @@ pub fn inspect_mixed_channel_scrub(
         message,
         Measurements::Constraints { guards },
     );
-    if let (Some(tree), Some(node)) = (tree, node) {
+    if let Some((tree, node)) = location {
         finding = finding.at(tree, node);
     }
     finding

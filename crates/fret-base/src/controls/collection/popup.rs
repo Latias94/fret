@@ -18,6 +18,8 @@ pub(super) struct CollectionOpenRequest {
     frame: u64,
     pub(super) root: OccupantId,
     pub(super) focus_revision: u64,
+    pub(super) command_context: Option<Arc<fret_core::CommandContext>>,
+    opening: Option<u64>,
     pub(super) applied: bool,
 }
 
@@ -27,6 +29,14 @@ impl CollectionOpenRequest {
             && self.origin.target.node == trigger
             && self.origin.is_live(tree)
             && tree.interaction_root(trigger) == self.origin.surface.node
+    }
+
+    pub(super) fn focus_is_current(&self, tree: &UiTree) -> bool {
+        self.focus_revision == tree.focus_revision_for_seat(self.origin.seat())
+            && self
+                .command_context
+                .as_ref()
+                .is_none_or(|context| context.is_valid_in(tree))
     }
 }
 
@@ -49,6 +59,18 @@ impl Collection {
             .as_ref()?
             .route_for(self.open_writer)
             .filter(|route| !matches!(route, WriteRoute::Local))
+    }
+
+    pub(super) fn palette_close_pending(&self, tree: &UiTree) -> bool {
+        self.palette()
+            && self.open_request.as_ref().is_some_and(|request| {
+                !request.open
+                    && request.is_live(tree, request.origin.target.node)
+                    && request.opening
+                        == self
+                            .content
+                            .and_then(|node| tree.layer_open_generation(node))
+            })
     }
 
     /// Returns the requested state and whether its layer still presents in `tree`.
@@ -196,8 +218,18 @@ impl BaseRuntime {
         if !self.collection(id).is_some_and(Collection::multi_combobox) {
             self.cancel(tree, id, false);
         }
-        if !self.present_collection(tree, surface, id, seat, true) {
+        let context = self
+            .collection(id)
+            .filter(|collection| collection.palette())
+            .and_then(|_| {
+                tree.capture_command_context(surface, seat, None)
+                    .map(Arc::new)
+            });
+        if !self.present_collection(tree, surface, id, seat, context) {
             return false;
+        }
+        if let Some(collection) = self.collection_mut(id) {
+            collection.open_request = None;
         }
         self.project(tree, id);
         if let Some(index) = self.collection(id).and_then(Collection::active_index)
@@ -249,7 +281,7 @@ impl BaseRuntime {
         surface: NodeId,
         id: ControlId,
         seat: SeatId,
-        capture_context: bool,
+        context: Option<Arc<fret_core::CommandContext>>,
     ) -> bool {
         let Some(control) = self.state(id) else {
             return false;
@@ -283,21 +315,21 @@ impl BaseRuntime {
             .or(owner)
             .filter(|&node| !within(tree, node, content));
         let input = collection.parts.input;
+        let captured = context.is_some();
         let embedded_context = embedded
             .then(|| {
-                tree.capture_command_context(surface, seat, None)
-                    .map(Arc::new)
+                context.clone().or_else(|| {
+                    tree.capture_command_context(surface, seat, None)
+                        .map(Arc::new)
+                })
             })
             .flatten();
         let layer = if palette {
             let Some(input) = input.filter(|&node| within(tree, node, content)) else {
                 return false;
             };
-            if capture_context
-                && !embedded
-                && let Some(context) = tree.capture_command_context(surface, seat, None)
-            {
-                tree.set_next_layer_command_context(content, Arc::new(context));
+            if !embedded && let Some(context) = context {
+                tree.set_next_layer_command_context(content, context);
             }
             Layer::new(content, LayerKind::Modal).with(|layer| {
                 layer.placement_target =
@@ -361,7 +393,7 @@ impl BaseRuntime {
             }
         }
         collection.embedded_context = embedded_context;
-        collection.opening_seat = if palette && !embedded && !capture_context {
+        collection.opening_seat = if palette && !embedded && !captured {
             tree.focused_seats()
                 .find(|(seat, focus)| {
                     *seat != SeatId::PRIMARY
@@ -595,8 +627,11 @@ impl BaseRuntime {
             .trigger
             .or(collection.parts.input)
             .unwrap_or(root);
+        if !open && collection.palette_close_pending(tree) {
+            return true;
+        }
         if collection.open_request.as_ref().is_some_and(|request| {
-            request.frame == frame
+            (request.frame == frame || open && collection.palette())
                 && request.open == open
                 && request.origin.seat() == seat
                 && request.origin.is_on_surface(surface)
@@ -616,6 +651,12 @@ impl BaseRuntime {
         let tx = TransactionId::allocate();
         let value = UiValue::Bool(open);
         let origin = tree.surface_origin(surface.node);
+        let command_context = (open && collection.palette())
+            .then(|| {
+                tree.capture_command_context(surface.node, seat, None)
+                    .map(Arc::new)
+            })
+            .flatten();
         let mut proposal = CoreEditProposal::absolute(
             tx,
             EditPhase::Commit,
@@ -632,7 +673,7 @@ impl BaseRuntime {
             surface: origin,
             tx,
             point: None,
-            command_context: None,
+            command_context: command_context.clone(),
             payload: Some(value),
         };
         let queued = match route {
@@ -669,6 +710,10 @@ impl BaseRuntime {
                 frame,
                 root,
                 focus_revision: tree.focus_revision_for_seat(seat),
+                command_context,
+                opening: collection
+                    .content
+                    .and_then(|node| tree.layer_open_generation(node)),
                 applied: false,
             });
         }
@@ -693,6 +738,8 @@ impl BaseRuntime {
         let Some(collection) = self.collection_mut(id) else {
             return false;
         };
+        let palette = collection.palette();
+        let palette_close_pending = collection.palette_close_pending(tree);
         let Some(request) = collection
             .open_request
             .as_mut()
@@ -700,12 +747,15 @@ impl BaseRuntime {
         else {
             return false;
         };
-        if request.open
-            && request.is_live(tree, request.origin.target.node)
-            && matches!(outcome, SettlementOutcome::Applied { .. })
+        if matches!(outcome, SettlementOutcome::Applied { .. })
+            && (request.open && (palette || request.is_live(tree, request.origin.target.node))
+                || palette_close_pending)
         {
             request.applied = true;
         } else {
+            if palette_close_pending {
+                collection.execution_frame = None;
+            }
             collection.open_request = None;
         }
         true

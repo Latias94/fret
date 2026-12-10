@@ -1,7 +1,7 @@
 ## Fret authoring
 
 For changes to `.fret` templates, themes, bindings, or control skins, load
-`fret-authoring` before editing. Read `skills/fret-authoring/SKILL.md` from
+`fret-authoring` before editing. Read `.agents/skills/fret-authoring/SKILL.md` from
 the project's pinned Fret checkout, or install that version as an agent skill.
 Keep the skill and the `fret` CLI on the same Fret revision as the project.
 

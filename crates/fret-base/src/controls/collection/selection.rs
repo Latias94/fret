@@ -725,7 +725,7 @@ impl BaseRuntime {
         }
         if collection.palette() {
             let frame = self.frame;
-            if collection.execution_frame == Some(frame) {
+            if collection.execution_frame == Some(frame) || collection.palette_close_pending(tree) {
                 return None;
             }
             if collection.authored_palette {

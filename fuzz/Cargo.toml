@@ -35,9 +35,14 @@ libfuzzer-sys = { version = "0.4", optional = true }
 serde_json = "1"
 
 [dev-dependencies]
+fret-canvas = { path = "../crates/fret-canvas" }
 fret-datetime = { path = "../kits/fret-datetime", default-features = false }
+fret-dockspace = { path = "../kits/fret-dockspace" }
 fret-game = { path = "../kits/fret-game" }
+fret-graph = { path = "../kits/fret-graph" }
+fret-grid = { path = "../kits/fret-grid" }
 fret-table = { path = "../kits/fret-table" }
+fret-timeline = { path = "../kits/fret-timeline" }
 
 [[bin]]
 name = "parse_blueprint"

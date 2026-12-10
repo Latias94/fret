@@ -146,6 +146,45 @@ HARNESS_HTML = r"""<!doctype html>
       return device;
     }
 
+    async function readGpuCornersDirect(canvas) {
+      const context = canvas.getContext('webgpu');
+      const config = context?.getConfiguration?.();
+      const device = config?.device;
+      const canCopy = typeof GPUTextureUsage !== 'undefined'
+        && ((config?.usage ?? 0) & GPUTextureUsage.COPY_SRC) !== 0;
+      if (!device || !canCopy) return null;
+      const texture = context.getCurrentTexture();
+      const encoder = device.createCommandEncoder();
+      const rowStride = 256;
+      const staging = device.createBuffer({
+        size: rowStride * 2,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      try {
+        encoder.copyTextureToBuffer(
+          { texture, origin: { x: 8, y: 8 } },
+          { buffer: staging, offset: 0, bytesPerRow: rowStride },
+          { width: 1, height: 1, depthOrArrayLayers: 1 },
+        );
+        encoder.copyTextureToBuffer(
+          { texture, origin: { x: canvas.width - 8, y: canvas.height - 8 } },
+          { buffer: staging, offset: rowStride, bytesPerRow: rowStride },
+          { width: 1, height: 1, depthOrArrayLayers: 1 },
+        );
+        device.queue.submit([encoder.finish()]);
+        await staging.mapAsync(GPUMapMode.READ);
+        const mapped = new Uint8Array(staging.getMappedRange());
+        const isBgra = typeof config.format === 'string' && config.format.startsWith('bgra');
+        const readPx = (offset) => (isBgra
+          ? [mapped[offset + 2], mapped[offset + 1], mapped[offset], mapped[offset + 3]]
+          : [mapped[offset], mapped[offset + 1], mapped[offset + 2], mapped[offset + 3]]);
+        return [...readPx(0), ...readPx(rowStride)];
+      } finally {
+        try { staging.unmap(); } catch {}
+        staging.destroy();
+      }
+    }
+
     async function presentGpuFrame(presenter, player, canvas) {
       const device = observeGpuDevice(canvas);
       let validationScope = false;
@@ -164,7 +203,13 @@ HARNESS_HTML = r"""<!doctype html>
         const ctx = copy.getContext('2d');
         ctx.drawImage(canvas, 8, 8, 1, 1, 0, 0, 1, 1);
         ctx.drawImage(canvas, canvas.width - 8, canvas.height - 8, 1, 1, 1, 0, 1, 1);
-        const pixels = Array.from(ctx.getImageData(0, 0, 2, 1).data);
+        let pixels = Array.from(ctx.getImageData(0, 0, 2, 1).data);
+        // Headless Linux Chromium software 2D canvases cannot always sample Dawn SwiftShader
+        // mailboxes via drawImage(); fall back to a synchronous WebGPU texture-to-buffer copy.
+        if (pixels.every((byte) => byte === 0)) {
+          const direct = await readGpuCornersDirect(canvas);
+          if (direct) pixels = direct;
+        }
         const drawCalls = draw.draw_calls;
         draw.free?.();
         return { pixels, drawCalls, size: `${canvas.width}x${canvas.height}` };

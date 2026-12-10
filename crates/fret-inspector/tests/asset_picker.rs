@@ -539,6 +539,41 @@ fn independent_skin_browser_selects_ranges_toggles_and_marquee() {
 }
 
 #[test]
+fn asset_browser_highlight_tracks_tree_focus_without_changing_selection() {
+    let mut ui = Cabinet::new(inventory(), "", true);
+    let browser = ui.picker.parts().results;
+    let row = ui.row(CHAIR);
+    let search = ui.node("phrase");
+    assert_eq!(ui.tree.state_attr(row, "data-tree-focused"), None);
+
+    ui.click(CHAIR, Modifiers::default());
+    assert_eq!(ui.selection(), [CHAIR]);
+    assert_eq!(ui.tree.focused(), Some(browser));
+    assert_eq!(
+        ui.tree.semantic_node(browser).unwrap().active_descendant,
+        Some(row)
+    );
+    assert_eq!(ui.tree.state_attr(row, "data-tree-focused"), Some("true"));
+    assert_eq!(
+        ui.tree.state_attr(ui.row(TABLE), "data-tree-focused"),
+        Some("true")
+    );
+
+    let search_point = ui.center(search);
+    ui.down(search_point);
+    ui.up(search_point);
+    assert_eq!(ui.tree.focused(), Some(search));
+    assert_eq!(ui.selection(), [CHAIR]);
+    assert_eq!(ui.tree.state_attr(row, "data-tree-focused"), None);
+    assert!(
+        ui.tree
+            .semantic_flags(row)
+            .contains(SemanticsFlags::SELECTED)
+    );
+    assert!(ui.actions().is_empty());
+}
+
+#[test]
 fn independent_skin_routes_only_compatible_drops_and_can_clear_missing_links() {
     let mut ui = Cabinet::new(inventory(), "archive/missing", false);
     ui.drag_asset(GLASS);
