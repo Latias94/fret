@@ -135,14 +135,34 @@ pub struct HostTypeView<'a> {
 }
 
 impl HostTypeView<'_> {
+    /// Returns the authored nominal type name, if non-empty.
+    pub fn name(&self) -> Option<&str> {
+        let name = self.nominal?.name.as_str();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Returns the enum name and cases in ABI tag order.
     pub fn cases(&self) -> Option<(&str, &HostMembers)> {
         let ty = self.nominal.filter(|ty| ty.kind == NominalTypeKind::Enum)?;
         Some((&ty.name, &ty.members))
     }
 
+    /// Returns the backing `List<T>` type ID when this nominal type is a `VirtualAdapter<T>`.
+    pub fn virtual_adapter_list(&self) -> Option<u16> {
+        let ty = self.nominal.filter(|ty| {
+            ty.kind == NominalTypeKind::Struct
+                && ty.name == "VirtualAdapter"
+                && ty.members.len() == 2
+                && ty.members.iter().all(|(name, _)| name.is_empty())
+        })?;
+        ty.members.first()?.1
+    }
+
     /// Returns the fields and whether they form an anonymous named payload.
     pub fn fields(&self) -> Option<(&HostMembers, bool)> {
+        if self.virtual_adapter_list().is_some() {
+            return None;
+        }
         let ty = self
             .nominal
             .filter(|ty| ty.kind == NominalTypeKind::Struct)?;

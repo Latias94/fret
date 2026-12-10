@@ -38,7 +38,7 @@ component GridViewport(
     anchor_end: Bool,
     inout selection: RowKey? = null,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
-) wraps DataGrid {
+) wraps headless::DataGrid {
     scroll_view(
         key: "data_grid_viewport",
         w: 100%,

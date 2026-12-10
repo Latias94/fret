@@ -137,7 +137,7 @@ component AssetTileGrid<Selection>(
     multiple: Bool,
     initial: Selection,
     inout selection: Selection = initial,
-) wraps headless::Grid {
+) wraps headless::DataGrid {
     event select(value: Selection)
 
     flow(

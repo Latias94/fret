@@ -368,6 +368,58 @@ unknown_knob = true
     let (_, _, diags) = parse_manifest(&fs, "", typo_manifest, None);
     assert!(diags.iter().any(|d| d.code == "E608"));
 
+    // Valid [controls] catalog path parses cleanly; traversal/globs -> E604, unknown fields -> E608.
+    let controls_manifest = r#"
+[package]
+name = "custom_app"
+version = "1.0.0"
+role = "app"
+entry = "src/app.fret"
+
+[controls]
+catalog = "controls/catalog.json"
+"#;
+    let (pkg, _, diags) = parse_manifest(&fs, "", controls_manifest, None);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    assert_eq!(
+        pkg.expect("manifest")
+            .controls
+            .as_ref()
+            .map(|c| c.catalog.as_str()),
+        Some("controls/catalog.json")
+    );
+
+    for bad in [
+        "../outside.json",
+        "/abs/catalog.json",
+        "controls/*.json",
+        "controls/./catalog.json",
+        "controls\\catalog.json",
+    ] {
+        let bad_toml = format!(
+            "[package]\nname = \"bad\"\nversion = \"1.0.0\"\nrole = \"library\"\n\n[controls]\ncatalog = '{bad}'\n"
+        );
+        let (pkg, _, diags) = parse_manifest(&fs, "", &bad_toml, None);
+        assert!(
+            diags.iter().any(|d| d.code == "E604"),
+            "expected E604 for `{bad}`, got {diags:?}"
+        );
+        assert!(pkg.is_some_and(|m| m.controls.is_none()));
+    }
+
+    let bad_controls_field = r#"
+[package]
+name = "bad_field"
+version = "1.0.0"
+role = "library"
+
+[controls]
+catalog = "controls.json"
+extra = true
+"#;
+    let (_, _, diags) = parse_manifest(&fs, "", bad_controls_field, None);
+    assert!(diags.iter().any(|d| d.code == "E608"));
+
     // Hard error classifier checks.
     assert!(is_hard_error_code("E101"));
     assert!(is_hard_error_code("E501_SECRET_LEAK"));

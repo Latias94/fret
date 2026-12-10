@@ -27,7 +27,7 @@ export component DatePicker(
     trigger_label: String = "Choose date",
     dialog_label: String = "Choose a date",
     ...root: Props<Layout, Paint, Typography, A11y>,
-) wraps DatePicker {
+) wraps headless::DatePicker {
     event dismiss()
     col &host(w: clamp(0dp, 100%, 352px), gap: $AppTokens.space.xs, ...root)
         as export part root: Skin<Paint>
