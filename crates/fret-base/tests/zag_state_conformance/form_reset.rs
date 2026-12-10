@@ -325,3 +325,129 @@ fn restore_initial_replaces_pending_edits_and_ignores_late_write_and_validation_
     assert_clean(&scene);
     assert!(scene.actions().is_empty());
 }
+
+#[test]
+fn initial_reset_works_while_form_is_disabled_and_does_not_complete_pin() {
+    let source = FORM
+        .replace(
+            "extern native_value: String",
+            "extern native_value: String\nextern disabled_form: Bool\naction completed(String)",
+        )
+        .replace(
+            "form { key: \"form\"",
+            "form { disabled: disabled_form; key: \"form\"",
+        )
+        .replace(
+            "default-value: \"12\"; length: 4",
+            "default-value: \"1234\"; length: 4; on complete(value) => emit completed(value)",
+        );
+    let mut scene = Scene::new(
+        &source,
+        &[
+            ("native_value", "Original".into()),
+            ("amount", 2.0.into()),
+            ("disabled_form", false.into()),
+        ],
+    );
+    scene.click("check");
+    commit(&mut scene, "digits", "8".into());
+    let native = scene.node("native");
+    assert!(
+        scene
+            .tree
+            .set_semantic_text_value(scene.mount.root(), native, "Changed")
+    );
+    let path = scene.store.path("native_value");
+    assert!(scene.store.set(path, "Changed".into()));
+    let number = commit(&mut scene, "number", 7.0.into());
+    let _ = scene.actions();
+    accept_amount(&mut scene, number, 7.0);
+    let disabled = scene.store.path("disabled_form");
+    assert!(scene.store.set(disabled, true.into()));
+    scene.flush();
+    let form = scene.control("form");
+    assert!(
+        scene
+            .base
+            .reset_form_to_initial(&mut scene.tree, &mut scene.store, form)
+    );
+    assert_eq!(
+        scene.state("checkbox").accepted_value().as_bool(),
+        Some(false)
+    );
+    assert_eq!(scene.state("pin").accepted_value().as_str(), Some("1234"));
+    assert_eq!(scene.tree.text_edit(native).unwrap().draft(), "Original");
+    let key = scene.state("amount").edit_key().unwrap();
+    assert!(
+        scene
+            .actions()
+            .iter()
+            .all(|action| !matches!(action, UiAction::Trigger { .. }))
+    );
+    accept_amount(&mut scene, key, 2.0);
+    assert!(scene.actions().is_empty());
+}
+
+#[test]
+fn initial_reset_tracks_added_removed_and_replaced_field_members() {
+    let mut scene = Scene::new(
+        r#"@fret(1)
+        extern swap: Bool
+        extern added: Bool
+        template Main {
+            form { key: "form"; flex-direction: "column"
+                field { key: "member"
+                    box @part(input) {
+                        if (!swap) {
+                            toggle { key: "old"; default-value: false
+                                button @part(trigger) { key: "old-button"; width: 80px; height: 24px }
+                            }
+                        }
+                        if (swap) {
+                            toggle { key: "replacement"; default-value: true
+                                button @part(trigger) { key: "replacement-button"; width: 80px; height: 24px }
+                            }
+                        }
+                    }
+                }
+                if (added) {
+                    field {
+                        box @part(input) {
+                            toggle { key: "added"; default-value: false
+                                button @part(trigger) { key: "added-button"; width: 80px; height: 24px }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    "#,
+        &[("swap", false.into()), ("added", false.into())],
+    );
+    scene.click("old-button");
+    assert_eq!(scene.state("old").accepted_value().as_bool(), Some(true));
+    let swap = scene.store.path("swap");
+    let added = scene.store.path("added");
+    assert!(scene.store.set(swap, true.into()));
+    assert!(scene.store.set(added, true.into()));
+    scene.flush();
+    assert!(scene.tree.find_by_key(scene.mount.root(), "old").is_none());
+    scene.click("replacement-button");
+    scene.click("added-button");
+    assert_eq!(
+        scene.state("replacement").accepted_value().as_bool(),
+        Some(false)
+    );
+    assert_eq!(scene.state("added").accepted_value().as_bool(), Some(true));
+    let form = scene.control("form");
+    assert!(
+        scene
+            .base
+            .reset_form_to_initial(&mut scene.tree, &mut scene.store, form)
+    );
+    assert_eq!(
+        scene.state("replacement").accepted_value().as_bool(),
+        Some(true)
+    );
+    assert_eq!(scene.state("added").accepted_value().as_bool(), Some(false));
+}

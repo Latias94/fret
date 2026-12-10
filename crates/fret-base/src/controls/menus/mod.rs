@@ -47,9 +47,10 @@ pub(super) use hover::MenuPointerFocusTable;
 use hover::{MenuCorridorHover, MenuHover, MenuLeave, menu_scope_eligible};
 use input::{MenuSearch, release_allows_target};
 use menu::{MenuInitialFocus, MenuIntent, MenuLayer, MenuOpening, PendingMenuOpenPayload};
-pub(super) use menu_bar::MenuBarPress;
+pub(super) use menu_bar::{MenuBarPress, MenuKeyEntry};
 use menu_bar::{MenuSwitchScope, MenuTarget};
-use radial_menu::{RadialAim, RadialPointer, RadialTriggerPress};
+pub(super) use radial_menu::RadialTriggerPress;
+use radial_menu::{RadialAim, RadialPointer};
 pub(super) use radio::{RadioEdit, RadioEditState, RadioGroup, RadioGroupEdit, RadioGroupId};
 
 const OPEN: ControlPortSpec = ControlPortSpec {
@@ -274,7 +275,6 @@ pub(crate) struct Menus {
     start_angle: f32,
     aims: SmallVec<[RadialAim; 1]>,
     pointer: Option<RadialPointer>,
-    trigger_presses: Vec<RadialTriggerPress>,
     typeahead: SmallVec<[(NodeId, SeatId, MenuSearch); 1]>,
 }
 
@@ -320,7 +320,6 @@ impl Menus {
             start_angle: 0.0,
             aims: SmallVec::new(),
             pointer: None,
-            trigger_presses: Vec::new(),
             typeahead: SmallVec::new(),
         }
     }

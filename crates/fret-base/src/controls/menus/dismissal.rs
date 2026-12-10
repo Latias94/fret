@@ -349,8 +349,13 @@ impl BaseRuntime {
                     tree.prefer_layer_invoker_focus_on_close(step.root);
                 }
             }
-            if let Some(attempt) = close.dismiss.and_then(|intent| intent.attempt) {
-                let _ = tree.resolve_managed_dismiss_attempt(attempt, true);
+            if let Some(attempt) = close.dismiss.and_then(|intent| intent.attempt)
+                && tree.resolve_managed_dismiss_attempt(attempt, true)
+                && close.reason == ChangeReason::OutsidePress
+                && let Some(root) = close.steps.last().filter(|step| step.root != attempt.root)
+            {
+                let _ =
+                    tree.trigger_for_seat(root.root, &EventKind::Dismiss, close.source, close.seat);
             }
             for step in close.steps {
                 if !close.delegated.is_empty() && self.closed_menu_presentation(tree, step) {

@@ -174,7 +174,7 @@ impl BaseRuntime {
                     .pending_focus_index_for_seat(tree, seat)
                     .is_none() =>
             {
-                let index = collection.current_index(tree, &control.accepted, seat)?;
+                let index = collection.activation_index(tree, &control.accepted, seat)?;
                 if collection.external && collection.bound_node(tree, index).is_none() {
                     return None;
                 }

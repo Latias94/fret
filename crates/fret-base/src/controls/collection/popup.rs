@@ -504,10 +504,14 @@ impl BaseRuntime {
         let cursor = collection
             .pending_cursor
             .take_if(|(pending, _)| *pending == key);
-        // An older selection receipt must leave an in-progress search composition usable.
+        let query_changed = collection.query_changed_since_submit(key);
+        collection
+            .submitted_query
+            .take_if(|(pending, _)| *pending == key);
         let close = collection.popup()
             && collection.close_on_select
             && (!collection.multiple || cursor.is_some())
+            && !query_changed
             && !collection.has_active_ime(tree);
         if let Some((_, cursor)) = cursor {
             collection.selection.set_cursor(key.seat, cursor);
@@ -516,7 +520,10 @@ impl BaseRuntime {
             .pending_text
             .take_if(|(pending, _)| *pending == key)
         {
-            collection.querying = false;
+            if !query_changed {
+                collection.querying = false;
+                collection.editor_edited = false;
+            }
             collection.free_text = free_text
                 .filter(|text| control.value_state.accepted.as_str() == Some(text.as_str()));
         }

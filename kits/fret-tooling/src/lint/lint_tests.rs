@@ -434,6 +434,16 @@ fn current_indicator_conflicts_are_reported_only_for_coexisting_interactive_rule
         ),
         (":focus-visible", ":active", 1),
         (":focus-visible", ":active:focus-visible", 0),
+        (":selected", ":hover", 1),
+        (":selected", ":hover:not(:selected)", 0),
+        (":selected", ":focus-visible", 0),
+        (":selected", ":disabled", 0),
+        (":selected", ":drag-over", 0),
+        (":checked", ":hover", 1),
+        (":checked", ":active", 1),
+        (":checked", ":focus-visible", 0),
+        (":checked", ":disabled", 0),
+        (":checked", ":indeterminate:active", 0),
     ] {
         count(
             &format!(
@@ -449,6 +459,30 @@ template Main {{ button {{ class: "option" }} }}"#
         r#"style (.field[aria-invalid="true"]) { border-color: #aa0000 }
 style (.field:focus-visible) { border-color: #0055cc }
 template Main { text_input { class: "field" } }"#,
+        "W150",
+        0,
+    );
+}
+
+#[test]
+fn state_indicator_precedence_uses_layers_before_source_order() {
+    let source = r#"
+style layer overrides (.option:hover) { ring-width: 0 }
+style layer components (.option:focus-visible) { ring-width: 2 }
+template Main { button { class: "option" } }
+"#;
+    count(source, "W150", 1);
+    count(&source.replace("layer overrides", "layer base"), "W150", 0);
+    count(
+        &source.replace(":hover)", ":hover:not(:focus-visible))"),
+        "W150",
+        0,
+    );
+    count(
+        &source.replace(
+            "template Main",
+            "style layer overrides (.option:hover:focus-visible) { ring-width: 2 }\ntemplate Main",
+        ),
         "W150",
         0,
     );
@@ -1202,7 +1236,7 @@ fn w136_leaves_forwarded_authored_and_ambiguous_state_values_alone() {
     let source = r#"
 @style-facts { data-side: String }
 style (.ambiguous[data-state="checked"]) { bg: #111111 }
-style (.forwarded[data-state="checked"]) { bg: #111111 }
+style (.forwarded[data-visual-focus-visible-within="true"]) { bg: #111111 }
 style (.authored[data-side="custom"]) { bg: #111111 }
 template Main {
     col {
@@ -1214,12 +1248,99 @@ template Main {
         checkbox &source { button @part(trigger) }
         switch {
             button @part(trigger)
-            box @part(thumb) @visual-from(&source, data-state) { class: "forwarded" }
+            box @part(thumb) @visual-from(&source, focus-visible-within) { class: "forwarded" }
         }
         box @fact(data-side, "custom") { class: "authored" }
     }
 }"#;
     count(source, "W136", 0);
+}
+
+#[test]
+fn w136_enforces_hud_and_collection_domains_with_visual_from() {
+    let source = r#"
+style (.forwarded[data-open="opened"]) { bg: #111111 }
+style (.forwarded[data-visual-focus-visible-within="false"]) { bg: #111111 }
+style (.leaf[data-tree-focused="false"]) { bg: #111111 }
+style (.carousel[data-autoplay="on"]) { bg: #111111 }
+template Main {
+    col {
+        button &source
+        box @visual-from(&source, focus-visible-within) { class: "forwarded" }
+        box { class: "leaf carousel" }
+        hold_button {
+            button @part(trigger) {
+                style ([data-state="pressed"]) { bg: #111111 }
+            }
+        }
+        typewriter { style ([data-state="holding"]) { bg: #111111 } }
+        input_capture { style ([data-state="running"]) { bg: #111111 } }
+        slot_transfer {
+            style ([data-state="picked"]) { bg: #111111 }
+            style ([data-preview-rejected="false"]) { bg: #111111 }
+            style ([data-drop-rejected="rejected"]) { bg: #111111 }
+        }
+    }
+}"#;
+    count(source, "W136", 10);
+    let valid = source
+        .replace(r#"data-open="opened""#, r#"data-open="true""#)
+        .replace(r#"="false""#, r#"="true""#)
+        .replace(r#"data-autoplay="on""#, r#"data-autoplay="paused""#)
+        .replace(r#"data-state="pressed""#, r#"data-state="ready""#)
+        .replace(r#"data-state="holding""#, r#"data-state="revealing""#)
+        .replace(r#"data-state="running""#, r#"data-state="capturing""#)
+        .replace(r#"data-state="picked""#, r#"data-state="active""#)
+        .replace(
+            r#"data-drop-rejected="rejected""#,
+            r#"data-drop-rejected="true""#,
+        );
+    count(&valid, "W136", 0);
+}
+
+#[test]
+fn negative_overlay_close_delay_flags_numeric_and_duration_literals() {
+    for tag in ["tooltip", "hover_card"] {
+        for (delay, expected) in [("-1", 1), ("-50ms", 1), ("0", 0), ("20ms", 0), ("delay", 0)] {
+            count(
+                &format!(
+                    r#"
+extern delay: Number
+template Main {{ {tag} {{
+    close-delay: {delay}
+    button @part(trigger)
+    box @part(content)
+}} }}"#
+                ),
+                "W151",
+                expected,
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_accessible_name_allows_mutually_exclusive_fallbacks() {
+    let source = r#"
+extern has_title: Bool
+template Main {
+    col {
+        text &title("Title")
+        button { labelled-by: &title; aria-label: "Fallback" }
+    }
+}"#;
+    let hits = warnings(source, "W152");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].related_spans.len(), 1);
+    count(
+        &source.replace(
+            r#"labelled-by: &title; aria-label: "Fallback""#,
+            r#"labelled-by: has_title ? &title : null; aria-label: has_title ? null : "Fallback""#,
+        ),
+        "W152",
+        0,
+    );
+    count(&source.replace("labelled-by: &title; ", ""), "W152", 0);
 }
 
 #[test]

@@ -12,8 +12,8 @@ use fret_syntax::{
 use crate::semantic::index::{child, trimmed};
 
 use super::{
-    FIXED_POPUP_HEIGHT, SkinLint, descendants, emit_action, literal_bool, not_rendered,
-    parts::scoped_descendants, styles::style_prop, template_call, text,
+    FIXED_POPUP_HEIGHT, SkinLint, controls::numeric_literal, descendants, emit_action,
+    literal_bool, not_rendered, parts::scoped_descendants, styles::style_prop, template_call, text,
 };
 
 pub(super) const POPUP_COLLECTIONS: &[&str] = &[
@@ -43,6 +43,17 @@ impl<'a> SkinLint<'a> {
         complete: bool,
     ) {
         let tag = control.tag.as_str();
+        if matches!(tag, "tooltip" | "hover_card")
+            && let Some(delay) = control.prop("close-delay")
+            && numeric_literal(delay).is_some_and(|value| value < 0.0)
+        {
+            self.warn(
+                delay.span,
+                "W151_NEGATIVE_CLOSE_DELAY",
+                format!("`{tag}` has a negative close delay"),
+                "use a nonnegative duration for close-delay",
+            );
+        }
         let modal = MODALS.contains(&tag);
         let anchored = ANCHORED_OVERLAYS.contains(&tag);
         let contents: Vec<_> = parts

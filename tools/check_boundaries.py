@@ -635,7 +635,7 @@ def check_host_sources(sources: dict[Path, str], errors: list[str]) -> None:
                     violation = "Rust module source must stay inside its host layer"
             if violation:
                 line = source.count("\n", 0, offset) + 1
-                errors.append(f"fret-host/{relative}:{line}: {token}: {violation}")
+                errors.append(f"fret-host/{relative.as_posix()}:{line}: {token}: {violation}")
 
 
 def check_cpu_resolution(

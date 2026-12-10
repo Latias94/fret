@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use fret_base::{DraftPhase, WriteOutcome, WriteRejection};
+use fret_base::{DraftPhase, EditKey, WriteOutcome, WriteRejection};
 use fret_core::{
     EditMode, EditPhase, InputEvent, PointerButton, PointerId, UiAction, WakeDemand,
     input::PointerPhase,
@@ -43,6 +43,18 @@ fn number_scene(value: &str) -> Scene {
             ("blocked", false.into()),
             ("locked", false.into()),
             ("replace_button", false.into()),
+        ],
+    )
+}
+
+fn host_number_scene() -> Scene {
+    Scene::new(
+        &NUMBER.replace("@VALUE@", "value <=> remote_count"),
+        &[
+            ("blocked", false.into()),
+            ("locked", false.into()),
+            ("replace_button", false.into()),
+            ("remote_count", 2.0.into()),
         ],
     )
 }
@@ -276,5 +288,101 @@ fn mixed_number_press_submits_one_relative_step_and_host_receipts_leave_no_lease
             scene.state("number").accepted_value(),
             &if accept { 2.0.into() } else { UiValue::Null }
         );
+    }
+}
+
+fn number_commit(scene: &mut Scene, expected: f64) -> EditKey {
+    let actions = scene.actions();
+    let commits: Vec<_> = actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    phase: EditPhase::Commit,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(commits.len(), 1, "expected one commit, got {actions:?}");
+    let action = commits[0];
+    assert!(matches!(
+        action,
+        UiAction::SetPath {
+            mode: EditMode::Absolute(value),
+            ..
+        } if value.as_f64() == Some(expected)
+    ));
+    scene.base.edit_key_for_action(action).unwrap()
+}
+
+fn accept_number(scene: &mut Scene, key: EditKey, value: f64, revision: u64) {
+    assert!(scene.base.acknowledge_write(
+        &mut scene.tree,
+        &mut scene.store,
+        key,
+        WriteOutcome::Accepted {
+            canonical: value.into(),
+            revision,
+        }
+    ));
+}
+
+#[test]
+fn host_bound_number_step_hold_repeats_after_receipt_settlement() {
+    let mut scene = host_number_scene();
+    scene.sample_time(0);
+    down(&mut scene, "increase");
+    let first = number_commit(&mut scene, 3.0);
+    scene.advance_to(100);
+    accept_number(&mut scene, first, 3.0, 10);
+    scene.advance_to(400);
+    let second = number_commit(&mut scene, 4.0);
+    scene.advance_to(420);
+    accept_number(&mut scene, second, 4.0, 11);
+    scene.advance_to(460);
+    let third = number_commit(&mut scene, 5.0);
+    scene.advance_to(480);
+    accept_number(&mut scene, third, 5.0, 12);
+    assert_eq!(value(&scene), 5.0);
+    assert_parked(&scene, 480);
+}
+
+#[test]
+fn host_bound_number_step_hold_stops_on_reject_release_and_blur() {
+    for stop in ["reject", "release", "blur"] {
+        let mut scene = host_number_scene();
+        scene.sample_time(0);
+        down(&mut scene, "increase");
+        let key = number_commit(&mut scene, 3.0);
+        scene.advance_to(100);
+        match stop {
+            "reject" => assert!(scene.base.acknowledge_write(
+                &mut scene.tree,
+                &mut scene.store,
+                key,
+                WriteOutcome::Rejected(WriteRejection {
+                    code: "locked".into(),
+                    message: "Value is locked".into(),
+                }),
+            )),
+            "release" => {
+                up(&mut scene, "increase");
+                accept_number(&mut scene, key, 3.0, 10);
+            }
+            "blur" => {
+                scene.send(InputEvent::WindowFocus(false));
+                accept_number(&mut scene, key, 3.0, 10);
+            }
+            _ => unreachable!(),
+        }
+        assert_parked(&scene, 100);
+        scene.advance_to(1000);
+        assert!(scene.actions().is_empty(), "{stop}");
+        if stop == "reject" {
+            up(&mut scene, "increase");
+        }
+        assert_parked(&scene, 1000);
     }
 }

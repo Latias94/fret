@@ -130,10 +130,15 @@ style (.app-select-option:disabled) {
     bg: alpha($(surface.raised), 0)
     cursor: "auto"
 }
+style (.app-select-check) {
+    flex-shrink: 0
+    pointer-filter: "ignore-tree"
+    opacity: 0
+    [data-visual-selected] { opacity: 1 }
+}
 template AppSelectOption {
     param key_value: RowKey
     param label: String
-    param selected: Bool = false
     param disabled: Bool = false
     box &select_option @part(option) {
         class: "app-select-option"
@@ -144,17 +149,13 @@ template AppSelectOption {
             class: "app-select-label app-select-indent"
             value: label
         }
-        if (selected) {
+        box &selected_mark @visual-from(&select_option, selected) {
+            class: "app-select-check"
             icons::Icon &select_option_check(
                 path: $(icons::icon.check),
                 size: 14,
                 color: disabled ? $(text.disabled) : $(accent.brand),
-            ) {
-                root {
-                    flex-shrink: 0
-                    pointer-filter: "ignore-tree"
-                }
-            }
+            )
         }
     }
 }
@@ -234,7 +235,6 @@ export template Select {
                                     AppSelectOption &virtual_option(
                                         key_value: item.id,
                                         label: item.label,
-                                        selected: value == item.id,
                                         disabled: item.disabled == true,
                                     )
                                 }
@@ -243,14 +243,12 @@ export template Select {
                                     AppSelectOption &string_option(
                                         key_value: option,
                                         label: option,
-                                        selected: value == option,
                                     )
                                 }
                                 for item in (options) key (item.id) {
                                     AppSelectOption &record_option(
                                         key_value: item.id,
                                         label: item.label,
-                                        selected: value == item.id,
                                         disabled: item.disabled == true,
                                     )
                                 }

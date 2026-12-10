@@ -1,6 +1,7 @@
 use fret_base::{EditKey, WriteOutcome, WriteRejection};
 use fret_core::{
-    InputRoutePolicy, InputRoutingVerdict, KeyCode, PointerId, PseudoState, UiAction, WakeDemand,
+    EditPhase, InputRoutePolicy, InputRoutingVerdict, KeyCode, PointerId, PseudoState, UiAction,
+    WakeDemand,
     behaviors::{LayerKind, PlacementSide},
     input::PointerPhase,
     layout::Length,
@@ -360,6 +361,51 @@ fn nonmodal_dialog_allows_outside_press_and_restores_focus_on_escape() {
     );
 }
 
+#[test]
+fn nonmodal_dialog_click_through_activates_outside_toggle_once() {
+    let mut scene = Scene::new(
+        r#"@fret(1)
+        extern checked: Bool
+        template Main {
+            box { width: 320px; height: 240px
+                dialog { modal: false
+                    button @part(trigger) { key: "opener"; width: 92px; height: 26px }
+                    col @part(content) { key: "panel"; width: 140px; height: 84px
+                        button @part(close) { key: "close"; width: 90px; height: 28px }
+                    }
+                }
+                toggle { key: "toggle"; value <=> checked; position: "absolute";
+                    inset-right: 8px; inset-top: 8px; width: 60px; height: 30px
+                    box @part(trigger) { key: "outside"; width: 60px; height: 30px }
+                }
+            }
+        }
+        "#,
+        &[("checked", false.into())],
+    );
+    scene.click("opener");
+    scene.layout();
+    assert!(opening(&scene).is_some());
+    scene.click("outside");
+    assert_eq!(opening(&scene), None);
+    assert_eq!(scene.tree.focused(), Some(scene.node("outside")));
+    let actions = scene.actions();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| matches!(
+                action,
+                UiAction::SetPath {
+                    phase: EditPhase::Commit,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "expected one toggle commit, got {actions:?}"
+    );
+}
+
 const POPOVER: &str = r#"@fret(1)
 extern shown: Bool
 extern auto_focus_enabled: Bool
@@ -414,5 +460,224 @@ fn popover_auto_focus_opt_out_preserves_the_opening_focus_until_interaction() {
         assert!(scene.store.set(shown, true.into()));
         scene.flush();
         assert_eq!(scene.tree.focused(), Some(scene.node("inside")));
+    }
+}
+
+#[test]
+fn delayed_tooltip_handoff_closes_peer_immediately_and_keeps_warm_grace() {
+    let mut scene = Scene::new(
+        r#"@fret(1)
+        template Main {
+            col {
+                tooltip { delay-ms: 300; close-delay: 120; warm-group: "group"
+                    button @part(trigger) { key: "a"; width: 80px; height: 25px }
+                    text("A") @part(content) { key: "tip-a"; width: 30px; height: 18px }
+                }
+                tooltip { delay-ms: 300; close-delay: 120; warm-group: "group"
+                    button @part(trigger) { key: "b"; width: 80px; height: 25px }
+                    text("B") @part(content) { key: "tip-b"; width: 30px; height: 18px }
+                }
+            }
+        }
+    "#,
+        &[],
+    );
+    motion(&mut scene, 0, "a");
+    scene.advance_to(300);
+    let a = scene.node("tip-a");
+    let b = scene.node("tip-b");
+    assert!(scene.tree.layer_open_generation(a).is_some());
+    motion(&mut scene, 320, "b");
+    assert!(scene.tree.layer_open_generation(a).is_none());
+    assert!(scene.tree.layer_open_generation(b).is_some());
+    motion(&mut scene, 330, "a");
+    assert!(scene.tree.layer_open_generation(b).is_none());
+    assert!(scene.tree.layer_open_generation(a).is_some());
+}
+
+#[test]
+fn disabling_an_automatic_hover_overlay_settles_open_before_reenable() {
+    for kind in ["tooltip", "hover_card"] {
+        let mut scene = hover(kind, "close-delay: 120");
+        motion(&mut scene, 0, "trigger");
+        scene.advance_to(20);
+        assert!(opening(&scene).is_some(), "{kind}");
+        let disabled = scene.store.path("disabled_trigger");
+        assert!(scene.store.set(disabled, true.into()));
+        scene.flush();
+        motion(&mut scene, 30, "outside");
+        assert!(scene.store.set(disabled, false.into()));
+        scene.flush();
+        assert_eq!(
+            scene.state("overlay").accepted_value().as_bool(),
+            Some(false)
+        );
+        assert!(opening(&scene).is_none());
+        motion(&mut scene, 400, "trigger");
+        scene.advance_to(420);
+        assert!(opening(&scene).is_some());
+    }
+}
+
+#[test]
+fn negative_hover_close_delay_behaves_like_zero() {
+    let mut scene = hover("tooltip", "close-delay: -10");
+    motion(&mut scene, 0, "trigger");
+    scene.advance_to(20);
+    assert!(opening(&scene).is_some());
+    motion(&mut scene, 30, "outside");
+    assert!(opening(&scene).is_none());
+}
+
+#[test]
+fn popover_without_open_focus_can_tab_in_back_out_and_escape_to_opener() {
+    let mut scene = Scene::new(
+        &POPOVER.replace("open <=> shown", "default-open: false"),
+        &[
+            ("shown", false.into()),
+            ("auto_focus_enabled", false.into()),
+        ],
+    );
+    scene.focus("opener");
+    scene.click("opener");
+    scene.layout();
+    assert!(opening(&scene).is_some());
+    assert_eq!(scene.tree.focused(), Some(scene.node("opener")));
+    assert!(scene.key(KeyCode::Tab).consumed);
+    assert_eq!(scene.tree.focused(), Some(scene.node("inside")));
+    let shift_tab = fret_core::KeyStroke::logical(
+        KeyCode::Tab,
+        fret_core::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        scene
+            .send(fret_core::InputEvent::KeyDown {
+                stroke: shift_tab.clone(),
+                repeat: false
+            })
+            .consumed
+    );
+    scene.send(fret_core::InputEvent::KeyUp { stroke: shift_tab });
+    assert_eq!(scene.tree.focused(), Some(scene.node("opener")));
+    assert!(scene.key(KeyCode::Tab).consumed);
+    assert!(scene.key(KeyCode::Escape).consumed);
+    assert!(opening(&scene).is_none());
+    assert_eq!(scene.tree.focused(), Some(scene.node("opener")));
+}
+
+#[test]
+fn menubar_bare_alt_and_f10_enter_navigate_and_restore_focus() {
+    for entry in [KeyCode::Modifier, KeyCode::Function(10)] {
+        let mut scene = Scene::new(
+            r#"@fret(1)
+            template Main {
+                col {
+                    button { key: "opener"; width: 80px; height: 25px }
+                    menu_bar {
+                        menu @part(entry) {
+                            button @part(trigger) { key: "file"; width: 80px; height: 25px }
+                            box @part(content) { button @part(item) { width: 80px; height: 25px } }
+                        }
+                        menu @part(entry) {
+                            button @part(trigger) { key: "edit"; width: 80px; height: 25px }
+                            box @part(content) { button @part(item) { width: 80px; height: 25px } }
+                        }
+                    }
+                }
+            }
+        "#,
+            &[],
+        );
+        scene.focus("opener");
+        let down = fret_core::KeyStroke::logical(
+            entry.clone(),
+            fret_core::Modifiers {
+                alt: entry == KeyCode::Modifier,
+                ..Default::default()
+            },
+        );
+        scene.send(fret_core::InputEvent::KeyDown {
+            stroke: down,
+            repeat: false,
+        });
+        scene.send(fret_core::InputEvent::KeyUp {
+            stroke: fret_core::KeyStroke::logical(entry, Default::default()),
+        });
+        assert_eq!(scene.tree.focused(), Some(scene.node("file")));
+        assert!(
+            scene
+                .key(KeyCode::Arrow(fret_core::NavDirection::Right))
+                .consumed
+        );
+        assert_eq!(scene.tree.focused(), Some(scene.node("edit")));
+        assert!(scene.key(KeyCode::Escape).consumed);
+        assert_eq!(scene.tree.focused(), Some(scene.node("opener")));
+    }
+}
+
+const FOLDS: &str = r#"@fret(1)
+extern expanded: List<RowKey>
+extern remove_a: Bool
+extern disable_a: Bool
+template Main {
+    accordion { key: "folds"; multiple: true; collapsible: false; value <=> expanded
+        flex-direction: "column"
+        if (!remove_a) {
+            button @part(trigger) { key: "a"; item-key: "a"; disabled: disable_a; width: 80px; height: 24px }
+            box @part(content) { item-key: "a"; width: 80px; height: 24px }
+        }
+        button @part(trigger) { key: "b"; item-key: "b"; width: 80px; height: 24px }
+        box @part(content) { item-key: "b"; width: 80px; height: 24px }
+    }
+}
+"#;
+
+fn folds() -> Scene {
+    Scene::new(
+        FOLDS,
+        &[
+            ("expanded", fret_data::UiValue::List(["a".into()].into())),
+            ("remove_a", false.into()),
+            ("disable_a", false.into()),
+        ],
+    )
+}
+
+#[test]
+fn accordion_removal_retires_pending_keys_and_allows_the_survivor_to_commit() {
+    let mut scene = folds();
+    scene.click("b");
+    let pending = scene.state("folds").edit_key().unwrap();
+    assert!(scene.actions().iter().any(|action| matches!(action, UiAction::SetPath { phase: EditPhase::Commit, mode: fret_core::EditMode::Absolute(value), .. } if value.as_list() == Some(&["a".into(), "b".into()]))));
+    let remove = scene.store.path("remove_a");
+    assert!(scene.store.set(remove, true.into()));
+    scene.flush();
+    assert!(!scene.base.acknowledge_write(
+        &mut scene.tree,
+        &mut scene.store,
+        pending,
+        WriteOutcome::Accepted {
+            canonical: fret_data::UiValue::List(["a".into(), "b".into()].into()),
+            revision: 10
+        }
+    ));
+    let _ = scene.actions();
+    scene.click("b");
+    assert!(scene.actions().iter().any(|action| matches!(action, UiAction::SetPath { phase: EditPhase::Commit, mode: fret_core::EditMode::Absolute(value), .. } if value.as_list() == Some(&["b".into()]))));
+}
+
+#[test]
+fn accordion_home_and_end_skip_explicitly_disabled_noncollapsible_open_item() {
+    let mut scene = folds();
+    let disabled = scene.store.path("disable_a");
+    assert!(scene.store.set(disabled, true.into()));
+    scene.flush();
+    scene.focus("b");
+    for key in [KeyCode::Home, KeyCode::End] {
+        scene.key(key);
+        assert_eq!(scene.tree.focused(), Some(scene.node("b")));
     }
 }

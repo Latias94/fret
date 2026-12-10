@@ -58,6 +58,7 @@ export style (.app-dialog-footer) {
 export template Dialog {
     param inout open: Bool = false
     param presentation: DialogPresentation = Modal
+    param modal: Bool = true
     param role: String = "dialog"
     param title: String = "Project settings"
     param description: String = ""
@@ -81,6 +82,7 @@ export template Dialog {
             key: "dialog"
             class: "app-dialog"
             open <=>? open
+            modal: modal
             delegate-open: request_open
             delegate-dismiss: request_dismiss
             trigger-wrapper: has_slot("trigger")

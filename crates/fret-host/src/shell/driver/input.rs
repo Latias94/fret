@@ -2267,6 +2267,10 @@ impl<A: HostApp> Driver<A> {
 
         let dock_press = dock.dock_presses.contains(&contact);
         let ending = matches!(phase, Mouse::Up(PointerButton::Primary));
+        if dock_press && pane_lock.is_some() && ending {
+            self.retire_dock_pointer(event_loop, contact, press);
+            return None;
+        }
         if ending {
             dock.dock_presses.remove(&contact);
         }
@@ -2280,10 +2284,6 @@ impl<A: HostApp> Driver<A> {
         let now = dock.input_clock.elapsed();
         let mut outcome = DockInputOutcome::default();
         let mut route = if dock_press {
-            if pane_lock.is_some() && ending {
-                self.retire_dock_pointer(event_loop, contact, press);
-                return None;
-            }
             if pane_lock.is_some() {
                 PointerRoute::Blocked
             } else {

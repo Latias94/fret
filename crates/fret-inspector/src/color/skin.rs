@@ -1,15 +1,15 @@
 use std::{collections::BTreeMap, iter::successors};
 
 use fret_core::{
-    CommitPolicy, EditMode, EditPhase, EventKind, FocusMode, InputEvent, InputResponse, KeyCode,
-    NavDirection, NodeId, OccupantId, PointerButton, PointerId, SeatId, TransactionId, TreeId,
-    UiAction, UiTree, WriterAuthority,
+    CommitPolicy, EditMode, EditPhase, EventKind, FocusMode, InputDeviceId, InputEvent,
+    InputResponse, KeyCode, NavDirection, NodeId, OccupantId, PointerButton, PointerId, SeatId,
+    TransactionId, TreeId, UiAction, UiTree, WriterAuthority,
     behaviors::Interaction,
     input::{AuthoredActionStamp, ControlKeys, PointerCapture},
     layout::Length,
     semantics::{
         ControlSemantics, Orientation, SemanticActionRequest, SemanticsActions as A,
-        SemanticsNumeric, SemanticsRole,
+        SemanticsFlags, SemanticsNumeric, SemanticsRole,
     },
 };
 use fret_data::{
@@ -357,11 +357,20 @@ pub struct ColorEdit {
     pub after: Color,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColorEditKind {
     Session,
     Eyedropper,
     OneShot,
+    /// Sets only alpha. `session` is true for a continuous track edit.
+    Alpha {
+        session: bool,
+    },
+    /// Adjusts each target by the cumulative number of EV stops from the edit baseline.
+    Exposure {
+        session: bool,
+        stops: f64,
+    },
 }
 
 /// Return this same request when completing host pixel sampling.
@@ -397,12 +406,36 @@ pub struct ColorPickerController {
 
 #[derive(Debug, Clone, Copy)]
 struct Gesture {
+    device: InputDeviceId,
+    seat: fret_core::SeatStamp,
+    occupant: OccupantId,
     pointer: PointerId,
     surface: NodeId,
     node: NodeId,
     track: Track,
     tx: TransactionId,
     before: WorkingColor,
+}
+
+impl Gesture {
+    fn eligible(self, tree: &UiTree, root: NodeId) -> bool {
+        self.occupant.is_live_in(tree)
+            && tree.is_seat_stamp_live(self.seat)
+            && !tree
+                .semantic_flags(root)
+                .intersects(SemanticsFlags::READ_ONLY | SemanticsFlags::DISABLED)
+            && tree.can_interact_for_seat(
+                self.surface,
+                self.seat.seat,
+                self.node,
+                Interaction::Edit,
+            )
+    }
+
+    fn edit_kind(self, picker: &ColorPicker) -> ColorEditKind {
+        self.track
+            .edit_kind(true, picker.exposure().ev() - self.before.exposure.ev())
+    }
 }
 
 impl ColorPickerController {
@@ -499,6 +532,12 @@ impl ColorPickerController {
                 });
         if changed {
             self.rebind(tree, store, mount, self.parts.root())?;
+        } else if self
+            .gesture
+            .is_some_and(|gesture| !gesture.eligible(tree, self.parts.root))
+        {
+            self.cancel_gesture(tree);
+            self.publish(tree, store)?;
         } else {
             self.sync_semantics(tree);
         }
@@ -681,9 +720,9 @@ impl ColorPickerController {
         let Some(value) = numeric.action_value(action, request.numeric) else {
             return Ok(false);
         };
-        let before = self.picker.linear();
+        let before = self.picker.working;
         self.picker.set_number(field, value)?;
-        self.finish_track_edit(tree, store, before)?;
+        self.finish_track_edit(tree, store, before, Track::for_number(field))?;
         Ok(true)
     }
 
@@ -861,7 +900,13 @@ impl ColorPickerController {
                 continue;
             };
             if let Some(before) = self.apply_text_value(tree, port, commit.seat, text) {
-                self.commit(tree, ColorEditKind::OneShot, commit.tx, before);
+                self.commit(
+                    tree,
+                    port.field
+                        .edit_kind(self.picker.exposure().ev() - before.exposure.ev()),
+                    commit.tx,
+                    before.linear,
+                );
             }
             handled = true;
         }
@@ -885,8 +930,8 @@ impl ColorPickerController {
         port: TextPort,
         seat: SeatId,
         text: &str,
-    ) -> Option<Color> {
-        let before = self.picker.linear();
+    ) -> Option<WorkingColor> {
+        let before = self.picker.working;
         if port.field.apply(&mut self.picker, text).is_err() {
             self.invalid = Some(port);
             if tree.focused_for_seat(seat) == Some(port.node) {
@@ -896,7 +941,10 @@ impl ColorPickerController {
         }
         self.invalid = None;
         self.cancel_sample();
-        (self.picker.linear() != before).then_some(before)
+        let kind = port
+            .field
+            .edit_kind(self.picker.exposure().ev() - before.exposure.ev());
+        self.color_changed(before, kind).then_some(before)
     }
 
     /// Routes part actions delivered by [`DataStore::publish_frame`]. Returns whether this
@@ -946,7 +994,13 @@ impl ColorPickerController {
                         && let Some(text) = value.as_str()
                     {
                         if let Some(before) = self.apply_text_value(tree, port, *seat, text) {
-                            self.commit(tree, ColorEditKind::OneShot, *tx, before);
+                            self.commit(
+                                tree,
+                                port.field
+                                    .edit_kind(self.picker.exposure().ev() - before.exposure.ev()),
+                                *tx,
+                                before.linear,
+                            );
                         }
                         self.publish(tree, store)?;
                     }
@@ -1008,36 +1062,32 @@ impl ColorPickerController {
                 }
             );
         if let Some(gesture) = self.gesture.filter(|gesture| gesture.surface == surface) {
+            if !gesture.eligible(tree, self.parts.root) {
+                self.cancel_gesture(tree);
+                return self.publish(tree, store);
+            }
+            let same_device = response.pointer_device == gesture.device;
             let captured = tree
-                .pointer_capture(gesture.pointer)
+                .pointer_capture_for_device(gesture.device, gesture.pointer)
                 .is_some_and(|capture| capture.target == gesture.node);
             if let InputEvent::PointerUp {
                 id,
                 button: PointerButton::Primary,
                 point,
             } = *event
+                && same_device
                 && id == gesture.pointer
                 && response.target == Some(gesture.node)
-                && tree.can_interact_in(surface, gesture.node, Interaction::Edit)
             {
                 if let Some([x, y]) = track_position(tree, gesture.node, point) {
                     let _ = gesture.track.apply_point(&mut self.picker, x, y);
                 }
                 self.gesture = None;
-                if self.picker.linear() == gesture.before.linear {
-                    self.edit(
-                        ColorEditKind::Session,
-                        EditPhase::Cancel,
-                        gesture.tx,
-                        gesture.before.linear,
-                    );
+                let kind = gesture.edit_kind(&self.picker);
+                if !self.color_changed(gesture.before, kind) {
+                    self.edit(kind, EditPhase::Cancel, gesture.tx, gesture.before.linear);
                 } else {
-                    self.commit(
-                        tree,
-                        ColorEditKind::Session,
-                        gesture.tx,
-                        gesture.before.linear,
-                    );
+                    self.commit(tree, kind, gesture.tx, gesture.before.linear);
                 }
                 response.consumed = true;
                 return self.publish(tree, store);
@@ -1045,10 +1095,12 @@ impl ColorPickerController {
             if !captured || escape || matches!(event, InputEvent::WindowFocus(false)) {
                 self.cancel_gesture(tree);
                 response.consumed |= escape
-                    || matches!(event, InputEvent::PointerCancel { id } if *id == gesture.pointer);
+                    || same_device
+                        && matches!(event, InputEvent::PointerCancel { id } if *id == gesture.pointer);
                 return self.publish(tree, store);
             }
             if let InputEvent::PointerMove { id, point, .. } = *event
+                && same_device
                 && id == gesture.pointer
             {
                 self.preview(tree, store, gesture, point)?;
@@ -1084,17 +1136,28 @@ impl ColorPickerController {
                 .copied()
                 .find(|&(_, node)| response.target == Some(node))
             && track_position(tree, node, point).is_some()
-            && tree.can_interact_in(surface, node, Interaction::Edit)
-            && tree.capture_controller_edit_pointer(PointerCapture {
-                id,
-                button: PointerButton::Primary,
-                target: node,
-                pointer_lock: false,
-                cancel_on_escape: true,
-            })
+            && !tree
+                .semantic_flags(self.parts.root)
+                .intersects(SemanticsFlags::READ_ONLY | SemanticsFlags::DISABLED)
+            && tree.can_interact_for_seat(surface, response.seat, node, Interaction::Edit)
+            && let Some(occupant) = tree.occupant_id(node)
+            && tree.capture_controller_edit_pointer_for_device(
+                response.pointer_device,
+                PointerCapture {
+                    id,
+                    button: PointerButton::Primary,
+                    target: node,
+                    pointer_lock: false,
+                    cancel_on_escape: true,
+                },
+                Default::default(),
+            )
         {
             self.cancel_sample();
             let gesture = Gesture {
+                device: response.pointer_device,
+                seat: tree.seat_stamp(response.seat),
+                occupant,
                 pointer: id,
                 surface,
                 node,
@@ -1104,7 +1167,7 @@ impl ColorPickerController {
             };
             self.gesture = Some(gesture);
             self.edit(
-                ColorEditKind::Session,
+                gesture.edit_kind(&self.picker),
                 EditPhase::Begin,
                 gesture.tx,
                 gesture.before.linear,
@@ -1120,12 +1183,12 @@ impl ColorPickerController {
                 .find(|&(_, node)| tree.input_control_key() == Some(node))
             && tree.can_interact_in(surface, node, Interaction::Edit)
         {
-            let before = self.picker.linear();
+            let before = self.picker.working;
             if track
                 .apply_key(&mut self.picker, &stroke.key, stroke.modifiers.shift)
                 .is_ok()
             {
-                self.finish_track_edit(tree, store, before)?;
+                self.finish_track_edit(tree, store, before, track)?;
             }
         }
         Ok(())
@@ -1135,18 +1198,22 @@ impl ColorPickerController {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        before: Color,
+        before: WorkingColor,
+        track: Track,
     ) -> Result<(), ColorSkinError> {
         self.cancel_sample();
-        if self.picker.linear() != before {
-            self.commit(
-                tree,
-                ColorEditKind::OneShot,
-                TransactionId::allocate(),
-                before,
-            );
+        let kind = track.edit_kind(false, self.picker.exposure().ev() - before.exposure.ev());
+        if self.color_changed(before, kind) {
+            self.commit(tree, kind, TransactionId::allocate(), before.linear);
         }
         self.publish(tree, store)
+    }
+
+    fn color_changed(&self, before: WorkingColor, kind: ColorEditKind) -> bool {
+        match kind {
+            ColorEditKind::Exposure { stops, .. } => stops != 0.0,
+            _ => self.picker.linear() != before.linear,
+        }
     }
 
     fn command(
@@ -1218,13 +1285,18 @@ impl ColorPickerController {
         gesture: Gesture,
         point: [f32; 2],
     ) -> Result<(), ColorSkinError> {
-        let before = self.picker.linear();
+        let before = self.picker.working;
         if let Some([x, y]) = track_position(tree, gesture.node, point)
             && gesture.track.apply_point(&mut self.picker, x, y).is_ok()
-            && self.picker.linear() != before
+            && self.color_changed(
+                before,
+                gesture
+                    .track
+                    .edit_kind(true, self.picker.exposure().ev() - before.exposure.ev()),
+            )
         {
             self.edit(
-                ColorEditKind::Session,
+                gesture.edit_kind(&self.picker),
                 EditPhase::Live,
                 gesture.tx,
                 gesture.before.linear,
@@ -1252,10 +1324,14 @@ impl ColorPickerController {
 
     fn cancel_gesture(&mut self, tree: &mut UiTree) {
         if let Some(gesture) = self.gesture.take() {
-            let _ = tree.release_pointer_capture(gesture.pointer, gesture.node);
+            let _ = tree.release_pointer_capture_for_device(
+                gesture.device,
+                gesture.pointer,
+                gesture.node,
+            );
             self.picker.working = gesture.before;
             self.edit(
-                ColorEditKind::Session,
+                gesture.edit_kind(&self.picker),
                 EditPhase::Cancel,
                 gesture.tx,
                 gesture.before.linear,
@@ -1483,6 +1559,23 @@ impl PlaneAxis {
 }
 
 impl Track {
+    fn for_number(field: ColorNumber) -> Self {
+        match field {
+            ColorNumber::Alpha => Self::Alpha,
+            ColorNumber::Exposure => Self::Exposure,
+            _ => Self::Plane,
+        }
+    }
+
+    fn edit_kind(self, session: bool, stops: f64) -> ColorEditKind {
+        match self {
+            Self::Alpha => ColorEditKind::Alpha { session },
+            Self::Exposure => ColorEditKind::Exposure { session, stops },
+            _ if session => ColorEditKind::Session,
+            _ => ColorEditKind::OneShot,
+        }
+    }
+
     fn named(name: &str) -> Option<Self> {
         [Self::Plane, Self::Hue, Self::Alpha, Self::Exposure]
             .into_iter()
@@ -1608,6 +1701,13 @@ enum TextField {
 }
 
 impl TextField {
+    fn edit_kind(self, stops: f64) -> ColorEditKind {
+        match self {
+            Self::Number(field) => Track::for_number(field).edit_kind(false, stops),
+            Self::Hex => ColorEditKind::OneShot,
+        }
+    }
+
     const FIELDS: [Self; 9] = {
         use ColorNumber::*;
         [

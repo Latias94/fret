@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 use crate::{
     CurveEditor, CurveSegment, TimelineController, TimelineMode, TimelinePanes, TimelineSelectId,
     TrackId,
-    dopesheet::{bottom, contains, right},
+    dopesheet::{bottom, right},
 };
 
 const TOLERANCE: f32 = 0.25;
@@ -207,10 +207,7 @@ impl TimelineRenderer {
         }
         for track in editor.tracks() {
             for key in editor.keys(track.id) {
-                let center = editor
-                    .data_to_screen(key.position_f64())
-                    .map(|coord| coord as f32);
-                if contains(pane, center) {
+                if let Some(center) = editor.visible_key_center(key) {
                     let selected = timeline
                         .selection()
                         .contains(&TimelineSelectId::Key(track.id, key.id.into()));

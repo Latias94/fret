@@ -379,7 +379,9 @@ export template Main {
 fn rtl_carousel_yields_vertical_touch_to_scroll_and_uses_horizontal_touch_for_pages() {
     let mut ui = mount(CAROUSEL_SCROLL, &[("page", 1_i64.into())]);
     let viewport = node(&ui, "scroll_area_viewport");
-    let slide = node(&ui, "slide");
+    let slide = parts(control(&ui, "carousel"), "slide")
+        .find(|&node| ui.tree.state_attr(node, "data-active") == Some("true"))
+        .expect("active carousel slide");
     let start = center(&ui, slide);
     let id = PointerId::Touch(1);
     let down = PointerPhase::Down(PointerButton::Primary);

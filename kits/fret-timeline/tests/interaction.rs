@@ -96,6 +96,93 @@ fn position(model: &TimelineSnapshot, track: TrackId, key: impl Into<KeyId>) -> 
 }
 
 #[test]
+fn accepted_commit_revision_supersedes_a_busy_snapshot_retry() {
+    struct VersionedDocument {
+        host: Document,
+        revision: u64,
+    }
+
+    impl TransactionSink<TimelineTransaction> for VersionedDocument {
+        type Receipt = u64;
+        type Rejection = &'static str;
+
+        fn apply(&mut self, batch: TimelineTransaction) -> Result<u64, Self::Rejection> {
+            self.host.apply(batch)?;
+            self.revision += 1;
+            Ok(self.revision)
+        }
+    }
+
+    let (initial, [key, ..]) = snapshot();
+    let mut timeline = TimelineController::new(initial);
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(10, snapshot().0),
+        Ok(true)
+    );
+    let drag = timeline
+        .begin_key_drag(TimelineSelectId::Key(NUMERIC, key.into()), 100.0)
+        .unwrap();
+    assert!(timeline.drag_keys(drag, [150.0, 0.0]));
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(11, snapshot().0),
+        Err(TimelineError::Busy)
+    );
+    let mut document = VersionedDocument {
+        host: Document::default(),
+        revision: 11,
+    };
+    assert_eq!(
+        timeline.commit_edit_with_revision(drag, &mut document, |revision| *revision),
+        Ok(Some(12))
+    );
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(11, snapshot().0),
+        Ok(false)
+    );
+    assert_eq!(position(timeline.snapshot(), NUMERIC, key), [1.5, 0.0]);
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(12, document.host.snapshot),
+        Ok(true)
+    );
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(12, snapshot().0),
+        Ok(false)
+    );
+    assert_eq!(position(timeline.snapshot(), NUMERIC, key), [1.5, 0.0]);
+}
+
+#[test]
+fn curve_key_picking_requires_the_center_inside_all_four_pane_edges() {
+    let pane = Rect::new(100.0, 120.0, 200.0, 160.0);
+    for (key_center, press, expected) in [
+        ([99.0, 200.0], [101.0, 200.0], false),
+        ([301.0, 200.0], [299.0, 200.0], false),
+        ([200.0, 119.0], [200.0, 121.0], false),
+        ([200.0, 281.0], [200.0, 279.0], false),
+        ([100.0, 200.0], [101.0, 200.0], true),
+        ([300.0, 200.0], [299.0, 200.0], false),
+        ([200.0, 120.0], [200.0, 121.0], true),
+        ([200.0, 280.0], [200.0, 279.0], false),
+        ([200.0, 200.0], [200.0, 200.0], true),
+    ] {
+        let mut curve = BezierCurve::new(0.0..=4.0, -4.0..=4.0).unwrap();
+        let key = curve
+            .add_key([key_center[0] / 100.0, (200.0 - key_center[1]) / 32.0])
+            .unwrap();
+        let snapshot =
+            TimelineSnapshot::new(vec![TimelineTrack::numeric(NUMERIC, "Position", curve)])
+                .unwrap();
+        let timeline = TimelineController::new(snapshot);
+        let editor = timeline.curve_editor(pane, 120.0);
+        assert_eq!(
+            editor.hit_key(press, 3.0),
+            expected.then_some(TimelineSelectId::Key(NUMERIC, key.into())),
+            "center: {key_center:?}"
+        );
+    }
+}
+
+#[test]
 fn virtual_rows_seek_into_ten_thousand_tracks_with_constant_work_per_row() {
     let heights = [21.0_f32, 35.0, 19.0, 29.0];
     let tracks = (0..10_000)

@@ -6,17 +6,21 @@ use std::{
 };
 
 use fret_base::{ControlProjector, MountedParts, Projection};
-use fret_core::{NodeId, PseudoState, TransactionSink, UiTree, semantics::SemanticsRole};
+use fret_core::{
+    NodeEligibility, NodeId, PseudoState, TransactionSink, UiTree,
+    semantics::{LiveRegion, SemanticsFlags, SemanticsRole},
+};
 use fret_data::{
     DataStore, PathId, PathOrigin, UiValue,
     patch::{CustomTagSpec, InstanceId, MountDelta, MountedBlueprint},
     schema::ProjectionSpec,
     store::StoreId,
 };
+use smol_str::SmolStr;
 
 use crate::{
-    ConnectionPreview, ConnectionTarget, GraphController, GraphHit, GraphLodTier, GraphTransaction,
-    PortRef,
+    ConnectionPreview, ConnectionTarget, GraphController, GraphHit, GraphLodTier, GraphNodeId,
+    GraphTransaction, PortRef,
 };
 
 const ROOT_PROJECTION: &[ProjectionSpec] = &[ProjectionSpec {
@@ -28,6 +32,7 @@ const ROOT_PROJECTION: &[ProjectionSpec] = &[ProjectionSpec {
         "data-graph-selection",
         "data-graph-port-hover",
         "data-graph-connection",
+        "data-graph-active-descendant",
     ],
 }];
 
@@ -42,16 +47,28 @@ pub struct GraphProjection {
     pub lod: GraphLodTier,
     pub zoom: f64,
     pub selection_count: usize,
+    pub active_node: Option<GraphNodeId>,
+    pub active_node_name: Option<SmolStr>,
+    pub active_port: Option<PortRef>,
+    pub active_port_name: Option<SmolStr>,
     pub hovered_port: Option<PortRef>,
     pub preview: Option<ConnectionPreview>,
 }
 
 impl GraphProjection {
     pub fn read(graph: &GraphController) -> Self {
+        let active_node = graph.active_node();
+        let active_port = graph.active_port();
         Self {
             lod: graph.lod(),
             zoom: graph.view().zoom(),
             selection_count: graph.selection().len(),
+            active_node: active_node.map(|node| node.id),
+            active_node_name: active_node.map(|node| node.title.clone()),
+            active_port,
+            active_port_name: active_port
+                .and_then(|port| graph.snapshot().port(port))
+                .map(|port| port.label.clone()),
             hovered_port: match graph.hover() {
                 GraphHit::Port(port) => Some(port),
                 _ => None,
@@ -104,6 +121,27 @@ impl GraphProjection {
             ("zoom", UiValue::F64(self.zoom)),
             ("selection_count", UiValue::U64(self.selection_count as u64)),
             (
+                "active_descendant",
+                self.active_node
+                    .map_or(UiValue::Null, |node| UiValue::U64(node.0)),
+            ),
+            (
+                "active_descendant_name",
+                self.active_node_name
+                    .as_ref()
+                    .map_or(UiValue::Null, |name| UiValue::from(name.as_str())),
+            ),
+            (
+                "active_port",
+                self.active_port.map_or(UiValue::Null, port_value),
+            ),
+            (
+                "active_port_name",
+                self.active_port_name
+                    .as_ref()
+                    .map_or(UiValue::Null, |name| UiValue::from(name.as_str())),
+            ),
+            (
                 "hovered_port",
                 self.hovered_port.map_or(UiValue::Null, port_value),
             ),
@@ -117,16 +155,18 @@ impl GraphProjection {
             selected: self.selection_count != 0,
             port_hovered: self.hovered_port.is_some(),
             connection: self.preview.as_ref().map(connection_state),
+            active_descendant: self.active_node,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct GraphAttributes {
     lod: GraphLodTier,
     selected: bool,
     port_hovered: bool,
     connection: Option<&'static str>,
+    active_descendant: Option<GraphNodeId>,
 }
 
 impl GraphAttributes {
@@ -141,6 +181,12 @@ impl GraphAttributes {
         }
         if let Some(connection) = self.connection {
             projection.attr("data-graph-connection", connection);
+        }
+        if let Some(active_descendant) = self.active_descendant {
+            projection.attr(
+                "data-graph-active-descendant",
+                active_descendant.0.to_string(),
+            );
         }
         projection
     }
@@ -244,6 +290,29 @@ impl GraphMount {
             )
         {
             return false;
+        }
+        let flags = tree.semantic_flags(root);
+        if NodeEligibility::projects_semantics(flags)
+            && !flags.contains(SemanticsFlags::SECRET)
+            && last.as_ref().is_none_or(|last| {
+                last.state.active_node != state.active_node
+                    || last.state.active_node_name != state.active_node_name
+                    || last.state.active_port != state.active_port
+                    || last.state.active_port_name != state.active_port_name
+            })
+        {
+            let announcement = state
+                .active_port_name
+                .as_ref()
+                .map(|name| ("port", name))
+                .or_else(|| state.active_node_name.as_ref().map(|name| ("node", name)));
+            if let Some((kind, name)) = announcement {
+                tree.announce(
+                    tree.interaction_root(root),
+                    format!("Active {kind}: {name}"),
+                    LiveRegion::Polite,
+                );
+            }
         }
         *last = store.revision(self.path).map(|store_revision| Publication {
             state,

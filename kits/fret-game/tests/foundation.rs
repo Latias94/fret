@@ -313,6 +313,62 @@ fn stack_refresh_retires_reused_seat_routes_and_shared_chat() {
 }
 
 #[test]
+fn reused_seat_inherits_the_constructor_route_in_stack_and_dispatch() {
+    for (policy, consumed) in [
+        (InputRoutePolicy::UI_ONLY, true),
+        (InputRoutePolicy::GAME_AND_UI, false),
+    ] {
+        let mut tree = UiTree::new();
+        let hud = node(&mut tree, None, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let menu = node(&mut tree, Some(hud), Rect::new(0.0, 0.0, 50.0, 50.0));
+        let seat = SeatId(7);
+        let mut stack = ActivatableStack::new(&mut tree, hud, policy).unwrap();
+        let dispatch = |tree: &mut UiTree| {
+            tree.dispatch(
+                hud,
+                InputEvent::Confirm {
+                    device: ActiveInputDevice::Gamepad,
+                    seat,
+                },
+                Default::default(),
+            )
+        };
+        assert!(tree.set_seat_default_scope(seat, Some(hud)));
+        assert_eq!(stack.input_route_policy_for_seat(seat), policy);
+        let response = dispatch(&mut tree);
+        assert_eq!(response.verdict, RoutingVerdict::ControlDefault);
+        assert_eq!(response.consumed, consumed);
+
+        let retired = tree.seat_stamp(seat);
+        stack
+            .set_base_policy_for_seat(&mut tree, seat, InputRoutePolicy::GAME_ONLY)
+            .unwrap();
+        assert_eq!(
+            stack.input_route_policy_for_seat(seat),
+            InputRoutePolicy::GAME_ONLY
+        );
+        assert_eq!(dispatch(&mut tree).verdict, RoutingVerdict::PassToEngine);
+
+        tree.retire_input_seat(seat);
+        assert!(!tree.is_seat_stamp_live(retired));
+        assert!(tree.set_seat_default_scope(seat, Some(hud)));
+        stack.refresh(&mut tree).unwrap();
+        assert_eq!(stack.input_route_policy_for_seat(seat), policy);
+        let response = dispatch(&mut tree);
+        assert_eq!(response.verdict, RoutingVerdict::ControlDefault);
+        assert_eq!(response.consumed, consumed);
+
+        stack
+            .push_for_seat(&mut tree, seat, menu, InputRoutePolicy::GAME_ONLY)
+            .unwrap();
+        assert_eq!(dispatch(&mut tree).verdict, RoutingVerdict::PassToEngine);
+        assert_eq!(stack.pop_for_seat(&mut tree, seat).unwrap(), Some(menu));
+        assert_eq!(stack.input_route_policy_for_seat(seat), policy);
+        assert_eq!(dispatch(&mut tree).consumed, consumed);
+    }
+}
+
+#[test]
 fn detaching_a_retired_stack_seat_preserves_its_replacement_scope() {
     let mut tree = UiTree::new();
     let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);

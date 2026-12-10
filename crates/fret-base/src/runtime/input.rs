@@ -811,6 +811,11 @@ impl BaseRuntime {
         ) {
             return Some(response);
         }
+        if !snapshot.composing
+            && let Some(response) = self.route_menu_entry_key(tree, surface, snapshot.seat, event)
+        {
+            return Some(response);
+        }
         if matches!(
             event,
             InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. }
@@ -908,6 +913,7 @@ impl BaseRuntime {
             return;
         }
         let seat = response.seat;
+        self.route_radial_trigger_sample(tree, store, surface, event, response);
         if event.scroll_delta().is_some()
             && let Some(target) = tree.take_number_wheel_sample(surface)
         {
@@ -2087,7 +2093,7 @@ impl BaseRuntime {
                         && self.part_owner(hold.lease.owner.node).is_some_and(|part| {
                             part.control == id
                                 && (number.button_step(control, part.part).is_some()
-                                    || number.local_button_step_pending(control, part.part))
+                                    || number.button_step_pending(control, part.part))
                         })
                 }))
         {
@@ -2618,6 +2624,7 @@ impl BaseRuntime {
         };
         let input = control.part(INPUT)?;
         if !(number.wheel_adjust || modifiers.shortcut() || modifiers.shift)
+            || number.wheel_focus_required && tree.focused_for_seat(seat) != Some(input)
             || control.draft_phase().is_some()
             || number.pressed.is_some()
             || control.port.is_secret(store)

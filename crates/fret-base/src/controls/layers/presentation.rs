@@ -419,6 +419,7 @@ impl BaseRuntime {
             }
             if was_requested && layers.hover_kind() {
                 layers.hover.automatic = false;
+                layers.hover.unavailable_close = false;
                 layers.hover.suppressed = layers.hover.interested();
                 if !layers.close_delay.is_zero() {
                     layers.hover.clear_close_timing();
@@ -445,6 +446,9 @@ impl BaseRuntime {
                         .semantic_flags(node)
                         .intersects(Flags::HIDDEN | Flags::DISABLED)
                 }));
+        if !available && layers.hover_kind() && layers.hover.automatic {
+            layers.hover.lose_trigger();
+        }
         layers.anchor_hidden = requested
             && !layers.modal()
             && !layers.retired
@@ -476,13 +480,11 @@ impl BaseRuntime {
         if !permitted {
             layers.hover.clear_dwell();
         }
-        if !layers.close_delay.is_zero() && (!available || layers.retired || trigger.is_none()) {
-            layers.hover = Hover::default();
-        }
         if requested
             && !blocked
             && layers.has_exit
             && available
+            && !layers.hover.unavailable_close
             && permitted
             && !layers.retired
             && !layers.anchor_hidden

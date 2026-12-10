@@ -1,4 +1,5 @@
-use fret_core::{NodeId, UiTree, diagnostics::WakeSourceKind};
+use fret_base::BaseRuntime;
+use fret_core::{NodeId, UiTree, WakeDemand, diagnostics::WakeSourceKind};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -146,6 +147,109 @@ pub fn inspect_idle(previous: &WakeObservation, idle: WakeObservation) -> Oracle
         finding.coverage_limit = Some(CoverageLimit::UnsettledMotion);
     }
     finding
+}
+
+/// One NumberField sample in the injected frame clock's time domain.
+#[derive(Debug, Clone, Copy)]
+pub struct NumberFieldRepeatSample {
+    pub at_ns: u64,
+    pub value: Option<f64>,
+    pub demand: WakeDemand,
+    pub captures: usize,
+}
+
+impl NumberFieldRepeatSample {
+    /// Samples Base's controller timers and live pointer captures on the presenting surface.
+    pub fn capture(tree: &UiTree, base: &BaseRuntime, surface: NodeId, number: NodeId) -> Self {
+        let at_ns = tree.frame_monotonic_ns();
+        let value = base
+            .control(number)
+            .and_then(|id| base.state(id))
+            .and_then(|state| state.accepted_value().as_f64());
+        let demand = base.surface_timer_wake_demand(tree, surface, at_ns).demand;
+        let captures = tree
+            .pointer_captures()
+            .filter(|(root, _)| *root == surface)
+            .count();
+        Self {
+            at_ns,
+            value,
+            demand,
+            captures,
+        }
+    }
+
+    fn released(self) -> bool {
+        self.demand == WakeDemand::Parked && self.captures == 0
+    }
+}
+
+/// Checks the samples at 399, 400, and 460 ms after pointer-down. The final
+/// expected value is the bound reached by the second repeat.
+pub fn inspect_number_field_hold_repeat(
+    pressed_at_ns: u64,
+    expected_values: [f64; 3],
+    samples: [NumberFieldRepeatSample; 3],
+) -> OracleFinding {
+    let mut guards = Vec::new();
+    let [before, repeat, bound] = samples;
+    let sample_times = [399_000_000, 400_000_000, 460_000_000];
+    for ((sample, offset), value) in samples.into_iter().zip(sample_times).zip(expected_values) {
+        if pressed_at_ns.checked_add(offset) != Some(sample.at_ns) {
+            guards.push(format!("sample_clock_at_{}ms", offset / 1_000_000));
+        }
+        if !value.is_finite() || sample.value != Some(value) {
+            guards.push(format!("repeat_value_at_{}ms", offset / 1_000_000));
+        }
+    }
+    if before.demand.deadline_ns() != Some(repeat.at_ns)
+        || before.captures != 1
+        || repeat.demand.deadline_ns() != Some(bound.at_ns)
+        || repeat.captures != 1
+    {
+        guards.push("active_repeat_deadline_or_capture".into());
+    }
+    if !bound.released() {
+        guards.push("bound_retained_wake_or_capture".into());
+    }
+    super::constraint_finding(
+        "number-field-hold-repeat",
+        guards,
+        "The held step repeats at its deadlines and releases the timer and capture at the bound",
+        "The held step missed a repeat deadline or kept working past the bound",
+    )
+}
+
+/// Checks release or blur before a scheduled repeat, then samples again at or
+/// beyond that deadline to detect deferred work from the canceled hold.
+pub fn inspect_number_field_repeat_stopped(
+    before: NumberFieldRepeatSample,
+    stopped: NumberFieldRepeatSample,
+    late: NumberFieldRepeatSample,
+) -> OracleFinding {
+    let mut guards = Vec::new();
+    if before.captures != 1
+        || !before.demand.deadline_ns().is_some_and(|deadline| {
+            before.at_ns <= stopped.at_ns && stopped.at_ns < deadline && deadline <= late.at_ns
+        })
+    {
+        guards.push("active_repeat_was_not_interrupted".into());
+    }
+    if !stopped.released() || !late.released() {
+        guards.push("interrupted_repeat_retained_wake_or_capture".into());
+    }
+    if !before.value.is_some_and(f64::is_finite)
+        || stopped.value != before.value
+        || late.value != before.value
+    {
+        guards.push("interrupted_repeat_changed_value".into());
+    }
+    super::constraint_finding(
+        "number-field-repeat-stopped",
+        guards,
+        "The interrupted hold stays parked after its former repeat deadline",
+        "The interrupted hold kept capture, woke again, or changed the value",
+    )
 }
 
 /// Require an active sample that proves useful work, followed by a quiet idle sample.

@@ -253,6 +253,8 @@ impl Selector {
                 Some("[aria-current]")
             }
             Atom::State(state) if state == "focus-visible" => Some(":focus-visible"),
+            Atom::State(state) if state == "checked" => Some(":checked"),
+            Atom::State(state) if state == "selected" => Some(":selected"),
             _ => None,
         }
     }
@@ -913,8 +915,8 @@ fn state_conflicts<'a>(
         if next_poses.is_empty() || !INDICATORS.iter().any(|name| later.property(name).is_some()) {
             continue;
         }
-        for earlier in rules[..order].iter().filter(|rule| {
-            rule.layer == later.layer
+        for (_, earlier) in rules.iter().enumerate().filter(|(index, rule)| {
+            (rule.layer, *index) < (later.layer, order)
                 && (rule.node.span.file_id == later.node.span.file_id || rule.node.exported)
         }) {
             let mut properties = Vec::new();
@@ -940,8 +942,19 @@ fn state_conflicts<'a>(
             {
                 for next in &next_poses {
                     let Some(state) = prior.positive.iter().find_map(|atom| {
-                        Selector::indicator_label(atom)
-                            .filter(|_| !next.requires(std::slice::from_ref(atom)))
+                        let label = Selector::indicator_label(atom)?;
+                        if next.requires(std::slice::from_ref(atom)) {
+                            return None;
+                        }
+                        if matches!(label, ":selected" | ":checked")
+                            && (next.state("focus-visible")
+                                || next.state("disabled")
+                                || next.state("drag-over")
+                                || (label == ":checked" && next.state("indeterminate")))
+                        {
+                            return None;
+                        }
+                        Some(label)
                     }) else {
                         continue;
                     };

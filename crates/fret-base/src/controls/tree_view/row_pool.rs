@@ -1052,6 +1052,7 @@ impl BaseRuntime {
         let focus = view.focus_requests.first();
         let reveal = focus.and_then(|request| view.model.focus_index(&request.key));
         let axis = view.axis()?;
+        let mut renames = SmallVec::<[_; 1]>::new();
         let mut range_edits = SmallVec::<[_; 2]>::new();
         if let Some(rows) = &mut view.rows {
             let previous_scroll = rows.pending_scroll;
@@ -1138,6 +1139,9 @@ impl BaseRuntime {
                     if let Some(range) = request.range {
                         range_edits.push((request.surface, seat, request.key.clone(), range));
                     }
+                    if request.rename {
+                        renames.push((request.surface, seat, request.key.clone()));
+                    }
                     view.focus_requests.set_cursor(seat, request.key);
                 }
             }
@@ -1176,6 +1180,9 @@ impl BaseRuntime {
             rows.pool.flush(tree, store)?;
         }
         self.settle_logical_focus(tree);
+        for (surface, seat, key) in renames {
+            self.start_tree_rename(tree, surface, id, &key, seat);
+        }
         Ok(())
     }
 

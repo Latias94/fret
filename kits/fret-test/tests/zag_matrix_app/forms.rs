@@ -1,13 +1,19 @@
 use fret_a11y::accesskit::{Invalid, Role};
+use fret_base::{ControlEvent, ControlInput, WriteRejection};
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId, UiAction,
-    Utf16Range,
+    ChangeSource, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
+    SeatId, UiAction, Utf16Range,
     input::{ClipboardIntent, PointerPhase},
     observe::SnapshotMode,
     semantics::SemanticsFlags,
 };
 use fret_data::UiValue;
 use fret_test::FretTester;
+use fret_tooling::oracle::{
+    FormResetFrame, FormResetReplay, NumberFieldRepeatSample, OracleVerdict,
+    inspect_form_initial_reset, inspect_number_field_hold_repeat,
+    inspect_number_field_repeat_stopped,
+};
 
 use super::{
     Projection, SIZE, accept, advance, center, commit, control, focus, frame, mount, mount_at,
@@ -46,6 +52,228 @@ fn setup(required: bool, masked: bool, rtl: bool) -> [(&'static str, UiValue); 4
         ("masked", masked.into()),
         ("rtl", rtl.into()),
     ]
+}
+
+const NUMBER_REPEAT: &str = r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import { NumberField } from "@fret-ui/app/components/field.fret"
+state count: Number? = 2
+template Main {
+    NumberField(value <=> count, min: 0, max: 5, step: 1)
+}
+"#;
+
+fn repeat_sample(ui: &FretTester) -> NumberFieldRepeatSample {
+    NumberFieldRepeatSample::capture(
+        &ui.tree,
+        &ui.base,
+        ui.root(),
+        control(ui, "drag_number").node(),
+    )
+}
+
+fn hold_increase(ui: &mut FretTester) -> [f32; 2] {
+    let point = center(ui, node(ui, "number_increase"));
+    assert!(
+        ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point))
+            .consumed
+    );
+    point
+}
+
+#[test]
+fn number_field_oracle_observes_repeat_deadlines_and_parks_at_maximum() {
+    let mut ui = mount(NUMBER_REPEAT, &[]);
+    let start = ui.tree.frame_monotonic_ns();
+    let point = hold_increase(&mut ui);
+    let samples = [399, 1, 60].map(|delta| {
+        advance(&mut ui, delta);
+        repeat_sample(&ui)
+    });
+    let finding = inspect_number_field_hold_repeat(start, [3.0, 4.0, 5.0], samples);
+    assert_eq!(
+        finding.verdict,
+        OracleVerdict::Pass,
+        "{finding:?}, {samples:?}"
+    );
+    let mut leaking = samples;
+    leaking[2].captures = 1;
+    assert_eq!(
+        inspect_number_field_hold_repeat(start, [3.0, 4.0, 5.0], leaking).verdict,
+        OracleVerdict::Fail
+    );
+    ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point));
+    advance(&mut ui, 400);
+    assert_eq!(repeat_sample(&ui).value, samples[2].value);
+    assert!(ui.take_output().actions.is_empty());
+}
+
+#[test]
+fn number_field_oracle_observes_release_and_blur_before_repeat() {
+    for blur in [false, true] {
+        let mut ui = mount(NUMBER_REPEAT, &[]);
+        let point = hold_increase(&mut ui);
+        advance(&mut ui, 399);
+        let before = repeat_sample(&ui);
+        let event = if blur {
+            InputEvent::WindowFocus(false)
+        } else {
+            PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point)
+        };
+        ui.dispatch(event);
+        let stopped = repeat_sample(&ui);
+        advance(&mut ui, 61);
+        let late = repeat_sample(&ui);
+        let finding = inspect_number_field_repeat_stopped(before, stopped, late);
+        assert_eq!(
+            finding.verdict,
+            OracleVerdict::Pass,
+            "blur={blur}, {finding:?}"
+        );
+        assert!(ui.take_output().actions.is_empty());
+    }
+}
+
+const RESET_FORM: &str = r#"@fret(1)
+extern amount: Number
+template Main {
+    form { key: "reset-form"
+        field { key: "amount-field"
+            box @part(input) {
+                drag_number { value <=> amount; min: 0; max: 10
+                    text_input @part(input) { key: "amount-editor"; width: 120px; height: 24px }
+                }
+            }
+        }
+        field {
+            box @part(input) {
+                pin_input { default-value: "824691"; length: 6; mask: true
+                    text_input @part(input) { key: "secret-editor"; width: 120px; height: 24px }
+                }
+            }
+        }
+    }
+}
+"#;
+
+#[test]
+fn form_oracle_checks_initial_reset_late_receipt_idempotence_and_redaction() {
+    let mut ui = mount(RESET_FORM, &[("amount", 2.0.into())]);
+    let root = ui.root();
+    let form_node = node(&ui, "reset-form");
+    let field_node = node(&ui, "amount-field");
+    let editor = node(&ui, "amount-editor");
+    let secret = part(&ui, "pin_input", "input");
+    let form = ui.base.control(form_node).unwrap();
+    let field = ui.base.control(field_node).unwrap();
+    let sample = |ui: &FretTester, actions: &[UiAction]| {
+        assert_masked_without_trace(ui, secret, "824691");
+        FormResetFrame::capture(
+            &ui.tree,
+            &[form_node, field_node, editor],
+            control(ui, "drag_number").accepted_value().as_f64(),
+            actions,
+            secret,
+        )
+    };
+    let initial = sample(&ui, &[]);
+    let edit = ui
+        .base
+        .handle(
+            &mut ui.tree,
+            &mut ui.store,
+            root,
+            ControlInput {
+                target: editor,
+                seat: SeatId::PRIMARY,
+                source: ChangeSource::Keyboard,
+                event: ControlEvent::Commit(7.0.into()),
+            },
+        )
+        .unwrap();
+    let edit_action = commit(&mut ui, "amount", 7.0.into());
+    let late_outcome = accept(&mut ui, &edit_action, 7.0.into());
+    let validation = ui.base.begin_field_validation(&mut ui.tree, field).unwrap();
+    assert!(ui.base.resolve_field_validation(
+        &mut ui.tree,
+        validation,
+        Err(WriteRejection {
+            code: "invalid".into(),
+            message: "Invalid amount".into(),
+        })
+    ));
+    let edited = sample(&ui, &[]);
+    assert_eq!(edited.value, Some(7.0));
+
+    assert!(
+        ui.base
+            .reset_form_to_initial(&mut ui.tree, &mut ui.store, form)
+    );
+    let output = ui.take_output().actions;
+    let reset_action = output
+        .iter()
+        .find(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    phase: fret_core::EditPhase::Commit,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(matches!(
+        reset_action,
+        UiAction::SetPath {
+            mode: fret_core::EditMode::Absolute(UiValue::F64(2.0)),
+            ..
+        }
+    ));
+    accept(&mut ui, reset_action, 2.0.into());
+    let reset = sample(&ui, &output);
+    assert_eq!(reset.commits, 1);
+    let late_receipt_accepted =
+        ui.base
+            .acknowledge_write(&mut ui.tree, &mut ui.store, edit, late_outcome);
+    frame(&mut ui);
+    let output = ui.take_output().actions;
+    let late_receipt = sample(&ui, &output);
+    assert!(
+        ui.base
+            .reset_form_to_initial(&mut ui.tree, &mut ui.store, form)
+    );
+    frame(&mut ui);
+    let output = ui.take_output().actions;
+    let second_reset = sample(&ui, &output);
+    assert!(output.is_empty());
+    let replay = FormResetReplay {
+        initial,
+        edited,
+        reset,
+        late_receipt,
+        second_reset,
+        late_receipt_accepted,
+    };
+    assert_eq!(initial.value, Some(2.0));
+    let finding = inspect_form_initial_reset(&replay);
+    assert_eq!(
+        finding.verdict,
+        OracleVerdict::Pass,
+        "{finding:?}, {replay:?}"
+    );
+    let broken = FormResetReplay {
+        second_reset: FormResetFrame {
+            value: Some(7.0),
+            commits: 1,
+            sensitive_redacted: false,
+            ..second_reset
+        },
+        ..replay
+    };
+    assert_eq!(
+        inspect_form_initial_reset(&broken).verdict,
+        OracleVerdict::Fail
+    );
 }
 
 fn click_submit(ui: &mut FretTester) {
@@ -200,7 +428,7 @@ fn pin_form_validates_optional_and_required_empty_partial_complete_and_shortened
     }
 }
 
-fn assert_masked(ui: &FretTester, editor: NodeId, secret: &str) {
+fn assert_masked_without_trace(ui: &FretTester, editor: NodeId, secret: &str) {
     assert!(
         ui.tree
             .semantic_flags(editor)
@@ -221,6 +449,10 @@ fn assert_masked(ui: &FretTester, editor: NodeId, secret: &str) {
     for mode in [SnapshotMode::Public, SnapshotMode::Inspector] {
         assert!(!format!("{:?}", ui.tree.snapshot(mode)).contains(secret));
     }
+}
+
+fn assert_masked(ui: &FretTester, editor: NodeId, secret: &str) {
+    assert_masked_without_trace(ui, editor, secret);
     let trace = ui.tree.routing_trace().unwrap();
     assert!(!trace.entries().is_empty());
     assert!(!format!("{trace:?}").contains(secret));

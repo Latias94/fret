@@ -726,25 +726,42 @@ impl<A: HostApp> Driver<A> {
         let Some(dock) = &mut self.session.dock else {
             return Ok(());
         };
-        let plans: Vec<_> = std::mem::take(&mut dock.pending_closes)
-            .into_iter()
-            .filter_map(|plan| {
-                if self
-                    .session
-                    .deferred_pane_close
-                    .values()
-                    .any(|(_, pending)| pending.request_id == plan.request_id)
-                {
-                    return None;
-                }
-                let surfaces: Vec<_> = plan
-                    .pending_items
-                    .iter()
-                    .map(|entry| dock.surface(entry.item))
-                    .collect();
-                Some((plan, surfaces))
-            })
+        let mut active_items: Vec<dockspace::ItemId> = self
+            .session
+            .deferred_pane_close
+            .values()
+            .flat_map(|(_, pending)| pending.pending_items.iter().map(|entry| entry.item))
             .collect();
+        let mut duplicate_plans = Vec::new();
+        let mut plans = Vec::new();
+        for plan in std::mem::take(&mut dock.pending_closes) {
+            if self
+                .session
+                .deferred_pane_close
+                .values()
+                .any(|(_, pending)| pending.request_id == plan.request_id)
+            {
+                continue;
+            }
+            if plan
+                .pending_items
+                .iter()
+                .any(|entry| active_items.contains(&entry.item))
+            {
+                duplicate_plans.push(plan);
+                continue;
+            }
+            active_items.extend(plan.pending_items.iter().map(|entry| entry.item));
+            let surfaces: Vec<_> = plan
+                .pending_items
+                .iter()
+                .map(|entry| dock.surface(entry.item))
+                .collect();
+            plans.push((plan, surfaces));
+        }
+        for duplicate in duplicate_plans {
+            let _ = dock.resolve_close(&duplicate, CloseDecision::Cancel);
+        }
         for (plan, surfaces) in plans {
             let window = surfaces
                 .first()

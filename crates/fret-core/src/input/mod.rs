@@ -1451,6 +1451,17 @@ input_events! {
             /// Held direction, or `None` to release it.
             direction: Option<NavDirection>,
         },
+        /// Dispatches a digital gamepad button press or release for a specific seat.
+        GamepadButton {
+            /// Seat to which this controller belongs.
+            seat: SeatId,
+            /// Mapped gamepad button (`KeyCode::is_gamepad()`).
+            button: KeyCode,
+            /// Whether the button was pressed (`true`) or released (`false`).
+            pressed: bool,
+            /// Whether the host delivered this press as auto-repeat.
+            repeat: bool,
+        },
         /// Requests activation through a seat's focus.
         Confirm {
             /// Modality that produced the activation.
@@ -1489,8 +1500,8 @@ impl InputEvent {
     }
 
     /// Returns the seat explicitly carried by a non-pointer event (`Navigate`, `Confirm`,
-    /// `Cancel`, `GamepadAxis`, or `GamepadNavigationHold`), or `None` for pointer, keyboard,
-    /// IME, and window events whose seat depends on physical device bindings.
+    /// `Cancel`, `GamepadAxis`, `GamepadNavigationHold`, or `GamepadButton`), or `None` for
+    /// pointer, keyboard, IME, and window events whose seat depends on physical device bindings.
     ///
     /// Use [`UiTree::seat_for_input`] to resolve the effective seat for arbitrary events.
     pub fn explicit_seat(&self) -> Option<SeatId> {
@@ -1498,6 +1509,7 @@ impl InputEvent {
             Self::Navigate { seat, .. }
             | Self::GamepadAxis { seat, .. }
             | Self::GamepadNavigationHold { seat, .. }
+            | Self::GamepadButton { seat, .. }
             | Self::Confirm { seat, .. }
             | Self::Cancel { seat, .. } => Some(seat),
             _ => None,
@@ -2615,6 +2627,7 @@ impl UiTree {
                 InputEvent::ExternalFileHover { .. }
                     | InputEvent::ExternalFileDrop { .. }
                     | InputEvent::KeyDown { .. }
+                    | InputEvent::GamepadButton { pressed: true, .. }
                     | InputEvent::Cancel { .. }
             );
         if pressed_pointer.is_some() && primary {

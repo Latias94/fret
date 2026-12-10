@@ -1191,6 +1191,73 @@ fn recycled_row_occupants_reject_stale_selection_and_focus_across_aba() {
 }
 
 #[test]
+fn native_cell_activation_selects_only_a_live_cell_occupant() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_columns(vec![ColumnDef::new("name", 100.0)])
+        .unwrap();
+    table
+        .table
+        .set_rows(["A", "B"].map(Row::new).into())
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [120.0, 10.5],
+        ..Default::default()
+    };
+    let cell = |row: &str| CellKey {
+        row: row.into(),
+        column: "name".into(),
+    };
+    let first = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &first, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    let node = table.cell_node(&cell("A")).unwrap();
+    let original = SemanticActionRequest::new(&ui.tree, node, SemanticsActions::ACTIVATE, None);
+    assert!(
+        ui.tree
+            .semantic_action_allowed(surface, node, original.action)
+    );
+    assert!(table.handle_row_action(&ui.tree, surface, original));
+    assert!(table.table.cell_selected("A", "name"));
+    assert!(table.table.row_selection().is_empty());
+    table
+        .reconcile_nodes(&mut ui.tree, &first, |_, _| {})
+        .unwrap();
+    assert!(
+        ui.tree
+            .semantic_flags(node)
+            .contains(SemanticsFlags::SELECTED)
+    );
+
+    let second = table.table.window(WindowRequest {
+        scroll: [0.0, 10.5],
+        ..request
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &second, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    assert_eq!(table.cell_node(&cell("B")), Some(node));
+    assert_ne!(ui.tree.semantics_id(node), original.semantics_id);
+    assert!(!table.handle_row_action(&ui.tree, surface, original));
+    assert!(table.table.cell_selected("A", "name"));
+    let current = SemanticActionRequest::new(&ui.tree, node, SemanticsActions::ACTIVATE, None);
+    ui.tree.set_pseudo_state(node, PseudoState::DISABLED, true);
+    assert!(!table.handle_row_action(&ui.tree, surface, current));
+    ui.tree.set_pseudo_state(node, PseudoState::DISABLED, false);
+    assert!(table.handle_row_action(&ui.tree, surface, current));
+    assert_eq!(
+        table.table.selected_cells().collect::<Vec<_>>(),
+        [("B", "name")]
+    );
+}
+
+#[test]
 fn seats_extend_from_independent_anchors_and_skip_live_disabled_rows() {
     let mut ui = Fixture::new();
     let surface = ui.mounted.root();

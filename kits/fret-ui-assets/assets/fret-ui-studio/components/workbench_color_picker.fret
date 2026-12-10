@@ -177,6 +177,8 @@ template HdrText {
     param inout target: String
     param invalid: String?
     param error_ref: NodeRef?
+    param read_only: Bool
+    param disabled: Bool
     box {
         class: "studio-hdr-line"
         width: 0px
@@ -194,6 +196,8 @@ template HdrText {
             aria-label: name
             aria-invalid: invalid == name
             aria-errormessage: invalid == name ? error_ref : null
+            read-only: read_only
+            disabled: disabled
             value <=>? target using enter
         }
     }
@@ -203,9 +207,11 @@ export template WorkbenchColorPicker {
     param label: String
     param material: Material?
     param read_only: Bool = false
+    param disabled: Bool = false
     param mixed: Bool = false
     param row: RowKey? = null
     param sample_scope: String? = null
+    param reason_ref: NodeRef? = null
     state popup_open: Bool = false
     state picker_view: ColorPickerView? = null
     state picker_swatches: ColorPickerSwatches? = null
@@ -215,6 +221,7 @@ export template WorkbenchColorPicker {
     state green: String = ""
     state blue: String = ""
     state opacity: String = ""
+    let locked = read_only || disabled
     box &color_picker {
         key: "color-picker"
         width: 100%
@@ -222,10 +229,10 @@ export template WorkbenchColorPicker {
         row &tint_anchor export @part(trigger) {
             if (has_slot("trigger")) {
                 box {
-                    disabled: read_only
+                    disabled: locked
                     aria-expanded: popup_open
                     on click => {
-                        if (!read_only) { emit editor_inspector_color_show(row) }
+                        if (!locked) { emit editor_inspector_color_show(row) }
                     }
                     slot trigger
                 }
@@ -233,8 +240,9 @@ export template WorkbenchColorPicker {
                 button &tint_swatch @part(trigger) {
                     key: "tint-swatch"
                     class: "studio-hdr-swatch"
-                    disabled: read_only
+                    disabled: locked
                     aria-label: mixed ? "Choose color for mixed selection" : label
+                    described-by: reason_ref
                     tooltip: label
                     aria-expanded: popup_open
                     on click => emit editor_inspector_color_show(row)
@@ -296,6 +304,7 @@ export template WorkbenchColorPicker {
                         width: 0px
                         flex-grow: 1
                     }
+                    slot actions(chosen: picker_view.linear, locked: locked)
                     button &color_picker_close @part(close) {
                         key: "color-picker-close"
                         value: "×"
@@ -308,6 +317,7 @@ export template WorkbenchColorPicker {
                     key: "color-picker-sv"
                     class: "studio-hdr-plane"
                     focusable: true
+                    disabled: locked
                     aria-label: "Color plane"
                     autofocus: true
                     direction: "ltr"
@@ -336,6 +346,7 @@ export template WorkbenchColorPicker {
                         inset-left: 0px
                         inset-top: 0px
                         pointer-filter: "ignore-tree"
+                        disabled: locked
                     }
                     box @part(plane-tone) {
                         position: "absolute"
@@ -344,6 +355,7 @@ export template WorkbenchColorPicker {
                         inset-left: 0px
                         inset-top: 50%
                         pointer-filter: "ignore-tree"
+                        disabled: locked
                     }
                 }
                 box {
@@ -357,6 +369,7 @@ export template WorkbenchColorPicker {
                     box &color_picker_hue @part(hue-track) {
                         class: "studio-hdr-track"
                         focusable: true
+                        disabled: locked
                         aria-label: "Hue"
                         custom &color_picker_hue_material {
                             key: "color_picker_hue_material"
@@ -390,6 +403,7 @@ export template WorkbenchColorPicker {
                         key: "color-picker-alpha"
                         class: "studio-hdr-track"
                         focusable: true
+                        disabled: locked
                         aria-label: "Opacity"
                         custom {
                             @material(
@@ -421,6 +435,7 @@ export template WorkbenchColorPicker {
                     box &color_picker_exposure @part(exposure-track) {
                         class: "studio-hdr-track"
                         focusable: true
+                        disabled: locked
                         aria-label: "Exposure in stops"
                         box {
                             class: "studio-hdr-thumb"
@@ -434,6 +449,8 @@ export template WorkbenchColorPicker {
                         aria-label: "Exposure in stops"
                         aria-invalid: picker_view.invalid_part == "exposure-number"
                         aria-errormessage: picker_view.invalid_part == "exposure-number" ? &picker_error : null
+                        read-only: read_only
+                        disabled: disabled
                         value <=> exposure using enter
                     }
                 }
@@ -473,6 +490,8 @@ export template WorkbenchColorPicker {
                         target <=> red,
                         invalid: picker_view.invalid_part,
                         error_ref: &picker_error,
+                        read_only: read_only,
+                        disabled: disabled,
                     )
                     HdrText &green(
                         title: "G",
@@ -480,6 +499,8 @@ export template WorkbenchColorPicker {
                         target <=> green,
                         invalid: picker_view.invalid_part,
                         error_ref: &picker_error,
+                        read_only: read_only,
+                        disabled: disabled,
                     )
                     HdrText &blue(
                         title: "B",
@@ -487,6 +508,8 @@ export template WorkbenchColorPicker {
                         target <=> blue,
                         invalid: picker_view.invalid_part,
                         error_ref: &picker_error,
+                        read_only: read_only,
+                        disabled: disabled,
                     )
                     HdrText &alpha(
                         title: "A",
@@ -494,6 +517,8 @@ export template WorkbenchColorPicker {
                         target <=> opacity,
                         invalid: picker_view.invalid_part,
                         error_ref: &picker_error,
+                        read_only: read_only,
+                        disabled: disabled,
                     )
                 }
                 box {
@@ -513,6 +538,8 @@ export template WorkbenchColorPicker {
                         aria-label: "Hex color"
                         aria-invalid: picker_view.invalid_part == "hex"
                         aria-errormessage: picker_view.invalid_part == "hex" ? &picker_error : null
+                        read-only: read_only
+                        disabled: disabled
                         value <=> hex using enter
                     }
                 }
@@ -534,7 +561,7 @@ export template WorkbenchColorPicker {
                     picker_view: picker_view,
                     swatches: picker_swatches,
                     sample_scope: sample_scope,
-                    disabled: read_only,
+                    disabled: locked,
                 )
             }
         }

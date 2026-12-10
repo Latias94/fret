@@ -327,3 +327,61 @@ fn conflicting_cancelled_and_stale_sessions_cannot_turn_into_one_shot_writes() {
     assert!(inspector.draft("tint", None).is_none());
     assert_eq!(targets.0[1].0, Color::BLACK);
 }
+
+#[test]
+fn multiselect_color_alpha_and_ev_preserve_each_target_rgb_and_alpha() {
+    let (mut inspector, mut targets, tree, _store, mount) = fixture();
+    let picker = tree.find_by_key(mount.root(), "picker").unwrap();
+    let target = inspector
+        .capture_color_target("tint", &tree, &mount, picker)
+        .unwrap();
+    let tx = TransactionId::allocate();
+    let mut history = EditHistory::<DocumentEdit>::default();
+    for phase in [EditPhase::Begin, EditPhase::Live, EditPhase::Commit] {
+        let result = inspector
+            .route_color_edit(
+                &target,
+                &tree,
+                &mount,
+                ColorEdit {
+                    kind: ColorEditKind::Alpha { session: true },
+                    ..edit(tx, phase, Color { a: 0.25, ..FIRST })
+                },
+                &mut history.recording(&mut ReflectedSink(&mut targets)),
+            )
+            .unwrap();
+        assert_eq!(result.is_some(), phase == EditPhase::Commit);
+    }
+    assert_eq!(targets.0[0].0, Color { a: 0.25, ..FIRST });
+    assert_eq!(targets.0[1].0, Color { a: 0.25, ..SECOND });
+    let tx = TransactionId::allocate();
+    let ev = ColorEdit {
+        kind: ColorEditKind::Exposure {
+            session: false,
+            stops: 1.0,
+        },
+        ..edit(tx, EditPhase::Commit, SCRUBBED)
+    };
+    for expected in [true, false] {
+        assert_eq!(
+            inspector
+                .route_color_edit(
+                    &target,
+                    &tree,
+                    &mount,
+                    ev,
+                    &mut history.recording(&mut ReflectedSink(&mut targets))
+                )
+                .unwrap()
+                .is_some(),
+            expected
+        );
+    }
+    for (material, baseline) in targets.0.iter().zip([FIRST, SECOND]) {
+        assert_eq!(
+            material.0,
+            Color::from_linear(baseline.r * 2.0, baseline.g * 2.0, baseline.b * 2.0, 0.25)
+        );
+    }
+    assert_eq!(history.undo_len(), 2);
+}

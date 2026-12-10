@@ -73,6 +73,7 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
         PropSpec::new("proportional", PropType::Bool),
         PropSpec::new("wrap-around", PropType::Bool),
         PropSpec::new("wheel-adjust", PropType::Bool),
+        PropSpec::new("wheel-focus-required", PropType::Bool),
         PropSpec::new("precision", PropType::Value(ValueKind::I64)),
         PropSpec::new("unit", PropType::Text),
     ],
@@ -114,6 +115,7 @@ pub(crate) struct DragNumber {
     pub scrub_input: bool,
     pub scrub_group: SmolStr,
     pub wheel_adjust: bool,
+    pub wheel_focus_required: bool,
     allow_empty: bool,
     pub pressed: Option<Pressed>,
     precision: Option<usize>,
@@ -330,6 +332,7 @@ impl Default for DragNumber {
             scrub_input: false,
             scrub_group: SmolStr::default(),
             wheel_adjust: false,
+            wheel_focus_required: false,
             allow_empty: false,
             pressed: None,
             precision: None,
@@ -388,6 +391,7 @@ impl DragNumber {
             scrub_input: prop("scrub-input") == UiValue::Bool(true),
             scrub_group: prop("scrub-group").as_str().unwrap_or_default().into(),
             wheel_adjust: prop("wheel-adjust") == UiValue::Bool(true),
+            wheel_focus_required: prop("wheel-focus-required") == UiValue::Bool(true),
             allow_empty: prop("allow-empty") == UiValue::Bool(true),
             pressed: None,
             precision: prop("precision")
@@ -673,14 +677,15 @@ impl DragNumber {
         self.step_proposal(control.displayed_value(), button_steps(part)?)
     }
 
-    pub(crate) fn local_button_step_pending(&self, control: &ControlState, part: PartId) -> bool {
+    pub(crate) fn button_step_pending(&self, control: &ControlState, part: PartId) -> bool {
         control.writable()
             && control.issue().is_none()
             && control.waiting_for_receipt()
             && control.draft.as_ref().is_some_and(|draft| {
                 draft.reason == ChangeReason::StepKey
                     && control.part(part) == Some(draft.target)
-                    && matches!(draft.writer, Some(WriterAuthority::MountedLocalPath(_)))
+                    && (draft.mode == crate::write::DraftMode::Absolute
+                        || matches!(draft.writer, Some(WriterAuthority::MountedLocalPath(_))))
             })
             && button_steps(part)
                 .and_then(|steps| self.step_proposal(control.draft_value()?, steps))
@@ -853,7 +858,7 @@ impl DragNumber {
                 let mut projection = number_projection(pseudo, state, scrubbing);
                 if self.button_step(control, part).is_some() {
                     projection.semantics.actions = SemanticsActions::ACTIVATE;
-                } else if !self.local_button_step_pending(control, part) {
+                } else if !self.button_step_pending(control, part) {
                     projection.pseudo.insert(PseudoState::DISABLED);
                 }
                 projector.project(tree, control.spec, node, Some(part), projection);

@@ -128,7 +128,7 @@ layer components {
     style (.studio-timeline-mode:checked:active) {
         bg: $(surface.pressed)
     }
-    style (.studio-timeline-mode:focus-visible, .studio-timeline-canvas:focus-visible) {
+    style (.studio-timeline-mode:focus-visible, .studio-timeline-focus[data-visual-focus-visible-within]) {
         ring-width: 2
         ring-offset: -2
         ring-color: $(border.focus)
@@ -156,7 +156,7 @@ layer components {
         font-weight: 600
         padding-start: $(space.lg)
     }
-    style (.studio-timeline-ruler, .studio-timeline-canvas) {
+    style (.studio-timeline-ruler, .studio-timeline-surface) {
         width: 0px
         min-width: 0px
         flex-grow: 1
@@ -234,8 +234,16 @@ layer components {
         color: $(status.warning)
     }
     style (.studio-timeline-canvas) {
+        width: 100%
+        height: 100%
+        clip-children: true
         bg: $(surface.input)
         cursor: "crosshair"
+    }
+    style (.studio-timeline-focus) {
+        position: "absolute"
+        inset: 0px
+        pointer-filter: "ignore-tree"
     }
 }
 
@@ -319,12 +327,19 @@ export template DopeSheet {
                     }
                 }
             }
-            timeline_dope_sheet export @part(canvas) {
-                key: "timeline-dope-sheet"
-                class: "studio-timeline-canvas"
-                focusable: true
-                aria-label: "Keyframe tracks"
-                slot canvas
+            box {
+                class: "studio-timeline-surface"
+                timeline_dope_sheet &canvas export @part(canvas) {
+                    key: "timeline-dope-sheet"
+                    class: "studio-timeline-canvas"
+                    focusable: true
+                    aria-label: "Keyframe tracks"
+                    slot canvas
+                }
+                // Paint after the host canvas overlay.
+                box @visual-from(&canvas, focus-visible-within) {
+                    class: "studio-timeline-focus"
+                }
             }
         }
     }
@@ -352,12 +367,18 @@ export template CurveEditor {
                     }
                 }
             }
-            timeline_curve_editor export @part(canvas) {
-                key: "timeline-curve-editor"
-                class: "studio-timeline-canvas"
-                focusable: true
-                aria-label: "Value curves"
-                slot canvas
+            box {
+                class: "studio-timeline-surface"
+                timeline_curve_editor &canvas export @part(canvas) {
+                    key: "timeline-curve-editor"
+                    class: "studio-timeline-canvas"
+                    focusable: true
+                    aria-label: "Value curves"
+                    slot canvas
+                }
+                box @visual-from(&canvas, focus-visible-within) {
+                    class: "studio-timeline-focus"
+                }
             }
         }
     }

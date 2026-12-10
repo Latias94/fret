@@ -495,13 +495,11 @@ impl InspectorController {
     }
 
     fn cancel_color_draft(&mut self, target: &ColorEditTarget) {
-        let key = (target.path.clone(), None);
-        if self.drafts.get(&key).is_some_and(|draft| {
-            draft.baseline.generation == target.generation
-                && draft.origin.is_some_and(|origin| target.owns(origin))
-        }) {
-            self.drafts.remove(&key);
-        }
+        self.drafts.retain(|(path, _), draft| {
+            path != &target.path
+                || draft.baseline.generation != target.generation
+                || !draft.origin.is_some_and(|origin| target.owns(origin))
+        });
     }
 
     /// Previews locally, then submits one edit against the baseline captured on Begin.
@@ -525,7 +523,21 @@ impl InspectorController {
             return Ok(None);
         };
         let path = target.path();
-        let key = (target.path.clone(), None);
+        let (channel, mode, session) = match edit.kind {
+            ColorEditKind::Alpha { session } => (
+                Some(VectorChannel::W),
+                EditMode::Absolute(UiValue::F64(edit.after.a.into())),
+                session,
+            ),
+            ColorEditKind::Exposure { session, stops } => {
+                (None, EditMode::RelativeDelta(stops), session)
+            }
+            ColorEditKind::Session | ColorEditKind::Eyedropper => {
+                (None, EditMode::Absolute(UiValue::Color(edit.after)), true)
+            }
+            ColorEditKind::OneShot => (None, EditMode::Absolute(UiValue::Color(edit.after)), false),
+        };
+        let key = (target.path.clone(), channel);
         let active = self.drafts.get(&key).and_then(DraftSession::owner);
         let owner = EditOrigin {
             source,
@@ -533,36 +545,50 @@ impl InspectorController {
             seat: SeatId::PRIMARY,
             tx: edit.tx,
         };
-        let proposal = CoreEditProposal::absolute(
+        let rgb_only = edit.kind == ColorEditKind::Eyedropper;
+        let mut proposal = CoreEditProposal::absolute(
             edit.tx,
             edit.phase,
-            UiValue::Color(edit.after),
+            UiValue::Null,
             fret_core::ChangeReason::Programmatic,
             owner.seat,
             owner.surface,
         );
-        let result = match (edit.kind, edit.phase) {
-            (ColorEditKind::OneShot, EditPhase::Commit) if active.is_none() => {
-                self.route_field_edit((path, None), source, &proposal, sink)
+        proposal.mode = mode;
+        let address = (path, channel);
+        let result = match (session, edit.phase) {
+            (false, EditPhase::Commit) if active.is_none() => {
+                if matches!(proposal.mode, EditMode::RelativeDelta(_)) {
+                    self.route_field_edit(
+                        address,
+                        source,
+                        &CoreEditProposal {
+                            phase: EditPhase::Begin,
+                            ..proposal.clone()
+                        },
+                        sink,
+                    )?;
+                }
+                self.route_field_edit(address, source, &proposal, sink)
             }
-            (ColorEditKind::Session | ColorEditKind::Eyedropper, EditPhase::Begin)
-                if active.is_none() =>
-            {
-                let result = self.route_field_edit((path, None), source, &proposal, sink);
+            (true, EditPhase::Begin) if active.is_none() => {
+                let result = self.route_field_edit(address, source, &proposal, sink);
                 if let Some(draft) = self
                     .drafts
                     .get_mut(&key)
                     .filter(|draft| draft.owner() == Some(owner))
                 {
-                    draft.rgb_only = edit.kind == ColorEditKind::Eyedropper;
+                    draft.rgb_only = rgb_only;
                 }
                 result
             }
-            (ColorEditKind::Session | ColorEditKind::Eyedropper, _)
+            (true, _)
                 if active == Some(owner)
-                    && self.drafts[&key].rgb_only == (edit.kind == ColorEditKind::Eyedropper) =>
+                    && self.drafts[&key].rgb_only == rgb_only
+                    && std::mem::discriminant(&self.drafts[&key].draft.mode)
+                        == std::mem::discriminant(&proposal.mode) =>
             {
-                self.route_field_edit((path, None), source, &proposal, sink)
+                self.route_field_edit(address, source, &proposal, sink)
             }
             _ => return Ok(None),
         };
@@ -744,7 +770,17 @@ impl InspectorController {
                 }
                 let next = match mode {
                     EditMode::Absolute(value) => {
-                        if baseline.value.as_ref() != Some(current) {
+                        let unchanged = match channel {
+                            Some(channel) => {
+                                baseline
+                                    .value
+                                    .as_ref()
+                                    .and_then(|value| component(value, channel))
+                                    == component(current, channel)
+                            }
+                            None => baseline.value.as_ref() == Some(current),
+                        };
+                        if !unchanged {
                             return Err(edit_conflict());
                         }
                         if rgb_only && matches!(kind, FieldKind::Color) {

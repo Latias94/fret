@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use dockspace::{
     CloseOutcome, CloseScope, DesktopDragInput, DockEffect, DockError, Dockspace, DragModifiers,
-    DragSource, DragUpdate, FloatingId, ItemId, LayoutMetrics, LogicalPoint, NodeId, TabKey,
+    DragSource, DragUpdate, FloatingId, ItemId, LayoutMetrics, LogicalPoint, NodeId, SurfaceId,
+    TabKey,
 };
 use dockspace_chrome::TabStripHit;
 use fret_core::PointerButton;
@@ -96,6 +97,14 @@ impl PendingDrag {
 pub struct DockInputController {
     pending_drag: Option<PendingDrag>,
     primary_press: bool,
+    middle_press: Option<TabPress>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TabPress {
+    surface: SurfaceId,
+    tabs_node: NodeId,
+    key: TabKey,
 }
 
 impl DockInputController {
@@ -108,8 +117,8 @@ impl DockInputController {
     }
 
     /// Handles a pointer button press on `surface`.
-    /// A primary press routed to [`PointerRoute::Dock`] owns the continuation. The host
-    /// retains that contact's physical press and forwards only its move, release or cancel.
+    /// Primary and middle presses routed to [`PointerRoute::Dock`] own their continuation.
+    /// The host retains the physical press and forwards its move, release or cancel.
     #[allow(clippy::too_many_arguments)]
     pub fn pointer_down(
         &mut self,
@@ -121,6 +130,9 @@ impl DockInputController {
         clearance: PointerClearance,
         metrics: &dyn LayoutMetrics,
     ) -> Result<(PointerRoute, DockInputOutcome), DockError> {
+        if button == PointerButton::Middle {
+            self.middle_press = None;
+        }
         if clearance != PointerClearance::Unobstructed {
             return Ok((PointerRoute::Blocked, DockInputOutcome::default()));
         }
@@ -147,11 +159,8 @@ impl DockInputController {
                     outcome.repaint |= chrome.close_popup();
                     Ok((PointerRoute::Blocked, outcome))
                 }
-                SurfaceHit::TabStrip {
-                    hit: TabStripHit::TabBody(key) | TabStripHit::TabClose(key),
-                    ..
-                } if button == PointerButton::Middle => {
-                    close_tab_key(dock, chrome, key, &mut outcome)?;
+                hit if button == PointerButton::Middle => {
+                    self.middle_press = tab_press(surface, hit);
                     Ok((PointerRoute::Dock, outcome))
                 }
                 _ => Ok((PointerRoute::Dock, outcome)),
@@ -506,17 +515,28 @@ impl DockInputController {
         Ok(outcome)
     }
 
-    /// Commits any active drag/resize gesture on pointer release.
+    /// Commits an active drag/resize or a matching middle-button tab press on release.
     pub fn pointer_up(
         &mut self,
         dock: &mut Dockspace,
-        _chrome: &mut DockChromeState,
-        _surface: &SolvedSurface,
+        chrome: &mut DockChromeState,
+        surface: &SolvedSurface,
         point: LogicalPoint,
         button: PointerButton,
         metrics: &dyn LayoutMetrics,
     ) -> Result<DockInputOutcome, DockError> {
         let mut outcome = DockInputOutcome::default();
+        if button == PointerButton::Middle {
+            if let Some(press) = self.middle_press.take()
+                && surface
+                    .hit_test(point)
+                    .and_then(|hit| tab_press(surface, hit))
+                    == Some(press)
+            {
+                close_tab_key(dock, chrome, press.key, &mut outcome)?;
+            }
+            return Ok(outcome);
+        }
         if button != PointerButton::Primary || !self.primary_press {
             return Ok(outcome);
         }
@@ -591,10 +611,23 @@ impl DockInputController {
         }
     }
 
+    /// Drops a pending middle-button close when its pointer leaves the surface.
+    pub fn pointer_leave(&mut self, surface: SurfaceId) {
+        if self
+            .middle_press
+            .is_some_and(|press| press.surface == surface)
+        {
+            self.middle_press = None;
+        }
+    }
+
     /// Cancels all pending and active dock gestures and closes any overflow popup.
+    /// Call on pointer cancellation or window blur.
     pub fn cancel(&mut self, dock: &mut Dockspace, chrome: &mut DockChromeState) -> bool {
         self.pending_drag = None;
-        let had = std::mem::take(&mut self.primary_press) | dock.has_active_gesture();
+        let had = std::mem::take(&mut self.primary_press)
+            | self.middle_press.take().is_some()
+            | dock.has_active_gesture();
         dock.cancel_all_gestures();
         let closed_popup = chrome.close_popup();
         had || closed_popup
@@ -604,6 +637,22 @@ impl DockInputController {
     pub fn poll_timers(&mut self, dock: &mut Dockspace, now: Duration) -> bool {
         dock.poll_timers(now)
     }
+}
+
+fn tab_press(surface: &SolvedSurface, hit: SurfaceHit) -> Option<TabPress> {
+    let SurfaceHit::TabStrip {
+        tabs_node,
+        hit: TabStripHit::TabBody(key) | TabStripHit::TabClose(key),
+        ..
+    } = hit
+    else {
+        return None;
+    };
+    Some(TabPress {
+        surface: surface.surface(),
+        tabs_node,
+        key,
+    })
 }
 
 /// Hostless hover-dwell tracker that spring-loads inactive dock tabs during an external drag.

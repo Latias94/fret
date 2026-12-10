@@ -199,3 +199,22 @@ fn carousel_pause_api_releases_the_deadline_and_resumes_from_the_sampled_time() 
         }
     );
 }
+
+#[test]
+fn carousel_clickable_card_taps_and_horizontal_drags_are_exclusive() {
+    let source = SOURCE.replace("action page_request(Value?)", "action page_request(Value?)\naction activated()")
+        .replace("box @part(slide) { width: 150px; height: 60px }", "box @part(slide) { width: 150px; height: 60px; button { key: \"card\"; width: 150px; height: 60px; on click => emit activated() } }");
+    let mut scene = Scene::new(&source, &[("current", 1.into())]);
+    scene.click("card");
+    assert!(
+        matches!(scene.actions().as_slice(), [fret_core::UiAction::Trigger { action, .. }] if scene.store.action_interner().resolve(*action) == Some("activated"))
+    );
+    let point = scene.center("card");
+    let end = [point[0] - 60.0, point[1]];
+    scene.send(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
+    scene.send(PointerPhase::Move([-60.0, 0.0]).at(PointerId::Mouse, end));
+    scene.send(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, end));
+    assert!(
+        matches!(scene.actions().as_slice(), [fret_core::UiAction::Trigger { action, payload: Some(value), .. }] if scene.store.action_interner().resolve(*action) == Some("page_request") && value.as_i64() == Some(2))
+    );
+}

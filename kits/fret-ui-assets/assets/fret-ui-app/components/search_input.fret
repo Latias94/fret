@@ -63,7 +63,15 @@ style (.app-search-clear:active) {
     bg: $(accent.subtle)
     @transition(bg, 0.0ms, "linear")
 }
-style (.app-search-clear:focus-visible) {
+style (.app-search-clear-button) {
+    width: 100%
+    height: 100%
+    align-items: "center"
+    justify-content: "center"
+    radius: $(radius.xs)
+    pointer-filter: "ignore-tree"
+}
+style (.app-search-clear-button:focus-visible) {
     inset-shadow-color: $(border.focus)
     inset-shadow-spread: 2px
 }
@@ -82,6 +90,7 @@ export template SearchInput {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &search_input_frame @part(frame) ...root {
         class: "app-input-group app-search-input"
+        focus-mode: "click"
         forward-focus: &search_input
         disabled: disabled
         icons::Icon &search_icon(
@@ -112,18 +121,22 @@ export template SearchInput {
             }
         }
         if ((query ?? "") != "") {
-            button &search_clear @part(clear) {
-                key: "search_clear"
+            // Let pointer presses focus through the frame without removing the clear button from Tab order.
+            box &clear_hit {
+                key: "search_clear_hit"
                 class: "app-search-clear"
-                aria-label: clear_label
+                role: "box"
+                labelled-by: &search_clear
                 clear-text: "#search_input"
-                icons::Icon &clear_icon(
-                    path: $(icons::icon.close),
-                    color: disabled ? $(text.disabled) : $(text.secondary),
-                ) {
-                    root {
-                        pointer-filter: "ignore-tree"
-                    }
+                button &search_clear @part(clear) {
+                    key: "search_clear"
+                    class: "app-search-clear-button"
+                    aria-label: clear_label
+                    clear-text: "#search_input"
+                    icons::Icon &clear_icon(
+                        path: $(icons::icon.close),
+                        color: disabled ? $(text.disabled) : $(text.secondary),
+                    )
                 }
             }
         }

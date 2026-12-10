@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use fret_base::CONTROL_TAGS;
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke,
+    InputEvent, KeyCode, KeyStroke, PointerId,
     layout::{Direction, ViewportMetrics},
+    semantics::SemanticsRole,
 };
 use fret_data::{
     DataStore, SurfaceEnvironment,
@@ -217,6 +218,82 @@ fn hud_kit_suite_mounts_interacts_and_sends_chat_message() {
         !labels.is_empty(),
         "submitted chat message must appear in ChatOverlay log"
     );
+}
+
+#[test]
+fn game_stories_keep_party_members_and_touch_controls_reachable_at_double_text_scale() {
+    for (story, scroll_key, labels) in [
+        ("hud_kit_suite", "hud-kit-suite-scroll", ["Dash", "Ping"]),
+        ("combat_and_rpg", "combat-and-rpg-scroll", ["Iris", "Moss"]),
+    ] {
+        let viewport = ViewportMetrics::new([720.0, 480.0]);
+        let mut ui = FretTester::mount_with_store(
+            load_story(&format!("@fret-ui/stories/game/{story}.fret")),
+            "Story",
+            viewport.size.into(),
+            &standard_tags(),
+            DataStore::new(),
+        )
+        .unwrap();
+        let environment = SurfaceEnvironment::new(viewport, 1.0, 1.0).with_font_scale(2.0);
+        ui.set_viewport(environment.viewport);
+        ui.store
+            .set_surface_environment(&ui.tree, ui.root(), environment);
+        ui.pump(Duration::ZERO).unwrap();
+        let scroll = ui.tree.find_by_key(ui.root(), scroll_key).unwrap();
+        let limits = ui.tree.scroll_limit(scroll);
+        assert!(limits[1] > 0.0, "{story} should scroll at 2x");
+        let view = ui.tree.visual_bounds(scroll).unwrap();
+        for label in labels {
+            let role = if story == "hud_kit_suite" {
+                SemanticsRole::Button
+            } else {
+                SemanticsRole::ListItem
+            };
+            let finder = Finder::Label(label).and(Finder::Role(role));
+            let hits = finder.find(&ui.snapshot());
+            let [node] = hits.as_slice() else {
+                panic!("{story}: expected one {role:?} named {label}, got {hits:?}");
+            };
+            let node = *node;
+            let target = ui.tree.visual_bounds(node).unwrap();
+            ui.dispatch(InputEvent::Wheel {
+                id: PointerId::Mouse,
+                point: [view.x + 5.0, view.y + 5.0],
+                delta: [
+                    0.0,
+                    target.y + target.height - (view.y + view.height) + 16.0,
+                ],
+                modifiers: Default::default(),
+            });
+            ui.pump(Duration::ZERO).unwrap();
+            let target = ui.tree.visual_bounds(node).unwrap();
+            assert!(
+                target.height > 0.0
+                    && target.y >= view.y
+                    && target.y + target.height <= view.y + view.height,
+                "{story}: {label} {target:?} in {view:?}"
+            );
+            if story == "hud_kit_suite" {
+                ui.click(&finder, true).unwrap();
+            }
+        }
+        if story == "hud_kit_suite" {
+            let bars = Finder::Role(SemanticsRole::ProgressIndicator)
+                .and(Finder::Label("Cooldown"))
+                .find(&ui.snapshot());
+            assert_eq!(bars.len(), 2);
+            for bar in bars {
+                let track = ui.tree.bounds(bar).unwrap();
+                let cell = ui.tree.bounds(ui.tree.parent(bar).unwrap()).unwrap();
+                assert!(track.width > 0.0 && track.height > 0.0, "{track:?}");
+                assert!(
+                    cell.height > 54.0 && track.y + track.height <= cell.y + cell.height,
+                    "{cell:?} contains {track:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

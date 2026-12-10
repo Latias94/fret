@@ -37,6 +37,9 @@ use fret_tooling::{
 };
 use fret_ui_assets::BuiltinAssetProvider;
 
+#[path = "fixtures/inspector_color.rs"]
+mod inspector_color;
+
 const INTER: &[u8] = include_bytes!("../assets/fret-ui-app/fonts/InterVariable.ttf");
 const MONO: &[u8] = include_bytes!("../assets/fret-ui-app/fonts/JetBrainsMonoVariable.ttf");
 const CJK: &[u8] = include_bytes!("../../../crates/fret-wgpu/tests/fixtures/atlas_cjk.otf");
@@ -819,6 +822,291 @@ fn assert_gpu_and_cpu_parity(
     maybe_save_artifact(name, &gpu.image);
     gpu.assert_cpu_parity(name, &cpu, tolerance).unwrap();
     gpu.image
+}
+
+#[test]
+fn gpu_z3_hotbar_keeps_the_selected_border_while_hovered() {
+    let source = r#"@fret(1)
+import "@fret-ui/game/tokens.fret"
+import "@fret-ui/hud/hotbar.fret"
+export template Scene {
+    col {
+        width: 100%
+        height: 100%
+        bg: $(hud.curtain)
+        padding: 20px
+        align-items: "start"
+        Hotbar(current: "dash", slots: [
+            { id: "dash", label: "Dash", binding: "X" },
+            { id: "tonic", label: "Tonic", binding: "A" },
+        ])
+    }
+}
+"#;
+    let mut ui = mount_dynamic_scene(source, [280, 124], 1.0, Direction::Ltr, |_| {});
+    let dash = find(
+        &ui,
+        Finder::Label("Dash").and(Finder::Role(SemanticsRole::Button)),
+    );
+    let tonic = find(
+        &ui,
+        Finder::Label("Tonic").and(Finder::Role(SemanticsRole::Button)),
+    );
+    let border = |ui: &FretTester, node| ui.tree.style(node).unwrap().border_color;
+    let accent = border(&ui, dash);
+    mouse(&mut ui, PointerPhase::Move([1.0, 0.0]), tonic);
+    ui.pump(Duration::ZERO).unwrap();
+    assert_ne!(border(&ui, tonic), accent);
+    mouse(&mut ui, PointerPhase::Move([-1.0, 0.0]), dash);
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(
+        ui.tree
+            .pseudo_state(dash)
+            .contains(PseudoState::SELECTED | PseudoState::HOVERED)
+    );
+    assert_eq!(border(&ui, dash), accent);
+    let image = assert_gpu_and_cpu_parity("z3_hotbar_selected_hovered", &mut ui, STATE_TOLERANCE);
+    let bounds = ui.tree.visual_bounds(dash).unwrap();
+    assert_pixel_color(
+        &image,
+        [bounds.x + bounds.width / 2.0, bounds.y + 0.5],
+        accent,
+    );
+}
+
+#[test]
+fn gpu_z3_vital_bars_fill_from_logical_start_in_rtl() {
+    let source = r#"@fret(1)
+import "@fret-ui/game/tokens.fret"
+import "@fret-ui/game/components/combat_vitals.fret"
+export template Scene {
+    col {
+        width: 100%
+        height: 100%
+        direction: "rtl"
+        bg: $(hud.curtain)
+        padding: 20px
+        gap: 14px
+        VitalBar(label: "Health", current: 0.36, ghost: 0.64, shield: 0.28, readout: "36 / 100") {
+            root { width: 100% }
+        }
+        VitalBar(label: "Ward", current: 0.36, ghost: 0.64, shield: 0.28, segmented: true) {
+            root { width: 100% }
+        }
+    }
+}
+"#;
+    let mut ui = mount_dynamic_scene(source, [440, 138], 1.0, Direction::Rtl, |_| {});
+    let image = assert_gpu_and_cpu_parity("z3_vital_bar_rtl", &mut ui, STATE_TOLERANCE);
+    let health = find(
+        &ui,
+        Finder::Label("Health").and(Finder::Role(SemanticsRole::ProgressIndicator)),
+    );
+    let ward = find(
+        &ui,
+        Finder::Label("Ward").and(Finder::Role(SemanticsRole::ProgressIndicator)),
+    );
+    let continuous = ui.tree.children(health)[1];
+    let segmented = ui.tree.children(ward)[1];
+    let segments = ui.tree.children(segmented);
+    let visual = |node| ui.tree.visual_bounds(node).unwrap();
+    assert!(visual(segments[0]).x > visual(segments[1]).x);
+    for track in [continuous, segments[1]] {
+        let bounds = visual(track);
+        let fill = ui.tree.children(track)[1];
+        let painted = visual(fill);
+        assert!((painted.x + painted.width - bounds.x - bounds.width).abs() <= 1.0);
+        let y = bounds.y + bounds.height * 0.7;
+        assert_pixel_color(
+            &image,
+            [bounds.x + bounds.width * 0.8, y],
+            ui.tree.style(fill).unwrap().background,
+        );
+        assert_ne!(
+            image.pixel((bounds.x + bounds.width * 0.15) as u32, y as u32),
+            image.pixel((bounds.x + bounds.width * 0.8) as u32, y as u32)
+        );
+    }
+    let bounds = visual(continuous);
+    let [ghost, _, shield] = ui.tree.children(continuous).try_into().unwrap();
+    assert_pixel_color(
+        &image,
+        [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.7,
+        ],
+        ui.tree.style(ghost).unwrap().background,
+    );
+    assert_pixel_color(
+        &image,
+        [bounds.x + bounds.width * 0.85, bounds.y + 1.0],
+        ui.tree.style(shield).unwrap().background,
+    );
+}
+
+#[test]
+fn gpu_z3_property_inspector_mixed_color_and_reset_indicator() {
+    let mut ui = mount_dynamic_scene(
+        inspector_color::SCENE,
+        [420, 284],
+        1.0,
+        Direction::Ltr,
+        |_| {},
+    );
+    let mut controller = fret_inspector::InspectorController::default();
+    let targets = inspector_color::TintTargets::new();
+    inspector_color::publish(&mut ui, &mut controller, &targets);
+    ui.pump(Duration::ZERO).unwrap();
+    let mixed = find(&ui, Finder::Label("Choose color for mixed selection"));
+    let row = std::iter::successors(Some(mixed), |&node| ui.tree.parent(node))
+        .find(|&node| ui.tree.key(node) == Some("property"))
+        .unwrap();
+    let reset = find(&ui, Finder::Label("Reset Tint to inherited value"));
+    mouse(&mut ui, PointerPhase::Move([1.0, 0.0]), mixed);
+    ui.pump(Duration::ZERO).unwrap();
+    let mark = ui
+        .mounted()
+        .unwrap()
+        .live_nodes()
+        .find(|&node| {
+            ui.mounted().unwrap().part(node) == Some("override")
+                && ui
+                    .tree
+                    .parent(node)
+                    .and_then(|parent| ui.tree.parent(parent))
+                    == Some(row)
+        })
+        .unwrap();
+    let rim = find(
+        &ui,
+        Finder::Label("Rim").and(Finder::Role(SemanticsRole::Button)),
+    );
+    let sample = ui.tree.children(rim)[0];
+    let baseline = assert_gpu_and_cpu_parity(
+        "z3_property_inspector_color_override",
+        &mut ui,
+        STATE_TOLERANCE,
+    );
+    let mid = |node| {
+        let bounds = ui.tree.visual_bounds(node).unwrap();
+        [
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        ]
+    };
+    assert!(ui.tree.style(reset).unwrap().opacity > 0.9);
+    let override_color = ui.tree.style(mark).unwrap().background;
+    assert!(override_color.a > 0.0);
+    let mark_point = mid(mark);
+    assert_pixel_color(&baseline, mark_point, override_color);
+    let mark_pixel = baseline.pixel(mark_point[0] as u32, mark_point[1] as u32);
+    let reset_bounds = ui.tree.visual_bounds(reset).unwrap();
+    assert!(
+        (reset_bounds.y as u32..(reset_bounds.y + reset_bounds.height) as u32).any(|y| {
+            (reset_bounds.x as u32..(reset_bounds.x + reset_bounds.width) as u32)
+                .any(|x| baseline.pixel(x, y) == mark_pixel)
+        }),
+        "the reset glyph should paint in the override color"
+    );
+    assert_pixel_color(&baseline, mid(sample), inspector_color::OVERRIDE);
+}
+
+#[test]
+fn gpu_z3_timeline_focus_paints_above_the_opaque_renderer() {
+    use fret_timeline::{
+        TimelineController, TimelinePanes, TimelineRenderer, TimelineSnapshot, TimelineTrack,
+        TrackId,
+    };
+
+    let source = r#"@fret(1)
+import "@fret-ui/studio/themes/dark.fret"
+import "@fret-ui/studio/components/timeline_editor.fret"
+export template Scene {
+    col {
+        width: 100%
+        height: 100%
+        padding: 16px
+        bg: $(surface.base)
+        TimelineEditor(rows: [{ id: "group", label: "Geometry", top: 0px, height: 28px, group: true,
+            child: false, collapsed: false, muted: false, locked: false, selected: false }]) {
+            root { width: 100%; height: 100% }
+        }
+    }
+}
+"#;
+    const SIZE: [u32; 2] = [520, 210];
+    let mut ui = mount_dynamic_scene(source, SIZE, 1.0, Direction::Ltr, |_| {});
+    let canvas = find(&ui, Finder::Key("timeline-dope-sheet"));
+    let pane = ui.tree.parent(canvas).unwrap();
+    let timeline = TimelineController::new(
+        TimelineSnapshot::new(vec![TimelineTrack::group(TrackId(1), "Geometry")]).unwrap(),
+    );
+    let panes = TimelinePanes::bind(&ui.tree, ui.mounted().unwrap(), Some(canvas), None);
+    let mut renderer = TimelineRenderer::default();
+    let background = renderer.style.background;
+    let mut gpu = GoldenRenderer::new().unwrap();
+    let mut capture = |ui: &mut FretTester| {
+        ui.pump(Duration::ZERO).unwrap();
+        let mut text = std::mem::take(ui.text_cache());
+        let mut list = DrawList::new();
+        extract_draw_list_with_overlay(
+            &ui.tree,
+            pane,
+            &mut text,
+            &mut PaintCache::default(),
+            ui.scale_factor(),
+            &mut list,
+            &mut renderer.overlay(&timeline, panes),
+        );
+        *ui.text_cache() = text;
+        assert!(list.commands().iter().any(
+            |command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == background)
+        ));
+        gpu.capture_draw_list(&list, SIZE, 1.0).unwrap().image
+    };
+    let resting = capture(&mut ui);
+    for _ in 0..12 {
+        if ui.tree.focused() == Some(canvas) {
+            break;
+        }
+        key_down(&mut ui, KeyCode::Tab);
+    }
+    assert_eq!(ui.tree.focused(), Some(canvas));
+    assert!(
+        ui.tree
+            .pseudo_state(canvas)
+            .contains(PseudoState::FOCUS_VISIBLE)
+    );
+    let focused = capture(&mut ui);
+    let [_, feedback] = ui.tree.children(pane).try_into().unwrap();
+    let ring = ui.tree.style(feedback).unwrap().decoration.unwrap();
+    assert_eq!(ring.ring_width, 2.0);
+    let bounds = ui.tree.visual_bounds(canvas).unwrap();
+    let edge = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height - 1.0,
+    ];
+    assert_ne!(
+        resting.pixel(edge[0] as u32, edge[1] as u32),
+        focused.pixel(edge[0] as u32, edge[1] as u32)
+    );
+    assert_pixel_color(&focused, edge, ring.ring_color);
+    maybe_save_artifact("z3_timeline_focus_above_canvas", &focused);
+}
+
+#[track_caller]
+fn assert_pixel_color(image: &RgbaImage, point: [f32; 2], expected: Color) {
+    let [r, g, b, a] = image.pixel(point[0] as u32, point[1] as u32).unwrap();
+    let actual = Color::from_srgb8(r, g, b, a);
+    for (actual, expected) in [actual.r, actual.g, actual.b, actual.a]
+        .into_iter()
+        .zip([expected.r, expected.g, expected.b, expected.a])
+    {
+        assert!(
+            (actual - expected).abs() <= 0.025,
+            "pixel at {point:?}: {actual} vs {expected}"
+        );
+    }
 }
 
 const STATE_TOLERANCE: GoldenTolerance = GoldenTolerance {

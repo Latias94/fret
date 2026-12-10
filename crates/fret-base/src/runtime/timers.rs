@@ -204,12 +204,6 @@ impl BaseRuntime {
             crate::controls::Behavior::Typewriter(_) => {
                 super::typewriter::Typewriter::advance(self, tree, id)
             }
-            crate::controls::Behavior::SlotTransfer(_) => {
-                super::slot_transfer::SlotTransfer::advance(self, tree, store, id, elapsed)
-            }
-            crate::controls::Behavior::InputCapture(_) => {
-                super::input_capture::InputCapture::advance(self, tree, store, id, elapsed)
-            }
             _ => {}
         }
     }

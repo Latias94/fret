@@ -1,5 +1,6 @@
 use fret_core::{
-    EditPhase, KeyCode, Modifiers, NavDirection, PointerButton, PointerId, TransactionSink,
+    EditPhase, InputDeviceId, KeyCode, Modifiers, NavDirection, PointerButton, PointerId, SeatId,
+    TransactionSink,
 };
 use fret_graph::{
     ConnectionRejectReason, EdgeDraft, EdgeId, GraphConfig, GraphController, GraphEdge, GraphEdit,
@@ -209,6 +210,63 @@ fn keyboard_cycles_nudges_and_submits_one_removal_with_incident_edges() {
             edges: vec![EdgeId(1)]
         }
     );
+}
+
+#[test]
+fn another_keyboard_cannot_release_or_cancel_a_nudge_owner() {
+    let mut graph = wiring(true);
+    let mut host = Host::default();
+    let owner = InputDeviceId(21);
+    let other = InputDeviceId(22);
+    let seat = SeatId(3);
+    let right = KeyCode::Arrow(NavDirection::Right);
+    let key = |key, pressed| GraphInput::Key {
+        key,
+        modifiers: Modifiers::default(),
+        pressed,
+    };
+    let send = |graph: &mut GraphController, host: &mut Host, device, seat, input| {
+        graph
+            .handle_input_for_seat(device, seat, input, &Wires, host)
+            .unwrap()
+    };
+
+    assert!(send(
+        &mut graph,
+        &mut host,
+        owner,
+        seat,
+        key(KeyCode::Tab, true)
+    ));
+    assert!(send(
+        &mut graph,
+        &mut host,
+        owner,
+        seat,
+        key(right.clone(), true)
+    ));
+    let position = graph.snapshot().node(A).unwrap().position;
+    for (device, other_seat) in [(other, seat), (owner, SeatId(4))] {
+        assert!(!send(
+            &mut graph,
+            &mut host,
+            device,
+            other_seat,
+            key(right.clone(), false),
+        ));
+        assert!(!send(
+            &mut graph,
+            &mut host,
+            device,
+            other_seat,
+            key(KeyCode::Escape, true),
+        ));
+        assert_eq!(graph.snapshot().node(A).unwrap().position, position);
+        assert_eq!(host.phases.last().unwrap().phase, EditPhase::Live);
+    }
+    assert!(send(&mut graph, &mut host, owner, seat, key(right, false),));
+    assert_eq!(host.phases.last().unwrap().phase, EditPhase::Commit);
+    assert_eq!(graph.snapshot().node(A).unwrap().position, [30.0, 40.0]);
 }
 
 #[test]
