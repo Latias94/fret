@@ -4,8 +4,8 @@ use fret_base::{
     BaseRuntime, ControlId, RowKey, TreeRow, TreeView, TreeViewSkin, UiSurfaceRuntime,
 };
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerId, SeatId, UiAction,
-    UiTree,
+    ActiveInputDevice, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerId,
+    SeatId, UiAction, UiTree,
     input::{DragKindId, DropZone, PointerButton},
     layout::{LayoutPass, Length, ViewportMetrics},
     paint::PaintCache,
@@ -22,6 +22,7 @@ use fret_render::DrawList;
 const SCENE: &str = r#"
 @fret(1)
 action renamed(Object)
+action moved(Object)
 template Main {
     tree_view &outline {
         key: "outline"
@@ -30,6 +31,7 @@ template Main {
         width: 200px
         height: 100%
         on rename(request) => emit renamed(request)
+        on drop(request) => emit moved(request)
         scroll_view &viewport {
             key: "viewport"
             width: 200px
@@ -401,6 +403,214 @@ fn only_a_collapsed_branch_arms_the_drag_hover_clock() {
     let _ = scene.tree.take_anim_frame_request();
     assert!(!scene.frame(Duration::from_millis(16)));
     assert!(!scene.tree.has_anim_frame_request());
+}
+
+#[test]
+fn tree_projects_the_navigating_seat_and_discards_retired_cursors() {
+    use fret_core::{
+        FocusMode, NodeKind, NodeStyle,
+        behaviors::{Layer, LayerKind},
+    };
+
+    let mut scene = Scene::new(
+        80.0,
+        4,
+        None,
+        [
+            TreeRow::new_typed("first", "First"),
+            TreeRow::new_typed("second", "Second"),
+            TreeRow::new_typed("third", "Third"),
+        ],
+    );
+    let second_seat = SeatId(1);
+    let surface = scene.mount.root();
+    let navigate = |scene: &mut Scene, seat, direction| {
+        assert!(scene.dispatch(InputEvent::Navigate {
+            direction,
+            device: ActiveInputDevice::Gamepad,
+            seat,
+        }));
+        scene.layout();
+        scene.refresh();
+    };
+    let assert_active = |scene: &Scene, expected: &str| {
+        let active = scene.view().row_node(expected).unwrap();
+        assert_eq!(
+            scene
+                .tree
+                .semantic_node(scene.outline)
+                .unwrap()
+                .active_descendant,
+            Some(active)
+        );
+        for key in ["first", "second", "third"] {
+            let node = scene.view().row_node(key).unwrap();
+            assert_eq!(
+                scene.tree.state_attr(node, "data-active") == Some("true"),
+                key == expected
+            );
+        }
+    };
+
+    scene.focus();
+    navigate(&mut scene, SeatId::PRIMARY, NavDirection::Down);
+    assert_active(&scene, "second");
+    assert!(
+        scene
+            .tree
+            .set_focus_for_seat(surface, second_seat, scene.outline)
+    );
+    navigate(&mut scene, second_seat, NavDirection::Down);
+    navigate(&mut scene, second_seat, NavDirection::Down);
+    assert_active(&scene, "third");
+    navigate(&mut scene, SeatId::PRIMARY, NavDirection::Up);
+    assert_active(&scene, "first");
+
+    scene.tree.retire_input_seat(second_seat);
+    scene.tree.set_focus(None);
+    assert!(
+        scene
+            .tree
+            .set_focus_for_seat(surface, second_seat, scene.outline)
+    );
+    scene.runtime.sync_layout(&mut scene.tree);
+    assert_active(&scene, "first");
+
+    let modal = scene.tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+    );
+    scene
+        .tree
+        .open_layer(
+            surface,
+            Layer::new(modal, LayerKind::Modal).with(|layer| layer.initial_focus = Some(modal)),
+        )
+        .unwrap();
+    assert_eq!(scene.tree.focused_for_seat(second_seat), Some(modal));
+    assert!(scene.tree.close_layer(modal));
+    scene.refresh();
+    scene.layout();
+    scene.refresh();
+    assert_eq!(
+        scene.tree.focused_for_seat(second_seat),
+        Some(scene.outline)
+    );
+    assert_active(&scene, "first");
+
+    navigate(&mut scene, second_seat, NavDirection::Down);
+    assert_active(&scene, "second");
+}
+
+#[test]
+fn tree_drop_locks_apply_to_hover_and_stationary_release() {
+    let mut parent = TreeRow::new_typed("parent", "Parent");
+    parent.expanded = true;
+    let mut child = TreeRow::new_typed("child", "Child");
+    child.parent = Some("parent".into());
+    let mut scene = Scene::new(
+        80.0,
+        4,
+        Some(DragKindId(23)),
+        [TreeRow::new_typed("source", "Source"), parent, child],
+    );
+    let source = scene.view().row_node("source").unwrap();
+    let target = scene.view().row_node("child").unwrap();
+    let start = scene.center(source);
+    let inside = scene.center(target);
+    let bounds = scene.tree.bounds(target).unwrap();
+    let before = [inside[0], bounds.y + bounds.height * 0.125];
+    let after = [inside[0], bounds.y + bounds.height * 0.875];
+    let set_locks = |scene: &mut Scene, keys: &[&str]| {
+        scene
+            .runtime
+            .set_tree_view_locked_rows(
+                &mut scene.tree,
+                scene.id,
+                keys.iter().copied().map(RowKey::from),
+            )
+            .unwrap();
+    };
+    let hover = |scene: &mut Scene, point| {
+        scene.dispatch(InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: start,
+        });
+        scene.dispatch(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point,
+            delta: [0.0, 40.0],
+        });
+        assert!(scene.tree.drag_session().is_some());
+    };
+    let release = |scene: &mut Scene, point, expected: Option<DropZone>| {
+        scene.dispatch(InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        });
+        let actions: Vec<_> = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect();
+        assert_eq!(
+            actions
+                .iter()
+                .filter_map(|action| match action {
+                    UiAction::DragDrop {
+                        target: node, zone, ..
+                    } if *node == target => Some(*zone),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(action,
+                    UiAction::Trigger { action, .. }
+                        if scene.store.action_interner().resolve(*action) == Some("moved")
+                ))
+                .count(),
+            usize::from(expected.is_some())
+        );
+    };
+
+    hover(&mut scene, before);
+    assert_eq!(scene.tree.drag_over(), Some((target, DropZone::Before)));
+    assert_eq!(
+        scene.tree.state_attr(target, "data-drop-zone"),
+        Some("before")
+    );
+    set_locks(&mut scene, &["parent"]);
+    assert_eq!(scene.tree.drag_over(), None);
+    assert_eq!(scene.tree.state_attr(target, "data-drop-zone"), None);
+    release(&mut scene, before, None);
+
+    hover(&mut scene, after);
+    assert_eq!(scene.tree.drag_over(), None);
+    release(&mut scene, after, None);
+
+    hover(&mut scene, inside);
+    assert_eq!(scene.tree.drag_over(), Some((target, DropZone::Inside)));
+    release(&mut scene, inside, Some(DropZone::Inside));
+
+    for key in ["child", "source"] {
+        set_locks(&mut scene, &[key]);
+        hover(&mut scene, inside);
+        assert_eq!(scene.tree.drag_over(), None);
+        release(&mut scene, inside, None);
+    }
+    scene.click(source);
+    assert_eq!(scene.selection(), &[UiValue::from("source")]);
+    set_locks(&mut scene, &[]);
+    hover(&mut scene, after);
+    assert_eq!(scene.tree.drag_over(), Some((target, DropZone::After)));
+    release(&mut scene, after, Some(DropZone::After));
 }
 
 #[test]

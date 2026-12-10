@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use fret_core::{
-    ChangeSource, EventKind, FocusMode, InputEvent, NodeId, OccupantId, PseudoState as P, SeatId,
-    SeatStamp, TransactionId, UiTree,
+    ChangeSource, EventKind, FocusMode, InputEvent, InputRoutePolicy, NodeId, OccupantId,
+    PseudoState as P, SeatId, SeatStamp, TransactionId, UiTree,
     behaviors::Interaction,
     input::{AuthoredEventInput, ControlKeys, KeyCode, NavDirection, PointerButton},
     semantics::SemanticsRole as R,
@@ -21,11 +21,11 @@ use smol_str::SmolStr;
 use crate::{
     BaseRuntime, ControlId, ControlKind, ControlPartSpec, ControlProjector, ControlSpec,
     ControlState, EditOrigin, PartCardinality, PartId, RowKey,
-    controls::Behavior,
+    controls::{Behavior, pointer_lease::PointerLease},
     logical_axis::{inline_step, is_rtl},
     projector::Projection,
     registry::{action_port, project, schema_parts},
-    runtime::{PointerContact, RoutedInput},
+    runtime::RoutedInput,
 };
 
 const SLOT: PartId = PartId("slot");
@@ -102,7 +102,7 @@ struct ActivePick {
     surface: NodeId,
     seat_stamp: SeatStamp,
     source: SlotOccupant,
-    contact: Option<PointerContact>,
+    drag: Option<PointerLease>,
     hovered: Option<SlotOccupant>,
 }
 
@@ -112,10 +112,20 @@ impl ActivePick {
     }
 
     fn owns_pointer(&self, input: &RoutedInput<'_>) -> bool {
-        self.surface == input.surface
-            && self.seat() == input.seat
-            && self.contact.is_some()
-            && self.contact == input.pointer_contact()
+        self.drag
+            .is_some_and(|drag| drag.matches_input(input.pointer_route()))
+    }
+
+    fn drag_is_eligible(&self, tree: &UiTree) -> bool {
+        self.drag.is_none_or(|drag| {
+            drag.is_pointer_live(tree)
+                && tree.input_route_policy_for_seat(self.surface, self.seat(), self.source.node())
+                    != InputRoutePolicy::EngineOnly
+        })
+    }
+
+    fn drag_is_live(&self, tree: &UiTree) -> bool {
+        self.drag_is_eligible(tree) && self.drag.is_none_or(|drag| drag.has_capture(tree))
     }
 
     fn emit_cancel(self, tree: &mut UiTree, control: &ControlState, source: ChangeSource) {
@@ -195,10 +205,9 @@ impl SlotTransfer {
         let enabled = st.enabled;
         let keys = &st.keys;
         let root = control.root;
-        if let Some(pick) = st
-            .active
-            .take_if(|pick| !enabled || !pick.source.is_current(tree, keys, root))
-        {
+        if let Some(pick) = st.active.take_if(|pick| {
+            !enabled || !pick.source.is_current(tree, keys, root) || !pick.drag_is_live(tree)
+        }) {
             pick.emit_cancel(tree, control, ChangeSource::Programmatic);
         }
     }
@@ -230,10 +239,9 @@ impl SlotTransfer {
         tree: &mut UiTree,
         control: &ControlState,
     ) {
-        let active = self
-            .active
-            .as_ref()
-            .filter(|pick| pick.source.is_current(tree, &self.keys, control.root));
+        let active = self.active.as_ref().filter(|pick| {
+            pick.source.is_current(tree, &self.keys, control.root) && pick.drag_is_live(tree)
+        });
         let drop_target = active
             .and_then(|pick| pick.hovered.as_ref())
             .filter(|slot| slot.is_current(tree, &self.keys, control.root))
@@ -325,6 +333,11 @@ impl SlotTransfer {
             InputEvent::WindowFocus(false) => ChangeSource::Programmatic,
             InputEvent::Cancel { device, .. } => device.source(),
             InputEvent::PointerCancel { id, .. } => id.source(),
+            InputEvent::PointerUp {
+                id,
+                button: PointerButton::Primary,
+                ..
+            } => id.source(),
             InputEvent::KeyDown {
                 stroke,
                 repeat: false,
@@ -332,23 +345,23 @@ impl SlotTransfer {
             _ => return false,
         };
         let ids: SmallVec<[ControlId; 2]> = runtime
-            .controls
+            .picked_transfers
             .iter()
-            .filter_map(|(id, control)| match &control.behavior {
-                Behavior::SlotTransfer(st)
-                    if st.active.as_ref().is_some_and(|pick| {
+            .copied()
+            .filter(|&id| {
+                matches!(
+                    &runtime.controls[id].behavior,
+                    Behavior::SlotTransfer(st) if st.active.as_ref().is_some_and(|pick| {
                         !input.tree.is_seat_stamp_live(pick.seat_stamp)
-                            || pick.surface == input.surface
-                                && match input.event {
-                                    InputEvent::WindowFocus(false) => true,
-                                    InputEvent::PointerCancel { .. } => pick.owns_pointer(input),
-                                    _ => pick.seat() == input.seat,
+                            || pick.surface == input.surface && match input.event {
+                                InputEvent::WindowFocus(false) => true,
+                                InputEvent::PointerCancel { .. } | InputEvent::PointerUp { .. } => {
+                                    pick.owns_pointer(input) && !pick.drag_is_live(input.tree)
                                 }
-                    }) =>
-                {
-                    Some(id)
-                }
-                _ => None,
+                                _ => pick.seat() == input.seat,
+                            }
+                    })
+                )
             })
             .collect();
         let mut cancelled = false;
@@ -364,7 +377,7 @@ impl SlotTransfer {
         id: ControlId,
         slot: SlotOccupant,
         origin: EditOrigin,
-        contact: Option<PointerContact>,
+        drag: Option<PointerLease>,
     ) {
         let Behavior::SlotTransfer(st) = &mut runtime.controls[id].behavior else {
             return;
@@ -374,7 +387,7 @@ impl SlotTransfer {
             surface: origin.surface,
             seat_stamp: tree.seat_stamp(origin.seat),
             source: slot,
-            contact,
+            drag,
             hovered: None,
         });
         runtime.picked_transfers.insert(id);
@@ -393,11 +406,11 @@ impl SlotTransfer {
             return;
         };
         let keys = &st.keys;
-        let Some(pick) = st
-            .active
-            .as_mut()
-            .filter(|pick| pick.surface == input.surface && pick.seat() == input.seat)
-        else {
+        let Some(pick) = st.active.as_mut().filter(|pick| {
+            pick.surface == input.surface
+                && pick.seat() == input.seat
+                && (pick.drag.is_none() || pick.owns_pointer(input))
+        }) else {
             return;
         };
         let hovered = hovered.filter(|slot| {
@@ -529,20 +542,40 @@ impl SlotTransfer {
                     return false;
                 }
                 let active_owner = match &runtime.controls[id].behavior {
-                    Behavior::SlotTransfer(st) => {
-                        st.active.as_ref().map(|pick| (pick.surface, pick.seat()))
-                    }
+                    Behavior::SlotTransfer(st) => st.active.as_ref(),
                     _ => None,
                 };
-                if let Some(owner) = active_owner {
-                    if owner != (surface, seat) {
+                let replacing = if let Some(pick) = active_owner {
+                    if (pick.surface, pick.seat()) != (surface, seat) {
                         return false;
                     }
-                    // Cancel any prior keyboard/gamepad pick owned by the same seat before starting pointer drag.
+                    if pick.drag.is_some() && pick.drag_is_live(input.tree) {
+                        return false;
+                    }
+                    true
+                } else {
+                    false
+                };
+                let Some(drag) = PointerLease::new_pointer_with_button(
+                    input.tree,
+                    input.pointer_route(),
+                    hit,
+                    PointerButton::Primary,
+                )
+                .filter(|drag| {
+                    drag.has_capture(input.tree)
+                        && drag.gesture != input.gesture_before
+                        && input
+                            .tree
+                            .input_route_policy_for_seat(surface, seat, slot_node)
+                            != InputRoutePolicy::EngineOnly
+                }) else {
+                    return false;
+                };
+                if replacing {
                     Self::cancel_active(runtime, input.tree, id, pointer.source());
                 }
                 let _ = input.tree.set_focus_for_seat(surface, seat, slot_node);
-                let contact = input.pointer_contact();
                 Self::begin_pick(
                     runtime,
                     input.tree,
@@ -554,14 +587,16 @@ impl SlotTransfer {
                         seat,
                         source: pointer.source(),
                     },
-                    contact,
+                    Some(drag),
                 );
                 true
             }
             InputEvent::PointerMove { point, .. } => {
                 let matching_pointer = matches!(
                     &runtime.controls[id].behavior,
-                    Behavior::SlotTransfer(st) if st.active.as_ref().is_some_and(|p| p.owns_pointer(input))
+                    Behavior::SlotTransfer(st) if st.active.as_ref().is_some_and(|pick| {
+                        pick.owns_pointer(input) && pick.drag_is_live(input.tree)
+                    })
                 );
                 if !matching_pointer {
                     return false;
@@ -598,13 +633,41 @@ impl SlotTransfer {
                     .and_then(|node| {
                         Self::find_slot_ancestor(input.tree, &runtime.controls[id], node)
                     })
-                    .filter(|slot| Self::slot_interactive(input.tree, surface, seat, slot.node()));
+                    .filter(|slot| Self::slot_interactive(input.tree, surface, seat, slot.node()))
+                    .filter(|_| {
+                        pick.drag_is_eligible(input.tree)
+                            && pick.drag.is_some_and(|drag| {
+                                drag.accepts_release(
+                                    input.pointer_route(),
+                                    input.capture_before,
+                                    drag.owner.node,
+                                )
+                            })
+                    });
                 Self::finish_pick(runtime, input.tree, id, pick, dest, pointer.source());
                 true
             }
             InputEvent::Confirm { device, .. } => {
                 let source = device.source();
                 Self::confirm_keyboard_or_gamepad(runtime, input.tree, id, surface, seat, source)
+            }
+            InputEvent::GamepadButton {
+                button: KeyCode::GamepadSouth,
+                pressed: true,
+                repeat: false,
+                ..
+            } if input.tree.input_activation().is_some_and(|node| {
+                Self::find_slot_ancestor(input.tree, &runtime.controls[id], node).is_some()
+            }) =>
+            {
+                Self::confirm_keyboard_or_gamepad(
+                    runtime,
+                    input.tree,
+                    id,
+                    surface,
+                    seat,
+                    ChangeSource::Gamepad,
+                )
             }
             InputEvent::KeyDown {
                 stroke,
@@ -696,6 +759,7 @@ impl SlotTransfer {
             };
             match st.active.as_ref() {
                 Some(pick) if pick.seat() != seat || pick.surface != surface => return false,
+                Some(pick) if pick.drag.is_some() => return true,
                 Some(_) => st.active.take(),
                 None => None,
             }
@@ -792,7 +856,7 @@ impl SlotTransfer {
             let Some(pick) = &transfer.active else {
                 return false;
             };
-            if !tree.is_seat_stamp_live(pick.seat_stamp) {
+            if !tree.is_seat_stamp_live(pick.seat_stamp) || !pick.drag_is_live(tree) {
                 retired.push(id);
                 return false;
             }

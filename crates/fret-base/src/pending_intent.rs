@@ -1,6 +1,9 @@
-use fret_core::{NodeId, OccupantId, SeatId, SeatStamp, UiTree};
+use fret_core::{
+    ChangeSource, NodeId, OccupantId, SeatId, SeatStamp, UiTree, behaviors::Interaction,
+};
+use smallvec::SmallVec;
 
-use crate::EditKey;
+use crate::{EditKey, EditOrigin, RowKey};
 
 /// Tracks a pending controlled-attribute receipt or deferred continuation together with its
 /// originating surface, target occupant, and seat generation stamp.
@@ -131,5 +134,81 @@ impl<T, K> PendingIntentSlot<T, K> {
 
     pub(crate) fn prune_stale(&mut self, tree: &UiTree) -> Option<PendingIntent<T, K>> {
         self.inner.take_if(|pending| !pending.is_live(tree))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DeferredActivations(SmallVec<[PendingIntent<FocusedItem>; 2]>);
+
+#[derive(Debug)]
+struct FocusedItem {
+    source: ChangeSource,
+    row_key: RowKey,
+    focus_revision: u64,
+}
+
+impl DeferredActivations {
+    pub(crate) fn queue(
+        &mut self,
+        tree: &UiTree,
+        key: EditKey,
+        origin: EditOrigin,
+        row_key: RowKey,
+    ) {
+        let Some(intent) = PendingIntent::new(
+            tree,
+            key,
+            origin.surface,
+            origin.target,
+            origin.seat,
+            FocusedItem {
+                source: origin.source,
+                row_key,
+                focus_revision: tree.focus_revision_for_seat(origin.seat),
+            },
+        ) else {
+            return;
+        };
+        self.0
+            .retain(|previous| previous.seat() != origin.seat && previous.is_live(tree));
+        self.0.push(intent);
+    }
+
+    pub(crate) fn settle(
+        &mut self,
+        tree: &UiTree,
+        key: EditKey,
+        eligible: impl Fn(NodeId, &RowKey) -> bool,
+    ) -> Option<EditOrigin> {
+        let next = self
+            .0
+            .iter()
+            .rfind(|intent| {
+                let seat = intent.seat();
+                let target = intent.target.node;
+                intent.matches_key(&key)
+                    && intent.is_live(tree)
+                    && tree.focus_revision_for_seat(seat) == intent.payload.focus_revision
+                    && tree.focused_for_seat(seat) == Some(target)
+                    && eligible(target, &intent.payload.row_key)
+                    && tree.can_interact_for_seat(
+                        intent.surface.node,
+                        seat,
+                        target,
+                        Interaction::Edit,
+                    )
+            })
+            .map(|intent| EditOrigin {
+                target: intent.target.node,
+                surface: intent.surface.node,
+                seat: intent.seat(),
+                source: intent.payload.source,
+            });
+        self.0.retain(|intent| !intent.matches_key(&key));
+        next
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
     }
 }

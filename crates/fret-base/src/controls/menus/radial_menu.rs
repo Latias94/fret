@@ -1,7 +1,7 @@
 use std::f32::consts::TAU;
 
 use fret_core::{
-    SeatStamp,
+    ActiveInputDevice, InputRoutePolicy, SeatStamp,
     input::{GamepadAxis, GestureSpec},
 };
 
@@ -28,6 +28,7 @@ impl Menus {
         let node = aim.node?;
         (tree.semantics_id(node) == aim.identity
             && control.part_key(node) == Some(aim.key.as_str())
+            && radial_route_allowed(tree, surface, seat, node)
             && tree.can_interact_for_seat(surface, seat, node, Interaction::Activate))
         .then_some(node)
     }
@@ -367,22 +368,22 @@ impl BaseRuntime {
         response: &mut fret_core::input::InputResponse,
     ) {
         let seat = response.seat;
-        if matches!(
-            event,
-            InputEvent::PointerMove { .. }
-                | InputEvent::PointerDown { .. }
-                | InputEvent::Cancel { .. }
-                | InputEvent::WindowFocus(false)
-        ) {
-            for press in self.radial_triggers.values_mut().filter(|press| {
-                if matches!(event, InputEvent::WindowFocus(false)) {
-                    press
-                        .owner
-                        .as_ref()
-                        .is_some_and(|owner| owner.surface == surface)
-                } else {
-                    press.seat.seat == seat
-                }
+        self.reconcile_radial_routing(tree);
+        for (&(owner_seat, axis), press) in &mut self.radial_triggers {
+            if press.owner.as_ref().is_some_and(|owner| {
+                owner.surface == surface
+                    && (matches!(event, InputEvent::WindowFocus(false))
+                        || owner_seat == seat
+                            && match event {
+                                InputEvent::PointerDown { .. } | InputEvent::Cancel { .. } => true,
+                                // Core resets the held axis when motion changes the active device.
+                                InputEvent::PointerMove { .. } => {
+                                    tree.active_input_device_for_seat(seat)
+                                        != ActiveInputDevice::Gamepad
+                                        || tree.gamepad_axis(seat, axis) < TRIGGER_RELEASE
+                                }
+                                _ => false,
+                            })
             }) {
                 press.owner = None;
             }
@@ -409,9 +410,8 @@ impl BaseRuntime {
                 let (id, _) = self.target(tree, node)?;
                 let control = &self.controls[id];
                 (control.spec.kind == ControlKind::RadialMenu
-                    && tree.window_has_focus(surface)
-                    && tree.input_route_policy_for_seat(surface, seat, node)
-                        != fret_core::InputRoutePolicy::EngineOnly
+                    && radial_route_allowed(tree, surface, seat, node)
+                    && radial_route_allowed(tree, surface, seat, control.root)
                     && tree.can_interact_for_seat(
                         surface,
                         seat,
@@ -437,9 +437,9 @@ impl BaseRuntime {
                 .remove(&key)
                 .and_then(|press| press.owner)
             && owner.surface == surface
-            && tree.window_has_focus(surface)
             && owner.focus_revision == tree.focus_revision_for_seat(seat)
             && let Some(control) = self.controls.get(owner.id)
+            && radial_control_route_allowed(tree, control, surface, seat)
             && let Behavior::Menus(menu) = &control.behavior
             && let Some(target) = menu.radial_target(tree, control, surface, seat)
         {
@@ -455,6 +455,40 @@ impl BaseRuntime {
             );
             response.consumed = true;
             response.verdict = fret_core::input::InputRoutingVerdict::ControlDefault;
+        }
+    }
+
+    pub(in crate::runtime) fn reconcile_radial_routing(&mut self, tree: &mut UiTree) {
+        for (&(seat, _), press) in &mut self.radial_triggers {
+            if !tree.is_seat_stamp_live(press.seat)
+                || press.owner.as_ref().is_some_and(|owner| {
+                    self.controls.get(owner.id).is_none_or(|control| {
+                        !radial_control_route_allowed(tree, control, owner.surface, seat)
+                    })
+                })
+            {
+                press.owner = None;
+            }
+        }
+        let revoked: SmallVec<[_; 4]> = self
+            .radial_aims
+            .iter()
+            .flat_map(|(&(surface, seat), active)| {
+                active.iter().map(move |&id| (surface, seat, id))
+            })
+            .filter(|&(surface, seat, id)| {
+                self.controls.get(id).is_none_or(|control| {
+                    !radial_control_route_allowed(tree, control, surface, seat)
+                        || matches!(&control.behavior, Behavior::Menus(menu)
+                        if menu.radial_aim_entry(tree, surface, seat).is_none_or(|aim| {
+                            aim.node.is_some_and(|node| tree.occupant_id(node).is_some()
+                                && !radial_route_allowed(tree, surface, seat, node))
+                        }))
+                })
+            })
+            .collect();
+        for (surface, seat, id) in revoked {
+            self.clear_radial_seat(tree, id, surface, seat);
         }
     }
 
@@ -476,13 +510,17 @@ impl BaseRuntime {
             return None;
         };
         if menu.kind != ControlKind::RadialMenu
+            || !radial_control_route_allowed(tree, control, surface, seat)
             || !tree.can_interact_for_seat(surface, seat, control.root, Interaction::Activate)
         {
             return None;
         }
         let active = menu
             .aim_sector(tree, control, surface, seat, direction, deadzone.max(0.0))
-            .filter(|&node| tree.can_interact_for_seat(surface, seat, node, Interaction::Activate));
+            .filter(|&node| {
+                radial_route_allowed(tree, surface, seat, node)
+                    && tree.can_interact_for_seat(surface, seat, node, Interaction::Activate)
+            });
         let aim = active.and_then(|node| radial_aim(tree, &control.keys, surface, seat, node));
         self.set_radial_aim(tree, id, surface, seat, aim);
         active
@@ -509,6 +547,7 @@ impl BaseRuntime {
             return None;
         };
         if menu.kind != ControlKind::RadialMenu
+            || !radial_control_route_allowed(tree, control, surface, seat)
             || !tree.can_interact_for_seat(surface, seat, control.root, Interaction::Activate)
         {
             return None;
@@ -564,7 +603,10 @@ impl BaseRuntime {
 
         let active = menu
             .aim_sector(tree, control, surface, seat, direction, stick_deadzone)
-            .filter(|&node| tree.can_interact_for_seat(surface, seat, node, Interaction::Activate));
+            .filter(|&node| {
+                radial_route_allowed(tree, surface, seat, node)
+                    && tree.can_interact_for_seat(surface, seat, node, Interaction::Activate)
+            });
         let aim = active.and_then(|node| {
             let mut entry = radial_aim(tree, &control.keys, surface, seat, node)?;
             entry.stick_dir = Some(unit);
@@ -597,7 +639,9 @@ impl BaseRuntime {
             let Behavior::Menus(menu) = &control.behavior else {
                 return false;
             };
-            if menu.kind != ControlKind::RadialMenu {
+            if menu.kind != ControlKind::RadialMenu
+                || !radial_control_route_allowed(tree, control, surface, seat)
+            {
                 return false;
             }
             let items: SmallVec<[NodeId; 8]> = control
@@ -605,6 +649,7 @@ impl BaseRuntime {
                 .iter()
                 .filter(|part| {
                     part.owner.part == ITEM
+                        && radial_route_allowed(tree, surface, seat, part.node)
                         && tree.can_interact_for_seat(
                             surface,
                             seat,
@@ -719,21 +764,18 @@ impl BaseRuntime {
             && let Behavior::Menus(menu) = &mut control.behavior
         {
             menu.set_radial_target(surface, seat, aim);
-            self.track_radial_seat(id, surface, seat);
             self.project(tree, id);
         }
+        self.track_radial_seat(id, surface, seat);
     }
 
     fn track_radial_seat(&mut self, id: ControlId, surface: NodeId, seat: SeatId) {
-        let Behavior::Menus(menu) = &self.controls[id].behavior else {
-            return;
-        };
         let key = (surface, seat);
-        if menu
-            .aims
-            .iter()
-            .any(|aim| (aim.surface, aim.seat_stamp.seat) == key)
-        {
+        let aimed = self.controls.get(id).is_some_and(|control| {
+            matches!(&control.behavior, Behavior::Menus(menu) if menu.aims.iter()
+                .any(|aim| (aim.surface, aim.seat_stamp.seat) == key))
+        });
+        if aimed {
             let active = self.radial_aims.entry(key).or_default();
             if !active.contains(&id) {
                 active.push(id);
@@ -745,6 +787,24 @@ impl BaseRuntime {
             }
         }
     }
+}
+
+fn radial_route_allowed(tree: &UiTree, surface: NodeId, seat: SeatId, target: NodeId) -> bool {
+    tree.window_has_focus(surface)
+        && tree.input_route_policy_for_seat(surface, seat, target) != InputRoutePolicy::EngineOnly
+}
+
+fn radial_control_route_allowed(
+    tree: &UiTree,
+    control: &ControlState,
+    surface: NodeId,
+    seat: SeatId,
+) -> bool {
+    radial_route_allowed(tree, surface, seat, control.root)
+        && tree.focused_for_seat(seat).is_none_or(|target| {
+            tree.interaction_root(target) != surface
+                || radial_route_allowed(tree, surface, seat, target)
+        })
 }
 
 #[derive(Clone, Copy, Debug)]

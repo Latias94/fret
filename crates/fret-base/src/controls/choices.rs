@@ -14,6 +14,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
+    frame::SettlementOutcome,
     patch::MountedBlueprint,
     schema::{PartId, PartPlacement, PropSpec, PropType},
 };
@@ -26,10 +27,11 @@ use super::{
 };
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
-    ControlProjector, ControlSpec, ControlState, EditKey, EditOrigin, EditProposal,
+    ControlProjector, ControlSpec, ControlState, DraftPhase, EditKey, EditOrigin, EditProposal,
     PartCardinality as Count, PortDelta, PortKind, RowKey, ValuePort,
     controls::{Behavior, pointer_lease::KeyPressLease},
     logical_axis::{drag_sign, is_rtl},
+    pending_intent::DeferredActivations,
     projector::{Projection, activatable, activation},
     registry::{INDICATOR, INPUT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
 };
@@ -286,6 +288,7 @@ pub(crate) struct Choices {
     manual: bool,
     enter_activates: bool,
     focus_order: Vec<NodeId>,
+    queued_activations: DeferredActivations,
     duplicates: FxHashSet<NodeId>,
     pub(crate) keys: FxHashMap<NodeId, RowKey>,
     item_keys: Vec<RowKey>,
@@ -358,6 +361,7 @@ enum HoldInput {
         resumed: Duration,
     },
     Key(HoldKey),
+    GamepadSouth,
     GamepadTrigger(GamepadAxis),
     Confirm,
 }
@@ -510,7 +514,10 @@ impl Hold {
                             Some(CandidateState::Pending | CandidateState::Claimed)
                         )
                 }
-                HoldInput::Key(_) | HoldInput::GamepadTrigger(_) | HoldInput::Confirm => true,
+                HoldInput::Key(_)
+                | HoldInput::GamepadSouth
+                | HoldInput::GamepadTrigger(_)
+                | HoldInput::Confirm => true,
             }
     }
 
@@ -524,21 +531,29 @@ impl Hold {
         if seat != self.seat() || self.decaying {
             return false;
         }
+        self.released_key(event, binding)
+            || matches!((event, self.input), (
+                InputEvent::PointerUp { id, button: PointerButton::Primary, .. },
+                HoldInput::Pointer { contact, .. },
+            ) if contact == (device, *id))
+    }
+
+    fn released_key(self, event: &InputEvent, binding: Option<HoldBinding>) -> bool {
         match (event, self.input) {
             (InputEvent::KeyUp { stroke }, HoldInput::Key(key)) => {
                 HoldKey::from_key_with_binding(&stroke.key, binding) == Some(key)
             }
+            (
+                InputEvent::GamepadButton {
+                    button: KeyCode::GamepadSouth,
+                    pressed: false,
+                    ..
+                },
+                HoldInput::GamepadSouth,
+            ) => true,
             (InputEvent::GamepadAxis { axis, value, .. }, HoldInput::GamepadTrigger(held_axis)) => {
                 *axis == held_axis && *value < 0.25
             }
-            (
-                InputEvent::PointerUp {
-                    id,
-                    button: PointerButton::Primary,
-                    ..
-                },
-                HoldInput::Pointer { contact, .. },
-            ) => contact == (device, *id),
             _ => false,
         }
     }
@@ -561,12 +576,6 @@ impl Hold {
                 true
             }
             (InputEvent::Cancel { seat, .. }, _) => *seat == self.seat(),
-            (InputEvent::KeyUp { stroke }, HoldInput::Key(key)) => {
-                HoldKey::from_key_with_binding(&stroke.key, binding) == Some(key)
-            }
-            (InputEvent::GamepadAxis { axis, value, .. }, HoldInput::GamepadTrigger(held_axis)) => {
-                *axis == held_axis && *value < 0.25
-            }
             (
                 InputEvent::PointerLeave { id } | InputEvent::PointerCancel { id },
                 HoldInput::Pointer { contact, .. },
@@ -577,7 +586,7 @@ impl Hold {
                 tree.hit_test(self.surface, *point)
                     .is_none_or(|hit| !within(tree, hit, self.target))
             }
-            _ => false,
+            _ => self.released_key(event, binding),
         }
     }
 }
@@ -592,6 +601,7 @@ impl Choices {
             manual: false,
             enter_activates: kind == ControlKind::Switch,
             focus_order: Vec::new(),
+            queued_activations: DeferredActivations::default(),
             duplicates: FxHashSet::default(),
             keys: FxHashMap::default(),
             item_keys: Vec::new(),
@@ -1319,6 +1329,88 @@ impl BaseRuntime {
         committed
     }
 
+    fn activate_focused_choice(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        origin: EditOrigin,
+    ) {
+        let control = &self.controls[id];
+        let Behavior::Choices(choices) = &control.behavior else {
+            return;
+        };
+        if !control.writable()
+            || control.port.is_secret(store)
+            || !tree.can_interact_for_seat(
+                origin.surface,
+                origin.seat,
+                origin.target,
+                Interaction::Edit,
+            )
+            || choices.duplicates.contains(&origin.target)
+        {
+            return;
+        }
+        if let Some(pending) = control.edit_key().filter(|_| control.waiting_for_receipt()) {
+            if let Some(key) = item_key(choices, control, origin.target).cloned()
+                && let Behavior::Choices(choices) = &mut self.controls[id].behavior
+            {
+                choices.queued_activations.queue(tree, pending, origin, key);
+            }
+        } else {
+            self.commit_choice(tree, store, id, origin, ChangeReason::StepKey);
+        }
+    }
+
+    pub(in crate::runtime) fn settle_choice_activation(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        settled: EditKey,
+        outcome: SettlementOutcome,
+    ) {
+        let Some(control) = self.controls.get_mut(settled.control) else {
+            return;
+        };
+        let Behavior::Choices(choices) = &mut control.behavior else {
+            return;
+        };
+        let may_resume = choices.kind == ControlKind::RadioGroup
+            && !choices.manual
+            && matches!(
+                outcome,
+                SettlementOutcome::Applied { .. } | SettlementOutcome::Rejected
+            );
+        let next = choices
+            .queued_activations
+            .settle(tree, settled, |target, key| {
+                may_resume
+                    && !choices.duplicates.contains(&target)
+                    && choices.keys.get(&target) == Some(key)
+                    && control
+                        .parts
+                        .iter()
+                        .any(|part| part.node == target && part.owner.part == ITEM)
+            });
+        if let Some(origin) = next {
+            if control.draft_phase() == Some(DraftPhase::Editing)
+                && outcome == SettlementOutcome::Rejected
+            {
+                self.cancel_edit(tree, settled.control, false, ChangeReason::StepKey);
+            }
+            self.commit_choice(tree, store, settled.control, origin, ChangeReason::StepKey);
+        }
+    }
+
+    pub(in crate::runtime) fn clear_choice_activation(&mut self, id: ControlId) {
+        if let Some(control) = self.controls.get_mut(id)
+            && let Behavior::Choices(choices) = &mut control.behavior
+        {
+            choices.queued_activations.clear();
+        }
+    }
+
     pub(super) fn sync_choices(&mut self, tree: &mut UiTree, id: ControlId) {
         let control = &mut self.controls[id];
         if let Behavior::Choices(choices) = &mut control.behavior {
@@ -1806,7 +1898,7 @@ impl BaseRuntime {
             && tree.navigate_focus_for_seat(surface, seat, next)
             && automatic
         {
-            self.commit_choice(
+            self.activate_focused_choice(
                 tree,
                 input.store,
                 id,
@@ -1816,7 +1908,6 @@ impl BaseRuntime {
                     source,
                     seat,
                 },
-                ChangeReason::StepKey,
             );
         }
         true
@@ -2057,6 +2148,17 @@ impl BaseRuntime {
                 };
                 (target, HoldInput::Key(key))
             }
+            InputEvent::GamepadButton {
+                button: KeyCode::GamepadSouth,
+                pressed: true,
+                repeat: false,
+                ..
+            } => {
+                let Some(target) = tree.input_activation() else {
+                    return false;
+                };
+                (target, HoldInput::GamepadSouth)
+            }
             InputEvent::GamepadAxis {
                 seat,
                 axis: axis @ (GamepadAxis::L2 | GamepadAxis::R2),
@@ -2109,7 +2211,11 @@ impl BaseRuntime {
             surface,
             target,
             seat_stamp: tree.seat_stamp(seat),
-            source,
+            source: if matches!(key, HoldInput::GamepadSouth) {
+                ChangeSource::Gamepad
+            } else {
+                source
+            },
             generation: control.generation,
             identity: tree.semantics_id(target),
             action,

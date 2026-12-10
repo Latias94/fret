@@ -295,15 +295,22 @@ impl ColorPicker {
     /// A changed hex submission replaces RGB with an SDR value. Six- and three-digit forms
     /// preserve alpha. Re-entering the displayed preview preserves the original HDR value.
     pub fn commit_hex(&mut self, text: &str) -> Result<(), ColorValueError> {
+        self.apply_hex(text).map(|_| ())
+    }
+
+    fn apply_hex(&mut self, text: &str) -> Result<HexChannels, ColorValueError> {
         let text = text.trim();
         let mut color = Color::from_hex(text).ok_or(ColorValueError::InvalidHex)?;
-        if matches!(text.len(), 4 | 7) {
+        let channels = if matches!(text.len(), 4 | 7) {
             color.a = self.linear().a;
-        }
+            HexChannels::Rgb
+        } else {
+            HexChannels::Rgba
+        };
         if format_hex(color) != self.hex_preview() {
             self.working = WorkingColor::import(color, 0.0, self.working.hints);
         }
-        Ok(())
+        Ok(channels)
     }
 
     /// Replaces the saved palette atomically, preserving the caller's order.
@@ -347,6 +354,11 @@ impl ColorPicker {
         self.recent.insert(0, color);
         self.recent.truncate(RECENT_LIMIT);
     }
+}
+
+enum HexChannels {
+    Rgb,
+    Rgba,
 }
 
 fn rgb(color: Color) -> [f64; 3] {

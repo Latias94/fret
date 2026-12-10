@@ -8,6 +8,31 @@ use crate::{
 use super::*;
 
 impl Layers {
+    pub(super) fn find_wrapped_trigger(
+        &self,
+        tree: &UiTree,
+        wrapper: Option<NodeId>,
+    ) -> Option<OccupantId> {
+        if !self.trigger_wrapper || self.retired || self.content.is_none() {
+            return None;
+        }
+        let wrapper = wrapper?;
+        let mut pending: SmallVec<[NodeId; 8]> =
+            tree.children(wrapper).iter().rev().copied().collect();
+        while let Some(node) = pending.pop() {
+            if tree.layers().is_layer_root(node) || !tree.is_available(node) {
+                continue;
+            }
+            if tree.focus_mode(node) != fret_core::FocusMode::None
+                && tree.eligibility(node).is_focus_eligible()
+            {
+                return tree.occupant_id(node);
+            }
+            pending.extend(tree.children(node).iter().rev().copied());
+        }
+        None
+    }
+
     pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
         let writable = control.writable();
         let presented = self.content.is_some_and(|node| layer_live(tree, node));
@@ -17,7 +42,12 @@ impl Layers {
             projector.project_description(
                 tree,
                 content,
-                control.part(TRIGGER).filter(|_| presented),
+                if self.trigger_wrapper {
+                    self.wrapped_trigger.map(|target| target.node)
+                } else {
+                    control.part(TRIGGER)
+                }
+                .filter(|_| presented),
             );
         }
         let projection = || {
@@ -68,11 +98,10 @@ impl Layers {
             if part == CONTENT && self.requested_open && self.hover.warm_open {
                 next.attr("data-instant", "group");
             }
-            if part == TRIGGER && self.kind != ControlKind::Tooltip {
+            if part == TRIGGER && !self.trigger_wrapper && self.kind != ControlKind::Tooltip {
                 next.semantics.has_popup = Some(HasPopup::Dialog);
                 next.semantics.controls.extend(self.content);
-                next.semantics.actions =
-                    activatable(!self.trigger_wrapper && (writable || self.delegate_open));
+                next.semantics.actions = activatable(writable || self.delegate_open);
             } else if part == AUTHORED_CLOSE {
                 let actionable = self.has_exit_event(tree, binding.node, &EventKind::Click);
                 next.semantics.actions = activatable(presented && actionable);
@@ -109,11 +138,49 @@ impl Layers {
 }
 
 impl BaseRuntime {
+    pub(super) fn sync_wrapped_trigger(&mut self, tree: &mut UiTree, id: ControlId) {
+        let control = &mut self.controls[id];
+        let wrapper = control.part(TRIGGER);
+        let Behavior::Layers(layers) = &mut control.behavior else {
+            return;
+        };
+        let next = layers.find_wrapped_trigger(tree, wrapper);
+        let previous = std::mem::replace(&mut layers.wrapped_trigger, next);
+        if layers.kind != ControlKind::Tooltip {
+            if let Some(old) = previous.filter(|&old| Some(old) != next) {
+                self.clear_wrapped_popup(tree, old);
+            }
+            if let Some(target) = next {
+                self.project_decorator_anchor(tree, target.node);
+            }
+        }
+    }
+
+    pub(super) fn clear_wrapped_popup(&mut self, tree: &mut UiTree, target: OccupantId) {
+        if !target.is_live_in(tree) {
+            return;
+        }
+        if let Some(owner) = self
+            .part_owner(target.node)
+            .map(|owner| owner.control)
+            .or_else(|| self.control(target.node))
+        {
+            self.project_synced_control(tree, owner);
+        } else {
+            tree.set_control_semantics(target.node, None);
+            self.project_decorator_anchor(tree, target.node);
+        }
+    }
+
     pub(in crate::runtime) fn project_decorator_anchor(&self, tree: &mut UiTree, anchor: NodeId) {
-        let candidates = self.part_decorators(anchor);
-        let Some((_, content, open)) = candidates
-            .iter()
-            .filter_map(|&id| {
+        let wrapped = std::iter::successors(tree.parent(anchor), |&node| tree.parent(node))
+            .filter_map(|node| self.part_owner(node).filter(|owner| owner.part == TRIGGER))
+            .map(|owner| owner.control)
+            .find(|&id| matches!(&self.controls[id].behavior, Behavior::Layers(layers)
+                if layers.wrapped_trigger.is_some_and(|target| target.node == anchor && target.is_live_in(tree))));
+        let candidates = || self.part_decorators(anchor).iter().copied().chain(wrapped);
+        let Some((_, content, open)) = candidates()
+            .filter_map(|id| {
                 let control = &self.controls[id];
                 let Behavior::Layers(overlay) = &control.behavior else {
                     return None;
@@ -122,6 +189,14 @@ impl BaseRuntime {
                 let priority = match overlay.kind {
                     ControlKind::Popover => 2,
                     ControlKind::HoverCard => 1,
+                    ControlKind::Dialog
+                    | ControlKind::AlertDialog
+                    | ControlKind::Drawer
+                    | ControlKind::Sheet
+                        if Some(id) == wrapped =>
+                    {
+                        3
+                    }
                     _ => return None,
                 };
                 let open = overlay.presented(tree);
@@ -135,11 +210,8 @@ impl BaseRuntime {
             return;
         };
         let mut controls = primary.controls;
-        controls.retain(|node| {
-            !candidates
-                .iter()
-                .any(|&id| self.controls[id].part(CONTENT) == Some(*node))
-        });
+        controls
+            .retain(|node| !candidates().any(|id| self.controls[id].part(CONTENT) == Some(*node)));
         controls.push(content);
         let owned = P::OPEN | P::SELECTED | P::CHECKED | P::INVALID;
         let mut state = (tree.pseudo_state(anchor) & owned) - P::OPEN;

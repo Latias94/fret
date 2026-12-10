@@ -16,7 +16,10 @@ pub(super) struct SelectPress {
 
 #[derive(Debug)]
 pub(super) enum CollectionOpenIntent {
-    Typeahead(Typeahead),
+    Typeahead {
+        buffer: Typeahead,
+        matched: Option<RowKey>,
+    },
     Navigate(KeyCode),
 }
 
@@ -450,7 +453,13 @@ impl BaseRuntime {
                                 && (collection
                                     .pending_focus_index_for_seat(input.tree, input.seat)
                                     .is_some()
-                                    || collection.active.is_some()
+                                    || collection
+                                        .activation_index(
+                                            input.tree,
+                                            self.controls[id].accepted_value(),
+                                            input.seat,
+                                        )
+                                        .is_some()
                                         && (collection.kind == ControlKind::Autocomplete
                                             && collection.explicit_highlight
                                             || collection.kind == ControlKind::Combobox))
@@ -464,6 +473,20 @@ impl BaseRuntime {
 
     pub(in crate::runtime) fn route_collection(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let seat = input.seat;
+        if matches!(input.event, InputEvent::WindowFocus(false)) {
+            let blurred: SmallVec<[ControlId; 2]> = input
+                .tree
+                .focused_seats()
+                .filter_map(|(_, node)| self.target(input.tree, node).map(|(id, _)| id))
+                .collect();
+            for id in blurred {
+                if let Some(collection) = self.collection_mut(id) {
+                    collection.open_request.take_if(|request| {
+                        request.origin.is_on_surface(input.surface) && request.has_typeahead()
+                    });
+                }
+            }
+        }
         for focus in [input.before, input.tree.focused_for_seat(seat)]
             .into_iter()
             .flatten()
@@ -766,12 +789,11 @@ impl BaseRuntime {
                 return true;
             }
             let index =
-                collection.current_index(input.tree, self.controls[id].accepted_value(), seat);
+                collection.activation_index(input.tree, self.controls[id].accepted_value(), seat);
             if collection.multi_combobox()
                 && !collection.loading
                 && !collection.filter_query.is_empty()
-                && !index
-                    .is_some_and(|index| collection.eligibility(input.tree, index).is_selectable())
+                && index.is_none()
                 && self.control_action_route(id, target, CREATE).is_some()
                 && input
                     .tree
@@ -1007,16 +1029,53 @@ impl BaseRuntime {
             && collection.kind == ControlKind::Select
             && collection.authored_open == Some(false)
         {
-            let mut typeahead = Typeahead::default();
-            return typeahead.push_for(input.tree, owner, now, text)
-                && self.request_collection_open_with_intent(
-                    input.tree,
-                    input.surface,
-                    id,
-                    seat,
-                    input.source(),
-                    Some(CollectionOpenIntent::Typeahead(typeahead)),
-                );
+            let selected = collection.selected_index(input.tree, &control.value_state.accepted);
+            if let Some(request) = collection.open_request.as_ref()
+                && request.open
+                && request.origin.seat() == seat
+                && request.origin.is_on_surface(input.surface)
+                && request.is_live(input.tree, owner.node)
+                && request.typeahead_focus_is_current(input.tree)
+                && request.has_typeahead()
+            {
+                let mut request = collection.open_request.take().unwrap();
+                let Some(CollectionOpenIntent::Typeahead { buffer, matched }) =
+                    &mut request.origin.payload
+                else {
+                    unreachable!();
+                };
+                if !buffer.is_active(now) {
+                    *matched = None;
+                }
+                let handled = buffer.push_for(input.tree, owner, now, text);
+                if handled {
+                    let current = matched.as_ref().and_then(|key| collection.indices.get(key));
+                    if let Some(index) = collection.match_typeahead(
+                        input.tree,
+                        current.copied().or(selected),
+                        buffer,
+                    ) {
+                        *matched = Some(collection.items[index].key.clone());
+                    }
+                }
+                collection.open_request = Some(request);
+                return handled;
+            }
+            let mut buffer = Typeahead::default();
+            if !buffer.push_for(input.tree, owner, now, text) {
+                return false;
+            }
+            let matched = collection
+                .match_typeahead(input.tree, selected, &buffer)
+                .map(|index| collection.items[index].key.clone());
+            return self.request_collection_open_with_intent(
+                input.tree,
+                input.surface,
+                id,
+                seat,
+                input.source(),
+                Some(CollectionOpenIntent::Typeahead { buffer, matched }),
+            );
         }
         if !collection.typeahead.push_for(input.tree, owner, now, text) {
             return false;
@@ -1056,9 +1115,15 @@ impl BaseRuntime {
         };
         let accepted = &control.value_state.accepted;
         let index = match intent {
-            CollectionOpenIntent::Typeahead(typeahead) => {
-                collection.typeahead = typeahead;
-                collection.typeahead_match(tree, collection.selected_index(tree, accepted))
+            CollectionOpenIntent::Typeahead { buffer, matched } => {
+                collection.typeahead = buffer;
+                matched
+                    .as_ref()
+                    .and_then(|key| collection.indices.get(key).copied())
+                    .filter(|&index| collection.enabled_live(tree, index))
+                    .or_else(|| {
+                        collection.typeahead_match(tree, collection.selected_index(tree, accepted))
+                    })
             }
             CollectionOpenIntent::Navigate(key) => {
                 collection.open_navigation_index(tree, accepted, &key, seat)

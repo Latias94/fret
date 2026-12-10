@@ -521,6 +521,107 @@ fn slider_collision_modes_keep_the_gap_and_one_host_transaction() {
 }
 
 #[test]
+fn slider_stationary_release_revalidates_a_live_domain_change() {
+    let source = SLIDER
+        .replace("@COLLISION@", "none")
+        .replace("max: 100", "max: limit");
+    let mut ui = Surface::new(
+        &source,
+        &[
+            ("channels", values(&[20.0, 50.0, 80.0])),
+            ("limit", 100.0.into()),
+        ],
+    );
+    let from = ui.center("peg-c");
+    let rail = ui.tree.bounds(ui.node("groove")).unwrap();
+    let to = [rail.x + 6.0 + (rail.width - 12.0) * 0.9, from[1]];
+    assert!(ui.pointer(PointerButton::Primary, from, true));
+    assert!(ui.motion(from, to));
+    assert_eq!(
+        ui.state("beam").draft_value(),
+        Some(&values(&[20.0, 50.0, 90.0]))
+    );
+
+    let limit = ui.store.path("limit");
+    assert!(ui.store.set(limit, 40.0.into()));
+    ui.runtime
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    ui.layout();
+    assert!(ui.pointer(PointerButton::Primary, to, false));
+    assert!(ui.actions().into_iter().any(|action| matches!(action,
+        UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(value), .. }
+            if value == values(&[20.0, 30.0, 40.0])
+    )));
+}
+
+#[test]
+fn slider_swap_holds_capture_at_a_repeated_snapped_boundary() {
+    let source = SLIDER.replace("@COLLISION@", "swap");
+    let mut ui = Surface::new(&source, &[("channels", values(&[20.0, 80.0, 100.0]))]);
+    let mut from = ui.center("peg-a");
+    let rail = ui.tree.bounds(ui.node("groove")).unwrap();
+    assert!(ui.pointer(PointerButton::Primary, from, true));
+    for (fraction, active, expected) in [
+        (0.81, "peg-b", [80.0, 90.0, 100.0]),
+        (0.82, "peg-b", [80.0, 90.0, 100.0]),
+        (0.822, "peg-b", [80.0, 90.0, 100.0]),
+        (0.75, "peg-a", [70.0, 80.0, 100.0]),
+    ] {
+        let to = [rail.x + 6.0 + (rail.width - 12.0) * fraction, from[1]];
+        assert!(ui.motion(from, to));
+        assert_eq!(ui.state("beam").draft_value(), Some(&values(&expected)));
+        assert_eq!(
+            ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+            ui.node(active)
+        );
+        from = to;
+    }
+    assert!(ui.pointer(PointerButton::Primary, from, false));
+}
+
+#[test]
+fn slider_semantic_steps_and_set_value_reach_published_off_grid_limits() {
+    let source = SLIDER
+        .replace("@COLLISION@", "none")
+        .replace("min-steps-between-values: 2", "min-steps-between-values: 0");
+    for (thumb, action, value, initial, expected) in [
+        (
+            "peg-a",
+            SemanticsActions::INCREMENT,
+            None,
+            [5.0, 7.0, 100.0],
+            [7.0, 7.0, 100.0],
+        ),
+        (
+            "peg-a",
+            SemanticsActions::SET_VALUE,
+            Some(7.0),
+            [5.0, 7.0, 100.0],
+            [7.0, 7.0, 100.0],
+        ),
+        (
+            "peg-c",
+            SemanticsActions::DECREMENT,
+            None,
+            [0.0, 83.0, 85.0],
+            [0.0, 83.0, 83.0],
+        ),
+        (
+            "peg-c",
+            SemanticsActions::SET_VALUE,
+            Some(83.0),
+            [0.0, 83.0, 85.0],
+            [0.0, 83.0, 83.0],
+        ),
+    ] {
+        let mut ui = Surface::new(&source, &[("channels", values(&initial))]);
+        assert!(ui.semantic(thumb, action, value));
+        assert_eq!(ui.state("beam").displayed_value(), &values(&expected));
+    }
+}
+
+#[test]
 fn semantic_slider_swap_requires_an_editable_destination_and_focus_waits_for_apply() {
     let initial = values(&[20.0, 50.0, 80.0]);
     let swapped = values(&[50.0, 65.0, 80.0]);

@@ -1142,7 +1142,7 @@ impl BaseRuntime {
                     if request.rename {
                         renames.push((request.surface, seat, request.key.clone()));
                     }
-                    view.focus_requests.set_cursor(seat, request.key);
+                    view.land_cursor(request.seat_stamp, request.key);
                 }
             }
             if let Some(request) = view.focus_requests.first() {
@@ -1265,6 +1265,9 @@ impl BaseRuntime {
         if let Some(view) = self.tree_view_mut(id) {
             view.pending_skin = None;
             view.focus_requests.clear();
+            view.focus_requests.clear_cursors();
+            view.active_cursor_seat = None;
+            view.projected_focus_seat = None;
             view.typeahead.clear();
             if let Some(rows) = view.rows.take() {
                 for node in rows.spring_targets.keys() {

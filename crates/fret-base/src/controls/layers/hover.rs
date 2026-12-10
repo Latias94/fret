@@ -42,6 +42,7 @@ pub(super) struct Hover {
     pub(super) suppressed_focus: Option<(SeatStamp, u64)>,
     pub(super) warm: Option<Duration>,
     pub(super) warm_open: bool,
+    pub(super) waiting_for_group: bool,
     pub(super) patient_after: Option<Duration>,
     pub(super) automatic: bool,
     pub(super) suppressed: bool,
@@ -101,7 +102,10 @@ impl Hover {
         self.focus = None;
         self.suppressed_focus = None;
         self.clear_close_timing();
-        self.unavailable_close |= self.automatic;
+        if self.automatic && !self.unavailable_close {
+            self.unavailable_close = true;
+            self.close_attempted = false;
+        }
     }
 
     fn retain_eligible_pointers(
@@ -352,7 +356,8 @@ impl Layers {
         draft_busy: bool,
     ) {
         let hover = &self.hover;
-        let waiting_to_open = !self.requested_open && !draft_busy && !hover.suppressed;
+        let waiting_to_open =
+            !self.requested_open && !draft_busy && !hover.suppressed && !hover.waiting_for_group;
         let deadline = [
             hover.reposition_cursor.then_some(now),
             self.hover_close_ready(tree, draft_busy)
@@ -511,6 +516,11 @@ impl BaseRuntime {
         }
         let mut repositions = SmallVec::<[ControlId; 4]>::new();
         for id in candidates {
+            let group_ready = self.controls.get(id).is_some_and(|control| {
+                matches!(&control.behavior, Behavior::Layers(layers)
+                    if layers.hover.waiting_for_group
+                        && self.tooltip_group_peers(tree, layers.surface(tree, control.root), id).is_empty())
+            });
             let Some(control) = self.controls.get_mut(id) else {
                 continue;
             };
@@ -563,7 +573,9 @@ impl BaseRuntime {
             }
             if layers.cursor_needs_projection(tree, cursor) {
                 repositions.push(id);
-            } else if focus_changed && (!layers.requested_open || layers.close_delay.is_zero()) {
+            } else if group_ready
+                || focus_changed && (!layers.requested_open || layers.close_delay.is_zero())
+            {
                 self.timed
                     .schedule_deadline(tree, id, control.root, WakeReason::Tooltip, now);
             } else if focus_changed || changed || refresh_geometry && layers.requested_open {
@@ -703,8 +715,6 @@ impl BaseRuntime {
             return;
         };
         let root = control.root;
-        let kind = layers.kind;
-        let warm_group = layers.warm_group.clone();
         let sibling_blocked = control.spec.kind == ControlKind::Tooltip
             && control
                 .decorator_anchor
@@ -770,31 +780,23 @@ impl BaseRuntime {
             (seat, ChangeSource::Programmatic)
         };
         let reason = ChangeReason::Programmatic;
-        if request_open && warm_open {
-            let peers: SmallVec<[ControlId; 4]> = tree
-                .layers()
-                .paint_order_in(surface)
-                .filter_map(|layer| self.part_owner(layer.root).map(|owner| owner.control))
-                .filter(|&peer| {
-                    let peer = &self.controls[peer];
-                    matches!(&peer.behavior, Behavior::Layers(other)
-                        if other.kind == kind && other.warm_group == warm_group
-                            && other.hover.automatic && other.presented(tree))
-                        && tree.same_interaction_mount(root, peer.root)
-                })
-                .collect();
+        if request_open && layers.kind == ControlKind::Tooltip {
+            let peers = self.tooltip_group_peers(tree, surface, id);
             for peer in peers {
                 self.handoff_tooltip(tree, store, peer, (surface, seat, source), now);
-                if matches!(&self.controls[peer].behavior, Behavior::Layers(peer) if peer.presented(tree))
-                {
-                    self.project(tree, id);
-                    return;
+            }
+            if !self.tooltip_group_peers(tree, surface, id).is_empty() {
+                if let Behavior::Layers(layers) = &mut self.controls[id].behavior {
+                    layers.hover.waiting_for_group = true;
                 }
+                self.project(tree, id);
+                return;
             }
         }
         let Behavior::Layers(layers) = &mut self.controls[id].behavior else {
             return;
         };
+        layers.hover.waiting_for_group = false;
         for entry in layers.hover.pointers.iter_mut() {
             let pointer = &mut entry.metadata;
             pointer.dwell = pointer.dwell.filter(|&deadline| deadline > now);
@@ -875,6 +877,58 @@ impl BaseRuntime {
         self.project(tree, id);
     }
 
+    fn tooltip_group_peers(
+        &self,
+        tree: &UiTree,
+        surface: NodeId,
+        id: ControlId,
+    ) -> SmallVec<[ControlId; 4]> {
+        let control = &self.controls[id];
+        let Behavior::Layers(layers) = &control.behavior else {
+            return SmallVec::new();
+        };
+        if layers.warm_group.is_empty() {
+            return SmallVec::new();
+        }
+        let same_group = |peer| {
+            let other = &self.controls[peer];
+            peer != id
+                && tree.same_interaction_mount(control.root, other.root)
+                && matches!(&other.behavior, Behavior::Layers(other)
+                    if other.kind == ControlKind::Tooltip
+                        && other.warm_group == layers.warm_group)
+        };
+        let mut peers = SmallVec::new();
+        for peer in tree
+            .layers()
+            .paint_order_in(surface)
+            .filter(|layer| {
+                layer.kind == LayerKind::Tooltip
+                    && (layer_live(tree, layer.root)
+                        || tree.pseudo_state(layer.root).contains(P::EXITING)
+                            && tree.animation_running(layer.root))
+            })
+            .filter_map(|layer| self.part_owner(layer.root).map(|owner| owner.control))
+        {
+            if same_group(peer) && !peers.contains(&peer) {
+                peers.push(peer);
+            }
+        }
+        for &peer in &self.active_edits {
+            let peer_control = &self.controls[peer];
+            if matches!(&peer_control.behavior, Behavior::Layers(other)
+                if other.hover.automatic && !other.requested_open
+                    && other.surface(tree, peer_control.root) == surface
+                    && hover_draft_busy(peer_control))
+                && same_group(peer)
+                && !peers.contains(&peer)
+            {
+                peers.push(peer);
+            }
+        }
+        peers
+    }
+
     fn handoff_tooltip(
         &mut self,
         tree: &mut UiTree,
@@ -890,7 +944,7 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
-        if layers.hover.close_attempted {
+        if !layers.hover.automatic || !layers.presented(tree) || layers.hover.close_attempted {
             return;
         }
         let reason = ChangeReason::Programmatic;

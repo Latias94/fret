@@ -1,9 +1,8 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeReason, ChangeSource, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId,
-    NodeStyle, OccupantId, PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta,
-    UiTree,
+    ChangeReason, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId, NodeStyle,
+    OccupantId, PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
     behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow, SelectionMode, SpringState},
     input::ControlKeys,
     layout::{Display, Length, Position},
@@ -24,7 +23,7 @@ use crate::{
     ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlReadView, ControlSpec,
     ControlState, EditKey, EditProposal, EffectOp, PartBinding, PartCardinality as Count, PortKind,
     RowKey, StepOutput, ValuePort,
-    pending_intent::PendingIntent,
+    pending_intent::DeferredActivations,
     projector::{Projection, activatable, activation},
     registry::{
         CLOSE, INDICATOR, PANEL, STRIP, TAB, action_port, project, schema_parts, value_ports,
@@ -138,7 +137,7 @@ pub(crate) struct Tabs {
     pub previous_order: SmallVec<[Tab; 4]>,
     pub recent_fallback: bool,
     pub fallback_request: Option<FallbackRequest>,
-    pub queued_activations: SmallVec<[QueuedActivation; 2]>,
+    pub queued_activations: DeferredActivations,
     pub keys: FxHashMap<NodeId, RowKey>,
     duplicate_parts: SmallVec<[PartBinding; 2]>,
     pub orientation: Orientation,
@@ -160,15 +159,6 @@ pub(crate) struct FallbackRequest {
     pub stale: RowKey,
     pub order: SmallVec<[RowKey; 4]>,
     pub requested: Option<(UiValue, EditKey, OccupantId)>,
-}
-
-pub(crate) type QueuedActivation = PendingIntent<TabActivation>;
-
-#[derive(Debug)]
-pub(crate) struct TabActivation {
-    pub source: ChangeSource,
-    pub row_key: RowKey,
-    pub focus_revision: u64,
 }
 
 #[derive(Debug)]
@@ -266,7 +256,7 @@ impl Default for Tabs {
             previous_order: SmallVec::new(),
             recent_fallback: false,
             fallback_request: None,
-            queued_activations: SmallVec::new(),
+            queued_activations: DeferredActivations::default(),
             keys: FxHashMap::default(),
             duplicate_parts: SmallVec::new(),
             orientation: Orientation::Horizontal,

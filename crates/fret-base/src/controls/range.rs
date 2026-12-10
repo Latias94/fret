@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{cmp::Ordering, time::Duration};
 
 use fret_core::{
     ChangeReason, ChangeSource, CursorIcon, EditPhase, FocusMode, InputEvent, KeyCode,
@@ -246,7 +246,7 @@ pub(crate) const SCROLL_AREA: ControlSpec = ControlSpec {
     ],
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Domain {
     min: f64,
     max: f64,
@@ -313,12 +313,19 @@ impl Domain {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Collision {
     #[default]
     None,
     Push,
     Swap,
+}
+
+#[derive(Clone, Copy)]
+enum SliderEdit {
+    Discrete(f64),
+    Pointer { value: f64, previous: Option<f64> },
+    Revalidate,
 }
 
 type Values = SmallVec<[f64; 4]>;
@@ -437,13 +444,22 @@ impl Slider {
         }
     }
 
-    fn adjust(&self, previous: &UiValue, index: usize, value: f64) -> Option<(UiValue, usize)> {
-        if value.is_nan() {
-            return None;
-        }
+    fn adjust(
+        &self,
+        previous: &UiValue,
+        index: usize,
+        edit: SliderEdit,
+    ) -> Option<(UiValue, usize)> {
         let mut values = self.values(previous);
         let old_value = *values.get(index)?;
-        let value = self.domain.snap(value, self.decimal_scale);
+        let raw = match edit {
+            SliderEdit::Discrete(value) | SliderEdit::Pointer { value, .. } => value,
+            SliderEdit::Revalidate => old_value,
+        };
+        if raw.is_nan() {
+            return None;
+        }
+        let value = self.domain.snap(raw, self.decimal_scale);
         let gap = self.gap();
         let mut active = index;
         if matches!(self.collision, Collision::Push) {
@@ -461,14 +477,28 @@ impl Slider {
                     .min(self.domain.max);
             }
         } else {
-            if matches!(self.collision, Collision::Swap) {
+            if self.collision == Collision::Swap {
+                let (direction, pointer) = match edit {
+                    SliderEdit::Discrete(_) => (value.partial_cmp(&old_value)?, None),
+                    SliderEdit::Pointer { previous, .. } => {
+                        let previous = previous.map_or(old_value, |sample| {
+                            self.domain.snap(sample, self.decimal_scale)
+                        });
+                        (value.partial_cmp(&previous)?, Some(raw))
+                    }
+                    SliderEdit::Revalidate => (Ordering::Equal, None),
+                };
                 values.remove(index);
-                active = if value > old_value {
-                    values.partition_point(|peer| *peer <= value)
-                } else if value < old_value {
-                    values.partition_point(|peer| *peer < value)
-                } else {
-                    index
+                // The spacing clamp may place the thumb beyond the sampled value. Use
+                // sample motion to cross peers, holding ownership throughout the same tick.
+                active = match direction {
+                    Ordering::Greater => index.max(values.partition_point(|peer| {
+                        *peer < value || *peer == value && pointer.is_none_or(|raw| raw > *peer)
+                    })),
+                    Ordering::Less => index.min(values.partition_point(|peer| {
+                        *peer < value || *peer == value && pointer.is_some_and(|raw| raw >= *peer)
+                    })),
+                    Ordering::Equal => index,
                 };
                 values.insert(active, old_value);
             }
@@ -502,7 +532,7 @@ impl Slider {
             } else {
                 self.domain.min
             };
-            let (next, active) = self.adjust(previous, index, boundary)?;
+            let (next, active) = self.adjust(previous, index, SliderEdit::Discrete(boundary))?;
             return Some((self.thumbs[active], next));
         }
         let mut values = self.values(previous);
@@ -736,6 +766,8 @@ struct Drag {
     viewport: Option<(NodeId, u64)>,
     scroll_lease: Option<ScrollWriteLease>,
     track: NodeId,
+    slider_sample: Option<f64>,
+    slider_revalidate: bool,
 }
 
 impl Drag {
@@ -803,6 +835,8 @@ impl RangePress {
             viewport: self.viewport,
             scroll_lease: None,
             track: self.track,
+            slider_sample: None,
+            slider_revalidate: false,
         }
     }
 }
@@ -910,6 +944,7 @@ impl Range {
         };
         self.step = match &mut self.model {
             Model::Slider(slider) => {
+                let previous = (slider.domain, slider.gap_steps, slider.collision);
                 let min = number("min").unwrap_or(0.0);
                 let max = number("max").unwrap_or(100.0).max(min);
                 let max = if (max - min).is_finite() { max } else { min };
@@ -934,6 +969,12 @@ impl Range {
                     Some("swap") => Collision::Swap,
                     _ => Collision::None,
                 };
+                if let Some(drag) = &mut self.drag
+                    && previous != (slider.domain, slider.gap_steps, slider.collision)
+                {
+                    drag.slider_sample = None;
+                    drag.slider_revalidate = true;
+                }
                 step
             }
             Model::Split(split) => {
@@ -1605,7 +1646,7 @@ impl Range {
                 .thumbs
                 .iter()
                 .position(|&thumb| thumb == target.node)?;
-            let (next, active) = slider.adjust(previous, index, value)?;
+            let (next, active) = slider.adjust(previous, index, SliderEdit::Discrete(value))?;
             return Some((slider.thumbs[active], next));
         }
         let numeric = self.numeric(target, previous)?;
@@ -1621,22 +1662,41 @@ impl Range {
         &self,
         tree: &UiTree,
         control: &ControlState,
-        drag: Drag,
+        drag: &mut Drag,
         point: [f32; 2],
+        revalidate: bool,
     ) -> Option<(NodeId, UiValue)> {
         let target = Target {
             node: drag.target(),
             axis: drag.axis,
         };
+        if revalidate && let Model::Slider(slider) = &self.model {
+            let index = slider.thumbs.iter().position(|&node| node == target.node)?;
+            let (next, active) =
+                slider.adjust(control.displayed_value(), index, SliderEdit::Revalidate)?;
+            drag.slider_revalidate = false;
+            return Some((slider.thumbs[active], next));
+        }
         let geometry = self.geometry(tree, control, target)?;
         let coordinate = geometry.coordinate(tree, target.axis, point)?;
         let fraction = (coordinate - drag.grab - geometry.start) / geometry.travel;
         let value = match &self.model {
-            Model::Slider(slider) => slider.domain.at(if self.reversed(tree, geometry.node) {
-                1.0 - fraction
-            } else {
-                fraction
-            }),
+            Model::Slider(slider) => {
+                let index = slider.thumbs.iter().position(|&node| node == target.node)?;
+                let value = slider.domain.at(if self.reversed(tree, geometry.node) {
+                    1.0 - fraction
+                } else {
+                    fraction
+                });
+                let edit = SliderEdit::Pointer {
+                    value,
+                    previous: drag.slider_sample,
+                };
+                let (next, active) = slider.adjust(control.displayed_value(), index, edit)?;
+                drag.slider_sample = Some(value);
+                drag.slider_revalidate = false;
+                return Some((slider.thumbs[active], next));
+            }
             Model::Split(split) => {
                 drag.base + fraction * f64::from(drag_sign(target.axis, split.backwards))
             }
@@ -1725,6 +1785,11 @@ impl Range {
             (A::INCREMENT | A::DECREMENT, Some(value)) if value.is_finite() => value,
             _ => numeric.action_value(request.action, request.numeric)?,
         };
+        if let Model::Slider(slider) = &self.model
+            && (value <= numeric.min || value >= numeric.max)
+        {
+            return slider.edge(control.displayed_value(), target.node, value >= numeric.max);
+        }
         self.adjust(control, target, value)
     }
 }
@@ -2483,6 +2548,7 @@ impl BaseRuntime {
                         .is_some_and(|sequence| sequence.phase == SequencePhase::Ended),
                 }
         });
+        let mut submit = release.is_some();
         if let Some(drag) = release {
             match drag.capture {
                 RangeCapture::Pending {
@@ -2491,20 +2557,22 @@ impl BaseRuntime {
                     return self.finish_slider_touch_tap(input, drag, point);
                 }
                 RangeCapture::Pending { .. } => {}
-                RangeCapture::Editing if point != drag.point => {
-                    self.preview_range_drag(input, self.range_drags[&contact], point, false);
+                RangeCapture::Editing if point != drag.point || drag.slider_revalidate => {
+                    let previewed =
+                        self.preview_range_drag(input, self.range_drags[&contact], point, false);
+                    submit = previewed || !drag.slider_revalidate;
                 }
                 RangeCapture::Editing => {}
             }
         }
-        self.finish_range_drag(input, contact, release.is_some());
+        self.finish_range_drag(input, contact, submit);
         true
     }
 
     fn finish_slider_touch_tap(
         &mut self,
         input: &mut RoutedInput<'_>,
-        drag: Drag,
+        mut drag: Drag,
         point: [f32; 2],
     ) -> bool {
         let id = self.range_drags[&drag.lease.contact];
@@ -2521,7 +2589,8 @@ impl BaseRuntime {
         let Behavior::Range(range) = &control.behavior else {
             return false;
         };
-        let Some((next, value)) = range.pointer_value(input.tree, control, drag, point) else {
+        let Some((next, value)) = range.pointer_value(input.tree, control, &mut drag, point, false)
+        else {
             return false;
         };
         let target = Target {
@@ -2639,24 +2708,29 @@ impl BaseRuntime {
         id: ControlId,
         point: [f32; 2],
         captured: bool,
-    ) {
+    ) -> bool {
         let control = &self.controls[id];
         let Behavior::Range(range) = &control.behavior else {
-            return;
+            return false;
         };
-        let Some(mut drag) = range.drag else { return };
+        let Some(mut drag) = range.drag else {
+            return false;
+        };
         if !control.writable()
             || control.port.is_secret(input.store)
             || !drag.lease.is_live(input.tree)
         {
-            return;
+            return false;
         }
-        let Some((next, value)) = range.pointer_value(input.tree, control, drag, point) else {
-            return;
+        let revalidate = drag.slider_revalidate && drag.point == point;
+        let Some((next, value)) =
+            range.pointer_value(input.tree, control, &mut drag, point, revalidate)
+        else {
+            return false;
         };
         if next != drag.target() {
             let Some(owner) = input.tree.occupant_id(next) else {
-                return;
+                return false;
             };
             let eligible = control
                 .draft
@@ -2676,7 +2750,7 @@ impl BaseRuntime {
                         next,
                     )
             {
-                return;
+                return false;
             }
             if let Some(draft) = self.controls[id].draft.as_mut() {
                 draft.target = next;
@@ -2690,25 +2764,26 @@ impl BaseRuntime {
                     .controller_capture_token_for_device(drag.lease.device(), drag.lease.pointer());
             }
         }
-        if let Behavior::Range(range) = &mut self.controls[id].behavior {
-            drag.point = point;
-            range.drag = Some(drag);
-        }
         if let Some(lease) = drag.scroll_lease {
             if let Some(value) = scalar(&value) {
                 input.tree.write_leased_scroll(lease, value as f32);
             }
-            self.project(input.tree, id);
         } else if self
             .preview_edit(
                 input.tree,
                 id,
                 EditProposal::absolute(value, EditPhase::Live, ChangeReason::Drag),
             )
-            .is_some()
+            .is_none()
         {
-            self.project(input.tree, id);
+            return false;
         }
+        if let Behavior::Range(range) = &mut self.controls[id].behavior {
+            drag.point = point;
+            range.drag = Some(drag);
+        }
+        self.project(input.tree, id);
+        true
     }
 
     fn finish_range_drag(

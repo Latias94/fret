@@ -609,6 +609,91 @@ template SaveButton {
 }
 
 #[test]
+fn automatic_radio_continues_to_the_latest_focused_item_after_receipt() {
+    for (reject, move_focus) in [(false, false), (true, false), (false, true)] {
+        let mut ui = Harness::new(RACK, "SignalRack");
+        ui.focus("canal-pad");
+        ui.key(KeyCode::Arrow(NavDirection::Left));
+        let pending = ui.control("routes").edit_key().unwrap();
+        assert_eq!(ui.control("routes").draft_value(), Some(&"harbor".into()));
+        ui.key(KeyCode::Arrow(NavDirection::Left));
+        assert_eq!(ui.tree.focused(), Some(ui.node("forest-pad")));
+        assert_eq!(ui.control("routes").edit_key(), Some(pending));
+        if move_focus {
+            ui.focus("wire");
+            ui.focus("forest-pad");
+        }
+        let outcome = if reject {
+            WriteOutcome::Rejected(WriteRejection {
+                code: "veto".into(),
+                message: "Selection vetoed".into(),
+            })
+        } else {
+            WriteOutcome::Accepted {
+                canonical: "harbor".into(),
+                revision: 1,
+            }
+        };
+        assert!(
+            ui.runtime
+                .acknowledge_write(&mut ui.tree, &mut ui.store, pending, outcome)
+        );
+        if move_focus {
+            assert_eq!(ui.control("routes").edit_key(), None);
+        } else {
+            let next = ui.control("routes").edit_key().unwrap();
+            assert_ne!(next, pending);
+            assert_eq!(
+                ui.control("routes").draft_phase(),
+                Some(DraftPhase::Settling)
+            );
+            assert_eq!(ui.control("routes").draft_value(), Some(&"forest".into()));
+        }
+    }
+}
+
+#[test]
+fn raw_gamepad_south_holds_for_its_seat_and_releases_without_confirm() {
+    let mut ui = Harness::new(RACK, "SignalRack");
+    let seat = SeatId(1);
+    let target = ui.node("seal-pad");
+    assert!(ui.tree.set_focus_for_seat(ui.mount.root(), seat, target));
+    let gamepad = |seat, pressed| InputEvent::GamepadButton {
+        seat,
+        button: KeyCode::GamepadSouth,
+        pressed,
+        repeat: false,
+    };
+    assert!(ui.dispatch(gamepad(seat, true)).consumed);
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("holding"));
+    ui.advance(1, 50);
+    ui.dispatch(gamepad(seat, false));
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("idle"));
+    assert_eq!(ui.action_count("seal"), 0);
+
+    assert!(ui.dispatch(gamepad(seat, true)).consumed);
+    for frame in 2..=8 {
+        ui.advance(frame, 50);
+    }
+    assert_eq!(ui.action_count("seal"), 0);
+    ui.dispatch(gamepad(SeatId::PRIMARY, false));
+    ui.advance(9, 50);
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("complete"));
+    let actions: Vec<_> = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { source_kind: ChangeSource::Gamepad, seat: origin, .. }] if *origin == seat)
+    );
+    ui.dispatch(gamepad(seat, false));
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("idle"));
+    assert_eq!(ui.action_count("seal"), 0);
+}
+
+#[test]
 fn hold_tracks_caller_time_and_cancels_early_release_escape_and_pointer_travel() {
     let mut ui = Harness::new(RACK, "SignalRack");
     ui.pointer("seal-pad", true);

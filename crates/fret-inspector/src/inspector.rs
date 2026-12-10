@@ -535,7 +535,9 @@ impl InspectorController {
             ColorEditKind::Session | ColorEditKind::Eyedropper => {
                 (None, EditMode::Absolute(UiValue::Color(edit.after)), true)
             }
-            ColorEditKind::OneShot => (None, EditMode::Absolute(UiValue::Color(edit.after)), false),
+            ColorEditKind::OneShot | ColorEditKind::RgbOnly => {
+                (None, EditMode::Absolute(UiValue::Color(edit.after)), false)
+            }
         };
         let key = (target.path.clone(), channel);
         let active = self.drafts.get(&key).and_then(DraftSession::owner);
@@ -545,7 +547,10 @@ impl InspectorController {
             seat: SeatId::PRIMARY,
             tx: edit.tx,
         };
-        let rgb_only = edit.kind == ColorEditKind::Eyedropper;
+        let rgb_only = matches!(
+            edit.kind,
+            ColorEditKind::Eyedropper | ColorEditKind::RgbOnly
+        );
         let mut proposal = CoreEditProposal::absolute(
             edit.tx,
             edit.phase,
@@ -569,18 +574,10 @@ impl InspectorController {
                         sink,
                     )?;
                 }
-                self.route_field_edit(address, source, &proposal, sink)
+                self.route_field_edit_with_channels(address, source, &proposal, rgb_only, sink)
             }
             (true, EditPhase::Begin) if active.is_none() => {
-                let result = self.route_field_edit(address, source, &proposal, sink);
-                if let Some(draft) = self
-                    .drafts
-                    .get_mut(&key)
-                    .filter(|draft| draft.owner() == Some(owner))
-                {
-                    draft.rgb_only = rgb_only;
-                }
-                result
+                self.route_field_edit_with_channels(address, source, &proposal, rgb_only, sink)
             }
             (true, _)
                 if active == Some(owner)
@@ -634,9 +631,20 @@ impl InspectorController {
 
     pub(crate) fn route_field_edit(
         &mut self,
+        address: (&str, Option<VectorChannel>),
+        source: OccupantId,
+        proposal: &CoreEditProposal,
+        sink: &mut DocumentEditSink<'_>,
+    ) -> Result<Option<EditReceipt>, WriteRejection> {
+        self.route_field_edit_with_channels(address, source, proposal, false, sink)
+    }
+
+    fn route_field_edit_with_channels(
+        &mut self,
         (path, channel): (&str, Option<VectorChannel>),
         source: OccupantId,
         proposal: &CoreEditProposal,
+        rgb_only: bool,
         sink: &mut DocumentEditSink<'_>,
     ) -> Result<Option<EditReceipt>, WriteRejection> {
         let key = (path.into(), channel);
@@ -664,8 +672,9 @@ impl InspectorController {
             }
             self.writable_field(path)?;
             self.field_transactions.insert(key.clone(), owner.tx);
-            self.drafts
-                .insert(key.clone(), self.new_draft(path, Some(owner), mode.clone()));
+            let mut draft = self.new_draft(path, Some(owner), mode.clone());
+            draft.rgb_only = rgb_only;
+            self.drafts.insert(key.clone(), draft);
         }
         match phase {
             EditPhase::Begin => {}
