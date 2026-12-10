@@ -447,7 +447,8 @@ impl UiTree {
                 .all(|node| self.placement_dependency_settled(node));
         let mut pipeline = if let Some(spec) = entry.floating {
             input.placement = spec.placement;
-            spec.pipeline.for_floating(spec, layer.placement_size)
+            spec.pipeline
+                .for_floating(spec.placement, layer.placement_size)
         } else if let Some((target, rule)) = legacy {
             let anchored = reference_required || matches!(target, PlacementTarget::Rect(_));
             PlacementPipeline::from_legacy_placement(rule, layer.placement_size, anchored)

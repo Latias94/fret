@@ -3,8 +3,8 @@ use thiserror::Error;
 
 use super::{Placement, PlacementAdjustments, PlacementSize};
 use crate::{
-    behaviors::{FloatingSpec, finite},
-    layout::{AnchorPlacement, AnchorPlacementSpec},
+    behaviors::finite,
+    layout::{AnchorPlacement, AnchorPlacementSpec, normalize_anchor_offset},
 };
 
 /// Ordered alternatives considered when the requested placement overflows.
@@ -141,10 +141,8 @@ impl Default for PlacementPipeline {
 }
 
 impl PlacementPipeline {
-    pub(super) fn for_floating(mut self, spec: FloatingSpec, size: PlacementSize) -> Self {
-        self.preferred = Some(spec.placement);
-        self.reference_offset = spec.reference_offset;
-        self.margin = spec.margin;
+    pub(super) fn for_floating(mut self, placement: AnchorPlacement, size: PlacementSize) -> Self {
+        self.preferred = Some(placement);
         self.size |= size;
         self
     }
@@ -234,6 +232,18 @@ impl PlacementPipeline {
         Ok(self)
     }
 
+    /// Translates the reference rectangle in logical inline and block coordinates.
+    pub fn try_with_reference_offset(
+        mut self,
+        offset: [f32; 2],
+    ) -> Result<Self, PlacementConfigError> {
+        if !offset.into_iter().all(f32::is_finite) {
+            return Err(PlacementConfigError::NonFinite);
+        }
+        self.reference_offset = offset;
+        Ok(self)
+    }
+
     /// Adapts independent physical flip, slide, and resize bits without changing their priorities.
     pub fn from_legacy_placement(
         placement: Placement,
@@ -269,7 +279,7 @@ impl PlacementPipeline {
         Self {
             stages,
             preferred: Some(spec.placement),
-            reference_offset: spec.offset.map(finite),
+            reference_offset: spec.offset.map(normalize_anchor_offset),
             ..Self::default()
         }
     }

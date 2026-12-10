@@ -79,11 +79,7 @@ pub struct FloatingSpec {
     pub target: PlacementTarget,
     /// Preferred logical attachment.
     pub placement: AnchorPlacement,
-    /// Translation of the reference in logical inline and block coordinates.
-    pub reference_offset: [f32; 2],
-    /// Inset of the collision boundary.
-    pub margin: f32,
-    /// Collision, sizing, arrow and visibility stages.
+    /// Collision, margin, reference offset, sizing, arrow, and visibility stages.
     pub pipeline: PlacementPipeline,
     /// Allow one constrained solve after natural measurement selects the attachment.
     pub allow_fit_remeasure: bool,
@@ -95,8 +91,6 @@ impl FloatingSpec {
         Self {
             target,
             placement,
-            reference_offset: [0.0; 2],
-            margin: 0.0,
             pipeline: PlacementPipeline::default(),
             allow_fit_remeasure: false,
         }
@@ -104,7 +98,6 @@ impl FloatingSpec {
 
     fn from_anchor(spec: AnchorPlacementSpec) -> Self {
         Self {
-            reference_offset: spec.offset.map(crate::layout::normalize_anchor_offset),
             pipeline: PlacementPipeline::from_anchor_spec(spec),
             ..Self::new(PlacementTarget::Anchor(spec.target), spec.placement)
         }
@@ -1122,11 +1115,6 @@ impl UiTree {
                 && !portal.is_some_and(|portal| portal.overlay)
             || layer.hide_when_detached
                 && Self::overlay_anchor(layer).is_some_and(|anchor| !valid_anchor(anchor))
-            || floating.is_some_and(|spec| {
-                spec.margin < 0.0
-                    || !spec.margin.is_finite()
-                    || !spec.reference_offset.into_iter().all(f32::is_finite)
-            })
             || target.is_some_and(|target| match target {
                 PlacementTarget::Anchor(anchor) => {
                     !valid_anchor(anchor)
