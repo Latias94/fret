@@ -1,0 +1,314 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StatusTone, StatusIcon, status_ink, status_tint, status_border } from "./badge.fret"
+
+import { Button, AppControl } from "./button.fret"
+
+import { Kbd } from "./kbd.fret"
+
+import { OverlaySurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
+
+import { Spinner } from "./progress.fret"
+
+component ToastCard(
+    tone: StatusTone,
+    dismiss_label: String,
+    action_label: String,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    row(
+        w: 320dp,
+        skin: OverlaySurfaceSkin,
+        align_y: .center,
+        bg: status_tint(tone),
+        border_color: status_border(tone),
+        ...root,
+    ) as export part item: Skin<Paint, Typography> {
+        StatusIcon(tone: tone) as export part indicator = icon
+        text(
+            "",
+            w: 1fr,
+            color: status_ink(tone),
+            overflow_wrap: .anywhere,
+            max_lines: 4,
+            selectable: true,
+        ) as export part message: Skin<Paint, Typography>
+        frame(skin: AppControl, a11y_label: action_label)
+            as export part toast_action: Skin<Paint, Typography> {
+            text(action_label, selectable: false)
+        }
+        frame(skin: AppControl, a11y_label: dismiss_label)
+            as export part toast_dismiss: Skin<Paint> {
+            Icon(
+                glyph: $Icons.close,
+                size: 14px,
+                color: $AppTokens.text.secondary,
+                a11y: .decorative,
+            )
+        }
+    }
+}
+
+export component ToastViewport(
+    tone: StatusTone = .Info,
+    dismiss_label: String = "Dismiss notification",
+    action_label: String = "Open",
+    expand_label: String = "Toggle notifications",
+    inout expanded: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::ToastViewport {
+    col &host(
+        w: 100%,
+        h: 0px,
+        ...root,
+        expanded <=>? expanded,
+        queue_capacity: 8,
+        visible_count: 3,
+        peek_size: 6,
+        swipe_motion: true,
+    ) @portal_host(space: .local, clip: .surface, modal: .surface) {
+        col(w: 320dp, anchor: .bottom_end, gap: $AppTokens.space.xs) @portal(to: &host) {
+            frame(w: .fit, skin: AppControl, self_align_x: .end, a11y_label: expand_label)
+                as export part trigger: Skin<Paint, Typography> {
+                text(expand_label, selectable: false)
+            }
+            for depth in [0, 1, 2] key depth {
+                ToastCard(tone: tone, dismiss_label: dismiss_label, action_label: action_label)
+                    as export part item = item {
+                    export part toast_action = toast_action
+                    export part toast_dismiss = toast_dismiss
+                }
+            }
+        }
+    }
+}
+
+component ToastPanel(
+    title: String,
+    tone: StatusTone,
+    loading: Bool,
+    ...root: Props<Layout, Paint, Typography, Transform, Motion, A11y>,
+) {
+    event dismiss()
+    row(
+        w: 100%,
+        skin: OverlaySurfaceSkin,
+        bg: status_tint(tone),
+        border_color: status_border(tone),
+        align_y: .start,
+        ...root,
+        role: match tone { .Danger => .alert, _ => .status },
+        a11y_label: title,
+    ) as export part panel: Skin<Paint, Typography> {
+        frame(w: 16px, h: 16px, a11y: .decorative) as export part indicator: Skin<Paint> {
+            if loading {
+                Spinner(size: 16px, label: title)
+            } else {
+                StatusIcon(tone: tone)
+            }
+        }
+        col(w: 1fr, gap: $AppTokens.space.xs) as export part content: Skin<Paint, Typography> {
+            text(title, color: status_ink(tone), font_weight: 600, selectable: false)
+                as export part title: Skin<Paint, Typography>
+            slot body
+        }
+        slot actions
+    }
+}
+
+component ToastDismiss(label: String) {
+    event dismiss()
+    Button(label: label, variant: .Ghost, size: .Icon) as export part close = trigger {
+        on activate => emit self::dismiss()
+        fill prefix {
+            Icon(
+                glyph: $Icons.close,
+                size: 14px,
+                color: $AppTokens.text.secondary,
+                a11y: .decorative,
+            )
+        }
+    }
+}
+
+export component Toast(
+    open: Bool = false,
+    presentation: String = "embedded",
+    placement: String = "above-end",
+    title: String = "Notification",
+    message: String = "",
+    tone: StatusTone = .Info,
+    loading: Bool = false,
+    dismiss_label: String = "Dismiss notification",
+    show_dismiss: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event dismiss()
+    col &host(w: 100%, ...root)
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        if open {
+            if presentation == "floating" {
+                ToastPanel(
+                    title: title,
+                    tone: tone,
+                    loading: loading,
+                    w: clamp(0dp, 320dp, 100vw),
+                    anchor: placement == "above-start" ? .bottom_start : .bottom_end,
+                    skin: PopupMotionSkin,
+                ) as export part panel = panel @portal(to: &host) {
+                    on dismiss => emit self::dismiss()
+                    export part title = title
+                    export part indicator = indicator
+                    export part content = content
+                    fill body(relay: true) {
+                        slot body {
+                            if message != "" {
+                                text(
+                                    message,
+                                    color: $AppTokens.text.secondary,
+                                    overflow_wrap: .anywhere,
+                                    selectable: true,
+                                ) as export part message: Skin<Paint, Typography>
+                            }
+                        }
+                    }
+                    fill actions(relay: true) {
+                        slot actions {
+                            if show_dismiss {
+                                ToastDismiss(label: dismiss_label) as export part close = close {
+                                    on dismiss => emit self::dismiss()
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                ToastPanel(title: title, tone: tone, loading: loading)
+                    as export part panel = panel {
+                    on dismiss => emit self::dismiss()
+                    export part title = title
+                    export part indicator = indicator
+                    export part content = content
+                    fill body(relay: true) {
+                        slot body {
+                            if message != "" {
+                                text(
+                                    message,
+                                    color: $AppTokens.text.secondary,
+                                    overflow_wrap: .anywhere,
+                                    selectable: true,
+                                ) as export part message: Skin<Paint, Typography>
+                            }
+                        }
+                    }
+                    fill actions(relay: true) {
+                        slot actions {
+                            if show_dismiss {
+                                ToastDismiss(label: dismiss_label) as export part close = close {
+                                    on dismiss => emit self::dismiss()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component UndoToast(
+    open: Bool = true,
+    presentation: String = "embedded",
+    placement: String = "above-end",
+    title: String = "Item archived",
+    message: String = "",
+    tone: StatusTone = .Neutral,
+    undo_label: String = "Undo",
+    shortcut: String? = "Ctrl+Z",
+    dismiss_label: String = "Dismiss notification",
+    show_dismiss: Bool = true,
+    remaining: Number? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event undo()
+    event dismiss()
+    Toast(
+        open: open,
+        presentation: presentation,
+        placement: placement,
+        title: title,
+        message: message,
+        tone: tone,
+        dismiss_label: dismiss_label,
+        ...root,
+    ) {
+        export part root = root
+        export part panel = panel
+        export part title = title
+        export part content = content
+        export part indicator = indicator
+        export part message = message
+        on dismiss => emit self::dismiss()
+        fill body(relay: true) {
+            slot body {
+                if message != "" {
+                    text(
+                        message,
+                        color: $AppTokens.text.secondary,
+                        overflow_wrap: .anywhere,
+                        selectable: true,
+                    )
+                }
+            }
+        }
+        fill actions {
+            col(gap: $AppTokens.space.xs) {
+                row(gap: $AppTokens.space.xs, align_y: .center) {
+                    Button(label: undo_label, variant: .Outline, size: .Xs) {
+                        on activate => emit self::undo()
+                        fill suffix {
+                            if let hint = shortcut {
+                                Kbd(label: hint)
+                            }
+                        }
+                    }
+                    if show_dismiss {
+                        Button(label: dismiss_label, variant: .Ghost, size: .Icon) {
+                            on activate => emit self::dismiss()
+                            fill prefix {
+                                Icon(
+                                    glyph: $Icons.close,
+                                    size: 14px,
+                                    color: $AppTokens.text.secondary,
+                                    a11y: .decorative,
+                                )
+                            }
+                        }
+                    }
+                }
+                if let fraction = remaining {
+                    row(
+                        w: 100%,
+                        h: 2px,
+                        radius: $AppTokens.radius.pill,
+                        overflow: .clip,
+                        bg: $AppTokens.border.default,
+                        a11y: .decorative,
+                    ) {
+                        frame(
+                            w: pct(clamp(0.0, fraction, 1.0) * 100.0),
+                            h: 100%,
+                            radius: $AppTokens.radius.pill,
+                            bg: $AppTokens.accent.selection,
+                            a11y: .decorative,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

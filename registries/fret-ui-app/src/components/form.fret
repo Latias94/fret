@@ -1,0 +1,41 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { ButtonSkin, ButtonSizeSkin, FocusSkin } from "./button.fret"
+
+export component Form(
+    label: String = "",
+    labelled_by: String? = null,
+    show_submit: Bool = false,
+    submit_label: String = "Submit",
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Form {
+    event submit()
+    col(
+        w: 100%,
+        gap: $AppTokens.space.md,
+        ...root,
+        disabled: disabled,
+        a11y_label: label,
+        labelled_by: labelled_by,
+    ) as export part root: Skin<Layout, Paint> {
+        on submit => emit self::submit()
+        col as part label {
+            slot label
+        }
+        slot
+        slot submit(part: trigger) {
+            row(
+                w: .fit,
+                display: show_submit ? .auto : .none,
+                skin: [ButtonSkin, ButtonSizeSkin, FocusSkin],
+                align_x: .center,
+                a11y_label: submit_label,
+                disabled: disabled,
+            ) as export part trigger: Skin<Paint, Typography> {
+                text(submit_label, selectable: false)
+            }
+        }
+    }
+}

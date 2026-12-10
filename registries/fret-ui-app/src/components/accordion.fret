@@ -1,0 +1,118 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icons } from "@fret_ui/icons"
+
+import { AppControl } from "./button.fret"
+
+import { popup_enter, popup_exit } from "./overlay_motion.fret"
+
+export struct AccordionItem {
+    id: RowKey,
+    label: String,
+    disabled: Bool = false,
+    content: String = ""
+}
+
+export component Accordion<T>(
+    items: List<AccordionItem>,
+    inout expanded: T? = null,
+    reveal_duration: Int = 160,
+    multiple: Bool = false,
+    collapsible: Bool = true,
+    heading_level: Int = 3,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Accordion {
+    // The controller supplies a nullable key or list for change. Forwarding it requires typed native event bindings.
+    event toggle(T?)
+    col(
+        w: 100%,
+        ...root,
+        value <=>? expanded,
+        multiple: multiple,
+        collapsible: collapsible,
+        heading_level: heading_level,
+        reveal_duration: $env.prefers_reduced_motion ? 0 : reveal_duration,
+    ) as export part root: Skin<Paint> {
+        slot sections {
+            for section in items key section.id {
+                col(
+                    w: 100%,
+                    gap: $AppTokens.space.xs,
+                    border_bottom: { width: 1px, color: $AppTokens.border.subtle },
+                ) as export part section: Skin<Paint> {
+                    frame(w: 100%, role: .heading) as export part heading: Skin<Paint> {
+                        row &trigger(
+                            w: 100%,
+                            skin: AppControl,
+                            align_y: .center,
+                            item_key: section.id,
+                            disabled: section.disabled,
+                            a11y_label: section.label,
+                        ) as export part trigger: Skin<Paint, Typography> {
+                            text(section.label, w: 1fr, font_weight: 600, selectable: false)
+                                as export part title: Skin<Paint, Typography>
+                            icon(
+                                $Icons.chevron_down,
+                                size: 16px,
+                                color: $AppTokens.text.muted,
+                                a11y: .decorative,
+                            )
+                                as export part indicator: Skin<Paint>
+                                @visual_from(&trigger, .open)
+                                @transition(prop: .rotate, duration: 120ms, curve: .ease_out) {
+                                when .open { rotate: 180deg }
+                            }
+                        }
+                    }
+                    col(w: 100%, pad: $AppTokens.space.sm, item_key: section.id, overflow: .clip)
+                        as export part content: Skin<Paint, Typography> {
+                        slot content(section: section) {
+                            text(
+                                section.content,
+                                color: $AppTokens.text.secondary,
+                                selectable: true,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component Collapsible(
+    label: String = "Details",
+    inout open: Bool = false,
+    reveal_duration: Int = 160,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Collapsible {
+    col(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        ...root,
+        open <=>? open,
+        reveal_duration: $env.prefers_reduced_motion ? 0 : reveal_duration,
+    ) as export part root: Skin<Paint> {
+        row &trigger(w: 100%, skin: AppControl, align_y: .center, a11y_label: label)
+            as export part trigger: Skin<Paint, Typography> {
+            slot trigger {
+                text(label, w: 1fr, selectable: false)
+                icon(
+                    $Icons.chevron_down,
+                    size: 16px,
+                    color: $AppTokens.text.secondary,
+                    a11y: .decorative,
+                )
+                    @visual_from(&trigger, .open)
+                    @transition(prop: .rotate, duration: 120ms, curve: .ease_out) {
+                    when .open { rotate: 180deg }
+                }
+            }
+        }
+        col(w: 100%, pad: $AppTokens.space.sm, overflow: .clip)
+            as export part content: Skin<Paint> {
+            slot
+        }
+    }
+}

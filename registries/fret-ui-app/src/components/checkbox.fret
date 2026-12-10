@@ -1,0 +1,78 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { FocusSkin } from "./button.fret"
+
+export component Checkbox(
+    inout checked: Bool? = false,
+    label: String = "Show grid",
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Checkbox {
+    row &trigger(
+        w: .fit,
+        h: clamp($AppDensityTokens.control.height, .fit, 80dp),
+        align_y: .center,
+        gap: $AppTokens.space.sm,
+        skin: FocusSkin,
+        ...root,
+        value <=>? checked,
+        a11y_label: label,
+        aria_invalid: aria_invalid,
+    ) as export part trigger: Skin<Paint, Typography> {
+        frame(
+            w: 16px,
+            h: 16px,
+            radius: $AppTokens.radius.xs,
+            border: { width: 1px, color: $AppTokens.border.strong },
+            bg: $AppTokens.surface.input,
+            a11y: .decorative,
+            hit: .none,
+        )
+            as export part indicator: Skin<Paint>
+            @visual_from(
+                &trigger,
+                .checked,
+                .indeterminate,
+                .invalid,
+                .hover,
+                .pressed,
+                .disabled,
+            ) {
+            when .hover && !.disabled { border_color: $AppTokens.border.focus }
+            when .pressed && !.disabled { border_color: $AppTokens.accent.selection }
+            when .checked || .indeterminate {
+                bg: $AppTokens.accent.selection;
+                border_color: $AppTokens.accent.selection
+            }
+            when .invalid { border_color: $AppTokens.status.danger }
+            stack(w: 100%, h: 100%, a11y: .decorative) {
+                icon(
+                    $Icons.check,
+                    size: 12px,
+                    anchor: .center,
+                    color: $AppTokens.text.on_selection,
+                    opacity: 0.0,
+                    a11y: .decorative,
+                ) as export part glyph: Skin<Paint> @visual_from(&trigger, .checked) {
+                    when .checked { opacity: 1.0 }
+                }
+                icon(
+                    $Icons.minus,
+                    size: 12px,
+                    anchor: .center,
+                    color: $AppTokens.text.on_selection,
+                    opacity: 0.0,
+                    a11y: .decorative,
+                ) as export part glyph: Skin<Paint> @visual_from(&trigger, .indeterminate) {
+                    when .indeterminate { opacity: 1.0 }
+                }
+            }
+        }
+        text(label, selectable: false) as export part label: Skin<Paint, Typography>
+    }
+}

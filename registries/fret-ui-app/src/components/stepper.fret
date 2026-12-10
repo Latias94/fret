@@ -1,0 +1,62 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { Button } from "./button.fret"
+
+export struct StepItem {
+    id: RowKey,
+    label: String,
+    disabled: Bool = false,
+    completed: Bool = false
+}
+
+export component Stepper(
+    steps: List<StepItem> = [],
+    current: RowKey? = null,
+    label: String = "Steps",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event request_step(RowKey)
+    flow(
+        dir: .row,
+        wrap: true,
+        gap: $AppTokens.space.xs,
+        ...root,
+        role: .navigation,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        for step, index in steps key step.id {
+            if index > 0 {
+                frame(w: 16px, h: 1px, bg: $AppTokens.border.subtle, a11y: .decorative)
+            }
+            Button(
+                label: step.label,
+                variant: .Outline,
+                size: .Sm,
+                selected: step.id == current,
+                disabled: step.disabled,
+            ) as export part step = trigger {
+                on activate => emit self::request_step(step.id)
+                fill prefix {
+                    if step.completed {
+                        Icon(
+                            glyph: $Icons.check,
+                            size: 14px,
+                            color: $AppTokens.status.success_ink,
+                            a11y: .decorative,
+                        )
+                    } else {
+                        text(f"{index + 1}", color: $AppTokens.text.secondary, selectable: false)
+                    }
+                }
+                fill suffix {
+                    if step.completed {
+                        text("Completed", font_size: $AppTokens.font.size_xs, selectable: false)
+                    }
+                }
+            }
+        }
+    }
+}

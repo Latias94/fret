@@ -1,0 +1,119 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { Icons } from "@fret_ui/icons"
+
+import { ChoiceItem } from "./select.fret"
+
+import { FocusSkin } from "./button.fret"
+
+skin GroupCheckboxSkin {
+    ...FocusSkin
+    h: clamp($AppDensityTokens.control.height, .fit, 80dp)
+    gap: $AppTokens.space.sm
+    radius: $AppTokens.radius.sm
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
+}
+
+export component CheckboxGroup(
+    items: List<ChoiceItem>,
+    inout selected: List<RowKey> = [],
+    label: String = "Options",
+    select_all_label: String = "",
+    disabled: Bool = false,
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::CheckboxGroup {
+    event change(List<RowKey>)
+    col(
+        gap: $AppTokens.space.xs,
+        ...root,
+        value <=>? selected,
+        disabled: disabled,
+        a11y_label: label,
+        aria_invalid: aria_invalid,
+    ) as export part root: Skin<Paint> {
+        on change => emit self::change(selected)
+        if select_all_label != "" {
+            row &all(
+                skin: GroupCheckboxSkin,
+                align_y: .center,
+                a11y_label: select_all_label,
+                aria_invalid: aria_invalid,
+            ) as export part trigger: Skin<Paint, Typography> {
+                frame(
+                    w: 16px,
+                    h: 16px,
+                    radius: 4px,
+                    border: { width: 1px, color: $AppTokens.border.strong },
+                    a11y: .decorative,
+                ) @visual_from(&all, .checked, .indeterminate) {
+                    when .checked || .indeterminate {
+                        bg: $AppTokens.accent.selection;
+                        border_color: $AppTokens.accent.selection
+                    }
+                    stack(w: 100%, h: 100%) {
+                        icon(
+                            $Icons.check,
+                            size: 12px,
+                            anchor: .center,
+                            opacity: 0.0,
+                            color: $AppTokens.text.on_selection,
+                            a11y: .decorative,
+                        ) @visual_from(&all, .checked) {
+                            when .checked { opacity: 1.0 }
+                        }
+                        icon(
+                            $Icons.minus,
+                            size: 12px,
+                            anchor: .center,
+                            opacity: 0.0,
+                            color: $AppTokens.text.on_selection,
+                            a11y: .decorative,
+                        ) @visual_from(&all, .indeterminate) {
+                            when .indeterminate { opacity: 1.0 }
+                        }
+                    }
+                }
+                text(select_all_label, selectable: false)
+            }
+        }
+        for item in items key item.id {
+            row &option(
+                skin: GroupCheckboxSkin,
+                align_y: .center,
+                item_key: item.id,
+                disabled: item.disabled,
+                a11y_label: item.label,
+                aria_invalid: aria_invalid,
+            ) as export part item: Skin<Paint, Typography> {
+                frame(
+                    w: 16px,
+                    h: 16px,
+                    radius: 4px,
+                    border: { width: 1px, color: $AppTokens.border.strong },
+                    a11y: .decorative,
+                ) @visual_from(&option, .checked) {
+                    when .checked {
+                        bg: $AppTokens.accent.selection;
+                        border_color: $AppTokens.accent.selection
+                    }
+                    icon(
+                        $Icons.check,
+                        size: 12px,
+                        anchor: .center,
+                        color: $AppTokens.text.on_selection,
+                        opacity: 0.0,
+                        a11y: .decorative,
+                    ) @visual_from(&option, .checked) {
+                        when .checked { opacity: 1.0 }
+                    }
+                }
+                text(item.label, selectable: false)
+            }
+        }
+    }
+}

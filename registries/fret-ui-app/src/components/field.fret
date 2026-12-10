@@ -1,0 +1,269 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { FocusSkin, AppControl } from "./button.fret"
+
+export skin FieldSkin {
+    ...FocusSkin
+    h: clamp($AppDensityTokens.control.height, .fit, 88dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    radius: $AppTokens.radius.sm
+    bg: $AppTokens.surface.input
+    color: $AppTokens.text.primary
+    text_style: $AppTokens.font.body
+    caret_color: $AppTokens.text.caret
+    selection_color: $AppTokens.text.selection
+    placeholder_color: $AppTokens.text.placeholder
+    border: { width: 1px, color: $AppTokens.border.strong }
+    when .hover && !.disabled { border_color: $AppTokens.border.focus }
+    when .invalid { border_color: $AppTokens.status.danger }
+    when .readonly { bg: $AppTokens.surface.elevated }
+    when .disabled { opacity: 0.55 }
+}
+
+export component Field(
+    label: String = "Text",
+    description: String = "",
+    error: String = "",
+    disabled: Bool = false,
+    required: Bool = false,
+    required_message: String = "",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Field {
+    col &field(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        text_style: $AppTokens.font.body,
+        ...root,
+        a11y_label: label,
+        disabled: disabled,
+        required: required,
+        required_message: required_message,
+        error: error,
+        labelled_by: label == "" ? null : "#field_label",
+        aria_invalid: error != "",
+    ) as export part root: Skin<Layout, Paint, Typography> {
+        if label != "" {
+            text(
+                label,
+                key: "field_label",
+                font_weight: 500,
+                overflow_wrap: .anywhere,
+                selectable: false,
+            )
+                as export part label: Skin<Paint, Typography>
+                @visual_from(&field, .invalid, .disabled) {
+                when .invalid { color: $AppTokens.status.danger_ink }
+                when .disabled { color: $AppTokens.text.disabled }
+            }
+        }
+        col(w: 100%) as export part input: Skin<Paint> {
+            slot(
+                label_ref: label == "" ? null : "#field_label",
+                description_ref: description != "" || error != "" ? "#field_hint" : null,
+                invalid: error != "",
+            )
+        }
+        if description != "" {
+            text(
+                description,
+                key: "field_hint",
+                color: $AppTokens.text.secondary,
+                font_size: $AppTokens.font.size_sm,
+                overflow_wrap: .anywhere,
+                selectable: true,
+            ) as export part description: Skin<Paint, Typography>
+        }
+        col(
+            w: 100%,
+            color: $AppTokens.status.danger_ink,
+            font_size: $AppTokens.font.size_sm,
+            role: .alert,
+        ) as export part error: Skin<Paint, Typography> {
+            // Base projects validation messages into this node as they arrive.
+            text(
+                error,
+                key: description == "" ? "field_hint" : "field_error_text",
+                overflow_wrap: .anywhere,
+                selectable: true,
+            ) as export part error_text: Skin<Paint, Typography>
+            slot error
+        }
+    }
+}
+
+export component InputGroup(
+    invalid: Bool = false,
+    prefix_text: String = "",
+    suffix_text: String = "",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    row(
+        w: 100%,
+        skin: FieldSkin,
+        gap: $AppTokens.space.sm,
+        align_y: .center,
+        ...root,
+        aria_invalid: invalid,
+    ) as export part frame: Skin<Paint, Typography> {
+        slot prefix {
+            if prefix_text != "" {
+                text(prefix_text, color: $AppTokens.text.secondary, selectable: false)
+            }
+        }
+        slot
+        slot suffix {
+            if suffix_text != "" {
+                text(suffix_text, color: $AppTokens.text.secondary, selectable: false)
+            }
+        }
+    }
+}
+
+export component Input(
+    label: String = "Text",
+    description: String = "",
+    error: String = "",
+    required: Bool = false,
+    required_message: String = "",
+    placeholder: String = "",
+    disabled: Bool = false,
+    read_only: Bool = false,
+    autofocus: Bool = false,
+    numeric: Bool = false,
+    inout value: String = "",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    Field(
+        label: label,
+        description: description,
+        error: error,
+        disabled: disabled,
+        required: required,
+        required_message: required_message,
+        ...root,
+    ) {
+        fill(label_ref, description_ref, invalid) {
+            row(w: 100%, align_y: .center, gap: $AppTokens.space.xs)
+                as export part frame: Skin<Paint> {
+                slot prefix
+                text_input(
+                    w: 1fr,
+                    skin: FieldSkin,
+                    value <=>? value using .change,
+                    placeholder: placeholder,
+                    disabled: disabled,
+                    read_only: read_only,
+                    autofocus: autofocus,
+                    a11y_label: label,
+                    labelled_by: label_ref,
+                    described_by: description_ref,
+                    aria_invalid: invalid,
+                    font_numeric: numeric ? .tabular : .proportional,
+                ) as export part input: Skin<Paint, Typography>
+                slot suffix
+            }
+        }
+    }
+}
+
+component NumberEditor(
+    inout value: Number? = null,
+    min: Int,
+    max: Int,
+    step: Int,
+    unit: String?,
+    precision: Int?,
+    allow_empty: Bool,
+    label: String,
+    label_ref: String?,
+    description_ref: String?,
+    invalid: Bool,
+    disabled: Bool,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::DragNumber {
+    // Keep the scalar domain in the wrapper contract. The property checker currently types min/max as Length.
+    row(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        align_y: .center,
+        ...root,
+        value <=>? value,
+        step: step,
+        unit: unit,
+        precision: precision,
+        allow_empty: allow_empty,
+        disabled: disabled,
+        aria_invalid: invalid,
+    ) {
+        slot prefix
+        row(skin: AppControl, a11y_label: "Decrease value") as export part decrease: Skin<Paint> {
+            Icon(glyph: $Icons.minus, color: $AppTokens.text.secondary, a11y: .decorative)
+        }
+        text(
+            value == null ? "" : f"{value ?? 0.0}",
+            w: 1fr,
+            skin: FieldSkin,
+            font_numeric: .tabular,
+            direction: .ltr,
+            a11y_label: label,
+            labelled_by: label_ref,
+            described_by: description_ref,
+            aria_invalid: invalid,
+            selectable: false,
+        ) as export part input: Skin<Paint, Typography>
+        row(skin: AppControl, a11y_label: "Increase value") as export part increase: Skin<Paint> {
+            Icon(glyph: $Icons.plus, color: $AppTokens.text.secondary, a11y: .decorative)
+        }
+        slot suffix
+    }
+}
+
+export component NumberField(
+    label: String = "Amount",
+    description: String = "",
+    error: String = "",
+    disabled: Bool = false,
+    inout value: Number? = null,
+    min: Int = 0,
+    max: Int = 100,
+    step: Int = 1,
+    unit: String? = null,
+    precision: Int? = null,
+    allow_empty: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    Field(label: label, description: description, error: error, disabled: disabled, ...root) {
+        fill(label_ref, description_ref, invalid) {
+            NumberEditor(
+                value <=>? value,
+                min: min,
+                max: max,
+                step: step,
+                unit: unit,
+                precision: precision,
+                allow_empty: allow_empty,
+                label: label,
+                label_ref: label_ref,
+                description_ref: description_ref,
+                invalid: invalid,
+                disabled: disabled,
+            ) {
+                export part input = input
+                export part decrease = decrease
+                export part increase = increase
+                fill prefix {
+                    slot prefix
+                }
+                fill suffix {
+                    slot suffix
+                }
+            }
+        }
+    }
+}
