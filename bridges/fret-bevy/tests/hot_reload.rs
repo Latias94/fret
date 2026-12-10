@@ -1,7 +1,7 @@
 //! Public asset provider and retained source reload coverage.
 
 use fret_bevy::{BevyAssetProvider, BevyAssetUpdate};
-use fret_core::{NodeKind, NodeStyle, UiTree};
+use fret_core::{NodeKind, NodeStyle, UiTree, text::TextContent};
 use fret_data::{
     DataStore,
     asset::{AssetBytes, LoadOutcome, load_blueprint},
@@ -13,10 +13,13 @@ use fret_data::{
 fn asset_events_reload_an_import_without_remounting_the_tree() {
     const ENTRY: &[u8] = br#"@fret(1)
 import "./label.fret" as label
-template Main { text("HUD"); label::Label }
+export component Main() {
+    text("HUD")
+    label::Label()
+}
 "#;
-    const BEFORE: &[u8] = b"@fret(1)\nexport template Label { text(\"Before\") }\n";
-    const AFTER: &[u8] = b"@fret(1)\nexport template Label { text(\"After\") }\n";
+    const BEFORE: &[u8] = b"@fret(1)\nexport component Label() { text(\"Before\") }\n";
+    const AFTER: &[u8] = b"@fret(1)\nexport component Label() { text(\"After\") }\n";
     const LABEL: &str = "ui/label.fret";
 
     let mut assets = BevyAssetProvider::default();
@@ -46,7 +49,10 @@ template Main { text("HUD"); label::Label }
     let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.append_child(surface, root).unwrap();
     let label_node = tree.children(root)[1];
-    assert!(matches!(tree.kind(label_node), Some(NodeKind::Text(text)) if text == "Before"));
+    assert!(matches!(
+        tree.text_content(label_node),
+        Some(TextContent::Plain(text)) if text == "Before"
+    ));
 
     assets.publish(LABEL, BevyAssetUpdate::Pending).unwrap();
     assert_eq!(
@@ -54,12 +60,15 @@ template Main { text("HUD"); label::Label }
             .unwrap(),
         ReloadOutcome::Pending
     );
-    assert!(matches!(tree.kind(label_node), Some(NodeKind::Text(text)) if text == "Before"));
+    assert!(matches!(
+        tree.text_content(label_node),
+        Some(TextContent::Plain(text)) if text == "Before"
+    ));
 
     assets
         .publish(
             LABEL,
-            BevyAssetUpdate::Ready(AssetBytes::Static(b"@fret(1)\nexport template")),
+            BevyAssetUpdate::Ready(AssetBytes::Static(b"@fret(1)\nexport component")),
         )
         .unwrap();
     assert!(
@@ -67,7 +76,10 @@ template Main { text("HUD"); label::Label }
             .is_err()
     );
     assert!(live.banner_diagnostic().is_some());
-    assert!(matches!(tree.kind(label_node), Some(NodeKind::Text(text)) if text == "Before"));
+    assert!(matches!(
+        tree.text_content(label_node),
+        Some(TextContent::Plain(text)) if text == "Before"
+    ));
 
     let changed = assets
         .publish(LABEL, BevyAssetUpdate::Ready(AssetBytes::Static(AFTER)))
@@ -81,5 +93,8 @@ template Main { text("HUD"); label::Label }
     assert!(live.banner_diagnostic().is_none());
     assert_eq!(mount.root(), root);
     assert_eq!(tree.children(root)[1], label_node);
-    assert!(matches!(tree.kind(label_node), Some(NodeKind::Text(text)) if text == "After"));
+    assert!(matches!(
+        tree.text_content(label_node),
+        Some(TextContent::Plain(text)) if text == "After"
+    ));
 }
