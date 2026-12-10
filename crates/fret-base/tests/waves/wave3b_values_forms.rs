@@ -92,13 +92,10 @@ impl Harness {
 
 const NUMBER: &str = r#"
 @fret(1)
-template Main {
-    drag_number {
-        key: "number"
-        default-value: 20.0
-        precision: 2
-        box @part(handle) { key: "handle"; width: 40px; height: 24px; }
-        text_input @part(input) { key: "editor"; width: 100px; height: 24px; }
+export component Main() {
+    drag_number(key: "number", default_value: 20.0, precision: 2) {
+        row(key: "handle", w: 40px, h: 24px) as export part handle
+        text_input(key: "editor", w: 100px, h: 24px) as export part input
     }
 }
 "#;
@@ -128,7 +125,7 @@ fn raw_numeric_drafts_keep_their_spelling_until_commit() {
 
 #[test]
 fn log_number_text_replacement_and_typed_commit_validate_the_domain() {
-    let source = NUMBER.replace("precision: 2", "log-scale: true; min: 1; max: 100;");
+    let source = NUMBER.replace("precision: 2", "log_scale: true, min: 1, max: 100");
     let mut ui = Harness::new(&source, DataStore::new());
     let editor = ui.node("editor");
     let root = ui.mount.root();
@@ -233,19 +230,15 @@ fn scrub_uses_the_configured_pointer_slop() {
 #[test]
 fn touch_slider_delivers_live_then_restores_baseline_on_cancel() {
     let source = r#"
-        @fret(1)
-        extern position: Number
-        template Main {
-            slider {
-                key: "slider"
-                value <=> position
-                width: 160px
-                height: 32px
-                box @part(track) { width: 160px; height: 32px;
-                    box @part(thumb) { key: "thumb"; width: 20px; height: 20px; }
-                }
+    @fret(1)
+    extern position: Number
+    export component Main() {
+        slider(key: "slider", value <=> position, w: 160px, h: 32px) {
+            row(w: 160px, h: 32px) as export part track {
+                row(key: "thumb", w: 20px, h: 20px) as export part thumb
             }
         }
+    }
     "#;
     let mut store = DataStore::new();
     let path = store.path("position");
@@ -306,23 +299,22 @@ fn touch_slider_delivers_live_then_restores_baseline_on_cancel() {
 
 const FORM: &str = r#"
 @fret(1)
-style (.observed-field[data-filled="true"]) { padding-bottom: 24px; }
-style (.observed-field[data-dirty="true"]) { padding-top: 24px; }
-template Main {
-    form {
-        key: "form"
-        flex-direction: "column"
-        fieldset {
-            key: "group"
-            field {
-                key: "field"
-                class: "observed-field"
-                required: true
-                text_input @part(input) { key: "editor"; secret: true; width: 120px; height: 30px; }
-                text @part(error) { key: "error"; value: ""; }
+skin FieldSkin {
+    when .invalid {
+        pad_top: 24px
+    }
+}
+export component Main() {
+    form(key: "form") {
+        col {
+            fieldset(key: "group") {
+                field(key: "field", skin: FieldSkin, required: true) {
+                    text_input(key: "editor", value: secret(""), w: 120px, h: 30px) as export part input
+                    text("", key: "error") as export part error
+                }
             }
+            button(key: "sibling", w: 80px, h: 20px)
         }
-        button { key: "sibling"; width: 80px; height: 20px; }
     }
 }
 "#;
@@ -377,10 +369,10 @@ fn secret_field_projections_do_not_depend_on_draft_length() {
 #[test]
 fn secret_validation_pending_stays_private_and_explicit_results_still_publish() {
     let source = FORM
-        .replace("template Main", "action save() = \"save\"\ntemplate Main")
+        .replace("@fret(1)", "@fret(1)\naction save() = \"save\"")
         .replace(
-            "key: \"form\"",
-            "key: \"form\"\n        on submit => emit save()",
+            "form(key: \"form\") {",
+            "form(key: \"form\") {\n        on submit => emit save()",
         );
     let mut ui = Harness::new(&source, DataStore::new());
     let [field, group, form, editor, error] =
@@ -437,7 +429,9 @@ fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
     let path = store.path("host.password");
     assert!(store.set(path, "abc".into()));
     assert!(store.set_privacy(path, PathPrivacy::Secret));
-    let source = FORM.replace("secret: true;", "secret: true; value: \"abc\";");
+    let source = FORM
+        .replace("@fret(1)", "@fret(1)\nextern readonly password: Secret<String> = \"host.password\"")
+        .replace("value: secret(\"\")", "value: password");
     let mut ui = Harness::new(&source, store);
     let [field, editor, form] = ["field", "editor", "form"].map(|key| ui.node(key));
     let id = ui.base.control(field).unwrap();
@@ -514,7 +508,7 @@ fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
 
 #[test]
 fn public_field_still_projects_filled_dirty_and_required_feedback() {
-    let mut ui = Harness::new(&FORM.replace("secret: true;", ""), DataStore::new());
+    let mut ui = Harness::new(&FORM.replace("value: secret(\"\"), ", ""), DataStore::new());
     let field = ui.node("field");
     let editor = ui.node("editor");
     assert_eq!(ui.tree.state_attr(field, "data-invalid"), None);
@@ -537,11 +531,12 @@ fn public_field_still_projects_filled_dirty_and_required_feedback() {
 #[test]
 fn field_validation_tracks_the_logical_draft_while_waiting_for_a_receipt() {
     let source = FORM
+        .replace("@fret(1)", "@fret(1)\nextern title: String")
         .replace(
             "required: true",
-            "required: true\n                value <=> title using enter",
+            "required: true, value <=> title using .enter",
         )
-        .replace("secret: true;", "");
+        .replace("value: secret(\"\"), ", "");
     let mut store = DataStore::new();
     let title = store.path("title");
     assert!(store.set(title, "Previous".into()));
@@ -571,17 +566,15 @@ fn a_new_wrapped_editor_displaces_old_field_projections() {
     let source = r#"
 @fret(1)
 state show: Bool = false
-template Main {
-    field {
-        key: "field"
-        required: true
-        error: "Host feedback"
-        error-code: "host"
-        box @part(input) {
-            if (show) { text_input { key: "first" } }
+export component Main() {
+    field(key: "field", required: true, error: "Host feedback", error_code: "host") {
+        row as export part input {
+            if (show) {
+                text_input(key: "first")
+            }
         }
-        box @part(input) {
-            text_input { key: "second"; aria-label: "Secondary editor" }
+        row as export part input {
+            text_input(key: "second", a11y_label: "Secondary editor")
         }
     }
 }
@@ -594,10 +587,7 @@ template Main {
         .set_state_attr(second, channel, "data-error-code", Some("external"));
     assert_eq!(ui.tree.state_attr(second, "data-invalid"), Some("true"));
     assert_eq!(ui.tree.semantic_node(field).unwrap().controls, [second]);
-    let show = ui
-        .store
-        .find_path(&ui.mount.namespace().qualify("show"))
-        .unwrap();
+    let show = ui.mount.state_path(None, "show").unwrap();
     assert!(ui.store.set(show, true.into()));
     ui.base
         .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
@@ -637,17 +627,14 @@ template Main {
 #[test]
 fn host_owned_segmented_value_waits_for_a_receipt() {
     let source = r#"
-        @fret(1)
-        extern selected: String?
-        template Main {
-            toggle_group {
-                key: "group"
-                value <=> selected
-                allow-empty: false
-                box @part(item) { key: "first"; item-key: "first"; width: 120px; height: 28px; }
-                box @part(item) { key: "second"; item-key: "second"; width: 120px; height: 28px; }
-            }
+    @fret(1)
+    extern selected: String?
+    export component Main() {
+        toggle_group(key: "group", value <=> selected, allow_empty: false) {
+            row(key: "first", item_key: "first", w: 120px, h: 28px) as export part item
+            row(key: "second", item_key: "second", w: 120px, h: 28px) as export part item
         }
+    }
     "#;
     let mut store = DataStore::new();
     let path = store.path("selected");

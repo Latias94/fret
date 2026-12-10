@@ -1,6 +1,6 @@
 use std::{ops::Range, sync::Arc};
 
-use fret_base::{BaseRuntime, VIRTUAL_ROW_RESET};
+use fret_base::{BaseRuntime, CONTROL_TAGS};
 use fret_core::{
     UiTree,
     layout::{LayoutPass, ViewportMetrics},
@@ -8,11 +8,10 @@ use fret_core::{
 use fret_data::{
     DataStore, UiValue, ValueKey, parse_blueprint,
     patch::{
-        CustomTagSpec, MountOptions, MountedBlueprint, VirtualAdapterError, VirtualAdapters,
+        MountOptions, MountedBlueprint, VirtualAdapterError, VirtualAdapters,
         VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualKeyOracle, VirtualRevision,
         VirtualWindowItem, VirtualWindowSnapshot,
     },
-    schema::{AdapterDescriptor, AdapterTopology},
 };
 
 #[derive(Debug)]
@@ -76,36 +75,12 @@ pub(super) fn window(
     .unwrap()
 }
 
-pub(super) fn viewport(topology: AdapterTopology, capacity: u32) -> AdapterDescriptor {
-    AdapterDescriptor {
-        id: "test.rows".into(),
-        viewport: "root".into(),
-        topology,
-        dimensions: 1,
-        capacity,
-        row_type: Some("U64".into()),
-        cell_type: None,
-        writable_fields: Default::default(),
-        reset: VIRTUAL_ROW_RESET.id.into(),
-        lease: "test.rows.lease".into(),
-    }
-}
-
-pub(super) fn mount_virtual(
-    source: &str,
-    descriptor: fn() -> Vec<AdapterDescriptor>,
-) -> (BaseRuntime, UiTree, DataStore, MountedBlueprint) {
-    let mut tags = fret_base::CONTROL_TAGS.to_vec();
-    tags.push(
-        CustomTagSpec::new("test_viewport", &[])
-            .with_adapters(descriptor)
-            .with_projected_contract("test", 1),
-    );
-    let program = parse_blueprint(source).unwrap().compile(&tags).unwrap();
+pub(super) fn mount_virtual(source: &str) -> (BaseRuntime, UiTree, DataStore, MountedBlueprint) {
+    let program = parse_blueprint(source).unwrap().compile(CONTROL_TAGS).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut adapters = VirtualAdapters::default();
-    adapters.insert("test.rows", window(1, 0..1, 0..1)).unwrap();
+    adapters.insert("rows", window(1, 0..1, 0..1)).unwrap();
     let mut mount = program
         .mount_with_virtual_adapters(
             &mut tree,

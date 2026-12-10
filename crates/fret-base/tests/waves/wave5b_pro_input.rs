@@ -11,13 +11,9 @@ use fret_data::{DataStore, UiValue, patch::MountedBlueprint};
 const NUMBER: &str = r#"
 @fret(1)
 extern amount: Number?
-template Main {
-    drag_number {
-        key: "number"
-        value <=> amount
-        relative: true
-        unit: "deg"
-        text_input @part(input) { key: "input"; width: 160px; height: 28px }
+export component Main() {
+    drag_number(key: "number", value <=> amount, relative: true, unit: "deg") {
+        text_input(key: "input", w: 160px, h: 28px) as export part input
     }
 }
 "#;
@@ -25,13 +21,10 @@ template Main {
 const RADIAL: &str = r#"
 @fret(1)
 extern choice: String?
-template Main {
-    radial_menu {
-        key: "wheel"
-        width: 200px; height: 200px
-        value <=> choice
-        box @part(item) { key: "east"; item-key: "east" }
-        box @part(item) { key: "west"; item-key: "west" }
+export component Main() {
+    radial_menu(key: "wheel", w: 200px, h: 200px, value <=> choice) {
+        row(key: "east", item_key: "east") as export part item
+        row(key: "west", item_key: "west") as export part item
     }
 }
 "#;
@@ -198,8 +191,8 @@ fn mixed_number_scale_emits_a_ratio_for_each_host_baseline() {
             "extern amount: Number?\naction scaled(Number?)",
         )
         .replace(
-            "value <=> amount",
-            r#"value: amount
+            "value <=> amount, relative: true, unit: \"deg\") {",
+            r#"value: amount, relative: true, unit: "deg") {
         on change(value) => {
             if (value != null) {
                 emit scaled(value)

@@ -6,7 +6,7 @@ use crate::fixture::find_by_key;
 use std::ops::Range;
 
 use fret_base::{
-    BaseRuntime, Collection, ControlId, FieldValidationState, TreeRow, TreeViewSkin, WriteRejection,
+    BaseRuntime, Collection, ControlId, FieldValidationState, TreeRow, WriteRejection,
 };
 use fret_core::{
     ChangeReason, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
@@ -81,7 +81,7 @@ const TREE: &str = r#"@fret(1)
 action renamed(key: RowKey, label: String) = "tree.rename"
 component RenameTree() wraps headless::TreeView {
     event rename(key: RowKey, label: String)
-    tree_view(key: "tree", row_height: 32, w: 500px, h: 96px) {
+    col(key: "tree", row_height: 32, w: 500px, h: 96px, row_template: "RenameRow", row_capacity: 3, row_overscan: 0) {
         scroll_view(w: 500px, h: 96px, axis: .y) {
             host_slot(key: "rows") as export part content
         }
@@ -95,16 +95,13 @@ export component Main() {
         text_input(key: "next", value: "Other", w: 160px, h: 32px)
     }
 }
-"#;
-
-const TREE_ROW: &str = r#"@fret(1)
 export component RenameRow() {
     state row_key: String = ""
     state label: String = ""
     row(w: 500px, h: 32px) as export part item {
         row(w: 16px, h: 32px) as export part trigger
         text(label, w: 100px)
-        text_input(w: 480px, h: 32px) as export part input
+        text("", w: 480px, h: 32px) as export part input
     }
 }
 "#;
@@ -370,16 +367,6 @@ impl Ui {
                 &mut self.store,
                 id,
                 [TreeRow::new("target", "🦀Old")],
-            )
-            .unwrap();
-        let module = parse_blueprint(TREE_ROW).unwrap().compile(&[]).unwrap();
-        self.base
-            .set_tree_view_skin(
-                &mut self.tree,
-                &mut self.store,
-                &self.mount,
-                id,
-                TreeViewSkin::new(module, "RenameRow", 2).with_overscan(0),
             )
             .unwrap();
         self.layout();

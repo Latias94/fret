@@ -8,7 +8,7 @@ use std::{
 
 use fret_base::{
     BandInsert, BaseRuntime, CONTROL_TAGS, ControlId, ScrollAnchor, SegmentTree, SizeModel,
-    TreeRow, TreeView, TreeViewError, TreeViewSkin, UiSurfaceRuntime, VirtualAxis,
+    TreeRow, TreeView, TreeViewError, UiSurfaceRuntime, VirtualAxis,
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage,
@@ -33,10 +33,6 @@ use fret_render::DrawList;
 const SCENE: &str = r#"
 @fret(1)
 tokens RowTokens as row_tokens { opacity: Number = 1.0 }
-extern selection: List<String>
-extern skin: String
-extern capacity: Int
-extern overscan: Int
 action inscribe(key: String, label: String) = "inscribe"
 component Ledger() wraps headless::TreeView {
     event rename(key: String, label: String)
@@ -51,7 +47,7 @@ export component SeedLedger() {
     Ledger &ledger {
         on rename(key: row, label: label) => emit inscribe(key: row, label: label)
         scroll_view &cabinet(key: "cabinet", w: 184px, h: 80px, axis: .y) {
-            host_slot &drawers(key: "drawers") as export part content
+            host_slot &drawers(key: "drawers", w: .fill, h: .fit) as export part content
         }
     }
 }
@@ -67,7 +63,7 @@ export component HerbariumSlip() {
         row &hinge(key: "hinge", w: 16px, h: 20px) as export part trigger
         row &paper(key: "paper", w: 140px, h: 20px) {
             text &species(label, key: "species", w: 70px)
-            text_input &inscription(key: "inscription", w: 70px, h: 20px) as export part input
+            text &inscription("", key: "inscription", w: 70px, h: 20px) as export part input
         }
     }
 }
@@ -103,6 +99,7 @@ struct Scene {
     store: DataStore,
     runtime: BaseRuntime,
     mount: MountedBlueprint,
+    source: String,
     id: ControlId,
     root: NodeId,
     viewport: NodeId,
@@ -137,20 +134,14 @@ impl Scene {
                 Default::default(),
             )
             .unwrap();
-        let node = |key| {
-            mount
-                .live_nodes()
-                .find(|&node| crate::fixture::matches_key(&tree, &store, &mount, node, key))
-                .unwrap()
-        };
-        let root = node("ledger");
-        let viewport = node("cabinet");
+        let (root, viewport) = scene_nodes(&tree, &store, &mount);
         let id = runtime.control(root).unwrap();
         Self {
             tree,
             store,
             runtime,
             mount,
+            source: source.to_owned(),
             id,
             root,
             viewport,
@@ -164,17 +155,31 @@ impl Scene {
     }
 
     fn install_skin(&mut self, capacity: usize, drag: Option<DragKindId>) {
-        let module = parse_blueprint(ROW_TEMPLATE).unwrap().compile(&[]).unwrap();
-        let mut skin = TreeViewSkin::new(module, "HerbariumSlip", capacity).with_overscan(0);
-        if let Some(kind) = drag {
-            skin = skin.with_drag_kind(kind);
-        }
-        self.runtime
-            .set_tree_view_skin(&mut self.tree, &mut self.store, &self.mount, self.id, skin)
-            .unwrap();
+        let drag = drag.map_or_else(String::new, |kind| format!(", drag_kind: {}", kind.0));
+        let source = self.source.replace(
+            "row_height: 20",
+            &format!(
+                "row_height: 20, row_template: \"HerbariumSlip\", row_capacity: {capacity}, row_overscan: 0{drag}"
+            ),
+        ) + row_template_body();
+        self.reload_source(&source).unwrap();
         self.layout();
         self.refresh();
         self.layout();
+    }
+
+    fn reload_source(&mut self, source: &str) -> Result<(), fret_data::BlueprintError> {
+        self.runtime
+            .reload(
+                &mut self.tree,
+                &mut self.store,
+                &mut self.mount,
+                parse_blueprint(source)?,
+            )?;
+        (self.root, self.viewport) = scene_nodes(&self.tree, &self.store, &self.mount);
+        self.id = self.runtime.control(self.root).unwrap();
+        self.source = source.to_owned();
+        Ok(())
     }
 
     fn layout(&mut self) {
@@ -240,9 +245,27 @@ impl Scene {
     fn scroll_row(&mut self, index: usize) {
         let offset = [0.0, index as f32 * 20.0];
         let _ = self.tree.set_scroll_offset(self.viewport, offset);
-        assert_eq!(self.tree.scroll_offset(self.viewport), offset);
+        assert_eq!(
+            self.tree.scroll_offset(self.viewport),
+            offset,
+            "viewport {:?} bounds {:?}, limit {:?}, children {:?}",
+            self.viewport,
+            self.tree.bounds(self.viewport),
+            self.tree.scroll_limit(self.viewport),
+            self.tree.children(self.viewport),
+        );
         self.refresh();
     }
+}
+
+fn scene_nodes(tree: &UiTree, store: &DataStore, mount: &MountedBlueprint) -> (NodeId, NodeId) {
+    let node = |key| {
+        mount
+            .live_nodes()
+            .find(|&node| crate::fixture::matches_key(tree, store, mount, node, key))
+            .unwrap()
+    };
+    (node("ledger"), node("cabinet"))
 }
 
 fn row_key(index: usize) -> RowKey {
@@ -282,9 +305,9 @@ fn measured_rows_keep_the_reading_anchor_through_prepend_and_resize() {
 
 fn with_viewport_header() -> String {
     SCENE.replace(
-        r#"host_slot &drawers(key: "drawers") as export part content"#,
+        r#"host_slot &drawers(key: "drawers", w: .fill, h: .fit) as export part content"#,
         r#"row(key: "header", h: 20px)
-            host_slot &drawers(key: "drawers") as export part content"#,
+            host_slot &drawers(key: "drawers", w: .fill, h: .fit) as export part content"#,
     )
 }
 
@@ -437,7 +460,7 @@ fn bind_selection(scene: &mut Scene, keys: &[&str]) {
 
 #[test]
 fn selected_tree_drag_carries_the_live_model_order_and_rejects_cycles_for_every_source() {
-    let source = SCENE.replace(
+    let source = SCENE.replace("@fret(1)", "@fret(1)\nextern selection: List<String>").replace(
         "row_height: 20",
         "row_height: 20, selection_mode: \"multiple\", value <=> selection",
     );
@@ -528,7 +551,9 @@ fn selected_tree_drag_carries_the_live_model_order_and_rejects_cycles_for_every_
 
 #[test]
 fn delete_never_falls_back_from_an_explicit_ineligible_selection() {
-    let source = with_delete_action(SCENE).replace(
+    let source = with_delete_action(SCENE)
+        .replace("@fret(1)", "@fret(1)\nextern selection: List<String>")
+        .replace(
         "row_height: 20",
         "row_height: 20, selection_mode: \"multiple\", value <=> selection",
     );
@@ -617,7 +642,9 @@ fn viewport_sync_retries_the_same_resize_after_an_offscreen_editor_unpins() {
             .tree
             .node_mut(node)
             .unwrap()
-            .edit_style(|style| style.height = Length::Px(80.0))
+            .edit_style(|style| {
+                style.h = Some(fret_core::layout::AxisSizing::Fixed(Length::Px(80.0)));
+            })
             .unwrap();
     }
     scene.layout();
@@ -728,26 +755,19 @@ fn replacement_skin_scrolls_ten_thousand_rows_with_persistent_slots() {
 #[test]
 fn replacement_skin_requires_an_item_even_without_rows() {
     let mut scene = Scene::new();
-    let source = ROW_TEMPLATE.replace(" as export part item", "");
-    let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
-    let skin = TreeViewSkin::new(module, "HerbariumSlip", 4);
+    let source = SCENE.replace(
+        "row_height: 20",
+        "row_height: 20, row_template: \"HerbariumSlip\", row_capacity: 4",
+    ) + &row_template_body().replace(" as export part item", "");
     let baseline = scene.tree.len();
-    assert!(matches!(
-        scene.runtime.set_tree_view_skin(
-            &mut scene.tree,
-            &mut scene.store,
-            &scene.mount,
-            scene.id,
-            skin
-        ),
-        Err(TreeViewError::RowPart { name: "item", .. })
-    ));
+    let error = scene.reload_source(&source).unwrap_err();
+    assert!(error.message.contains("item"), "{error}");
     assert_eq!(scene.tree.len(), baseline);
 }
 
 #[test]
 fn declarative_skin_follows_bound_template_capacity_and_overscan() {
-    let source = SCENE.replace(
+    let source = SCENE.replace("@fret(1)", "@fret(1)\nextern readonly skin: String\nextern readonly capacity: Int?\nextern readonly overscan: Int?").replace(
         "row_height: 20",
         r#"row_height: 20, row_template: skin, row_capacity: capacity, row_overscan: overscan"#,
     ) + row_template_body();
@@ -790,10 +810,10 @@ fn declarative_skin_follows_bound_template_capacity_and_overscan() {
 
 #[test]
 fn declarative_skin_retries_a_rejected_capacity_after_viewport_resize() {
-    let source = SCENE.replace(
+    let source = SCENE.replace("@fret(1)", "@fret(1)\nextern readonly capacity: Int?").replace(
         "row_height: 20",
         r#"row_height: 20, row_template: "HerbariumSlip", row_capacity: capacity, row_overscan: 0"#,
-    ) + row_template_body();
+    ).replace("h: 80px, axis: .y", "h: 100vh, axis: .y") + row_template_body();
     let mut scene = Scene::from_source(&source);
     let capacity = scene.store.key::<i64>("capacity");
     assert!(scene.store.set_typed(capacity, 4));
@@ -817,12 +837,6 @@ fn declarative_skin_retries_a_rejected_capacity_after_viewport_resize() {
     assert_eq!(scene.view().row_node(&key), Some(old_node));
     assert!(scene.view().accepts_slot_token(old_token));
 
-    scene
-        .tree
-        .node_mut(scene.viewport)
-        .unwrap()
-        .edit_style(|style| style.height = Length::Px(20.0))
-        .unwrap();
     let root = scene.mount.root();
     let mut text = TextLayoutCache::new();
     let mut paint_cache = PaintCache::default();
@@ -839,7 +853,7 @@ fn declarative_skin_retries_a_rejected_capacity_after_viewport_resize() {
             &mut scene.runtime,
         )
         .step(
-            SurfaceFrameInput::new(root, ViewportMetrics::new([184.0, 80.0]), 1.0, 0.0),
+            SurfaceFrameInput::new(root, ViewportMetrics::new([184.0, 20.0]), 1.0, 0.0),
             [&mut scene.mount],
         )
         .unwrap();
@@ -852,7 +866,7 @@ fn declarative_skin_retries_a_rejected_capacity_after_viewport_resize() {
 
 #[test]
 fn a_pending_skin_retries_after_row_model_changes_at_fixed_viewport_size() {
-    let source = SCENE.replace(
+    let source = SCENE.replace("@fret(1)", "@fret(1)\nextern readonly skin: String").replace(
         "row_height: 20",
         r#"row_height: 20, row_template: skin, row_capacity: 1, row_overscan: 0"#,
     ) + row_template_body();
@@ -919,11 +933,11 @@ fn the_first_pending_skin_row_and_its_recycled_slot_inherit_the_parent_theme() {
     let source = SCENE
         .replace(
             "@fret(1)",
-            "@fret(1)\ntheme pooled for RowTokens { opacity = 0.5 }",
+            "@fret(1)\nextern readonly skin: String\ntheme pooled for RowTokens { opacity = 0.5 }",
         )
         .replace(
-            r#"host_slot &drawers(key: "drawers") as export part content"#,
-            r#"host_slot &drawers(key: "drawers") as export part content @theme(apply: pooled)"#,
+            r#"host_slot &drawers(key: "drawers", w: .fill, h: .fit) as export part content"#,
+            r#"host_slot &drawers(key: "drawers", w: .fill, h: .fit) as export part content @theme(apply: pooled)"#,
         )
         .replace(
             "row_height: 20",
@@ -945,7 +959,9 @@ fn the_first_pending_skin_row_and_its_recycled_slot_inherit_the_parent_theme() {
         .tree
         .node_mut(scene.viewport)
         .unwrap()
-        .edit_style(|style| style.height = Length::Px(20.0))
+        .edit_style(|style| {
+            style.h = Some(fret_core::layout::AxisSizing::Fixed(Length::Px(20.0)));
+        })
         .unwrap();
     scene.layout();
     scene.refresh();
@@ -1010,7 +1026,7 @@ fn declarative_skin_prebuilt_and_later_rows_use_the_shared_environment() {
 }
 
 #[test]
-fn declarative_skin_reloads_with_the_module_but_an_explicit_skin_stays_installed() {
+fn declarative_skin_reloads_with_the_module_and_rejects_a_missing_template() {
     let source = |opacity, content| {
         SCENE
             .replace(
@@ -1022,8 +1038,8 @@ fn declarative_skin_reloads_with_the_module_but_an_explicit_skin_stays_installed
                 "row_height: 20, row_template: \"HerbariumSlip\"",
             )
             .replace(
-                r#"&drawers(key: "drawers") as export part content"#,
-                &format!(r#"&{content}(key: "{content}") as export part content"#),
+                r#"&drawers(key: "drawers", w: .fill, h: .fit) as export part content"#,
+                &format!(r#"&{content}(key: "{content}", w: .fill, h: .fit) as export part content"#),
             )
             + &row_template_body().replace("opacity: $row_tokens.opacity", "skin: SlipSkin")
     };
@@ -1085,20 +1101,18 @@ fn declarative_skin_reloads_with_the_module_but_an_explicit_skin_stays_installed
     assert_eq!(style.inset.top, Length::Px(20.0));
     assert!(scene.key(KeyCode::Escape).consumed);
 
-    scene.install_skin(8, None);
-    let explicit = scene.view().slot_token(&key).unwrap();
-    reload(
-        &mut scene,
-        source(0.75, "drawers").replace(
+    let retained = scene.view().slot_token(&key).unwrap();
+    assert!(scene
+        .reload_source(&source(0.75, "drawers").replace(
             ", row_template: \"HerbariumSlip\"",
             ", row_template: \"Missing\"",
-        ),
-    );
-    assert_eq!(row_style(&scene), 1.0);
-    assert_eq!(scene.view().slot_token(&key), Some(explicit));
+        ))
+        .is_err());
+    assert_eq!(row_style(&scene), 0.4);
+    assert_eq!(scene.view().slot_token(&key), Some(retained));
     reload(&mut scene, source(0.25, "replacement"));
-    assert_eq!(row_style(&scene), 1.0);
-    assert!(!scene.view().accepts_slot_token(explicit));
+    assert_eq!(row_style(&scene), 0.25);
+    assert!(!scene.view().accepts_slot_token(retained));
 }
 
 #[test]
@@ -1134,8 +1148,8 @@ fn compatible_tree_skin_reload_admits_all_resident_slots_with_the_parent() {
             "row_height: 20, row_template: \"HerbariumSlip\"",
         )
         .replace(
-            r#"host_slot &drawers(key: "drawers") as export part content"#,
-            r#"row_host &drawers(key: "drawers") as export part content @theme(apply: pooled)"#,
+            r#"host_slot &drawers(key: "drawers", w: .fill, h: .fit) as export part content"#,
+            r#"row_host &drawers(key: "drawers", w: .fill, h: .fit) as export part content @theme(apply: pooled)"#,
         )
         + row_template_body();
     let candidate = source.replace(
@@ -1319,6 +1333,7 @@ fn tree_gpu_admission_parks_and_recovers_when_another_mount_releases_its_budget(
         store,
         runtime,
         mount,
+        source,
         id,
         root,
         viewport,
@@ -1332,7 +1347,9 @@ fn tree_gpu_admission_parks_and_recovers_when_another_mount_releases_its_budget(
         .tree
         .node_mut(viewport)
         .unwrap()
-        .edit_style(|style| style.height = Length::Px(40.0))
+        .edit_style(|style| {
+            style.h = Some(fret_core::layout::AxisSizing::Fixed(Length::Px(40.0)));
+        })
         .unwrap();
     scene.layout();
     let error = scene
@@ -1403,8 +1420,8 @@ fn incompatible_tree_skin_reload_validates_new_slots_before_replacing_the_old_po
 fn a_failed_row_skin_admission_rolls_back_the_authored_source_write() {
     let source = SCENE
         .replace(
-            "extern skin: String",
-            r#"state skin: String = "HerbariumSlip""#,
+            "@fret(1)",
+            "@fret(1)\nstate skin: String = \"HerbariumSlip\"",
         )
         .replace(
             "export component SeedLedger() {",
@@ -2470,10 +2487,17 @@ fn drop_zones_reject_cycles_and_expand_after_a_caller_clocked_dwell() {
 #[test]
 fn tree_drop_veto_precedes_core_authored_events_and_cues() {
     for disabled_member in [false, true] {
-        let source = SCENE.replace(
-            "row_height: 20",
-            "row_height: 20, selection_mode: \"multiple\", value <=> selection",
-        );
+        let kind = DragKindId(7);
+        let source = SCENE
+            .replace("@fret(1)", "@fret(1)\nextern selection: List<String>\naction row_dropped()")
+            .replace(
+                "row_height: 20",
+                "row_height: 20, row_template: \"HerbariumSlip\", row_capacity: 5, row_overscan: 0, drag_kind: 7, selection_mode: \"multiple\", value <=> selection",
+            )
+            + &row_template_body().replace(
+                "as export part item {",
+                "as export part item {\n        on drop => emit row_dropped()",
+            );
         let mut scene = Scene::from_source(&source);
         let mut branch = TreeRow::new("branch", "Branch");
         branch.expanded = true;
@@ -2483,24 +2507,6 @@ fn tree_drop_veto_precedes_core_authored_events_and_cues() {
             TreeRow::new("peer", "Peer"),
             TreeRow::new("target", "Target"),
         ]);
-        let row_source = ROW_TEMPLATE
-            .replace("@fret(1)", "@fret(1)\naction row_dropped()")
-            .replace(
-                "as export part item {",
-                "as export part item {\n        on drop => emit row_dropped()",
-            );
-        let module = parse_blueprint(&row_source).unwrap().compile(&[]).unwrap();
-        let kind = DragKindId(7);
-        scene
-            .runtime
-            .set_tree_view_skin(
-                &mut scene.tree,
-                &mut scene.store,
-                &scene.mount,
-                scene.id,
-                TreeViewSkin::new(module, "HerbariumSlip", 5).with_drag_kind(kind),
-            )
-            .unwrap();
         scene.layout();
         scene.refresh();
         bind_selection(&mut scene, &["branch", "peer"]);

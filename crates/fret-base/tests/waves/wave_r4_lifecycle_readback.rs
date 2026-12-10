@@ -39,12 +39,10 @@ fn computed_request_publishes_the_canonical_value_once() {
     let mut base = BaseRuntime::default();
     let source = r#"@fret(1)
 state amount: Number = 4.0
-template Root {
-    drag_number {
-        key: "number"
-        value: amount / 2.0
+export component Root() {
+    drag_number(key: "number", value: amount / 2.0) {
         on change(next) => set amount = next
-        text_input @part(input) { key: "input" }
+        text_input(key: "input") as export part input
     }
 }"#;
     let mut mount = base
@@ -112,13 +110,11 @@ fn check_computed_readback(handler: &str, applied: bool) {
         r#"@fret(1)
 state flag: Bool = true
 state other: Int = 0
-template Root {{
-    box {{
-        toggle {{
-            key: "toggle"
-            value: !flag
+export component Root() {{
+    row {{
+        toggle(key: "toggle", value: !flag) {{
             {handler}
-            box @part(trigger) {{ key: "trigger" }}
+            row(key: "trigger") as export part trigger
         }}
     }}
 }}"#
@@ -364,49 +360,40 @@ impl LifecycleScene {
         let mut store = DataStore::new();
         let mut base = BaseRuntime::default();
         let source = r#"@fret(1)
-action close_tab(RowKey)
-template Root {
+action close_tab(String)
+export component Root() {
     col {
-        input_capture {
-            key: "capture"
-            button @part(trigger) { key: "arm"; width: 100px; height: 24px }
+        input_capture(key: "capture") {
+            button(key: "arm", w: 100px, h: 24px) as export part trigger
         }
-        slot_transfer {
-            key: "transfer"
-            box @part(slot) { key: "slot"; item-key: "source"; width: 100px; height: 24px }
+        slot_transfer(key: "transfer") {
+            row(key: "slot", item_key: "source", w: 100px, h: 24px) as export part slot
         }
-        toast_viewport {
-            key: "deck"
-            box @part(item) { width: 100px; height: 24px }
+        toast_viewport(key: "deck") {
+            row(w: 100px, h: 24px) as export part item
         }
-        menu {
-            key: "menu"
-            button @part(trigger) { key: "menu-trigger"; width: 100px; height: 24px }
-            col @part(content) {
-                key: "menu-content"
-                menu_item { width: 100px; height: 24px }
+        menu(key: "menu") {
+            button(key: "menu-trigger", w: 100px, h: 24px) as export part trigger
+            col(key: "menu-content") as export part content {
+                menu_item(w: 100px, h: 24px)
             }
         }
-        popover {
-            key: "popover"
-            button @part(trigger) { key: "popup-trigger"; width: 100px; height: 24px }
-            box @part(content) { key: "popup-content"; width: 100px; height: 24px }
+        popover(key: "popover") {
+            button(key: "popup-trigger", w: 100px, h: 24px) as export part trigger
+            row(key: "popup-content", w: 100px, h: 24px) as export part content
         }
-        tabs {
-            key: "tabs"
-            on close(request) => emit close_tab(request.key)
-            row @part(strip) {
-                box @part(tab) {
-                    key: "tab"; item-key: "a"; width: 100px; height: 24px
-                    box @part(close) { width: 20px; height: 24px }
+        tabs(key: "tabs") {
+            on close(key) => emit close_tab(key)
+            row as export part strip {
+                row(key: "tab", item_key: "a", w: 100px, h: 24px) as export part tab {
+                    row(w: 20px, h: 24px) as export part close
                 }
             }
-            box @part(panel) { item-key: "a"; width: 100px; height: 24px }
+            row(item_key: "a", w: 100px, h: 24px) as export part panel
         }
-        drag_number {
-            key: "number"
-            box @part(handle) { key: "grip"; width: 100px; height: 24px }
-            text_input @part(input) { width: 100px; height: 24px }
+        drag_number(key: "number") {
+            row(key: "grip", w: 100px, h: 24px) as export part handle
+            text_input(w: 100px, h: 24px) as export part input
         }
     }
 }"#;

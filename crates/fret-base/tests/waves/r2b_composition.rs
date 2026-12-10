@@ -1,5 +1,8 @@
 use fret_base::{BaseRuntime, CONTROL_TAGS, ControlEvent, ControlInput, PortMode};
-use fret_core::{ChangeSource, EventKind, SeatId, UiAction, UiTree, layout::Length};
+use fret_core::{
+    ChangeSource, EventKind, SeatId, UiAction, UiTree,
+    layout::{AxisSizing, Length},
+};
 use fret_data::{DataStore, UiValue, parse_blueprint};
 
 #[test]
@@ -12,9 +15,9 @@ fn root_presentation_grants_reach_every_base_control_tag() {
         fret_data::schema::validate_descriptor(&descriptor)
             .unwrap_or_else(|error| panic!("{}: {error}", tag.tag));
         for (property, group) in [
-            ("width", StyleGroup::Layout),
+            ("w", StyleGroup::Layout),
             ("opacity", StyleGroup::Paint),
-            ("aria-label", StyleGroup::A11y),
+            ("a11y_label", StyleGroup::A11y),
         ] {
             assert!(
                 descriptor.allows_forward(property, group, BindingMode::Fixed),
@@ -23,7 +26,7 @@ fn root_presentation_grants_reach_every_base_control_tag() {
             );
         }
     }
-    let program = parse_blueprint("@fret(1)\ntemplate Main { box; }")
+    let program = parse_blueprint("@fret(1)\nexport component Main() { row }")
         .unwrap()
         .compile(CONTROL_TAGS)
         .unwrap();
@@ -53,17 +56,20 @@ fn root_presentation_grants_reach_every_base_control_tag() {
 #[test]
 fn native_control_outputs_participate_in_nested_component_cycle_checks() {
     let source = r#"@fret(1)
-template Pass { param input: Bool; out value: Bool = input; }
-template Main {
-    box {
-        Pass &child(input: &control.value);
-        switch &control { value: &child.value; box @part(trigger); }
+export component Pass(input: Bool) {
+    out value: Bool = input
+}
+export component Main() {
+    row {
+        Pass &child(input: &control.value)
+        switch &control(value: &child.value) {
+            row as export part trigger
+        }
     }
 }
 "#;
     let error = parse_blueprint(source)
-        .unwrap()
-        .compile(CONTROL_TAGS)
+        .and_then(|blueprint| blueprint.compile(CONTROL_TAGS))
         .unwrap_err();
     assert!(
         error.message.contains("cyclic") && error.message.contains("output"),
@@ -75,41 +81,40 @@ template Main {
 fn root_and_public_part_styles_reach_a_real_hold_button_menu_bar_and_split_panel() {
     let source = r#"@fret(1)
 action saved() = "saved"
-style (&hold::part(caption)) { opacity: 0.7; }
-template HoldButton {
+export component HoldButton(...root: Props<Layout, Paint, A11y>) {
     event press()
-    forward root: Props<Layout, Paint, A11y>
-    hold_button ...root {
-        key: "hold"; hold-duration: 400ms;
-        on press => emit self::press();
-        box @part(trigger) { key: "trigger"; width: 60px; height: 22px;
-            text("Hold") export @part(caption) { key: "caption"; }
+    hold_button(...root, key: "hold", hold_duration: 400ms) {
+        on press => emit self::press()
+        row(key: "trigger", w: 60px, h: 22px) as export part trigger {
+            text("Hold", key: "caption") as export part caption: Skin<Paint, Typography>
         }
     }
 }
-template MenuBar {
-    forward root: Props<Layout, Paint, A11y>
-    menu_bar ...root { key: "menu";
-        menu @part(entry) {
-            box @part(trigger) { width: 60px; height: 22px; }
-            box @part(content) { width: 110px; height: 50px; }
+export component MenuBar(...root: Props<Layout, Paint, A11y>) {
+    menu_bar(...root, key: "menu") {
+        menu as export part entry {
+            row(w: 60px, h: 22px) as export part trigger
+            row(w: 110px, h: 50px) as export part content
         }
     }
 }
-template SplitPanel {
-    forward root: Props<Layout, Paint, A11y>
-    split_pane ...root { key: "split"; default-value: 0.5;
-        box @part(first); box @part(handle) { width: 6px; } box @part(second);
+export component SplitPanel(...root: Props<Layout, Paint, A11y>) {
+    split_pane(...root, key: "split", default_value: 0.5) {
+        row as export part first
+        row(w: 6px) as export part handle
+        row as export part second
     }
 }
-template Main {
-    HoldButton &hold {
-        root { width: 90px; }
-        style (::part(caption)) { color: #df3e4c; }
-        on press => emit saved();
+export component Main() {
+    HoldButton &hold(w: 90px) {
+        override part caption {
+            opacity: 0.7
+            color: #df3e4c
+        }
+        on press => emit saved()
     }
-    MenuBar { root { width: 120px; opacity: 0.8; } }
-    SplitPanel { root { width: 220px; opacity: 0.9; } }
+    MenuBar(w: 120px, opacity: 0.8)
+    SplitPanel(w: 220px, opacity: 0.9)
 }
 "#;
     let mut tree = UiTree::new();
@@ -133,7 +138,10 @@ template Main {
     );
     for (key, width) in [("hold", 90.0), ("menu", 120.0), ("split", 220.0)] {
         let root = tree.find_by_key(mount.root(), key).unwrap();
-        assert_eq!(tree.style(root).unwrap().width, Length::Px(width));
+        assert_eq!(
+            tree.style(root).unwrap().w,
+            Some(AxisSizing::Fixed(Length::Px(width)))
+        );
         assert!(runtime.control(root).is_some());
     }
     assert!(tree.trigger(hold, &EventKind::named("press"), ChangeSource::Programmatic));
@@ -146,25 +154,24 @@ template Main {
 #[test]
 fn an_omitted_forwarded_parameter_reads_and_writes_the_same_alternate() {
     let source = r#"@fret(1)
-action changed(Bool) = "changed"
-state alternate: Bool = false
-template Editor {
-    param inout value: Bool? = true
-    toggle {
-        key: "editor";
-        value <=>? (value ?? alternate);
-        on change(next) => emit changed(next);
-        box @part(trigger) { key: "trigger"; }
+action changed(Bool?) = "changed"
+state alternate: Bool? = false
+export component Editor(inout value: Bool? = true) {
+    toggle(key: "editor", value <=>? (value ?? alternate)) {
+        on change(next) => emit changed(next)
+        row(key: "trigger") as export part trigger
     }
 }
-template Main { Editor; }
+export component Main() {
+    Editor
+}
 "#;
     for (call, expected, mode) in [
         ("Editor", false, PortMode::TwoWay),
         ("Editor(value: true)", true, PortMode::Controlled),
         ("Editor(value: null)", false, PortMode::Controlled),
     ] {
-        let source = source.replace("Main { Editor; }", &format!("Main {{ {call}; }}"));
+        let source = source.replace("\n    Editor\n", &format!("\n    {call}\n"));
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut runtime = BaseRuntime::default();
@@ -179,9 +186,7 @@ template Main { Editor; }
             .unwrap();
         let editor = tree.find_by_key(mount.root(), "editor").unwrap();
         let target = tree.find_by_key(editor, "trigger").unwrap();
-        let alternate = store
-            .find_path(&mount.namespace().qualify("alternate"))
-            .unwrap();
+        let alternate = mount.state_path(None, "alternate").unwrap();
         let id = runtime.control(editor).unwrap();
         let state = runtime.state(id).unwrap();
         assert_eq!(state.accepted_value(), &UiValue::Bool(expected));
@@ -222,11 +227,10 @@ template Main { Editor; }
 fn controlled_change_availability_and_generations_follow_the_live_handler() {
     let source = r#"@fret(1)
 extern request: Action<Bool>?
-template Main {
-    toggle {
-        key: "toggle"; value: false;
-        on change(value) => emit (request)(value);
-        box @part(trigger) { key: "trigger"; width: 40px; height: 24px; }
+export component Main() {
+    toggle(key: "toggle", value: false) {
+        on change(value) => emit request(value)
+        row(key: "trigger", w: 40px, h: 24px) as export part trigger
     }
 }
 "#;
@@ -256,7 +260,7 @@ template Main {
             &mut tree,
             &mut store,
             &mut mount,
-            parse_blueprint(&source.replace("(request)(value)", "(request)(!value)")).unwrap(),
+            parse_blueprint(&source.replace("request(value)", "request(!value)")).unwrap(),
         )
         .unwrap();
     assert_eq!(tree.find_by_key(surface, "toggle"), Some(root));
@@ -297,14 +301,17 @@ template Main {
 fn attachments_resolve_template_primaries_and_revoke_the_retired_generation() {
     let source = r#"@fret(1)
 extern visible: Bool
-template PrimaryButton {
-    base_button { box @part(trigger) { key: "target"; } }
+export component PrimaryButton() {
+    base_button {
+        row(key: "target") as export part trigger
+    }
 }
-template Main {
-    if (visible) { PrimaryButton &primary; }
-    tooltip @attach-to(&primary) {
-        key: "tip";
-        text @part(content) { value: "description"; }
+export component Main() {
+    if (visible) {
+        PrimaryButton &primary
+    }
+    tooltip(key: "tip") @attach_to(&primary) {
+        text("description") as export part content
     }
 }
 "#;
@@ -343,10 +350,18 @@ fn exclusive_decorator_routes_are_checked_at_link_and_candidate_admission() {
     let source = r#"@fret(1)
 extern first: Bool
 extern second: Bool
-template Main {
-    base_button &button;
-    if (first) { popover @attach-to(&button, route: context) { box @part(content); } }
-    if (second) { popover @attach-to(&button, route: context) { box @part(content); } }
+export component Main() {
+    base_button &button
+    if (first) {
+        popover @attach_to(&button, route: .context) {
+            row as export part content
+        }
+    }
+    if (second) {
+        popover @attach_to(&button, route: .context) {
+            row as export part content
+        }
+    }
 }
 "#;
     let unconditional = source

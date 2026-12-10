@@ -145,14 +145,18 @@ fn navigate(seat: SeatId, direction: NavDirection) -> InputEvent {
 fn space_presses_and_retirement_are_independent_per_seat() {
     let mut ui = Scene::new(
         r#"@fret(1)
-        action first()
-        action second()
-        template Main {
-            col {
-                base_button { key: "first"; on press => emit first() }
-                base_button { key: "second"; on press => emit second() }
-            }
+action first()
+action second()
+export component Main() {
+    col {
+        base_button(key: "first") {
+            on press => emit first()
         }
+        base_button(key: "second") {
+            on press => emit second()
+        }
+    }
+}
         "#,
         &[],
     );
@@ -202,14 +206,12 @@ fn space_presses_and_retirement_are_independent_per_seat() {
 fn toggle_space_writes_with_the_secondary_seat() {
     let mut ui = Scene::new(
         r#"@fret(1)
-        extern enabled: Bool
-        template Main {
-            toggle {
-                key: "toggle"
-                value <=> enabled
-                box @part(trigger) { key: "trigger" }
-            }
-        }
+extern enabled: Bool
+export component Main() {
+    toggle(key: "toggle", value <=> enabled) {
+        row(key: "trigger") as export part trigger
+    }
+}
         "#,
         &[("enabled", UiValue::Bool(false))],
     );
@@ -242,14 +244,13 @@ fn toggle_space_writes_with_the_secondary_seat() {
 fn retiring_and_reusing_a_seat_cancels_its_hold_before_the_next_tick() {
     let mut ui = Scene::new(
         r#"@fret(1)
-        action held()
-        template Main {
-            hold_button {
-                key: "hold"; hold-ms: 100; hold-key: "r2"
-                on press => emit held()
-                box @part(trigger) { key: "trigger" }
-            }
-        }
+action held()
+export component Main() {
+    hold_button(key: "hold", hold_ms: 100, hold_key: "r2") {
+        on press => emit held()
+        row(key: "trigger") as export part trigger
+    }
+}
         "#,
         &[],
     );
@@ -296,20 +297,19 @@ fn queued_tab_activation_requires_the_original_seat() {
     for retire in [false, true] {
         let mut ui = Scene::new(
             r#"@fret(1)
-            state selected: String = "a"
-            action select(Value?)
-            template Main {
-                tabs {
-                    value: selected
-                    on change(value) => emit select(value)
-                    box @part(tab) { key: "a" }
-                    box @part(tab) { key: "b" }
-                    box @part(tab) { key: "c" }
-                    box @part(panel) { item-key: "a" }
-                    box @part(panel) { item-key: "b" }
-                    box @part(panel) { item-key: "c" }
-                }
-            }
+state selected: String = "a"
+action select(String?)
+export component Main() {
+    tabs(value: selected) {
+        on change(value) => emit select(value)
+        row(key: "a") as export part tab
+        row(key: "b") as export part tab
+        row(key: "c") as export part tab
+        row(item_key: "a") as export part panel
+        row(item_key: "b") as export part panel
+        row(item_key: "c") as export part panel
+    }
+}
             "#,
             &[],
         );
@@ -365,22 +365,17 @@ fn form_submit_waiting_for_a_text_receipt_requires_the_original_seat() {
     for retire in [false, true] {
         let mut ui = Scene::new(
             r#"@fret(1)
-            extern title: String
-            action save()
-            template Main {
-                form {
-                    on submit => emit save()
-                    field {
-                        text_area @part(input) {
-                            key: "editor"
-                            primary-enter-submit: true
-                            value <=> title using blur
-                            height: 48px
-                        }
-                    }
-                    box @part(trigger) { key: "save"; height: 32px }
-                }
-            }
+extern title: String
+action save()
+export component Main() {
+    form {
+        on submit => emit save()
+        field {
+            text_area(key: "editor", primary_enter_submit: true, value <=> title using .blur, h: 48px) as export part input
+        }
+        row(key: "save", h: 32px) as export part trigger
+    }
+}
             "#,
             &[("title", UiValue::from("Draft"))],
         );
@@ -447,29 +442,31 @@ fn a_modal_focus_scope_applies_to_the_acting_seat() {
     for trapped in [SeatId::PRIMARY, SECONDARY] {
         let mut ui = Scene::new(
             r#"@fret(1)
-            action pressed()
-            action save()
-            action revealed()
-            template Main {
-                col {
-                    col { key: "scope"; button { key: "anchor"; height: 24px } }
-                    base_button { key: "choice"; height: 24px; on press => emit pressed() }
-                    form {
-                        on submit => emit save()
-                        box @part(trigger) { key: "save"; width: 100px; height: 24px }
-                    }
-                    drag_number {
-                        key: "number"; default-value: 10.0; min: 0; max: 100; step: 1
-                        text_input @part(input) { key: "number-input"; width: 100px; height: 24px }
-                    }
-                    typewriter {
-                        text: "Continue"
-                        on complete => emit revealed()
-                        text("Continue") @part(text) {}
-                        button @part(advance) { key: "advance"; width: 100px; height: 24px }
-                    }
-                }
-            }
+action pressed()
+action save()
+action revealed()
+export component Main() {
+    col {
+        col(key: "scope") {
+            button(key: "anchor", h: 24px)
+        }
+        base_button(key: "choice", h: 24px) {
+            on press => emit pressed()
+        }
+        form {
+            on submit => emit save()
+            row(key: "save", w: 100px, h: 24px) as export part trigger
+        }
+        drag_number(key: "number", default_value: 10.0, min: 0, max: 100, step: 1) {
+            text_input(key: "number-input", w: 100px, h: 24px) as export part input
+        }
+        typewriter(text: "Continue") {
+            on complete => emit revealed()
+            text("Continue") as export part text
+            button(key: "advance", w: 100px, h: 24px) as export part advance
+        }
+    }
+}
             "#,
             &[],
         );
@@ -542,16 +539,15 @@ fn a_modal_focus_scope_applies_to_the_acting_seat() {
 fn rtl_slider_increases_with_leftward_keys_and_drag() {
     let mut ui = Scene::new(
         r#"@fret(1)
-        template Main {
-            col { direction: "rtl"
-                slider {
-                    key: "slider"; min: 0; max: 100; step: 5; default-value: 40
-                    box @part(track) { width: 240px; height: 32px
-                        box @part(thumb) { key: "thumb"; width: 20px; height: 24px }
-                    }
-                }
+export component Main() {
+    col(direction: .rtl) {
+        slider(key: "slider", min: 0, max: 100, step: 5, default_value: 40) {
+            row(w: 240px, h: 32px) as export part track {
+                row(key: "thumb", w: 20px, h: 24px) as export part thumb
             }
         }
+    }
+}
         "#,
         &[],
     );
@@ -583,15 +579,14 @@ fn rtl_slider_increases_with_leftward_keys_and_drag() {
 }
 
 const RTL_TABS: &str = r#"@fret(1)
-action close(RowKey)
-template Main {
-    col { direction: "rtl"
-        tabs {
-            key: "tabs"; default-value: "a"
-            on close(tab) => emit close(tab.key)
-            row @part(strip) {
-                box @part(tab) { key: "a"; width: 48px; height: 24px }
-                box @part(tab) { key: "b"; width: 48px; height: 24px }
+action close(String)
+export component Main() {
+    col(direction: .rtl) {
+        tabs(key: "tabs", default_value: "a") {
+            on close(key) => emit close(key)
+            row as export part strip {
+                row(key: "a", w: 48px, h: 24px) as export part tab
+                row(key: "b", w: 48px, h: 24px) as export part tab
             }
         }
     }
@@ -637,18 +632,18 @@ fn middle_click_close_cannot_complete_for_a_reused_seat() {
 fn rtl_slot_transfer_uses_logical_keys_and_physical_drop_targets() {
     let mut ui = Scene::new(
         r#"@fret(1)
-        action moved(Object)
-        template Main {
-            col { direction: "rtl"
-                slot_transfer {
-                    on transfer(move) => emit moved(move)
-                    row {
-                        box @part(slot) { key: "first"; item-key: "first"; width: 48px; height: 32px }
-                        box @part(slot) { key: "second"; item-key: "second"; width: 48px; height: 32px }
-                    }
-                }
+action moved(from: String, to: String)
+export component Main() {
+    col(direction: .rtl) {
+        slot_transfer {
+            on transfer(from: source, to: destination) => emit moved(from: source, to: destination)
+            row {
+                row(key: "first", item_key: "first", w: 48px, h: 32px) as export part slot
+                row(key: "second", item_key: "second", w: 48px, h: 32px) as export part slot
             }
         }
+    }
+}
         "#,
         &[],
     );

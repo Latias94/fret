@@ -18,10 +18,7 @@ use fret_data::{
     DataStore, UiValue,
     frame::{AuthoredEdit, SettlementOutcome, SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
-    patch::{
-        MountAdmission, MountDelta, MountOptions, MountedBlueprint, ResidentMountCandidate,
-        patch_blueprint,
-    },
+    patch::{MountAdmission, MountDelta, MountOptions, MountedBlueprint, ResidentMountCandidate},
 };
 use fret_render::DrawList;
 
@@ -283,15 +280,14 @@ export component Root() {
     let projector = fret_base::ControlProjector::new(&mut tree);
     controls.take_delta();
 
-    patch_blueprint(
+    store.reload_mount_with(
         &mut tree,
-        &mut store,
         &mut parent,
         parse_blueprint(
             &parent_source
                 .replace(
-                    "row &wrapper(key: \"wrapper\")",
                     "row &wrapper(key: \"wrapper\") as export part trigger",
+                    "row &wrapper(key: \"wrapper\")",
                 )
                 .replace(
                     "row &alternate(key: \"alternate\")",
@@ -299,6 +295,7 @@ export component Root() {
                 ),
         )
         .unwrap(),
+        &mut (),
     )
     .unwrap();
     let delta = parent.take_delta(&mut store);
@@ -579,9 +576,10 @@ fn reload_rolls_back_when_a_pending_controller_output_fails_admission() {
     let rows = store.path("rows");
     assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
     let original = r#"@fret(1)
+extern readonly rows: List<Int>
 export component Root() {
     toggle &toggle(key: "toggle") { row(key: "trigger") as export part trigger }
-    text(&toggle.value, key: "sample")
+    text(f"{&toggle.value ?? false}", key: "sample")
 }"#;
     let mut mount = controls
         .mount(
@@ -622,11 +620,11 @@ export component Root() {
     );
     let revision = store.value_revision();
     let replacement = original.replacen(
-        "text(&toggle.value,",
-        r#"if &toggle.value {
+        r#"text(f"{&toggle.value ?? false}","#,
+        r#"if (&toggle.value ?? false) {
         for row in rows key row { frame(key: row) }
     }
-    text(&toggle.value,"#,
+    text(f"{&toggle.value ?? false}","#,
         1,
     );
     let error = controls

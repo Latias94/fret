@@ -243,18 +243,18 @@ impl Scene {
 }
 
 const MENUS: &str = r#"@fret(1)
-template Main {
-    col { width: 640px; height: 400px; padding-left: 180px
+export component Main() {
+    col(w: 640px, h: 400px, pad_start: 180px) {
         menu {
-            box @part(trigger) { key: "opener"; width: 120px; height: 30px }
-            col @part(content) { key: "main-panel"; width: 120px; height: 110px
-                menu @part(entry) {
-                    box @part(trigger) { key: "invoker"; width: 120px; height: 60px }
-                    box @part(content) { key: "submenu"; width: 100px; height: 45px
-                        box @part(item) { key: "leaf"; width: 100px; height: 45px }
+            row(key: "opener", w: 120px, h: 30px) as export part trigger
+            col(key: "main-panel", w: 120px, h: 110px) as export part content {
+                menu as export part entry {
+                    row(key: "invoker", w: 120px, h: 60px) as export part trigger
+                    row(key: "submenu", w: 100px, h: 45px) as export part content {
+                        row(key: "leaf", w: 100px, h: 45px) as export part item
                     }
                 }
-                box @part(item) { key: "sibling"; width: 120px; height: 32px }
+                row(key: "sibling", w: 120px, h: 32px) as export part item
             }
         }
     }
@@ -428,18 +428,19 @@ fn live_invoker_direction_flips_the_same_submenu_and_corridor() {
 const CONTEXTS: &str = r#"@fret(1)
 extern a_open: Bool
 action request_a(Bool)
-template Main {
-    col { width: 640px; height: 400px; gap: 60px
-        context_menu { key: "a"; open: a_open; on open_change(open) => emit request_a(open)
-            box @part(trigger) { key: "zone-a"; width: 260px; height: 40px }
-            col @part(content) { key: "panel-a"; width: 90px; height: 40px
-                box @part(item) { width: 90px; height: 40px }
+export component Main() {
+    col(w: 640px, h: 400px, gap: 60px) {
+        context_menu(key: "a", open: a_open) {
+            on open_change(open) => emit request_a(open)
+            row(key: "zone-a", w: 260px, h: 40px) as export part trigger
+            col(key: "panel-a", w: 90px, h: 40px) as export part content {
+                row(w: 90px, h: 40px) as export part item
             }
         }
         context_menu {
-            box @part(trigger) { key: "zone-b"; width: 240px; height: 40px }
-            col @part(content) { key: "panel-b"; width: 90px; height: 40px
-                box @part(item) { width: 90px; height: 40px }
+            row(key: "zone-b", w: 240px, h: 40px) as export part trigger
+            col(key: "panel-b", w: 90px, h: 40px) as export part content {
+                row(w: 90px, h: 40px) as export part item
             }
         }
     }
@@ -475,24 +476,24 @@ fn context_close_receipt_replays_the_latest_invocation_of_the_same_menu() {
 }
 
 const SEATS: &str = r#"@fret(1)
-template Main {
-    col { width: 640px; height: 400px; gap: 12px
-        col { key: "focus-trap"
-            button { key: "primary-focus"; width: 100px; height: 30px }
+export component Main() {
+    col(w: 640px, h: 400px, gap: 12px) {
+        col(key: "focus-trap") {
+            button(key: "primary-focus", w: 100px, h: 30px)
         }
         menu_bar {
-            menu @part(entry) {
-                box @part(trigger) { key: "bar-trigger"; width: 100px; height: 30px }
-                box @part(content) { key: "bar-panel"; width: 100px; height: 30px
-                    box @part(item) { key: "bar-item"; width: 100px; height: 30px }
+            menu as export part entry {
+                row(key: "bar-trigger", w: 100px, h: 30px) as export part trigger
+                row(key: "bar-panel", w: 100px, h: 30px) as export part content {
+                    row(key: "bar-item", w: 100px, h: 30px) as export part item
                 }
             }
         }
-        box { height: 60px }
+        row(h: 60px)
         context_menu {
-            box @part(trigger) { key: "zone"; width: 120px; height: 40px }
-            box @part(content) { key: "context-panel"; width: 100px; height: 30px
-                box @part(item) { key: "context-item"; width: 100px; height: 30px }
+            row(key: "zone", w: 120px, h: 40px) as export part trigger
+            row(key: "context-panel", w: 100px, h: 30px) as export part content {
+                row(key: "context-item", w: 100px, h: 30px) as export part item
             }
         }
     }
@@ -606,35 +607,49 @@ extern retain_slot: Bool
 extern motion: Bool
 extern swipe_side: String
 keyframes fade {
-    from { opacity: 1 }
-    to { opacity: 0 }
+    from {
+        opacity : 1
+    }
+    to {
+        opacity : 0
+    }
 }
-style (.exiting) {
-    @animation(track: "fade", frames: fade, duration: 180.0ms, curve: "linear", phase: "exit")
-}
-template Main {
-    col { width: 640px; height: 400px
-        button { key: "before"; width: 110px; height: 30px }
-        col { key: "wrapper"
-            toast_viewport { key: "deck"; width: 140px; default-expanded: true; visible-count: 3
-                flex-direction: "column"; gap: 16px; pointer-filter: "ignore-self"
-                swipe-direction: swipe_side; swipe-motion: motion
-                row @part(item) { key: "slot-a"; class: "exiting"; width: 140px; height: 40px
-                    box { key: "body-a"; width: 100px; height: 40px }
-                    button @part(toast-dismiss) { key: "dismiss-a"; width: 40px; height: 40px }
+export component Main() {
+    col(w: 640px, h: 400px) {
+        button(key: "before", w: 110px, h: 30px)
+        col(key: "wrapper") {
+            ToastDeck {
+                row(key: "slot-a", w: 140px, h: 40px) as export part item
+                    @animation(track: "fade", frames: fade, duration: 180ms, curve: .linear, phase: .exit) {
+                    row(key: "body-a", w: 100px, h: 40px)
+                    button(key: "dismiss-a", w: 40px, h: 40px) as export part toast_dismiss
                 }
                 if (retain_slot) {
-                    row @part(item) { key: "slot-b"; width: 140px; height: 40px
-                        button @part(toast-dismiss) { key: "dismiss-b"; width: 40px; height: 40px }
+                    row(key: "slot-b", w: 140px, h: 40px) as export part item {
+                        button(key: "dismiss-b", w: 40px, h: 40px) as export part toast_dismiss
                     }
                 }
-                row @part(item) { key: "slot-c"; width: 140px; height: 40px
-                    button @part(toast-dismiss) { key: "dismiss-c"; width: 40px; height: 40px }
+                row(key: "slot-c", w: 140px, h: 40px) as export part item {
+                    button(key: "dismiss-c", w: 40px, h: 40px) as export part toast_dismiss
                 }
             }
         }
-        button { key: "after"; width: 110px; height: 30px }
+        button(key: "after", w: 110px, h: 30px)
     }
+}
+component ToastDeck() wraps headless::ToastViewport {
+            col(
+                key: "deck",
+                w: 140px,
+                default_expanded: true,
+                visible_count: 3,
+                gap: 16px,
+                swipe_direction: swipe_side,
+                swipe_motion: motion,
+                hit: .passthrough,
+            ) {
+                slot
+            }
 }
 "#;
 
@@ -921,7 +936,7 @@ fn changing_swipe_direction_or_motion_retires_the_swipe_and_its_offset() {
 #[test]
 fn outside_click_closing_submenu_chain_emits_one_root_dismiss() {
     let source = MENUS
-        .replace("template Main", "action dismissed()\ntemplate Main")
+        .replace("@fret(1)", "@fret(1)\naction dismissed()")
         .replace(
             "key: \"main-panel\";",
             "key: \"main-panel\"; on dismiss => emit dismissed();",

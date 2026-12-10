@@ -2,7 +2,7 @@ use crate::common::center;
 
 use std::time::Duration;
 
-use fret_base::{BaseRuntime, CONTROL_TAGS, TreeRow, TreeViewSkin};
+use fret_base::{BaseRuntime, TreeRow};
 use fret_core::{
     ChangeSource, EditMode, InputEvent, KeyCode, KeyStroke, Modifiers, PointerButton, PointerId,
     UiAction, UiTree, UiValue,
@@ -22,42 +22,32 @@ fn drag_number_ctrl_click_edits_directly_wrap_around_and_relative_operators() {
 @fret(1)
 state angle: Number = 350.0
 state single: Number = 20.0
-template Main {
-    col { width: 400px; height: 300px; gap: 8px;
-        drag_number &angle_ctrl {
-            key: "angle"
-            value <=> angle
-            min: 0.0
-            max: 360.0
-            step: 1.0
-            wrap-around: true
-            box @part(handle) { key: "angle_handle"; width: 120px; height: 32px; }
-            text_input @part(input) { key: "angle_input"; width: 120px; height: 32px; }
+extern host_single: Number
+extern host_mixed: Number?
+export component Main() {
+    col(w: 400px, h: 300px, gap: 8px) {
+        drag_number &angle_ctrl(
+            key: "angle",
+            value <=> angle,
+            min: 0.0,
+            max: 360.0,
+            step: 1.0,
+            wrap_around: true,
+        ) {
+            row(key: "angle_handle", w: 120px, h: 32px) as export part handle
+            text_input(key: "angle_input", w: 120px, h: 32px) as export part input
         }
-        drag_number &single_ctrl {
-            key: "single"
-            value <=> single
-            min: -100.0
-            max: 100.0
-            scrub-input: true
-            box @part(handle) { key: "single_handle"; width: 120px; height: 32px; }
-            text_input @part(input) { key: "single_input"; width: 120px; height: 32px; }
+        drag_number &single_ctrl(key: "single", value <=> single, min: -100.0, max: 100.0, scrub_input: true) {
+            row(key: "single_handle", w: 120px, h: 32px) as export part handle
+            text_input(key: "single_input", w: 120px, h: 32px) as export part input
         }
-        drag_number &rel_ctrl {
-            key: "rel"
-            value <=> host_single
-            relative: true
-            min: -100.0
-            max: 100.0
-            box @part(handle) { key: "rel_handle"; width: 120px; height: 32px; }
-            text_input @part(input) { key: "rel_input"; width: 120px; height: 32px; }
+        drag_number &rel_ctrl(key: "rel", value <=> host_single, relative: true, min: -100.0, max: 100.0) {
+            row(key: "rel_handle", w: 120px, h: 32px) as export part handle
+            text_input(key: "rel_input", w: 120px, h: 32px) as export part input
         }
-        drag_number &mixed_ctrl {
-            key: "mixed"
-            value <=> host_mixed
-            relative: true
-            box @part(handle) { key: "mixed_handle"; width: 120px; height: 32px; }
-            text_input @part(input) { key: "mixed_input"; width: 120px; height: 32px; }
+        drag_number &mixed_ctrl(key: "mixed", value <=> host_mixed, relative: true) {
+            row(key: "mixed_handle", w: 120px, h: 32px) as export part handle
+            text_input(key: "mixed_input", w: 120px, h: 32px) as export part input
         }
     }
 }
@@ -291,39 +281,30 @@ fn tree_view_visible_span_external_transfer_drop_and_spring_load_expand() {
     const ASSET_KIND: DragKindId = DragKindId(91);
     let source = r#"
 @fret(1)
-action on_drop(Object) = "tree.drop"
-template Main {
-    col { width: 320px; height: 240px;
-        box &drag_chip { key: "drag_chip"; width: 100px; height: 28px; }
-        tree_view &tv {
-            key: "tv"
-            width: 300px
-            height: 72px
-            row-height: 24px
-            on drop(payload) => emit on_drop(payload)
-            scroll_view {
-                key: "scroll"
-                width: 300px
-                height: 72px
-                host_slot @part(content) {
-                    key: "content"
-                    width: 100%
-                    flex-direction: "column"
-                }
+action on_drop(external: Bool, kind: u64, handles: List<u64>, text: String?, target: String, zone: String) = "tree.drop"
+component AssetTree() wraps headless::TreeView {
+    event drop(external: Bool, kind: u64, handles: List<u64>, text: String?, target: String, zone: String)
+    col(key: "tv", w: 300px, h: 72px, row_height: 24, row_template: "Row", row_capacity: 5, external_drop_kind: 91) {
+        scroll_view(key: "scroll", w: 300px, h: 72px, axis: .y) {
+            host_slot(key: "content", w: .fill, h: .fit) as part content
+        }
+    }
+}
+export component Main() {
+    col(w: 320px, h: 240px) {
+        row &drag_chip(key: "drag_chip", w: 100px, h: 28px)
+        AssetTree {
+            on drop(external: external, kind: kind, handles: handles, text: text, target: target, zone: zone) => {
+                emit on_drop(external: external, kind: kind, handles: handles, text: text, target: target, zone: zone)
             }
         }
     }
 }
-"#;
-    let row_source = r#"
-@fret(1)
-template Row {
-    state row_key: RowKey = ""
+export component Row() {
+    state row_key: String = ""
     state label: String = ""
-    box @part(item) {
-        width: 100%
-        height: 24px
-        text { value: label }
+    row(w: 100%, h: 24px) as export part item {
+        text(label)
     }
 }
 "#;
@@ -343,15 +324,6 @@ template Row {
     let root = mount.root();
     let tv_node = tree.find_by_key(root, "tv").unwrap();
     let tv_id = runtime.control(tv_node).unwrap();
-
-    let row_module = parse_blueprint(row_source)
-        .unwrap()
-        .compile(CONTROL_TAGS)
-        .unwrap();
-    let skin = TreeViewSkin::new(row_module, "Row", 5).with_external_drop_kind(ASSET_KIND);
-    runtime
-        .set_tree_view_skin(&mut tree, &mut store, &mount, tv_id, skin)
-        .unwrap();
 
     let mut rows = vec![TreeRow::new("folder", "Folder")];
     rows.push(TreeRow {

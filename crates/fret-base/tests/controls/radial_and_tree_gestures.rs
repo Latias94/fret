@@ -43,7 +43,7 @@ export component Main() {
     }
 }
 export component Row() {
-    state row_key: RowKey = 0
+    state row_key: String = ""
     state label: String = ""
     row(w: 200px, h: 24px) as export part item {
         row(key: "toggle", w: 28px, h: 24px, checked: (label == "Checked")) as export part toggle

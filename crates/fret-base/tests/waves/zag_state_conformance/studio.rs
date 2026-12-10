@@ -10,19 +10,28 @@ use super::Scene;
 fn vector_scene(baseline: UiValue, locked: bool, overrides: &[&str]) -> Scene {
     let dimension = overrides.len();
     let axes = ["x", "y", "z", "w"];
-    let mut source =
-        format!("@fret(1)\nextern position: Vec{dimension}\ntemplate Main {{\nrow {{\n");
+    let fields = axes[..dimension]
+        .iter()
+        .map(|axis| format!("{axis}: Number"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut source = format!(
+        "@fret(1)\nstruct Vec{dimension} {{ {fields} }}\nextern position: Vec{dimension}\nexport component Main() {{\nrow {{\n"
+    );
     for (axis, properties) in axes.into_iter().zip(overrides) {
         use std::fmt::Write;
         write!(
             source,
             r#"
-            drag_number {{
-                key: "{axis}"; value <=> position.{axis}; scrub-group: "position"
-                proportional: {locked}; drag-speed: 0.125; flex-direction: "column"
+            drag_number(
+                key: "{axis}", value <=> position.{axis}, scrub_group: "position",
+                proportional: {locked}, drag_speed: 0.125,
                 {properties}
-                box @part(handle) {{ key: "{axis}_handle"; width: 60px; height: 30px }}
-                text_input @part(input) {{ width: 60px; height: 30px }}
+            ) {{
+                col {{
+                    row(key: "{axis}_handle", w: 60px, h: 30px) as export part handle
+                    text_input(w: 60px, h: 30px) as export part input
+                }}
             }}
         "#
         )
@@ -118,7 +127,7 @@ fn horizontal_proportional_scrub_scales_two_three_and_four_axes_as_one_transacti
         ),
         (
             UiValue::Vec4([2.0, 4.0, 6.0, 8.0]),
-            &(["", "read-only: true", "disabled: true", ""])[..],
+            &(["", "read_only: true", "disabled: true", ""])[..],
             &([2.0, 4.0, 6.0, 8.0])[..],
             &([4.0, 4.0, 6.0, 16.0])[..],
         ),
@@ -136,7 +145,7 @@ fn horizontal_proportional_scrub_scales_two_three_and_four_axes_as_one_transacti
             ])
             .zip(overrides)
             .filter_map(|((axis, channel), properties)| {
-                (!matches!(*properties, "read-only: true" | "disabled: true"))
+                (!matches!(*properties, "read_only: true" | "disabled: true"))
                     .then_some((*axis, channel))
             })
             .collect();

@@ -17,7 +17,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, PathId, UiValue, parse_blueprint,
-    patch::{CustomTagSpec, MountDelta, MountOptions, MountedBlueprint, patch_blueprint},
+    patch::{CustomTagSpec, MountDelta, MountOptions, MountedBlueprint},
     schema::PartSpec,
 };
 
@@ -542,11 +542,11 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
     let rebound = SOURCE
         .replace("playback", "alternate")
         .replace("&handle", "&new_handle");
-    patch_blueprint(
+    store.reload_mount_with(
         &mut tree,
-        &mut store,
         &mut mount,
         parse_blueprint(&rebound).unwrap(),
+        &mut (),
     )
     .unwrap();
     scrubber.sync(&mut tree, &mut store, &mut mount);
@@ -561,11 +561,11 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
     assert_ne!(scrubber.parts.part(HANDLE), Some(handle));
 
     let local = rebound.replace("value <=> alternate", "default_value: 5.0");
-    patch_blueprint(
+    store.reload_mount_with(
         &mut tree,
-        &mut store,
         &mut mount,
         parse_blueprint(&local).unwrap(),
+        &mut (),
     )
     .unwrap();
     scrubber.sync(&mut tree, &mut store, &mut mount);
@@ -965,11 +965,11 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
     ));
     assert_eq!(tree.focus_on_pointer(handle), FocusOnPointer::KeepPrior);
     let rebound = source.replace("row &wrapper", "nested &wrapper");
-    patch_blueprint(
+    store.reload_mount_with(
         &mut tree,
-        &mut store,
         &mut mount,
         parse_blueprint(&rebound).unwrap(),
+        &mut (),
     )
     .unwrap();
     let wrapper = find_by_key(&tree, &store, &mount, root, "wrapper").unwrap();
@@ -1005,11 +1005,11 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
         Projection::default(),
     ));
 
-    patch_blueprint(
+    store.reload_mount_with(
         &mut tree,
-        &mut store,
         &mut mount,
         parse_blueprint(&source).unwrap(),
+        &mut (),
     )
     .unwrap();
     let delta = mount.take_delta(&mut store);

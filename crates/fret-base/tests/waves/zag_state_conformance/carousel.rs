@@ -10,18 +10,16 @@ use super::Scene;
 
 const SOURCE: &str = r#"@fret(1)
 extern current: Int
-action page_request(Value?)
-template Main {
+action page_request(Int)
+export component Main() {
     col {
-        carousel {
-            key: "carousel"; flex-direction: "column"; width: 150px
-            wrap: true; autoplay: 100; page: current
+        carousel(key: "carousel", w: 150px, wrap: true, autoplay: 100, page: current) {
             on change(value) => emit page_request(value)
-            button @part(autoplay-toggle) { key: "autoplay"; width: 80px; height: 24px }
-            box @part(slide) { width: 150px; height: 60px }
-            box @part(slide) { width: 150px; height: 60px }
+            button(key: "autoplay", w: 80px, h: 24px) as export part autoplay_toggle
+            row(w: 150px, h: 60px) as export part slide
+            row(w: 150px, h: 60px) as export part slide
         }
-        button("Outside") { key: "outside"; width: 300px; height: 30px }
+        button(key: "outside", value: "Outside", w: 300px, h: 30px)
     }
 }
 "#;
@@ -202,8 +200,16 @@ fn carousel_pause_api_releases_the_deadline_and_resumes_from_the_sampled_time() 
 
 #[test]
 fn carousel_clickable_card_taps_and_horizontal_drags_are_exclusive() {
-    let source = SOURCE.replace("action page_request(Value?)", "action page_request(Value?)\naction activated()")
-        .replace("box @part(slide) { width: 150px; height: 60px }", "box @part(slide) { width: 150px; height: 60px; button { key: \"card\"; width: 150px; height: 60px; on click => emit activated() } }");
+    let source = SOURCE
+        .replace("@fret(1)", "@fret(1)\naction activated()")
+        .replace(
+            "row(w: 150px, h: 60px) as export part slide",
+            r#"row(w: 150px, h: 60px) as export part slide {
+                button(key: "card", w: 150px, h: 60px) {
+                    on click => emit activated()
+                }
+            }"#,
+        );
     let mut scene = Scene::new(&source, &[("current", 1.into())]);
     scene.click("card");
     assert!(

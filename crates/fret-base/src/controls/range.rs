@@ -9,7 +9,7 @@ use fret_core::{
         ArenaCandidateId, CandidateState, ControlKeys, DragAxis, GestureCollector,
         GestureRegistration, GestureSpec, OwnerStamp, PointerLockCursor, SequencePhase,
     },
-    layout::{AlignItems, AxisSizing, ContainerTopology, FlexDirection, Length, Position},
+    layout::{AxisSizing, ContainerTopology, FlexDirection, Length, Position},
     semantics::{
         Orientation, SemanticActionRequest, SemanticsActions as A, SemanticsNumeric,
         SemanticsRole as Role,
@@ -554,6 +554,84 @@ struct Split {
     accepted: Option<(u32, f64)>,
     collapsed: bool,
     last_expanded: Option<f64>,
+    layout: Option<Box<SplitLayout>>,
+}
+
+#[derive(Debug)]
+struct SplitLayout {
+    axis: Orientation,
+    topology: Option<LayoutOverride<Option<ContainerTopology>>>,
+    handle: Option<OccupantId>,
+    panes: [Option<LayoutOverride<Option<AxisSizing>>>; 2],
+}
+
+#[derive(Debug)]
+struct LayoutOverride<T> {
+    occupant: OccupantId,
+    authored: T,
+    applied: T,
+}
+
+impl<T: Copy + PartialEq> LayoutOverride<T> {
+    fn apply(
+        active: &mut Option<Self>,
+        tree: &mut UiTree,
+        target: Option<NodeId>,
+        field: impl Fn(&mut fret_core::NodeStyle) -> &mut T,
+        next: T,
+    ) {
+        let occupant = target.and_then(|node| tree.occupant_id(node));
+        if active.as_ref().is_some_and(|old| Some(old.occupant) != occupant) {
+            Self::clear(active, tree, &field);
+        }
+        let Some(occupant) = occupant else {
+            return;
+        };
+        let Some(mut style) = tree.style(occupant.node) else {
+            return;
+        };
+        let current = *field(&mut style);
+        let authored = active
+            .as_ref()
+            .filter(|old| old.applied == current)
+            .map_or(current, |old| old.authored);
+        if current != next {
+            let _ = tree.node_mut(occupant.node).and_then(|mut node| {
+                node.edit_style(|style| *field(style) = next)
+            });
+        }
+        *active = (authored != next).then_some(Self { occupant, authored, applied: next });
+    }
+
+    fn clear(
+        active: &mut Option<Self>,
+        tree: &mut UiTree,
+        field: impl Fn(&mut fret_core::NodeStyle) -> &mut T,
+    ) {
+        if let Some(old) = active.take()
+            && old.occupant.is_live_in(tree)
+            && tree.style(old.occupant.node).is_some_and(|mut style| *field(&mut style) == old.applied)
+        {
+            let _ = tree.node_mut(old.occupant.node).and_then(|mut node| {
+                node.edit_style(|style| *field(style) = old.authored)
+            });
+        }
+    }
+}
+
+fn axis_field(axis: Orientation, style: &mut fret_core::NodeStyle) -> &mut Option<AxisSizing> {
+    match axis {
+        Orientation::Horizontal => &mut style.w,
+        Orientation::Vertical => &mut style.h,
+    }
+}
+
+impl SplitLayout {
+    fn clear_panes(&mut self, tree: &mut UiTree) {
+        for pane in &mut self.panes {
+            LayoutOverride::clear(pane, tree, |style| axis_field(self.axis, style));
+        }
+    }
 }
 
 impl Split {
@@ -1045,53 +1123,61 @@ impl Range {
                 }
             }
             Model::Split(split) => {
-                let (direction, topology) = match self.axis {
-                    Orientation::Horizontal => (FlexDirection::Row, ContainerTopology::Row),
-                    Orientation::Vertical => (FlexDirection::Column, ContainerTopology::Col),
-                };
-                if tree.style(root).is_some_and(|style| {
-                    style.flex_direction != direction
-                        || style.topology.is_some_and(|current| current != topology)
-                }) {
-                    let _ = tree.node_mut(root).and_then(|mut node| {
-                        node.edit_style(|style| {
-                            style.flex_direction = direction;
-                            if style.topology.is_some() {
-                                style.topology = Some(topology);
-                                style.align_items = AlignItems::STRETCH;
-                            }
-                        })
-                    });
-                }
-                if let Some(handle) = part(HANDLE)
-                    && tree
-                        .style(handle)
-                        .is_some_and(|style| style.flex_shrink != 0.0)
-                {
-                    let _ = tree
-                        .node_mut(handle)
-                        .and_then(|mut node| node.edit_style(|style| style.flex_shrink = 0.0));
-                }
                 split.backwards = horizontal_reversed(self.axis, is_rtl(tree, root));
                 let ratio = split.numeric(self.step, scalar(value).unwrap_or(0.5)).value;
                 let minima = split
                     .scaled_minima()
                     .map_or(split.minimum, |(_, minima)| minima);
+                let layout = split.layout.get_or_insert_with(|| Box::new(SplitLayout {
+                    axis: self.axis,
+                    topology: None,
+                    handle: None,
+                    panes: [None, None],
+                }));
+                if layout.axis != self.axis {
+                    layout.clear_panes(tree);
+                    layout.axis = self.axis;
+                }
+                let topology = match self.axis {
+                    Orientation::Horizontal => ContainerTopology::Row,
+                    Orientation::Vertical => ContainerTopology::Col,
+                };
+                let topology = if tree.style(root).is_some_and(|style| {
+                    style.topology == Some(ContainerTopology::Flow)
+                        && style.flex_direction
+                            == match self.axis {
+                                Orientation::Horizontal => FlexDirection::Row,
+                                Orientation::Vertical => FlexDirection::Column,
+                            }
+                }) {
+                    ContainerTopology::Flow
+                } else {
+                    topology
+                };
+                LayoutOverride::apply(
+                    &mut layout.topology,
+                    tree,
+                    Some(root),
+                    |style| &mut style.topology,
+                    Some(topology),
+                );
+                let handle = part(HANDLE).and_then(|node| tree.occupant_id(node));
+                if layout.handle != handle {
+                    clear_split_cursor(&mut layout.handle, tree);
+                    layout.handle = handle;
+                }
                 for (index, (pane, grow)) in [part(FIRST), part(SECOND)]
                     .into_iter()
                     .zip([ratio, 1.0 - ratio])
                     .enumerate()
                 {
-                    if let Some(pane) = pane {
-                        sync_pane(
-                            tree,
-                            pane,
-                            self.axis,
-                            grow as f32,
-                            minima[index],
-                            split.maximum[index],
-                        );
-                    }
+                    LayoutOverride::apply(
+                        &mut layout.panes[index],
+                        tree,
+                        pane,
+                        |style| axis_field(self.axis, style),
+                        Some(pane_sizing(grow, minima[index], split.maximum[index])),
+                    );
                 }
             }
             Model::Bar(bar) => {
@@ -1144,6 +1230,32 @@ impl Range {
                     }
                     axes[index] = scroll;
                 }
+            }
+        }
+    }
+
+    pub(crate) fn clear_part_layout(&mut self, tree: &mut UiTree, part: PartId) {
+        if let Model::Split(split) = &mut self.model
+            && let Some(layout) = &mut split.layout
+        {
+            let axis = layout.axis;
+            let pane = match part {
+                FIRST => &mut layout.panes[0],
+                SECOND => &mut layout.panes[1],
+                HANDLE => return clear_split_cursor(&mut layout.handle, tree),
+                _ => return,
+            };
+            LayoutOverride::clear(pane, tree, |style| axis_field(axis, style));
+        }
+    }
+
+    pub(crate) fn clear_layout(&mut self, tree: &mut UiTree) {
+        if let Model::Split(split) = &mut self.model {
+            split.extent = None;
+            if let Some(mut layout) = split.layout.take() {
+                clear_split_cursor(&mut layout.handle, tree);
+                layout.clear_panes(tree);
+                LayoutOverride::clear(&mut layout.topology, tree, |style| &mut style.topology);
             }
         }
     }
@@ -1902,68 +2014,21 @@ fn resolve_length(length: Length, extent: f32) -> f32 {
     }
 }
 
-fn sync_pane(
-    tree: &mut UiTree,
-    node: NodeId,
-    axis: Orientation,
-    grow: f32,
-    minimum: f64,
-    maximum: Option<f64>,
-) {
-    let axis_fields = |style: &fret_core::NodeStyle| match axis {
-        Orientation::Horizontal => [style.min_width, style.max_width],
-        Orientation::Vertical => [style.min_height, style.max_height],
-    };
-    let minimum = Length::Px(minimum.min(f64::from(f32::MAX)) as f32);
-    let maximum = maximum.map_or(Length::Auto, |value| {
-        Length::Px(value.min(f64::from(f32::MAX)) as f32)
-    });
-    let zero = Length::Px(0.0);
-    let grow = grow * 2.0;
-    let slot = AxisSizing::ClampFr {
-        min: minimum,
-        fr: grow,
-        max: (maximum != Length::Auto).then_some(maximum),
-    };
-    if tree
-        .style(node)
-        .is_some_and(|style| style.topology.is_some())
-    {
-        let current = tree.style(node).and_then(|style| match axis {
-            Orientation::Horizontal => style.w,
-            Orientation::Vertical => style.h,
-        });
-        if current != Some(slot) {
-            let _ = tree.node_mut(node).and_then(|mut node| {
-                node.edit_style(|style| match axis {
-                    Orientation::Horizontal => style.w = Some(slot),
-                    Orientation::Vertical => style.h = Some(slot),
-                })
-            });
-        }
-        return;
+fn pane_sizing(grow: f64, minimum: f64, maximum: Option<f64>) -> AxisSizing {
+    let pixels = |value: f64| Length::Px(value.min(f64::from(f32::MAX)) as f32);
+    AxisSizing::ClampFr {
+        min: pixels(minimum),
+        fr: (grow * 2.0) as f32,
+        max: maximum.map(pixels),
     }
-    if tree.style(node).is_some_and(|style| {
-        style.flex_basis != zero
-            || style.flex_grow != grow
-            || axis_fields(&style) != [minimum, maximum]
-    }) {
-        let _ = tree.node_mut(node).and_then(|mut node| {
-            node.edit_style(|style| {
-                style.flex_basis = zero;
-                style.flex_grow = grow;
-                match axis {
-                    Orientation::Horizontal => {
-                        style.min_width = minimum;
-                        style.max_width = maximum;
-                    }
-                    Orientation::Vertical => {
-                        style.min_height = minimum;
-                        style.max_height = maximum;
-                    }
-                }
-            })
-        });
+}
+
+fn clear_split_cursor(handle: &mut Option<OccupantId>, tree: &mut UiTree) {
+    if let Some(handle) = handle.take()
+        && handle.is_live_in(tree)
+        && let Ok(mut node) = tree.node_mut(handle.node)
+    {
+        let _ = node.set_cursor(None);
     }
 }
 
@@ -2160,7 +2225,7 @@ impl BaseRuntime {
                     && let Model::Split(split) = &mut range.model
                 {
                     // Before the first layout, Core's bounds contain default zero rectangles.
-                    split.extent = tree
+                    let extent = tree
                         .content_bounds(root)
                         .zip(handle.and_then(|handle| tree.bounds(handle)))
                         .map(|(container, handle)| {
@@ -2172,6 +2237,11 @@ impl BaseRuntime {
                                 (extent - segment(handle, range.axis)[1] - 2.0 * gap).max(0.0),
                             )
                         });
+                    let backwards = horizontal_reversed(range.axis, is_rtl(tree, root));
+                    if split.extent == extent && split.backwards == backwards {
+                        continue;
+                    }
+                    split.extent = extent;
                 }
                 self.project(tree, id);
             }

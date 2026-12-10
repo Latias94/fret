@@ -120,6 +120,7 @@ pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
         PropSpec::new("selection-mode", PropType::Enum(&["single", "multiple"])),
         PropSpec::new("indentation", PropType::Scalar),
         PropSpec::new("drag-kind", PropType::Value(ValueKind::I64)),
+        PropSpec::new("external-drop-kind", PropType::Value(ValueKind::I64)),
         PropSpec::new("activate-on-click", PropType::Value(ValueKind::Bool)),
         PropSpec::new("swipe-toggle", PropType::Bool),
     ],
@@ -281,13 +282,19 @@ impl TreeViewSkin {
         let overscan = usize::try_from(integer("row-overscan").unwrap_or(2).max(0))
             .unwrap_or(usize::MAX)
             .min(capacity.unwrap_or(Self::DEFAULT_ROW_BUDGET) - 1);
+        let external_drop_kinds = integer("external-drop-kind")
+            .and_then(|value| u32::try_from(value).ok())
+            .map(DragKindId)
+            .filter(|kind| !matches!(*kind, DragKindId::DOCK | DragKindId::EXTERNAL_FILES))
+            .into_iter()
+            .collect();
         Some(Self {
             module: Arc::clone(module),
             template: template.into(),
             capacity,
             overscan,
             drag_kind: None,
-            external_drop_kinds: SmallVec::new(),
+            external_drop_kinds,
         })
     }
 

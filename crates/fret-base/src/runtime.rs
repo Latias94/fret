@@ -1485,6 +1485,8 @@ impl BaseRuntime {
             disclosure.keys.remove(&node);
         } else if let Behavior::SlotTransfer(transfer) = &mut control.behavior {
             transfer.keys.remove(&node);
+        } else if let Behavior::Range(range) = &mut control.behavior {
+            range.clear_part_layout(tree, owner.part);
         }
         self.owners.remove(&node);
         if let Some(projector) = &self.projector {
@@ -1536,7 +1538,8 @@ impl BaseRuntime {
                 self.retire_form(tree, id);
                 false
             }
-            Behavior::Range(_) => {
+            Behavior::Range(range) => {
+                range.clear_layout(tree);
                 if !reset {
                     self.ranges.remove(&id);
                 }

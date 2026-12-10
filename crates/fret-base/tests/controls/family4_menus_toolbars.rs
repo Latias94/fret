@@ -1270,7 +1270,7 @@ fn delegated_submenu_tab_is_stale_if_the_submenu_reopens_before_the_parent_recei
 fn menubar_press_drag_switch_waits_for_slop_and_selects_in_the_new_panel() {
     let source = SOURCE
         .replace("menu_item_radio &two(", "menu_item_checkbox &two(")
-        .replace("value: two", "default_value: false");
+        .replace("group: \"mode\",\n                                a11y_label: \"Two\",\n                                value: two,", "a11y_label: \"Two\",\n                                default_value: false,");
     let mut ui = Ui::new(&source);
     let id = PointerId::Mouse;
     let button = PointerButton::Primary;
@@ -1314,7 +1314,7 @@ fn menubar_press_drag_switch_waits_for_slop_and_selects_in_the_new_panel() {
 fn menubar_transfers_capture_to_the_panel_for_the_mouse_that_pressed() {
     let source = SOURCE
         .replace("menu_item_radio &two(", "menu_item_checkbox &two(")
-        .replace("value: two", "default_value: false");
+        .replace("group: \"mode\",\n                                a11y_label: \"Two\",\n                                value: two,", "a11y_label: \"Two\",\n                                default_value: false,");
     let mut ui = Ui::new(&source);
     let root = ui.root();
     let owner = InputDeviceId(1);

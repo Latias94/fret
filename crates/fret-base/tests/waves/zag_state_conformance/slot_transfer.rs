@@ -15,23 +15,29 @@ const INVENTORY: &str = r#"@fret(1)
 extern item: RowKey
 extern refused_preview: Bool
 extern refused_drop: Bool
+struct Transfer { from: RowKey; to: RowKey }
 action picked(RowKey)
-action previewed(Object)
-action moved(Object)
+action previewed(Transfer)
+action moved(Transfer)
 action cancelled(RowKey)
-template Main {
-    slot_transfer {
-        key: "inventory"
-        preview-rejected: refused_preview
-        drop-rejected: refused_drop
-        on pickup(key) => emit picked(key)
-        on preview(payload) => emit previewed(payload)
-        on transfer(payload) => emit moved(payload)
-        on cancel(key) => emit cancelled(key)
+component Inventory() wraps headless::SlotTransfer {
+    event pickup(key: RowKey)
+    event preview(from: RowKey, to: RowKey)
+    event transfer(from: RowKey, to: RowKey)
+    event cancel(key: RowKey)
+    row(key: "inventory", preview_rejected: refused_preview, drop_rejected: refused_drop) {
         row {
-            box @part(slot) { key: "source"; item-key: item; width: 80px; height: 32px }
-            box @part(slot) { key: "text"; item-key: "7"; width: 80px; height: 32px }
+            row(key: "source", item_key: item, w: 80px, h: 32px) as export part slot
+            row(key: "text", item_key: "7", w: 80px, h: 32px) as export part slot
         }
+    }
+}
+export component Main() {
+    Inventory {
+        on pickup(key: key) => emit picked(key)
+        on preview(from: source, to: destination) => emit previewed({ from: source, to: destination })
+        on transfer(from: source, to: destination) => emit moved({ from: source, to: destination })
+        on cancel(key: key) => emit cancelled(key)
     }
 }
 "#;

@@ -18,7 +18,7 @@ struct Fixture {
 impl Fixture {
     fn new(body: &str) -> Self {
         let source = format!(
-            "@fret(1)\nextern shown: Bool\nextern disabled: Bool\ntemplate Main {{ box {{ {body} }} }}"
+            "@fret(1)\nextern shown: Bool\nextern disabled: Bool\nexport component Main() {{ col {{ {body} }} }}"
         );
         Self::from_source(&source)
     }
@@ -98,14 +98,12 @@ impl Fixture {
 }
 
 const CONTROLLED_SELECT: &str = r#"
-    select &collection {
-        key: "collection"
-        open <=> shown
-        box &trigger @part(trigger) { key: "trigger"; width: 100px; height: 24px }
-        box @part(content) {
-            text @part(option) { key: "pecan"; item-key: "pecan"; value: "Pecan" }
-            text @part(option) { key: "pine"; item-key: "pine"; value: "Pine" }
-            text @part(option) { key: "iris"; item-key: "iris"; value: "Iris" }
+    select &collection(key: "collection", open <=> shown) {
+        row &trigger(key: "trigger", w: 100px, h: 24px) as export part trigger
+        col as export part content {
+            text("Pecan", key: "pecan", item_key: "pecan") as export part option
+            text("Pine", key: "pine", item_key: "pine") as export part option
+            text("Iris", key: "iris", item_key: "iris") as export part option
         }
     }
 "#;
@@ -146,27 +144,23 @@ fn controlled_select_accumulates_typeahead_while_open_receipt_is_pending() {
 #[test]
 fn open_palette_switch_to_registered_results_uses_current_query() {
     let source = r#"
-        @fret(1)
-        extern authored: Bool
-        template Main {
-            state query: String = "pin"
-            button &editor { key: "editor"; value: "Editor"; height: 24px }
-            command_palette &collection {
-                key: "collection"
-                query: query
-                authored-results: authored
-                box &popup @part(content) {
-                    key: "popup"
-                    text_input &search @part(input) { key: "search"; value <=> query; height: 24px; width: 160px }
-                    box @part(results) {
-                        if (authored) {
-                            text @part(option) { key: "authored"; item-key: "authored"; value: "Pine authored"; height: 24px }
-                        }
-                        text @part(option) { key: "command-slot"; height: 24px }
+    @fret(1)
+    extern authored: Bool
+    export component Main() {
+        state query: String = "pin"
+        button &editor(key: "editor", value: "Editor", h: 24px)
+        command_palette &collection(key: "collection", query: query, authored_results: authored) {
+            row &popup(key: "popup") as export part content {
+                text_input &search(key: "search", value <=> query, h: 24px, w: 160px) as export part input
+                row as export part results {
+                    if (authored) {
+                        text("Pine authored", key: "authored", item_key: "authored", h: 24px) as export part option
                     }
+                    text(key: "command-slot", h: 24px) as export part option
                 }
             }
         }
+    }
     "#;
     let mut fixture = Fixture::with_values(source, &[("authored", true.into())]);
     let authored = fixture.store.path("authored");
@@ -215,13 +209,11 @@ fn open_palette_switch_to_registered_results_uses_current_query() {
 fn combobox_enter_uses_eligible_fallback_after_cursor_item_is_disabled() {
     let mut fixture = Fixture::new(
         r#"
-        combobox &collection {
-            key: "collection"
-            default-value: null
-            text_input &search @part(input) { key: "search"; height: 24px; width: 160px }
-            box &popup @part(content) {
-                text @part(option) { key: "aster"; item-key: "aster"; value: "Aster"; height: 24px }
-                text @part(option) { key: "birch"; item-key: "birch"; value: "Birch"; disabled: disabled; height: 24px }
+        combobox &collection(key: "collection") {
+            text_input &search(key: "search", h: 24px, w: 160px) as export part input
+            col &popup as export part content {
+                text("Aster", key: "aster", item_key: "aster", h: 24px) as export part option
+                text("Birch", key: "birch", item_key: "birch", disabled: disabled, h: 24px) as export part option
             }
         }
     "#,
@@ -270,23 +262,27 @@ fn decomposed_hangul_prefix_matches_a_composed_label() {
 fn authored_palette_enter_activates_the_projected_fallback() {
     let mut fixture = Fixture::from_source(
         r#"
-        @fret(1)
-        extern disabled: Bool
-        action select(String) = "select"
-        template Main {
-            box {
-                button { key: "editor"; width: 80px; height: 24px }
-                command_palette { key: "collection"; authored-results: true
-                    box @part(content) {
-                        text_input @part(input) { key: "search"; width: 160px; height: 24px }
-                        box @part(results) {
-                            button @part(option) { key: "aster"; item-key: "aster"; value: "Aster"; height: 24px; on click => emit select("aster") }
-                            button @part(option) { key: "birch"; item-key: "birch"; value: "Birch"; height: 24px; disabled: disabled; on click => emit select("birch") }
+    @fret(1)
+    extern disabled: Bool
+    action select(String) = "select"
+    export component Main() {
+        row {
+            button(key: "editor", w: 80px, h: 24px)
+            command_palette(key: "collection", authored_results: true) {
+                row as export part content {
+                    text_input(key: "search", w: 160px, h: 24px) as export part input
+                    row as export part results {
+                        button(key: "aster", item_key: "aster", value: "Aster", h: 24px) as export part option {
+                            on click => emit select("aster")
+                        }
+                        button(key: "birch", item_key: "birch", value: "Birch", h: 24px, disabled: disabled) as export part option {
+                            on click => emit select("birch")
                         }
                     }
                 }
             }
         }
+    }
     "#,
     );
     let disabled = fixture.store.path("disabled");

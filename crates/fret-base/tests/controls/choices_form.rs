@@ -122,7 +122,7 @@ export component LedgerPage() {
                     }
                     field &amount(key: "amount", error: host_error) {
                         row as export part input {
-                            drag_number &weight(key: "weight", value <=> weight, minimum: 0, maximum: 100) {
+                            drag_number &weight(key: "weight", value <=> weight, min: 0, max: 100) {
                                 text_input(key: "weight-editor", h: 34px, w: 240px) as export part input
                             }
                         }

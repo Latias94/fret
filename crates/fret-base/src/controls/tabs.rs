@@ -798,6 +798,7 @@ impl Tabs {
             }
             if let Some(close) = tab.close {
                 activation(tree, close, FocusMode::Accessibility, ControlKeys::DELETE);
+                tree.set_control_pointer_focus(close, Some(tab.header));
                 let mut projection = Projection::default();
                 projection.attr("data-closable", if tab.closable { "true" } else { "false" });
                 projection.attr("data-dirty", if tab.dirty { "true" } else { "false" });
@@ -993,6 +994,9 @@ pub(crate) fn clear_part_focus(tree: &mut UiTree, node: NodeId, part: crate::Par
     }
     if matches!(part, TAB | PANEL | CLOSE) {
         tree.clear_logical_focus_item(node);
+    }
+    if part == CLOSE {
+        tree.set_control_pointer_focus(node, None);
     }
 }
 

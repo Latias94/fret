@@ -47,8 +47,8 @@ export component Main() {
                             drag_number &number(
                                 key: "number",
                                 default_value: 20,
-                                minimum: 0,
-                                maximum: 100,
+                                min: 0,
+                                max: 100,
                                 allow_empty: true,
                                 scrub_input: true,
                                 read_only: locked,
@@ -84,8 +84,8 @@ export component Main() {
         slider &slider(
             key: "slider",
             default_value: values,
-            minimum: 0,
-            maximum: 100,
+            min: 0,
+            max: 100,
             step: 1,
             large_step: 15,
             w: 240px,
@@ -608,7 +608,7 @@ fn releasing_snap_reanchors_linear_and_logarithmic_curves() {
         let source = FORM
             .replace("extern off", "extern reading: Number\nextern off")
             .replace("default_value: 20", "value <=> reading")
-            .replace("minimum: 0", "minimum: 1")
+            .replace("min: 0", "min: 1")
             .replace(
                 "scrub_input: true,",
                 &format!("scrub_input: true, snap_step: 10, log_scale: {logarithmic},"),
@@ -817,7 +817,7 @@ fn controlled_number(value: i64) -> String {
 component ControlledNumber() wraps headless::DragNumber {
     event change(Number?)
     drag_number(key: "number", value: CONTROLLED_VALUE,
-        minimum: 0, maximum: 100, allow_empty: true, scrub_input: true, read_only: locked) {
+        min: 0, max: 100, allow_empty: true, scrub_input: true, read_only: locked) {
         slot
     }
 }
@@ -828,8 +828,8 @@ export component Main()"#,
         r#"drag_number &number(
                                 key: "number",
                                 default_value: 20,
-                                minimum: 0,
-                                maximum: 100,
+                                min: 0,
+                                max: 100,
                                 allow_empty: true,
                                 scrub_input: true,
                                 read_only: locked,
@@ -1513,8 +1513,8 @@ component ControlledSlider() wraps headless::Slider {
     slider(
         key: "slider",
         value: values,
-        minimum: 0,
-        maximum: 100,
+        min: 0,
+        max: 100,
         step: 1,
         collision: "swap",
         w: 240px,

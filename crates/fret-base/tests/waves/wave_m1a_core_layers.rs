@@ -125,15 +125,15 @@ impl Scene {
 fn projected_toggle_is_a_spatial_navigation_and_recovery_candidate() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-        template Main {
-            row {
-                button { key: "start"; width: 40px; height: 32px }
-                toggle {
-                    box @part(trigger) { key: "toggle-trigger"; width: 40px; height: 32px }
-                }
+    @fret(1)
+    export component Main() {
+        row {
+            button(key: "start", w: 40px, h: 32px)
+            toggle {
+                row(key: "toggle-trigger", w: 40px, h: 32px) as export part trigger
             }
         }
+    }
     "#,
     );
     let trigger = scene.node("toggle-trigger");
@@ -151,18 +151,18 @@ fn projected_toggle_is_a_spatial_navigation_and_recovery_candidate() {
 fn popover_click_through_closes_and_activates_the_external_checkbox_once() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-        template Main {
-            row { gap: 180px
-                popover { key: "popover"; default-open: true
-                    box @part(trigger) { width: 80px; height: 32px }
-                    box @part(content) { key: "panel"; width: 96px; height: 64px }
-                }
-                checkbox { key: "checkbox"; default-value: false
-                    box @part(trigger) { key: "check"; width: 80px; height: 32px }
-                }
+    @fret(1)
+    export component Main() {
+        row(gap: 180px) {
+            popover(key: "popover", default_open: true) {
+                row(w: 80px, h: 32px) as export part trigger
+                row(key: "panel", w: 96px, h: 64px) as export part content
+            }
+            checkbox(key: "checkbox", default_value: false) {
+                row(key: "check", w: 80px, h: 32px) as export part trigger
             }
         }
+    }
     "#,
     );
     let panel = scene.node("panel");
@@ -180,17 +180,17 @@ fn popover_click_through_closes_and_activates_the_external_checkbox_once() {
 fn modal_backdrop_dismissal_blocks_background_checkbox_activation() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-        template Main {
-            col {
-                checkbox { key: "checkbox"; default-value: false
-                    box @part(trigger) { key: "check"; width: 80px; height: 32px }
-                }
-                dialog { default-open: true; dismiss-on-backdrop: true
-                    box @part(content) { key: "panel"; width: 96px; height: 64px }
-                }
+    @fret(1)
+    export component Main() {
+        col {
+            checkbox(key: "checkbox", default_value: false) {
+                row(key: "check", w: 80px, h: 32px) as export part trigger
+            }
+            dialog(default_open: true, dismiss_on_backdrop: true) {
+                row(key: "panel", w: 96px, h: 64px) as export part content
             }
         }
+    }
     "#,
     );
     let panel = scene.node("panel");
@@ -204,28 +204,26 @@ fn modal_backdrop_dismissal_blocks_background_checkbox_activation() {
 fn late_popover_close_receipt_preserves_a_new_child_dialog() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-        extern parent_open: Bool = "parent_open"
-        extern child_open: Bool = "child_open"
-        action request_close(Bool) = "request_close"
-        template Main {
-            box {
-                popover {
-                    key: "parent"; open: parent_open
-                    on open_change(open) => emit request_close(open)
-                    button @part(trigger) { key: "anchor"; width: 80px; height: 32px }
-                    col @part(content) { key: "parent-panel"; width: 180px; height: 100px
-                        dialog {
-                            open <=> child_open
-                            button @part(trigger) { width: 96px; height: 32px }
-                            box @part(content) { key: "child-panel"; width: 125px; height: 72px
-                                button @part(close) { key: "close"; width: 60px; height: 30px }
-                            }
+    @fret(1)
+    extern parent_open: Bool = "parent_open"
+    extern child_open: Bool = "child_open"
+    action request_close(Bool) = "request_close"
+    export component Main() {
+        row {
+            popover(key: "parent", open: parent_open) {
+                on open_change(open) => emit request_close(open)
+                button(key: "anchor", w: 80px, h: 32px) as export part trigger
+                col(key: "parent-panel", w: 180px, h: 100px) as export part content {
+                    dialog(open <=> child_open) {
+                        button(w: 96px, h: 32px) as export part trigger
+                        row(key: "child-panel", w: 125px, h: 72px) as export part content {
+                            button(key: "close", w: 60px, h: 30px) as export part close
                         }
                     }
                 }
             }
         }
+    }
     "#,
     );
     scene.set("parent_open", true);
@@ -286,33 +284,30 @@ fn late_popover_close_receipt_preserves_a_new_child_dialog() {
 #[test]
 fn read_only_dialog_releases_focus_when_its_close_wrapper_becomes_unavailable() {
     for prop in [
-        r#"display: blocked ? "none" : "flex""#,
-        "aria-hidden: blocked",
+        "display: blocked ? .none : .auto",
+        "aria_hidden: blocked",
         "disabled: blocked",
     ] {
         let mut scene = Scene::new(&format!(
             r#"
-            @fret(1)
-            extern shown: Bool = "shown"
-            extern blocked: Bool = "blocked"
-            action close() = "close"
-            template Main {{
-                col {{
-                    button {{ key: "background"; width: 80px; height: 32px }}
-                    dialog {{
-                        key: "dialog"; open: shown
-                        dismiss-on-escape: false; dismiss-on-backdrop: false
-                        box @part(content) {{ key: "panel"; width: 200px; height: 100px
-                            box {{ {prop}
-                                button @part(authored-close) {{
-                                    key: "close"; width: 60px; height: 30px
-                                    on click => emit close()
-                                }}
+        @fret(1)
+        extern shown: Bool = "shown"
+        extern blocked: Bool = "blocked"
+        action close() = "close"
+        export component Main() {{
+            col {{
+                button(key: "background", w: 80px, h: 32px)
+                dialog(key: "dialog", open: shown, dismiss_on_escape: false, dismiss_on_backdrop: false) {{
+                    row(key: "panel", w: 200px, h: 100px) as export part content {{
+                        row({prop}) {{
+                            button(key: "close", w: 60px, h: 30px) as export part authored_close {{
+                                on click => emit close()
                             }}
                         }}
                     }}
                 }}
             }}
+        }}
         "#
         ));
         let panel = scene.node("panel");
@@ -340,21 +335,25 @@ fn read_only_dialog_releases_focus_when_its_close_wrapper_becomes_unavailable() 
 }
 
 const CAROUSEL: &str = r#"
-    @fret(1)
-    template Main {
-        carousel { key: "carousel"
-            box @part(slide) { height: 100px
-                toggle { box @part(trigger) { key: "first"; width: 40px; height: 32px } }
+@fret(1)
+export component Main() {
+    carousel(key: "carousel") {
+        row(h: 100px) as export part slide {
+            toggle {
+                row(key: "first", w: 40px, h: 32px) as export part trigger
             }
-            box @part(slide) { height: 100px
-                toggle { box @part(trigger) { key: "second"; width: 40px; height: 32px } }
-            }
-            box @part(slide) { height: 100px }
-            button @part(dot) { key: "first-dot"; width: 24px; height: 24px }
-            button @part(dot) { width: 24px; height: 24px }
-            button @part(dot) { width: 24px; height: 24px }
         }
+        row(h: 100px) as export part slide {
+            toggle {
+                row(key: "second", w: 40px, h: 32px) as export part trigger
+            }
+        }
+        row(h: 100px) as export part slide
+        button(key: "first-dot", w: 24px, h: 24px) as export part dot
+        button(w: 24px, h: 24px) as export part dot
+        button(w: 24px, h: 24px) as export part dot
     }
+}
 "#;
 
 #[test]
@@ -413,14 +412,16 @@ fn frame_ticked_gamepad_stick_routes_initial_and_repeated_navigation_to_base() {
 fn zero_delay_stick_navigation_advances_once_per_shared_frame() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-        template Main {
-            row {
-                toggle { box @part(trigger) { key: "first"; width: 40px; height: 32px } }
-                button { key: "second"; width: 40px; height: 32px }
-                button { key: "third"; width: 40px; height: 32px }
+    @fret(1)
+    export component Main() {
+        row {
+            toggle {
+                row(key: "first", w: 40px, h: 32px) as export part trigger
             }
+            button(key: "second", w: 40px, h: 32px)
+            button(key: "third", w: 40px, h: 32px)
         }
+    }
     "#,
     );
     let seat = SeatId::PRIMARY;

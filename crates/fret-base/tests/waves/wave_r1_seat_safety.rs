@@ -158,15 +158,12 @@ fn explicit_seat_is_none_for_pointer_events_and_some_for_seat_events() {
 fn rejected_draft_does_not_survive_seat_retirement_and_id_reuse() {
     let mut ui = Ui::mount(
         r#"@fret(1)
-        extern reading: Number
-        template Main {
-            drag_number {
-                key: "num"
-                value <=> reading
-                min: 0; max: 100; step: 1
-                text_input @part(input) { key: "editor"; width: 100px; height: 28px }
-            }
-        }
+extern reading: Number
+export component Main() {
+    drag_number(key: "num", value <=> reading, min: 0, max: 100, step: 1) {
+        text_input(key: "editor", w: 100px, h: 28px) as export part input
+    }
+}
         "#,
         &[("reading", UiValue::F64(10.0))],
     );
@@ -245,16 +242,14 @@ fn rejected_draft_does_not_survive_seat_retirement_and_id_reuse() {
 fn input_capture_binds_secondary_mouse_and_retires_on_seat_disconnect() {
     let mut ui = Ui::mount(
         r#"@fret(1)
-        extern binding: String
-        action capture_cancelled()
-        template Main {
-            input_capture {
-                key: "capture"
-                value <=> binding
-                on cancel => emit capture_cancelled()
-                button @part(trigger) { key: "trigger"; width: 100px; height: 32px }
-            }
-        }
+extern binding: String
+action capture_cancelled()
+export component Main() {
+    input_capture(key: "capture", value <=> binding) {
+        on cancel => emit capture_cancelled()
+        button(key: "trigger", w: 100px, h: 32px) as export part trigger
+    }
+}
         "#,
         &[("binding", "Key(E)".into())],
     );
@@ -316,21 +311,21 @@ fn input_capture_binds_secondary_mouse_and_retires_on_seat_disconnect() {
 fn slot_transfer_isolates_same_seat_mice_and_retires_disconnected_pickups() {
     let mut ui = Ui::mount(
         r#"@fret(1)
-        action picked(RowKey)
-        action moved(Object)
-        action transfer_cancelled(RowKey)
-        template Main {
-            slot_transfer {
-                key: "bag"
-                on pickup(key) => emit picked(key)
-                on transfer(req) => emit moved(req)
-                on cancel(key) => emit transfer_cancelled(key)
-                row {
-                    box @part(slot) { key: "s1"; item-key: "sword"; width: 60px; height: 60px }
-                    box @part(slot) { key: "s2"; item-key: "shield"; width: 60px; height: 60px }
-                }
-            }
+struct Transfer { from: String; to: String }
+action picked(String)
+action moved(Transfer)
+action transfer_cancelled(String)
+export component Main() {
+    slot_transfer(key: "bag") {
+        on pickup(key) => emit picked(key)
+        on transfer(from: source, to: destination) => emit moved({ from: source, to: destination })
+        on cancel(key) => emit transfer_cancelled(key)
+        row {
+            row(key: "s1", item_key: "sword", w: 60px, h: 60px) as export part slot
+            row(key: "s2", item_key: "shield", w: 60px, h: 60px) as export part slot
         }
+    }
+}
         "#,
         &[],
     );
@@ -417,16 +412,12 @@ fn slot_transfer_isolates_same_seat_mice_and_retires_disconnected_pickups() {
 fn number_wheel_attributes_commit_to_secondary_mouse_seat() {
     let mut ui = Ui::mount(
         r#"@fret(1)
-        extern amount: Number
-        template Main {
-            drag_number {
-                key: "num"
-                value <=> amount
-                wheel-adjust: true
-                min: 0; max: 100; step: 1
-                text_input @part(input) { key: "editor"; width: 100px; height: 28px }
-            }
-        }
+extern amount: Number
+export component Main() {
+    drag_number(key: "num", value <=> amount, wheel_adjust: true, min: 0, max: 100, step: 1) {
+        text_input(key: "editor", w: 100px, h: 28px) as export part input
+    }
+}
         "#,
         &[("amount", UiValue::F64(10.0))],
     );
@@ -462,12 +453,12 @@ fn binding_capture_ignores_modifier_lock_and_unidentified_keys_until_chord() {
     for allow in [true, false] {
         let source = format!(
             r#"@fret(1)
-            extern binding: String
-            template Main {{
-                input_capture {{ key: "capture"; value <=> binding; allow-modifiers: {allow}
-                    button @part(trigger) {{ key: "trigger"; width: 80px; height: 25px }}
-                }}
-            }}
+extern binding: String
+export component Main() {{
+    input_capture(key: "capture", value <=> binding, allow_modifiers: {allow}) {{
+        button(key: "trigger", w: 80px, h: 25px) as export part trigger
+    }}
+}}
         "#
         );
         let mut ui = Ui::mount(&source, &[("binding", "Unset".into())]);
@@ -515,16 +506,16 @@ fn binding_capture_ignores_modifier_lock_and_unidentified_keys_until_chord() {
 fn first_frame_after_seat_retirement_clears_capture_and_pick_projections() {
     let mut ui = Ui::mount(
         r#"@fret(1)
-        template Main {
-            col {
-                slot_transfer {
-                    box @part(slot) { key: "slot"; item-key: "item"; width: 80px; height: 25px }
-                }
-                input_capture {
-                    button @part(trigger) { key: "trigger"; width: 80px; height: 25px }
-                }
-            }
+export component Main() {
+    col {
+        slot_transfer {
+            row(key: "slot", item_key: "item", w: 80px, h: 25px) as export part slot
         }
+        input_capture {
+            button(key: "trigger", w: 80px, h: 25px) as export part trigger
+        }
+    }
+}
     "#,
         &[],
     );
@@ -554,14 +545,12 @@ fn first_frame_after_seat_retirement_clears_capture_and_pick_projections() {
 fn input_capture_binds_secondary_gamepad_button_isolated_from_primary() {
     let mut ui = Ui::mount(
         r#"@fret(1)
-        extern binding: String
-        template Main {
-            input_capture {
-                key: "capture"
-                value <=> binding
-                button @part(trigger) { key: "trigger"; width: 100px; height: 32px }
-            }
-        }
+extern binding: String
+export component Main() {
+    input_capture(key: "capture", value <=> binding) {
+        button(key: "trigger", w: 100px, h: 32px) as export part trigger
+    }
+}
         "#,
         &[("binding", "Unset".into())],
     );

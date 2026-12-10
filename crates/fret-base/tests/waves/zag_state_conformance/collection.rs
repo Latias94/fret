@@ -10,31 +10,28 @@ use super::Scene;
 
 fn mount(kind: &str, properties: &str, selected: Option<&str>) -> Scene {
     let opener = if kind == "select" {
-        "button @part(trigger)"
+        r#"button(key: "opener", w: 200px, h: 24px) as export part trigger"#
     } else {
-        "text_input @part(input)"
+        r#"text_input(key: "opener", w: 200px, h: 24px) as export part input"#
     };
     let source = format!(
         r#"@fret(1)
 extern selected: String?
 extern shown: Bool
 extern disable_birch: Bool
-template Main {{
+export component Main() {{
     col {{
-        {kind} {{
-            key: "collection"; width: 200px
-            value <=> selected
-            {properties}
-            {opener} {{ key: "opener"; width: 200px; height: 24px }}
-            col @part(content) {{
-                text("Disabled first") @part(option) {{ key: "first"; disabled: true; height: 24px }}
-                text("Aster") @part(option) {{ key: "aster"; height: 24px }}
-                text("Birch") @part(option) {{ key: "birch"; disabled: disable_birch; height: 24px }}
-                text("Cedar") @part(option) {{ key: "cedar"; height: 24px }}
-                text("Disabled last") @part(option) {{ key: "last"; disabled: true; height: 24px }}
+        {kind}(key: "collection", w: 200px, value <=> selected, {properties}) {{
+            {opener}
+            col as export part content {{
+                text("Disabled first", key: "first", disabled: true, h: 24px) as export part option
+                text("Aster", key: "aster", h: 24px) as export part option
+                text("Birch", key: "birch", disabled: disable_birch, h: 24px) as export part option
+                text("Cedar", key: "cedar", h: 24px) as export part option
+                text("Disabled last", key: "last", disabled: true, h: 24px) as export part option
             }}
         }}
-        button("Outside") {{ key: "outside"; width: 200px; height: 24px }}
+        button(key: "outside", value: "Outside", w: 200px, h: 24px)
     }}
 }}
 "#
@@ -415,7 +412,7 @@ fn select_and_combobox_preserve_selection_when_the_selected_option_is_disabled()
 
 #[test]
 fn select_close_on_select_false_keeps_the_popup_open_through_selection_receipts() {
-    let mut scene = mount("select", "close-on-select: false", Some("aster"));
+    let mut scene = mount("select", "close_on_select: false", Some("aster"));
     press(&mut scene, KeyCode::Enter);
     assert_active(&scene, Some("aster"));
     press(&mut scene, KeyCode::Enter);
@@ -507,15 +504,15 @@ fn autocomplete_enter_and_confirm_keep_an_unedited_numeric_key() {
     for gamepad in [false, true] {
         let mut scene = Scene::new(
             r#"@fret(1)
-            extern selected: Value
-            template Main {
-                autocomplete { key: "collection"; value <=> selected
-                    text_input @part(input) { key: "opener"; width: 160px; height: 24px }
-                    col @part(content) {
-                        text("Cypress") @part(option) { item-key: 42; height: 24px }
-                    }
-                }
-            }
+extern selected: Int
+export component Main() {
+    autocomplete(key: "collection", value <=> selected) {
+        text_input(key: "opener", w: 160px, h: 24px) as export part input
+        col as export part content {
+            text("Cypress", item_key: 42, h: 24px) as export part option
+        }
+    }
+}
         "#,
             &[("selected", 42.into())],
         );

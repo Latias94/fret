@@ -350,8 +350,8 @@ impl BaseRuntime {
             if seeds.is_empty() {
                 seeds.push((
                     None,
-                    [RowKey::default().to_value(), UiValue::from("")],
-                    None,
+                    [UiValue::U64(0), UiValue::from("")],
+                    Some(UiValue::from("")),
                 ));
             }
             if let Some(rows) = old_rows {
@@ -424,10 +424,8 @@ impl BaseRuntime {
                 indices,
             }) = window
             else {
-                if let Some((_, id, host)) = attached
-                    && let Some(view) = self.tree_view(id)
-                {
-                    let pending = PendingSkin::new(tree, store, mount, host, skin, view)
+                if let Some((_, id, host)) = attached {
+                    let pending = PendingSkin::new(tree, store, mount, host, skin)
                         .ok()
                         .map(Box::new);
                     self.tree_view_mut(id)
@@ -455,11 +453,13 @@ impl BaseRuntime {
             tree.node_mut(rows.canvas)
                 .and_then(|mut canvas| {
                     canvas.edit_style(|style| {
-                        style.height = Length::Px(axis.total_size() as f32);
+                        style.h = Some(fret_core::layout::AxisSizing::Fixed(Length::Px(
+                            axis.total_size() as f32,
+                        )));
                     })
                 })
                 .expect("admitted tree canvas");
-            rows.bind_window(tree, &view.model, &axis, view.indentation, indices)
+            rows.bind_window(tree, store, &view.model, &axis, view.indentation, indices)
                 .expect("admitted tree row parts");
             rows.install_owners(tree, &view.model, &mut self.owners, root, id);
             view.rows = Some(rows);
@@ -505,7 +505,8 @@ impl BaseRuntime {
                             {
                                 let _ = Rows::position_row(
                                     tree,
-                                    row.root(),
+                                    store,
+                                    row,
                                     parts,
                                     axis,
                                     visible.index,
@@ -524,7 +525,7 @@ impl BaseRuntime {
                     let previous: SmallVec<[_; 32]> = rows.by_node.keys().copied().collect();
                     rows.pool.publish_window(tree, store, *prepared);
                     rows.string_row_key = string_row_key;
-                    rows.bind_window(tree, &view.model, &axis, view.indentation, indices)
+                    rows.bind_window(tree, store, &view.model, &axis, view.indentation, indices)
                         .expect("admitted tree row window");
                     for node in previous
                         .into_iter()
@@ -555,7 +556,8 @@ impl BaseRuntime {
             .skin_override
             .clone()
             .or_else(|| TreeViewSkin::authored(mount, store, control.root));
-        let (Some(skin), Ok(host)) = (skin, self.tree_view_host(tree, mount, id)) else {
+        let host = self.tree_view_host(tree, mount, id);
+        let (Some(skin), Ok(host)) = (skin, host) else {
             self.retire_tree_view(tree, store, id);
             return;
         };
@@ -569,8 +571,18 @@ impl BaseRuntime {
             if view.rows.as_ref().is_some_and(|rows| !live_host(rows)) {
                 self.retire_tree_view(tree, store, id);
             }
-            if current_skin && let Some(view) = self.tree_view_mut(id) {
-                view.pending_skin = None;
+            if let Some(view) = self.tree_view_mut(id) {
+                if current_skin {
+                    view.pending_skin = None;
+                } else if view
+                    .pending_skin
+                    .as_ref()
+                    .is_none_or(|pending| pending.host != host || !pending.skin.matches(&skin))
+                {
+                    view.pending_skin = PendingSkin::new(tree, store, mount, host, skin)
+                        .ok()
+                        .map(Box::new);
+                }
             }
             return;
         }
