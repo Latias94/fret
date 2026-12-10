@@ -573,7 +573,8 @@ impl GameHudMount {
             .filter(|slot| slot.text.is_some())
             .count();
         const SLOT_COMMANDS: usize = 7;
-        let mut list = DrawList::with_capacity(peak * SLOT_COMMANDS, labels * MAX_DAMAGE_GLYPHS);
+        let mut list =
+            DrawList::with_reserved_floor(peak * SLOT_COMMANDS, labels * MAX_DAMAGE_GLYPHS);
         for _ in 0..peak {
             list.push_transform(Affine2d::IDENTITY.matrix());
         }
