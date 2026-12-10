@@ -3,7 +3,7 @@
 use std::{collections::BTreeSet, fmt, iter::successors, sync::Arc, time::Duration};
 
 use fret_core::{
-    Modifiers,
+    Modifiers, TransactionId,
     input::{KeyCode, NavDirection},
 };
 
@@ -350,6 +350,7 @@ pub struct CalendarState {
     view: CalendarView,
     selection: CalendarSelection,
     preview: Option<DateRange>,
+    keyboard_reveal: Option<TransactionId>,
     // Contiguous dates already checked for the current range anchor.
     clear_range: Option<DateRange>,
 }
@@ -365,10 +366,11 @@ impl CalendarState {
             view: CalendarView::Day,
             selection: CalendarSelection::Empty,
             preview: None,
+            keyboard_reveal: None,
             clear_range: None,
         };
         state.month = state.clamp_viewport(state.month);
-        state.focused = state.enabled_in_month(date, 1);
+        state.focused = state.enabled_in_month(date, 1).unwrap_or(date);
         state
     }
 
@@ -411,15 +413,24 @@ impl CalendarState {
     }
 
     pub(crate) fn restore_selection(&mut self, selection: CalendarSelection) {
+        self.replace_selection(selection);
+        if let Some(date) = selection.anchor() {
+            self.keyboard_reveal = None;
+            self.focused = date;
+            self.month = self.viewport_for(date);
+        }
+    }
+
+    pub(crate) fn replace_selection(&mut self, selection: CalendarSelection) {
         self.selection = selection;
         self.preview = None;
         self.clear_range = self
             .crossing_anchor()
             .map(|anchor| DateRange::new(anchor, anchor));
-        if let Some(date) = selection.anchor() {
-            self.focused = date;
-            self.month = self.viewport_for(date);
-        }
+    }
+
+    pub(crate) fn keyboard_reveal(&self) -> Option<TransactionId> {
+        self.keyboard_reveal
     }
 
     pub fn month_grids(&self) -> impl ExactSizeIterator<Item = MonthGrid> + '_ {
@@ -572,7 +583,11 @@ impl CalendarState {
     }
 
     pub fn last_month(&self) -> Date {
-        add_months(self.month, 1, self.options.number_of_months as i32 - 1)
+        self.last_month_from(self.month)
+    }
+
+    fn last_month_from(&self, month: Date) -> Date {
+        add_months(month, 1, self.options.number_of_months as i32 - 1)
             .unwrap_or(Date::MAX.first_of_month())
     }
 
@@ -610,10 +625,15 @@ impl CalendarState {
     }
 
     pub(crate) fn shows_date(&self, date: Date) -> bool {
-        let month = self.owner_month(date);
-        let index = grid_index(month, self.options.week_start, date);
-        self.view == CalendarView::Day
-            && (0..(self.row_count(month) * COLUMNS) as i64).contains(&index)
+        self.view == CalendarView::Day && self.date_on_page(date, self.month)
+    }
+
+    fn date_on_page(&self, date: Date, first: Date) -> bool {
+        let owner = date
+            .first_of_month()
+            .clamp(first, self.last_month_from(first));
+        let index = grid_index(owner, self.options.week_start, date);
+        (0..(self.row_count(owner) * COLUMNS) as i64).contains(&index)
     }
 
     pub fn hover_date(&mut self, date: Option<Date>) {
@@ -648,6 +668,7 @@ impl CalendarState {
         };
         self.month = month;
         self.focused = date;
+        self.keyboard_reveal = None;
         self.selection = selection;
         self.preview = None;
         self.clear_range = self
@@ -673,7 +694,30 @@ impl CalendarState {
         };
         let offset = month_number(self.focus_month()) - month_number(self.month);
         let date = add_months(month, self.focused.day(), offset).unwrap_or(month);
-        self.move_focus(self.enabled_in_month(date, months.signum()), month)
+        let direction = months.signum();
+        let target = self.enabled_in_month(date, direction).or_else(|| {
+            if self.options.number_of_months == 1
+                || !matches!(self.selection, CalendarSelection::RangePending(_))
+            {
+                return None;
+            }
+            if self.date_on_page(self.focused, month) && self.allows_endpoint(self.focused) {
+                return Some(self.focused);
+            }
+            self.enabled_on_day_page(month, direction)
+        });
+        self.move_focus(target.unwrap_or(date), month)
+    }
+
+    fn enabled_on_day_page(&self, month: Date, direction: i32) -> Option<Date> {
+        let last = self.last_month_from(month);
+        let first_offset = -self.options.week_start.column(month);
+        let last_offset =
+            self.row_count(last) as i32 * COLUMNS as i32 - self.options.week_start.column(last) - 1;
+        let first = add_days(month, first_offset).unwrap_or(Date::MIN);
+        let last = add_days(last, last_offset).unwrap_or(Date::MAX);
+        let length = DateRange::new(first, last).span() as usize + 1;
+        self.find_enabled(if direction > 0 { first } else { last }, direction, length)
     }
 
     fn shifted_viewport(&self, months: i32) -> Option<Date> {
@@ -695,6 +739,7 @@ impl CalendarState {
             return CalendarKeyAction::Unchanged;
         }
         self.view = view;
+        self.keyboard_reveal = None;
         self.preview = None;
         if view == CalendarView::Day {
             self.month = self.viewport_for(self.focused);
@@ -925,15 +970,26 @@ impl CalendarState {
         modifiers: Modifiers,
         rtl: bool,
     ) -> CalendarKeyAction {
-        use KeyCode::{Arrow, End, Enter, Home, NumpadEnter, PageDown, PageUp, Space};
-        use NavDirection::{Down, Left, Right, Up};
-
         if modifiers.ctrl || modifiers.meta || modifiers.alt {
             return CalendarKeyAction::Ignored;
         }
+        let action = self.step_key(key, modifiers.shift, rtl);
+        if matches!(
+            action,
+            CalendarKeyAction::FocusMoved(_) | CalendarKeyAction::ViewChanged(_)
+        ) {
+            self.keyboard_reveal = Some(TransactionId::allocate());
+        }
+        action
+    }
+
+    fn step_key(&mut self, key: &KeyCode, shift: bool, rtl: bool) -> CalendarKeyAction {
+        use KeyCode::{Arrow, End, Enter, Home, NumpadEnter, PageDown, PageUp, Space};
+        use NavDirection::{Down, Left, Right, Up};
+
         let horizontal = if rtl { -1 } else { 1 };
         if matches!(key, PageUp | PageDown) {
-            return self.navigate_page(*key == PageDown, modifiers.shift);
+            return self.navigate_page(*key == PageDown, shift);
         }
         if self.view != CalendarView::Day {
             return self.handle_period_key(key, horizontal);
@@ -1011,19 +1067,19 @@ impl CalendarState {
         }
         self.month = month;
         self.focused = date;
+        self.keyboard_reveal = None;
         CalendarKeyAction::FocusMoved(date)
     }
 
-    fn enabled_in_month(&self, date: Date, direction: i32) -> Date {
+    fn enabled_in_month(&self, date: Date, direction: i32) -> Option<Date> {
         let forward = i32::from(date.days_in_month() - date.day()) + 1;
         let backward = i32::from(date.day());
         let search = |step, limit| self.find_enabled(date, step, limit as usize);
-        match direction {
-            -1 => search(-1, backward).or_else(|| search(1, forward)),
-            1 => search(1, forward).or_else(|| search(-1, backward)),
-            _ => return date,
+        if direction < 0 {
+            search(-1, backward).or_else(|| search(1, forward))
+        } else {
+            search(1, forward).or_else(|| search(-1, backward))
         }
-        .unwrap_or(date)
     }
 
     fn find_enabled(&self, start: Date, step: i32, limit: usize) -> Option<Date> {

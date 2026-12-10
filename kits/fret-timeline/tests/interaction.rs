@@ -26,12 +26,21 @@ fn event(id: u64, time_secs: f64) -> EventKey {
 }
 
 fn snapshot() -> (TimelineSnapshot, [CurveKeyId; 3]) {
+    snapshot_with_locks(false, false)
+}
+
+fn snapshot_with_locks(
+    numeric_locked: bool,
+    event_locked: bool,
+) -> (TimelineSnapshot, [CurveKeyId; 3]) {
     let mut curve = BezierCurve::new(-2.0..=8.0, -4.0..=4.0).unwrap();
     let ids = [[1.0, 0.0], [2.0, 1.0], [4.0, -1.0]].map(|point| curve.add_key(point).unwrap());
-    let tracks = vec![
+    let mut tracks = vec![
         TimelineTrack::numeric(NUMERIC, "Position", curve),
         TimelineTrack::events(EVENTS, "Sound", vec![event(8, 1.5), event(9, 3.0)]).unwrap(),
     ];
+    tracks[0].locked = numeric_locked;
+    tracks[1].locked = event_locked;
     (TimelineSnapshot::new(tracks).unwrap(), ids)
 }
 
@@ -65,7 +74,10 @@ impl TransactionSink<TimelineTransaction> for Document {
         }
         self.snapshot
             .apply_transaction(&batch, TimelineDirection::Forward)
-            .map_err(|_| "conflict")?;
+            .map_err(|error| match error {
+                TimelineError::Uneditable => "uneditable",
+                _ => "conflict",
+            })?;
         let id = batch.id;
         self.undo.push(batch);
         Ok(id)
@@ -940,6 +952,59 @@ fn value_fit_rejects_ranges_outside_pan_and_zoom_limits() {
         assert!(!axis.fit_values(CURVES, min, max, 16.0));
         assert_eq!(axis, initial);
     }
+}
+
+#[test]
+fn authoritative_track_lock_rejects_the_entire_in_flight_drag() {
+    let (initial, [key, ..]) = snapshot();
+    let mut timeline = TimelineController::new(initial);
+    let curve_key = TimelineSelectId::Key(NUMERIC, key.into());
+    let event_key = KeyId::Event(8);
+    timeline.select_marquee(
+        SeatId::PRIMARY,
+        TimelinePane::DopeSheet,
+        PANE,
+        Rect::new(90.0, 0.0, 120.0, 55.0),
+        Modifiers::default(),
+    );
+    let attempt = timeline.begin_key_drag(curve_key, 100.0).unwrap();
+    assert!(timeline.drag_keys(attempt, [150.0, 0.0]));
+    assert_eq!(position(timeline.snapshot(), NUMERIC, key)[0], 1.5);
+    assert_eq!(position(timeline.snapshot(), EVENTS, event_key)[0], 2.0);
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(1, snapshot_with_locks(true, false).0),
+        Err(TimelineError::Busy)
+    );
+
+    let mut host = Document {
+        snapshot: snapshot_with_locks(true, false).0,
+        ..Document::default()
+    };
+    assert_eq!(timeline.commit_edit(attempt, &mut host), Err("uneditable"));
+    assert_eq!(host.attempts, 1);
+    assert!(host.undo.is_empty());
+    for snapshot in [&host.snapshot, timeline.snapshot()] {
+        assert_eq!(position(snapshot, NUMERIC, key)[0], 1.0);
+        assert_eq!(position(snapshot, EVENTS, event_key)[0], 1.5);
+    }
+
+    let mut accepted = TimelineController::new(snapshot().0);
+    let accepted_id = accepted.begin_key_drag(curve_key, 100.0).unwrap();
+    assert!(accepted.drag_keys(accepted_id, [150.0, 0.0]));
+    let mut accepted_host = Document::default();
+    accepted
+        .commit_edit(accepted_id, &mut accepted_host)
+        .unwrap()
+        .unwrap();
+    let history = &accepted_host.undo[0];
+    host.snapshot
+        .replay_transaction(history, TimelineDirection::Forward)
+        .unwrap();
+    assert_eq!(position(&host.snapshot, NUMERIC, key)[0], 1.5);
+    host.snapshot
+        .replay_transaction(history, TimelineDirection::Reverse)
+        .unwrap();
+    assert_eq!(position(&host.snapshot, NUMERIC, key)[0], 1.0);
 }
 
 #[test]

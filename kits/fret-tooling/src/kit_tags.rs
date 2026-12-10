@@ -21,6 +21,7 @@ pub(super) const TAGS: &[CustomTagSpec] = &[
                     "data-graph-port-hover",
                     "data-graph-connection",
                     "data-graph-active-descendant",
+                    "data-graph-active-port",
                 ],
             }],
         )

@@ -16,7 +16,7 @@ use fret_data::{
     schema::ProjectionSpec,
     store::StoreId,
 };
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
     ConnectionPreview, ConnectionTarget, GraphController, GraphHit, GraphLodTier, GraphNodeId,
@@ -33,6 +33,7 @@ const ROOT_PROJECTION: &[ProjectionSpec] = &[ProjectionSpec {
         "data-graph-port-hover",
         "data-graph-connection",
         "data-graph-active-descendant",
+        "data-graph-active-port",
     ],
 }];
 
@@ -156,6 +157,18 @@ impl GraphProjection {
             port_hovered: self.hovered_port.is_some(),
             connection: self.preview.as_ref().map(connection_state),
             active_descendant: self.active_node,
+            active_port: self.active_port,
+        }
+    }
+
+    fn active_description(&self) -> Option<SmolStr> {
+        match (&self.active_node_name, &self.active_port_name) {
+            (Some(node), Some(port)) => {
+                Some(format_smolstr!("Active node: {node}. Active port: {port}"))
+            }
+            (Some(node), None) => Some(format_smolstr!("Active node: {node}")),
+            (None, Some(port)) => Some(format_smolstr!("Active port: {port}")),
+            (None, None) => None,
         }
     }
 }
@@ -167,11 +180,13 @@ struct GraphAttributes {
     port_hovered: bool,
     connection: Option<&'static str>,
     active_descendant: Option<GraphNodeId>,
+    active_port: Option<PortRef>,
 }
 
 impl GraphAttributes {
-    fn projection(self) -> Projection {
+    fn projection(self, description: Option<SmolStr>) -> Projection {
         let mut projection = Projection::default();
+        projection.semantics.description = description;
         projection.attr("data-graph-lod", self.lod.as_str());
         if self.selected {
             projection.attr("data-graph-selection", "true");
@@ -186,6 +201,12 @@ impl GraphAttributes {
             projection.attr(
                 "data-graph-active-descendant",
                 active_descendant.0.to_string(),
+            );
+        }
+        if let Some(port) = self.active_port {
+            projection.attr(
+                "data-graph-active-port",
+                format_smolstr!("{}:{}", port.node.0, port.port.0),
             );
         }
         projection
@@ -276,30 +297,32 @@ impl GraphMount {
         if current != &value && !store.set(self.path, value) {
             return false;
         }
+        let active_changed = last.as_ref().is_none_or(|last| {
+            last.state.active_node != state.active_node
+                || last.state.active_node_name != state.active_node_name
+                || last.state.active_port != state.active_port
+                || last.state.active_port_name != state.active_port_name
+        });
         let attrs = state.attributes();
-        if last
-            .as_ref()
-            .is_none_or(|last| last.store_revision != revision || last.state.attributes() != attrs)
+        if (active_changed
+            || last.as_ref().is_none_or(|last| {
+                last.store_revision != revision || last.state.attributes() != attrs
+            }))
             && !self.projector.project_part(
                 tree,
                 &self.parts,
                 ROOT_PROJECTION,
                 root,
                 None,
-                attrs.projection(),
+                attrs.projection(state.active_description()),
             )
         {
             return false;
         }
         let flags = tree.semantic_flags(root);
-        if NodeEligibility::projects_semantics(flags)
+        if active_changed
+            && NodeEligibility::projects_semantics(flags)
             && !flags.contains(SemanticsFlags::SECRET)
-            && last.as_ref().is_none_or(|last| {
-                last.state.active_node != state.active_node
-                    || last.state.active_node_name != state.active_node_name
-                    || last.state.active_port != state.active_port
-                    || last.state.active_port_name != state.active_port_name
-            })
         {
             let announcement = state
                 .active_port_name

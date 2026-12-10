@@ -560,6 +560,13 @@ impl GraphController {
                 KeyboardEdit::Nudge { .. } => None,
             })
             .or(self.keyboard_port)
+            .filter(|reference| {
+                self.snapshot.node(reference.node).is_some_and(|node| {
+                    !node.collapsed
+                        && node_visible(&self.snapshot, node)
+                        && self.snapshot.port(*reference).is_some()
+                })
+            })
     }
 
     pub fn set_snap_config(&mut self, snap: SnapConfig) -> bool {
@@ -654,6 +661,7 @@ impl GraphController {
             geometry: &self.geometry,
             viewport: self.viewport,
             tier: self.lod(),
+            port_details_visible: self.detail_opacity() > 0.0,
             port_radius: self.config.port_radius,
         }
     }
@@ -803,9 +811,10 @@ impl GraphController {
                 edge,
                 end,
             } => {
+                let pane = self.pane_geometry();
                 if self.is_busy()
-                    || !self.lod().shows_ports()
-                    || !self.pane_geometry().contains(position)
+                    || !pane.port_details_visible
+                    || !pane.contains(position)
                     || self.geometry.wire(edge).is_none()
                 {
                     return Ok(false);
@@ -1519,6 +1528,7 @@ impl GraphController {
             geometry: &self.geometry,
             viewport: self.viewport,
             tier: self.lod(),
+            port_details_visible: self.detail_opacity() > 0.0,
             port_radius: self.config.port_radius,
         };
         let snapshot = &self.snapshot;

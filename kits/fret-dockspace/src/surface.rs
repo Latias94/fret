@@ -125,10 +125,16 @@ impl SurfaceHit {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct TabStripState {
+    scroll_offset: f64,
+    selected: Option<TabKey>,
+}
+
 /// Per-surface retained chrome state (tab-strip scroll offsets and overflow popup).
 #[derive(Debug, Clone, Default)]
 pub struct DockChromeState {
-    scroll_offsets: BTreeMap<NodeId, f64>,
+    tab_strips: BTreeMap<NodeId, TabStripState>,
     open_popup: Option<OpenPopup>,
     pub strip_config: TabStripConfig,
 }
@@ -173,7 +179,8 @@ impl DockChromeState {
             return false;
         }
         let next = (strip.scroll_offset + delta).clamp(0.0, strip.max_scroll_offset);
-        let prev = self.scroll_offsets.insert(tabs_node, next).unwrap_or(0.0);
+        let state = self.tab_strips.entry(tabs_node).or_default();
+        let prev = std::mem::replace(&mut state.scroll_offset, next);
         (next - prev).abs() > 1e-3
     }
 
@@ -184,12 +191,11 @@ impl DockChromeState {
         strip: &SolvedTabStrip,
     ) -> bool {
         let next = strip.ensure_tab_visible(key);
-        let prev = self
-            .scroll_offsets
-            .get(&tabs_node)
-            .copied()
-            .unwrap_or(strip.scroll_offset);
-        self.scroll_offsets.insert(tabs_node, next);
+        let state = self.tab_strips.entry(tabs_node).or_insert(TabStripState {
+            scroll_offset: strip.scroll_offset,
+            selected: None,
+        });
+        let prev = std::mem::replace(&mut state.scroll_offset, next);
         (next - prev).abs() > 1e-3
     }
 
@@ -227,22 +233,30 @@ impl DockChromeState {
             let Some(header) = solved_tabs.header_bounds else {
                 continue;
             };
-            let scroll = self
-                .scroll_offsets
-                .get(&solved_tabs.node)
-                .copied()
-                .unwrap_or(0.0);
-            let strip = SolvedTabStrip::solve(
-                header,
-                &solved_tabs.members,
-                scroll,
-                direction,
-                self.strip_config,
-                |member| tab_is_closable(dock, member),
-                |member| measurer.tab_width(member),
-            );
-            self.scroll_offsets
-                .insert(solved_tabs.node, strip.scroll_offset);
+            let strip_config = self.strip_config;
+            let state = self.tab_strips.entry(solved_tabs.node).or_default();
+            let mut solve_strip = |scroll| {
+                SolvedTabStrip::solve(
+                    header,
+                    &solved_tabs.members,
+                    scroll,
+                    direction,
+                    strip_config,
+                    |member| tab_is_closable(dock, member),
+                    |member| measurer.tab_width(member),
+                )
+            };
+            let mut strip = solve_strip(state.scroll_offset);
+            if let Some(key) = solved_tabs.selected
+                && solved_tabs.selected != state.selected
+            {
+                let revealed = strip.ensure_tab_visible(key);
+                if revealed != strip.scroll_offset {
+                    strip = solve_strip(revealed);
+                }
+            }
+            state.selected = solved_tabs.selected;
+            state.scroll_offset = strip.scroll_offset;
             for item in &strip.tabs {
                 let bounds = rect(item.visible_bounds);
                 if bounds.width > 0.0 && bounds.height > 0.0 {
@@ -257,8 +271,7 @@ impl DockChromeState {
             }
             strips.insert(solved_tabs.node, strip);
         }
-        self.scroll_offsets
-            .retain(|node, _| live_tabs.contains(node));
+        self.tab_strips.retain(|node, _| live_tabs.contains(node));
 
         let mut popup = None;
         if let Some(open) = &mut self.open_popup {

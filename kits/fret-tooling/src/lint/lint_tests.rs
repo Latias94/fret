@@ -1186,6 +1186,33 @@ template Main { box { class: "item" } }"#,
 }
 
 #[test]
+fn w136_reports_each_invalid_predicate_at_its_source_span() {
+    let source = r#"
+style (.panel:is([data-orientation="Vertical"], [data-orientation="horizontal"])) {
+    [data-side="above"][data-align="left"] { bg: #111111 }
+}
+style (.panel[data-orientation="Vertical"][data-side="above"]) { bg: #222222 }
+template Main { box { class: "panel" } }
+"#;
+    let diagnostics = warnings(source, "W136");
+    let source = format!("@fret(1)\n{source}");
+    let predicates: Vec<_> = diagnostics
+        .iter()
+        .map(|issue| &source[issue.span.start..issue.span.end])
+        .collect();
+    assert_eq!(
+        predicates,
+        [
+            r#"[data-orientation="Vertical"]"#,
+            r#"[data-side="above"]"#,
+            r#"[data-align="left"]"#,
+            r#"[data-orientation="Vertical"]"#,
+            r#"[data-side="above"]"#,
+        ]
+    );
+}
+
+#[test]
 fn w136_resolves_closed_domains_at_unique_projection_targets() {
     let source = r#"
 style (.thumb[data-state="checked"]) { bg: #111111 }
@@ -2193,6 +2220,117 @@ fn w144_full_width_flow_child_in_horizontal_box_warns_while_column_wrap_and_abso
         box &panel { layer: "popover"; text("Option") }
     }
 }"#,
+        0,
+    );
+}
+
+#[test]
+fn w144_skips_provably_empty_contents_siblings() {
+    for (sibling, expected) in [
+        (r#"box { display: "contents" }"#, 0),
+        (
+            r#"box { display: "contents"; box { display: "contents" }; if (false) { text("Hidden") } }"#,
+            0,
+        ),
+        (r#"box { display: "contents"; text("Sibling") }"#, 1),
+        (
+            r#"box { display: "contents"; if (visible) { text("Maybe") } }"#,
+            1,
+        ),
+    ] {
+        count(
+            &format!(
+                "template Main {{ param visible: Bool = true; row {{ box {{ width: 100% }}; {sibling} }} }}"
+            ),
+            "W144",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn w153_warns_for_fixed_order_machine_readouts_with_static_rtl_text() {
+    let source = r#"
+style (.rtl) { direction: "rtl" }
+style (.pose-rtl) { text-direction: "ltr" }
+style (.pose-rtl:rtl) { text-direction: "rtl" }
+template Main {
+    param current: Int = 1
+    param total: Int = 2
+    param zoom: Number = 1.5
+    col {
+        class: "rtl"
+        text(f"{current} / {total}")
+        text { value: "NE 042°" }
+        box { display: "contents"; text(f"E 128 · N 064 · {zoom:.1}×") }
+        text(f"({current}, {total})")
+        text { value: "+1.50 EV"; text-direction: "inherit" }
+        text(f"+{zoom:.2} EV")
+        text("SW 215°") { class: "pose-rtl" }
+        text("3 / 4") { direction: "ltr"; text-direction: "rtl" }
+    }
+}
+"#;
+    let diagnostics = warnings(source, "W153_RTL_NUMERIC_DIRECTION");
+    let source = format!("@fret(1)\n{source}");
+    let readouts: Vec<_> = diagnostics
+        .iter()
+        .map(|issue| &source[issue.span.start..issue.span.end])
+        .collect();
+    assert_eq!(
+        readouts,
+        [
+            r#"f"{current} / {total}""#,
+            r#""NE 042°""#,
+            r#"f"E 128 · N 064 · {zoom:.1}×""#,
+            r#"f"({current}, {total})""#,
+            r#""+1.50 EV""#,
+            r#"f"+{zoom:.2} EV""#,
+            r#""SW 215°""#,
+            r#""3 / 4""#,
+        ]
+    );
+    assert!(diagnostics.iter().all(|issue| {
+        issue
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("text-direction: \"ltr\"")
+    }));
+}
+
+#[test]
+fn w153_spares_prose_and_readouts_without_proven_rtl_text() {
+    count(
+        r#"
+style (.ltr-text) { text-direction: "ltr" }
+style (.rtl-text:rtl) { text-direction: "ltr" }
+style (.maybe-rtl.flipped) { direction: "rtl" }
+template Main {
+    param left: String = "File"
+    param right: String = "Edit"
+    param count: Int = 2
+    col {
+        text("NE 042°")
+        text("NE 042°") { class: "maybe-rtl" }
+        box {
+            direction: "rtl"
+            text("الموقع: 1 / 2")
+            text(f"{left} / {right}")
+            text(f"{count} items")
+            text("1,50")
+            text("+2 points")
+            text("+1.50 EV") { text-direction: "ltr" }
+            text("NE 042°") { class: "ltr-text" }
+            text(f"{count} / 2") { class: "rtl-text" }
+            text("NE 042°") { text-direction: "auto" }
+            box { direction: "ltr"; text("+1.50 EV") }
+            box { direction: $(locale.dir); text("+1.50 EV") }
+        }
+    }
+}
+"#,
+        "W153_RTL_NUMERIC_DIRECTION",
         0,
     );
 }

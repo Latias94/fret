@@ -81,17 +81,25 @@ fn alt_down_opens_escape_reverts_and_blur_preserves_invalid_text() {
         alt: true,
         ..Default::default()
     };
-    let begin = picker.handle_key(&KeyCode::Arrow(NavDirection::Down), alt);
-    let begin = begin.edits().next().unwrap();
-    assert_eq!(begin.phase, EditPhase::Begin);
+    let opened = picker.handle_key(&KeyCode::Arrow(NavDirection::Down), alt);
+    assert!(opened.handled);
+    assert_eq!(opened.edits().count(), 0);
     assert!(picker.is_open());
-    let live = picker.input("02/22/2024").edits().next().unwrap();
-    assert_eq!((live.tx, live.phase), (begin.tx, EditPhase::Live));
+    let [begin, live]: [_; 2] = picker
+        .input("02/22/2024")
+        .edits()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        (begin.phase, live.tx, live.phase),
+        (EditPhase::Begin, begin.tx, EditPhase::Live)
+    );
     let cancel = picker.handle_key(&KeyCode::Escape, Modifiers::default());
     let cancel = cancel.edits().next().unwrap();
     assert_eq!(
         (cancel.tx, cancel.phase, cancel.value),
-        (begin.tx, EditPhase::Cancel, begin.baseline)
+        (live.tx, EditPhase::Cancel, live.baseline)
     );
     assert_eq!(picker.value(), picker.calendar().selection());
     assert_eq!(picker.draft(), "02/20/2024");
@@ -116,7 +124,7 @@ fn alt_down_opens_escape_reverts_and_blur_preserves_invalid_text() {
     );
     assert_eq!(
         phases(picker.handle_calendar_key(&KeyCode::Enter, Modifiers::default(), false)),
-        [EditPhase::Commit]
+        [EditPhase::Begin, EditPhase::Commit]
     );
     assert_eq!(picker.value(), CalendarSelection::Single(date(22)));
     assert!(!picker.is_open());
@@ -194,8 +202,16 @@ fn date_picker_range_is_one_transaction_and_rejects_blocked_interiors() {
         },
     );
     let mut picker = DatePickerState::new(calendar, DateFormatSpec::ISO);
-    let begin = picker.open_calendar().edits().next().unwrap();
-    let live = picker.click_date(end).edits().next().unwrap();
+    let opened = picker.open_calendar();
+    assert!(opened.handled);
+    assert_eq!(opened.edits().count(), 0);
+    let [begin, live]: [_; 2] = picker
+        .click_date(end)
+        .edits()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(begin.phase, EditPhase::Begin);
     assert_eq!(
         (live.tx, live.phase, live.value),
         (

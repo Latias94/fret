@@ -143,12 +143,34 @@ impl TimelineDirection {
 }
 
 impl TimelineSnapshot {
-    /// Applies a proposal or its inverse. A matching result is safe to replay. Any conflicting
+    /// Applies a proposal after checking authoritative track locks. Any locked or conflicting
     /// track rejects the whole batch before any track is changed.
     pub fn apply_transaction(
         &mut self,
         transaction: &TimelineTransaction,
         direction: TimelineDirection,
+    ) -> Result<(), TimelineError> {
+        self.apply_transaction_inner(
+            transaction,
+            direction,
+            direction == TimelineDirection::Forward,
+        )
+    }
+
+    /// Replays an accepted history entry for Undo or Redo, independent of current track locks.
+    pub fn replay_transaction(
+        &mut self,
+        transaction: &TimelineTransaction,
+        direction: TimelineDirection,
+    ) -> Result<(), TimelineError> {
+        self.apply_transaction_inner(transaction, direction, false)
+    }
+
+    fn apply_transaction_inner(
+        &mut self,
+        transaction: &TimelineTransaction,
+        direction: TimelineDirection,
+        require_editable: bool,
     ) -> Result<(), TimelineError> {
         match transaction.edit() {
             TimelineEdit::EditLoop(edit) => {
@@ -179,6 +201,9 @@ impl TimelineSnapshot {
         for change in transaction.changes() {
             let track = change.track();
             let index = self.index(track).ok_or(TimelineError::Conflict(track))?;
+            if require_editable && self.tracks[index].locked {
+                return Err(TimelineError::Uneditable);
+            }
             let (before, after) = match (&self.tracks[index].content, change) {
                 (TrackContent::Curve(track), TimelineChange::Curve { edit, held, .. }) => {
                     let (before_curve, after_curve) = direction.states(edit);

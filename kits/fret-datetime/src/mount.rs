@@ -8,7 +8,7 @@ use fret_base::{
 };
 use fret_core::{
     FocusMode, KeyStroke, NodeId, NodeKind, OccupantId, PseudoState, TransactionId, UiTree,
-    behaviors::Interaction,
+    behaviors::{DismissAttempt, DismissReason, Interaction},
     input::{ControlKeys, KeyCode, NavDirection},
     semantics::{
         ControlSemantics, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
@@ -648,6 +648,7 @@ pub struct DateTimeMount {
     edit_binding: TransactionId,
     edit_parts: EditParts,
     hidden_dialog: Mutex<Option<OccupantId>>,
+    calendar_reveal: Mutex<Option<TransactionId>>,
 }
 
 impl DateTimeMount {
@@ -670,6 +671,7 @@ impl DateTimeMount {
             edit_binding: TransactionId::allocate(),
             edit_parts: edit_parts(tree, &parts),
             hidden_dialog: Mutex::new(None),
+            calendar_reveal: Mutex::new(None),
             parts,
         })
     }
@@ -988,18 +990,18 @@ impl DateTimeMount {
         for (part, forward, larger, label) in NAVIGATION {
             if let Some(node) = self.parts.part(part) {
                 tree.set_control_hidden(node, larger && state.view() != CalendarView::Day);
-                let label = match (state.view(), forward) {
-                    (CalendarView::Month, false) => "Previous year",
-                    (CalendarView::Month, true) => "Next year",
-                    (CalendarView::Year, false) => "Previous decade",
-                    (CalendarView::Year, true) => "Next decade",
-                    _ => label,
+                let override_label = match (state.view(), forward) {
+                    (CalendarView::Month, false) => Some(SmolStr::new("Previous year")),
+                    (CalendarView::Month, true) => Some(SmolStr::new("Next year")),
+                    (CalendarView::Year, false) => Some(SmolStr::new("Previous decade")),
+                    (CalendarView::Year, true) => Some(SmolStr::new("Next decade")),
+                    _ => fallback_label(tree, node, label),
                 };
                 self.button(
                     tree,
                     node,
                     part,
-                    label,
+                    override_label,
                     !state.can_navigate_page(forward, larger),
                     None,
                 );
@@ -1010,10 +1012,32 @@ impl DateTimeMount {
                 tree,
                 node,
                 DRILL_UP,
-                "Change calendar view",
+                fallback_label(tree, node, "Change calendar view"),
                 state.view() == CalendarView::Year,
                 None,
             );
+        }
+        if let (Some(request), Some(active)) = (state.keyboard_reveal(), active) {
+            let mut last = self
+                .calendar_reveal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *last != Some(request) {
+                let layer = std::iter::successors(Some(active), |&node| tree.parent(node))
+                    .find(|&node| tree.layer_open_generation(node).is_some());
+                if let Some(layer) = layer {
+                    tree.reveal_after_layout(layer, active);
+                    *last = Some(request);
+                } else {
+                    let surface = tree.interaction_root(active);
+                    if tree.has_settled_surface_layout(surface) {
+                        let _ = tree.scroll_into_view(surface, active);
+                        *last = Some(request);
+                    } else {
+                        tree.request_anim_frame(surface);
+                    }
+                }
+            }
         }
         self.projector.configure_activation(
             tree,
@@ -1103,6 +1127,23 @@ impl DateTimeMount {
         let open = state.is_open();
         let status = if open { "open" } else { "closed" };
         self.project_dialog_visibility(tree, dialog, open);
+        let open_layer = if open && state.open_binding().is_some() {
+            dialog.and_then(|dialog| {
+                let surface = tree.layer_surface(dialog.node)?;
+                let layer = tree
+                    .layers()
+                    .paint_order()
+                    .find(|layer| layer.root == dialog.node)?;
+                Some((surface, layer))
+            })
+        } else {
+            None
+        };
+        if let Some((surface, mut layer)) = open_layer {
+            layer.managed_dismissal = true;
+            layer.dismiss_open_target = Some(layer.root);
+            let _ = tree.update_open_layer(surface, layer);
+        }
         let dialog = dialog.map(|dialog| dialog.node);
         if let Some(dialog) = dialog {
             let mut semantics = semantics::date_picker_dialog();
@@ -1121,7 +1162,14 @@ impl DateTimeMount {
             );
         }
         if let Some(trigger) = self.parts.part(TRIGGER) {
-            self.button(tree, trigger, TRIGGER, "Choose date", false, Some(open));
+            self.button(
+                tree,
+                trigger,
+                TRIGGER,
+                fallback_label(tree, trigger, "Choose date"),
+                false,
+                Some(open),
+            );
         }
         if !state.is_composing()
             && tree.marked_range_utf16(input).is_none()
@@ -1146,6 +1194,77 @@ impl DateTimeMount {
                 ..projection(semantics)
             },
         )
+    }
+
+    /// Binds the host-controlled open port used by an authored DatePicker layer.
+    pub fn bind_date_picker_open(&self, tree: &UiTree, state: &mut DatePickerState) -> bool {
+        if self.spec.tag != DATE_PICKER_TAG.tag || self.date_input(tree).is_none() {
+            return false;
+        }
+        state.bind_open(self.edit_binding);
+        true
+    }
+
+    /// Resolves the host's decision for the current Escape or outside-press attempt.
+    pub fn settle_date_picker_dismissal(
+        &self,
+        tree: &mut UiTree,
+        state: &mut DatePickerState,
+        attempt: DismissAttempt,
+        accept: bool,
+    ) -> Option<PickerUpdate<CalendarSelection>> {
+        let dialog = self.date_dialog(tree)?;
+        if self.spec.tag != DATE_PICKER_TAG.tag
+            || state.open_binding() != Some(self.edit_binding)
+            || !state.is_open()
+            || attempt.root != dialog.node
+            || !matches!(
+                attempt.reason,
+                DismissReason::Escape | DismissReason::PointerDownOutside | DismissReason::Backdrop
+            )
+            || !tree.resolve_dismiss_attempt(attempt, accept)
+        {
+            return None;
+        }
+        Some(if accept {
+            state.accept_dismissal()
+        } else {
+            PickerUpdate::handled()
+        })
+    }
+
+    /// Applies the host's accepted or rejected open-state decision.
+    pub fn settle_date_picker_open(
+        &self,
+        tree: &UiTree,
+        state: &mut DatePickerState,
+        request: crate::DatePickerOpenRequest,
+        accept: bool,
+    ) -> Option<PickerUpdate<CalendarSelection>> {
+        if self.spec.tag != DATE_PICKER_TAG.tag
+            || self.date_input(tree).is_none()
+            || state.open_binding() != Some(self.edit_binding)
+        {
+            return None;
+        }
+        state.settle_open(request, accept)
+    }
+
+    /// Synchronizes the accepted open value after the host publishes its binding.
+    pub fn observe_date_picker_open(
+        &self,
+        tree: &UiTree,
+        state: &mut DatePickerState,
+        open: bool,
+    ) -> bool {
+        if self.spec.tag != DATE_PICKER_TAG.tag
+            || self.date_input(tree).is_none()
+            || state.open_binding() != Some(self.edit_binding)
+        {
+            return false;
+        }
+        state.sync_open(open);
+        true
     }
 
     pub fn project_date_field(&self, tree: &mut UiTree, state: &DateFieldState) -> bool {
@@ -1647,7 +1766,7 @@ impl DateTimeMount {
         tree: &mut UiTree,
         node: NodeId,
         part: PartId,
-        label: &'static str,
+        label: Option<SmolStr>,
         disabled: bool,
         open: Option<bool>,
     ) {
@@ -1655,7 +1774,7 @@ impl DateTimeMount {
         state.set(PseudoState::DISABLED, disabled);
         state.set(PseudoState::OPEN, open == Some(true));
         let semantics = ControlSemantics {
-            label: fallback_label(tree, node, label),
+            label,
             actions: SemanticsActions::ACTIVATE,
             ..Default::default()
         };

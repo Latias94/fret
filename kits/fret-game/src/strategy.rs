@@ -258,13 +258,16 @@ impl PaperDollStage {
 
     /// Handles input after the host dispatches it on the stage's interactive viewport surface.
     /// Continue delivering the owning pointer's motion, release and cancellation after it leaves
-    /// the viewport. Positions are surface-local logical pixels.
+    /// the viewport, as well as focus loss on that surface. Positions are surface-local logical pixels.
     pub fn handle_input(
         &mut self,
         viewport: NodeId,
         event: &InputEvent,
         response: &InputResponse,
     ) -> bool {
+        if matches!(event, InputEvent::WindowFocus(false)) {
+            return self.cancel_active_drag();
+        }
         if response.suppressed {
             return false;
         }
@@ -343,11 +346,14 @@ impl PaperDollStage {
     }
 
     fn cancel_drag_for_device(&mut self, device: InputDeviceId, pointer: PointerId) -> bool {
-        let Some(drag) = self.owned_drag(device, pointer) else {
+        self.owned_drag(device, pointer).is_some() && self.cancel_active_drag()
+    }
+
+    fn cancel_active_drag(&mut self) -> bool {
+        let Some(drag) = self.drag.take() else {
             return false;
         };
         self.yaw_rad = drag.start_yaw;
-        self.drag = None;
         true
     }
 

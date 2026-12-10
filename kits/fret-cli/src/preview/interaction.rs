@@ -8,15 +8,18 @@ use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{Action, Node, NodeId as AccessId, Toggled, TreeUpdate},
 };
-use fret_base::{ControlId, ControlKind, PartId};
+use fret_base::{ControlId, ControlKind, PartId, RowKey};
 use fret_core::{
-    FocusMode, InputEvent, KeyCode, Modifiers, NavDirection, NodeId, PointerButton, PointerId,
-    PseudoState, UiAction, UiTree,
-    behaviors::Interaction,
+    ChangeSource, FocusMode, InputEvent, KeyCode, Modifiers, NavDirection, NodeId, PointerButton,
+    PointerId, PseudoState, UiAction, UiTree,
+    behaviors::{Interaction, OutsidePressPolicy},
     paint::PaintCache,
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
 };
-use fret_data::{BlueprintError, WriterAuthority, frame::PublishedAction};
+use fret_data::{
+    BlueprintError, UiValue, WriterAuthority,
+    frame::{PublishedAction, SettlementOutcome},
+};
 use fret_render::{Color, DrawList, Rect};
 use fret_tooling::oracle::{
     self, FocusBaseline, InteractiveOverlayReplay, MixedChannelScrubObservation, PreferenceKind,
@@ -578,6 +581,177 @@ fn is_focus_in_overlay(
     })
 }
 
+fn focused_overlay_item(tree: &UiTree, items: &[NodeId]) -> Option<NodeId> {
+    let focused = tree.focused()?;
+    let target = tree
+        .semantic_node(focused)
+        .and_then(|node| node.active_descendant)
+        .unwrap_or(focused);
+    items
+        .iter()
+        .copied()
+        .find(|&item| within_node(tree, target, item))
+}
+
+fn select_overlay_item(
+    probe: &mut PreviewProbe<'_>,
+    control: ControlId,
+    authority: WriterAuthority,
+    items: &[NodeId],
+    warmup: u32,
+) -> Result<bool, BlueprintError> {
+    let expected = focused_overlay_item(probe.runtime.tree, items).and_then(|item| {
+        probe
+            .mounted
+            .active_prop(probe.runtime.store, item, "item-key")
+            .filter(|value| RowKey::from_value(value).is_some())
+            .or_else(|| probe.runtime.tree.key(item).map(UiValue::from))
+    });
+    let before = probe.base.state(control).map(|state| {
+        (
+            state.accepted_value().clone(),
+            state.revision(),
+            state.edit_key(),
+        )
+    });
+    probe.dispatch_key(KeyCode::Enter);
+    let edit = probe.base.state(control).and_then(|state| state.edit_key());
+    let batch = probe.publish_batch()?;
+    let _ = probe.settle(warmup)?;
+    let (Some(expected), Some((previous, revision, previous_edit)), Some(state)) =
+        (expected, before, probe.base.state(control))
+    else {
+        return Ok(false);
+    };
+    let accepted = state.accepted_value();
+    let selected = if let Some(list) = accepted.as_list() {
+        let previously_selected = previous
+            .as_list()
+            .is_some_and(|list| list.contains(&expected));
+        list.contains(&expected) != previously_selected
+    } else {
+        *accepted == expected
+    };
+    let receipt = match authority {
+        WriterAuthority::LocalSlot => state.revision() > revision && state.change_source() == ChangeSource::Keyboard,
+        WriterAuthority::MountedLocalPath(_) => edit.is_some_and(|edit| {
+            Some(edit) != previous_edit && batch.settlements.iter().any(|settlement| {
+                settlement.tx.0 == edit.tx
+                    && matches!(settlement.outcome, SettlementOutcome::Applied { revision } if revision == state.revision())
+            })
+        }),
+        _ => false,
+    };
+    Ok(selected && *accepted != previous && receipt && state.edit_key().is_none())
+}
+
+fn probe_overlay_outside_press(
+    report: &mut PreviewReport,
+    probe: &mut PreviewProbe<'_>,
+    trigger: NodeId,
+    content: NodeId,
+    viewport: Rect,
+    warmup: u32,
+) -> Result<(), BlueprintError> {
+    let root = probe.input.root;
+    let tree = &*probe.runtime.tree;
+    let Some(layer) = tree
+        .surface_layers(root)
+        .find(|layer| layer.root == content)
+    else {
+        return Ok(());
+    };
+    let (Some(opening), Some(bounds)) = (
+        tree.layer_open_generation(content),
+        tree.visual_bounds(content)
+            .and_then(|bounds| bounds.intersection(viewport)),
+    ) else {
+        return Ok(());
+    };
+    if !layer.dismiss_on_backdrop || layer.outside_press != OutsidePressPolicy::Intentional {
+        return Ok(());
+    }
+    let inside = [
+        bounds.x + bounds.width * 0.5,
+        bounds.y + bounds.height * 0.5,
+    ];
+    if !tree
+        .inspect_hit_test(root, inside)
+        .is_some_and(|node| within_node(tree, node, content))
+    {
+        return Ok(());
+    }
+    let outside = [0.05, 0.95]
+        .into_iter()
+        .flat_map(|x| {
+            [0.05, 0.95].map(|y| {
+                [
+                    viewport.x + x * viewport.width,
+                    viewport.y + y * viewport.height,
+                ]
+            })
+        })
+        .find(|&point| {
+            !bounds.contains(point[0], point[1])
+                && !tree
+                    .visual_bounds(trigger)
+                    .is_some_and(|trigger| trigger.contains(point[0], point[1]))
+                && !tree.inspect_hit_test(root, point).is_some_and(|node| {
+                    within_node(tree, node, content)
+                        || tree.can_interact_in(root, node, Interaction::Focus)
+                })
+        });
+    let Some(outside) = outside else {
+        return Ok(());
+    };
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    probe.dispatch(InputEvent::PointerDown {
+        id,
+        point: inside,
+        button,
+    });
+    probe.dispatch(InputEvent::PointerMove {
+        id,
+        point: outside,
+        delta: [outside[0] - inside[0], outside[1] - inside[1]],
+    });
+    probe.dispatch(InputEvent::PointerUp {
+        id,
+        point: outside,
+        button,
+    });
+    let _ = probe.publish()?;
+    let _ = probe.settle(warmup)?;
+    let after_inside_release = probe.runtime.tree.layer_open_generation(content);
+    probe.dispatch(InputEvent::PointerDown {
+        id,
+        point: outside,
+        button,
+    });
+    let _ = probe.publish()?;
+    let after_outside_down = probe.runtime.tree.layer_open_generation(content);
+    probe.dispatch(InputEvent::PointerUp {
+        id,
+        point: outside,
+        button,
+    });
+    probe.dispatch(InputEvent::PointerLeave { id });
+    let _ = probe.publish()?;
+    let _ = probe.settle(warmup)?;
+    report.record_oracle(oracle::inspect_overlay_outside_press(
+        probe.runtime.tree,
+        root,
+        content,
+        oracle::OverlayOutsidePressReplay {
+            opening,
+            after_inside_release,
+            after_outside_down,
+        },
+    ));
+    Ok(())
+}
+
 fn try_open_overlay(
     probe: &mut PreviewProbe<'_>,
     kind: ControlKind,
@@ -613,7 +787,7 @@ fn try_open_overlay(
         .can_interact_in(root, trigger, Interaction::Focus)
     {
         let _ = probe.runtime.tree.set_focus_in(root, trigger);
-        probe.key(KeyCode::Enter)?;
+        probe.dispatch_key(KeyCode::Enter);
         actions.extend(probe.publish()?);
         let _ = probe.settle(warmup)?;
         if is_overlay_open(probe.runtime.tree, content) {
@@ -771,25 +945,28 @@ fn probe_overlays(
         }) else {
             continue;
         };
-        if kind == ControlKind::Popover {
-            continue;
-        }
-        let local_value = matches!(kind, ControlKind::Menu | ControlKind::ContextMenu)
-            || probe
-                .runtime
-                .tree
-                .occupant_id(control_node)
-                .is_some_and(|occupant| {
-                    matches!(
-                        probe.base.resolve_writer_authority(
-                            probe.runtime.tree,
-                            probe.runtime.store,
-                            occupant
-                        ),
-                        WriterAuthority::LocalSlot | WriterAuthority::MountedLocalPath(_)
-                    )
-                });
-        if !local_value {
+        let authority = probe
+            .runtime
+            .tree
+            .occupant_id(control_node)
+            .map(|occupant| {
+                probe.base.resolve_writer_authority(
+                    probe.runtime.tree,
+                    probe.runtime.store,
+                    occupant,
+                )
+            });
+        let selection_authority = authority.filter(|authority| {
+            matches!(
+                authority,
+                WriterAuthority::LocalSlot | WriterAuthority::MountedLocalPath(_)
+            )
+        });
+        let selection_kind = matches!(
+            kind,
+            ControlKind::Select | ControlKind::Combobox | ControlKind::Autocomplete
+        );
+        if selection_kind && selection_authority.is_none() {
             continue;
         }
 
@@ -806,10 +983,23 @@ fn probe_overlays(
             }
         }
         let items = overlay_items(probe.runtime.tree, probe.base, control_id);
-        if items.is_empty() {
+        let items: Vec<_> = items
+            .into_iter()
+            .filter(|&item| {
+                !opened
+                    || probe
+                        .runtime
+                        .tree
+                        .can_interact_in(root, item, Interaction::Activate)
+            })
+            .collect();
+        if !selection_kind || items.len() < 2 {
             if opened {
-                probe.key(KeyCode::Escape)?;
-                let _ = probe.settle(warmup)?;
+                probe_overlay_outside_press(report, probe, trigger, content, viewport, warmup)?;
+                if is_overlay_open(probe.runtime.tree, content) {
+                    probe.key(KeyCode::Escape)?;
+                    let _ = probe.settle(warmup)?;
+                }
             }
             continue;
         }
@@ -842,12 +1032,14 @@ fn probe_overlays(
             }
         }
 
+        let before_navigation = focused_overlay_item(probe.runtime.tree, &items);
         if opened {
             probe.key(KeyCode::Arrow(NavDirection::Down))?;
             let _ = probe.settle(warmup)?;
         }
+        let after_navigation = focused_overlay_item(probe.runtime.tree, &items);
         let navigated =
-            opened && is_focus_in_overlay(probe.runtime.tree, control_node, content, kind);
+            opened && after_navigation.is_some() && after_navigation != before_navigation;
 
         let orig_env = report.fixture.environment(probe.input.viewport);
         let orig_reduced = probe.runtime.tree.reduced_motion();
@@ -914,19 +1106,14 @@ fn probe_overlays(
         locale_revision += 1;
         let _ = probe.settle(warmup)?;
 
-        for _ in 0..3 {
-            probe.key(KeyCode::Enter)?;
-            let _ = probe.publish()?;
-            let _ = probe.settle(warmup)?;
-            if !is_overlay_open(probe.runtime.tree, content) {
-                break;
-            }
-        }
+        let select_receipt_settled = select_overlay_item(
+            probe,
+            control_id,
+            selection_authority.expect("selection overlays require a local writer"),
+            &items,
+            warmup,
+        )?;
         let select_exit_closed = !is_overlay_open(probe.runtime.tree, content);
-        let select_receipt_settled = probe
-            .base
-            .state(control_id)
-            .is_some_and(|state| state.edit_key().is_none());
         let select_focus_restored = probe
             .runtime
             .tree
@@ -966,6 +1153,14 @@ fn probe_overlays(
             Some(probe.runtime.tree),
             Some(control_node),
         ));
+        let (reopened, _) = try_open_overlay(probe, kind, trigger, content, warmup)?;
+        if reopened {
+            probe_overlay_outside_press(report, probe, trigger, content, viewport, warmup)?;
+            if is_overlay_open(probe.runtime.tree, content) {
+                probe.key(KeyCode::Escape)?;
+                let _ = probe.settle(warmup)?;
+            }
+        }
     }
     Ok(())
 }

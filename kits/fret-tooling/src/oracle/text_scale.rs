@@ -7,7 +7,8 @@ use fret_core::{
     NodeId, UiTree,
     layout::Length,
     paint::{PaintCache, TextGlyphRun, extract_public_draw_list, inspect_text_runs},
-    text::TextLayoutCache,
+    semantics::SemanticsRole,
+    text::{TextLayoutCache, TextStyle},
 };
 use fret_render::{
     DrawList, FontResolver, Rect,
@@ -37,6 +38,7 @@ struct TextSample {
     key: Option<String>,
     bounds: Option<Rect>,
     rem: bool,
+    fixed_px: bool,
     ppem: u16,
     presented: bool,
     editor: bool,
@@ -68,7 +70,24 @@ impl TextScaleSample {
         root_font_size: f32,
         dpi: f32,
     ) -> Self {
+        Self::capture_with_authored_font_sizes(tree, root, text, draw, root_font_size, dpi, |_| {
+            false
+        })
+    }
+
+    /// Uses the winning authored font-size declaration to distinguish explicit
+    /// pixel sizes from the implicit runtime default when their values coincide.
+    pub fn capture_with_authored_font_sizes(
+        tree: &UiTree,
+        root: NodeId,
+        text: &mut TextLayoutCache,
+        draw: &DrawList,
+        root_font_size: f32,
+        dpi: f32,
+        has_authored_font_size: impl Fn(NodeId) -> bool,
+    ) -> Self {
         let mut nodes = BTreeMap::new();
+        let default_font_size = TextStyle::default().font_size;
         let dpi = tree.surface_mapping(root).map_or(dpi, |map| map.scale());
         let (presented, glyphs) = sample_glyph_ink(tree, root, text, draw, dpi);
         let has_glyphs = !presented.is_empty()
@@ -122,6 +141,11 @@ impl TextScaleSample {
             };
             let font_size = tree.text_style(node).map(|style| style.font_size);
             let rem = matches!(font_size, Some(Length::Rem(size)) if size > 0.0);
+            let fixed_px = matches!(font_size, Some(Length::Px(size)) if size > 0.0)
+                && (font_size != Some(default_font_size) || has_authored_font_size(node))
+                && tree
+                    .semantic_node(node)
+                    .is_none_or(|semantics| semantics.role != SemanticsRole::Image);
             let size = match font_size {
                 Some(Length::Rem(size)) => size * root_font_size,
                 Some(Length::Px(size)) => size,
@@ -135,6 +159,7 @@ impl TextScaleSample {
                     key: public_key(tree, node).map(str::to_owned),
                     bounds: tree.visual_bounds(node),
                     rem,
+                    fixed_px,
                     ppem,
                     presented: presented.contains(&(node, ppem)),
                     editor: tree.text_edit(node).is_some(),
@@ -391,7 +416,16 @@ pub fn inspect_text_scale(
         .overlaps
         .iter()
         .find(|(pair, _)| !baseline.overlaps.contains_key(pair));
-    if missing.is_none() && new_overlap.is_none() && layout_failures == 0 && expected_sizes > 0 {
+    let fixed = baseline
+        .nodes
+        .values()
+        .find(|sample| sample.fixed_px && sample.presented);
+    if fixed.is_none()
+        && missing.is_none()
+        && new_overlap.is_none()
+        && layout_failures == 0
+        && expected_sizes > 0
+    {
         let coverage = inspect_text_scale_glyph_coverage(baseline, scaled);
         if coverage.verdict == Fail {
             return coverage;
@@ -402,6 +436,12 @@ pub fn inspect_text_scale(
             NeedsReview,
             "The fixture did not present any glyphs at either scale",
             None,
+        )
+    } else if fixed.is_some() {
+        (
+            Fail,
+            "A visible 1× text node uses a fixed pixel font size",
+            Some(CoverageLimit::NonScalablePxFonts),
         )
     } else if expected_sizes == 0 {
         (
@@ -447,10 +487,12 @@ pub fn inspect_text_scale(
         },
     );
     finding.coverage_limit = limit;
-    finding.node_id = missing
+    let text_node = fixed.or(missing);
+    finding.node_id = text_node
         .map(|sample| sample.node)
         .or_else(|| new_overlap.map(|(_, (node, _))| *node));
-    finding.node_key = missing.and_then(|sample| sample.key.clone());
+    finding.node_key = text_node.and_then(|sample| sample.key.clone());
+    finding.visual_bounds = fixed.and_then(|sample| sample.bounds);
     finding
 }
 
@@ -568,6 +610,7 @@ mod tests {
                     key: None,
                     bounds: None,
                     rem: true,
+                    fixed_px: false,
                     ppem,
                     presented: true,
                     editor: false,

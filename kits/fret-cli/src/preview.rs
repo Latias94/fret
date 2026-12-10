@@ -1144,13 +1144,19 @@ fn render_entry(
             ..
         }
     ) {
-        report.text_sample = Some(oracle::TextScaleSample::capture(
+        report.text_sample = Some(oracle::TextScaleSample::capture_with_authored_font_sizes(
             probe.runtime.tree,
             root,
             probe.runtime.text,
             probe.runtime.draw_list,
             viewport.root_font_size,
             options.scale,
+            |node| {
+                probe
+                    .mounted
+                    .active_prop(probe.runtime.store, node, "font-size")
+                    .is_some()
+            },
         ));
     }
     let missing = fixture::missing_host_data(manifest, probe.runtime.store, &mock);
