@@ -255,6 +255,30 @@ impl CompiledModule {
         self.entry_template_name(name).is_some()
     }
 
+    /// Names of all entry templates callable from the root document, including re-exports.
+    pub fn entry_template_names(&self) -> Vec<&str> {
+        #[cfg(feature = "source")]
+        if self.bundle.is_some() {
+            return self.bundle_entries.keys().map(SmolStr::as_str).collect();
+        }
+        let mut names: Vec<&str> = if self.source.module_scope(0).is_some() {
+            self.named_templates
+                .keys()
+                .filter(|(file, name)| *file == 0 && !name.starts_with(SPECIALIZED_TEMPLATE))
+                .map(|(_, name)| name.as_str())
+                .collect()
+        } else {
+            self.templates
+                .keys()
+                .filter(|name| !name.starts_with(SPECIALIZED_TEMPLATE))
+                .map(SmolStr::as_str)
+                .collect()
+        };
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     pub(super) fn entry_template_name(&self, name: &str) -> Option<&str> {
         #[cfg(feature = "source")]
         if self.bundle.is_some() {

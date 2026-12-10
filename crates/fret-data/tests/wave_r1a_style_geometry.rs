@@ -218,6 +218,7 @@ export component App() { col { frame &child(key: label) } }
     assert_eq!(tree.find_by_key(mount.root(), "old"), Some(child));
     assert!(store.set(label, UiValue::Null));
     mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.key(child), None);
     assert_eq!(tree.find_by_key(mount.root(), "old"), None);
     assert!(occupant.is_live_in(&tree));
     assert!(store.set(label, "new".into()));

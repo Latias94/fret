@@ -173,3 +173,59 @@ export component Panel() {
         output.code
     );
 }
+
+#[test]
+fn reexported_entries_generate_named_entry_bindings() {
+    let files = [
+        (
+            "fret.toml",
+            "[package]\nname = 'reexport_bindgen'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n",
+        ),
+        (
+            "src/main.fret",
+            r#"@fret(1)
+export import { HoverCard, Badge as StatusBadge } from "./parts.fret"
+import { Hidden } from "./parts.fret"
+component Private() { Hidden() }
+"#,
+        ),
+        (
+            "src/parts.fret",
+            r#"@fret(1)
+export component HoverCard() { frame(w: 120dp, h: 40dp) }
+export component Badge() { frame(w: 40dp, h: 20dp) }
+export component Hidden() { frame(w: 10dp, h: 10dp) }
+"#,
+        ),
+    ];
+    let bp = fret_data::UiBlueprint::from_package_files(
+        "",
+        files.map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())),
+    )
+    .unwrap();
+    let all = generate(&bp, &Options::default()).unwrap();
+    assert!(
+        all.code
+            .contains("pub const HOVERCARD: &str = \"HoverCard\";")
+    );
+    assert!(
+        all.code
+            .contains("pub const STATUSBADGE: &str = \"StatusBadge\";")
+    );
+    assert!(!all.code.contains("PRIVATE"));
+    assert!(!all.code.contains("HIDDEN"));
+    let selected = generate(
+        &bp,
+        &Options {
+            entry: Some("HoverCard".into()),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        selected
+            .code
+            .contains("pub const HOVERCARD: &str = \"HoverCard\";")
+    );
+    assert!(!selected.code.contains("STATUSBADGE"));
+}

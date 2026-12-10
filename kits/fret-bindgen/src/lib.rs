@@ -337,22 +337,31 @@ fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Err
     let actions = actions(compiled, bus.public_action_count, &mut codecs, options)?;
     let declarations: BTreeMap<_, _> = blueprint
         .declarations("component")
-        .filter(|node| node.exported && node.prop("@export-package").is_none())
         .filter_map(|node| Some((node.arg(0)?.as_str()?, node)))
-        .filter(|(name, _)| compiled.is_entry_template(name))
-        .filter(|(name, _)| options.entry.as_deref().is_none_or(|entry| entry == *name))
+        .collect();
+    let entry_sources: Vec<&str> = compiled
+        .entry_template_names()
+        .into_iter()
+        .filter(|name| {
+            declarations
+                .get(name)
+                .is_none_or(|node| node.exported && node.prop("@export-package").is_none())
+        })
+        .filter(|name| options.entry.as_deref().is_none_or(|entry| entry == *name))
         .collect();
     if let Some(entry) = &options.entry
-        && declarations.is_empty()
+        && entry_sources.is_empty()
     {
         return Err(Error::UnknownEntry(entry.clone()));
     }
     let mut entries = BTreeMap::new();
-    let entries = declarations
+    let entries = entry_sources
         .into_iter()
-        .map(|(source, node)| {
+        .map(|source| {
             let mut name = name(source, source, None, "entry", options.edition, &mut entries)?;
-            name.annotate(blueprint, node);
+            if let Some(node) = declarations.get(source) {
+                name.annotate(blueprint, node);
+            }
             Ok(name)
         })
         .collect::<Result<Vec<_>, Error>>()?;

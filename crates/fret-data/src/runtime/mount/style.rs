@@ -1305,7 +1305,7 @@ fn charge(target: &mut ModFrameUsage, sample: ModFrameUsage) {
 struct Projection<'a> {
     style: NodeStyle,
     computed: ComputedLengths,
-    key: Option<smol_str::SmolStr>,
+    key: Option<Option<smol_str::SmolStr>>,
     typography: typography::Typography,
     typography_reset: bool,
     density: f32,
@@ -1572,10 +1572,8 @@ impl<'a> Projection<'a> {
                 let key = value
                     .as_text()
                     .and_then(|text| text.resolve(tree, bundle.text_bytes()));
-                // The tree's key setter represents an empty selector with an empty string.
-                if key.is_some() || tree.key(node.node).is_some() {
-                    let key = key.unwrap_or_default();
-                    self.key = (tree.key(node.node) != Some(key)).then(|| key.into());
+                if tree.key(node.node) != key {
+                    self.key = Some(key.map(Into::into));
                 }
             }
             "drag_preview" => self.drag_preview = input.handle(value),
@@ -2287,7 +2285,10 @@ impl<'a> Projection<'a> {
         self.computed
             .publish(self.style, self.density, &mut target, computed)?;
         if let Some(key) = self.key {
-            target.set_key(key).map_err(tree_error)?;
+            match key {
+                Some(key) => target.set_key(key).map_err(tree_error)?,
+                None => target.clear_key().map_err(tree_error)?,
+            }
         }
         if retained.transform || self.transform.is_some() {
             target

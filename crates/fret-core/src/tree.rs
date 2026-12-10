@@ -1138,6 +1138,13 @@ impl UiTree {
         }
         Ok(())
     }
+    pub(crate) fn clear_key(&mut self, id: NodeId) -> Result<(), TreeError> {
+        self.kind(id).ok_or(TreeError::MissingNode)?;
+        if update_sparse(&mut self.keys, id, None) {
+            self.mark_semantics(id);
+        }
+        Ok(())
+    }
     /// Reparents a live node to the end of `parent`'s child list, rejecting cycles.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), TreeError> {
         self.links.get(parent).ok_or(TreeError::MissingNode)?;

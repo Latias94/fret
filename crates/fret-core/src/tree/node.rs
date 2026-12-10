@@ -49,6 +49,8 @@ node_setters! {
     set_kind(kind: NodeKind) -> ();
     /// Sets the key used by subtree lookups.
     set_key(key: impl Into<SmolStr>) -> ();
+    /// Clears any subtree lookup key on this node.
+    clear_key() -> ();
     /// Replaces the text authoritatively, retiring composition and draft history.
     set_text(text: impl Into<SmolStr>) -> ();
     /// Sets the explicit text style, or restores defaults with `None`.

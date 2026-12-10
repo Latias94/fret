@@ -6,8 +6,8 @@ use std::{
 };
 
 use fret_core::{
-    NodeId, NodeKind, NodeStyle, OccupantEpoch, OccupantId, TreeError, TreeId, UiAction, UiTree,
-    behaviors::{Layer, LayerKind, ScopeKind},
+    NodeId, OccupantEpoch, OccupantId, TreeError, TreeId, UiAction, UiTree,
+    behaviors::ScopeKind,
     input::SurfaceOrigin,
     layout::{Display, FlexDirection, RootSizing},
 };
@@ -1955,7 +1955,7 @@ fn reserve_row_themes(tree: &mut UiTree, count: usize) -> Result<(), VirtualRowP
 }
 
 fn preflight_row_overlays(
-    tree: &mut UiTree,
+    tree: &UiTree,
     store: &mut DataStore,
     container: NodeId,
     demand: usize,
@@ -1995,45 +1995,10 @@ fn preflight_row_overlays(
     let growth = demand.saturating_sub(released);
     if growth != 0 {
         store.admit_row_overlay_growth((tree.id(), mount), growth, |total| {
-            tree.defer_observer_invalidations(|tree| {
-                probe_row_overlay_quota(tree, container, total)
-            })
+            tree.check_mount_overlay_growth(container, total)
         })?;
     }
     Ok(())
-}
-
-fn probe_row_overlay_quota(
-    tree: &mut UiTree,
-    container: NodeId,
-    demand: usize,
-) -> Result<(), TreeError> {
-    let surface = tree.interaction_root(container);
-    let mut reserved = SmallVec::<[NodeId; 4]>::new();
-    let result = (|| {
-        for _ in 0..demand {
-            let probe = tree.spawn_child(
-                container,
-                NodeKind::Box,
-                NodeStyle::default().with(|style| {
-                    style.display_mode = fret_core::layout::DisplayMode::None;
-                    style.pointer_filter = fret_core::PointerFilter::IgnoreTree;
-                }),
-            )?;
-            reserved.push(probe);
-            tree.open_layer(
-                surface,
-                Layer::new(probe, LayerKind::Persistent).with(|layer| {
-                    layer.occlude = false;
-                }),
-            )?;
-        }
-        Ok(())
-    })();
-    for probe in reserved.into_iter().rev() {
-        let _ = tree.remove_subtree(probe);
-    }
-    result
 }
 
 fn presenting_surface(tree: &UiTree, container: NodeId) -> NodeId {
