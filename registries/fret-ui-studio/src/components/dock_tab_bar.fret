@@ -1,0 +1,163 @@
+@fret(1)
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+export enum DockReorderEdge { Before, After }
+
+export struct DockTab {
+    id: RowKey
+    label: String
+    dirty: Bool = false
+    closable: Bool = false
+    close_label: String? = null
+    disabled: Bool = false
+    reorder_target: DockReorderEdge? = null
+}
+
+skin DockTabSkin(group_focused: Bool = true) {
+    bg: $StudioTokens.surface.frame
+    color: $StudioTokens.text.primary
+    border_bottom_width: 2px
+    border_bottom_color: #0000
+    @transition(prop: .bg, duration: 90ms, curve: .ease_out)
+    when .hover && !.selected && !.disabled { bg: $StudioTokens.surface.hover }
+    when .selected {
+        bg: $StudioTokens.surface.panel
+        border_bottom_color: $StudioTokens.border.strong
+        when group_focused { border_bottom_color: $StudioTokens.accent.text }
+    }
+    when .pressed && !.disabled {
+        bg: $StudioTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .drop_target && !.disabled { border_bottom_color: $StudioTokens.status.success }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+    when .disabled { color: $StudioTokens.text.disabled }
+}
+
+skin DockCloseSkin {
+    radius: $StudioTokens.radius.xs
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when .pressed && !.disabled { bg: $StudioTokens.surface.pressed }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+    when .disabled { color: $StudioTokens.text.disabled }
+}
+
+component DockTabs(label: String, inout active: RowKey? = null, ...root: Props<Layout, Paint, A11y>) wraps headless::Tabs {
+    event close(key: RowKey)
+    event change(key: RowKey?)
+
+    col &tabs(
+        w: 1fr,
+        bg: $StudioTokens.surface.frame,
+        text_style: $StudioTokens.font.body,
+        ...root,
+        value <=>? active,
+        selection_fallback: .recent,
+        a11y_label: label,
+        key: "tabs",
+    ) as export part dock: Skin<Paint> {
+        slot
+    }
+}
+
+export component DockTabBar(
+    label: String = "Workspace",
+    tabs: List<DockTab> = [],
+    inout active: RowKey? = null,
+    group_focused: Bool = true,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event close(key: RowKey)
+    event change(key: RowKey?)
+
+    DockTabs(label: label, active <=>? active, ...root) as export part dock = dock: Skin<Paint> {
+        on close(key: key) => emit self::close(key)
+        on change(key) => emit self::change(key)
+        row(
+            w: 1fr,
+            h: clamp($StudioDensityTokens.density.chrome, .fit, 64dp),
+            align_y: .center,
+            gap: $StudioTokens.space.sm,
+            border_bottom_width: 1px,
+            border_bottom_color: $StudioTokens.border.subtle,
+        ) {
+            scroll_view(w: 1fr, h: 1fr, axis: .x, a11y_label: label)
+                as export part strip: Skin<Paint> {
+                row(h: 1fr, gap: $StudioTokens.space.xs) {
+                    for tab in tabs key tab.id {
+                        row(
+                            w: clamp(48dp, .fit, 240dp),
+                            h: 1fr,
+                            align_y: .center,
+                            pad_x: $StudioTokens.space.lg,
+                            gap: $StudioTokens.space.sm,
+                            skin: DockTabSkin(group_focused: group_focused),
+                            item_key: tab.id,
+                            dirty: tab.dirty,
+                            closable: tab.closable,
+                            disabled: tab.disabled,
+                            a11y_label: tab.dirty ? f"{tab.label}, unsaved changes" : tab.label,
+                        ) as export part tab: Skin<Paint> {
+                            if tab.reorder_target == .Before && !tab.disabled {
+                                frame(
+                                    w: 2px,
+                                    h: 1fr,
+                                    bg: $StudioTokens.accent.text,
+                                    hit: .none,
+                                    a11y: .decorative,
+                                ) {}
+                            }
+                            text(
+                                tab.label,
+                                w: .fit,
+                                font_weight: 500,
+                                truncate: true,
+                                selectable: false,
+                            )
+                            if tab.dirty {
+                                frame(
+                                    w: 6dp,
+                                    h: 6dp,
+                                    radius: $StudioTokens.radius.pill,
+                                    bg: $StudioTokens.dirty.indicator,
+                                    item_key: tab.id,
+                                    hit: .none,
+                                    a11y: .decorative,
+                                ) as part dirty_indicator {}
+                            }
+                            if tab.closable {
+                                row(
+                                    w: $StudioDensityTokens.density.input,
+                                    h: $StudioDensityTokens.density.input,
+                                    align_x: .center,
+                                    align_y: .center,
+                                    skin: DockCloseSkin,
+                                    item_key: tab.id,
+                                    disabled: tab.disabled,
+                                    a11y_label: tab.close_label ?? f"Close {tab.label}",
+                                ) as export part close: Skin<Paint> {
+                                    Icon(glyph: $Icons.dock_close, size: 14dp, a11y: .decorative)
+                                }
+                            }
+                            if tab.reorder_target == .After && !tab.disabled {
+                                frame(
+                                    w: 2px,
+                                    h: 1fr,
+                                    bg: $StudioTokens.accent.text,
+                                    hit: .none,
+                                    a11y: .decorative,
+                                ) {}
+                            }
+                        }
+                    }
+                }
+            }
+            slot tools
+        }
+        slot panels(active_key: active)
+    }
+}

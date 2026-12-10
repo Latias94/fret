@@ -1,0 +1,356 @@
+@fret(1)
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { StudioCanvas } from "./canvas_editors.fret"
+
+import { StudioSelectionSkin } from "./icon_button.fret"
+
+export struct TimelineTrackRow {
+    id: RowKey
+    label: String
+    top: Length
+    height: Length
+    group: Bool = false
+    child: Bool = false
+    collapsed: Bool = false
+    muted: Bool = false
+    locked: Bool = false
+    selected: Bool = false
+}
+
+export struct TimelineRulerTick {
+    id: RowKey
+    x: Length
+    major: Bool = false
+    label: String = ""
+}
+
+export struct TimelineLoopRegion {
+    start: Number
+    end: Number
+    enabled: Bool = false
+    visible: Bool = false
+    start_x: Length = 0dp
+    end_x: Length = 0dp
+    start_handle: Bool = false
+    end_handle: Bool = false
+}
+
+struct TimelineModeChoice {
+    id: String
+    label: String
+}
+
+const timeline_modes: List<TimelineModeChoice> = [
+    { id: "DopeSheet", label: "Dope Sheet" },
+    { id: "CurveEditor", label: "Curve" },
+    { id: "Split", label: "Split" },
+]
+
+skin TimelineReadoutSkin(primary: Bool = false) {
+    h: clamp($StudioDensityTokens.density.input, .fit, 56dp)
+    pad_x: $StudioTokens.space.sm
+    font_family: $StudioTokens.font.mono
+    font_numeric: .tabular
+    color: $StudioTokens.text.secondary
+    when primary {
+        color: $StudioTokens.text.primary
+        bg: $StudioTokens.surface.input
+        border: { width: 1px, color: $StudioTokens.border.separator }
+        radius: $StudioTokens.radius.xs
+    }
+}
+
+component TimelineRuler(label: String, track_width: Length, ticks: List<TimelineRulerTick>) {
+    row(
+        w: 1fr,
+        h: clamp($StudioDensityTokens.density.row, .fit, 56dp),
+        align_y: .center,
+        bg: $StudioTokens.surface.section,
+        border_bottom_width: 1px,
+        border_bottom_color: $StudioTokens.border.separator,
+    ) {
+        text(
+            label,
+            w: track_width,
+            pad_start: $StudioTokens.space.lg,
+            font_weight: 600,
+            truncate: true,
+            selectable: false,
+        )
+        stack(w: 1fr, h: 1fr, direction: .ltr, overflow: .clip) {
+            for tick in ticks key tick.id {
+                frame(
+                    w: 1px,
+                    h: tick.major ? 7dp : 4dp,
+                    anchor: .bottom_start,
+                    offset_x: tick.x,
+                    hit: .none,
+                    bg: tick.major ? $StudioTokens.border.strong : $StudioTokens.border.default,
+                    a11y: .decorative,
+                ) {}
+                if tick.major && tick.label != "" {
+                    text(
+                        tick.label,
+                        w: 76dp,
+                        anchor: .top_start,
+                        offset_x: tick.x + 4dp,
+                        skin: TimelineReadoutSkin,
+                        truncate: true,
+                        selectable: false,
+                    )
+                }
+            }
+        }
+    }
+}
+
+component DopeSheetSurface(...root: Props<Layout, Paint, A11y>) wraps headless::TimelineDopeSheet {
+    render_slot(
+        w: 1fr,
+        h: 1fr,
+        ...root,
+        key: "timeline-dope-sheet",
+        focusable: true,
+        hit: .opaque,
+        cursor: .crosshair,
+        a11y_label: "Keyframe tracks",
+    )
+}
+
+component CurveEditorSurface(...root: Props<Layout, Paint, A11y>) wraps headless::TimelineCurveEditor {
+    render_slot(
+        w: 1fr,
+        h: 1fr,
+        ...root,
+        key: "timeline-curve-editor",
+        focusable: true,
+        hit: .opaque,
+        cursor: .crosshair,
+        a11y_label: "Value curves",
+    )
+}
+
+export component DopeSheet(
+    rows: List<TimelineTrackRow> = [],
+    ruler: List<TimelineRulerTick> = [],
+    track_width: Length = 112dp,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    col(w: 1fr, h: 1fr, bg: $StudioTokens.surface.panel, ...root)
+        as export part sheet: Skin<Paint> {
+        TimelineRuler(label: "Tracks", track_width: track_width, ticks: ruler)
+        row(w: 1fr, h: clamp(64dp, 1fr, .unbounded)) {
+            stack(
+                w: track_width,
+                h: 1fr,
+                overflow: .clip,
+                border_end_width: 1px,
+                border_end_color: $StudioTokens.border.separator,
+            ) as export part tracks: Skin<Paint> {
+                for track in rows key track.id {
+                    row(
+                        w: 1fr,
+                        h: track.height,
+                        anchor: .top_start,
+                        offset_y: track.top,
+                        align_y: .center,
+                        pad_start: track.child ? $StudioTokens.space.lg * 2.0 : $StudioTokens.space.lg,
+                        pad_end: $StudioTokens.space.sm,
+                        gap: $StudioTokens.space.xs,
+                        border_bottom_width: 1px,
+                        border_bottom_color: $StudioTokens.border.hairline,
+                        bg: track.selected ? $StudioTokens.accent.subtle : track.group ? $StudioTokens.surface.section : $StudioTokens.surface.panel,
+                    ) {
+                        if track.group {
+                            icon(
+                                track.collapsed ? $Icons.chevron_right : $Icons.chevron_down,
+                                size: 12dp,
+                                mirror_rtl: track.collapsed,
+                                a11y: .decorative,
+                            )
+                        }
+                        text(
+                            track.label,
+                            w: 1fr,
+                            color: track.muted ? $StudioTokens.text.muted : $StudioTokens.text.primary,
+                            font_weight: track.group ? 600 : 400,
+                            truncate: true,
+                            selectable: false,
+                        )
+                        if track.muted {
+                            Icon(glyph: $Icons.volume_off, size: 12dp, a11y_label: "Muted")
+                        }
+                        if track.locked {
+                            Icon(
+                                glyph: $Icons.lock,
+                                size: 12dp,
+                                color: $StudioTokens.status.warning,
+                                a11y_label: "Locked",
+                            )
+                        }
+                    }
+                }
+            }
+            StudioCanvas(label: "Dope sheet", cursor: .crosshair)
+                as export part canvas = canvas: Skin<Paint> {
+                fill render {
+                    DopeSheetSurface()
+                }
+                fill overlay {
+                    slot canvas
+                }
+            }
+        }
+    }
+}
+
+export component CurveEditor(
+    ruler: List<TimelineRulerTick> = [],
+    track_width: Length = 112dp,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    col(w: 1fr, h: 1fr, bg: $StudioTokens.surface.panel, ...root)
+        as export part editor: Skin<Paint> {
+        TimelineRuler(label: "Curves", track_width: track_width, ticks: ruler)
+        row(w: 1fr, h: clamp(64dp, 1fr, .unbounded)) {
+            col(
+                w: track_width,
+                h: 1fr,
+                pad_start: $StudioTokens.space.lg,
+                border_end_width: 1px,
+                border_end_color: $StudioTokens.border.separator,
+            ) as export part channels: Skin<Paint> {
+                slot channels {
+                    text("Value", color: $StudioTokens.text.secondary, selectable: false)
+                }
+            }
+            StudioCanvas(label: "Value curves", cursor: .crosshair)
+                as export part canvas = canvas: Skin<Paint> {
+                fill render {
+                    CurveEditorSurface()
+                }
+                fill overlay {
+                    slot canvas
+                }
+            }
+        }
+    }
+}
+
+component TimelineModeControl(inout mode: String = "DopeSheet") wraps headless::RadioGroup {
+    event change(mode: String)
+
+    row(
+        w: .fit,
+        gap: $StudioTokens.space.xs,
+        a11y_label: "Timeline view",
+        value <=>? mode,
+        orientation: .horizontal,
+    ) {
+        for choice in timeline_modes key choice.id {
+            row(
+                w: .fit,
+                align_y: .center,
+                skin: StudioSelectionSkin,
+                item_key: choice.id,
+                a11y_label: choice.label,
+            ) as part item {
+                text(choice.label, selectable: false)
+            }
+        }
+    }
+}
+
+export component TimelineEditor(
+    inout mode: String = "DopeSheet",
+    playhead: Number = 0.0,
+    timecode: String? = null,
+    fps: Number = 24.0,
+    loop_region: TimelineLoopRegion? = null,
+    snap_enabled: Bool = false,
+    selection_count: Int = 0,
+    rows: List<TimelineTrackRow> = [],
+    ruler: List<TimelineRulerTick> = [],
+    track_width: Length = 112dp,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::TimelinePanes {
+    event mode_change(mode: String)
+    let loop_enabled = loop_region?.enabled ?? false
+
+    col(
+        w: 1fr,
+        h: 1fr,
+        bg: $StudioTokens.surface.panel,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        border: { width: 1px, color: $StudioTokens.border.separator },
+        ...root,
+    ) as export part timeline: Skin<Paint> {
+        flow(
+            w: 1fr,
+            wrap: true,
+            align_y: .center,
+            gap: $StudioTokens.space.sm,
+            pad: $StudioTokens.space.sm,
+            border_bottom_width: 1px,
+            border_bottom_color: $StudioTokens.border.separator,
+        ) as export part transport: Skin<Paint> {
+            text(
+                timecode ?? f"Frame {round(playhead * fps):.0}",
+                skin: TimelineReadoutSkin(primary: true),
+                direction: .ltr,
+                selectable: false,
+            ) as export part playhead: Skin<Paint, Typography>
+            text(
+                fps == round(fps) ? f"{fps:.0} fps" : f"{fps:.2} fps",
+                skin: TimelineReadoutSkin,
+                direction: .ltr,
+                selectable: false,
+            )
+            TimelineModeControl(mode <=>? mode) {
+                on change(next) => emit self::mode_change(next)
+            }
+            text(
+                loop_enabled ? "Loop on" : "Loop off",
+                color: loop_enabled ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
+                selectable: false,
+            )
+            text(
+                snap_enabled ? "Snap on" : "Snap off",
+                color: snap_enabled ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
+                selectable: false,
+            )
+            text(
+                f"{selection_count} selected",
+                skin: TimelineReadoutSkin,
+                direction: .ltr,
+                selectable: false,
+            )
+            slot actions
+        }
+        DopeSheet(
+            rows: rows,
+            ruler: ruler,
+            track_width: track_width,
+            display: mode == "CurveEditor" ? .none : .auto,
+        ) as export part dope_sheet = canvas: Skin<Paint> {
+            fill canvas {
+                slot dope_sheet
+            }
+        }
+        CurveEditor(
+            ruler: ruler,
+            track_width: track_width,
+            display: mode == "DopeSheet" ? .none : .auto,
+        ) as export part curve_editor = canvas: Skin<Paint> {
+            fill canvas {
+                slot curve_editor
+            }
+        }
+    }
+}

@@ -1,0 +1,127 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+export enum ScrubAxis { None, X, Y, Z, W }
+
+export(package) skin StudioInputSkin {
+    h: clamp($StudioDensityTokens.density.input, .fit, 60dp)
+    pad_start: $StudioTokens.space.md
+    pad_end: $StudioTokens.space.md
+    bg: $StudioTokens.surface.input
+    color: $StudioTokens.text.primary
+    text_style: $StudioTokens.font.body
+    border: { width: 1px, color: $StudioTokens.border.control }
+    radius: $StudioTokens.radius.sm
+    when .hover && !.disabled { border_color: $StudioTokens.border.strong }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+    when .invalid { color: $StudioTokens.status.danger }
+    when .disabled { color: $StudioTokens.text.disabled }
+}
+
+skin ScrubInputSkin {
+    ...StudioInputSkin
+    when .dragging { bg: $StudioTokens.scrub.fill }
+}
+
+skin ScrubHandleSkin(axis: ScrubAxis = .None) {
+    w: 22dp
+    h: clamp($StudioDensityTokens.density.input, .fit, 60dp)
+    text_align: .center
+    color: $StudioTokens.text.secondary
+    bg: $StudioTokens.surface.control
+    when axis == .X {
+        color: $StudioTokens.axis.x.ink
+        bg: $StudioTokens.axis.x.fill
+    }
+    when axis == .Y {
+        color: $StudioTokens.axis.y.ink
+        bg: $StudioTokens.axis.y.fill
+    }
+    when axis == .Z {
+        color: $StudioTokens.axis.z.ink
+        bg: $StudioTokens.axis.z.fill
+    }
+    when axis == .W {
+        color: $StudioTokens.axis.w.ink
+        bg: $StudioTokens.axis.w.fill
+    }
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when (.pressed || .dragging) && !.disabled { bg: $StudioTokens.surface.pressed }
+}
+
+export component ScrubNumber(
+    inout value: Number? = null,
+    label: String = "",
+    axis: ScrubAxis = .None,
+    disabled: Bool = false,
+    read_only: Bool = false,
+    accessible_name: String = "Value",
+    reason: String = "",
+    placeholder: String = "—",
+    /// Range hints for the fill and the default soft scrub bounds.
+    /// Native min/max currently type-check as Length in the v1 compiler.
+    min: Number? = null,
+    max: Number? = null,
+    soft_min: Number? = min,
+    soft_max: Number? = max,
+    step: Number? = null,
+    precision: Int = 2,
+    drag_speed: Number = 0.01,
+    proportional: Bool = false,
+    wrap_around: Bool = false,
+    scrub_group: String? = null,
+    unit: String? = null,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::DragNumber {
+    event change(value: Number?)
+
+    col &scrub(
+        w: 1fr,
+        ...root,
+        value <=>? value,
+        allow_empty: true,
+        disabled: disabled,
+        readonly: read_only,
+        scrub_input: true,
+        hide_scrub_cursor: true,
+        soft_min: soft_min,
+        soft_max: soft_max,
+        step: step,
+        precision: precision,
+        drag_speed: drag_speed,
+        proportional: proportional,
+        wrap_around: wrap_around,
+        scrub_group: scrub_group,
+        unit: unit,
+        direction: .ltr,
+        font_numeric: .tabular,
+    ) {
+        row(w: 1fr, align_y: .center, gap: $StudioTokens.space.xs) {
+            if label != "" {
+                text(label, selectable: false, skin: ScrubHandleSkin(axis: axis)) as part handle
+            }
+            stack(w: 1fr, align_y: .stretch) {
+                if soft_min != null && soft_max != null {
+                    frame(
+                        h: 2px,
+                        anchor: .bottom_start,
+                        bg: $StudioTokens.scrub.fill,
+                        hit: .none,
+                        a11y: .decorative,
+                    ) as part fill {}
+                }
+                text_input(
+                    w: 1fr,
+                    skin: ScrubInputSkin,
+                    font_numeric: .tabular,
+                    a11y_label: accessible_name,
+                    a11y_description: reason,
+                    placeholder: placeholder,
+                ) as export part input: Skin<Paint, Typography>
+            }
+        }
+        text("", color: $StudioTokens.status.danger, selectable: true) as part feedback
+    }
+}

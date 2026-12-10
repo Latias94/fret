@@ -1,0 +1,220 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { PropertyRow } from "./property_row.fret"
+
+import { ScrubAxis, ScrubNumber } from "./scrub_number.fret"
+
+export struct Vec2 {
+    x: Number? = 0.0
+    y: Number? = 0.0
+}
+
+export struct Vec4 {
+    x: Number? = 0.0
+    y: Number? = 0.0
+    z: Number? = 0.0
+    w: Number? = 0.0
+}
+
+export(package) component VectorAxisField(
+    label: String,
+    axis_label: String,
+    axis: ScrubAxis,
+    inout value: Number?,
+    disabled: Bool,
+    read_only: Bool,
+    reason: String,
+    precision: Int,
+    min: Number? = null,
+    max: Number? = null,
+    soft_min: Number? = min,
+    soft_max: Number? = max,
+    step: Number? = null,
+    drag_speed: Number = 0.01,
+    unit: String? = null,
+    proportional: Bool = false,
+    wrap_around: Bool = false,
+) {
+    ScrubNumber(
+        value <=>? value ?? null,
+        label: axis_label,
+        axis: axis,
+        w: clamp(76dp, 1fr, .unbounded),
+        accessible_name: f"{label} {axis_label}",
+        reason: reason,
+        disabled: disabled,
+        read_only: read_only,
+        precision: precision,
+        min: min,
+        max: max,
+        soft_min: soft_min,
+        soft_max: soft_max,
+        step: step,
+        drag_speed: drag_speed,
+        unit: unit,
+        proportional: proportional,
+        wrap_around: wrap_around,
+        scrub_group: label,
+    )
+}
+
+component VectorRow(
+    label: String,
+    four_axes: Bool,
+    inout x: Number?,
+    inout y: Number?,
+    inout z: Number?,
+    inout w_axis: Number?,
+    precision: Int,
+    step: Number?,
+    drag_speed: Number,
+    proportional: Bool,
+    wrap_around: Bool,
+    disabled: Bool,
+    read_only: Bool,
+    reason: String,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    PropertyRow(label: label, disabled: disabled, read_only: read_only, reason: reason, ...root)
+        as export part vector = property: Skin<Paint> {
+        fill control(_, _, _, _) {
+            flow(
+                w: 1fr,
+                h: .fit,
+                dir: .row,
+                wrap: true,
+                gap: $StudioTokens.space.xs,
+                direction: .ltr,
+                font_numeric: .tabular,
+            ) {
+                VectorAxisField(
+                    label: label,
+                    axis_label: "X",
+                    axis: .X,
+                    value <=>? x,
+                    disabled: disabled,
+                    read_only: read_only,
+                    reason: reason,
+                    precision: precision,
+                    step: step,
+                    drag_speed: drag_speed,
+                    proportional: proportional,
+                    wrap_around: wrap_around,
+                )
+                VectorAxisField(
+                    label: label,
+                    axis_label: "Y",
+                    axis: .Y,
+                    value <=>? y,
+                    disabled: disabled,
+                    read_only: read_only,
+                    reason: reason,
+                    precision: precision,
+                    step: step,
+                    drag_speed: drag_speed,
+                    proportional: proportional,
+                    wrap_around: wrap_around,
+                )
+                if four_axes {
+                    VectorAxisField(
+                        label: label,
+                        axis_label: "Z",
+                        axis: .Z,
+                        value <=>? z,
+                        disabled: disabled,
+                        read_only: read_only,
+                        reason: reason,
+                        precision: precision,
+                        step: step,
+                        drag_speed: drag_speed,
+                        proportional: proportional,
+                        wrap_around: wrap_around,
+                    )
+                    VectorAxisField(
+                        label: label,
+                        axis_label: "W",
+                        axis: .W,
+                        value <=>? w_axis,
+                        disabled: disabled,
+                        read_only: read_only,
+                        reason: reason,
+                        precision: precision,
+                        step: step,
+                        drag_speed: drag_speed,
+                        proportional: proportional,
+                        wrap_around: wrap_around,
+                    )
+                }
+            }
+        }
+    }
+}
+
+export component Vec2Row(
+    label: String = "Offset",
+    inout value: Vec2 = { x: 0.0, y: 0.0 },
+    inout x: Number?,
+    inout y: Number?,
+    precision: Int = 2,
+    step: Number? = null,
+    drag_speed: Number = 0.01,
+    proportional: Bool = false,
+    wrap_around: Bool = false,
+    disabled: Bool = false,
+    read_only: Bool = false,
+    reason: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    VectorRow(
+        label: label,
+        four_axes: false,
+        x <=>? x ?? value.x,
+        y <=>? y ?? value.y,
+        precision: precision,
+        step: step,
+        drag_speed: drag_speed,
+        proportional: proportional,
+        wrap_around: wrap_around,
+        disabled: disabled,
+        read_only: read_only,
+        reason: reason,
+        ...root,
+    ) as export part vector = vector: Skin<Paint>
+}
+
+export component Vec4Row(
+    label: String = "Rotation",
+    inout value: Vec4 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+    inout x: Number?,
+    inout y: Number?,
+    inout z: Number?,
+    inout w_axis: Number?,
+    precision: Int = 2,
+    step: Number? = null,
+    drag_speed: Number = 0.01,
+    proportional: Bool = false,
+    wrap_around: Bool = false,
+    disabled: Bool = false,
+    read_only: Bool = false,
+    reason: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    VectorRow(
+        label: label,
+        four_axes: true,
+        x <=>? x ?? value.x,
+        y <=>? y ?? value.y,
+        z <=>? z ?? value.z,
+        w_axis <=>? w_axis ?? value.w,
+        precision: precision,
+        step: step,
+        drag_speed: drag_speed,
+        proportional: proportional,
+        wrap_around: wrap_around,
+        disabled: disabled,
+        read_only: read_only,
+        reason: reason,
+        ...root,
+    ) as export part vector = vector: Skin<Paint>
+}

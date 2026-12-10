@@ -1,0 +1,147 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { IconButton } from "./icon_button.fret"
+
+import { StudioInputSkin } from "./scrub_number.fret"
+
+import { OutlinerItem, OutlinerRow } from "./outliner_row.fret"
+
+import { TreeOutliner } from "./tree_outliner.fret"
+
+export component WorkbenchOutlinerRow(
+    item: OutlinerItem = { id: 0u64, label: "Object" },
+    visible: Bool = true,
+    locked: Bool = false,
+    pooled: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event rename(key: RowKey, label: String)
+    event expand(key: RowKey)
+    event visibility(key: RowKey)
+    event lock(key: RowKey)
+    event layer(key: RowKey)
+
+    OutlinerRow(
+        label: item.label,
+        row_key: item.id,
+        compact: true,
+        indent: item.indent,
+        branch: item.branch,
+        expanded: item.expanded,
+        selected: item.selected,
+        editing: item.editing,
+        glyph: item.glyph,
+        disabled: item.disabled,
+        pooled: pooled,
+        ...root,
+    ) as export part item = item: Skin<Paint> {
+        export part indent = indent: Skin<Paint>
+        export part trigger = trigger: Skin<Paint>
+        export part input = input: Skin<Paint, Typography>
+        export part label = label: Skin<Paint, Typography>
+        on rename(key, label) => emit self::rename(key, label)
+        on expand(key) => emit self::expand(key)
+        fill accessories {
+            IconButton(
+                label: visible ? f"Hide {item.label}" : f"Show {item.label}",
+                icon: visible ? $Icons.eye : $Icons.eye_off,
+                disabled: item.disabled,
+                icon_color: visible ? $StudioTokens.text.secondary : $StudioTokens.text.muted,
+            ) {
+                on activate => emit self::visibility(item.id)
+            }
+            IconButton(
+                label: locked ? f"Unlock {item.label}" : f"Lock {item.label}",
+                icon: locked ? $Icons.lock : $Icons.unlock,
+                disabled: item.disabled,
+            ) {
+                on activate => emit self::lock(item.id)
+            }
+            IconButton(
+                label: f"Change layer for {item.label}",
+                icon: $Icons.layers,
+                disabled: item.disabled,
+            ) as export part layer = trigger: Skin<Paint> {
+                on activate => emit self::layer(item.id)
+            }
+        }
+    }
+}
+
+export(package) component WorkbenchOutlinerPoolRow() {
+    state row_key: RowKey = 0u64
+    state label: String = ""
+
+    WorkbenchOutlinerRow(item: { id: row_key, label: label }, pooled: true)
+        as export part item = item: Skin<Paint> {
+        export part indent = indent: Skin<Paint>
+        export part trigger = trigger: Skin<Paint>
+        export part input = input: Skin<Paint, Typography>
+        export part label = label: Skin<Paint, Typography>
+    }
+}
+
+export component WorkbenchOutliner(
+    items: List<OutlinerItem>? = null,
+    inout query: String = "",
+    inout selection: List<RowKey> = [],
+    swipe_toggle: Bool = false,
+    empty: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event search(query: String)
+    event select(keys: List<RowKey>)
+    event rename(key: RowKey, label: String)
+    event expand(key: RowKey)
+    event delete(keys: List<RowKey>)
+    event visibility(key: RowKey)
+    event lock(key: RowKey)
+    event layer(key: RowKey)
+
+    TreeOutliner(
+        items: items,
+        selection <=>? selection,
+        swipe_toggle: swipe_toggle,
+        empty: empty,
+        view_height: 1fr,
+        row_template: "WorkbenchOutlinerPoolRow",
+        row_capacity: 160,
+        drag_kind: 1179796820,
+        content_key: "outline-content",
+        ...root,
+    ) as export part content = content: Skin<Layout, Paint> {
+        on select(keys) => emit self::select(keys)
+        on rename(key, label) => emit self::rename(key, label)
+        on expand(key) => emit self::expand(key)
+        on delete(keys) => emit self::delete(keys)
+        fill tools {
+            text_input(
+                w: 1fr,
+                value <=>? query using .change,
+                skin: StudioInputSkin,
+                a11y_label: "Search objects",
+                placeholder: "Search objects…",
+            ) as export part search: Skin<Paint, Typography> {
+                on change => emit self::search(query)
+            }
+        }
+        fill rows {
+            slot rows {
+                if let inline_items = items {
+                    for item in inline_items key item.id {
+                        WorkbenchOutlinerRow(item: item) as part item {
+                            on rename(key, label) => emit self::rename(key, label)
+                            on expand(key) => emit self::expand(key)
+                            on visibility(key) => emit self::visibility(key)
+                            on lock(key) => emit self::lock(key)
+                            on layer(key) => emit self::layer(key)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

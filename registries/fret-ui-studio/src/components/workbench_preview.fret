@@ -1,0 +1,94 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { AssetPickerPopover, AssetPickerRow } from "./asset_picker_popover.fret"
+
+import { PropertyGroup, PropertyRow } from "./property_row.fret"
+
+export enum PreviewAssetStatus { Empty, Resolved, Missing, Incompatible }
+
+export struct PreviewAsset {
+    id: RowKey
+    name: String
+    asset_type: String = "Mesh"
+    reference: String = ""
+    label: String
+}
+
+export struct PreviewInventory {
+    reference: String = ""
+    label: String = ""
+    status: PreviewAssetStatus = .Empty
+    can_clear: Bool = false
+    options: List<PreviewAsset> = []
+}
+
+export component PreviewAssetRow(
+    asset: PreviewAsset = { id: 0u64, name: "Mesh", label: "Mesh" },
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    AssetPickerRow(row_key: asset.id, label: asset.label, ...root)
+        as export part item = item: Skin<Paint>
+}
+
+export component PreviewInspector(
+    inventory: PreviewInventory = {},
+    inout open: Bool = false,
+    inout query: String = "",
+    feedback: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event open()
+    event dismiss()
+    event pick(key: RowKey)
+    event clear()
+    event search(query: String)
+
+    let reason = match inventory.status {
+        .Missing => "Preview mesh is missing",
+        .Incompatible => "Asset is incompatible with mesh preview",
+        _ => "",
+    }
+    PropertyGroup(label: "Preview", ...root) as export part inspector = group: Skin<Paint> {
+        fill {
+            PropertyRow(label: "Preview Mesh", reason: reason) {
+                fill control(_, _, _, _) {
+                    AssetPickerPopover(
+                        open <=>? open,
+                        query <=>? query,
+                        label: "Preview Mesh",
+                        reference: inventory.label,
+                        can_clear: inventory.can_clear,
+                        empty: len(inventory.options) == 0,
+                    ) as export part picker = content: Skin<Paint> {
+                        on open => emit self::open()
+                        on dismiss => emit self::dismiss()
+                        on pick(key) => emit self::pick(key)
+                        on clear => emit self::clear()
+                        on search(query) => emit self::search(query)
+                        fill results {
+                            for asset in inventory.options key asset.id {
+                                PreviewAssetRow(asset: asset) as part option
+                            }
+                        }
+                    }
+                }
+            }
+            PropertyRow(label: "Source Mesh", read_only: true) {
+                fill control(_, _, _, _) {
+                    text("Built-in", color: $StudioTokens.text.secondary, selectable: true)
+                }
+            }
+            if feedback != "" {
+                text(
+                    feedback,
+                    w: 1fr,
+                    color: $StudioTokens.status.danger,
+                    selectable: true,
+                    overflow_wrap: .anywhere,
+                    a11y_role: .status,
+                )
+            }
+        }
+    }
+}

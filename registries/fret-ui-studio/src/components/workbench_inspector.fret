@@ -1,0 +1,430 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { IconButton, StudioSelectionSkin } from "./icon_button.fret"
+
+import { InspectorSection } from "./inspector_section.fret"
+
+import { ColorPickerView } from "./color_picker_popover.fret"
+
+import { PropertyRow, studio_aligned_labels } from "./property_row.fret"
+
+import { ScrubAxis, ScrubNumber, StudioInputSkin } from "./scrub_number.fret"
+
+import { WorkbenchColorPicker } from "./workbench_color_picker.fret"
+
+export enum InspectorValue {
+    Number(Number?),
+    Boolean(Bool?),
+    Text(String),
+    Choice(RowKey?),
+    Color(Color?),
+    Unavailable,
+}
+
+export struct InspectorChannel {
+    id: RowKey
+    label: String
+    value: Number? = null
+    axis: ScrubAxis = .None
+    read_only: Bool = false
+    reason: String = ""
+}
+
+export struct InspectorChoice {
+    id: RowKey
+    label: String
+}
+
+export struct InspectorRowStatus {
+    overridden: Bool = false
+    keyframed: Bool = false
+    driven: Bool = false
+    mixed: Bool = false
+    read_only: Bool = false
+    reason: String? = null
+}
+
+export struct InspectorField {
+    id: RowKey
+    label: String
+    path: String? = null
+    value: InspectorValue = .Unavailable
+    status: InspectorRowStatus = {}
+    channels: List<InspectorChannel> = []
+    choices: List<InspectorChoice> = []
+    picker_view: ColorPickerView? = null
+}
+
+export struct InspectorGroup {
+    id: RowKey
+    label: String
+    fields: List<InspectorField>
+}
+
+export struct InspectorModel {
+    document: RowKey = 0u64
+    targets: List<RowKey> = []
+    groups: List<InspectorGroup> = []
+}
+
+export struct InspectorEditRequest {
+    field: RowKey
+    channel: RowKey? = null
+    value: InspectorValue
+}
+
+export struct InspectorColorEdit {
+    path: String
+    value: Color
+}
+
+component InspectorCheckbox(label: String, value: Bool?, disabled: Bool, reason: String) wraps headless::Checkbox {
+    event change(value: Bool?)
+
+    row(w: 1fr, value: value, disabled: disabled) {
+        row(
+            w: $StudioDensityTokens.density.input,
+            h: $StudioDensityTokens.density.input,
+            align_x: .center,
+            align_y: .center,
+            skin: StudioSelectionSkin,
+            a11y_label: label,
+            a11y_description: reason,
+            border: { width: 1px, color: $StudioTokens.border.control },
+        ) as part trigger {
+            if value == true {
+                icon($Icons.check, size: 14dp, a11y: .decorative) as part glyph
+            } else if value == null {
+                icon($Icons.minus, size: 14dp, a11y: .decorative) as part glyph
+            }
+        }
+    }
+}
+
+component InspectorChoiceField(
+    label: String,
+    value: RowKey?,
+    choices: List<InspectorChoice>,
+    disabled: Bool,
+    reason: String,
+) wraps headless::Select {
+    event change(value: RowKey?)
+
+    col(w: 1fr, value: value, disabled: disabled) {
+        row(
+            w: 1fr,
+            align_y: .center,
+            skin: StudioInputSkin,
+            a11y_label: label,
+            a11y_description: reason,
+        ) as part trigger {
+            text("Choose value", w: 1fr, truncate: true, selectable: false) as part value_label
+            icon($Icons.chevron_down, size: 14dp, a11y: .decorative)
+        }
+        scroll_view(
+            w: 176dp,
+            h: clamp(24dp, .fit, 220dp),
+            axis: .y,
+            bg: $StudioTokens.surface.overlay,
+            border: { width: 1px, color: $StudioTokens.border.control },
+            pad: $StudioTokens.space.xs,
+        ) as part content {
+            for choice in choices key choice.id {
+                row(
+                    w: 1fr,
+                    align_y: .center,
+                    skin: StudioSelectionSkin,
+                    item_key: choice.id,
+                    a11y_label: choice.label,
+                ) as part option {
+                    text(choice.label, w: 1fr, truncate: true, selectable: false)
+                        as part option_label
+                }
+            }
+        }
+    }
+}
+
+component InspectorTextField(
+    value: String,
+    label: String,
+    reason: String,
+    read_only: Bool,
+    mixed: Bool,
+) wraps headless::Field {
+    event change(value: String)
+
+    col(w: 1fr, value: value, readonly: read_only) {
+        text_input(
+            w: 1fr,
+            skin: StudioInputSkin,
+            readonly: read_only,
+            a11y_label: label,
+            a11y_description: reason,
+            placeholder: mixed ? "Mixed" : "",
+        ) as part input
+    }
+}
+
+component InspectorFieldEditor(field: InspectorField) {
+    event edit(request: InspectorEditRequest)
+    event color_preview(request: InspectorColorEdit)
+    event color_edit(request: InspectorColorEdit)
+
+    let read_only = field.status.read_only || field.status.driven
+    let reason = field.status.reason ?? ""
+
+    col(w: 1fr, gap: $StudioTokens.space.xs) {
+        match field.value {
+            .Number(value) => {
+                ScrubNumber(
+                    value: value,
+                    accessible_name: field.label,
+                    reason: reason,
+                    read_only: read_only,
+                    placeholder: field.status.mixed ? "Mixed" : "—",
+                ) {
+                    on change(value) => emit self::edit({ field: field.id, value: .Number(value) })
+                }
+            }
+            .Boolean(value) => {
+                InspectorCheckbox(
+                    label: field.label,
+                    value: value,
+                    disabled: read_only,
+                    reason: reason,
+                ) {
+                    on change(value) => emit self::edit({ field: field.id, value: .Boolean(value) })
+                }
+            }
+            .Text(value) => {
+                InspectorTextField(
+                    value: value,
+                    label: field.label,
+                    reason: reason,
+                    read_only: read_only,
+                    mixed: field.status.mixed,
+                ) {
+                    on change(value) => emit self::edit({ field: field.id, value: .Text(value) })
+                }
+            }
+            .Choice(value) => {
+                InspectorChoiceField(
+                    label: field.label,
+                    value: value,
+                    choices: field.choices,
+                    disabled: read_only,
+                    reason: reason,
+                ) {
+                    on change(value) => emit self::edit({ field: field.id, value: .Choice(value) })
+                }
+            }
+            .Color(color) => {
+                let default_picker_view: ColorPickerView = {
+                    linear: color,
+                    plane_color: color ?? #FF0000,
+                }
+                WorkbenchColorPicker(
+                    label: field.label,
+                    color: color,
+                    confirmed_view: field.picker_view ?? default_picker_view,
+                    read_only: read_only,
+                    mixed: field.status.mixed,
+                    row: field.id,
+                    reason: reason,
+                ) {
+                    on preview(value) => {
+                        if let path = field.path {
+                            emit self::color_preview({ path: path, value: value })
+                        }
+                    }
+                    on commit(value) => {
+                        if let path = field.path {
+                            emit self::color_edit({ path: path, value: value })
+                        } else {
+                            emit self::edit({ field: field.id, value: .Color(value) })
+                        }
+                    }
+                }
+            }
+            .Unavailable => {
+                if len(field.channels) == 0 {
+                    text("Unavailable", color: $StudioTokens.text.secondary, selectable: false)
+                }
+            }
+        }
+        for channel in field.channels key channel.id {
+            InspectorChannelField(
+                channel: channel,
+                field_label: field.label,
+                read_only: read_only,
+            ) {
+                on change(value) => emit self::edit(
+                    { field: field.id, channel: channel.id, value: .Number(value) },
+                )
+            }
+        }
+    }
+}
+
+component InspectorChannelField(channel: InspectorChannel, field_label: String, read_only: Bool) {
+    event change(value: Number?)
+
+    ScrubNumber(
+        value: channel.value,
+        label: channel.label,
+        axis: channel.axis,
+        accessible_name: channel.label == "" ? field_label : f"{field_label} {channel.label}",
+        reason: channel.reason,
+        read_only: read_only || channel.read_only,
+        scrub_group: field_label,
+    ) {
+        on change(value) => emit self::change(value)
+    }
+}
+
+export component WorkbenchInspector(
+    model: InspectorModel = {},
+    inout query: String = "",
+    pinned: Bool = false,
+    feedback: String = "",
+    label_ratio: Ratio = 0.34,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event filter(query: String)
+    event pin()
+    event edit(request: InspectorEditRequest)
+    event color_preview(request: InspectorColorEdit)
+    event color_edit(request: InspectorColorEdit)
+    event revert_override(path: String)
+
+    col(
+        w: 1fr,
+        h: 1fr,
+        bg: $StudioTokens.surface.panel,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        gap: $StudioTokens.space.sm,
+        ...root,
+        a11y_label: "Property inspector",
+    ) as export part inspector: Skin<Paint> {
+        row(w: 1fr, pad: $StudioTokens.space.sm, gap: $StudioTokens.space.sm, align_y: .center) {
+            text_input(
+                w: 1fr,
+                value <=>? query using .change,
+                skin: StudioInputSkin,
+                a11y_label: "Filter properties",
+                placeholder: "Filter properties…",
+            ) as export part filter: Skin<Paint, Typography> {
+                on change => emit self::filter(query)
+            }
+            IconButton(
+                label: pinned ? "Follow selection" : "Pin inspector",
+                icon: $Icons.pin,
+                icon_color: pinned ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
+                disabled: !pinned && len(model.targets) == 0,
+            ) {
+                on activate => emit self::pin()
+            }
+        }
+        scroll_view(w: 1fr, h: clamp(64dp, 1fr, .unbounded), axis: .y) {
+            col(
+                w: 1fr,
+                gap: $StudioTokens.space.sm,
+                pad_x: $StudioTokens.space.sm,
+                split_scope: { ratio: label_ratio, min: 72dp, max: 180dp, min_field: 112dp },
+            ) as export part sections: Skin<Paint> {
+                provide studio_aligned_labels: true
+                if len(model.groups) == 0 {
+                    text(
+                        len(model.targets) == 0 ? "No selection" : "No matching properties",
+                        w: 1fr,
+                        pad: $StudioTokens.space.md,
+                        color: $StudioTokens.text.secondary,
+                        selectable: false,
+                    )
+                }
+                for group in model.groups key group.id {
+                    InspectorSection(label: group.label) {
+                        fill {
+                            for field in group.fields key field.id {
+                                PropertyRow(
+                                    label: field.label,
+                                    overridden: field.status.overridden,
+                                    mixed: field.status.mixed,
+                                    can_reset: field.path != null,
+                                    read_only: field.status.read_only || field.status.driven,
+                                    reason: field.status.reason ?? "",
+                                    keyframe_state: field.status.driven ? .Driven : field.status.keyframed ? .Keyed : .None,
+                                ) {
+                                    on reset => {
+                                        if let path = field.path {
+                                            emit self::revert_override(path)
+                                        }
+                                    }
+                                    fill control(_, _, _, _) {
+                                        InspectorFieldEditor(field: field) {
+                                            on edit(request) => emit self::edit(request)
+                                            on color_preview(request) => emit self::color_preview(
+                                                request,
+                                            )
+                                            on color_edit(request) => emit self::color_edit(request)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if feedback != "" {
+            text(
+                feedback,
+                w: 1fr,
+                pad: $StudioTokens.space.sm,
+                color: $StudioTokens.status.danger,
+                overflow_wrap: .anywhere,
+                selectable: true,
+                a11y_role: .status,
+            ) as export part feedback: Skin<Paint, Typography>
+        }
+    }
+}
+
+export component PropertyInspector(
+    model: InspectorModel = {},
+    inout query: String = "",
+    pinned: Bool = false,
+    feedback: String = "",
+    label_ratio: Ratio = 0.34,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event filter(query: String)
+    event pin()
+    event edit(request: InspectorEditRequest)
+    event color_preview(request: InspectorColorEdit)
+    event color_edit(request: InspectorColorEdit)
+    event revert_override(path: String)
+
+    WorkbenchInspector(
+        model: model,
+        query <=>? query,
+        pinned: pinned,
+        feedback: feedback,
+        label_ratio: label_ratio,
+        ...root,
+    ) as export part sections = sections: Skin<Paint> {
+        on filter(query) => emit self::filter(query)
+        on pin => emit self::pin()
+        on edit(request) => emit self::edit(request)
+        on color_preview(request) => emit self::color_preview(request)
+        on color_edit(request) => emit self::color_edit(request)
+        on revert_override(path) => emit self::revert_override(path)
+    }
+}

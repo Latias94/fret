@@ -1,0 +1,73 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+export struct BreadcrumbItem {
+    id: RowKey
+    label: String
+}
+
+skin BreadcrumbButtonSkin {
+    h: clamp(24dp, .fit, 56dp)
+    pad_start: $StudioTokens.space.xs
+    pad_end: $StudioTokens.space.xs
+    radius: $StudioTokens.radius.xs
+    bg: $StudioTokens.surface.frame
+    color: $StudioTokens.text.secondary
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $StudioTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+}
+
+export component Breadcrumb(
+    items: List<BreadcrumbItem> = [],
+    label: String = "Location",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event select(RowKey)
+
+    flow(
+        w: 1fr,
+        h: .fit,
+        dir: .row,
+        wrap: true,
+        gap: $StudioTokens.space.xs,
+        align_y: .center,
+        a11y_label: label,
+        ...root,
+    ) as export part breadcrumb: Skin<Paint, Layout, A11y> {
+        for item, index in items key item.id {
+            if index > 0 {
+                slot separator {
+                    icon(
+                        $Icons.chevron_right,
+                        size: 12dp,
+                        color: $StudioTokens.text.muted,
+                        a11y: .decorative,
+                    ) as part separator: Skin<Paint> {
+                        when .rtl { scale_x: -1.0 }
+                    }
+                }
+            }
+            if index + 1 == len(items) {
+                text(
+                    item.label,
+                    w: .fit,
+                    h: clamp(24dp, .fit, 56dp),
+                    truncate: true,
+                    color: $StudioTokens.text.primary,
+                ) as export part current: Skin<Paint, Typography>
+            } else {
+                row(w: .fit, skin: BreadcrumbButtonSkin, a11y_label: item.label)
+                    as part segment: Skin<Paint> {
+                    on press => emit self::select(item.id)
+                    text(item.label, truncate: true, selectable: false)
+                }
+            }
+        }
+    }
+}

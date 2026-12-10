@@ -1,0 +1,657 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { StudioPopupSkin } from "./asset_picker_popover.fret"
+
+import { IconButton, StudioAction, StudioButtonSkin } from "./icon_button.fret"
+
+import { ScrubNumber, StudioInputSkin } from "./scrub_number.fret"
+
+export enum ColorPlaneMode { Hsv, Okhsl }
+
+export enum ColorReadout { Linear, Srgb, Hex }
+
+export enum ColorChannel { Hue, Saturation, Tone, Red, Green, Blue, Alpha, Exposure }
+
+export struct ColorPickerView {
+    open: Bool = false
+    linear: Color? = null
+    plane_color: Color = #FF0000
+    hue: Number = 0.0
+    saturation: Number = 0.0
+    tone: Number = 1.0
+    alpha: Number = 1.0
+    red: Number = 1.0
+    green: Number = 1.0
+    blue: Number = 1.0
+    ev: Number = 0.0
+    ev_min: Number = -8.0
+    ev_max: Number = 8.0
+    ev_step: Number = 0.1
+    plane_x: Length = 0%
+    plane_y: Length = 0%
+    hue_x: Length = 0%
+    alpha_x: Length = 100%
+    ev_x: Length = 50%
+    plane_mode: Number = 0.0
+    readout: String = "srgb"
+    hex: String = ""
+    hex_sdr_preview: Bool = false
+    invalid_part: String = ""
+    sampling: Bool = false
+}
+
+export struct ColorPickerSwatch {
+    id: RowKey
+    color: Color
+    display: Color
+    label: String
+}
+
+export struct ColorPickerSwatches {
+    saved: List<ColorPickerSwatch> = []
+    recent: List<ColorPickerSwatch> = []
+}
+
+const hue_ramp: Gradient = linear_gradient(
+    90deg,
+    [
+        (#FF0000, 0.0),
+        (#FFFF00, 0.166667),
+        (#00FF00, 0.333333),
+        (#00FFFF, 0.5),
+        (#0000FF, 0.666667),
+        (#FF00FF, 0.833333),
+        (#FF0000, 1.0),
+    ],
+)
+
+skin ColorMarkerSkin {
+    border: { width: 2px, color: $StudioTokens.picker.marker_light }
+    outline: { width: 1px, color: $StudioTokens.picker.marker_dark }
+    radius: $StudioTokens.radius.pill
+}
+
+component SwatchButton(swatch: ColorPickerSwatch, disabled: Bool) wraps headless::Button {
+    event choose(color: Color)
+
+    frame(
+        w: $StudioDensityTokens.density.row,
+        h: $StudioDensityTokens.density.row,
+        bg: swatch.display,
+        border: { width: 1px, color: $StudioTokens.border.control },
+        radius: $StudioTokens.radius.xs,
+        a11y_label: swatch.label,
+        disabled: disabled,
+    ) {
+        on press => emit self::choose(swatch.color)
+        when .focus_visible {
+            outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus }
+        }
+    }
+}
+
+export component ColorPickerPalette(
+    picker_view: ColorPickerView = {},
+    swatches: ColorPickerSwatches = {},
+    sample_scope: String? = null,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event save_swatch()
+    event eyedropper()
+    event cancel_eyedropper()
+    event saved_swatch(color: Color)
+    event recent_swatch(color: Color)
+
+    col(w: 1fr, gap: $StudioTokens.space.sm, ...root) as export part palette: Skin<Paint> {
+        flow(w: 1fr, wrap: true, gap: $StudioTokens.space.sm, align_y: .center) {
+            StudioAction(label: "Save swatch", disabled: disabled) {
+                on activate => emit self::save_swatch()
+            }
+            if picker_view.sampling {
+                StudioAction(label: "Cancel eyedropper") {
+                    on activate => emit self::cancel_eyedropper()
+                }
+            } else if sample_scope != null {
+                StudioAction(label: "Eyedropper", disabled: disabled) {
+                    on activate => emit self::eyedropper()
+                }
+            }
+        }
+        if picker_view.sampling {
+            text(
+                sample_scope ?? "Choose a color to sample",
+                w: 1fr,
+                color: $StudioTokens.text.secondary,
+                a11y_role: .status,
+                selectable: false,
+            )
+        }
+        if len(swatches.saved) > 0 {
+            flow(w: 1fr, wrap: true, gap: $StudioTokens.space.sm, align_y: .center)
+                as export part saved: Skin<Paint> {
+                text("Saved", color: $StudioTokens.text.secondary, selectable: false)
+                for swatch in swatches.saved key swatch.id {
+                    SwatchButton(swatch: swatch, disabled: disabled) {
+                        on choose(color) => emit self::saved_swatch(color)
+                    }
+                }
+            }
+        }
+        if len(swatches.recent) > 0 {
+            flow(w: 1fr, wrap: true, gap: $StudioTokens.space.sm, align_y: .center)
+                as export part recent: Skin<Paint> {
+                text("Recent", color: $StudioTokens.text.secondary, selectable: false)
+                for swatch in swatches.recent key swatch.id {
+                    SwatchButton(swatch: swatch, disabled: disabled) {
+                        on choose(color) => emit self::recent_swatch(color)
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ColorChannelField(
+    label: String,
+    accessible_name: String,
+    channel: ColorChannel,
+    value: Number,
+    maximum: Number = 1.0,
+    minimum: Number = 0.0,
+    step: Number = 0.01,
+    disabled: Bool,
+) {
+    event change(channel: ColorChannel, value: Number)
+
+    ScrubNumber(
+        value: value,
+        label: label,
+        accessible_name: accessible_name,
+        min: minimum,
+        max: maximum,
+        step: step,
+        drag_speed: step,
+        precision: step == 1.0 ? 0 : 2,
+        disabled: disabled,
+        w: clamp(82dp, 1fr, .unbounded),
+    ) {
+        on change(value) => {
+            if let number = value {
+                emit self::change(channel, number)
+            }
+        }
+    }
+}
+
+component ColorPickerControls(
+    inout picker_view: ColorPickerView = {},
+    inout swatches: ColorPickerSwatches = {},
+    disabled: Bool,
+) wraps headless::ColorPicker {
+    event preview(color: Color)
+    event commit(color: Color)
+    event cancel()
+
+    col(
+        w: 1fr,
+        gap: $StudioTokens.space.md,
+        key: "color-picker-controls",
+        picker_view <=>? picker_view,
+        picker_swatches <=>? swatches,
+        disabled: disabled,
+    ) {
+        slot
+    }
+}
+
+component PickerHueSlider(hue: Number, disabled: Bool, shown: Bool) wraps headless::Slider {
+    event change(value: Number)
+
+    stack(
+        w: 1fr,
+        h: 12dp,
+        direction: .ltr,
+        // The native Slider's default domain is 0–100.
+        value: hue / 3.6,
+        step: 1.0 / 3.6,
+        disabled: disabled,
+        display: shown ? .auto : .none,
+    ) {
+        frame(w: 1fr, h: 12dp, bg: hue_ramp, radius: $StudioTokens.radius.pill) as part track {}
+        frame(w: 12dp, h: 12dp, anchor: .top_start, skin: ColorMarkerSkin, a11y_label: "Hue")
+            as part thumb {
+            when .focus_visible { outline: { width: 2px, color: $StudioTokens.border.focus } }
+        }
+    }
+}
+
+component PickerHexField(
+    inout value: String = "",
+    invalid: Bool,
+    disabled: Bool,
+    read_only: Bool,
+    mixed: Bool,
+) wraps headless::TextInput {
+    event change(value: String)
+
+    text_input(
+        w: 1fr,
+        value <=>? value using .enter,
+        skin: StudioInputSkin,
+        direction: .ltr,
+        font_numeric: .tabular,
+        font_family: $StudioTokens.font.mono,
+        a11y_label: "Hex color",
+        a11y_invalid: invalid,
+        disabled: disabled,
+        readonly: read_only,
+        placeholder: mixed ? "Mixed colors" : "#RRGGBB",
+    ) as export part input: Skin<Paint, Typography>
+}
+
+export component ColorPickerPopover(
+    inout open: Bool = false,
+    inout hex: String,
+    label: String = "Color",
+    reason: String = "",
+    inout picker_view: ColorPickerView = {},
+    confirmed_view: ColorPickerView? = null,
+    inout swatches: ColorPickerSwatches = {},
+    sample_scope: String? = null,
+    read_only: Bool = false,
+    disabled: Bool = false,
+    mixed: Bool = false,
+    hdr: Bool = false,
+    has_alpha: Bool = true,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Popover {
+    event open()
+    event dismiss()
+    event preview(color: Color)
+    event commit(color: Color)
+    event channel_change(channel: ColorChannel, value: Number)
+    event hex_change(hex: String)
+    event save_swatch()
+    event eyedropper()
+    event cancel_eyedropper()
+    event saved_swatch(color: Color)
+    event recent_swatch(color: Color)
+
+    // The controller publishes this text port independently of its view object.
+    state controller_hex: String = ""
+    state previewing: Bool = false
+    let locked = disabled || read_only
+    let use_controller_view = open && picker_view.open && (
+        previewing || confirmed_view == null || picker_view.linear == confirmed_view?.linear
+    )
+    let view = use_controller_view ? picker_view : confirmed_view ?? picker_view
+    let has_projection = view.linear != null
+
+    col(w: 1fr, ...root, key: "color-picker", open <=>? open, disabled: locked) {
+        row(
+            w: 1fr,
+            align_y: .center,
+            skin: StudioButtonSkin,
+            a11y_label: label,
+            a11y_description: reason,
+            disabled: locked,
+        ) as export part trigger: Skin<Paint> {
+            on press => emit self::open()
+            slot trigger {
+                text(label, w: 1fr, truncate: true, selectable: false)
+            }
+        }
+        scroll_view(
+            w: clamp(184dp, 94%, 288dp),
+            h: clamp(0dp, .fit, 432dp),
+            axis: .y,
+            skin: StudioPopupSkin,
+            key: "color-picker-panel",
+            a11y_label: label,
+        ) as export part content: Skin<Paint> {
+            on dismiss => {
+                set previewing = false
+                emit self::dismiss()
+            }
+            ColorPickerControls(
+                picker_view <=>? picker_view,
+                swatches <=>? swatches,
+                disabled: locked,
+            ) {
+                on preview(color) => {
+                    set previewing = true
+                    emit self::preview(color)
+                }
+                on commit(color) => {
+                    set previewing = false
+                    emit self::commit(color)
+                }
+                on cancel => set previewing = false
+                fill {
+                    slot tools(view: view)
+                    stack(
+                        w: 1fr,
+                        h: 138dp,
+                        direction: .ltr,
+                        overflow: .clip,
+                        radius: $StudioTokens.radius.sm,
+                        focusable: !locked,
+                        hit: locked ? .none : .opaque,
+                        cursor: .crosshair,
+                        key: "color-picker-sv",
+                        a11y_label: "Saturation and value",
+                    ) as export part plane: Skin<Paint> {
+                        when .focus_visible {
+                            outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus }
+                        }
+                        frame(
+                            w: 1fr,
+                            h: 1fr,
+                            bg: linear_gradient(90deg, [(#FFFFFF, 0.0), (view.plane_color, 1.0)]),
+                            hit: .none,
+                            a11y: .decorative,
+                        ) {}
+                        frame(
+                            w: 1fr,
+                            h: 1fr,
+                            bg: linear_gradient(180deg, [(#0000, 0.0), (#000000, 1.0)]),
+                            hit: .none,
+                            a11y: .decorative,
+                        ) {}
+                        slot plane
+                        frame(
+                            w: 12dp,
+                            h: 12dp,
+                            anchor: .top_start,
+                            offset_x: view.plane_x - 6dp,
+                            offset_y: view.plane_y - 6dp,
+                            skin: ColorMarkerSkin,
+                            hit: .none,
+                            a11y: .decorative,
+                        ) {}
+                        frame(w: 1fr, h: 50%, anchor: .top_start, hit: .none)
+                            as part plane_saturation {}
+                        frame(w: 1fr, h: 50%, anchor: .bottom_start, hit: .none)
+                            as part plane_tone {}
+                    }
+                    PickerHueSlider(hue: view.hue, disabled: locked, shown: !has_projection) {
+                        on change(value) => emit self::channel_change(.Hue, value * 3.6)
+                    }
+                    stack(
+                        w: 1fr,
+                        h: 12dp,
+                        display: has_projection ? .auto : .none,
+                        direction: .ltr,
+                        overflow: .clip,
+                        bg: hue_ramp,
+                        radius: $StudioTokens.radius.pill,
+                        focusable: !locked,
+                        hit: locked ? .none : .opaque,
+                        a11y_label: "Hue",
+                    ) as export part hue_track: Skin<Paint> {
+                        when .focus_visible {
+                            outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus }
+                        }
+                        slot hue_track
+                        frame(
+                            w: 12dp,
+                            h: 12dp,
+                            offset_x: view.hue_x - 6dp,
+                            anchor: .top_start,
+                            skin: ColorMarkerSkin,
+                            hit: .none,
+                            a11y: .decorative,
+                        ) {}
+                    }
+                    stack(
+                        w: 1fr,
+                        h: 12dp,
+                        display: has_alpha ? .auto : .none,
+                        direction: .ltr,
+                        overflow: .clip,
+                        radius: $StudioTokens.radius.pill,
+                        bg: linear_gradient(
+                            90deg,
+                            [
+                                ($StudioTokens.surface.input, 0.0),
+                                (view.linear ?? view.plane_color, 1.0),
+                            ],
+                        ),
+                        focusable: !locked,
+                        hit: locked ? .none : .opaque,
+                        a11y_label: "Opacity",
+                    ) as export part alpha_track: Skin<Paint> {
+                        when .focus_visible {
+                            outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus }
+                        }
+                        slot alpha_track
+                        frame(
+                            w: 12dp,
+                            h: 12dp,
+                            offset_x: view.alpha_x - 6dp,
+                            anchor: .top_start,
+                            skin: ColorMarkerSkin,
+                            hit: .none,
+                            a11y: .decorative,
+                        ) {}
+                    }
+                    if hdr {
+                        stack(
+                            w: 1fr,
+                            h: 12dp,
+                            direction: .ltr,
+                            overflow: .clip,
+                            radius: $StudioTokens.radius.pill,
+                            bg: linear_gradient(
+                                90deg,
+                                [
+                                    ($StudioTokens.surface.input, 0.0),
+                                    ($StudioTokens.signal.hdr.accent, 1.0),
+                                ],
+                            ),
+                            focusable: !locked,
+                            hit: locked ? .none : .opaque,
+                            a11y_label: "Exposure",
+                        ) as export part exposure_track: Skin<Paint> {
+                            when .focus_visible {
+                                outline: {
+                                    width: 2px,
+                                    offset: -2px,
+                                    color: $StudioTokens.border.focus,
+                                }
+                            }
+                            slot exposure_track
+                            frame(
+                                w: 12dp,
+                                h: 12dp,
+                                offset_x: view.ev_x - 6dp,
+                                anchor: .top_start,
+                                skin: ColorMarkerSkin,
+                                hit: .none,
+                                a11y: .decorative,
+                            ) {}
+                        }
+                    }
+                    flow(
+                        w: 1fr,
+                        wrap: true,
+                        gap: $StudioTokens.space.xs,
+                        direction: .ltr,
+                        font_numeric: .tabular,
+                    ) {
+                        if view.readout != "hex" {
+                            ColorChannelField(
+                                label: "H",
+                                accessible_name: "Hue in degrees",
+                                channel: .Hue,
+                                value: view.hue,
+                                maximum: 360.0,
+                                step: 1.0,
+                                disabled: locked,
+                            ) {
+                                on change(channel, value) => emit self::channel_change(
+                                    channel,
+                                    value,
+                                )
+                            }
+                            ColorChannelField(
+                                label: "S",
+                                accessible_name: "Saturation",
+                                channel: .Saturation,
+                                value: view.saturation,
+                                disabled: locked,
+                            ) {
+                                on change(channel, value) => emit self::channel_change(
+                                    channel,
+                                    value,
+                                )
+                            }
+                            ColorChannelField(
+                                label: "V",
+                                accessible_name: "Tone",
+                                channel: .Tone,
+                                value: view.tone,
+                                disabled: locked,
+                            ) {
+                                on change(channel, value) => emit self::channel_change(
+                                    channel,
+                                    value,
+                                )
+                            }
+                            ColorChannelField(
+                                label: "R",
+                                accessible_name: "Red",
+                                channel: .Red,
+                                value: view.red,
+                                disabled: locked,
+                            ) {
+                                on change(channel, value) => emit self::channel_change(
+                                    channel,
+                                    value,
+                                )
+                            }
+                            ColorChannelField(
+                                label: "G",
+                                accessible_name: "Green",
+                                channel: .Green,
+                                value: view.green,
+                                disabled: locked,
+                            ) {
+                                on change(channel, value) => emit self::channel_change(
+                                    channel,
+                                    value,
+                                )
+                            }
+                            ColorChannelField(
+                                label: "B",
+                                accessible_name: "Blue",
+                                channel: .Blue,
+                                value: view.blue,
+                                disabled: locked,
+                            ) {
+                                on change(channel, value) => emit self::channel_change(
+                                    channel,
+                                    value,
+                                )
+                            }
+                        }
+                        if has_alpha {
+                            ColorChannelField(
+                                label: "A",
+                                accessible_name: "Opacity",
+                                channel: .Alpha,
+                                value: view.alpha,
+                                disabled: locked,
+                            ) {
+                                on change(channel, value) => emit self::channel_change(
+                                    channel,
+                                    value,
+                                )
+                            }
+                        }
+                        if hdr {
+                            ColorChannelField(
+                                label: "EV",
+                                accessible_name: "Exposure in stops",
+                                channel: .Exposure,
+                                value: view.ev,
+                                minimum: view.ev_min,
+                                maximum: view.ev_max,
+                                step: view.ev_step,
+                                disabled: locked,
+                            ) {
+                                on change(channel, value) => emit self::channel_change(
+                                    channel,
+                                    value,
+                                )
+                            }
+                        }
+                    }
+                    row(w: 1fr, gap: $StudioTokens.space.sm, align_y: .center) {
+                        text(
+                            view.hex_sdr_preview ? "Hex · SDR" : "Hex",
+                            color: $StudioTokens.text.secondary,
+                            selectable: false,
+                        )
+                        if is_provided(picker_view) {
+                            PickerHexField(
+                                value <=>? hex ?? view.hex,
+                                invalid: view.invalid_part == "hex",
+                                disabled: disabled,
+                                read_only: read_only,
+                                mixed: mixed,
+                            ) as export part hex = input: Skin<Paint, Typography> {
+                                on change(value) => emit self::hex_change(value)
+                            }
+                        } else {
+                            // The local picker publishes its Hex value to this writable port.
+                            PickerHexField(
+                                value <=>? hex ?? controller_hex,
+                                invalid: view.invalid_part == "hex",
+                                disabled: disabled,
+                                read_only: read_only,
+                                mixed: mixed,
+                            ) as export part hex = input: Skin<Paint, Typography> {
+                                on change(value) => emit self::hex_change(value)
+                            }
+                        }
+                        IconButton(label: "Close color picker", icon: $Icons.close) as part close {
+                            on activate => {
+                                set previewing = false
+                                emit write_intent(open, false)
+                                emit self::dismiss()
+                            }
+                        }
+                    }
+                    if view.invalid_part == "hex" {
+                        text(
+                            "Enter #RRGGBB or #RRGGBBAA.",
+                            w: 1fr,
+                            color: $StudioTokens.status.danger,
+                            selectable: true,
+                            a11y_role: .status,
+                        )
+                    }
+                    ColorPickerPalette(
+                        picker_view: view,
+                        swatches: swatches,
+                        sample_scope: sample_scope,
+                        disabled: locked,
+                    ) {
+                        on save_swatch => emit self::save_swatch()
+                        on eyedropper => emit self::eyedropper()
+                        on cancel_eyedropper => emit self::cancel_eyedropper()
+                        on saved_swatch(color) => emit self::saved_swatch(color)
+                        on recent_swatch(color) => emit self::recent_swatch(color)
+                    }
+                }
+            }
+        }
+    }
+}
