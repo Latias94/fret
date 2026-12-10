@@ -835,9 +835,9 @@ fn story_inventory_exports_metadata_and_format_are_canonical() {
             !lowercase.contains(concat!("om", "ega")) && !lowercase.contains("route \u{03c9}"),
             "{module} retired route name"
         );
-        let formatted = format_source(body)
+        let formatted = format_source(&source)
             .unwrap_or_else(|error| panic!("failed to format {module}: {error}"));
-        assert_eq!(formatted, body, "{module} canonical formatting");
+        assert_eq!(formatted, source, "{module} full-file canonical formatting");
 
         let parsed = fret_syntax::parse(&source);
         assert!(parsed.is_ok(), "{module}: {:#?}", parsed.diagnostics());
