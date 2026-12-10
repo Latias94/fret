@@ -1,4 +1,4 @@
-//! Native control and layout proofs through the Route Ω compiler and ABI v1 mount.
+//! Native control and layout proofs through `@fret(1)` compilation and ABI v1 mounting.
 
 #![cfg(feature = "source")]
 
@@ -10,7 +10,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, PathId, UiValue,
-    omega::{MountedOmegaBundle, OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_loader::{EntryPortKind, LEN_TAG_DP, MountProfile, blake3_64};
 use fret_render::Color;
@@ -46,7 +46,7 @@ const DOCK: (&str, &str) = (
 const COEXISTENCE: &str = include_str!("fixtures/native_proofs/coexistence.fret");
 const HUD: &str = include_str!("fixtures/native_proofs/phantom_hud.fret");
 
-fn bundle(source: &str, fixture: Option<(&str, &str)>) -> OmegaBundle {
+fn bundle(source: &str, fixture: Option<(&str, &str)>) -> FretBundle {
     let mut fs = MemoryPackageFs::new();
     fs.insert_text(
         "fret.toml",
@@ -64,22 +64,22 @@ fn bundle(source: &str, fixture: Option<(&str, &str)>) -> OmegaBundle {
             compiled.diagnostics
         )
     });
-    OmegaBundle::from_fretb(&bytes, &MountProfile::default()).expect("load verified proof bundle")
+    FretBundle::from_fretb(&bytes, &MountProfile::default()).expect("load verified proof bundle")
 }
 
-fn compile_bundle(source: &str, fixture: Option<(&str, &str)>) -> OmegaBundle {
+fn compile_bundle(source: &str, fixture: Option<(&str, &str)>) -> FretBundle {
     bundle(source, fixture)
 }
 
 struct Scene {
     tree: UiTree,
     store: DataStore,
-    mounted: MountedOmegaBundle,
+    mounted: MountedBundle,
 }
 
 impl Scene {
     fn mount(
-        bundle: &OmegaBundle,
+        bundle: &FretBundle,
         entry: &str,
         inputs: &[(&str, UiValue)],
         actions: &[&str],
@@ -88,7 +88,7 @@ impl Scene {
     }
 
     fn mount_with_roles(
-        bundle: &OmegaBundle,
+        bundle: &FretBundle,
         entry: &str,
         inputs: &[(&str, UiValue)],
         actions: &[&str],
@@ -109,7 +109,7 @@ impl Scene {
                 entry,
                 &mut tree,
                 &mut store,
-                OmegaMountOptions {
+                BundleMountOptions {
                     extern_paths: &paths,
                     actions,
                     input_roles,
@@ -172,7 +172,7 @@ impl Scene {
             .layout(LayoutPass::new(ViewportMetrics::new(size)));
     }
 
-    fn assert_action(&self, bundle: &OmegaBundle, name: &str) {
+    fn assert_action(&self, bundle: &FretBundle, name: &str) {
         let bus = bundle.host_bus().expect("App host bus");
         let action = (0..bus.header.action_count as usize)
             .filter_map(|index| bus.action(index))
@@ -320,7 +320,7 @@ fn hold_button_projects_duration_and_cancel_distance() {
             "HoldButton",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 parameters: &[
                     ("label", "Charge".into()),
                     ("duration", UiValue::F64(700.0)),
@@ -617,7 +617,7 @@ export component Proof() {{
                 "Proof",
                 &mut scene.tree,
                 &mut scene.store,
-                OmegaMountOptions::default(),
+                BundleMountOptions::default(),
             )
             .unwrap();
         assert_eq!(scene.part(scene.node("table"), "viewport"), viewport);
@@ -765,7 +765,7 @@ export component Proof() {{
             "Proof",
             &mut scene.tree,
             &mut scene.store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[path],
                 actions: &["fret.inspector.fold"],
                 ..Default::default()

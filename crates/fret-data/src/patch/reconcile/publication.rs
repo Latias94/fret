@@ -254,7 +254,7 @@ impl DataStore {
             return Err(error.into());
         }
         #[cfg(feature = "source")]
-        if let Err(error) = store.reload_omega_replacement(groups, batch) {
+        if let Err(error) = store.reload_bundle_replacement(groups, batch) {
             store.reject_publication_for(groups.iter_mut().map(|group| &mut *group.tree));
             return Err(error.into());
         }
@@ -311,7 +311,7 @@ impl DataStore {
     }
 
     #[cfg(feature = "source")]
-    fn reload_omega_replacement(
+    fn reload_bundle_replacement(
         &mut self,
         groups: &mut [TreeMounts<'_, '_>],
         batch: &MountBatch,
@@ -319,8 +319,8 @@ impl DataStore {
         if let Some((token, program)) = &batch.replacement {
             for group in groups {
                 if let Some(mount) = group.mounts.iter_mut().find(|mount| mount.token == *token) {
-                    if mount.omega.is_some() && self.mount_changes(*token).is_some() {
-                        mount.reload_omega(group.tree, self, program)?;
+                    if mount.mounted_bundle.is_some() && self.mount_changes(*token).is_some() {
+                        mount.reload_bundle(group.tree, self, program)?;
                     }
                     break;
                 }
@@ -605,10 +605,10 @@ impl DataStore {
         let force_reconcile = controllers.pending(tree, self, mount);
         let revision = self.staged_revision();
         #[cfg(feature = "source")]
-        let omega = mount.omega.is_some();
+        let is_bundle_mount = mount.mounted_bundle.is_some();
         #[cfg(not(feature = "source"))]
-        let omega = false;
-        let applied = if omega {
+        let is_bundle_mount = false;
+        let applied = if is_bundle_mount {
             let mut plan = PreparedApply::layout_only();
             plan.replacement = program.cloned();
             Ok(plan)

@@ -183,7 +183,7 @@ impl MountedBlueprint {
         themes: &ThemeStack,
     ) -> Result<Self, VirtualRowPoolError> {
         #[cfg(feature = "source")]
-        if program.omega.is_some() {
+        if program.bundle.is_some() {
             return Err(VirtualRowPoolError::DynamicTemplate);
         }
         let (mut mount, _) = super::init_compiled_mount(

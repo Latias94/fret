@@ -5,7 +5,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore,
-    omega::{OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_render::{
     AxisStretchMode, Color, DrawCmd, GlyphRunSource, Icon, IconPath, IconStyle, NineSliceInsets,
@@ -111,7 +111,7 @@ export component Main() { image &cover($Media.cover, w: 40px, h: 40px) }
     png_header.extend_from_slice(&80u32.to_be_bytes());
     png_header.extend_from_slice(&40u32.to_be_bytes());
     fs.insert_bytes("assets/cover.png", png_header);
-    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     assert_eq!(bundle.asset_count(), 1);
     let image = bundle.asset(0).unwrap();
     let mut unresolved = Fixture::mount(&bundle, DataStore::new(), Default::default());
@@ -123,7 +123,7 @@ export component Main() { image &cover($Media.cover, w: 40px, h: 40px) }
     let mut scene = Fixture::mount(
         &bundle,
         DataStore::new(),
-        OmegaMountOptions {
+        BundleMountOptions {
             textures: &[(image.digest, texture)],
             ..Default::default()
         },

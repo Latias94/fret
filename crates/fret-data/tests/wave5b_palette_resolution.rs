@@ -1,7 +1,7 @@
 use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::UiTree;
 use fret_data::asset::{AssetBytes, AssetUri, MemoryAssetProvider, load_blueprint_with_policy};
-use fret_data::omega::OmegaBundle;
+use fret_data::runtime::FretBundle;
 use fret_data::{DataStore, SandboxPolicy};
 use fret_render::Color;
 
@@ -53,7 +53,7 @@ export component Main() {
 }
 "#,
     );
-    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = bundle

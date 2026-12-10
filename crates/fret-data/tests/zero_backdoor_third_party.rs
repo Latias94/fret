@@ -7,8 +7,8 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
     patch::CustomTagSpec,
+    runtime::{BundleMountOptions, FretBundle},
     schema::PartSpec,
 };
 use fret_loader::{MountProfile, blake3_64};
@@ -56,12 +56,12 @@ fn compile(source: &str) -> CompileOutput {
     compile_package(&fs, "", None, &CompileOptions::default())
 }
 
-fn bundle(source: &str) -> OmegaBundle {
+fn bundle(source: &str) -> FretBundle {
     let output = compile(source);
     let bytes = output
         .fretb
         .unwrap_or_else(|| panic!("{:#?}", output.diagnostics));
-    OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap()
+    FretBundle::from_fretb(&bytes, &MountProfile::default()).unwrap()
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn third_party_registration_projects_its_defaults_parts_and_write_channel() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &paths,
                 tags: &[TAG],
                 ..Default::default()

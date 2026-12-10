@@ -6,7 +6,7 @@ use fret_core::{
 use fret_data::{
     DataStore, PathId, UiValue,
     frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
-    omega::{MountedOmegaBundle, OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_loader::MountProfile;
 use fret_render::DrawList;
@@ -52,7 +52,7 @@ export component Main() {
 }
 "#;
 
-fn package(source: &str) -> OmegaBundle {
+fn package(source: &str) -> FretBundle {
     let mut fs = MemoryPackageFs::new();
     fs.insert_text("fret.toml", "[package]\nname = 'motion_app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'main.fret'\n[assets]\ninclude = ['assets/motion/*.wav']\n");
     fs.insert_text("main.fret", source);
@@ -69,13 +69,13 @@ fn package(source: &str) -> OmegaBundle {
     let bytes = output
         .fretb
         .unwrap_or_else(|| panic!("{:#?}", output.diagnostics));
-    OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap()
+    FretBundle::from_fretb(&bytes, &MountProfile::default()).unwrap()
 }
 
 struct Harness {
     tree: UiTree,
     store: DataStore,
-    mount: MountedOmegaBundle,
+    mount: MountedBundle,
     mode: PathId,
     admitted: PathId,
     text: TextLayoutCache,
@@ -83,8 +83,8 @@ struct Harness {
     draw: DrawList,
 }
 
-fn options(paths: &[PathId]) -> OmegaMountOptions<'_> {
-    OmegaMountOptions {
+fn options(paths: &[PathId]) -> BundleMountOptions<'_> {
+    BundleMountOptions {
         extern_paths: paths,
         actions: &["outgoing_click", "started", "finished"],
         ..Default::default()

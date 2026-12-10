@@ -50,9 +50,9 @@ fn ingress_crosses_bitset_words_and_carries_attribution_across_ranks() {
 #[cfg(feature = "source")]
 #[test]
 fn abi_schema_pin_preflights_retyped_or_missing_host_paths() {
-    use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+    use fret_data::runtime::{BundleMountOptions, FretBundle};
     let app = |host| {
-        OmegaBundle::compile_single_module(&format!(
+        FretBundle::compile_single_module(&format!(
             "@fret(1)\n{host}\nexport component Main() {{ row }}"
         ))
         .unwrap()
@@ -63,7 +63,7 @@ fn abi_schema_pin_preflights_retyped_or_missing_host_paths() {
     let mut store = DataStore::new();
     let value = store.path("model.value");
     assert!(store.set(value, 1.into()));
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         host_schema_hash: Some(pinned),
         extern_paths: &[value],
         ..Default::default()

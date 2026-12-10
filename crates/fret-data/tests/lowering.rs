@@ -1,5 +1,5 @@
 use fret_core::{ChangeSource, EventKind, UiTree, layout::DisplayMode};
-use fret_data::omega::OmegaBundle;
+use fret_data::runtime::FretBundle;
 use fret_data::{
     DataStore, UiAction, UiValue, parse_blueprint, parse_blueprint_with_file_id,
     patch::mount_blueprint,
@@ -57,7 +57,7 @@ export component Main() {
     Leaf &other()
 }
 "#;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mount = bundle
         .mount("Main", &mut tree, &mut DataStore::new(), Default::default())

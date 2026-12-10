@@ -271,7 +271,7 @@ data_records! {
         pub kind: ValueKind, pub read_only: bool, pub secret: bool,
         pub codec: Option<crate::action_wire::WireCodec>, pub nullable: bool,
         pub linked: Option<crate::lowering::types::LinkedType>,
-        pub omega: Option<crate::omega::ExternType>,
+        pub bundle_type: Option<crate::runtime::ExternType>,
     }
     /// Work performed during one call to [`DataStore::flush`].
     [Default, Clone, Copy, PartialEq, Eq] pub struct FlushStats {
@@ -1122,7 +1122,7 @@ pub struct DataStore {
     row_watches: FxHashMap<PathId, FxHashSet<MountToken>>,
     dropped_mounts: Arc<DroppedMounts>,
     pub(crate) choreography: crate::patch::choreography::Store,
-    pub(crate) omega_choreography: crate::omega::mount::choreography::Store,
+    pub(crate) bundle_choreography: crate::runtime::mount::choreography::Store,
 }
 impl Default for DataStore {
     accessors! {
@@ -1136,7 +1136,7 @@ impl Default for DataStore {
             deferred_frame_actions: FxHashMap::default(),
             local_receipts: FxHashMap::default(),
             choreography: Default::default(),
-            omega_choreography: Default::default(),
+            bundle_choreography: Default::default(),
             materials: Default::default(), material_sources: FxHashMap::default(), material_paint_revisions: FxHashMap::default(),
             gpu_device_limits: None, gpu_surface_limits: FxHashMap::default(),
             state: StoreState {
@@ -1431,7 +1431,7 @@ impl DataStore {
         }
         // A drained cue queue can accept pending markers at the existing time sample.
         self.advance_choreography(tree);
-        self.omega_choreography
+        self.bundle_choreography
             .advance(tree, &self.state.actions, self.privacy_generation);
     }
 
@@ -1936,7 +1936,7 @@ impl DataStore {
     }
 
     #[cfg(feature = "source")]
-    pub(crate) fn omega_input_route(
+    pub(crate) fn bundle_input_route(
         &self,
         token: MountToken,
         role: Option<&str>,
@@ -2666,7 +2666,7 @@ impl DataStore {
         };
     }
 
-    pub(crate) fn can_bind_omega_extern(
+    pub(crate) fn can_bind_bundle_extern(
         &self,
         path: PathId,
         contract: &Extern,
@@ -2685,7 +2685,7 @@ impl DataStore {
         })
     }
 
-    pub(crate) fn retain_omega_extern(
+    pub(crate) fn retain_bundle_extern(
         &mut self,
         token: MountToken,
         path: PathId,
@@ -5083,7 +5083,7 @@ impl DataStore {
     /// Releases a retired tree's mounts, subscriptions, and pending binding work.
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
-        self.omega_choreography.remove_tree(tree);
+        self.bundle_choreography.remove_tree(tree);
         self.material_paint_revisions.remove(&tree);
         self.choreography_wakes
             .retain(|(owner, _), _| *owner != tree);
@@ -5197,7 +5197,7 @@ impl DataStore {
             .insert(node, host_container);
     }
 
-    pub(crate) fn allocate_omega_state(&mut self, token: MountToken, value: UiValue) -> PathId {
+    pub(crate) fn allocate_bundle_state(&mut self, token: MountToken, value: UiValue) -> PathId {
         let (path, index) = self.state.interner.insert_anonymous();
         self.init_path_slot(
             path,
@@ -6152,8 +6152,8 @@ fn collect_row_fields(
 
 impl Extern {
     fn accepts_kind(&self, kind: ValueKind) -> bool {
-        if let Some(omega) = &self.omega {
-            return omega.accepts_kind(kind);
+        if let Some(bundle_type) = &self.bundle_type {
+            return bundle_type.accepts_kind(kind);
         }
         self.linked.as_ref().map_or_else(
             || self.kind == kind || self.nullable && kind == ValueKind::Null,
@@ -6162,8 +6162,8 @@ impl Extern {
     }
 
     pub(crate) fn accepts_value(&self, value: &UiValue) -> bool {
-        if let Some(omega) = &self.omega {
-            return omega.accepts_value(value);
+        if let Some(bundle_type) = &self.bundle_type {
+            return bundle_type.accepts_value(value);
         }
         self.linked.as_ref().map_or_else(
             || self.kind == crate::expr::value_kind(value) || self.nullable && *value == Null,

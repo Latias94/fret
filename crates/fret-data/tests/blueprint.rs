@@ -4,10 +4,9 @@ use fret_core::{
     layout::{AxisSizing, Length},
 };
 use fret_data::{
-    BlueprintNode, DataStore, UiBlueprint, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
-    parse_blueprint, parse_blueprint_with_file_id,
+    BlueprintNode, DataStore, UiBlueprint, UiValue, parse_blueprint, parse_blueprint_with_file_id,
     patch::mount_blueprint,
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_loader::{EXTERN_FLAG_READONLY, EntryPortKind, blake3_64};
 use fret_render::Color;
@@ -166,7 +165,7 @@ export component Hud() {
     );
     assert_eq!(manifest.actions[0].name, "hud.rename");
 
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let bus = bundle.host_bus().unwrap();
     assert_eq!(bus.header.extern_count, 3);
     for (index, (key, flags)) in [
@@ -187,7 +186,7 @@ export component Hud() {
 
 #[test]
 fn literal_strings_and_typed_lengths_colors_and_durations_keep_their_kinds() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r##"@fret(1)
 state channel: String = "#facade"
 state progress: String = "50%"
@@ -327,7 +326,7 @@ export component Main() { Form &form(field <=> name) }
     assert_eq!(manifest.write_paths.len(), 1);
     assert_eq!(manifest.write_paths[0].name, "player.name");
 
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let path = store.path("player.name");
@@ -337,7 +336,7 @@ export component Main() { Form &form(field <=> name) }
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[path],
                 ..Default::default()
             },
@@ -407,7 +406,7 @@ export component Main() {
         assert_eq!(manifest.templates[0].name, entry);
     }
     assert!(program.manifest("Missing").is_err());
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let paths = [
@@ -420,7 +419,7 @@ export component Main() {
     for (path, value) in paths.into_iter().zip(["Scene", "Alias", "Hint", "Other"]) {
         assert!(store.set(path, value.into()));
     }
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         extern_paths: &paths,
         ..Default::default()
     };
@@ -468,7 +467,7 @@ extern readonly name: String = "editor.name"
 component Field(target: String = default_name) { text(target) }
 export component Main() { Field &defaulted(); Field &provided(target: name) }
 "#;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let [default_name, name] = ["editor.default_name", "editor.name"].map(|key| store.path(key));
@@ -479,7 +478,7 @@ export component Main() { Field &defaulted(); Field &provided(target: name) }
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[default_name, name],
                 ..Default::default()
             },
@@ -516,7 +515,7 @@ export component Main() {
 }
 "#,
     );
-    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     let bus = bundle.host_bus().unwrap();
     assert_eq!(bus.header.action_count, 1);
     assert_eq!(

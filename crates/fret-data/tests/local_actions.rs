@@ -10,11 +10,11 @@ use fret_core::{
 use fret_data::expr::VectorChannel;
 use fret_data::frame::SettlementOutcome;
 use fret_data::i18n::{InputPrompt, L10nRequest, Localizer};
-use fret_data::omega::{OmegaBundle, OmegaMountOptions};
 use fret_data::patch::{
     CompiledModule, MountOptions, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowSize,
     patch_blueprint,
 };
+use fret_data::runtime::{BundleMountOptions, FretBundle};
 use fret_data::{DataStore, PathOrigin, SurfaceEnvironment, UiValue, ValueKey, parse_blueprint};
 
 fn compiled(source: &str) -> Arc<CompiledModule> {
@@ -294,7 +294,7 @@ export component Main() { Form &save(left <=> host_left, right <=> host_right) }
 
 #[test]
 fn only_bound_static_actions_reach_the_host() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 action save(Int) = "editor.save"
 export component Main() { button &save { on click => emit save(7) } }
@@ -310,7 +310,7 @@ export component Main() { button &save { on click => emit save(7) } }
                 "Main",
                 &mut tree,
                 &mut store,
-                OmegaMountOptions {
+                BundleMountOptions {
                     actions,
                     ..Default::default()
                 },

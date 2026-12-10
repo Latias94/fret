@@ -5,11 +5,11 @@ use std::{cell::RefCell, num::NonZeroU32};
 use fret_core::{
     Direction,
     layout::{GridMax, GridMin, Length, TrackSize},
-    omega::{
-        AUTO_TRACK_SLICE, AspectRatioSizing, CALC_POOL_INDEX_MASK, CLAMPED_FIT_TRACK_SLICE,
-        ContainerTopology, FR1_TRACK_SLICE, LayoutAxis, MINMAX_ZERO_FR1_TRACK_SLICE,
-        OmegaNodeFlags, SplitCachePool, SplitScopeConfig, SplitScopeFrame, decode_calc_handle,
-        derive_aspect_ratio_known_dimensions, encode_calc_handle, finalize_child_placement,
+    runtime::{
+        AUTO_TRACK_SLICE, AspectRatioSizing, CLAMPED_FIT_TRACK_SLICE, ContainerTopology,
+        FR1_TRACK_SLICE, LayoutAxis, LayoutNodeFlags, MINMAX_ZERO_FR1_TRACK_SLICE, SplitCachePool,
+        SplitScopeConfig, SplitScopeFrame, derive_aspect_ratio_known_dimensions,
+        finalize_child_placement,
     },
 };
 use taffy::{
@@ -19,9 +19,9 @@ use taffy::{
     compute_leaf_layout,
     geometry::{Line, Rect, Size},
     style::{
-        AlignContent, AlignItems, CalcHandle, CompactLength, Dimension,
-        Direction as TaffyDirection, Display, GridTemplateComponent, LengthPercentageAuto,
-        MaxTrackSizingFunction, MinTrackSizingFunction, Position, Style, TrackSizingFunction,
+        AlignContent, AlignItems, CalcHandle, Dimension, Direction as TaffyDirection, Display,
+        GridTemplateComponent, LengthPercentageAuto, MaxTrackSizingFunction,
+        MinTrackSizingFunction, Position, Style, TrackSizingFunction,
     },
     style_helpers::{length, line},
     util::MaybeMath,
@@ -30,7 +30,7 @@ use taffy::{
 const ROOT: NodeId = NodeId::new(0);
 const CHILD: NodeId = NodeId::new(1);
 const GRANDCHILD: NodeId = NodeId::new(2);
-const WIDTH_CALC: u32 = encode_calc_handle(7, false);
+const WIDTH_CALC: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Call {
@@ -42,7 +42,7 @@ enum Call {
 struct SplitProbe {
     stamps: SplitCachePool,
     slot: Option<NonZeroU32>,
-    flags: OmegaNodeFlags,
+    flags: LayoutNodeFlags,
 }
 
 struct ProbeTree {
@@ -257,36 +257,6 @@ fn grid_tracks(tracks: &[TrackSize]) -> Vec<GridTemplateComponent<String>> {
 }
 
 #[test]
-fn probe_1_calc_handle_round_trip() {
-    for (index, dynamic, expected) in [
-        (0, false, 8_u64),
-        (0, true, 16),
-        (1, false, 24),
-        (CALC_POOL_INDEX_MASK, false, 0x7fff_fff8),
-        (CALC_POOL_INDEX_MASK, true, 0x8000_0000),
-    ] {
-        let bits = encode_calc_handle(index, dynamic);
-        assert_eq!(u64::from(bits), expected);
-        assert_ne!(bits, 0);
-        assert_eq!(bits & 7, 0);
-        assert_eq!(usize::try_from(expected), Ok(bits as usize));
-
-        let handle = CalcHandle::from_bits(u64::from(bits));
-        let length = CompactLength::calc(handle);
-        assert!(length.is_plain_calc());
-        assert_eq!(length.calc_value(), handle);
-        let restored = u32::try_from(length.calc_value().to_bits()).unwrap();
-        assert_eq!(
-            decode_calc_handle(restored),
-            Some((dynamic, index as usize))
-        );
-    }
-    for invalid in [0, 7, 9, 0x8000_0008, u32::MAX] {
-        assert_eq!(decode_calc_handle(invalid), None);
-    }
-}
-
-#[test]
 fn probe_2_child_and_leaf_receive_different_box_constraints() {
     for display in [Display::Flex, Display::Grid] {
         let root = Style {
@@ -389,8 +359,8 @@ fn probe_3_nine_slots_and_split_scope_cache_fallback() {
 
     // The same speculative sequence demonstrates the stale style with the guard off.
     for (flags, expected_lead) in [
-        (OmegaNodeFlags::empty(), 40.0),
-        (OmegaNodeFlags::IS_SPLIT_SCOPE_ROOT, 0.0),
+        (LayoutNodeFlags::empty(), 40.0),
+        (LayoutNodeFlags::IS_SPLIT_SCOPE_ROOT, 0.0),
     ] {
         let mut tree = ProbeTree::new(Style::DEFAULT, Style::DEFAULT);
         let mut stamps = SplitCachePool::default();
@@ -410,7 +380,7 @@ fn probe_3_nine_slots_and_split_scope_cache_fallback() {
             tree.styles[usize::from(CHILD)].size.width,
             length(expected_lead)
         );
-        if flags.contains(OmegaNodeFlags::IS_SPLIT_SCOPE_ROOT) {
+        if flags.contains(LayoutNodeFlags::IS_SPLIT_SCOPE_ROOT) {
             tree.layout(final_input);
             assert_eq!(tree.layouts[usize::from(CHILD)].size.width, 0.0);
         }

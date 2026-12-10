@@ -1,10 +1,9 @@
 use fret_compiler::{CompileOptions, MemoryPackageFs, Severity, compile_package};
 use fret_core::{PointerButton, PointerId, UiTree, input::PointerCapture, layout::AxisSizing};
 use fret_data::{
-    DataStore, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
-    parse_blueprint, parse_blueprint_with_file_id,
+    DataStore, UiValue, parse_blueprint, parse_blueprint_with_file_id,
     patch::CustomTagSpec,
+    runtime::{BundleMountOptions, FretBundle},
     schema::{ControlMetadata, PartId, PartSpec, PropSpec, PropType, property_kind},
 };
 use fret_render::Color;
@@ -181,7 +180,7 @@ export component Main() { ui::Toggle(checked: "yes") }
     );
 
     fs.insert_text("src/main.fret", source.replace("\"yes\"", "true"));
-    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     let mut tree = UiTree::new();
     let mount = bundle
         .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
@@ -208,7 +207,7 @@ export component Main(label: String = "Caller") {
     }
 }
 "#;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mount = bundle
         .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
@@ -229,7 +228,7 @@ export component Main(label: String = "Caller") {
 
 #[test]
 fn root_spread_projects_caller_properties_at_its_authored_position() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r##"@fret(1)
 component Panel(...root: Props<Layout, Paint>) { frame(w: 32px, ...root, h: 15px) }
 export component Main() {
@@ -292,7 +291,7 @@ component Volume() {
 export component Main() { Volume &volume() }
 "##;
     let mut tree = UiTree::new();
-    let mount = OmegaBundle::compile_single_module(source)
+    let mount = FretBundle::compile_single_module(source)
         .unwrap()
         .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
         .unwrap();
@@ -342,8 +341,8 @@ export component Main() {
     }
 }
 "#;
-    let original = OmegaBundle::compile_single_module(source).unwrap();
-    let replacement = OmegaBundle::compile_single_module(
+    let original = FretBundle::compile_single_module(source).unwrap();
+    let replacement = FretBundle::compile_single_module(
         &source.replace("readonly title: String", "readonly title: Secret<String>"),
     )
     .unwrap();
@@ -351,7 +350,7 @@ export component Main() {
     let mut store = DataStore::new();
     let title = store.path("host.title");
     assert!(store.set(title, UiValue::from("Volume")));
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         extern_paths: &[title],
         ..Default::default()
     };
@@ -385,7 +384,7 @@ export component Main() {
     assert_eq!(store.value_revision(), revision);
     assert_eq!(tree.text_content(grip).unwrap().as_str(), "Volume");
 
-    let widened = OmegaBundle::compile_single_module(&source.replace("100px", "120px")).unwrap();
+    let widened = FretBundle::compile_single_module(&source.replace("100px", "120px")).unwrap();
     mount
         .reload(&widened, "Main", &mut tree, &mut store, options)
         .unwrap();

@@ -94,11 +94,11 @@ impl MountedBlueprint {
         let mut publication = store.begin_publication();
         let prepared = (|| {
             #[cfg(feature = "source")]
-            if self.omega.is_some() {
+            if self.mounted_bundle.is_some() {
                 self.ensure_root(tree)?;
                 let mut prepared = PreparedApply::layout_only();
                 if let Some((program, _)) = replacement {
-                    self.reload_omega(tree, &mut publication, &program)?;
+                    self.reload_bundle(tree, &mut publication, &program)?;
                     prepared.replacement = Some(program);
                 }
                 return Ok(prepared);
@@ -146,12 +146,12 @@ impl MountedBlueprint {
         prepared: PreparedApply,
     ) -> (FlushStats, SmallVec<[NodeId; 4]>) {
         #[cfg(feature = "source")]
-        if self.omega.is_some() {
+        if self.mounted_bundle.is_some() {
             if let Some(program) = prepared.replacement {
                 self.program = program;
             }
             store.sync_tree_language(tree);
-            self.refresh_omega(tree, store);
+            self.refresh_bundle(tree, store);
             return Default::default();
         }
         let PreparedApply {

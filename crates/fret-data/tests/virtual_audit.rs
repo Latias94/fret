@@ -12,12 +12,12 @@ use std::{
 
 use fret_data::{
     UiValue, ValueKey,
-    omega::OmegaBundle,
     patch::{
         VirtualAdapterError, VirtualAdapterSnapshot, VirtualAdapters, VirtualAxis, VirtualAxisSize,
         VirtualAxisWindow, VirtualItemKey, VirtualKeyOracle, VirtualReadingAnchor, VirtualRevision,
         VirtualRowSize, VirtualWindowItem, VirtualWindowSnapshot,
     },
+    runtime::FretBundle,
 };
 
 const ROWS: &str = r#"@fret(1)
@@ -33,15 +33,15 @@ export component Main() {
 
 #[test]
 fn virtual_loop_typechecks_the_item_and_the_index() {
-    let bundle = OmegaBundle::compile_single_module(ROWS).unwrap();
+    let bundle = FretBundle::compile_single_module(ROWS).unwrap();
     assert_eq!(bundle.host_bus().unwrap().header.extern_count, 1);
 
     let wrong = ROWS.replace("{item}", "{item:.2}");
-    let error = OmegaBundle::compile_single_module(&wrong).unwrap_err();
+    let error = FretBundle::compile_single_module(&wrong).unwrap_err();
     assert_eq!(error.diagnostic_code(), "E210", "{error}");
 
     let wrong = ROWS.replace("VirtualAdapter<String>", "String");
-    let error = OmegaBundle::compile_single_module(&wrong).unwrap_err();
+    let error = FretBundle::compile_single_module(&wrong).unwrap_err();
     assert_eq!(error.diagnostic_code(), "E205", "{error}");
 }
 
@@ -53,7 +53,7 @@ fn virtual_guard_cannot_read_an_outer_secret() {
             "extern readonly secret enabled: Bool\nexport component",
         )
         .replace("overscan: 1", "overscan: 1, when: enabled");
-    let error = OmegaBundle::compile_single_module(&source).unwrap_err();
+    let error = FretBundle::compile_single_module(&source).unwrap_err();
     assert_eq!(error.diagnostic_code(), "E501", "{error}");
 }
 

@@ -5,14 +5,13 @@ use fret_core::{
     layout::{DisplayMode, LayoutPass, ViewportMetrics},
 };
 use fret_data::{
-    DataStore, PathPrivacy, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
-    parse_blueprint,
+    DataStore, PathPrivacy, UiValue, parse_blueprint,
     patch::{MountOptions, MountedBlueprint},
+    runtime::{BundleMountOptions, FretBundle},
 };
 
 fn assert_secret_error(source: &str) {
-    let error = OmegaBundle::compile_single_module(source).unwrap_err();
+    let error = FretBundle::compile_single_module(source).unwrap_err();
     assert_eq!(error.diagnostic_code(), "E501", "{error:?}");
 }
 
@@ -27,7 +26,7 @@ fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBluep
 
 #[test]
 fn abi_v1_resolves_local_shadowing_without_exposing_the_secret_extern() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 extern readonly secret caption: String = "host.caption"
 export component Main() {
@@ -51,7 +50,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[path],
                 ..Default::default()
             },
@@ -180,7 +179,7 @@ export component Main() { text &label(f"Label: {caption}", w: 160dp, truncate: t
 
 #[test]
 fn promoting_a_restart_source_to_secret_cancels_pending_markers() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 extern readonly pulse: Int? = "pulse"
 action completed() = "completed"
@@ -205,7 +204,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[pulse],
                 actions: &["completed"],
                 ..Default::default()

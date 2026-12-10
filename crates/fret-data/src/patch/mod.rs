@@ -224,7 +224,7 @@ data_records! {
         choreography: choreography::Compiled,
         has_compositing: bool,
         #[cfg(feature = "source")]
-        omega: Option<crate::omega::OmegaBundle>,
+        bundle: Option<crate::runtime::FretBundle>,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
     [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Target, Value }
@@ -993,7 +993,7 @@ impl TagSpec {
         self
     }
 
-    pub(crate) fn omega_defaults(
+    pub(crate) fn bundle_defaults(
         &self,
         kind: &mut NodeKind,
         style: &mut fret_core::NodeStyle,

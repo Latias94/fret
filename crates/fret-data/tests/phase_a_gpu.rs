@@ -1,10 +1,10 @@
 #![cfg(feature = "source")]
 
 use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
-use fret_core::{NodeId, UiTree, omega::ModRuntimeState};
+use fret_core::{NodeId, UiTree, runtime::ModRuntimeState};
 use fret_data::{
     DataStore,
-    omega::{MountedOmegaBundle, OmegaArchive, OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle, ModArchive, MountedBundle},
 };
 use fret_loader::MountProfile;
 
@@ -51,18 +51,14 @@ fn compiled_mod(overrides: &str) -> Vec<u8> {
         .unwrap_or_else(|| panic!("{:#?}", compiled.diagnostics))
 }
 
-fn mount_app(
-    tree: &mut UiTree,
-    store: &mut DataStore,
-    profile: MountProfile,
-) -> MountedOmegaBundle {
-    OmegaBundle::compile_package(&packages(""), "host", None, &CompileOptions::default())
+fn mount_app(tree: &mut UiTree, store: &mut DataStore, profile: MountProfile) -> MountedBundle {
+    FretBundle::compile_package(&packages(""), "host", None, &CompileOptions::default())
         .unwrap()
         .mount(
             "Main",
             tree,
             store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 package: Some("host"),
                 profile,
                 ..Default::default()
@@ -101,10 +97,10 @@ fn mod_blur_and_layer_admission_accept_exact_limits() {
             "E613",
         ),
     ] {
-        let error = OmegaArchive::from_fretpak(&bytes, &tight).unwrap_err();
+        let error = ModArchive::from_fretpak(&bytes, &tight).unwrap_err();
         assert_eq!(error.diagnostic_code(), diagnostic, "{error}");
     }
-    let archive = OmegaArchive::from_fretpak(&bytes, &profile).unwrap();
+    let archive = ModArchive::from_fretpak(&bytes, &profile).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = mount_app(&mut tree, &mut store, profile);
@@ -130,7 +126,7 @@ fn a_failed_mod_reservation_preserves_prior_layers_and_can_be_retried() {
         max_mod_offscreen_layers: 1,
         ..Default::default()
     };
-    let archive = |source| OmegaArchive::from_fretpak(&compiled_mod(source), &profile).unwrap();
+    let archive = |source| ModArchive::from_fretpak(&compiled_mod(source), &profile).unwrap();
     let prior = archive("part first { backdrop_blur: 7dp; opacity: 0.7 }");
     let incoming = archive("part second { backdrop_blur: 5dp; opacity: 0.6 }");
     let mut tree = UiTree::new();

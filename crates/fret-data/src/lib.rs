@@ -19,9 +19,9 @@ pub mod i18n;
 mod lowering;
 mod macros;
 mod motion;
-pub mod omega;
 pub mod patch;
 pub mod reflect;
+pub mod runtime;
 /// Admission policies and resource quotas for mounted UI.
 #[allow(missing_docs, reason = "owned by the mount profile API track")]
 pub mod sandbox;

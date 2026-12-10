@@ -5,9 +5,9 @@ use fret_core::{
 use fret_data::{
     ActionWireEnvelope, ActionWirePayload, DataStore, UiValue,
     asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint},
-    omega::{OmegaBundle, OmegaMountOptions},
     parse_blueprint,
     patch::{CustomTagSpec, mount_blueprint, patch_blueprint},
+    runtime::{BundleMountOptions, FretBundle},
 };
 
 #[test]
@@ -48,7 +48,7 @@ export component Main() {
     }
 }
 "#;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let reading = store.path("reading");
@@ -58,7 +58,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[reading],
                 ..Default::default()
             },

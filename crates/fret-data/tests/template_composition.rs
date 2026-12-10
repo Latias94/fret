@@ -6,17 +6,16 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue,
-    omega::{MountedOmegaBundle, OmegaBundle, OmegaLoadError, OmegaMountOptions},
+    runtime::{BundleError, BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_loader::{EntryPortKind, blake3_64};
 
-fn bundle(source: &str) -> OmegaBundle {
-    OmegaBundle::compile_single_module(source).unwrap_or_else(|error| panic!("{error:#?}"))
+fn bundle(source: &str) -> FretBundle {
+    FretBundle::compile_single_module(source).unwrap_or_else(|error| panic!("{error:#?}"))
 }
 
 fn assert_error(source: &str, code: &str, at: &str) {
-    let Err(OmegaLoadError::Compile(diagnostics)) = OmegaBundle::compile_single_module(source)
-    else {
+    let Err(BundleError::Compile(diagnostics)) = FretBundle::compile_single_module(source) else {
         panic!("expected a source diagnostic for {source}");
     };
     assert!(
@@ -35,7 +34,7 @@ fn text(tree: &UiTree, node: fret_core::NodeId) -> &str {
     tree.text_content(node).unwrap().as_str()
 }
 
-fn output<'a>(mount: &'a MountedOmegaBundle, name: &str) -> &'a UiValue {
+fn output<'a>(mount: &'a MountedBundle, name: &str) -> &'a UiValue {
     let port = mount
         .entry_ports()
         .iter()
@@ -125,7 +124,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[selection],
                 ..Default::default()
             },
@@ -268,7 +267,7 @@ export component Main() { Wrapper &button() { on activate => emit outer() } }
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 actions: &["leaf", "middle", "outer"],
                 ..Default::default()
             },
@@ -328,7 +327,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[score, incoming],
                 actions: &["snapshot", "checked", "last"],
                 ..Default::default()
@@ -429,7 +428,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[score, unrelated],
                 ..Default::default()
             },
@@ -501,7 +500,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[position],
                 ..Default::default()
             },
@@ -577,7 +576,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[extent],
                 actions: &["child", "projected_call", "slot_inline", "slot_block"],
                 ..Default::default()
@@ -652,7 +651,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[backing, caller],
                 ..Default::default()
             },

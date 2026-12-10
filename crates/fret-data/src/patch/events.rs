@@ -18,7 +18,7 @@ use crate::frame::{
     AuthoredEdit, ConfirmationRequest, EditSettlement, PublishedAction, SettlementOutcome,
 };
 use crate::lowering::types::LinkedType;
-use crate::omega::mount::events::Route as OmegaRoute;
+use crate::runtime::mount::events::BundleEventRoute;
 use crate::sandbox::{Checked, SandboxLimit};
 use crate::store::{DataStore, MountToken, StagedEvalError, StagedWrites, next_id};
 use crate::{BlueprintEntry, BlueprintNode, PathId, PathOrigin, PathPrivacy, SourceSpan};
@@ -480,7 +480,7 @@ pub(crate) struct RegisteredEvents {
     pub mount: MountToken,
     program: Option<Arc<CompiledModule>>,
     handlers: Vec<(u64, Arc<Handler>)>,
-    omega: Vec<(u64, Arc<OmegaRoute>)>,
+    bundle_routes: Vec<(u64, Arc<BundleEventRoute>)>,
     retired_epoch: Option<u64>,
     submit_permits: Vec<Weak<SubmitPermit>>,
 }
@@ -942,7 +942,7 @@ impl DataStore {
                 mount,
                 program: Some(program.clone()),
                 handlers,
-                omega: Vec::new(),
+                bundle_routes: Vec::new(),
                 retired_epoch: None,
                 submit_permits: Vec::new(),
             },
@@ -950,16 +950,16 @@ impl DataStore {
         true
     }
 
-    pub(crate) fn install_omega_events(
+    pub(crate) fn install_bundle_events(
         &mut self,
         tree: &mut UiTree,
         node: NodeId,
         mount: MountToken,
         lifetime: &Arc<()>,
-        routes: impl Iterator<Item = OmegaRoute>,
+        routes: impl Iterator<Item = BundleEventRoute>,
     ) {
-        let omega: Vec<_> = routes.map(|route| (next_id(), Arc::new(route))).collect();
-        let ids: SmallVec<[_; 1]> = omega
+        let bundle_routes: Vec<_> = routes.map(|route| (next_id(), Arc::new(route))).collect();
+        let ids: SmallVec<[_; 1]> = bundle_routes
             .iter()
             .map(|(id, route)| (route.kind().clone(), *id))
             .collect();
@@ -975,7 +975,7 @@ impl DataStore {
                 mount,
                 program: None,
                 handlers: Vec::new(),
-                omega,
+                bundle_routes,
                 retired_epoch: None,
                 submit_permits: Vec::new(),
             },
@@ -991,7 +991,7 @@ impl DataStore {
     }
 
     #[cfg(feature = "source")]
-    pub(crate) fn bind_omega_event_input(
+    pub(crate) fn bind_bundle_event_input(
         &self,
         tree: &mut UiTree,
         node: NodeId,
@@ -1002,11 +1002,11 @@ impl DataStore {
         let Some(events) = self.events.get(&(tree.id(), node)) else {
             return;
         };
-        let Some(route) = self.omega_input_route(input_mount, role) else {
+        let Some(route) = self.bundle_input_route(input_mount, role) else {
             return;
         };
         let ids: SmallVec<[_; 1]> = events
-            .omega
+            .bundle_routes
             .iter()
             .map(|(id, handler)| (handler.kind().clone(), *id))
             .collect();
@@ -1046,7 +1046,7 @@ impl DataStore {
     pub(super) fn has_node_handlers(&self, tree: fret_core::TreeId, node: NodeId) -> bool {
         self.events
             .get(&(tree, node))
-            .is_some_and(|routes| !(routes.handlers.is_empty() && routes.omega.is_empty()))
+            .is_some_and(|routes| !(routes.handlers.is_empty() && routes.bundle_routes.is_empty()))
     }
 
     /// Whether a mounted event has a deliverable operation after template forwarding.
@@ -1054,7 +1054,7 @@ impl DataStore {
         tree.authored_handler(node, event)
             .is_some_and(|generation| {
                 self.events.get(&(tree.id(), node)).is_some_and(|routes| {
-                    routes.omega.iter().any(|(id, _)| *id == generation)
+                    routes.bundle_routes.iter().any(|(id, _)| *id == generation)
                         || routes.handlers.iter().any(|(id, handler)| {
                             *id == generation
                                 && handler.blocks.iter().flatten().any(Operation::delivers)
@@ -1546,8 +1546,10 @@ impl DataStore {
         }
         let mount = routes.mount;
         let edit = event.edit_proposal();
-        let prepared = if let Some((_, route)) =
-            routes.omega.iter().find(|(id, _)| *id == event.handler)
+        let prepared = if let Some((_, route)) = routes
+            .bundle_routes
+            .iter()
+            .find(|(id, _)| *id == event.handler)
         {
             route
                 .prepare(tree, self, event)

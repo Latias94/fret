@@ -6,12 +6,12 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle},
 };
 
 #[test]
 fn linear_calc_resolves_in_the_parent_and_updates_without_replacing_the_node() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 extern readonly inset: Length
 export component Main() {
@@ -31,7 +31,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[inset],
                 ..Default::default()
             },
@@ -53,7 +53,7 @@ export component Main() {
 
 #[test]
 fn computed_lengths_keep_their_units_through_abi_projection() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 extern readonly adjustment: Length
 export component Main() {
@@ -72,7 +72,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[adjustment],
                 ..Default::default()
             },
@@ -97,7 +97,7 @@ fn non_linear_and_dimensionally_invalid_calc_programs_are_rejected() {
     for expression in ["4px * 2rem", "100% + true", "4fr + 8px", ".fit - 1dp"] {
         let source = format!("@fret(1)\nexport component Main() {{ row(w: {expression}) }}");
         assert!(
-            OmegaBundle::compile_single_module(&source).is_err(),
+            FretBundle::compile_single_module(&source).is_err(),
             "{expression}"
         );
     }

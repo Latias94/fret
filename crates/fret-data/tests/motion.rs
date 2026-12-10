@@ -4,10 +4,9 @@ use fret_core::{
     layout::{AxisSizing, DisplayMode, LayoutPass, Length, ViewportMetrics},
 };
 use fret_data::{
-    DataStore, SurfaceEnvironment, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
-    parse_blueprint,
+    DataStore, SurfaceEnvironment, UiValue, parse_blueprint,
     patch::{MountOptions, MountedBlueprint, mount_blueprint, patch_blueprint},
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_render::Color;
 
@@ -188,7 +187,7 @@ export component Main() {
     }
 }
 "#;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let gamepad = store.path("seat.gamepad");
@@ -196,7 +195,7 @@ export component Main() {
     let viewport = ViewportMetrics::new([240.0, 160.0]);
     let mut environment = SurfaceEnvironment::new(viewport, 96.0, 1.0);
     environment.reduced_motion = Some(true);
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         extern_paths: &[gamepad],
         environment: Some(environment),
         ..Default::default()
@@ -912,7 +911,7 @@ export component Main() {
 }
 "#;
     for granted in [&[][..], &["hud.strike"][..]] {
-        let bundle = OmegaBundle::compile_single_module(source).unwrap();
+        let bundle = FretBundle::compile_single_module(source).unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mounted = bundle
@@ -920,7 +919,7 @@ export component Main() {
                 "Main",
                 &mut tree,
                 &mut store,
-                OmegaMountOptions {
+                BundleMountOptions {
                     actions: granted,
                     ..Default::default()
                 },

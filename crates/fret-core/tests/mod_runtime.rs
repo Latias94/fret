@@ -2,7 +2,7 @@ use allocation_counter::measure;
 use fret_core::{
     ModFrameUsage, NodeKind, NodeStyle, TreeError, UiTree,
     behaviors::{Layer, LayerKind},
-    omega::{ModRuntimeState, ModRuntimeUsage},
+    runtime::{ModRuntimeState, ModRuntimeUsage},
 };
 
 #[test]
@@ -67,7 +67,7 @@ fn frame_quarantine_rolls_back_only_breaching_mods_in_registration_order() {
     );
     assert!(tree.kind(first).is_some());
     assert!(tree.kind(second).is_some());
-    tree.begin_omega_frame();
+    tree.begin_frame();
     let [first_warning, blur_warning] = tree.last_mod_frame_diagnostics() else {
         panic!("expected two rollbacks")
     };
@@ -84,7 +84,7 @@ fn frame_quarantine_rolls_back_only_breaching_mods_in_registration_order() {
     assert_eq!(tree.mod_runtime_state(a), Some(ModRuntimeState::RolledBack));
     let allocation = measure(|| {
         for _ in 0..120 {
-            tree.begin_omega_frame();
+            tree.begin_frame();
             assert!(tree.last_mod_frame_diagnostics().is_empty());
         }
     });
@@ -96,7 +96,7 @@ fn frame_quarantine_rolls_back_only_breaching_mods_in_registration_order() {
 
 #[test]
 fn tightening_the_blur_ceiling_can_only_reduce_admission() {
-    use fret_core::omega::ModRuntimeLedger;
+    use fret_core::runtime::ModRuntimeLedger;
 
     let resources = ModRuntimeUsage::default();
     for radius in [0.0, 3.0, 8.0, 40.0, 64.0, 64.001, f32::INFINITY, f32::NAN] {

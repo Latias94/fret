@@ -2,7 +2,7 @@
 
 use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::{NodeId, UiTree};
-use fret_data::{DataStore, UiValue, omega::OmegaBundle};
+use fret_data::{DataStore, UiValue, runtime::FretBundle};
 use fret_loader::{MountProfile, NominalTypeKind};
 
 mod support;
@@ -46,8 +46,8 @@ export component Main() {
         .fretb
         .unwrap_or_else(|| panic!("{:#?}", image.diagnostics));
     for bundle in [
-        OmegaBundle::compile_single_module(source).unwrap(),
-        OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap(),
+        FretBundle::compile_single_module(source).unwrap(),
+        FretBundle::from_fretb(&bytes, &MountProfile::default()).unwrap(),
     ] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -112,7 +112,7 @@ fn generic_signature_rejects_opaque_operations_and_unsupported_instantiations() 
         "extern readonly unknown: T",
     ] {
         let source = format!("@fret(1)\n{body}\nexport component Main() {{ row }}");
-        let error = OmegaBundle::compile_single_module(&source)
+        let error = FretBundle::compile_single_module(&source)
             .expect_err(&format!("expected rejection: {body}"));
         assert!(error.diagnostic_code().starts_with('E'), "{body}: {error}");
     }
@@ -132,7 +132,7 @@ export component Main() {
     Reader()
 }
 "#;
-    OmegaBundle::compile_single_module(valid).unwrap();
+    FretBundle::compile_single_module(valid).unwrap();
     for (before, after) in [
         ("current: Int?", "current: Bool"),
         ("current: Int? = 5", "current: Int? = false"),
@@ -141,7 +141,7 @@ export component Main() {
     ] {
         let edited = valid.replace(before, after);
         assert!(
-            OmegaBundle::compile_single_module(&edited).is_err(),
+            FretBundle::compile_single_module(&edited).is_err(),
             "{edited}"
         );
     }
@@ -159,8 +159,8 @@ export component Main() {
     Counter::<String> &right(initial: "seed", title: "draft")
 }
 "#;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
-    let revised = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(source).unwrap();
+    let revised = FretBundle::compile_single_module(
         &source
             .replace("initial: 7", "initial: 99")
             .replace("count\"", "total\""),
@@ -186,7 +186,7 @@ export component Main() {
 
 #[test]
 fn nested_generic_record_and_enum_keep_their_shapes_in_abi_v1() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 struct Boxed<T> { item: T, count: u64 }
 enum Status<T> { Empty, Ready(T) }

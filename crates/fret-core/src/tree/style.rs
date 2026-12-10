@@ -16,7 +16,7 @@ use crate::layout::{
     OverflowAnchor, OverscrollBehavior, Position, ScrollMode, TrackSize, parse_auto_tracks,
     parse_grid_placement, parse_grid_tracks,
 };
-use crate::omega::{AxisSizing, ContainerTopology, DisplayMode, LayoutAxis};
+use crate::runtime::{AxisSizing, ContainerTopology, DisplayMode, LayoutAxis};
 
 use super::{
     CursorIcon, DenseColumn, Dirty, FocusMode, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT,
@@ -196,7 +196,7 @@ macro_rules! style_columns {
             $(pub(crate) $column: $storage<$row>,)+
             presence_bits: DenseColumn<u64>,
             pub(crate) sizing: SizingSlots,
-            omega_nodes: usize,
+            nodes_with_topology_or_sizing: usize,
             $(pub(crate) $scolumn: Column<$sty>,)+
             $(pub(crate) $ocolumn: Column<$oty>,)+
             pub(crate) grid: Column<GridStyle>,
@@ -313,12 +313,12 @@ macro_rules! style_columns {
                     .flatten()
             }
 
-            pub(crate) fn has_omega_layout(&self) -> bool {
-                self.omega_nodes != 0
+            pub(crate) fn has_topology_or_axis_sizing(&self) -> bool {
+                self.nodes_with_topology_or_sizing != 0
             }
 
             pub(super) fn insert(&mut self, id: NodeId, style: NodeStyle) {
-                self.omega_nodes += usize::from(style.topology.is_some() || style.w.is_some() || style.h.is_some());
+                self.nodes_with_topology_or_sizing += usize::from(style.topology.is_some() || style.w.is_some() || style.h.is_some());
                 $(self.$column.insert(id, $row { $($bits: NodeBits::empty(), $qdisplay: None,)? $($field: style.$field,)+ });)+
                 self.presence_bits.insert(id, 0);
                 self.write_bits(id, &style);
@@ -332,7 +332,7 @@ macro_rules! style_columns {
                 if Cold::grid.present(bits) { self.grid.remove(id); }
                 if Cold::calcs.present(bits) { self.calcs.remove(id); }
                 if Cold::cursors.present(bits) { self.cursors.remove(id); }
-                self.omega_nodes -= usize::from(self.flags[id].topology.is_some() || self.sizing.get(id) != [None; 2]);
+                self.nodes_with_topology_or_sizing -= usize::from(self.flags[id].topology.is_some() || self.sizing.get(id) != [None; 2]);
                 self.sizing.set(id, [None; 2]);
                 self.flags.remove(id);
             }
@@ -360,8 +360,8 @@ macro_rules! style_columns {
             }
 
             pub(super) fn replace(&mut self, id: NodeId, style: NodeStyle) -> Dirty {
-                self.omega_nodes += usize::from(style.topology.is_some() || style.w.is_some() || style.h.is_some());
-                self.omega_nodes -= usize::from(self.flags[id].topology.is_some() || self.sizing.get(id) != [None; 2]);
+                self.nodes_with_topology_or_sizing += usize::from(style.topology.is_some() || style.w.is_some() || style.h.is_some());
+                self.nodes_with_topology_or_sizing -= usize::from(self.flags[id].topology.is_some() || self.sizing.get(id) != [None; 2]);
                 let mut flags = self.write_bits(id, &style);
                 $(let current = &mut self.$column[id];
                     $(if update(&mut current.$field, style.$field) { flags |= $dirty; })+
@@ -646,7 +646,7 @@ style_columns! {
         /// Determines whether the node generates a box and how it lays out children.
         display: Display [Dirty::ALL] = Display::default() => "display" =>
             parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid, "contents" => Contents),
-        /// Route Ω topology. When omitted, existing flex and grid styles retain their behavior.
+        /// Explicit container topology. When omitted, existing flex and grid styles retain their behavior.
         topology: Option<ContainerTopology> [STYLE_LAYOUT] = None,
         /// Box generation independently of the selected topology.
         display_mode: DisplayMode [Dirty::ALL] = DisplayMode::Auto,

@@ -5,7 +5,7 @@ mod support;
 use fret_core::UiTree;
 use fret_data::{
     DataStore, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_loader::{EntryPortKind, OP_LOAD_EXTERN, blake3_64};
 use support::{evaluate, output_blueprint};
@@ -79,7 +79,7 @@ export component Main() {
     row
 }
 "#;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let reads: std::collections::BTreeSet<_> = (0..)
         .map_while(|id| bundle.dag(id))
         .flat_map(|dag| dag.sources().collect::<Vec<_>>())
@@ -101,7 +101,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[items, index],
                 ..Default::default()
             },
