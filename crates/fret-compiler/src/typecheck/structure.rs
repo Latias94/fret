@@ -30,7 +30,9 @@ const MOD_CAPS: u8 = CAP_PAINT | CAP_COMPOSITE | CAP_TYPOGRAPHY | CAP_TRANSFORM 
 pub(crate) struct Structure {
     pub(crate) export_parts: BTreeMap<(String, String), u8>,
     pub(crate) overrides: Vec<Override>,
-    pub(super) verified_roots: BTreeMap<Site, u32>,
+    pub(super) verified_roots: BTreeMap<Site, ast::Node>,
+    pub(super) delegated_only: BTreeSet<Site>,
+    pub(super) component_order: Vec<Site>,
 }
 
 #[derive(Debug)]
@@ -219,7 +221,7 @@ fn capabilities(
 
 pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
     match property {
-        "bg" | "bg_image" | "outline" | "opacity" | "fit" | "sampling" | "pixel_snap"
+        "bg" | "bg_image" | "outline" | "opacity" | "fill" | "fit" | "sampling" | "pixel_snap"
         | "cursor" | "visible" => CAP_PAINT,
         "backdrop_blur" | "box_shadow" | "clip_path" | "blend_mode" | "isolation" => CAP_COMPOSITE,
         "color" | "font_family" | "font_size" | "font_weight" | "line_height" | "text_align"
@@ -232,13 +234,13 @@ pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
         }
         "a11y" | "role" | "tab_index" => CAP_A11Y,
         "hit" => CAP_HIT,
-        "w" | "h" | "size" | "len" | "width" | "height" | "aspect_ratio" | "display"
-        | "overflow" | "overflow_x" | "overflow_y" | "direction" | "dir" | "wrap" | "z_index"
-        | "align_x" | "align_y" | "distribute" | "cross_stretch" | "align" | "self_align"
-        | "self_align_x" | "self_align_y" | "self_cross_align" | "anchor" | "offset_x"
-        | "offset_y" | "cols" | "rows" | "grid_col" | "grid_row" | "col_span" | "row_span"
-        | "split_scope" | "pad" | "padding" | "margin" | "gap" | "safe_area" | "axis"
-        | "overscroll" | "ensure_visible_key" => CAP_LAYOUT,
+        "w" | "h" | "size" | "len" | "min" | "max" | "aspect_ratio" | "display" | "overflow"
+        | "overflow_x" | "overflow_y" | "direction" | "dir" | "wrap" | "z_index" | "align_x"
+        | "align_y" | "distribute" | "cross_stretch" | "align" | "self_align" | "self_align_x"
+        | "self_align_y" | "self_cross_align" | "anchor" | "offset_x" | "offset_y" | "cols"
+        | "rows" | "grid_col" | "grid_row" | "col_span" | "row_span" | "split_scope" | "pad"
+        | "padding" | "margin" | "gap" | "safe_area" | "axis" | "overscroll"
+        | "ensure_visible_key" => CAP_LAYOUT,
         name if name.starts_with("aria_") || name.starts_with("a11y_") => CAP_A11Y,
         name if name.starts_with("radius") => CAP_PAINT,
         name if name.starts_with("pad_")
@@ -586,24 +588,24 @@ impl Channels<'_, '_> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Cardinality {
-    min: u8,
-    max: u8,
+pub(super) struct Cardinality {
+    pub(super) min: u8,
+    pub(super) max: u8,
 }
 
 impl Cardinality {
-    const ZERO: Self = Self { min: 0, max: 0 };
-    const ONE: Self = Self { min: 1, max: 1 };
-    const ANY: Self = Self { min: 0, max: 2 };
+    pub(super) const ZERO: Self = Self { min: 0, max: 0 };
+    pub(super) const ONE: Self = Self { min: 1, max: 1 };
+    pub(super) const ANY: Self = Self { min: 0, max: 2 };
 
-    fn add(self, other: Self) -> Self {
+    pub(super) fn add(self, other: Self) -> Self {
         Self {
             min: (self.min + other.min).min(2),
             max: (self.max + other.max).min(2),
         }
     }
 
-    fn either(self, other: Self) -> Self {
+    pub(super) fn either(self, other: Self) -> Self {
         Self {
             min: self.min.min(other.min),
             max: self.max.max(other.max),
@@ -652,7 +654,7 @@ fn flow_item(node: &SyntaxNode) -> bool {
 }
 
 // Each element is one alternative. `None` is the implicit empty else branch.
-fn branches(node: &SyntaxNode) -> impl Iterator<Item = Option<SyntaxNode>> {
+pub(super) fn branches(node: &SyntaxNode) -> impl Iterator<Item = Option<SyntaxNode>> {
     if let Some(value) = ast::IfNode::cast(node.clone()) {
         return vec![
             value.then_body().map(|body| body.syntax().clone()),
@@ -2865,7 +2867,7 @@ pub(crate) fn check_structure(
     }
     let mut components = Components::new();
     let mut repeated = BTreeMap::<usize, Vec<(u32, u32)>>::new();
-    for site in ordered {
+    for &site in &ordered {
         let Some(component) = definitions.get(&site) else {
             continue;
         };
@@ -2900,12 +2902,52 @@ pub(crate) fn check_structure(
     }
     lints::check_source_lints(program, &repeated, diagnostics);
     let overrides = check_overrides(program, &components, &frames, diagnostics);
+    let mut verified_roots = BTreeMap::new();
+    let mut delegated = BTreeSet::new();
+    let mut standalone = BTreeSet::new();
+    // Find helpers whose only use is as another component's controller root.
+    // The controller itself is resolved while checking each call.
+    for &site in ordered.iter().rev() {
+        let Some(component) = definitions.get(&site) else {
+            continue;
+        };
+        let wraps = component.wraps().is_some();
+        let is_delegated = delegated.contains(&site);
+        let is_standalone = wraps
+            || !is_delegated
+            || standalone.contains(&site)
+            || component
+                .visibility()
+                .is_some_and(|visibility| !visibility.is_package());
+        if is_standalone {
+            standalone.insert(site);
+        }
+        let root = components
+            .get(&site)
+            .and_then(|contract| contract.verified_root);
+        let source = source_at(program, site);
+        for node in component.syntax().descendants().filter_map(ast::Node::cast) {
+            let callee = source.component(&node);
+            if Some(node.syntax().range().start) == root {
+                if let Some(callee) = callee {
+                    if wraps || is_delegated {
+                        delegated.insert(callee);
+                    }
+                    if is_standalone && !wraps {
+                        standalone.insert(callee);
+                    }
+                }
+                verified_roots.insert(site, node);
+            } else if let Some(callee) = callee {
+                standalone.insert(callee);
+            }
+        }
+    }
     Structure {
         export_parts,
         overrides,
-        verified_roots: components
-            .into_iter()
-            .filter_map(|(site, contract)| Some((site, contract.verified_root?)))
-            .collect(),
+        verified_roots,
+        delegated_only: delegated.difference(&standalone).copied().collect(),
+        component_order: ordered,
     }
 }

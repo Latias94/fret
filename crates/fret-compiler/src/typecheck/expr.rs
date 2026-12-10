@@ -3,6 +3,7 @@
 use super::{
     pattern::{Constructor, Coverage, Pattern},
     types::{base, nullable, optional},
+    values::StaticValues,
     *,
 };
 use crate::emit::dag::{
@@ -17,6 +18,7 @@ use crate::emit::dag::{
 
 pub(crate) const LENGTH_PERCENT: u32 = 6;
 pub(super) const SIZE_TAG_FR: u32 = 2;
+const MAX_GRID_TRACKS: usize = 64;
 
 pub(crate) fn numeric(text: &str) -> Option<(&str, &str)> {
     let end = text
@@ -107,6 +109,21 @@ fn dimensional(ty: Ty) -> bool {
     matches!(ty, TY_LENGTH_ID | TY_ANGLE_ID | TY_DURATION_ID)
 }
 
+#[derive(Clone, Copy)]
+enum ExprHint {
+    Type(Ty),
+    ClampOperand,
+}
+
+impl ExprHint {
+    fn ty(self) -> Ty {
+        match self {
+            Self::Type(ty) => ty,
+            Self::ClampOperand => TY_SIZE_SPEC_ID,
+        }
+    }
+}
+
 impl Checker<'_> {
     pub(super) fn expr(
         &mut self,
@@ -127,7 +144,9 @@ impl Checker<'_> {
             ast::Expr::Index(index) => self.index_expr(site, env, &index)?,
             ast::Expr::Prefix(prefix) => self.prefix(site, env, &prefix, want)?,
             ast::Expr::Binary(binary) => self.binary_expr(site, env, &binary, want)?,
-            ast::Expr::Ternary(ternary) => self.ternary_expr(site, env, &ternary, want)?,
+            ast::Expr::Ternary(ternary) => {
+                self.ternary_expr(site, env, &ternary, want.map(ExprHint::Type))?
+            }
             ast::Expr::Format(format) => self.format(site, env, &format)?,
             ast::Expr::Record(record) => self.record(site, env, &record, want, false)?,
             ast::Expr::Tuple(tuple) => {
@@ -145,7 +164,9 @@ impl Checker<'_> {
             }
             ast::Expr::List(list) => self.list(site, env, &list, want)?,
             ast::Expr::Call(call) => self.call(site, env, &call, want)?,
-            ast::Expr::Match(m) => self.match_expression(site, env, &m, want)?,
+            ast::Expr::Match(m) => {
+                self.match_expression(site, env, &m, want.map(ExprHint::Type))?
+            }
             ast::Expr::Handle(h) => {
                 if self.role == PackageRole::Mod || !site.host_allowed() {
                     self.error(
@@ -174,16 +195,23 @@ impl Checker<'_> {
         site: Site,
         env: &Env,
         ternary: &ast::TernaryExpr,
-        want: Option<Ty>,
+        hint: Option<ExprHint>,
     ) -> Option<Expr> {
         let mut args = ternary.operands();
         let condition_ast = args.next()?;
         let condition = self.condition(site, env, condition_ast.clone())?;
         let yes_env = narrowed(env, &condition_ast, true);
         let no_env = narrowed(env, &condition_ast, false);
-        let yes = self.contextual_expr(site, &yes_env, args.next()?, want)?;
-        let no = self.contextual_expr(site, &no_env, args.next()?, want)?;
-        self.merge(site, ternary.syntax(), condition, yes, no)
+        let yes = self.contextual_expr(site, &yes_env, args.next()?, hint)?;
+        let no = self.contextual_expr(site, &no_env, args.next()?, hint)?;
+        self.merge_contextual(
+            site,
+            ternary.syntax(),
+            condition,
+            yes,
+            no,
+            hint.map(ExprHint::ty),
+        )
     }
 
     fn contextual_expr(
@@ -191,17 +219,47 @@ impl Checker<'_> {
         site: Site,
         env: &Env,
         expr: ast::Expr,
-        hint: Option<Ty>,
+        hint: Option<ExprHint>,
     ) -> Option<Expr> {
+        let ty = hint.map(ExprHint::ty);
+        if ty == Some(TY_TRACK_SIZE_ID) {
+            return self.expr(site, env, expr, ty);
+        }
+        // Keep Length operands available to the scalar clamp overload. Other
+        // contexts (including the fallback of a Size coalesce) use their own type.
+        let sizing_operand = matches!(hint, Some(ExprHint::ClampOperand));
         match expr {
-            ast::Expr::Literal(lit) => self.literal(site, &lit, hint),
-            ast::Expr::DotEnum(dot) => self.dot(site, env, &dot, hint),
-            ast::Expr::Binary(binary) => self.binary_expr(site, env, &binary, hint),
+            ast::Expr::Literal(lit) => self.literal(
+                site,
+                &lit,
+                if sizing_operand {
+                    Some(TY_LENGTH_ID)
+                } else {
+                    ty
+                },
+            ),
+            ast::Expr::DotEnum(dot) => self.dot(site, env, &dot, ty),
+            ast::Expr::Binary(binary) => self.binary_expr(site, env, &binary, ty),
             ast::Expr::Group(group) => self.contextual_expr(site, env, group.expression()?, hint),
-            ast::Expr::Record(record) => self.record(site, env, &record, hint, false),
-            ast::Expr::List(list) => self.list(site, env, &list, hint),
+            ast::Expr::Record(record) => self.record(site, env, &record, ty, false),
+            ast::Expr::List(list) => self.list(site, env, &list, ty),
             ast::Expr::Ternary(ternary) => self.ternary_expr(site, env, &ternary, hint),
             ast::Expr::Match(m) => self.match_expression(site, env, &m, hint),
+            ast::Expr::Call(call)
+                if ty == Some(TY_SIZE_SPEC_ID)
+                    && call.name().is_some_and(|callee| name(&callee) == "clamp") =>
+            {
+                self.call(
+                    site,
+                    env,
+                    &call,
+                    if sizing_operand {
+                        Some(TY_LENGTH_ID)
+                    } else {
+                        ty
+                    },
+                )
+            }
             expr => self.expr(site, env, expr, None),
         }
     }
@@ -240,7 +298,7 @@ impl Checker<'_> {
             let (mode, can_convert) = match (inner, target) {
                 (TY_INT_ID | TY_RATIO_ID, TY_NUMBER_ID) => (ARITH_NUMBER, true),
                 (TY_LENGTH_ID, TY_SIZE_SPEC_ID) => (ARITH_LENGTH_TO_SIZE, true),
-                (TY_LENGTH_ID | TY_SIZE_SPEC_ID, TY_TRACK_SIZE_ID) => (ARITH_LENGTH_TO_TRACK, true),
+                (TY_LENGTH_ID, TY_TRACK_SIZE_ID) => (ARITH_LENGTH_TO_TRACK, true),
                 _ => (0, false),
             };
             if can_convert && (source == inner || destination != target) {
@@ -594,7 +652,19 @@ impl Checker<'_> {
             }
             return Some(load(TY_BOOL_ID, OP_LOAD_PSEUDO_STATE, 1 << index, 0));
         }
-        if let Some(ty @ (TY_SIZE_SPEC_ID | TY_TRACK_SIZE_ID)) = want {
+        if want == Some(TY_TRACK_SIZE_ID) {
+            if member == "fit" && dot.arguments().next().is_none() {
+                return Some(constant(TY_TRACK_SIZE_ID, length_bits(1, 0.0)));
+            }
+            self.error(
+                site,
+                dot.syntax(),
+                "E205",
+                "the only TrackSize keyword is `.fit`",
+            );
+            return None;
+        }
+        if let Some(ty @ TY_SIZE_SPEC_ID) = want {
             return Some(constant(
                 ty,
                 match member {
@@ -741,7 +811,7 @@ impl Checker<'_> {
             .component_calls
             .get(&(site.owner, start))
             .and_then(|id| {
-                let (_, _, args) = self.components.iter().find(|(_, owner)| *owner == id)?.0;
+                let (_, _, args, _, _) = self.components.iter().find(|(_, owner)| *owner == id)?.0;
                 Some(generics.iter().cloned().zip(args.iter().copied()).collect())
             })
             .map_or_else(
@@ -1000,7 +1070,7 @@ impl Checker<'_> {
         }
         let hint = want
             .map(|ty| {
-                if ty == TY_SIZE_SPEC_ID {
+                if matches!(ty, TY_SIZE_SPEC_ID | TY_TRACK_SIZE_ID) {
                     TY_LENGTH_ID
                 } else {
                     ty
@@ -1012,13 +1082,14 @@ impl Checker<'_> {
                 .then_some(TY_LENGTH_ID)
                 .filter(|_| literal_length(&ast_right))
         });
-        let mut left = self.contextual_expr(site, env, ast_left, left_hint)?;
+        let mut left = self.contextual_expr(site, env, ast_left, left_hint.map(ExprHint::Type))?;
         let left_inner = base(self.checked.types.secret_inner(left.ty).unwrap_or(left.ty));
         let right_hint = (left.ty != TY_NULL_LITERAL
             && !matches!(op, K::Star | K::Slash | K::Percent))
         .then_some(left_inner)
         .or(if op == K::Coalesce { want } else { None });
-        let mut right = self.contextual_expr(site, env, ast_right, right_hint)?;
+        let mut right =
+            self.contextual_expr(site, env, ast_right, right_hint.map(ExprHint::Type))?;
         if op == K::Coalesce {
             return self.coalesce(site, syntax, left, right);
         }
@@ -1231,6 +1302,25 @@ impl Checker<'_> {
         Some(branch(ty, condition, yes, no))
     }
 
+    fn merge_contextual(
+        &mut self,
+        site: Site,
+        syntax: &SyntaxNode,
+        condition: Expr,
+        mut yes: Expr,
+        mut no: Expr,
+        hint: Option<Ty>,
+    ) -> Option<Expr> {
+        if hint == Some(TY_SIZE_SPEC_ID) {
+            match (yes.ty, no.ty) {
+                (TY_LENGTH_ID, TY_SIZE_SPEC_ID) => yes = self.assign(site, syntax, yes, no.ty)?,
+                (TY_SIZE_SPEC_ID, TY_LENGTH_ID) => no = self.assign(site, syntax, no, yes.ty)?,
+                _ => {}
+            }
+        }
+        self.merge(site, syntax, condition, yes, no)
+    }
+
     fn format(&mut self, site: Site, env: &Env, format: &ast::FmtString) -> Option<Expr> {
         let mut parts = Vec::new();
         let mut secret = false;
@@ -1413,6 +1503,23 @@ impl Checker<'_> {
         }
         let result = self.checked.types.list(elem);
         let ty = self.type_result(result, site, list.syntax())?;
+        let analysis = self.static_values();
+        if elem == TY_TRACK_SIZE_ID
+            && !(1..=MAX_GRID_TRACKS).contains(
+                &values
+                    .iter()
+                    .map(|value| analysis.track_repeat_count(value))
+                    .sum::<usize>(),
+            )
+        {
+            self.error(
+                site,
+                list.syntax(),
+                "E309",
+                "grid track list must expand to 1..=64 tracks",
+            );
+            return None;
+        }
         self.slotted(site, list.syntax(), ty, values)
     }
 
@@ -1670,15 +1777,29 @@ impl Checker<'_> {
                 format!("{n} is outside its integer range"),
             );
         }
-        if n == "display"
+        let analysis = self.static_values();
+        let invalid_placement = matches!(n, "grid_col" | "grid_row" | "col_span" | "row_span")
+            && analysis.origins(&value).flatten().any(|value| {
+                base(value.ty) == TY_INT_ID
+                    && analysis
+                        .scalar_origin(value)
+                        .is_some_and(|bits| !(1..=MAX_GRID_TRACKS as i64).contains(&(bits as i64)))
+            });
+        let invalid_display = n == "display"
             && raw_hint.is_none()
             && (value.ty != TY_U64_ID
-                || scalar(&value).is_some_and(|bits| {
-                    !["auto", "none", "contents"]
-                        .iter()
-                        .any(|name| bits == blake3_64(name.as_bytes()))
-                }))
-        {
+                || analysis.origins(&value).flatten().any(|value| {
+                    base(value.ty) == TY_U64_ID
+                        && analysis.scalar_origin(value).is_some_and(|bits| {
+                            !["auto", "none", "contents"]
+                                .iter()
+                                .any(|name| bits == blake3_64(name.as_bytes()))
+                        })
+                }));
+        if invalid_placement {
+            self.error(site, &node, "E309", format!("`{n}` must be in 1..=64"));
+        }
+        if invalid_display {
             self.error(
                 site,
                 &node,
@@ -1984,7 +2105,8 @@ impl Checker<'_> {
                 &parameter.type_expr()?,
                 &Env::default(),
             )?;
-            let value = self.contextual_expr(site, env, arg.value()?, Some(base(ty)))?;
+            let value =
+                self.contextual_expr(site, env, arg.value()?, Some(ExprHint::Type(base(ty))))?;
             if !self.public(site, arg.syntax(), &value, "a skin selector", true) {
                 return None;
             }
@@ -2129,17 +2251,19 @@ impl Checker<'_> {
         args: Vec<ast::Arg>,
         want: Option<Ty>,
     ) -> Option<Expr> {
+        if matches!(n, "fit_content" | "minmax" | "repeat") {
+            return self.track_constructor(site, env, syntax, n, &args);
+        }
         let hints: &[Ty] = match n {
-            "clamp" if want == Some(TY_SIZE_SPEC_ID) => &[TY_SIZE_SPEC_ID; 3],
+            "clamp" if matches!(want, Some(TY_LENGTH_ID | TY_SIZE_SPEC_ID)) => {
+                &[TY_SIZE_SPEC_ID; 3]
+            }
             "ratio" | "fr" | "pct" | "flex_fit" => &[TY_NUMBER_ID],
             "linear_rgba" | "srgba" => &[TY_NUMBER_ID; 4],
             "oklch" => &[TY_NUMBER_ID; 2],
             "with_alpha" => &[TY_COLOR_ID, TY_NUMBER_ID],
             "mix_color" => &[TY_COLOR_ID, TY_COLOR_ID, TY_NUMBER_ID],
             "linear_gradient" => &[TY_ANGLE_ID],
-            "fit_content" => &[TY_LENGTH_ID],
-            "minmax" => &[TY_TRACK_SIZE_ID; 2],
-            "repeat" => &[TY_INT_ID, TY_TRACK_SIZE_ID],
             _ => &[],
         };
         let mut values = Vec::new();
@@ -2158,6 +2282,10 @@ impl Checker<'_> {
                 let center = self.checked.types.tuple([TY_RATIO_ID, TY_RATIO_ID]);
                 let ty = self.type_result(center, site, syntax)?;
                 self.expr(site, env, ast, Some(ty))?
+            } else if hint == Some(TY_SIZE_SPEC_ID) {
+                // Only Size-specific operands (such as `.fit` or `1fr`) need the
+                // sizing overload here. A nested all-Length clamp stays Length.
+                self.contextual_expr(site, env, ast, Some(ExprHint::ClampOperand))?
             } else if let Some(ty) =
                 hint.filter(|_| !matches!(ast, ast::Expr::Literal(_) | ast::Expr::DotEnum(_)))
             {
@@ -2215,19 +2343,19 @@ impl Checker<'_> {
                 ARITH_REMAP,
                 5..=5,
             ),
-            "clamp" if want == Some(TY_SIZE_SPEC_ID) => {
+            "clamp"
+                if want == Some(TY_SIZE_SPEC_ID)
+                    || values.iter().any(|v| v.ty == TY_SIZE_SPEC_ID) =>
+            {
                 (TY_SIZE_SPEC_ID, OP_CONSTRUCT_SIZE, 0, 3..=3)
             }
-            "clamp" => (inner_first?, OP_PURE_CLAMP, 0, 3..=3),
+            "clamp" => (self.clamp_type(&values)?, OP_PURE_CLAMP, 0, 3..=3),
             "fr" if want == Some(TY_TRACK_SIZE_ID) => {
                 (TY_TRACK_SIZE_ID, OP_CONSTRUCT_SIZE, SIZE_TRACK_FR, 1..=1)
             }
             "fr" => (TY_SIZE_SPEC_ID, OP_CONSTRUCT_SIZE, SIZE_FR, 1..=1),
             "flex_fit" => (TY_SIZE_SPEC_ID, OP_CONSTRUCT_SIZE, SIZE_FLEX_FIT, 1..=1),
             "pct" => (TY_LENGTH_ID, OP_PURE_ARITH, ARITH_PCT, 1..=1),
-            "fit_content" => (TY_TRACK_SIZE_ID, OP_CONSTRUCT_SIZE, SIZE_FIT_CONTENT, 1..=1),
-            "minmax" => (TY_TRACK_SIZE_ID, OP_CONSTRUCT_SIZE, SIZE_MINMAX, 2..=2),
-            "repeat" => (TY_TRACK_SIZE_ID, OP_CONSTRUCT_SIZE, SIZE_REPEAT, 2..=2),
             "linear_rgba" => (TY_COLOR_ID, OP_PURE_COLOR_OP, COLOR_LINEAR_RGBA, 4..=4),
             "srgba" => (TY_COLOR_ID, OP_PURE_COLOR_OP, COLOR_SRGBA, 4..=4),
             "oklch" => (TY_COLOR_ID, OP_PURE_COLOR_OP, COLOR_OKLCH, 3..=3),
@@ -2311,6 +2439,25 @@ impl Checker<'_> {
         } else {
             tainted
         };
+        if n == "clamp" && ty == TY_SIZE_SPEC_ID {
+            let analysis = self.static_values();
+            if values
+                .iter()
+                .any(|value| analysis.contains_size_clamp(value))
+            {
+                self.error(
+                    site,
+                    syntax,
+                    "E611",
+                    "a Size clamp cannot contain a nested Size clamp",
+                );
+                return None;
+            }
+            values = values
+                .into_iter()
+                .map(|value| self.assign(site, syntax, value, TY_SIZE_SPEC_ID))
+                .collect::<Option<Vec<_>>>()?;
+        }
         let ty = if secret {
             let result = self.checked.types.lift(ty);
             self.type_result(result, site, syntax)?
@@ -2334,6 +2481,79 @@ impl Checker<'_> {
             _ => {}
         }
         Some(tokens::fold(apply(ty, opcode, mode, values)))
+    }
+
+    fn track_constructor(
+        &mut self,
+        site: Site,
+        env: &Env,
+        syntax: &SyntaxNode,
+        name: &str,
+        args: &[ast::Arg],
+    ) -> Option<Expr> {
+        let (mode, types): (_, &[Ty]) = match name {
+            "fit_content" => (SIZE_FIT_CONTENT, &[TY_LENGTH_ID]),
+            "minmax" => (SIZE_MINMAX, &[TY_TRACK_SIZE_ID; 2]),
+            "repeat" => (SIZE_REPEAT, &[TY_INT_ID, TY_TRACK_SIZE_ID]),
+            _ => return None,
+        };
+        if args.len() != types.len() {
+            self.error(
+                site,
+                syntax,
+                "E205",
+                format!("invalid argument count for `{name}`"),
+            );
+            return None;
+        }
+        let mut values = args
+            .iter()
+            .zip(types)
+            .map(|(arg, &ty)| self.expr(site, env, arg.value()?, Some(ty)))
+            .collect::<Option<Vec<_>>>()?;
+        let analysis = self.static_values();
+        match values.as_slice() {
+            [length] if analysis.contains_percent_length(length) => {
+                self.error(
+                    site,
+                    syntax,
+                    "E205",
+                    "fit_content requires a non-percent Length",
+                );
+                return None;
+            }
+            [min, max] if mode == SIZE_MINMAX => {
+                for (index, value, allow_fraction, expected) in [
+                    (0, min, false, "Length or .fit"),
+                    (1, max, true, "Length, .fit or a fraction"),
+                ] {
+                    if !track_breadth(value, allow_fraction) {
+                        self.error(
+                            site,
+                            args.get(index)?.syntax(),
+                            "E205",
+                            format!("minmax bound requires {expected}"),
+                        );
+                        return None;
+                    }
+                }
+            }
+            [count, track] => {
+                let Some(count) = analysis.scalar(count).map(|n| n as i64) else {
+                    self.error(site, syntax, "E205", "repeat requires a constant Int count");
+                    return None;
+                };
+                if !(1..=MAX_GRID_TRACKS as i64).contains(&count)
+                    || count as usize * analysis.track_repeat_count(track) > MAX_GRID_TRACKS
+                {
+                    self.error(site, syntax, "E309", "repeat must expand to 1..=64 tracks");
+                    return None;
+                }
+                values[0] = constant(TY_INT_ID, count as u64);
+            }
+            _ => {}
+        }
+        Some(apply(TY_TRACK_SIZE_ID, OP_CONSTRUCT_SIZE, mode, values))
     }
 
     fn clamp_type(&self, values: &[Expr]) -> Option<Ty> {
@@ -2438,6 +2658,100 @@ impl Checker<'_> {
         } else {
             self.expr(inner, &env, decl.expression()?, expected)
         }
+    }
+}
+
+impl<'a> StaticValues<'a> {
+    fn contains_percent_length(&self, value: &'a Expr) -> bool {
+        let mut pending = vec![value];
+        let mut visited = BTreeSet::new();
+        while let Some(input) = pending.pop() {
+            for value in self.origins(input).flatten() {
+                if base(value.ty) != TY_LENGTH_ID || !visited.insert(std::ptr::from_ref(value)) {
+                    continue;
+                }
+                match &value.kind {
+                    ExprKind::Constant(Constant::Bits(bits))
+                        if length_parts(*bits).0 == LENGTH_PERCENT =>
+                    {
+                        return true;
+                    }
+                    ExprKind::Apply {
+                        opcode: OP_PURE_ARITH,
+                        mode: ARITH_PCT,
+                        ..
+                    } => return true,
+                    ExprKind::Unary { value, .. } => pending.push(value),
+                    ExprKind::Binary { left, right, .. } => {
+                        pending.extend([left.as_ref(), right.as_ref()])
+                    }
+                    ExprKind::Apply { args, .. } => pending.extend(args),
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    fn track_repeat_count(&self, track: &'a Expr) -> usize {
+        self.origins(track)
+            .flatten()
+            .map(|track| {
+                if let ExprKind::Apply {
+                    opcode: OP_CONSTRUCT_SIZE,
+                    mode: SIZE_REPEAT,
+                    args,
+                } = &track.kind
+                    && let [count, track] = args.as_slice()
+                    && let Some(count) = self.scalar(count)
+                {
+                    return (count as usize).saturating_mul(self.track_repeat_count(track));
+                }
+                1
+            })
+            .max()
+            .unwrap_or(1)
+    }
+
+    fn contains_size_clamp(&self, value: &'a Expr) -> bool {
+        self.origins(value).flatten().any(|value| {
+            value.size_clamp().is_some()
+                || matches!(&value.kind, ExprKind::Apply { opcode: OP_PURE_ARITH, mode: ARITH_MIN | ARITH_MAX, args }
+                    if base(value.ty) == TY_SIZE_SPEC_ID && args.iter().any(|arg| self.contains_size_clamp(arg)))
+        })
+    }
+}
+
+fn track_breadth(value: &Expr, allow_fraction: bool) -> bool {
+    match &value.kind {
+        ExprKind::Constant(Constant::Bits(bits)) => {
+            let tag = length_parts(*bits).0;
+            matches!(
+                tag,
+                1 | LEN_TAG_PX
+                    | LEN_TAG_DP
+                    | LEN_TAG_REM
+                    | LENGTH_PERCENT
+                    | LEN_TAG_VW
+                    | LEN_TAG_VH
+                    | LEN_TAG_VMIN
+                    | LEN_TAG_VMAX
+            ) || allow_fraction && tag == SIZE_TAG_FR
+        }
+        ExprKind::Unary {
+            opcode: OP_PURE_ARITH,
+            mode: ARITH_LENGTH_TO_TRACK,
+            ..
+        } => true,
+        ExprKind::Apply {
+            opcode: OP_CONSTRUCT_SIZE,
+            mode: SIZE_TRACK_FR,
+            ..
+        } => allow_fraction,
+        ExprKind::Branch { yes, no, .. } => {
+            track_breadth(yes, allow_fraction) && track_breadth(no, allow_fraction)
+        }
+        _ => false,
     }
 }
 
@@ -2703,7 +3017,7 @@ impl Checker<'_> {
         site: Site,
         env: &Env,
         m: &ast::MatchExpr,
-        want: Option<Ty>,
+        hint: Option<ExprHint>,
     ) -> Option<Expr> {
         let scrutinee = self.expr(site, env, m.scrutinee()?, None)?;
         if !self.public(site, m.syntax(), &scrutinee, "a match scrutinee", false) {
@@ -2715,14 +3029,21 @@ impl Checker<'_> {
             let mut inner = env.clone();
             let pattern = arm.pattern()?;
             let (condition, typed) = self.pattern(site, &mut inner, &pattern, &scrutinee)?;
-            let value = self.contextual_expr(site, &inner, arm.value()?, want)?;
+            let value = self.contextual_expr(site, &inner, arm.value()?, hint)?;
             patterns.push((pattern, typed));
             values.push((condition, value));
         }
         self.check_match(site, m.syntax(), scrutinee.ty, &patterns);
         let (_, mut result) = values.pop()?;
         for (condition, value) in values.into_iter().rev() {
-            result = self.merge(site, m.syntax(), condition, value, result)?;
+            result = self.merge_contextual(
+                site,
+                m.syntax(),
+                condition,
+                value,
+                result,
+                hint.map(ExprHint::ty),
+            )?;
         }
         Some(result)
     }

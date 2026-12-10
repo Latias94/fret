@@ -2,6 +2,7 @@
 
 use super::{
     expr::{narrowed, property_type, scalar},
+    nodes::{NativeEvents, NativeInputs, NativeProperty, NodeProperties, RootController},
     types::{base, optional},
     *,
 };
@@ -152,6 +153,7 @@ impl Checker<'_> {
 
     pub(super) fn check_all(&mut self) {
         self.collect_externs();
+        let mut deferred = BTreeMap::new();
         for module in self.active_modules.clone() {
             let Some(m) = self.program.modules.get(module) else {
                 continue;
@@ -198,18 +200,37 @@ impl Checker<'_> {
                         } else {
                             Scope::Component
                         };
+                        let name = decl_name(node);
                         if let Some(owner) =
-                            self.add_owner(site.in_scope(scope), node, decl_name(node))
+                            self.add_owner(site.in_scope(scope), node, name.clone())
+                            && let Some(value) = self.global(owner, module, node)
+                            && self.role == PackageRole::Library
+                            && scope == Scope::Const
                         {
-                            self.global(owner, module, node);
+                            self.emit_value(owner, node, &name, value, None);
                         }
                     }
                     K::Action => self.action(site, node),
                     K::Component => {
                         if let Some(comp) = ast::Component::cast(node.clone())
                             && comp.type_params().is_none()
+                            && !self
+                                .checked
+                                .structure
+                                .delegated_only
+                                .contains(&(module, node.range().start))
                         {
-                            self.component(site, &comp, Substitution::new());
+                            if comp.visibility().is_none() && has_root_props(&comp) {
+                                deferred.insert((module, node.range().start), (site, comp));
+                            } else {
+                                self.component(
+                                    site,
+                                    &comp,
+                                    Substitution::new(),
+                                    None,
+                                    NativeInputs::default(),
+                                );
+                            }
                         }
                     }
                     K::FnDecl => {
@@ -245,6 +266,29 @@ impl Checker<'_> {
                     }
                     _ => {}
                 }
+            }
+        }
+        for origin in self
+            .checked
+            .structure
+            .component_order
+            .clone()
+            .into_iter()
+            .rev()
+        {
+            if let Some((site, component)) = deferred.remove(&origin)
+                && !self
+                    .components
+                    .keys()
+                    .any(|(module, start, ..)| (*module, *start) == origin)
+            {
+                self.component(
+                    site,
+                    &component,
+                    Substitution::new(),
+                    None,
+                    NativeInputs::default(),
+                );
             }
         }
     }
@@ -481,10 +525,20 @@ impl Checker<'_> {
             }
         }
         let expected = f.return_type().and_then(|t| self.ty(site, &t, &env));
-        if let Some(block) = f.pure_block() {
-            self.pure_block(site, &env, &block, expected);
-        } else if let Some(e) = f.expression() {
-            self.expr(site, &env, e, expected);
+        let value = if let Some(block) = f.pure_block() {
+            self.pure_block(site, &env, &block, expected)
+        } else {
+            f.expression()
+                .and_then(|e| self.expr(site, &env, e, expected))
+        };
+        if self.role == PackageRole::Library
+            && let Some(value) = value
+        {
+            let syntax = f.syntax();
+            let name = decl_name(syntax);
+            if let Some(owner) = self.add_owner(site, syntax, name.clone()) {
+                self.emit_value(owner, syntax, &name, value, None);
+            }
         }
     }
 
@@ -546,13 +600,11 @@ impl Checker<'_> {
         site: Site,
         component: &ast::Component,
         subst: Substitution,
+        delegated: Option<RootController>,
+        native_inputs: NativeInputs,
     ) -> Option<u16> {
-        let specialization = (
-            site.module,
-            component.syntax().range().start,
-            subst.values().copied().collect::<Vec<_>>(),
-        );
-        let declaration = (specialization.0, specialization.1);
+        let declaration = (site.module, component.syntax().range().start);
+        let delegated = delegated.filter(|_| component.wraps().is_none());
         if self.active_components.contains(&declaration) || self.active_components.len() >= 128 {
             self.error(
                 site,
@@ -562,6 +614,26 @@ impl Checker<'_> {
             );
             return None;
         }
+        if delegated.is_some()
+            && component.type_params().is_none()
+            && !self.checked.structure.delegated_only.contains(&declaration)
+        {
+            // A directly mountable template keeps the first owner ID for its name.
+            self.component(
+                site,
+                component,
+                subst.clone(),
+                None,
+                NativeInputs::default(),
+            )?;
+        }
+        let specialization = (
+            declaration.0,
+            declaration.1,
+            subst.values().copied().collect::<Vec<_>>(),
+            delegated,
+            native_inputs.clone(),
+        );
         if let Some(&owner) = self.components.get(&specialization) {
             return Some(owner);
         }
@@ -572,21 +644,34 @@ impl Checker<'_> {
         )?;
         self.components.insert(specialization, site.owner);
         self.active_components.insert(declaration);
-        self.component_body(site, component, subst);
+        self.component_body(site, component, subst, delegated, native_inputs);
         self.active_components.remove(&declaration);
         Some(site.owner)
     }
 
-    fn component_body(&mut self, site: Site, component: &ast::Component, subst: Substitution) {
+    fn component_body(
+        &mut self,
+        site: Site,
+        component: &ast::Component,
+        subst: Substitution,
+        delegated: Option<RootController>,
+        native_inputs: NativeInputs,
+    ) {
+        let base_instance = native_inputs.is_empty() && delegated.is_none();
         let mut env = Env {
             subst,
+            root_native_inputs: native_inputs,
             ..Env::default()
         };
         let root_names = self
             .program
             .packages
             .get(self.program.root)
-            .filter(|p| p.manifest.role == PackageRole::App && component.type_params().is_none())
+            .filter(|p| {
+                p.manifest.role == PackageRole::App
+                    && component.type_params().is_none()
+                    && base_instance
+            })
             .and_then(|p| p.entry)
             .into_iter()
             .flat_map(|entry| self.program.module_exports(entry))
@@ -637,6 +722,14 @@ impl Checker<'_> {
                 }
             }
         }
+        let declaration = (site.module, component.syntax().range().start);
+        let verified_root = self
+            .checked
+            .structure
+            .verified_roots
+            .get(&declaration)
+            .map(|node| node.syntax().range().start);
+        env.wrapped_root = verified_root.zip(RootController::declared(component).or(delegated));
         if let Some(controller) = component
             .wraps()
             .and_then(|w| w.controller())
@@ -655,12 +748,7 @@ impl Checker<'_> {
             });
             if text_port {
                 let single_line_input = controller.rsplit("::").next() == Some("TextInput");
-                env.secret_host_root = self
-                    .checked
-                    .structure
-                    .verified_roots
-                    .get(&(site.module, component.syntax().range().start))
-                    .map(|&root| (root, single_line_input));
+                env.secret_host_root = verified_root.map(|root| (root, single_line_input));
             }
             // Protocol identity is based on declared port names/modes/types, not
             // on parameter initializers or component presentation syntax.
@@ -826,6 +914,16 @@ impl Checker<'_> {
     }
 
     fn body(&mut self, site: Site, env: &mut Env, body: &SyntaxNode) {
+        self.body_with_handlers(site, env, body, None);
+    }
+
+    fn body_with_handlers(
+        &mut self,
+        site: Site,
+        env: &mut Env,
+        body: &SyntaxNode,
+        mut handlers: Option<&mut Vec<(ast::On, Env)>>,
+    ) {
         for item in body.children() {
             match item.kind() {
                 K::Let => {
@@ -870,12 +968,39 @@ impl Checker<'_> {
                         && let (Some(n), Some(value)) = (prop.key(), prop.value())
                     {
                         let n = key(&n);
-                        let expected = if matches!(n.as_str(), "cols" | "rows") {
-                            self.track_list_ty(site, prop.syntax())
+                        let properties = env.node_properties.unwrap_or(NodeProperties::STYLES);
+                        if !self.validate_property(site, prop.syntax(), properties, &n) {
+                            continue;
+                        }
+                        let native = properties
+                            .controller
+                            .and_then(|control| control.property(&n));
+                        let value = if properties.accepts(&n) {
+                            if let Some(native) =
+                                native.filter(|p| !matches!(p, NativeProperty::Style))
+                            {
+                                self.expr(site, env, value, native.hint()).filter(|value| {
+                                    self.validate_native_property(
+                                        site,
+                                        prop.syntax(),
+                                        &n,
+                                        native,
+                                        value,
+                                    ) && self.public(site, prop.syntax(), value, &n, true)
+                                })
+                            } else {
+                                let expected = if matches!(n.as_str(), "cols" | "rows") {
+                                    self.track_list_ty(site, prop.syntax())
+                                } else {
+                                    None
+                                };
+                                self.property(site, env, &n, value, expected, true)
+                            }
                         } else {
-                            None
+                            self.expr(site, env, value, None)
+                                .filter(|value| self.public(site, prop.syntax(), value, &n, true))
                         };
-                        if let Some(value) = self.property(site, env, &n, value, expected, true) {
+                        if let Some(value) = value {
                             self.emit_value(site, prop.syntax(), &n, value, None);
                         }
                     }
@@ -1018,7 +1143,11 @@ impl Checker<'_> {
                 }
                 K::On => {
                     if let Some(on) = ast::On::cast(item) {
-                        self.on(site, env, &on);
+                        if let Some(handlers) = handlers.as_deref_mut() {
+                            handlers.push((on, env.clone()));
+                        } else {
+                            self.on(site, env, &on);
+                        }
                     }
                 }
                 K::FillSlot | K::Slot => self.slot_body(site, env, &item),
@@ -1026,6 +1155,11 @@ impl Checker<'_> {
                     if let Some(spread) = ast::SkinSpread::cast(item) {
                         self.skin_spread(site, env, &spread);
                     }
+                }
+                K::OverridePart => {
+                    let mut env = env.clone();
+                    env.node_properties = None;
+                    self.body(site, &mut env, &item);
                 }
                 K::NodeBody
                 | K::Body
@@ -1037,7 +1171,6 @@ impl Checker<'_> {
                 | K::ModBody
                 | K::ModPart
                 | K::ModPartBody
-                | K::OverridePart
                 | K::Edge
                 | K::MotionTarget
                 | K::Track
@@ -1398,6 +1531,21 @@ impl Checker<'_> {
         let callee = self.program.resolve(site.module, &n).and_then(|symbol| {
             ast::Component::cast(symbol.node.clone()).map(|comp| (symbol.module, comp))
         });
+        let start = node.syntax().range().start;
+        let delegated = env
+            .wrapped_root
+            .filter(|&(root, _)| root == start)
+            .map(|(_, controller)| controller);
+        let node_properties = if let Some((module, callee)) = &callee {
+            self.forwarded_properties(*module, callee, delegated)
+        } else {
+            let host_part = env
+                .wrapped_root
+                .is_some_and(|(_, control)| control == RootController::Host)
+                && node.parts().next().is_some();
+            NodeProperties::for_node(&n, delegated.or(host_part.then_some(RootController::Host)))
+        };
+        let controller = node_properties.controller;
         let mut generics = if let Some((_, comp)) = &callee {
             comp.type_params()
                 .map(|p| p.names().map(|t| t.text().to_owned()).collect::<Vec<_>>())
@@ -1424,13 +1572,9 @@ impl Checker<'_> {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let has_root = callee.as_ref().is_some_and(|(_, component)| {
-            component.parameters().is_some_and(|parameters| {
-                parameters
-                    .parameters()
-                    .any(|param| param.mode() == ast::ParamMode::RootProps)
-            })
-        });
+        let has_root = callee
+            .as_ref()
+            .is_some_and(|(_, component)| has_root_props(component));
         let mut seen: BTreeMap<String, Expr> = BTreeMap::new();
         if let Some(actuals) = node.actuals() {
             for actual in actuals.arguments() {
@@ -1483,6 +1627,17 @@ impl Checker<'_> {
                     );
                     continue;
                 }
+                let bound_value_port = k == "value" && actual.binding().is_some();
+                if actual.key().is_some()
+                    && !params.contains_key(&k)
+                    && !bound_value_port
+                    && !self.validate_property(site, actual.syntax(), node_properties, &k)
+                {
+                    continue;
+                }
+                let native = controller
+                    .and_then(|control| control.property(&k))
+                    .filter(|_| !params.contains_key(&k));
                 let expected_asset = (k == "icon").then_some(TY_ASSET_ICON_ID);
                 let secret_sink = match (n.as_str(), k.as_str()) {
                     ("text", "text" | "value" | "content") => Some(TY_STRING_ID),
@@ -1550,8 +1705,22 @@ impl Checker<'_> {
                             self.actual_value(site, env, &actual, ast_value, Some(expected))
                         })
                     }
+                } else if actual
+                    .binding()
+                    .and_then(|binding| binding.mode())
+                    .is_some_and(|mode| mode != ast::BindingMode::Read)
+                {
+                    self.actual_value(site, env, &actual, ast_value, None)
+                } else if let Some(e) = ast_value.clone()
+                    && let Some(native) = native.filter(|p| !matches!(p, NativeProperty::Style))
+                    && secret_sink.is_none()
+                {
+                    self.expr(site, env, e, native.hint())
                 } else if let Some(e) = ast_value {
-                    let expected = if (n == "grid" || callee.is_some())
+                    let expected = if (matches!(
+                        n.as_str(),
+                        "grid" | "scroll" | "scroll_view" | "scroll-view"
+                    ) || callee.is_some())
                         && matches!(k.as_str(), "cols" | "rows")
                     {
                         self.track_list_ty(site, actual.syntax())
@@ -1560,13 +1729,23 @@ impl Checker<'_> {
                     } else {
                         expected_asset
                     };
-                    self.property(site, env, &k, e, expected, secret_sink.is_none())
+                    if actual.key().is_none() || bound_value_port || node_properties.accepts(&k) {
+                        self.property(site, env, &k, e, expected, secret_sink.is_none())
+                    } else {
+                        self.expr(site, env, e, None)
+                    }
                 } else {
                     self.actual_value(site, env, &actual, None, None)
                 };
                 let Some(value) = value else {
                     continue;
                 };
+                if let Some(native) = native
+                    && secret_sink.is_none()
+                    && !self.validate_native_property(site, actual.syntax(), &k, native, &value)
+                {
+                    continue;
+                }
                 if let Some(ty) = secret_sink {
                     let inner = self
                         .checked
@@ -1617,14 +1796,38 @@ impl Checker<'_> {
                 );
             }
         }
+        let mut inputs = NativeInputs::default();
+        for item in node.actuals().iter().flat_map(ast::Actuals::items) {
+            match item {
+                ast::PropertyArgument::Spread(_) => inputs.spread(&env.root_native_inputs),
+                ast::PropertyArgument::Argument(actual) => {
+                    if let Some(name) = actual.key().map(|name| key(&name))
+                        && !params.contains_key(&name)
+                        && let Some(value) = seen.get(&name)
+                    {
+                        inputs.apply(self, &name, Some(value));
+                    }
+                }
+            }
+        }
         let mut attached_component = None;
-        let start = node.syntax().range().start;
         if let Some((module, callee)) = callee {
+            if let Some(body) = node.body() {
+                self.body_native_inputs(&mut inputs, body.syntax(), &[]);
+            }
             generics.retain(|t| !callee_env.subst.contains_key(t));
             if generics.is_empty() {
-                if let Some(owner) =
-                    self.component(Site { module, ..site }, &callee, callee_env.subst)
-                {
+                if let Some(owner) = self.component(
+                    Site { module, ..site },
+                    &callee,
+                    callee_env.subst,
+                    delegated,
+                    if has_root {
+                        inputs.clone()
+                    } else {
+                        NativeInputs::default()
+                    },
+                ) {
                     attached_component = Some(owner);
                     if let Some(&(width, height)) = self.secret_layout_requirements.get(&owner) {
                         let (parent_w, parent_h) = env.parent_axes;
@@ -1699,6 +1902,8 @@ impl Checker<'_> {
                 }
             }
             let mut env = env.clone();
+            env.node_properties = Some(node_properties);
+            env.native_events = NativeEvents::default();
             env.attached_component = attached_component.map(|owner| (owner, env.parent_axes));
             env.parent_axes = if let Some((owner, parent)) = env.attached_component {
                 self.slot_parent_axes(owner, String::new(), parent)
@@ -1707,8 +1912,90 @@ impl Checker<'_> {
             } else {
                 child_axes(&n, &seen, (width, height))
             };
-            self.body(site, &mut env, body.syntax());
+            let native = controller.filter(|_| attached_component.is_none() && !events.is_empty());
+            let mut handlers = Vec::new();
+            let first = self.checked.bindings.len();
+            self.body_with_handlers(site, &mut env, body.syntax(), native.map(|_| &mut handlers));
+            self.body_native_inputs(&mut inputs, body.syntax(), &self.checked.bindings[first..]);
+            if let Some(controller) = native {
+                let events = self.native_events(site.owner, controller, &inputs, body.syntax());
+                for (handler, mut env) in handlers {
+                    env.native_events = events;
+                    self.on(site, &env, &handler);
+                }
+            }
         }
+        if !inputs.is_empty() {
+            self.native_node_inputs.insert((site.owner, start), inputs);
+        }
+    }
+
+    fn body_native_inputs(
+        &self,
+        inputs: &mut NativeInputs,
+        body: &SyntaxNode,
+        bindings: &[ValueBinding],
+    ) {
+        for property in body.children().filter_map(ast::Property::cast) {
+            if let Some(name) = property.key() {
+                let start = property.syntax().range().start;
+                let value = bindings
+                    .iter()
+                    .find(|binding| binding.span == start)
+                    .and_then(|binding| self.checked.dags.get(binding.dag as usize))
+                    .map(|dag| &dag.root);
+                inputs.apply(self, &key(&name), value);
+            }
+        }
+        for block in body.children().filter_map(ast::WhenBlock::cast) {
+            self.body_native_inputs(inputs, block.syntax(), &[]);
+        }
+    }
+
+    fn forwarded_properties(
+        &self,
+        mut module: usize,
+        component: &ast::Component,
+        mut controller: Option<RootController>,
+    ) -> NodeProperties {
+        let mut component = component.clone();
+        while let Some(root) = self
+            .checked
+            .structure
+            .verified_roots
+            .get(&(module, component.syntax().range().start))
+        {
+            controller = RootController::declared(&component).or(controller);
+            let Some(tag) = root.name().map(|n| name(&n)) else {
+                break;
+            };
+            let Some((origin, callee)) = self.program.resolve(module, &tag).and_then(|symbol| {
+                Some((symbol.module, ast::Component::cast(symbol.node.clone())?))
+            }) else {
+                return NodeProperties::for_node(&tag, controller);
+            };
+            (module, component) = (origin, callee);
+        }
+        NodeProperties::STYLES
+    }
+
+    fn validate_property(
+        &mut self,
+        site: Site,
+        node: &SyntaxNode,
+        properties: NodeProperties,
+        name: &str,
+    ) -> bool {
+        if properties.closed && !properties.accepts(name) {
+            self.error(
+                site,
+                node,
+                "E205",
+                format!("unknown built-in property `{name}`"),
+            );
+            return false;
+        }
+        true
     }
 
     fn require_secret_axes(
@@ -1824,7 +2111,7 @@ impl Checker<'_> {
         let syntax = e.syntax().clone();
         if let ast::Expr::List(list) = e {
             let mut values = Vec::new();
-            let mut variants = 1u16;
+            let mut variants = 1u64;
             for item in list.items() {
                 let ast::ListItem::Value(e) = item else {
                     self.error(
@@ -1836,7 +2123,7 @@ impl Checker<'_> {
                     return None;
                 };
                 let (value, cases) = self.skin_choice(site, env, e)?;
-                variants = variants.saturating_mul(cases);
+                variants = variants.saturating_mul(u64::from(cases));
                 values.push(value);
             }
             self.skin_variant_budget(site, &syntax, variants)?;
@@ -2178,21 +2465,36 @@ impl Checker<'_> {
     }
 
     fn on(&mut self, site: Site, env: &Env, on: &ast::On) {
-        let parameters = env.attached_component.and_then(|(component, _)| {
-            let event = on.event()?.identifier()?.text().to_owned();
-            self.events.get(&(component, event)).cloned()
-        });
-        if env.attached_component.is_some() && parameters.is_none() {
-            self.error(site, on.syntax(), "E408", "unknown component event");
+        let Some(event) = on.event().and_then(|event| event.identifier()) else {
             return;
-        }
+        };
+        let native = env.attached_component.is_none();
+        let parameters = if let Some((component, _)) = env.attached_component {
+            let Some(parameters) = self
+                .events
+                .get(&(component, event.text().to_owned()))
+                .cloned()
+            else {
+                self.error(site, on.syntax(), "E408", "unknown component event");
+                return;
+            };
+            Some(parameters)
+        } else {
+            let Ok(parameters) =
+                self.native_event_arguments(site, on, env.native_events, event.text())
+            else {
+                return;
+            };
+            parameters
+        };
         let mut env = env.clone();
+        let mut seen = BTreeSet::new();
         for (index, binding) in on
             .binding_fields()
             .take_while(|bind| !bind.is_rest())
             .enumerate()
         {
-            let (field, ty) = if let Some(parameters) = &parameters {
+            let (field, ty, native_name) = if let Some(parameters) = &parameters {
                 let Some((field, ty)) = port_argument(parameters, binding.key(), index) else {
                     self.error(
                         site,
@@ -2202,18 +2504,37 @@ impl Checker<'_> {
                     );
                     continue;
                 };
-                (field, ty)
+                if !seen.insert(field) {
+                    self.error(
+                        site,
+                        binding.syntax(),
+                        "E207",
+                        "duplicate event payload field",
+                    );
+                    continue;
+                }
+                let native_name = if native {
+                    parameters[field].0.clone()
+                } else {
+                    None
+                };
+                (field, ty, native_name)
             } else {
-                // Native event fields such as press coordinates are public.
-                (index, TY_INT_ID)
+                // Host extensions and low-level input events keep their existing bindings.
+                (index, TY_INT_ID, None)
             };
             if let Some(slot) =
                 self.bind_port_argument(site, &mut env, binding.syntax(), binding.binder(), ty)
                 && let Ok(field) = u16::try_from(field)
             {
-                self.checked
-                    .event_bindings
-                    .insert((site.owner, binding.syntax().range().start), (field, slot));
+                self.checked.event_bindings.insert(
+                    (site.owner, binding.syntax().range().start),
+                    EventBinding {
+                        field,
+                        slot,
+                        native_name,
+                    },
+                );
             }
         }
         self.body(site, &mut env, on.syntax());
@@ -2609,6 +2930,14 @@ pub(super) enum Axis {
 }
 
 pub(super) type Axes = (Axis, Axis);
+
+fn has_root_props(component: &ast::Component) -> bool {
+    component.parameters().is_some_and(|parameters| {
+        parameters
+            .parameters()
+            .any(|param| param.mode() == ast::ParamMode::RootProps)
+    })
+}
 
 fn child_axes(tag: &str, values: &BTreeMap<String, Expr>, (w, h): Axes) -> Axes {
     if values.get("wrap").is_some_and(|v| scalar(v) != Some(0)) {

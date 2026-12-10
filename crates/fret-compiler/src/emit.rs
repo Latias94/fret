@@ -80,7 +80,6 @@ pub(crate) fn encode(
     } = opts;
     let types = checked.types.encode(role)?;
     let dags = dag::encode(&checked.dags, &types, role, profile.allow_mod_hdr_headroom)?;
-    dag::verify(&dags, &types, role, profile.allow_mod_hdr_headroom)?;
     let mut strings = Strings::default();
     let mut admission = checked.admission;
     admission.pkg_semver = manifest.version;

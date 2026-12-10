@@ -321,6 +321,25 @@ fn skin_variant_and_pseudo_state_lut_budgets_are_enforced() {
         &parameters,
         ".hover && .pressed && .invalid && .rtl",
     ));
+    assert!(
+        too_many_states.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "E416"
+                && [
+                    "1024",
+                    "512 entries",
+                    "flag0",
+                    "flag5",
+                    ".hover",
+                    ".pressed",
+                    ".invalid",
+                    ".rtl",
+                ]
+                .iter()
+                .all(|axis| diagnostic.message.contains(axis))
+        }),
+        "{:#?}",
+        too_many_states.diagnostics
+    );
     let too_many_combinations = app(&format!(
         "{}skin Extra(flag: Bool = false) {{}}\nexport component App() {{ row(skin: [Bounded, Extra]) }}\n",
         source(&parameters, ".hover"),

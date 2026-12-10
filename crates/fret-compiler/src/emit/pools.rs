@@ -229,7 +229,7 @@ impl Pools {
             let index = self.gradient(*mode, args, context)?;
             return Ok(index.map(|id| PoolReference::Ink(InkSlotId::from_gradient(id, false).0)));
         }
-        if let Some(args) = clamp_arguments(expr) {
+        if let Some(args) = expr.size_clamp() {
             return self
                 .clamp(args, context)
                 .map(|id| id.map(PoolReference::SizingClamp));
@@ -653,19 +653,6 @@ fn size_length(expr: &Expr) -> &Expr {
     } else {
         expr
     }
-}
-
-fn clamp_arguments(expr: &Expr) -> Option<&[Expr; 3]> {
-    if expr.ty == TY_SIZE_SPEC_ID
-        && let E::Apply {
-            opcode: OP_CONSTRUCT_SIZE | OP_PURE_CLAMP,
-            args,
-            ..
-        } = &expr.kind
-    {
-        return args.as_slice().try_into().ok();
-    }
-    None
 }
 
 enum ClampOperand {
