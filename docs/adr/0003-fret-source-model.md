@@ -1,43 +1,44 @@
-# ADR-0003: Select the Source Grammar Before Linking
+# ADR-0003: Compile Revision-Selected Source into Verified Bundles
 
 - **Status**: Accepted
 - **Date**: 2026-12-04
 
 ## Context & Decision Drivers
 
-- Authored panels and skins need to ship as assets that hosts can load independently of the executable.
-- Editors, validators, and runtime mounts need to agree on the meaning of tags, bindings, and module declarations.
-- Reuse across packages requires explicit visibility and namespacing.
+- Authored components need a portable source format with one meaning across editors, validators, and release builds.
+- Hosts need to distribute compiled UI independently of their executable while keeping platform I/O outside the runtime.
+- The language and package format need explicit, testable version boundaries.
 
 ## Decision Outcome
 
-`@fret(1)` selects the grammar before any module item is parsed. `fret-syntax`
-constructs a lossless CST from bytes and limits alone. For an unknown revision,
-tools can index and save the token tree, while strict compilation rejects it.
-[Language specification](../fret-language-spec.md)
+Every source module starts with `@fret(1)`. `fret-syntax` produces a lossless
+CST and source diagnostics. Unsupported revisions remain available for indexing
+and lossless saving. Strict compilation follows the selected grammar.
+`fret-compiler` resolves `fret.toml` and the declared import graph, checks types
+and lints, and emits deterministic ABI v1 `.fretb` bundles. Mods can also
+package assets in `.fretpak`. [Language specification](../fret-language-spec.md) |
+[Package and binary ABI specification](../fret-pkg-abi-spec.md)
 
-`fret-data` links the pinned module graph and effective tag descriptors, including
-`CONTROL_TAGS` and host registrations. `schema: 1` identifies the descriptor JSON
-shape. An import brings the public declarations into local scope. `export import`
-republishes that closure, preserving namespace, projection and order.
+`fret-loader` verifies binary envelopes and structured ABI sections in safe
+Rust. The host supplies bytes, cryptographic verification callbacks,
+registrations, resource services, and current mount grants. Release execution
+starts with the verified bundle. `fret-data` consumes admitted data to publish
+bindings and reconcile the mount. Files, clocks, and platform services belong
+to the host.
 
-Lower the checked graph to span-free, revision-erased `CompiledIr`. Keep physical
-source locations in a separate optional `DebugMap`. A shipping `.fretb` loader
-checks section bounds, digests, manifest pins, behavior registrations and current
-grants, and verifies derived proofs before mount. The shipping contract requires zero source parsing and a loader dependency
-graph independent of `fret-syntax`.
-
-The mounted blueprint owns its authored structure and bound properties. Hosts
-update bound values through `DataStore` and attach Rust-owned content through
-dedicated containers. See [Core Contracts](../contracts.md) for mount ownership.
+The compiler and loader APIs are available. The runtime cutover connects them
+to the current `fret-data` mount path. [Cutover plan](../plans/23-fret-v1-cutover.md)
 
 ## Consequences & Trade-offs
 
-- **Gains**: One meaning for a module across authoring, validation, and deployment. Assets can be changed independently of host code.
-- **Costs**: Authors learn a Fret-specific schema. New declarative capabilities must be represented consistently in that schema and its tooling.
+| Gains | Costs |
+| --- | --- |
+| Authors and tools share one revisioned grammar, while release assets have a verifiable, host-independent format. | Source checks and bundle verification are distinct stages, and each package requires an explicit manifest and compatible host declarations. |
 
 ## Considered Options
 
-- **Revision-selected source modules (Chosen)**: A single data model supports source distribution, validation, and retained mounting.
-- **Rust builders or RSX as the primary source (Rejected)**: They integrate with Rust types directly but tie routine content changes to compiling host code.
-- **HTML and CSS compatibility frontend (Rejected)**: Familiar syntax would introduce a second semantic model whose behavior would have to be reconciled with Fret's runtime.
+| Option | Outcome | Reason |
+| --- | --- | --- |
+| Revision-selected source compiled into verified bundles | Chosen | A typed compiler and independent verifier keep authoring semantics and runtime admission aligned. |
+| Rust builders as the primary source | Rejected | Content-only changes would require rebuilding the host and would lack a portable source contract. |
+| A second HTML/CSS frontend | Rejected | A parallel semantics model would need duplicate validation and runtime integration. |

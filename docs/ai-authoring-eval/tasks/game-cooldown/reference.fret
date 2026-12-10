@@ -1,34 +1,47 @@
 @fret(1)
-
 extern readonly ability_id: u64 = "hud.ability_id"
+
 extern readonly remaining: Number = "hud.cooldown_left"
+
 extern readonly total: Number = "hud.cooldown_total"
+
 action activate_ability(u64) = "hud.activate_ability"
 
-export template AbilityCooldown {
-    let fraction = clamp(safe_div(remaining, total, 0), 0, 1)
-    col {
-        width: 160px
-        gap: 4px
-        button {
-            label: remaining > 0 ? f"Cooldown {remaining:.1}s" : "Ready"
-            aria-label: "Activate Rift"
-            disabled: remaining > 0
-            on click => emit activate_ability(ability_id)
-        }
-        box {
-            role: "progressbar"
-            aria-label: "Cooldown remaining"
-            aria-valuenow: fraction * 100
-            height: 6px
-            bg: #202331
-            box {
-                width: 100%
-                height: 100%
-                bg: #e6ad61
-                origin-x: 0
-                scale-x: fraction
+export component AbilityCooldown() {
+    let fraction = total > 0.0 ? clamp(0.0, remaining / total, 1.0) : 0.0
+
+    col(w: 160dp, gap: 4dp, color: #f8fafc, font_numeric: .tabular) {
+        row &activate(
+            role: .button,
+            a11y_label: "Activate Rift",
+            disabled: remaining > 0.0,
+            pad: 8dp,
+            bg: #30394a,
+        ) {
+            on press => {
+                if remaining <= 0.0 {
+                    emit activate_ability(ability_id)
+                }
             }
+            text(remaining > 0.0 ? f"Cooldown {remaining:.1}s" : "Ready", selectable: false)
+        }
+        stack(
+            w: 1fr,
+            h: 6dp,
+            bg: #202331,
+            role: .progressbar,
+            a11y_label: "Cooldown remaining",
+            aria_valuemin: 0,
+            aria_valuemax: 100,
+            aria_valuenow: fraction * 100.0,
+        ) {
+            frame(
+                w: .fill,
+                h: .fill,
+                bg: #e6ad61,
+                transform: { scale_x: fraction, pivot: (0.0, 0.5) },
+                a11y: .decorative,
+            )
         }
     }
 }

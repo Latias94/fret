@@ -1,21 +1,44 @@
 @fret(1)
+export struct AssetRow {
+    id: RowKey
+    label: String
+    disabled: Bool
+}
+
+extern readonly catalog: VirtualAdapter<AssetRow> = "assets.catalog"
 
 extern readonly selected: RowKey? = "assets.selected"
+
 action select_asset(id: RowKey) = "assets.select"
 
-export template AssetList {
-    listbox @virtual(adapter: "listbox.options") {
-        aria-label: "Assets"
-        height: 256px
-        value: selected
-        col @part(content) {
-            for item @virtual(adapter: "listbox.options", capacity: 32, overscan: 4) {
-                text(item.label) @part(option) {
-                    item-key: item.id
-                    disabled: item.disabled == true
-                    height: 24px
-                    on click => emit select_asset(id: item.id)
+export component AssetList() {
+    scroll_view &viewport(
+        axis: .y,
+        w: 280dp,
+        h: 256dp,
+        ensure_visible_key: selected,
+        role: .listbox,
+        a11y_label: "Assets",
+    ) {
+        for item in @virtual(catalog, extent: 24dp, capacity: 32, overscan: 4) {
+            row &option(
+                w: 1fr,
+                h: 24dp,
+                pad_x: 8dp,
+                role: .option,
+                a11y_label: item.label,
+                disabled: item.disabled,
+                bg: #1e293b,
+                color: #f8fafc,
+            ) as part option {
+                when item.id == selected { bg: #294a7a }
+                when .disabled { opacity: 0.55 }
+                on press => {
+                    if !item.disabled {
+                        emit select_asset(id: item.id)
+                    }
                 }
+                text(item.label, w: 1fr, truncate: true, selectable: false)
             }
         }
     }

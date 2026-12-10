@@ -1,41 +1,54 @@
 @fret(1)
-
 export struct SquadOrder {
     id: String
     label: String
     disabled: Bool
 }
+
 extern readonly orders: List<SquadOrder> = "hud.orders"
+
 action command_order(String) = "hud.command_order"
 
-export template SquadOrders {
-    radial_menu {
-        width: 240px
-        height: 240px
-        deadzone: 20px
-        aria-label: "Squad orders"
-        on change(id) => {
-            if (id != null) { emit command_order(id ?? "") }
-        }
-        for order, index in (orders) key (order.id) {
+component OrderRadial(orders: List<SquadOrder>, deadzone: Length = 20dp) wraps headless::RadialMenu {
+    event change(String?)
+
+    stack &wheel(w: 240dp, h: 240dp, deadzone: deadzone, a11y_label: "Squad orders") {
+        frame(
+            w: deadzone * 2,
+            h: deadzone * 2,
+            anchor: .center,
+            radius: deadzone,
+            bg: #1e2b3e,
+            hit: .none,
+            a11y: .decorative,
+        )
+        for order, index in orders key order.id {
             let angle = 1turn * index / len(orders)
-            box {
-                position: "absolute"
-                inset-left: 0px
-                inset-top: 0px
-                width: 100%
-                height: 100%
-                rotation: angle
-                pointer-filter: "ignore-self"
-                text(order.label) @part(item) {
-                    item-key: order.id
-                    aria-label: order.label
-                    disabled: order.disabled
-                    position: "absolute"
-                    inset-right: 8px
-                    inset-top: 104px
-                    rotation: -angle
-                }
+            row &item(
+                anchor: .center,
+                offset_x: 88dp * cos(angle),
+                offset_y: 88dp * sin(angle),
+                item_key: order.id,
+                a11y_label: order.label,
+                disabled: order.disabled,
+                pad: 6dp,
+                radius: 6dp,
+                bg: #31415d,
+                color: #f8fafc,
+            ) as part item {
+                when .selected { bg: #315ca8 }
+                when .disabled { opacity: 0.55 }
+                text(order.label, selectable: false)
+            }
+        }
+    }
+}
+
+export component SquadOrders() {
+    OrderRadial(orders: orders, deadzone: 20dp) {
+        on change(id) => {
+            if let confirmed = id {
+                emit command_order(confirmed)
             }
         }
     }

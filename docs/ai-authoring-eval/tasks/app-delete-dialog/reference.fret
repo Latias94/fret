@@ -1,27 +1,60 @@
 @fret(1)
-
-import { ConfirmDialog } from "@fret-ui/app/components/confirm_dialog.fret"
-import "@fret-ui/app/themes/dark.fret"
-
 extern readonly delete_open: Bool = "projects.delete_open"
+
 extern readonly delete_id: u64 = "projects.delete_id"
+
 action open_delete() = "projects.open_delete"
+
 action cancel_delete() = "projects.cancel_delete"
+
 action delete_project(u64) = "projects.delete"
 
-export template DeleteProjectDialog {
-    ConfirmDialog(
-        open: delete_open,
-        title: "Delete project?",
-        description: "The project and its saved settings will be removed.",
-        trigger_label: "Delete project",
-        confirm_label: "Delete project",
-        destructive: true,
-        request_open: true,
-        request_cancel: true,
-    ) {
-        on open => emit open_delete()
-        on cancel => emit cancel_delete()
+component ConfirmDialog(open: Bool) wraps headless::AlertDialog {
+    event request_open()
+    event request_cancel()
+    event confirm()
+
+    col &host(w: 340dp, h: 320dp, gap: 8dp)
+        @portal_host(space: .local, clip: .panel, modal: .local) {
+        row &trigger(a11y_label: "Delete project", pad: 8dp, bg: #30394a, color: #f8fafc)
+            as part trigger {
+            on press => emit self::request_open()
+            text("Delete project", selectable: false)
+        }
+        if open {
+            col &panel(
+                w: 320dp,
+                pad: 16dp,
+                gap: 8dp,
+                bg: #202630,
+                color: #f8fafc,
+                a11y_label: "Delete project?",
+            )
+                @portal(to: &host)
+                @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift)
+                as part content {
+                on dismiss => emit self::request_cancel()
+                text("Delete project?")
+                text("The project and its saved settings will be removed.", w: 1fr)
+                row(gap: 8dp) {
+                    row(role: .button, a11y_label: "Cancel", pad: 8dp, bg: #30394a) {
+                        on press => emit self::request_cancel()
+                        text("Cancel", selectable: false)
+                    }
+                    row(role: .button, a11y_label: "Confirm delete", pad: 8dp, bg: #a52936) {
+                        on press => emit self::confirm()
+                        text("Delete project", selectable: false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component DeleteProjectDialog() {
+    ConfirmDialog(open: delete_open) {
+        on request_open => emit open_delete()
+        on request_cancel => emit cancel_delete()
         on confirm => emit delete_project(delete_id)
     }
 }

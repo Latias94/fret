@@ -1,36 +1,42 @@
 @fret(1)
-
 extern readonly shield: Number = "hud.shield"
+
 extern readonly shield_max: Number = "hud.shield_max"
+
 action shield_details() = "hud.shield_details"
 
-export template ShieldHud {
-    let fraction = clamp(safe_div(shield, shield_max, 0), 0, 1)
-    col {
-        width: 220px
-        padding: 12px
-        gap: 6px
-        bg: #152137
-        box {
-            role: "meter"
-            aria-label: "Shield"
-            aria-valuenow: fraction * 100
-            height: 8px
-            bg: #233047
-            box {
-                width: 100%
-                height: 100%
-                bg: #78d9ed
-                origin-x: 0
-                scale-x: fraction
-            }
+export component ShieldHud() {
+    let fraction = shield_max > 0.0 ? clamp(0.0, shield / shield_max, 1.0) : 0.0
+
+    col(w: 220dp, pad: 12dp, gap: 6dp, bg: #152137, color: #eef6fc, font_numeric: .tabular) {
+        stack(
+            w: 1fr,
+            h: 8dp,
+            bg: #233047,
+            role: .meter,
+            a11y_label: "Shield",
+            aria_valuemin: 0,
+            aria_valuemax: 100,
+            aria_valuenow: fraction * 100.0,
+        ) {
+            frame(
+                w: .fill,
+                h: .fill,
+                bg: #78d9ed,
+                transform: { scale_x: fraction, pivot: (0.0, 0.5) },
+                a11y: .decorative,
+            )
         }
-        text(f"Shield {shield:.0} / {shield_max:.0}") { color: #eef6fc }
-        button("Shield details") {
-            height: 28px
-            bg: #2c4163
-            color: #eef6fc
-            on click => emit shield_details()
+        text(f"Shield {shield:.0} / {shield_max:.0}")
+        row(
+            role: .button,
+            a11y_label: "Shield details",
+            h: clamp(28dp, .fit, 56dp),
+            pad_x: 8dp,
+            bg: #2c4163,
+        ) {
+            on press => emit shield_details()
+            text("Shield details", selectable: false)
         }
     }
 }

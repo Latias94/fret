@@ -1,6 +1,10 @@
 # Architecture Decision Records
 
-This index names the ADR that owns each enduring architectural decision. Current runtime APIs and ABI budgets live in [Core Contracts](../contracts.md), authoring syntax in the [`.fret` language specification](../fret-language-spec.md), and execution status in the [implementation plan index](../plans/README.md).
+This index identifies the owner of each enduring architectural decision. The
+[Core Contracts](../contracts.md) describe runtime guarantees, the frozen
+[`@fret(1)` language specification](../fret-language-spec.md) and
+[package and binary ABI specification](../fret-pkg-abi-spec.md) define normative
+interfaces, and the [implementation plan index](../plans/README.md) tracks rollout.
 
 ## Topology and Governance
 
@@ -9,18 +13,18 @@ This index names the ADR that owns each enduring architectural decision. Current
 | [ADR-0001](./0001-hostless-runtime.md) | Host-Owned Platform Services | Accepted |
 | [ADR-0002](./0002-capability-placement.md) | Place Capabilities by Responsibility and Measured Cost | Accepted |
 
-## `.fret` Language, State, and Resources
+## Language, State, and Resources
 
 | ADR | Decision | Status |
 | --- | --- | --- |
-| [ADR-0003](./0003-fret-source-model.md) | Select the Source Grammar Before Linking | Accepted |
-| [ADR-0004](./0004-single-node-cascade.md) | Resolve Styles on One Node with Explicit Visual Projections | Accepted |
-| [ADR-0005](./0005-keyed-reconciliation.md) | Reconcile Validated Assets In Place | Accepted |
-| [ADR-0006](./0006-reactive-state.md) | Settle Explicit Binding Dependencies Locally | Accepted |
-| [ADR-0007](./0007-lexical-themes.md) | Resolve Themes by Presenting Surface and Lexical Scope | Accepted |
-| [ADR-0008](./0008-injected-localization.md) | Inject Localization at the Host Boundary | Accepted |
-| [ADR-0009](./0009-asset-resolution.md) | Resolve Package Imports and External Assets Separately | Accepted |
-| [ADR-0010](./0010-restricted-mounts.md) | Validate Restricted Patches Before Commit | Accepted |
+| [ADR-0003](./0003-fret-source-model.md) | Compile Revision-Selected Source into Verified Bundles | Accepted |
+| [ADR-0004](./0004-single-node-cascade.md) | Resolve Pure-Static Skins and Visual State Locally | Accepted |
+| [ADR-0005](./0005-keyed-reconciliation.md) | Reconcile Compatible Instances with the Two-Level Survivor Map | Accepted |
+| [ADR-0006](./0006-reactive-state.md) | Settle Typed Bindings with Explicit Ownership and Secret Taint | Accepted |
+| [ADR-0007](./0007-lexical-themes.md) | Resolve Theme Contexts Through Lexical Scope | Accepted |
+| [ADR-0008](./0008-injected-localization.md) | Inject Catalog Formatting at the Host Boundary | Accepted |
+| [ADR-0009](./0009-asset-resolution.md) | Resolve Canonical Package Imports and Host Assets Separately | Accepted |
+| [ADR-0010](./0010-restricted-mounts.md) | Admit Restricted Packages Against a Host Mount Profile | Accepted |
 
 ## Edits, Controls, Lifecycle, and Input
 
@@ -44,5 +48,5 @@ This index names the ADR that owns each enduring architectural decision. Current
 | [ADR-0021](./0021-shared-drawlist.md) | Share One Paint ABI Across GPU and CPU Backends | Accepted |
 | [ADR-0022](./0022-caller-owned-gpu-pass.md) | Record GPU Draws into Caller-Owned Passes | Accepted |
 | [ADR-0023](./0023-measured-cache-admission.md) | Admit Retained Caches Against Measured Workloads | Accepted |
-| [ADR-0024](./0024-validated-tooling.md) | Share Runtime Validation and Separate Publication Authority | Accepted |
-| [ADR-0025](./0025-source-registries.md) | Distribute UI Components as Open Source Assets | Accepted |
+| [ADR-0024](./0024-validated-tooling.md) | Share Compiler Diagnostics and Loader Verification | Accepted |
+| [ADR-0025](./0025-source-registries.md) | Distribute Reusable Components as Explicit Source Packages | Accepted |

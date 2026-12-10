@@ -1,1 +1,1 @@
-ability-hold = Hold { $key } to charge { $ability }.
+ability-hold = Press and hold { $key } to charge { $ability }.

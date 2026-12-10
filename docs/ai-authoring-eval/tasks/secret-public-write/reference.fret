@@ -1,16 +1,17 @@
 @fret(1)
+extern readonly code: Secret<String> = "recovery.code"
 
-extern readonly secret code: String = "recovery.code"
-state has_code: Bool = false
+export component RecoveryStatus() {
+    state has_code: Bool = false
 
-export template RecoveryStatus {
-    col {
+    col(gap: 8dp) {
         text(has_code ? "Code present" : "No code")
-        button("Check recovery code") {
-            on click => {
-                let present = len(code) > 0
+        row &check(role: .button, a11y_label: "Check recovery code") {
+            on press => {
+                let present = code != ""
                 set has_code = present
             }
+            text("Check recovery code", selectable: false)
         }
     }
 }
