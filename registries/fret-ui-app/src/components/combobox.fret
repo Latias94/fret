@@ -102,8 +102,13 @@ export component Combobox(
     }
 }
 
+skin TagInputPopupSkin {
+    ...OverlaySurfaceSkin
+    ...PopupMotionSkin
+}
+
 export component TagInput(
-    items: List<RowKey>,
+    items: List<ChoiceItem>,
     inout value: List<RowKey> = [],
     label: String = "Tags",
     description: String = "",
@@ -130,23 +135,34 @@ export component TagInput(
         flow &trigger(dir: .row, wrap: true, w: 100%, gap: $AppTokens.space.xs, skin: FieldSkin)
             as export part frame: Skin<Paint> {
             for tag in value key tag {
-                row(
-                    pad: $AppTokens.space.xs,
-                    gap: $AppTokens.space.xs,
-                    align_y: .center,
-                    bg: $AppTokens.accent.subtle,
-                    radius: $AppTokens.radius.xs,
-                    item_key: tag,
-                ) as export part chip: Skin<Paint, Typography> {
-                    text(f"{tag}", selectable: false)
-                    frame(skin: AppControl, item_key: tag, a11y_label: f"Remove {tag}")
-                        as export part chip_remove: Skin<Paint> {
-                        Icon(
-                            glyph: $Icons.close,
-                            size: 12px,
-                            color: $AppTokens.text.secondary,
-                            a11y: .decorative,
-                        )
+                for item in items key item.id {
+                    if item.id == tag {
+                        let label = item.label
+                        row(
+                            w: clamp(0dp, .fit, 100%),
+                            pad: $AppTokens.space.xs,
+                            gap: $AppTokens.space.xs,
+                            align_y: .center,
+                            bg: $AppTokens.accent.subtle,
+                            radius: $AppTokens.radius.xs,
+                            item_key: tag,
+                        ) as export part chip: Skin<Paint, Typography> {
+                            text(
+                                label,
+                                w: clamp(0dp, .fit, 100%),
+                                truncate: true,
+                                selectable: false,
+                            )
+                            frame(skin: AppControl, item_key: tag, a11y_label: f"Remove {label}")
+                                as export part chip_remove: Skin<Paint> {
+                                Icon(
+                                    glyph: $Icons.close,
+                                    size: 12px,
+                                    color: $AppTokens.text.secondary,
+                                    a11y: .decorative,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -163,7 +179,7 @@ export component TagInput(
         if error != "" {
             text(error, role: .alert, color: $AppTokens.status.danger_ink, selectable: true)
         }
-        col(w: 272dp, skin: [OverlaySurfaceSkin, PopupMotionSkin], pad: $AppTokens.space.xs)
+        col(w: 272dp, skin: TagInputPopupSkin, pad: $AppTokens.space.xs)
             as export part content: Skin<Paint>
             @portal(to: &host)
             @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
@@ -177,8 +193,9 @@ export component TagInput(
                 when (results_height ?? 240dp) < 480dp {
                     h: clamp(0dp, .fit, max(0px, results_height ?? 240dp))
                 }
-                for tag in items key tag {
-                    ChoiceRow(key_value: tag, label: f"{tag}") as export part option = option {
+                for item in items key item.id {
+                    ChoiceRow(key_value: item.id, label: item.label, disabled: item.disabled)
+                        as export part option = option {
                         export part option_label = option_label
                     }
                 }

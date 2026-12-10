@@ -29,12 +29,10 @@ export component GalleryCommandPalette(show_trigger: Bool = false) {
         results_height: 160,
         show_close: true,
         presentation: "modal",
+        show_trigger: show_trigger,
         trigger_label: "Commands",
         w: .fit,
     ) {
-        override part trigger {
-            visible: show_trigger
-        }
         on open => emit showcase_palette_open()
         on dismiss => emit showcase_palette_dismiss()
         on select(key) => emit showcase_palette_pick(key)
