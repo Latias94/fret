@@ -108,7 +108,8 @@ impl BaseRuntime {
         for &id in &self.anchored_overlays {
             let control = &self.controls[id];
             if matches!(&control.behavior, Behavior::Layers(layers)
-                if layers.truncation.is_some() && layers.hover.interested() && !layers.presented(input.tree)
+                if (layers.truncation.is_some() || layers.hover.waiting_for_group)
+                    && layers.hover.interested() && !layers.presented(input.tree)
                     && layers.surface(input.tree, control.root) == input.surface)
                 && !ids.contains(&id)
             {

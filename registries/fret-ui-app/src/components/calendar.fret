@@ -105,6 +105,10 @@ export component CalendarBody(
     drill_up_label: String = "Choose month or year",
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
+    // Period rows published by CalendarState use its view key as their prefix.
+    let first_row = len(view.rows) > 0 ? view.rows[0].key : ""
+    let months = first_row == "month|0"
+    let years = first_row == "year|0"
     col(w: 100%, gap: $AppTokens.space.xs, ...root) {
         row(w: 100%, gap: $AppTokens.space.xs, align_y: .center) {
             row(skin: AppControl, pad_x: 4px, a11y_label: previous_year_label)
@@ -116,8 +120,11 @@ export component CalendarBody(
                     when .rtl { transform: { scale_x: -1.0 } }
                 }
             }
-            frame(skin: AppControl, pad_x: 4px, a11y_label: previous_month_label)
-                as export part previous_month: Skin<Paint> {
+            frame(
+                skin: AppControl,
+                pad_x: 4px,
+                a11y_label: years ? "Previous decade" : months ? previous_year_label : previous_month_label,
+            ) as export part previous_month: Skin<Paint> {
                 icon($Icons.chevron_left, size: 14px, a11y: .decorative) {
                     when .rtl { transform: { scale_x: -1.0 } }
                 }
@@ -126,8 +133,11 @@ export component CalendarBody(
                 as export part drill_up: Skin<Paint, Typography> {
                 text(view.label, font_weight: 600, text_align: .center, selectable: false)
             }
-            frame(skin: AppControl, pad_x: 4px, a11y_label: next_month_label)
-                as export part next_month: Skin<Paint> {
+            frame(
+                skin: AppControl,
+                pad_x: 4px,
+                a11y_label: years ? "Next decade" : months ? next_year_label : next_month_label,
+            ) as export part next_month: Skin<Paint> {
                 icon($Icons.chevron_right, size: 14px, a11y: .decorative) {
                     when .rtl { transform: { scale_x: -1.0 } }
                 }

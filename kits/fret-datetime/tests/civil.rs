@@ -749,6 +749,60 @@ fn two_month_pages_keep_one_focus_and_fit_at_civil_edges() {
 }
 
 #[test]
+fn dual_month_range_paging_keeps_a_valid_visible_endpoint() {
+    use KeyCode::{PageDown, PageUp};
+    for (key, start, endpoint, new_page, min_date, max_date) in [
+        (
+            PageDown,
+            date(2024, 1, 15),
+            date(2024, 2, 29),
+            date(2024, 3, 1),
+            None,
+            Some(date(2024, 3, 5)),
+        ),
+        (
+            PageUp,
+            date(2024, 3, 15),
+            date(2024, 3, 1),
+            date(2024, 1, 1),
+            Some(date(2024, 2, 1)),
+            None,
+        ),
+    ] {
+        let mut calendar = CalendarState::new(
+            start,
+            CalendarOptions {
+                selection_mode: CalendarSelectionMode::Range,
+                number_of_months: 2,
+                paged_navigation: true,
+                constraint: DateConstraint {
+                    min_date,
+                    max_date,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            calendar.click_date(endpoint),
+            CalendarKeyAction::SelectionChanged(CalendarSelection::RangePending(endpoint))
+        );
+        assert_eq!(
+            calendar.handle_key(&key, Modifiers::default(), false),
+            CalendarKeyAction::FocusMoved(endpoint)
+        );
+        assert_eq!(calendar.month(), new_page);
+        assert_eq!(
+            calendar
+                .month_grids()
+                .filter_map(|grid| grid.active_date())
+                .collect::<Vec<_>>(),
+            [endpoint]
+        );
+    }
+}
+
+#[test]
 fn drilldown_grid_pages_decades_and_preserves_the_day_where_possible() {
     use KeyCode::{Arrow, End, Enter, Home, PageDown};
     use fret_datetime::CalendarView;

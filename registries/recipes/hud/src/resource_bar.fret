@@ -90,8 +90,12 @@ export component ResourceBar(
         row(w: .fill, align_x: .between, align_y: .baseline, gap: $GameTokens.space_xs) {
             HudLabel(label: label, font_weight: 700)
             if readout != "" {
-                HudLabel(label: readout, font_numeric: .tabular, color: $GameTokens.muted)
-                    as export part readout: Skin<Paint, Typography>
+                HudLabel(
+                    label: readout,
+                    font_numeric: .tabular,
+                    direction: .ltr,
+                    color: $GameTokens.muted,
+                ) as export part readout: Skin<Paint, Typography>
             }
         }
         ResourceTrack(

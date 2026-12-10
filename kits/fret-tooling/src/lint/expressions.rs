@@ -371,12 +371,12 @@ impl<'a> ExpressionScope<'a> {
     }
 }
 
-fn operands(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
+pub(super) fn operands(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
     node.children()
         .filter(|child| Expr::cast(child.clone()).is_some())
 }
 
-fn ungroup(node: &SyntaxNode) -> Option<SyntaxNode> {
+pub(super) fn ungroup(node: &SyntaxNode) -> Option<SyntaxNode> {
     let mut inner = node.clone();
     while inner.kind() == K::ParenExpr {
         let operand = operands(&inner).next()?;
@@ -385,7 +385,7 @@ fn ungroup(node: &SyntaxNode) -> Option<SyntaxNode> {
     Some(inner)
 }
 
-fn parse_entry_expr(entry: &BlueprintEntry) -> Option<(SyntaxNode, u32)> {
+pub(super) fn parse_entry_expr(entry: &BlueprintEntry) -> Option<(SyntaxNode, u32)> {
     let PropExpr::Expression(source) = &entry.value else {
         return None;
     };

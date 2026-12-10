@@ -532,8 +532,8 @@ impl UiTree {
                 .get_or_insert_with(Box::default)
                 .seat_defaults
                 .insert(seat, occupant);
-        } else {
-            self.scope_tree.forget_seat(seat);
+        } else if let Some(columns) = &mut self.scope_tree.columns {
+            columns.seat_defaults.remove(&seat);
         }
         self.reconcile_input_route_policy();
         true
@@ -1061,14 +1061,14 @@ impl UiTree {
         parent.kind.is_presentation().then_some(parent.node)
     }
 
-    pub(super) fn logical_layer_ancestors(
+    pub(crate) fn logical_layer_ancestors(
         &self,
         root: NodeId,
     ) -> impl Iterator<Item = NodeId> + '_ {
         successors(Some(root), |&layer| self.scope_layer_parent(layer))
     }
 
-    pub(super) fn containing_layer(&self, node: NodeId) -> Option<NodeId> {
+    pub(crate) fn containing_layer(&self, node: NodeId) -> Option<NodeId> {
         if self.scope_tree.is_empty() {
             return None;
         }

@@ -1,8 +1,11 @@
 //! Binds game projections to authored parts of a retained surface.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use fret_base::{ControlProjector, MountedParts, Projection};
 use fret_core::{
     NodeId, NodeKind, OccupantId, PseudoState, UiTree, UiValue,
+    layout::Length,
     semantics::{SemanticsNumeric, SemanticsRole},
 };
 use fret_data::{
@@ -90,11 +93,30 @@ pub enum HudMountError {
     DuplicateSlot(usize),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
+struct SlotText {
+    occupant: OccupantId,
+    // Only the ownership flag is shared through `&self`; the text lives in the exclusive tree.
+    written: AtomicBool,
+}
+
+impl SlotText {
+    fn write(&self, tree: &mut UiTree, value: SmolStr) {
+        if tree
+            .set_text_decorative_fixed(self.occupant.node, value)
+            .is_ok()
+        {
+            self.written.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Debug)]
 struct SlotPart {
     index: usize,
     carrier: OccupantId,
-    text: Option<OccupantId>,
+    release_opacity: f32,
+    text: Option<SlotText>,
 }
 
 #[derive(Debug)]
@@ -126,6 +148,7 @@ impl PaintParts {
                 resolve(shield)?,
             ]));
         }
+        let projects_text = spec.tag == DAMAGE.tag || spec.tag == COMBAT_FEED.tag;
         let mut slots = Vec::new();
         for node in parts.nodes(SLOT) {
             let index = match mounted.active_prop(store, node, "item-key") {
@@ -138,10 +161,28 @@ impl PaintParts {
             let carrier = tree
                 .occupant_id(node)
                 .ok_or(HudMountError::InvalidSlot(node))?;
-            let text = find_slot_text(tree, mounted, node).and_then(|text| tree.occupant_id(text));
+            let (release_opacity, text) = if projects_text {
+                let opacity = match mounted
+                    .active_prop(store, node, "opacity")
+                    .and_then(|value| value.length())
+                {
+                    Some(Length::Px(value)) => value.clamp(0.0, 1.0),
+                    _ => 1.0,
+                };
+                let text = find_slot_text(tree, mounted, node)
+                    .and_then(|text| tree.occupant_id(text))
+                    .map(|occupant| SlotText {
+                        occupant,
+                        written: AtomicBool::new(false),
+                    });
+                (opacity, text)
+            } else {
+                (1.0, None)
+            };
             slots.push(SlotPart {
                 index,
                 carrier,
+                release_opacity,
                 text,
             });
         }
@@ -152,13 +193,6 @@ impl PaintParts {
         Ok(Self::Slots(slots))
     }
 
-    fn visit(&self, mut f: impl FnMut(OccupantId)) {
-        match self {
-            Self::Fills(fills) => fills.iter().copied().for_each(f),
-            Self::Slots(slots) => slots.iter().for_each(|slot| f(slot.carrier)),
-        }
-    }
-
     fn contains(&self, occupant: OccupantId) -> bool {
         match self {
             Self::Fills(fills) => fills.contains(&occupant),
@@ -167,15 +201,42 @@ impl PaintParts {
     }
 
     fn release(&self, tree: &mut UiTree, channel: fret_core::AttrChannel, next: Option<&Self>) {
-        let faded = matches!(self, Self::Slots(_));
-        self.visit(|part| {
-            if !next.is_some_and(|next| next.contains(part)) {
-                paint(tree, part, Affine2d::IDENTITY, faded.then_some(1.0));
-                if part.is_live_in(tree) {
-                    tree.clear_state_attr_channel(part.node, channel);
+        let mut release_carrier = |part: OccupantId, opacity| {
+            if part.is_live_in(tree) && !next.is_some_and(|next| next.contains(part)) {
+                paint(tree, part, Affine2d::IDENTITY, opacity);
+                tree.clear_state_attr_channel(part.node, channel);
+            }
+        };
+        match self {
+            Self::Fills(fills) => {
+                for &fill in fills {
+                    release_carrier(fill, None);
                 }
             }
-        });
+            Self::Slots(slots) => {
+                for slot in slots {
+                    release_carrier(slot.carrier, Some(slot.release_opacity));
+                }
+                let retained = match next {
+                    Some(Self::Slots(slots)) => slots.as_slice(),
+                    _ => &[],
+                };
+                for text in slots.iter().filter_map(|slot| slot.text.as_ref()) {
+                    if !text.written.load(Ordering::Relaxed) || !text.occupant.is_live_in(tree) {
+                        continue;
+                    }
+                    if let Some(next) = retained
+                        .iter()
+                        .filter_map(|slot| slot.text.as_ref())
+                        .find(|next| next.occupant == text.occupant)
+                    {
+                        next.written.store(true, Ordering::Relaxed);
+                    } else {
+                        let _ = tree.set_text_decorative_fixed(text.occupant.node, "");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -346,10 +407,11 @@ impl GameHudMount {
         let Some(PaintParts::Slots(slots)) = self.paint_parts.as_ref() else {
             return false;
         };
-        if slots
-            .iter()
-            .any(|slot| slot.text.is_some_and(|text| !text.is_live_in(tree)))
-        {
+        if slots.iter().any(|slot| {
+            slot.text
+                .as_ref()
+                .is_some_and(|text| !text.occupant.is_live_in(tree))
+        }) {
             return true;
         }
         delta
@@ -477,18 +539,17 @@ impl GameHudMount {
                         desired_critical,
                     );
                 }
-                if let Some(text) = slot.text
-                    && text.is_live_in(tree)
+                if let Some(text) = &slot.text
+                    && text.occupant.is_live_in(tree)
                 {
                     let mut buf = [0u8; 23];
                     let formatted = format_damage_into(&mut buf, sample.event);
                     let unchanged = matches!(
-                        tree.kind(text.node),
+                        tree.kind(text.occupant.node),
                         Some(NodeKind::Text(current)) if current.as_str() == formatted
                     );
                     if !unchanged {
-                        let _ = tree
-                            .set_text_decorative_fixed(text.node, SmolStr::new_inline(formatted));
+                        text.write(tree, SmolStr::new_inline(formatted));
                     }
                 }
             } else {
@@ -539,8 +600,8 @@ impl GameHudMount {
                         Some("active"),
                     );
                 }
-                if let Some(text) = slot.text
-                    && text.is_live_in(tree)
+                if let Some(text) = &slot.text
+                    && text.occupant.is_live_in(tree)
                 {
                     let mut buf = [0u8; 64];
                     let len = format_entry(entry, &mut buf).min(buf.len());
@@ -550,7 +611,7 @@ impl GameHudMount {
                     };
                     let formatted = std::str::from_utf8(&buf[..valid_len]).unwrap_or("");
                     let unchanged = matches!(
-                        tree.kind(text.node),
+                        tree.kind(text.occupant.node),
                         Some(NodeKind::Text(current)) if current.as_str() == formatted
                     );
                     if !unchanged {
@@ -559,7 +620,7 @@ impl GameHudMount {
                         } else {
                             SmolStr::new(formatted)
                         };
-                        let _ = tree.set_text_decorative_fixed(text.node, value);
+                        text.write(tree, value);
                     }
                 }
             } else {

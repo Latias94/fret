@@ -233,7 +233,7 @@ impl Rows {
                 accepts.push(kind);
             }
             if !self.external_drop_kinds.is_empty()
-                && model.get(key).is_some_and(|entry| !entry.row.disabled)
+                && model.allows_drop_target(key, DropZone::Inside)
             {
                 for &kind in &self.external_drop_kinds {
                     if !accepts.contains(&kind) {
@@ -247,6 +247,28 @@ impl Rows {
                 allow_ui_descendant: false,
             });
             tree.set_drop_target(parts.item, target);
+        }
+        if model.locked_rows.is_empty() {
+            return;
+        }
+        let rejected: SmallVec<[_; 2]> = tree
+            .active_transfer_drags()
+            .filter_map(|transfer| {
+                let (node, zone) = transfer.over?;
+                let key = self.by_node.get(&node)?;
+                let allows = self
+                    .drags
+                    .iter()
+                    .find(|drag| drag.transfer == Some(transfer.key))
+                    .map_or_else(
+                        || model.allows_drop_target(key, zone),
+                        |drag| drag.allows(tree, node, zone),
+                    );
+                (!allows).then_some((transfer.surface, transfer.key))
+            })
+            .collect();
+        for (surface, key) in rejected {
+            tree.leave_transfer_drag(surface, key);
         }
     }
 
@@ -265,6 +287,9 @@ impl Rows {
         let mut members = SmallVec::new();
         for key in &drag.keys {
             model.focus_index(key)?;
+            if model.locked_rows.contains(key) {
+                return None;
+            }
             if self.live.contains_key(key) {
                 members.push(row(key)?);
             }
@@ -406,6 +431,33 @@ impl Rows {
 }
 
 impl BaseRuntime {
+    /// Replaces this TreeView's host-owned drop locks by logical key. An empty set clears them.
+    /// Locked rows remain selectable and navigable. Drops cannot move locked sources or use
+    /// a locked target or destination parent. Locks persist across logical model updates.
+    /// For external transfers, compose [`Self::tree_view_allows_drop`] into the receiving
+    /// surface's drop filter to apply the same zone policy during Core hit testing.
+    pub fn set_tree_view_locked_rows(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        keys: impl IntoIterator<Item = RowKey>,
+    ) -> Result<(), TreeViewError> {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
+            return Err(TreeViewError::Unavailable);
+        }
+        let view = self.tree_view_mut(id).ok_or(TreeViewError::Unavailable)?;
+        let locked_rows = keys.into_iter().collect();
+        if view.model.locked_rows != locked_rows {
+            view.model.locked_rows = locked_rows;
+            if let Some(rows) = &view.rows {
+                rows.register_drop_targets(tree, &view.model);
+            }
+            self.update_tree_hover(tree, id, None);
+            self.project(tree, id);
+        }
+        Ok(())
+    }
+
     /// Requests a sibling move using the same logical keys and cycle policy as a pointer drop.
     /// Hosts can bind this intent to gamepad commands without changing directional navigation.
     #[allow(clippy::too_many_arguments)]
@@ -490,7 +542,7 @@ impl BaseRuntime {
         .is_some()
     }
 
-    /// Composes the tree's logical cycle policy with any caller-provided drop policy.
+    /// Applies the receiving TreeView's logical cycle and host lock policies to a drop.
     pub fn tree_view_allows_drop(
         &self,
         tree: &UiTree,
@@ -508,14 +560,9 @@ impl BaseRuntime {
             let owner = self.part_owner(node).filter(|owner| owner.part == ITEM)?;
             let view = self.tree_view(owner.control)?;
             let rows = view.rows.as_ref()?;
-            if !rows.external_drop_kinds.contains(&payload.kind) {
-                return None;
-            }
-            let key = rows.by_node.get(&node)?;
-            view.model
-                .get(key)
-                .is_some_and(|entry| !entry.row.disabled)
-                .then_some(owner.control)
+            rows.external_drop_kinds
+                .contains(&payload.kind)
+                .then_some((owner.control, view))
         };
         let from_view = source.and_then(tree_owner);
         let to_view = tree_owner(target);
@@ -532,10 +579,12 @@ impl BaseRuntime {
             };
             return drag.allows(tree, target, zone);
         }
-        if let Some(ext_id) = external_target_owner(target) {
+        if let Some((ext_id, view)) = external_target_owner(target) {
             // Allow external transfer drops (including cross-tree drops when accepted as external).
             if from_view != Some(ext_id) {
-                return true;
+                return view
+                    .row_typed_key(target)
+                    .is_some_and(|key| view.model.allows_drop_target(key, zone));
             }
         }
         from_view.is_none() && to_view.is_none()
@@ -589,7 +638,7 @@ impl BaseRuntime {
                 return Some((id, control.root, tree_drop_value(&drag.keys, key, *zone)));
             }
             if rows.external_drop_kinds.contains(&payload.kind)
-                && view.model.get(key).is_some_and(|entry| !entry.row.disabled)
+                && view.model.allows_drop_target(key, *zone)
             {
                 return Some((
                     id,
@@ -630,7 +679,7 @@ impl BaseRuntime {
             for (key, parts) in &rows.live {
                 if let Some(entry) = view.model.get(key)
                     && !entry.row.expanded
-                    && !entry.row.disabled
+                    && view.model.allows_drop_target(key, DropZone::Inside)
                     && !entry.children.is_empty()
                     && let Some(token) = rows.pool.slot_token(key)
                 {
@@ -674,14 +723,18 @@ impl BaseRuntime {
             return;
         }
         let key = self.tree_view(id).and_then(|view| {
-            if !view.model.query.is_empty() {
+            if !view.model.query.is_empty()
+                || (!view.model.locked_rows.is_empty() && over_zone.is_none())
+            {
                 return None;
             }
             let rows = view.rows.as_ref()?;
             let key = rows.by_node.get(&target_node)?;
             let entry = view.model.get(key)?;
-            (!entry.row.expanded && !entry.row.disabled && !entry.children.is_empty())
-                .then(|| key.clone())
+            (!entry.row.expanded
+                && !entry.children.is_empty()
+                && view.model.allows_drop_target(key, DropZone::Inside))
+            .then(|| key.clone())
         });
         if let Some(key) = key {
             let _ = self.set_tree_row_expanded_by_key(tree, store, id, &key, true);

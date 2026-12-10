@@ -11,6 +11,7 @@ mod linked;
 #[cfg(test)]
 mod lint_tests;
 mod naming;
+mod numeric_direction;
 mod overlays;
 mod parts;
 mod styles;
@@ -162,8 +163,8 @@ fn skin_contracts<'a>(
         lint.state_conflict(conflict);
     }
     let mut diagnostics = controls::check_controls(&mut lint, index, tags, resize_cursors);
-    if types.is_some() {
-        lint.craft_layout(index);
+    if let Some(types) = types {
+        lint.craft_layout(index, types);
         lint.unused_imports(tags, index);
     }
     for hit in keyed::narrowed_bindings(blueprint, tags, types) {

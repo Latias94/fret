@@ -500,6 +500,28 @@ impl UiTree {
         if TRACE {
             self.trace_path(path);
         }
+        if let Some(id) = target.filter(|_| primary)
+            && !self.is_text_editing(id)
+            && self.is_text_input(id)
+            && self.can_interact_in(root, id, Interaction::Edit)
+            && self.current_text_edit(id).is_some_and(|edit| match &event {
+                ImePreedit { text, .. } => !text.is_empty() && edit.accepts_preedit(),
+                TextCommit(text) => !text.is_empty() && edit.accepts_direct_commit(),
+                KeyDown { stroke, .. } => {
+                    !stroke.modifiers.shortcut()
+                        && matches!(
+                            stroke.key,
+                            KeyCode::Character(_)
+                                | KeyCode::Backspace
+                                | KeyCode::Delete
+                                | KeyCode::Space
+                        )
+                }
+                _ => false,
+            })
+        {
+            let _ = self.begin_text(root, id);
+        }
         let editor = target
             .filter(|_| primary)
             .and_then(|id| self.selection_edit(id));

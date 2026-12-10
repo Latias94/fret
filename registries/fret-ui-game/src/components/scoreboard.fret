@@ -57,7 +57,11 @@ component ScoreboardCells(
     ) as export part row_ink: Skin<Paint, Typography> {
         HudLabel(
             label: rank,
-            w: clamp(0dp, 13%, $GameTokens.rank_width * $GameViewportTokens.scale),
+            w: clamp(
+                2.25rem * $GameViewportTokens.scale,
+                $GameTokens.rank_width * $GameViewportTokens.scale,
+                19%,
+            ),
             color: ink,
             role: header ? .columnheader : .cell,
             font_numeric: .tabular,
@@ -66,7 +70,11 @@ component ScoreboardCells(
         HudLabel(label: callsign, w: 1fr, color: ink, role: header ? .columnheader : .cell)
         HudLabel(
             label: kda,
-            w: clamp(0dp, 24%, $GameTokens.kda_width * $GameViewportTokens.scale),
+            w: clamp(
+                4.5rem * $GameViewportTokens.scale,
+                $GameTokens.kda_width * $GameViewportTokens.scale,
+                35%,
+            ),
             color: ink,
             role: header ? .columnheader : .cell,
             font_numeric: .tabular,
@@ -75,7 +83,11 @@ component ScoreboardCells(
         )
         HudLabel(
             label: ping,
-            w: clamp(0dp, 17%, $GameTokens.ping_width * $GameViewportTokens.scale),
+            w: clamp(
+                3.5rem * $GameViewportTokens.scale,
+                $GameTokens.ping_width * $GameViewportTokens.scale,
+                32%,
+            ),
             color: ink,
             role: header ? .columnheader : .cell,
             font_numeric: .tabular,

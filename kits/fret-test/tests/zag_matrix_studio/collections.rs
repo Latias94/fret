@@ -434,3 +434,105 @@ fn asset_grid_lift_rejection_and_drop_target_stay_distinct_until_cancel() {
             .any(|action| matches!(action, UiAction::DragDrop { .. }))
     );
 }
+
+#[test]
+fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
+    use fret_core::{KeyStroke, Modifiers};
+
+    let mut ui = mount(
+        r#"import "@fret-ui/studio/components/tree_outliner.fret"
+        state picked: List<RowKey> = ["row-00"]"#,
+        "TreeOutliner(selection <=> picked, view_height: 96)",
+        &[],
+    );
+    let control = ui.base.control(keyed(&ui, "outline")).unwrap();
+    ui.with_mount(|tree, store, base, mount| {
+        base.set_tree_view_skin(
+            tree,
+            store,
+            mount,
+            control,
+            TreeViewSkin::new(Arc::clone(mount.module()), "TreeOutlinerRow", 8).with_overscan(0),
+        )
+        .unwrap();
+    })
+    .unwrap();
+    let outline = keyed(&ui, "outline");
+    let surface = ui.root();
+    let key = |index| format!("row-{index:02}");
+    ui.base
+        .set_tree_view_rows(
+            &mut ui.tree,
+            &mut ui.store,
+            control,
+            (0..60).map(|index| TreeRow::new(key(index), key(index))),
+        )
+        .unwrap();
+    tick(&mut ui);
+    assert!(ui.tree.set_focus_in(surface, outline));
+    press(&mut ui, KeyCode::Home);
+    press(&mut ui, KeyCode::Arrow(NavDirection::Down));
+    let model = ui.base.tree_view(control).unwrap();
+    let mounted_before: Vec<_> = (0..60)
+        .filter(|&index| model.row_node(&key(index)).is_some())
+        .collect();
+    assert!(mounted_before.len() < 60);
+    let stroke = KeyStroke::logical(
+        KeyCode::PageDown,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    let mut active = ui
+        .tree
+        .semantic_node(outline)
+        .unwrap()
+        .active_descendant
+        .and_then(|node| ui.tree.occupant_id(node));
+    for _ in 0..8 {
+        assert!(
+            ui.dispatch(InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false
+            })
+            .consumed
+        );
+        ui.dispatch(InputEvent::KeyUp {
+            stroke: stroke.clone(),
+        });
+        tick(&mut ui);
+        tick(&mut ui);
+        let next = ui
+            .tree
+            .semantic_node(outline)
+            .unwrap()
+            .active_descendant
+            .and_then(|node| ui.tree.occupant_id(node));
+        assert_ne!(active, next);
+        active = next;
+        if !mounted_before.iter().any(|&index| {
+            ui.base
+                .tree_view(control)
+                .unwrap()
+                .row_node(&key(index))
+                .and_then(|node| ui.tree.occupant_id(node))
+                == active
+        }) {
+            break;
+        }
+    }
+    let semantic = ui.tree.semantic_node(outline).unwrap();
+    let target = semantic.active_descendant.unwrap();
+    let model = ui.base.tree_view(control).unwrap();
+    let index = (0..60)
+        .find(|&index| model.row_node(&key(index)) == Some(target))
+        .unwrap();
+    assert!(!mounted_before.contains(&index));
+    let native = AccessFrame::read(&ui);
+    assert_eq!(
+        native.node(outline).active_descendant(),
+        Some(native.id(target))
+    );
+    assert_eq!(ui.tree.focused(), Some(outline));
+}

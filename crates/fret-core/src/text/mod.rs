@@ -483,6 +483,7 @@ records! {
     pub struct TextEditState {
         document: TextDocument, occupant_epoch: OccupantEpoch, editor_incarnation: u64,
         config: Option<TextEditConfig>, original: Option<SmolStr>,
+        pending_change_echoes: std::collections::VecDeque<SmolStr>,
         selectable: bool, selection_gesture: Option<SelectionGesture>,
         preferred_x: Option<f32>, published: bool, viewport: EditViewport,
         ime_commit: ime::ImeCommitState, ime_epoch: u64, text_run_epoch: u64,

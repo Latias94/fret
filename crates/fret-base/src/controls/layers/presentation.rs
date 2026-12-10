@@ -344,6 +344,7 @@ impl BaseRuntime {
         layers.reconcile_swipe(tree, content);
         if layers.content != content {
             if let Some(previous) = layers.content {
+                tree.set_control_description_anchor(previous, None);
                 tree.unregister_layer(previous);
             }
             layers.restore_popover_autofocus(tree);
@@ -358,6 +359,7 @@ impl BaseRuntime {
         let Some(content) = content else {
             self.anchored_overlays.remove(&id);
             self.timed.remove(&id);
+            self.sync_wrapped_trigger(tree, id);
             return;
         };
         let surface = layers.surface(tree, root);
@@ -429,7 +431,10 @@ impl BaseRuntime {
         {
             layers.retired = true;
         }
-        if (requested || layers.truncation.is_some())
+        if (requested
+            || layers.truncation.is_some()
+            || layers.hover.waiting_for_group
+            || layers.trigger_wrapper)
             && !layers.retired
             && (layers.modal() || !layers.requires_trigger() || trigger.is_some())
         {
@@ -448,6 +453,14 @@ impl BaseRuntime {
                 }));
         if !available && layers.hover_kind() && layers.hover.automatic {
             layers.hover.lose_trigger();
+        } else if available
+            && requested
+            && layers.hover.unavailable_close
+            && layers.trigger.is_some()
+            && layers.trigger == trigger_identity
+            && !draft_busy
+        {
+            layers.hover.unavailable_close = false;
         }
         layers.anchor_hidden = requested
             && !layers.modal()
@@ -582,6 +595,7 @@ impl BaseRuntime {
         if layers.modal() && presented && !live {
             self.validate_pending_layer_closes(tree, surface);
         }
+        self.sync_wrapped_trigger(tree, id);
     }
 
     /// Reconciles overlay anchors after the surface's scroll or layout geometry changes.
@@ -629,6 +643,7 @@ impl BaseRuntime {
                         != trigger.is_some_and(|node| !anchor_visible(tree, owner, node)));
                 (opening != layers.opening
                     || opening.is_some_and(|opening| opening.surface != owner)
+                    || layers.find_wrapped_trigger(tree, trigger) != layers.wrapped_trigger
                     || layers.modal_exit_changed(tree, control)
                     || layers.lost_swipe_capture(tree)
                     || anchor_changed)
@@ -683,7 +698,12 @@ impl BaseRuntime {
 
     pub(in crate::runtime) fn retire_layers(&mut self, tree: &mut UiTree, id: ControlId) {
         self.anchored_overlays.remove(&id);
+        let mut wrapped_popup = None;
         if let Behavior::Layers(layers) = &mut self.controls[id].behavior {
+            let wrapped_trigger = layers.wrapped_trigger.take();
+            if layers.kind != ControlKind::Tooltip {
+                wrapped_popup = wrapped_trigger;
+            }
             layers.restore_popover_autofocus(tree);
             if let Some(target) = layers.spring_target.take() {
                 self.spring_loads.remove(&target);
@@ -694,8 +714,12 @@ impl BaseRuntime {
                 tree.set_touch_drag(node, false);
             }
             if let Some(content) = layers.content {
+                tree.set_control_description_anchor(content, None);
                 tree.unregister_layer(content);
             }
+        }
+        if let Some(target) = wrapped_popup {
+            self.clear_wrapped_popup(tree, target);
         }
         self.timed.remove(&id);
     }

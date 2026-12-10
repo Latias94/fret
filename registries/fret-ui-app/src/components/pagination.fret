@@ -45,6 +45,7 @@ export component Pagination(
             role: .status,
             color: $AppTokens.text.secondary,
             font_numeric: .tabular,
+            direction: .ltr,
             selectable: false,
         ) as export part page: Skin<Paint, Typography>
         Button(

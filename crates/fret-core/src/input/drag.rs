@@ -301,6 +301,7 @@ impl Default for DragCompletions {
 struct OriginLease {
     source: OccupantId,
     surface: NodeId,
+    seat: SeatId,
     generation: u64,
 }
 
@@ -309,13 +310,14 @@ impl DragCompletions {
         apply(&mut self.0.lock().unwrap_or_else(|error| error.into_inner()))
     }
 
-    fn admit(&self, source: OccupantId, surface: NodeId) -> Option<(usize, u64)> {
+    fn admit(&self, source: OccupantId, surface: NodeId, seat: SeatId) -> Option<(usize, u64)> {
         self.with_state(|state| {
             let slot = state.live.iter().position(Option::is_none)?;
             state.generation = state.generation.wrapping_add(1);
             state.live[slot] = Some(OriginLease {
                 source,
                 surface,
+                seat,
                 generation: state.generation,
             });
             Some((slot, state.generation))
@@ -686,7 +688,9 @@ impl UiTree {
                 target,
                 Interaction::Pointer,
             )
-            || !self.input_route_policy(transfer.root, target).allows_ui()
+            || !self
+                .input_route_policy_for_seat(transfer.root, transfer.session.seat, target)
+                .allows_ui()
             || self.spring_event(transfer, target) != Some(spring)
             || !self.input.spring_load_targets.contains_key(&target)
             || !transfer.session.is_live()
@@ -709,7 +713,12 @@ impl UiTree {
             (hit, over)
         } else {
             let options = DispatchOptions::default();
-            let current = self.drag_pointer_at(transfer.root, position.point, options);
+            let current = self.drag_pointer_at(
+                transfer.root,
+                transfer.session.seat,
+                position.point,
+                options,
+            );
             (
                 current.hit,
                 self.pick_drag_target(transfer.root, current, &transfer.session, options),
@@ -1459,7 +1468,8 @@ impl UiTree {
             }
             self.track_button_for(root, device, pointer, PointerPhase::Down(button), None);
         }
-        let position = self.drag_pointer_at(root, point, DispatchOptions::default());
+        let position =
+            self.drag_pointer_at(root, self.event_seat(), point, DispatchOptions::default());
         if let Some(transfer) = self.input.arena.transfer_mut(id) {
             transfer.position = Some(position);
         }
@@ -1724,9 +1734,15 @@ impl UiTree {
         if let Some(inbox) = &self.input.drag_completions {
             inbox.retire(|lease| {
                 !self
-                    .input_route_policy(lease.surface, lease.source.node)
+                    .input_route_policy_for_seat(lease.surface, lease.seat, lease.source.node)
                     .allows_ui()
             });
+        }
+    }
+
+    pub(super) fn retire_seat_drag_sources(&self, seat: SeatId) {
+        if let Some(inbox) = &self.input.drag_completions {
+            inbox.retire(|lease| lease.seat == seat);
         }
     }
 
@@ -1917,7 +1933,7 @@ impl UiTree {
         let Some(inbox) = &self.input.drag_completions else {
             return;
         };
-        let Some((slot, generation)) = inbox.admit(source, root) else {
+        let Some((slot, generation)) = inbox.admit(source, root, sequence.seat) else {
             return;
         };
         let preview = config.preview.clone();
@@ -1975,25 +1991,26 @@ impl UiTree {
         allowed: impl Fn(NodeId, DropZone, &DropTarget) -> bool,
     ) -> Option<DropHit> {
         let hit = self.layer_hit::<false>(root, point, filter).0?;
-        self.drop_target_from_hit(root, hit, point, kind, allowed)
+        self.drop_target_from_hit(root, self.event_seat(), hit, point, kind, allowed)
     }
 
     fn drop_target_from_hit(
         &self,
         root: NodeId,
+        seat: SeatId,
         hit: NodeId,
         point: [f32; 2],
         kind: DragKindId,
         allowed: impl Fn(NodeId, DropZone, &DropTarget) -> bool,
     ) -> Option<DropHit> {
-        if self.input_route_policy(root, hit) == InputRoutePolicy::EngineOnly {
+        if self.input_route_policy_for_seat(root, seat, hit) == InputRoutePolicy::EngineOnly {
             return None;
         }
         let drop_hit = |id| {
             let target = self.drop_target(id)?;
             if !target.accepts.contains(&kind)
                 || self.eligibility(id).is_disabled()
-                || self.input_route_policy(root, id) == InputRoutePolicy::EngineOnly
+                || self.input_route_policy_for_seat(root, seat, id) == InputRoutePolicy::EngineOnly
             {
                 return None;
             }
@@ -2085,7 +2102,7 @@ impl UiTree {
             self.cancel_transfer(id);
             return;
         }
-        let position = self.drag_pointer_at(root, point, options);
+        let position = self.drag_pointer_at(root, transfer.session.seat, point, options);
         let over = self.pick_drag_target(root, position, &transfer.session, options);
         if let Some(transfer) = self.input.arena.transfer_mut(id) {
             transfer.position = Some(position);
@@ -2123,6 +2140,7 @@ impl UiTree {
     fn drag_pointer_at(
         &self,
         root: NodeId,
+        seat: SeatId,
         point: [f32; 2],
         options: DispatchOptions<'_>,
     ) -> DragPointer {
@@ -2130,7 +2148,7 @@ impl UiTree {
         DragPointer {
             point,
             hit: hit.filter(|&target| {
-                self.input_route_policy(root, target) != InputRoutePolicy::EngineOnly
+                self.input_route_policy_for_seat(root, seat, target) != InputRoutePolicy::EngineOnly
             }),
             needs_rehit: false,
             hit_filtered: options.hit_filter.is_some(),
@@ -2148,6 +2166,7 @@ impl UiTree {
         let source = self.local_drag_source(drag);
         self.drop_target_from_hit(
             root,
+            drag.seat,
             position.hit?,
             position.point,
             drag.payload.kind,
@@ -2269,7 +2288,7 @@ impl UiTree {
                     .and_then(|transfer| transfer.over)
             }
             PointerPhase::Up(button) if button == key.button => {
-                let position = self.drag_pointer_at(root, point, options);
+                let position = self.drag_pointer_at(root, seat, point, options);
                 let over = self.pick_drag_target(root, position, &transfer.session, options);
                 let source = self.local_drag_source(&transfer.session);
                 let _ = self.release_gesture(id, point, self.input_time_ns(), false);
@@ -2626,7 +2645,7 @@ mod tests {
                 .drag_completions
                 .as_ref()
                 .unwrap()
-                .admit(tree.occupant_id(id).unwrap(), id)
+                .admit(tree.occupant_id(id).unwrap(), id, SeatId::PRIMARY)
                 .unwrap();
             sources.push(id);
         }

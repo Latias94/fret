@@ -175,6 +175,48 @@ fn select_drag_inside_dialog_flips_and_reopens_with_a_fresh_layer_generation() {
 }
 
 #[test]
+fn official_drawer_swipe_waits_for_close_receipt_and_restores_the_opener() {
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/edge_overlays.fret"
+extern shown: Bool
+template Main {
+    col { width: 100%; height: 100%; align-items: "start"; padding: 12px
+        Drawer(open <=> shown) { box { height: 160px } }
+    }
+}
+"#,
+        &[("shown", false.into())],
+    );
+    let opener = part(&ui, "drawer", "trigger");
+    focus(&mut ui, opener);
+    assert!(press(&mut ui, KeyCode::Enter).consumed);
+    let open = commit(&mut ui, "shown", true.into());
+    accept(&mut ui, &open, true.into());
+    ui.pump_until_settled().unwrap();
+    let panel = part(&ui, "drawer", "content");
+    let generation = ui.tree.layer_open_generation(panel).unwrap();
+    let start = center(&ui, part(&ui, "drawer", "handle"));
+    let end = [start[0], start[1] + 144.0];
+    let touch = PointerId::Touch(1);
+    ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(touch, start));
+    ui.dispatch(PointerPhase::Move([0.0, 144.0]).at(touch, end));
+    frame(&mut ui);
+    assert_eq!(ui.tree.state_attr(panel, "data-swipe-offset"), Some("144"));
+    assert!(ui.take_output().actions.is_empty());
+    ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(touch, end));
+    let close = commit(&mut ui, "shown", false.into());
+    assert_eq!(ui.tree.layer_open_generation(panel), Some(generation));
+    accept(&mut ui, &close, false.into());
+    ui.pump_until_settled().unwrap();
+    assert!(ui.tree.layer_open_generation(panel).is_none());
+    assert!(ui.tree.pointer_capture(touch).is_none());
+    assert_eq!(ui.tree.focused(), Some(opener));
+    assert!(ui.take_output().actions.is_empty());
+}
+
+#[test]
 fn tooltip_reopen_preserves_exit_opacity_and_the_trigger_description_relation() {
     let mut ui = mount(
         r#"@fret(1)
@@ -471,4 +513,74 @@ fn toast_rtl_swipe_dismisses_to_logical_end_after_hover_focus_and_blur_pause() {
     }
     assert_eq!(timer_wake(&ui), WakeDemand::Parked);
     assert!(ui.take_output().actions.is_empty());
+}
+
+#[test]
+fn official_overlays_dismiss_only_on_a_complete_outside_mouse_press() {
+    for (tag, invocation, dismisses) in [
+        ("dialog", "Dialog(open <=> shown)", true),
+        ("alert_dialog", "AlertDialog(open <=> shown)", false),
+        ("drawer", "Drawer(open <=> shown)", true),
+        ("popover", "Popover(open <=> shown, title: \"Tools\")", true),
+        (
+            "menu",
+            "Menu(open <=> shown, items: [{ id: \"one\", label: \"Export\" }])",
+            true,
+        ),
+    ] {
+        let source = format!(
+            r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/dialog.fret"
+import "@fret-ui/app/components/confirm_dialog.fret"
+import "@fret-ui/app/components/edge_overlays.fret"
+import "@fret-ui/app/components/popover.fret"
+import "@fret-ui/app/components/menu.fret"
+extern shown: Bool
+export template Main {{
+    col {{ width: 100%; height: 100%; padding: 24px; align-items: "start"
+        {invocation}
+    }}
+}}
+"#
+        );
+        let mut ui = mount_at(&source, &[("shown", true.into())], (760.0, 520.0), |env| {
+            env.reduced_motion = Some(true)
+        });
+        let content = part(&ui, tag, "content");
+        let inside = center(&ui, content);
+        let outside = [740.0, 12.0];
+        let generation = ui.tree.layer_open_generation(content).unwrap();
+        for (start, end) in [(inside, outside), (outside, inside)] {
+            ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, start));
+            super::move_pointer(&mut ui, PointerId::Mouse, start, end);
+            ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, end));
+            frame(&mut ui);
+            assert_eq!(
+                ui.tree.layer_open_generation(content),
+                Some(generation),
+                "{tag}"
+            );
+            assert!(ui.take_output().actions.is_empty(), "{tag}");
+        }
+        ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, outside));
+        assert!(
+            ui.take_output().actions.is_empty(),
+            "{tag} cannot dismiss on mouse down"
+        );
+        ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, outside));
+        frame(&mut ui);
+        if dismisses {
+            let write = commit(&mut ui, "shown", false.into());
+            accept(&mut ui, &write, false.into());
+            assert!(ui.tree.layer_open_generation(content).is_none(), "{tag}");
+        } else {
+            assert_eq!(
+                ui.tree.layer_open_generation(content),
+                Some(generation),
+                "{tag}"
+            );
+            assert!(ui.take_output().actions.is_empty(), "{tag}");
+        }
+    }
 }

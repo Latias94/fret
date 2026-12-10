@@ -1637,11 +1637,7 @@ impl UiTree {
     fn apply_live_text_value(&mut self, id: NodeId, value: &UiValue) -> bool {
         let edit = &self.text_edits[id];
         let accepts_update = self.write_binding(id, "value").map_or_else(
-            || {
-                edit.config().is_some()
-                    && !edit.composing()
-                    && edit.is_controlled_text_echo(edit.draft())
-            },
+            || edit.config().is_some() && !edit.composing() && edit.is_draft_unmodified(),
             |binding| binding.commit == crate::CommitPolicy::Change,
         );
         if !accepts_update {
@@ -1653,7 +1649,7 @@ impl UiTree {
             return false;
         };
         let edit = &mut self.text_edits[id];
-        if edit.is_controlled_text_echo(&next) {
+        if edit.consume_controlled_text_echo(&next) {
             return false;
         }
         edit.sync_external_authoritative(next);

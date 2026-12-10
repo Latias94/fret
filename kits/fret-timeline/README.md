@@ -22,9 +22,10 @@ edge. A time edit that would cross a neighbor or exceed the curve's domain retai
 valid Live state across the affected tracks.
 
 `commit_edit` submits a single changed `TimelineTransaction` to the host's `TransactionSink`.
-Escape, capture loss, and sink rejection restore the Begin state. The host can apply a batch
-with `TimelineSnapshot::apply_transaction` and replay it forwards or backwards for Undo and
-Redo. When the host canonicalizes a proposal or replaces the document, pass the resulting
+Escape, capture loss, and sink rejection restore the Begin state. Apply a new proposal with
+`TimelineSnapshot::apply_transaction`, which rejects the batch if any affected track is locked.
+Use `TimelineSnapshot::replay_transaction` in either direction for Undo and Redo. When the host
+canonicalizes a proposal or replaces the document, pass the resulting
 snapshot and its increasing document revision to `sync_authoritative_snapshot`. This keeps
 the axes, group expansion, reading position, and surviving selections. A newer snapshot can
 be retried after a busy gesture ends. Scrubbing returns `ScrubEvent` phases for the host

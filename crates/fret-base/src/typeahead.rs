@@ -1,4 +1,10 @@
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
+
+use unicode_segmentation::UnicodeSegmentation;
+
+mod unicode_data;
+
+use unicode_data::{CANONICAL_DECOMPOSITIONS, CASE_FOLDS, COMBINING_CLASSES};
 
 use fret_core::{
     CollectionTopology, InputEvent, KeyCode, NodeId, OccupantId, UiTree, input::ControlKeys,
@@ -62,8 +68,8 @@ impl Typeahead {
             return false;
         }
         let repeated = text != " "
-            && text.chars().count() == 1
-            && self.query.chars().count() == 1
+            && single_grapheme(text)
+            && single_grapheme(&self.query)
             && fold_case(&self.query) == fold_case(text);
         self.start_after_current = self.query.is_empty() || repeated;
         if !repeated {
@@ -108,7 +114,8 @@ impl Typeahead {
         let query = fold_case(&self.query);
         let mut matches = |key: &&K| {
             topology.eligibility(key).is_focusable()
-                && label(key).is_some_and(|label| fold_case(label.as_ref()).starts_with(&query))
+                && label(key)
+                    .is_some_and(|label| fold_case(label.as_ref()).starts_with(query.as_ref()))
         };
         topology
             .presentation_order()
@@ -133,7 +140,7 @@ impl Typeahead {
             .map_or(0, |index| index + usize::from(self.start_after_current));
         let query = fold_case(&self.query);
         (start..len).chain(0..start).find(|&index| {
-            label(index).is_some_and(|label| fold_case(label.as_ref()).starts_with(&query))
+            label(index).is_some_and(|label| fold_case(label.as_ref()).starts_with(query.as_ref()))
         })
     }
 
@@ -179,13 +186,89 @@ impl Typeahead {
     }
 }
 
-fn fold_case(text: &str) -> String {
-    let lower = text.to_lowercase();
-    if lower.contains(['ς', 'ß']) {
-        lower.replace('ς', "σ").replace('ß', "ss")
-    } else {
-        lower
+fn single_grapheme(text: &str) -> bool {
+    let mut graphemes = text.graphemes(true);
+    graphemes.next().is_some() && graphemes.next().is_none()
+}
+
+fn fold_case(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(text.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(text)
+        };
     }
+    // Unicode canonical caseless matching: NFD(toCasefold(NFD(text))).
+    let decomposed = decompose(text.chars());
+    let folded = decompose(decomposed.into_iter().flat_map(|character| {
+        lookup(CASE_FOLDS, character).map_or_else(
+            || Fold::Unchanged(Some(character)),
+            |mapped| Fold::Mapped(mapped.chars()),
+        )
+    }));
+    Cow::Owned(folded.into_iter().collect())
+}
+
+enum Fold {
+    Unchanged(Option<char>),
+    Mapped(std::str::Chars<'static>),
+}
+
+impl Iterator for Fold {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        match self {
+            Self::Unchanged(character) => character.take(),
+            Self::Mapped(characters) => characters.next(),
+        }
+    }
+}
+
+fn decompose(characters: impl Iterator<Item = char>) -> Vec<char> {
+    let mut output = Vec::new();
+    for character in characters {
+        if let Some(syllable) = (character as u32)
+            .checked_sub(0xac00)
+            .filter(|&index| index < 11172)
+        {
+            let leading = char::from_u32(0x1100 + syllable / 588);
+            let vowel = char::from_u32(0x1161 + syllable % 588 / 28);
+            let trailing = (syllable % 28 != 0)
+                .then(|| char::from_u32(0x11a7 + syllable % 28))
+                .flatten();
+            output.extend([leading, vowel, trailing].into_iter().flatten());
+        } else if let Some(mapped) = lookup(CANONICAL_DECOMPOSITIONS, character) {
+            output.extend(mapped.chars());
+        } else {
+            output.push(character);
+        }
+    }
+    let mut start = 0;
+    for index in 0..output.len() {
+        if combining_class(output[index]) == 0 {
+            output[start..index].sort_by_key(|&character| combining_class(character));
+            start = index + 1;
+        }
+    }
+    output[start..].sort_by_key(|&character| combining_class(character));
+    output
+}
+
+fn lookup(table: &[(char, &'static str)], character: char) -> Option<&'static str> {
+    table
+        .binary_search_by_key(&character, |&(key, _)| key)
+        .ok()
+        .map(|index| table[index].1)
+}
+
+fn combining_class(character: char) -> u8 {
+    let index = COMBINING_CLASSES.partition_point(|&(_, end, _)| end < character);
+    COMBINING_CLASSES
+        .get(index)
+        .filter(|&&(start, _, _)| start <= character)
+        .map_or(0, |&(_, _, class)| class)
 }
 
 #[cfg(test)]
@@ -272,6 +355,22 @@ mod tests {
         matcher.clear();
         assert!(matcher.push(Duration::ZERO, "İS"));
         assert_eq!(matcher.find(4, None, |index| Some(labels[index])), Some(3));
+    }
+
+    #[test]
+    fn canonical_composition_matches_labels_and_repeated_prefixes() {
+        let labels = ["Éclair", "École"];
+        let mut matcher = Typeahead::default();
+        assert!(matcher.push(Duration::ZERO, "E\u{0301}"));
+        assert_eq!(
+            matcher.find(labels.len(), None, |index| Some(labels[index])),
+            Some(0)
+        );
+        assert!(matcher.push(Duration::from_millis(100), "é"));
+        assert_eq!(
+            matcher.find(labels.len(), Some(0), |index| Some(labels[index])),
+            Some(1)
+        );
     }
 
     #[test]

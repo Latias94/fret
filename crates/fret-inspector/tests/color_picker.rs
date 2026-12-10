@@ -1,7 +1,9 @@
+use std::borrow::Cow;
+
 use fret_core::{
-    ChangeReason, ChangeSource, CoreEditProposal, EditPhase, InputEvent, InputResponse, KeyCode,
-    KeyStroke, Modifiers, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId,
-    TransactionId, UiAction, UiTree, UiValue, WriterAuthority,
+    ActiveInputDevice, ChangeReason, ChangeSource, CoreEditProposal, EditPhase, InputEvent,
+    InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton, PointerId,
+    PseudoState, SeatId, TransactionId, UiAction, UiTree, UiValue, WriterAuthority,
     input::PointerPhase,
     layout::{Display, LayoutPass, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
@@ -9,14 +11,19 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore,
+    DataStore, FieldKind, UiReflect, UiSchema,
     frame::{EditSettlement, SettlementOutcome},
-    parse_blueprint,
+    fret_schema, parse_blueprint,
     patch::{MountOptions, MountedBlueprint, patch_blueprint},
 };
-use fret_inspector::color::{
-    ColorEdit, ColorNumber, ColorPicker, ColorPickerController, ColorPickerEvent, ColorPickerParts,
-    ColorPlane, ColorReadout, EV_SOFT_RANGE, EV_STEP, EyedropperRequest,
+use fret_inspector::{
+    DocumentEdit, DocumentId, EditHistory, EditReceipt, InspectorController, InspectorTargets,
+    ReflectedSink, TargetId, TargetRef, TransactionSink,
+    color::{
+        ColorEdit, ColorEditKind, ColorNumber, ColorPicker, ColorPickerController,
+        ColorPickerEvent, ColorPickerParts, ColorPlane, ColorReadout, EV_SOFT_RANGE, EV_STEP,
+        EyedropperRequest,
+    },
 };
 use fret_render::{Color, DrawCmd, DrawList, MaterialId};
 
@@ -227,6 +234,169 @@ impl Skin {
             panic!("expected an eyedropper request")
         };
         *request
+    }
+}
+
+const DOCUMENT: DocumentId = DocumentId(1);
+
+struct Tint(Color);
+
+impl UiReflect for Tint {
+    fn schema(&self) -> Cow<'static, UiSchema> {
+        Cow::Owned(fret_schema!("Material"; "tint" => "Tint", FieldKind::Color;))
+    }
+
+    fn get_field(&self, path: &str) -> Option<UiValue> {
+        (path == "tint").then_some(self.0.into())
+    }
+
+    fn set_field(&mut self, path: &str, value: UiValue) -> bool {
+        let Some(color) = value.as_color().filter(|_| path == "tint") else {
+            return false;
+        };
+        self.0 = color;
+        true
+    }
+}
+
+struct Tints([Tint; 2]);
+
+impl InspectorTargets for Tints {
+    fn resolve(&self, target: TargetRef) -> Option<&dyn UiReflect> {
+        Some(
+            self.0
+                .get(usize::try_from(target.target.0).ok()?)
+                .filter(|_| target.document == DOCUMENT)?,
+        )
+    }
+
+    fn resolve_mut(&mut self, target: TargetRef) -> Option<&mut dyn UiReflect> {
+        Some(
+            self.0
+                .get_mut(usize::try_from(target.target.0).ok()?)
+                .filter(|_| target.document == DOCUMENT)?,
+        )
+    }
+}
+
+fn commit_tint_text(
+    skin: &mut Skin,
+    targets: &mut Tints,
+    history: &mut EditHistory<DocumentEdit>,
+    (editor, text): (&str, &str),
+) -> (ColorEdit, EditReceipt) {
+    let mut inspector = InspectorController::default();
+    inspector.set_selection(DOCUMENT, [TargetId(0), TargetId(1)]);
+    inspector.refresh(targets);
+    let target = inspector
+        .capture_color_target("tint", &skin.tree, &skin.mount, skin.picker.parts().root())
+        .unwrap();
+    skin.draft(editor, text);
+    skin.key(KeyCode::Enter);
+    let events = skin.events();
+    let [ColorPickerEvent::Edit(edit)] = events.as_slice() else {
+        panic!("expected one color edit from the text commit");
+    };
+    let edit = *edit;
+    assert_eq!(edit.phase, EditPhase::Commit);
+    let mut reflected = ReflectedSink(targets);
+    let receipt = inspector
+        .route_color_edit(
+            &target,
+            &skin.tree,
+            &skin.mount,
+            edit,
+            &mut history.recording(&mut reflected),
+        )
+        .unwrap()
+        .unwrap();
+    (edit, receipt)
+}
+
+#[test]
+fn multiselect_hex_distinguishes_rgb_and_rgba_in_both_lengths() {
+    let baseline = [HDR, Color::from_linear(0.7, 2.0, 0.1, 0.8)];
+    for (hex, rgb_only) in [
+        ("#376", true),
+        ("#337766", true),
+        ("#376C", false),
+        ("#337766CC", false),
+    ] {
+        let mut skin = Skin::new();
+        let mut targets = Tints(baseline.map(Tint));
+        let mut history = EditHistory::default();
+        let (edit, receipt) =
+            commit_tint_text(&mut skin, &mut targets, &mut history, ("notation", hex));
+        let parsed = Color::from_hex(hex).unwrap();
+        assert_eq!(
+            edit.kind,
+            if rgb_only {
+                ColorEditKind::RgbOnly
+            } else {
+                ColorEditKind::OneShot
+            }
+        );
+        assert_eq!(receipt.applied.changes.len(), 2);
+        assert_eq!(
+            targets.0.each_ref().map(|tint| tint.0),
+            baseline.map(|color| Color {
+                a: if rgb_only { color.a } else { parsed.a },
+                ..parsed
+            }),
+            "{hex}"
+        );
+        assert_eq!(history.undo_len(), 1);
+        assert!(
+            history
+                .try_undo(|edits| ReflectedSink(&mut targets)
+                    .apply(edits[0].reversed())
+                    .map(drop))
+                .unwrap()
+        );
+        assert_eq!(targets.0.each_ref().map(|tint| tint.0), baseline);
+    }
+}
+
+#[test]
+fn multiselect_alpha_commits_the_displayed_value_and_omits_noop_undo() {
+    for text in ["0.25", "0.250"] {
+        let first = Color { a: 0.25, ..HDR };
+        let second = Color::from_linear(0.7, 2.0, 0.1, 0.8);
+        let mut skin = Skin::new();
+        skin.picker
+            .replace_color(&mut skin.tree, &mut skin.store, first)
+            .unwrap();
+        skin.flush();
+        assert_eq!(
+            skin.tree.text_edit(skin.node("alpha")).unwrap().draft(),
+            "0.25"
+        );
+        let mut targets = Tints([first, second].map(Tint));
+        let mut history = EditHistory::default();
+
+        let (edit, receipt) =
+            commit_tint_text(&mut skin, &mut targets, &mut history, ("alpha", text));
+        assert_eq!(edit.kind, ColorEditKind::Alpha { session: false });
+        assert_eq!((edit.before, edit.after), (first, first));
+        assert_eq!(receipt.applied.changes.len(), 1);
+        assert_eq!(receipt.applied.changes[0].target.target, TargetId(1));
+        assert_eq!(
+            targets.0.each_ref().map(|tint| tint.0),
+            [first, Color { a: 0.25, ..second }]
+        );
+        assert_eq!(history.undo_len(), 1);
+
+        let (_, receipt) = commit_tint_text(&mut skin, &mut targets, &mut history, ("alpha", text));
+        assert!(receipt.applied.changes.is_empty());
+        assert_eq!(history.undo_len(), 1);
+        assert!(
+            history
+                .try_undo(|edits| ReflectedSink(&mut targets)
+                    .apply(edits[0].reversed())
+                    .map(drop))
+                .unwrap()
+        );
+        assert_eq!(targets.0.each_ref().map(|tint| tint.0), [first, second]);
     }
 }
 
@@ -1001,5 +1171,87 @@ fn color_drag_cancels_on_reconcile_when_open_picker_becomes_uneditable() {
                 ..
             })]
         ));
+    }
+}
+
+#[test]
+fn eyedropper_cancels_once_when_its_seat_mount_or_editability_retires() {
+    const SEAT: SeatId = SeatId(7);
+    for revoked in ["disabled", "read-only", "plane", "seat", "mount"] {
+        for reconcile_first in [false, true] {
+            let mut skin = Skin::new();
+            let surface = skin.mount.root();
+            let button = skin.node("sample");
+            assert!(skin.tree.set_focus_for_seat(surface, SEAT, button));
+            skin.send(InputEvent::Confirm {
+                device: ActiveInputDevice::Gamepad,
+                seat: SEAT,
+            });
+            let events = skin.events();
+            let [ColorPickerEvent::EyedropperRequested(request)] = events.as_slice() else {
+                panic!("expected an eyedropper request from the secondary seat");
+            };
+            assert_eq!(skin.value("sampling").as_bool(), Some(true));
+
+            match revoked {
+                "seat" => skin.tree.retire_input_seat(SEAT),
+                "mount" => assert!(skin.tree.retire_occupant(surface).is_some()),
+                _ => {
+                    let (node, prop) = match revoked {
+                        "plane" => (skin.node("sheet"), "read-only"),
+                        prop => (skin.picker.parts().root(), prop),
+                    };
+                    assert!(
+                        skin.tree
+                            .node_mut(node)
+                            .unwrap()
+                            .apply_property(prop, &true.into())
+                    );
+                }
+            }
+            if reconcile_first {
+                skin.picker
+                    .reconcile(
+                        &mut skin.tree,
+                        &mut skin.store,
+                        &skin.mount,
+                        &Default::default(),
+                    )
+                    .unwrap();
+                assert_eq!(skin.value("sampling").as_bool(), Some(false), "{revoked}");
+                assert_eq!(
+                    skin.events(),
+                    [ColorPickerEvent::EyedropperCancelled(*request)],
+                    "{revoked}"
+                );
+            }
+            assert!(
+                !skin
+                    .picker
+                    .resolve_eyedropper(&skin.tree, &mut skin.store, *request, Some(Color::WHITE))
+                    .unwrap(),
+                "{revoked}"
+            );
+            if reconcile_first {
+                assert!(skin.events().is_empty(), "{revoked}");
+            } else {
+                assert_eq!(
+                    skin.events(),
+                    [ColorPickerEvent::EyedropperCancelled(*request)],
+                    "{revoked}"
+                );
+            }
+            assert_eq!(skin.color(), HDR, "{revoked}");
+            assert_eq!(skin.value("sampling").as_bool(), Some(false), "{revoked}");
+            skin.picker
+                .reconcile(
+                    &mut skin.tree,
+                    &mut skin.store,
+                    &skin.mount,
+                    &Default::default(),
+                )
+                .unwrap();
+            assert!(skin.events().is_empty(), "{revoked}");
+        }
     }
 }

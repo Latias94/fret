@@ -2877,3 +2877,219 @@ fn builtin_provider_loads_hud_index_directly() {
         );
     }
 }
+
+#[test]
+fn mounted_hdr_picker_routes_per_target_channels_and_retires_stale_gestures() {
+    use fret_inspector::{DocumentEdit, EditHistory};
+
+    let originals = [
+        Color::from_linear(2.0, 0.5, 0.25, 0.4),
+        Color::from_linear(3.0, 0.25, 0.5, 0.6),
+    ];
+    let mut targets = inspector_color::TintTargets::new();
+    for (target, color) in targets.0.iter_mut().zip(originals) {
+        target.override_color = Some(color);
+    }
+    let mut inspector = InspectorController::default();
+    inspector.set_selection(DocumentId(1), [TargetId(0), TargetId(1)]);
+    inspector.refresh(&targets);
+    let mut ui = mount(
+        r#"import "@fret-ui/studio/components/workbench_color_picker.fret"
+        import "@fret-ui/studio/themes/dark.fret""#,
+        r#"WorkbenchColorPicker(color: #6dc9e0, label: "Tint", material: null, mixed: true)"#,
+        DataStore::new(),
+        (540.0, 620.0),
+    );
+    let surface = ui.root();
+    let root = node(&ui, "color-picker-panel");
+    let mut picker = ui
+        .with_mount(|tree, store, _, mount| {
+            let mut picker = ColorPickerController::attach(
+                tree,
+                store,
+                mount,
+                root,
+                ColorPicker::new(originals[0]).unwrap(),
+            )
+            .unwrap();
+            picker.open(tree, store).unwrap();
+            assert!(mount.set_local(
+                store,
+                mount.instance(root).unwrap(),
+                "popup_open",
+                true.into()
+            ));
+            picker
+        })
+        .unwrap();
+    pump(&mut ui);
+    let target = inspector
+        .capture_color_target("tint", &ui.tree, ui.mounted().unwrap(), root)
+        .unwrap();
+    let mut history = EditHistory::<DocumentEdit>::default();
+    let track = |ui: &FretTester, part| {
+        let mount = ui.mounted().unwrap();
+        mount
+            .live_nodes()
+            .find(|&node| mount.part(node) == Some(part))
+            .unwrap()
+    };
+    let drive =
+        |ui: &mut FretTester, picker: &mut ColorPickerController, phase: PointerPhase, point| {
+            let event = phase.at(PointerId::Mouse, point);
+            let mut response = ui.dispatch(event.clone());
+            picker
+                .handle_input(&mut ui.tree, &mut ui.store, surface, &event, &mut response)
+                .unwrap();
+        };
+    let down = PointerPhase::Down(PointerButton::Primary);
+    let up = PointerPhase::Up(PointerButton::Primary);
+    let mut expected = originals;
+    for (index, part) in ["exposure-track", "alpha-track"].into_iter().enumerate() {
+        let rect = ui.tree.visual_bounds(track(&ui, part)).unwrap();
+        let point = [rect.x + rect.width * 0.35, rect.y + rect.height * 0.5];
+        for phase in [down, up] {
+            drive(&mut ui, &mut picker, phase, point);
+        }
+        let mut commits = 0;
+        for event in picker.drain_events() {
+            let ColorPickerEvent::Edit(edit) = event else {
+                continue;
+            };
+            let result = inspector
+                .route_color_edit(
+                    &target,
+                    &ui.tree,
+                    ui.mounted().unwrap(),
+                    edit,
+                    &mut history.recording(&mut ReflectedSink(&mut targets)),
+                )
+                .unwrap();
+            assert_eq!(result.is_some(), edit.phase == EditPhase::Commit);
+            if edit.phase == EditPhase::Commit {
+                commits += 1;
+                for color in &mut expected {
+                    match edit.kind {
+                        ColorEditKind::Exposure {
+                            stops,
+                            session: true,
+                        } if index == 0 => {
+                            let scale = stops.exp2() as f32;
+                            *color = Color::from_linear(
+                                color.r * scale,
+                                color.g * scale,
+                                color.b * scale,
+                                color.a,
+                            );
+                        }
+                        ColorEditKind::Alpha { session: true } if index == 1 => {
+                            color.a = edit.after.a
+                        }
+                        kind => panic!("unexpected edit on {part}: {kind:?}"),
+                    }
+                }
+            }
+        }
+        assert_eq!(commits, 1);
+        assert_eq!(
+            targets
+                .0
+                .each_ref()
+                .map(|target| target.override_color.unwrap()),
+            expected
+        );
+        assert_eq!(history.undo_len(), index + 1);
+        inspector.refresh(&targets);
+        pump(&mut ui);
+    }
+
+    let hex_tab = track(&ui, "hex-tab");
+    click(&mut ui, hex_tab);
+    let mut opened_hex = false;
+    for action in ui.take_output().actions {
+        opened_hex |= ui
+            .with_mount(|tree, store, _, mount| {
+                picker.handle_action(tree, store, mount, &action).unwrap()
+            })
+            .unwrap();
+    }
+    assert!(opened_hex);
+    pump(&mut ui);
+    let hex = track(&ui, "hex");
+    assert!(ui.tree.set_focus_in(surface, hex));
+    let preview = picker.picker().hex_preview();
+    let before_hex = picker.picker().linear();
+    for (draft, invalid) in [("#12", true), ("#12345Z", true), (preview.as_str(), false)] {
+        let length = ui
+            .tree
+            .text_edit(hex)
+            .unwrap()
+            .draft()
+            .encode_utf16()
+            .count();
+        assert!(ui.tree.set_text_selection_utf16(hex, [0, length]));
+        assert!(ui.dispatch(InputEvent::TextCommit(draft.into())).consumed);
+        assert_eq!(ui.tree.text_edit(hex).unwrap().draft(), draft);
+        assert_eq!(picker.picker().linear(), before_hex);
+        ui.dispatch_raw(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+            repeat: false,
+        });
+        picker.capture_text_commits(&ui.tree, &ui.store);
+        pump(&mut ui);
+        assert!(
+            ui.with_mount(|tree, store, _, mount| picker.settle_text_commits(tree, store, mount))
+                .unwrap()
+                .unwrap()
+        );
+        pump(&mut ui);
+        assert_eq!(ui.tree.focused(), Some(hex));
+        let access = A11y::new(&ui);
+        let field = access.node(hex);
+        assert_eq!(field.data().error_message().is_some(), invalid);
+        assert_eq!(picker.picker().linear(), before_hex);
+        assert!(picker.drain_events().next().is_none());
+    }
+    assert_eq!(history.undo_len(), 2);
+
+    let alpha = track(&ui, "alpha-track");
+    let alpha_point = point(&ui, alpha);
+    drive(&mut ui, &mut picker, down, alpha_point);
+    assert_eq!(
+        ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+        alpha
+    );
+    inspector.set_selection(DocumentId(1), [TargetId(1)]);
+    inspector.refresh(&targets);
+    picker
+        .replace_color(&mut ui.tree, &mut ui.store, expected[1])
+        .unwrap();
+    drive(&mut ui, &mut picker, up, alpha_point);
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    assert!(!inspector.color_target_is_current(&target, &ui.tree, ui.mounted().unwrap()));
+    for event in picker.drain_events() {
+        if let ColorPickerEvent::Edit(edit) = event {
+            assert_ne!(edit.phase, EditPhase::Commit);
+            assert!(
+                inspector
+                    .route_color_edit(
+                        &target,
+                        &ui.tree,
+                        ui.mounted().unwrap(),
+                        edit,
+                        &mut history.recording(&mut ReflectedSink(&mut targets)),
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(history.undo_len(), 2);
+    assert_eq!(
+        targets
+            .0
+            .each_ref()
+            .map(|target| target.override_color.unwrap()),
+        expected
+    );
+}

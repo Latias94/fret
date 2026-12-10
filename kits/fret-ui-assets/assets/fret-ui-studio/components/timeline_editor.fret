@@ -269,7 +269,7 @@ template TimelineRuler {
                     text(tick.label) {
                         class: "studio-timeline-tick-label"
                         inset-left: tick.x + 4px
-                        width: max(0px, min(76px, 100% - tick.x - 4px))
+                        width: max(0px, min(max(76px, 4.75rem), 100% - tick.x - 4px))
                     }
                 }
             }

@@ -68,6 +68,7 @@ template InkPanel {
     state palettes: PickerSwatches = {saved: [], recent: []}
     state stops: String = ""
     state red_text: String = ""
+    state alpha_text: String = ""
     state hex_text: String = ""
     ink_console &workbench {
         key: "workbench"
@@ -203,6 +204,14 @@ template InkPanel {
                 width: 80px
                 height: 24px
                 aria-label: "Red channel"
+            }
+            text_input &alpha @part(alpha-number) {
+                key: "alpha"
+                value <=> alpha_text using enter
+                min-width: 0px
+                width: 80px
+                min-height: 24px
+                aria-label: "Alpha channel"
             }
             text_input &notation @part(hex) {
                 key: "notation"

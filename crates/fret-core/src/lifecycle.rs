@@ -195,6 +195,28 @@ impl UiTree {
         }
     }
 
+    pub(crate) fn resume_read_only_edits(&mut self, root: NodeId) {
+        let Some(focused) = self.focused() else {
+            return;
+        };
+        if self.is_text_editing(focused) || !self.is_text_input(focused) {
+            return;
+        }
+        let in_scope = self.is_within(focused, root)
+            || self
+                .layers
+                .paint_order()
+                .map(|layer| layer.root)
+                .any(|layer| {
+                    self.is_within(focused, layer)
+                        && self.surface_ancestors(layer).skip(1).any(|id| id == root)
+                });
+        if in_scope {
+            let surface = self.interaction_root(focused);
+            let _ = self.begin_text(surface, focused);
+        }
+    }
+
     fn reparent_with_lifecycle(
         &mut self,
         root: NodeId,

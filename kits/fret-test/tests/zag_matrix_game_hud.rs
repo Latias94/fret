@@ -42,16 +42,11 @@ const P2: SeatId = SeatId(2);
 const DOWN: PointerPhase = PointerPhase::Down(PointerButton::Primary);
 const UP: PointerPhase = PointerPhase::Up(PointerButton::Primary);
 
-fn mount(
-    source: &'static str,
-    store: DataStore,
-    size: (f32, f32),
-    options: MountOptions,
-) -> FretTester {
+fn mount(source: &str, store: DataStore, size: (f32, f32), options: MountOptions) -> FretTester {
     let entry = AssetUri::new("game_hud.fret").unwrap();
     let mut fixture = MemoryAssetProvider::default();
     fixture
-        .insert(entry.as_str(), AssetBytes::Static(source.as_bytes()))
+        .insert(entry.as_str(), AssetBytes::Shared(source.as_bytes().into()))
         .unwrap();
     let mut assets = CompositeAssetProvider::new(fixture, BuiltinAssetProvider::new()).unwrap();
     let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &entry).unwrap() else {

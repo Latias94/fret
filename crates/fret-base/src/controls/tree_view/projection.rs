@@ -3,14 +3,21 @@ use crate::{ControlProjector, projector::Projection, runtime::ControlState};
 use super::*;
 
 impl TreeView {
-    fn focus_within(tree: &UiTree, root: NodeId) -> bool {
-        tree.window_has_focus(tree.interaction_root(root))
-            && (tree
-                .pseudo_state(root)
-                .intersects(PseudoState::FOCUSED | PseudoState::FOCUS_WITHIN)
-                || tree
-                    .focused_seats()
-                    .any(|(_, node)| tree.interaction_mount_live(node) && within(tree, node, root)))
+    fn focus_seat(&self, tree: &UiTree, root: NodeId) -> Option<SeatId> {
+        if !tree.window_has_focus(tree.interaction_root(root)) {
+            return None;
+        }
+        let owns_focus = |node| tree.interaction_mount_live(node) && within(tree, node, root);
+        if let Some(stamp) = self.active_cursor_seat
+            && tree.is_seat_stamp_live(stamp)
+            && tree.focused_for_seat(stamp.seat).is_some_and(owns_focus)
+        {
+            return Some(stamp.seat);
+        }
+        // Prefer the primary seat, then fall back to a stable order for other focused seats.
+        tree.focused_seats()
+            .filter_map(|(seat, node)| owns_focus(node).then_some(seat))
+            .min()
     }
 
     pub(crate) fn project(
@@ -19,8 +26,13 @@ impl TreeView {
         tree: &mut UiTree,
         control: &ControlState,
     ) {
+        let focus_seat = self.focus_seat(tree, control.root);
         let active = self
-            .active_entry(&control.accepted, SeatId::PRIMARY)
+            .active_entry(
+                tree,
+                &control.accepted,
+                focus_seat.unwrap_or(SeatId::PRIMARY),
+            )
             .map(|entry| &entry.key);
         let editing = self.rename.as_ref().map(|rename| &rename.key);
         let mut root = Projection {
@@ -33,7 +45,7 @@ impl TreeView {
         let Some(rows) = &self.rows else {
             return;
         };
-        let tree_focused = Self::focus_within(tree, control.root);
+        let tree_focused = focus_seat.is_some();
         let cursor = |entry: &Entry| {
             Some(LogicalFocusRow {
                 key: entry.row.key.clone(),
@@ -45,9 +57,9 @@ impl TreeView {
             control.root,
             self.default_active_entry(&control.accepted)
                 .and_then(cursor),
-            self.focus_requests
-                .cursors()
-                .filter_map(|(seat, key)| Some((seat, cursor(self.model.visible_ancestor(key)?)?))),
+            self.focus_requests.cursors().filter_map(|(stamp, key)| {
+                Some((stamp.seat, cursor(self.model.visible_ancestor(key)?)?))
+            }),
         );
         for (key, parts) in &rows.live {
             let Some(info) = self.row_info_by_key(key) else {
@@ -90,7 +102,8 @@ impl TreeView {
                 .or_else(|| {
                     tree.active_transfer_drags().find_map(|transfer| {
                         let (node, zone) = transfer.over?;
-                        (node == parts.item).then_some(zone)
+                        (node == parts.item && self.model.allows_drop_target(key, zone))
+                            .then_some(zone)
                     })
                 });
             if let Some(zone) = drop_zone {
@@ -159,22 +172,17 @@ impl TreeView {
 
 impl BaseRuntime {
     pub(in crate::runtime) fn sync_tree_view_focus(&mut self, tree: &mut UiTree) {
-        let changed: smallvec::SmallVec<[ControlId; 2]> = self
-            .tree_views
-            .iter()
-            .copied()
-            .filter(|&id| {
-                let Some(row) = self
-                    .tree_view(id)
-                    .and_then(|view| view.rows.as_ref())
-                    .and_then(|rows| rows.live.values().next())
-                else {
-                    return false;
-                };
-                (tree.state_attr(row.item, "data-tree-focused") == Some("true"))
-                    != TreeView::focus_within(tree, self.controls[id].root)
-            })
-            .collect();
+        let mut changed = SmallVec::<[ControlId; 2]>::new();
+        for id in self.tree_views.iter().copied() {
+            let control = &mut self.controls[id];
+            let Behavior::TreeView(view) = &mut control.behavior else {
+                continue;
+            };
+            let pruned = view.focus_requests.prune_cursors(tree);
+            if pruned || view.projected_focus_seat != view.focus_seat(tree, control.root) {
+                changed.push(id);
+            }
+        }
         for id in changed {
             self.project(tree, id);
         }
@@ -186,6 +194,8 @@ impl BaseRuntime {
             return;
         };
         view.sync_selection(&control.value_state.accepted);
+        view.focus_requests.prune_cursors(tree);
+        view.projected_focus_seat = view.focus_seat(tree, control.root);
         let mut keys = NAV_KEYS;
         keys.set(
             ControlKeys::DELETE,

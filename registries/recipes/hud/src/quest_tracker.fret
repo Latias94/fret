@@ -53,8 +53,13 @@ export component QuestTracker(
             aria_live: .polite,
             a11y_label: completion_announcement,
         )
-        HudLabel(label: label, heading: true, color: $GameTokens.accent, role: .heading)
-            as export part heading: Skin<Paint, Typography>
+        HudLabel(
+            label: label,
+            heading: true,
+            color: $GameTokens.accent,
+            font_size: 0.8125rem,
+            role: .heading,
+        ) as export part heading: Skin<Paint, Typography>
         for quest in quests key quest.id {
             col(w: .fill, gap: $GameTokens.space_xs, role: .group, a11y_label: quest.label) {
                 row(w: .fill, wrap: true, align_y: .center, gap: $GameTokens.space_xs) {
@@ -104,6 +109,7 @@ export component QuestTracker(
                                 ) {
                                     text(
                                         objective.label,
+                                        font_size: 0.8125rem,
                                         overflow_wrap: .anywhere,
                                         selectable: false,
                                     )

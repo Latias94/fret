@@ -1224,6 +1224,7 @@ impl BaseRuntime {
             let key = draft.key;
             if !draft.matches_nodes(tree, occupant.node) {
                 self.settle_range_focus(tree, key, SettlementOutcome::Retired);
+                self.settle_choice_activation(tree, store, key, SettlementOutcome::Retired);
                 self.cancel_edit(tree, id, true, ChangeReason::CaptureLost);
                 continue;
             }
@@ -1248,10 +1249,12 @@ impl BaseRuntime {
                     self.mark_field_submit_receipt(key, outcome);
                     self.settle_range_focus(tree, key, outcome);
                     self.settle_tab_activation(tree, store, key, outcome);
+                    self.settle_choice_activation(tree, store, key, outcome);
                     self.resume_pin_edit(tree, store, key);
                 }
                 SettlementOutcome::Retired => {
                     self.settle_range_focus(tree, key, outcome);
+                    self.settle_choice_activation(tree, store, key, outcome);
                     self.cancel_edit(tree, id, true, ChangeReason::CaptureLost);
                 }
             }
@@ -2123,6 +2126,7 @@ impl BaseRuntime {
             self.mark_field_submit_receipt(key, outcome);
             self.settle_range_focus(tree, key, outcome);
             self.settle_tab_activation(tree, store, key, outcome);
+            self.settle_choice_activation(tree, store, key, outcome);
             self.resume_pin_edit(tree, store, key);
         }
         self.project(tree, key.control);
@@ -2258,6 +2262,7 @@ impl BaseRuntime {
         }
         self.settle_range_focus(tree, key, outcome);
         self.settle_tab_activation(tree, store, key, outcome);
+        self.settle_choice_activation(tree, store, key, outcome);
         self.resume_pin_edit(tree, store, key);
     }
 
@@ -2417,6 +2422,7 @@ impl BaseRuntime {
         }
         self.cancel_range_drag(tree, id);
         self.clear_tab_activation(id);
+        self.clear_choice_activation(id);
         if invalidate
             || self
                 .controls

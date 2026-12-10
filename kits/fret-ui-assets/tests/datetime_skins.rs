@@ -485,14 +485,10 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
     assert!(live.node(dialog).is_none());
 
     let request = live.action(&mut ui, trigger, Action::Click, None);
-    assert_eq!(
-        date.date_picker_action(&ui.tree, &mut picker, request)
-            .edits()
-            .next()
-            .unwrap()
-            .phase,
-        EditPhase::Begin
-    );
+    let opened = date.date_picker_action(&ui.tree, &mut picker, request);
+    assert!(opened.handled);
+    assert_eq!(opened.edits().count(), 0);
+    assert!(picker.is_open());
     project(&mut ui, &mut date, &mut calendar, &picker);
     focus(&mut ui, grid);
     live.update(&mut ui);
@@ -522,15 +518,12 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
         .unwrap()
         .unwrap();
     assert_eq!(target, CalendarTarget::Day(feb(16)));
-    assert_eq!(
-        target
-            .activate_picker(&mut picker)
-            .edits()
-            .next()
-            .unwrap()
-            .phase,
-        EditPhase::Commit
-    );
+    let phases: Vec<_> = target
+        .activate_picker(&mut picker)
+        .edits()
+        .map(|edit| edit.phase)
+        .collect();
+    assert_eq!(phases, [EditPhase::Begin, EditPhase::Commit]);
     project(&mut ui, &mut date, &mut calendar, &picker);
     assert_eq!(picker.draft(), "2024-02-16");
     assert_eq!(date.editor_text(&ui.tree), Some("2024-02-16"));
@@ -786,10 +779,10 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
         ui.take_output().actions.as_slice(),
         [UiAction::Trigger { payload: None, .. }]
     ));
-    assert_eq!(
-        date.revert().edits().next().unwrap().phase,
-        EditPhase::Cancel
-    );
+    let reverted = date.revert();
+    assert!(reverted.handled);
+    assert_eq!(reverted.edits().count(), 0);
+    assert!(!date.is_open());
     publish_date_picker(&mut ui.store, date_path, &date);
     flush(
         &mut ui,
@@ -818,4 +811,44 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
             .handled
     );
     assert_eq!(clock.value(), time(9, 30));
+}
+
+#[test]
+fn calendar_navigation_names_follow_the_published_view() {
+    let labels = CalendarLocaleLabels::default();
+    let mut state = CalendarState::new(feb(12), CalendarOptions::default());
+    let mut store = DataStore::new();
+    put_calendar(&mut store, &state, &labels);
+    let mut ui = mount(
+        "light",
+        false,
+        (480.0, 470.0),
+        r#"Calendar(view: month, previous_month_label: "Earlier month", next_month_label: "Later month",
+            previous_year_label: "Earlier year", next_year_label: "Later year")"#,
+        store,
+    );
+    let mut calendar = bind(&mut ui, "calendar");
+    use fret_datetime::CalendarView;
+    for (view, previous, next) in [
+        (CalendarView::Day, "Earlier month", "Later month"),
+        (CalendarView::Month, "Earlier year", "Later year"),
+        (CalendarView::Year, "Previous decade", "Next decade"),
+        (CalendarView::Day, "Earlier month", "Later month"),
+    ] {
+        let _ = state.set_view(view);
+        put_calendar(&mut ui.store, &state, &labels);
+        flush(&mut ui, &mut [&mut calendar]);
+        project_calendar(&mut ui, &calendar, &state, &labels);
+        for (slot, expected) in [("previous-month", previous), ("next-month", next)] {
+            let node = part(&calendar, slot);
+            assert_eq!(
+                ui.tree.authored_semantics(node).unwrap().label.as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                ui.tree.semantic_node(node).unwrap().label.as_deref(),
+                Some(expected)
+            );
+        }
+    }
 }

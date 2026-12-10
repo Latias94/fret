@@ -51,6 +51,7 @@ pub(super) struct Model {
     preorder: Vec<usize>,
     pub(super) visible: Vec<usize>,
     pub(super) query: SmolStr,
+    pub(super) locked_rows: FxHashSet<RowKey>,
 }
 
 impl Model {
@@ -230,11 +231,25 @@ impl Model {
         .find(|entry| entry.visible.is_some() && !entry.row.disabled)
     }
 
+    pub(super) fn allows_drop_target(&self, target: &RowKey, zone: DropZone) -> bool {
+        self.get(target).is_some_and(|entry| {
+            !entry.row.disabled
+                && !self.locked_rows.contains(target)
+                && (zone == DropZone::Inside
+                    || entry
+                        .parent
+                        .is_none_or(|parent| !self.locked_rows.contains(&self.entries[parent].key)))
+        })
+    }
+
     pub(super) fn can_drop(&self, from: &RowKey, to: &RowKey, zone: DropZone) -> bool {
+        if self.locked_rows.contains(from) || !self.allows_drop_target(to, zone) {
+            return false;
+        }
         let Some((&from, &to)) = self.indices.get(from).zip(self.indices.get(to)) else {
             return false;
         };
-        if from == to || self.entries[from].row.disabled || self.entries[to].row.disabled {
+        if from == to || self.entries[from].row.disabled {
             return false;
         }
         let parent = match zone {
@@ -771,9 +786,19 @@ impl TreeView {
         }
     }
 
-    pub(super) fn active_entry(&self, value: &UiValue, seat: SeatId) -> Option<&Entry> {
+    pub(super) fn land_cursor(&mut self, seat: SeatStamp, key: RowKey) {
+        self.focus_requests.set_cursor(seat, key);
+        self.active_cursor_seat = Some(seat);
+    }
+
+    pub(super) fn active_entry(
+        &self,
+        tree: &UiTree,
+        value: &UiValue,
+        seat: SeatId,
+    ) -> Option<&Entry> {
         self.focus_requests
-            .cursor(seat)
+            .cursor(tree.seat_stamp(seat))
             .and_then(|key| self.model.visible_ancestor(key))
             .or_else(|| self.default_active_entry(value))
     }
@@ -788,7 +813,7 @@ impl TreeView {
         self.focus_request(seat)
             .filter(|request| request.is_current(tree, control_root))
             .and_then(|request| self.model.get(&request.key))
-            .or_else(|| self.active_entry(accepted, seat))
+            .or_else(|| self.active_entry(tree, accepted, seat))
     }
 
     pub(super) fn default_active_entry(&self, value: &UiValue) -> Option<&Entry> {
@@ -853,6 +878,7 @@ impl BaseRuntime {
         }
         let (order, reading) = view.model_position(tree);
         let scroll = view.check_model_position(tree, &model, &order, reading.as_ref())?;
+        model.locked_rows = std::mem::take(&mut view.model.locked_rows);
         view.model = model;
         view.row_heights
             .retain(|key, _| view.model.get(key).is_some());

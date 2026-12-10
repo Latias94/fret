@@ -16,7 +16,7 @@ style (.hud-quest-tracker) {
 }
 style (.hud-quest-heading) {
     color: $(hud.accent)
-    font-size: 13px
+    font-size: 0.8125rem
     font-weight: 700
 }
 style (.hud-quest) {
@@ -62,7 +62,7 @@ style (.hud-quest-objective-heading) {
 }
 style (.hud-quest-copy) {
     color: $(hud.ink)
-    font-size: 13px
+    font-size: 0.8125rem
 }
 style (.hud-quest-progress) {
     height: 3px

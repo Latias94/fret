@@ -328,7 +328,8 @@ impl UiTree {
         }
         self.hit_test_with(root, pointer.point, filter)
             .filter(|&target| {
-                self.input_route_policy(root, target).allows_ui()
+                self.input_route_policy_for_seat(root, seat, target)
+                    .allows_ui()
                     && self.can_interact_for_seat(root, seat, target, Interaction::Pointer)
                     && self.can_interact_for_seat(root, seat, target, Interaction::Restore)
             })
@@ -374,7 +375,10 @@ impl UiTree {
     pub(super) fn hover_at_for(&mut self, key: HoverKey, point: [f32; 2], hit: Option<NodeId>) {
         let HoverKey { root, id, device } = key;
         let seat = self.pointer_device_seat(device);
-        let hit = hit.filter(|&hit| self.input_route_policy(root, hit).allows_ui());
+        let hit = hit.filter(|&hit| {
+            self.input_route_policy_for_seat(root, seat, hit)
+                .allows_ui()
+        });
         if let Some(position) = self
             .input
             .pointer_positions
@@ -565,7 +569,11 @@ impl UiTree {
     pub(super) fn clear_engine_only_hovers(&mut self) {
         while let Some(key) = self.input.hovers.iter().find_map(|(key, path)| {
             let target = *path.first()?;
-            (!self.input_route_policy(key.root, target).allows_ui()).then_some(*key)
+            let seat = self.pointer_device_seat(key.device);
+            (!self
+                .input_route_policy_for_seat(key.root, seat, target)
+                .allows_ui())
+            .then_some(*key)
         }) {
             let point = self.pointer_point_for(key).unwrap_or_default();
             self.hover_at_for(key, point, None);

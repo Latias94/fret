@@ -1,10 +1,11 @@
-use fret_core::layout::Length;
-use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, UiValue};
+use fret_core::layout::{Direction, Length};
+use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, UiValue, schema::TypeGraph};
 
 use super::{
     SkinLint,
     cascade::{NodeStyles, StyleIndex},
     has_part, literal_bool,
+    numeric_direction::machine_readout,
     overlays::{full_height, scroll_view},
     text,
 };
@@ -19,10 +20,16 @@ enum FlexAxis {
 struct LayoutParent {
     flex_axis: Option<FlexAxis>,
     vertical_scroll: bool,
+    direction: Option<Direction>,
 }
 
 impl LayoutParent {
-    fn new(node: &BlueprintNode, styles: &NodeStyles<'_, '_>, display: &str) -> Self {
+    fn new(
+        node: &BlueprintNode,
+        styles: &NodeStyles<'_, '_>,
+        display: &str,
+        direction: Option<Direction>,
+    ) -> Self {
         let flex_axis = if display == "flex" {
             match text(styles.definite_property("flex-direction")) {
                 Some("row" | "row-reverse") => Some(FlexAxis::Horizontal),
@@ -44,14 +51,15 @@ impl LayoutParent {
         Self {
             flex_axis,
             vertical_scroll,
+            direction,
         }
     }
 }
 
 impl<'a> SkinLint<'a> {
-    pub(super) fn craft_layout(&mut self, index: &StyleIndex<'a>) {
+    pub(super) fn craft_layout(&mut self, index: &StyleIndex<'a>, types: &TypeGraph) {
         for template in self.blueprint.declarations("template") {
-            self.walk_layout(&template.children, index, LayoutParent::default());
+            self.walk_layout(&template.children, index, types, LayoutParent::default());
         }
     }
 
@@ -72,6 +80,7 @@ impl<'a> SkinLint<'a> {
         &mut self,
         nodes: &'a [BlueprintNode],
         index: &StyleIndex<'a>,
+        types: &TypeGraph,
         parent: LayoutParent,
     ) {
         for node in nodes {
@@ -81,15 +90,15 @@ impl<'a> SkinLint<'a> {
             match node.tag.as_str() {
                 "if" | "else-if" if literal_bool(node.arg(0), false) => continue,
                 "if" | "else-if" | "else" | "for" | "match" | "match-arm" => {
-                    self.walk_layout(&node.children, index, parent);
+                    self.walk_layout(&node.children, index, types, parent);
                     continue;
                 }
                 "slot" if !literal_bool(node.prop("@slot-anchor"), true) => {
-                    self.walk_layout(&node.children, index, parent);
+                    self.walk_layout(&node.children, index, types, parent);
                     continue;
                 }
                 "slot" | "virtual-for" | "use" => {
-                    self.walk_layout(&node.children, index, LayoutParent::default());
+                    self.walk_layout(&node.children, index, types, LayoutParent::default());
                     continue;
                 }
                 "param" | "state" | "computed" | "out" | "let" | "event" | "provide"
@@ -98,7 +107,7 @@ impl<'a> SkinLint<'a> {
                     || tag.contains("::")
                     || tag.starts_with(|c: char| c.is_ascii_uppercase()) =>
                 {
-                    self.walk_layout(&node.children, index, LayoutParent::default());
+                    self.walk_layout(&node.children, index, types, LayoutParent::default());
                     continue;
                 }
                 _ => {}
@@ -108,19 +117,65 @@ impl<'a> SkinLint<'a> {
             self.dead_local_styles(&styles);
             match keyword(&styles, "display", "flex") {
                 Some("none") => {}
-                Some("contents") => self.walk_layout(&node.children, index, parent),
+                Some("contents") => self.walk_layout(&node.children, index, types, parent),
                 Some(display @ ("flex" | "grid")) => {
+                    let direction = layout_direction(node, &styles, parent.direction);
+                    self.check_numeric_direction(node, &styles, direction, types);
                     self.check_layout(node, &styles, parent);
                     if !node.children.is_empty() {
                         if display == "flex" {
                             self.check_horizontal_box_full_width_children(node, &styles, index);
                         }
-                        let child_parent = LayoutParent::new(node, &styles, display);
-                        self.walk_layout(&node.children, index, child_parent);
+                        let child_parent = LayoutParent::new(node, &styles, display, direction);
+                        self.walk_layout(&node.children, index, types, child_parent);
                     }
                 }
-                _ => self.walk_layout(&node.children, index, LayoutParent::default()),
+                _ => self.walk_layout(&node.children, index, types, LayoutParent::default()),
             }
+        }
+    }
+
+    fn check_numeric_direction(
+        &mut self,
+        node: &BlueprintNode,
+        styles: &NodeStyles<'_, '_>,
+        direction: Option<Direction>,
+        types: &TypeGraph,
+    ) {
+        if !matches!(node.tag.as_str(), "text" | "rich_text")
+            || forwards_layout(node)
+            || literal_bool(node.prop("aria-hidden"), true)
+        {
+            return;
+        }
+        let layout_rtl = direction == Some(Direction::Rtl);
+        let text_direction = if layout_rtl {
+            styles.property_in_rtl("text-direction")
+        } else {
+            styles.definite_property("text-direction")
+        };
+        let rtl = match text_direction.map(|entry| &entry.value) {
+            Some(PropExpr::Literal(UiValue::Str(value))) => {
+                value.as_ref() == "rtl" || value.as_ref() == "inherit" && layout_rtl
+            }
+            Some(PropExpr::Literal(UiValue::Null)) => layout_rtl,
+            None => layout_rtl && !styles.could_supply_in_rtl("text-direction"),
+            _ => false,
+        };
+        if rtl
+            && let Some(value) = node
+                .prop("value")
+                .or_else(|| node.prop("text"))
+                .or_else(|| node.prop("label"))
+                .or_else(|| node.arg(0))
+            && machine_readout(value, types)
+        {
+            self.warn_once(self.warning(
+                value.span,
+                "W153_RTL_NUMERIC_DIRECTION",
+                "this fixed-order numeric readout resolves to right-to-left text",
+                "set `text-direction: \"ltr\"` on the readout to preserve its order",
+            ));
         }
     }
 
@@ -265,7 +320,9 @@ impl<'a> SkinLint<'a> {
                 continue;
             }
             let child_styles = index.for_node(child);
-            if keyword(&child_styles, "display", "flex") == Some("none")
+            let display = keyword(&child_styles, "display", "flex");
+            if display == Some("none")
+                || (display == Some("contents") && contents_is_empty(child, index))
                 || child_styles.could_supply("position", |entry| {
                     matches!(entry.as_str(), Some("absolute" | "fixed"))
                 })
@@ -302,6 +359,52 @@ impl<'a> SkinLint<'a> {
             ));
             self.warn_once(item);
         }
+    }
+}
+
+fn contents_is_empty<'a>(wrapper: &'a BlueprintNode, index: &StyleIndex<'a>) -> bool {
+    wrapper.children.iter().all(|child| {
+        if literal_bool(child.prop("when"), false) {
+            return true;
+        }
+        match child.tag.as_str() {
+            "param" | "state" | "computed" | "out" | "let" | "event" | "provide" | "consume"
+            | "on" | "tokens" | "style" => true,
+            "if" | "else-if" if literal_bool(child.arg(0), false) => true,
+            "if" | "else-if" | "else" | "for" | "match" | "match-arm" => {
+                contents_is_empty(child, index)
+            }
+            "slot" | "virtual-for" | "use" => false,
+            tag if tag.contains("::")
+                || tag.starts_with(|c: char| c.is_ascii_uppercase())
+                || forwards_layout(child) =>
+            {
+                false
+            }
+            _ => match keyword(&index.for_node(child), "display", "flex") {
+                Some("none") => true,
+                Some("contents") => contents_is_empty(child, index),
+                _ => false,
+            },
+        }
+    })
+}
+
+fn layout_direction(
+    node: &BlueprintNode,
+    styles: &NodeStyles<'_, '_>,
+    inherited: Option<Direction>,
+) -> Option<Direction> {
+    if forwards_layout(node) {
+        return None;
+    }
+    match keyword(styles, "direction", "inherit") {
+        Some("ltr") => Some(Direction::Ltr),
+        Some("rtl") => Some(Direction::Rtl),
+        Some("inherit") if node.prop("layer").is_none() && node.prop("@anchor-to").is_none() => {
+            inherited
+        }
+        _ => None,
     }
 }
 

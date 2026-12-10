@@ -190,6 +190,9 @@ HARNESS_HTML = r"""<!doctype html>
       const isBgra = typeof config.format === 'string' && config.format.startsWith('bgra');
       return (async () => {
         try {
+          if (device.queue?.onSubmittedWorkDone) {
+            await device.queue.onSubmittedWorkDone();
+          }
           await staging.mapAsync(GPUMapMode.READ);
           const mapped = new Uint8Array(staging.getMappedRange());
           const readPx = (offset) => (isBgra
@@ -213,24 +216,26 @@ HARNESS_HTML = r"""<!doctype html>
       try {
         const draw = presenter.present(player);
         assert(draw && draw.draw_calls > 0, 'GpuPresenter submitted no draw calls');
-        // Record the direct WebGPU texture-to-buffer copy synchronously BEFORE 2D drawImage:
-        // on headless Linux Chromium SwiftShader, drawImage() can finalize the canvas texture
-        // and leave a later getCurrentTexture() blank, and software 2D canvases may not sample
-        // Dawn SwiftShader mailboxes at all.
+        // Prefer direct WebGPU COPY_SRC readback and await its completion cleanly before
+        // touching Canvas2D: on headless Linux Chromium SwiftShader, racing drawImage(canvas)
+        // against an in-flight copyTextureToBuffer/mapAsync on the swapchain texture can
+        // trigger device destruction.
         const directCopy = startGpuCornersDirectCopy(canvas);
-        // Also sample the Canvas2D drawImage path synchronously before awaiting queue completion.
-        const copy = document.createElement('canvas');
-        copy.width = 2;
-        copy.height = 1;
-        const ctx = copy.getContext('2d');
-        ctx.drawImage(canvas, 8, 8, 1, 1, 0, 0, 1, 1);
-        ctx.drawImage(canvas, canvas.width - 8, canvas.height - 8, 1, 1, 1, 0, 1, 1);
-        const drawImagePixels = Array.from(ctx.getImageData(0, 0, 2, 1).data);
-        const directResult = directCopy ? await directCopy : null;
+        let drawImagePixels = null;
+        let directResult = null;
+        if (directCopy) {
+          directResult = await directCopy;
+        } else {
+          const copy = document.createElement('canvas');
+          copy.width = 2;
+          copy.height = 1;
+          const ctx = copy.getContext('2d');
+          ctx.drawImage(canvas, 8, 8, 1, 1, 0, 0, 1, 1);
+          ctx.drawImage(canvas, canvas.width - 8, canvas.height - 8, 1, 1, 1, 0, 1, 1);
+          drawImagePixels = Array.from(ctx.getImageData(0, 0, 2, 1).data);
+        }
         const directPixels = directResult?.pixels ?? null;
-        const pixels = drawImagePixels.some((byte) => byte !== 0)
-          ? drawImagePixels
-          : (directPixels ?? drawImagePixels);
+        const pixels = directPixels ?? drawImagePixels ?? [];
         const drawCalls = draw.draw_calls;
         draw.free?.();
         return {
@@ -704,8 +709,10 @@ def run_browser_e2e(pkg_dir: Path, browser: str, timeout_s: float) -> dict:
         f"--user-data-dir={user_data_dir}",
         "--enable-logging=stderr",
         "--v=0",
-        url,
     ]
+    if sys.platform.startswith("linux"):
+        chrome_cmd.append("--enable-unsafe-swiftshader")
+    chrome_cmd.append(url)
     print(f"[wasm-e2e] launching headless browser: {browser}")
     proc = subprocess.Popen(
         chrome_cmd,
@@ -731,6 +738,10 @@ def run_browser_e2e(pkg_dir: Path, browser: str, timeout_s: float) -> dict:
     if report is None:
         snippet = (stderr or b"").decode("utf-8", errors="replace")[-1200:]
         raise RuntimeError(f"Browser exited without posting E2E report. stderr:\n{snippet}")
+    if not report.get("ok"):
+        snippet = (stderr or b"").decode("utf-8", errors="replace")[-1500:].strip()
+        if snippet:
+            print(f"[wasm-e2e] browser stderr tail:\n{snippet}", file=sys.stderr)
     return report
 
 

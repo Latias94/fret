@@ -11,7 +11,7 @@ use fret_dockspace::{
     dockspace::{
         Axis, DefaultMetrics, DockLayout, DockNode, DockPolicy, DockRoot, DockSurface, Dockspace,
         DragModifiers, FloatingId, FloatingSpec, ItemId, LayoutDirection, LogicalPoint,
-        LogicalRect, RootId, SolvedFloating, SolvedOverlay, SolvedTabs, SurfaceId,
+        LogicalRect, RootId, SolvedFloating, SolvedOverlay, SolvedTabs, SurfaceId, TabKey,
     },
     dockspace_chrome::SolvedTabStrip,
     paint_surface,
@@ -62,6 +62,67 @@ fn center(rect: LogicalRect) -> LogicalPoint {
         rect.y() + rect.height() * 0.5,
     )
     .unwrap()
+}
+
+#[test]
+fn activated_clipped_tab_is_revealed_with_new_geometry_and_manual_scroll_persists() {
+    let mut dock = make_dock([]);
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let mut titles = TabTextNodes::new();
+    let mut text = TextLayoutCache::new();
+    let target = ItemId::new(8);
+    let key = TabKey::Item(target);
+
+    let initial = solve(&dock, &mut chrome, &mut titles, &mut text, 500.0);
+    let tabs_node = initial.layout().all_tabs().next().unwrap().node;
+    let old_strip = initial.strip(tabs_node).unwrap();
+    assert!(old_strip.hidden_tabs.contains(&key));
+    assert!(initial.placement(MAIN).is_some());
+    assert!(initial.placement(target).is_none());
+
+    dock.set_item_visibility(target, true).unwrap();
+    assert!(dock.activate_item(target).unwrap());
+    let activated = solve(&dock, &mut chrome, &mut titles, &mut text, 320.0);
+    let strip = activated.strip(tabs_node).unwrap();
+    assert!(strip.scroll_offset > old_strip.max_scroll_offset);
+    assert_eq!(strip.scroll_offset, strip.max_scroll_offset);
+    let tab = strip.tabs.iter().find(|tab| tab.key == key).unwrap();
+    assert!(tab.selected);
+    assert_eq!(tab.visible_bounds, tab.full_bounds);
+    let tab_center = center(tab.visible_bounds);
+    assert_eq!(
+        activated
+            .tab_at([tab_center.x() as f32, tab_center.y() as f32])
+            .unwrap()
+            .key,
+        key
+    );
+    assert!(activated.placement(target).is_some());
+
+    let (route, scroll) = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &activated,
+            center(strip.scroll_backward.unwrap()),
+            PointerButton::Primary,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(route, PointerRoute::Blocked);
+    assert!(scroll.repaint);
+    let scrolled = solve(&dock, &mut chrome, &mut titles, &mut text, 320.0);
+    let scrolled_strip = scrolled.strip(tabs_node).unwrap();
+    assert!(scrolled_strip.scroll_offset < strip.scroll_offset);
+    let tab = scrolled_strip.tabs.iter().find(|tab| tab.key == key);
+    assert!(tab.is_none_or(|tab| tab.visible_bounds.width() < tab.full_bounds.width()));
+    assert!(scrolled.placement(target).is_some());
+
+    let redrawn = solve(&dock, &mut chrome, &mut titles, &mut text, 320.0);
+    assert_eq!(redrawn.strip(tabs_node), Some(scrolled_strip));
+    assert!(redrawn.placement(target).is_some());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

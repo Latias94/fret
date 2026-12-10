@@ -56,12 +56,17 @@ export component DialogBox(
         )
         as export part root: Skin<Paint, Typography, Motion> {
         if speaker != "" {
-            HudLabel(label: speaker, color: $GameTokens.accent, font_weight: 700)
-                as export part speaker: Skin<Paint, Typography>
+            HudLabel(
+                label: speaker,
+                color: $GameTokens.accent,
+                font_size: 0.8125rem,
+                font_weight: 700,
+            ) as export part speaker: Skin<Paint, Typography>
         }
         text(
             line,
             w: .fill,
+            font_size: 0.9375rem,
             overflow_wrap: .anywhere,
             visible_ratio: $env.prefers_reduced_motion ? 1.0 : clamp(0.0, reveal_progress, 1.0),
             selectable: false,

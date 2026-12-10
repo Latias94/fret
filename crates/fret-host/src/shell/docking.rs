@@ -67,7 +67,7 @@ pub(super) struct DockContainer {
     pub(super) chrome: DockChromeState,
     pub(super) input: DockInputController,
     pub(super) keys: Option<ItemKeyMap>,
-    bindings: HashMap<ItemId, SurfaceId>,
+    pub(super) bindings: HashMap<ItemId, SurfaceId>,
     items: HashMap<SurfaceId, ItemId>,
     pub(super) presented: Option<DockPresentation>,
     pub(super) list: DrawList,
@@ -77,10 +77,13 @@ pub(super) struct DockContainer {
     pub(super) hovered: HashMap<DockContact, ItemId>,
     pub(super) captures: HashMap<DockContact, PaneCapture>,
     pub(super) dock_presses: HashSet<DockContact>,
+    pub(super) middle_presses: HashSet<DockContact>,
     pub(super) physical_presses: HashMap<DockContact, PhysicalPress>,
     pub(super) file_target: Option<(SurfaceId, [f32; 2])>,
     pub(super) scroll: super::driver::DockScroll,
     pub(super) pending_focus: Option<ItemId>,
+    pub(super) pending_reveal: Option<ItemId>,
+    pub(super) popup_highlight: Option<TabKey>,
     pub(super) pending_closes: Vec<dockspace::ClosePlan>,
     pub(super) input_clock: std::time::Instant,
     pub(super) a11y: DockAccessibility,
@@ -132,10 +135,13 @@ impl DockContainer {
             hovered: HashMap::new(),
             captures: HashMap::new(),
             dock_presses: HashSet::new(),
+            middle_presses: HashSet::new(),
             physical_presses: HashMap::new(),
             file_target: None,
             scroll: Default::default(),
             pending_focus: None,
+            pending_reveal: None,
+            popup_highlight: None,
             pending_closes: Vec::new(),
             input_clock: std::time::Instant::now(),
             a11y: DockAccessibility::default(),
@@ -241,6 +247,7 @@ impl DockContainer {
             let _ = self.dock.set_item_visibility(item, true)?;
             let _ = self.dock.activate_item(item)?;
             self.pending_focus = Some(item);
+            self.pending_reveal = Some(item);
             return Ok(());
         }
         if let Some(anchor) = self.main_anchor_node(None) {
@@ -257,6 +264,7 @@ impl DockContainer {
         }
         let _ = self.dock.activate_item(item);
         self.pending_focus = Some(item);
+        self.pending_reveal = Some(item);
         Ok(())
     }
 
@@ -397,14 +405,37 @@ impl DockContainer {
         }
         let mut measurer =
             TabLabelMeasurer::new(text, &mut self.titles, chrome_text_style(), scale);
-        Ok(self.chrome.solve(
+        let mut solved = self.chrome.solve(
             &self.dock,
             DOCK_SURFACE,
             bounds,
             LayoutDirection::Ltr,
             &metrics,
             &mut measurer,
-        )?)
+        )?;
+        if let Some(item) = self.pending_reveal.take() {
+            let key = TabKey::Item(item);
+            let revealed = solved
+                .layout()
+                .all_tabs()
+                .find(|tabs| tabs.members.iter().any(|member| member.key == key))
+                .and_then(|tabs| {
+                    let strip = solved.strip(tabs.node)?;
+                    Some(self.chrome.ensure_tab_visible(tabs.node, key, strip))
+                })
+                .unwrap_or(false);
+            if revealed {
+                solved = self.chrome.solve(
+                    &self.dock,
+                    DOCK_SURFACE,
+                    bounds,
+                    LayoutDirection::Ltr,
+                    &metrics,
+                    &mut measurer,
+                )?;
+            }
+        }
+        Ok(solved)
     }
 
     pub(super) fn commit_presentation(&mut self, surface: SolvedSurface, mapping: SurfaceMapping) {
@@ -530,18 +561,82 @@ impl HostSession {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DockChromeAction {
+    ActivateTab {
+        tabs_node: dockspace::NodeId,
+        key: TabKey,
+    },
+    CloseTab {
+        key: TabKey,
+    },
+    ToggleOverflow {
+        tabs_node: dockspace::NodeId,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct DockAccessibility {
     pub(super) active: bool,
     pub(super) next_scroll_update: Option<Instant>,
     window_nodes: Vec<(accesskit::NodeId, accesskit::Node)>,
     focus: Option<(accesskit::NodeId, accesskit::TreeId)>,
+    chrome_actions: HashMap<accesskit::NodeId, DockChromeAction>,
     pub(super) panes: HashMap<SurfaceId, PaneAccessibility>,
+}
+
+fn dock_chrome_node_id(
+    kind: u64,
+    tabs_node: dockspace::NodeId,
+    key: Option<TabKey>,
+) -> accesskit::NodeId {
+    const CHROME_TAG: u64 = 1u64 << 62;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, value: u64| {
+        for byte in value.to_le_bytes() {
+            *h ^= u64::from(byte);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut hash, tabs_node.get());
+    if let Some(key) = key {
+        match key {
+            TabKey::Item(item) => {
+                mix(&mut hash, 1);
+                mix(&mut hash, item.get());
+            }
+            TabKey::Layout(node) => {
+                mix(&mut hash, 2);
+                mix(&mut hash, node.get());
+            }
+        }
+    }
+    let payload = hash & ((1u64 << 54) - 1);
+    accesskit::NodeId(CHROME_TAG | ((kind & 0x7) << 56) | payload)
+}
+
+fn dock_rect(rect: LogicalRect, mapping: SurfaceMapping) -> accesskit::Rect {
+    let [x0, y0] = mapping
+        .physical_point([rect.x() as f32, rect.y() as f32])
+        .map(f64::from);
+    let [x1, y1] = mapping
+        .physical_point([
+            (rect.x() + rect.width()) as f32,
+            (rect.y() + rect.height()) as f32,
+        ])
+        .map(f64::from);
+    accesskit::Rect::new(x0, y0, x1, y1)
 }
 
 pub(super) struct PaneAccessibility {
     pub(super) bridge: crate::a11y::Accessibility,
     sampled_at: Option<Instant>,
+}
+
+pub(super) struct DockA11yChrome<'a> {
+    pub(super) surface: &'a SolvedSurface,
+    pub(super) dock: &'a Dockspace,
+    pub(super) bindings: &'a HashMap<ItemId, SurfaceId>,
 }
 
 impl DockAccessibility {
@@ -552,9 +647,30 @@ impl DockAccessibility {
         };
     }
 
+    pub(super) fn chrome_action(&self, node: accesskit::NodeId) -> Option<DockChromeAction> {
+        self.chrome_actions.get(&node).copied()
+    }
+
+    #[cfg(test)]
     pub(super) fn publish(
         &mut self,
         panes: &[(SurfaceId, PanePlacement)],
+        focused: Option<SurfaceId>,
+        mapping: SurfaceMapping,
+        context: (
+            &mut super::Surfaces,
+            &mut TextLayoutCache,
+            &mut impl HostApp,
+        ),
+        now: Instant,
+        deliver: impl FnMut(accesskit::TreeUpdate),
+    ) {
+        self.publish_with_chrome((panes, None), focused, mapping, context, now, deliver);
+    }
+
+    pub(super) fn publish_with_chrome(
+        &mut self,
+        (panes, chrome): (&[(SurfaceId, PanePlacement)], Option<DockA11yChrome<'_>>),
         focused: Option<SurfaceId>,
         mapping: SurfaceMapping,
         (surfaces, text, app): (
@@ -565,7 +681,7 @@ impl DockAccessibility {
         now: Instant,
         mut deliver: impl FnMut(accesskit::TreeUpdate),
     ) {
-        use accesskit::{Affine, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
+        use accesskit::{Action, Affine, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
         self.next_scroll_update = None;
         if !self.active {
             return;
@@ -573,11 +689,116 @@ impl DockAccessibility {
         let root_id = NodeId(u64::MAX);
         let visible: HashSet<_> = panes.iter().map(|(surface, _)| *surface).collect();
         self.panes.retain(|surface, _| visible.contains(surface));
+        self.chrome_actions.clear();
         let mut nodes = Vec::new();
         let mut children = Vec::new();
         let mut subtree_updates = Vec::new();
         let mut focus = None;
         let scale = f64::from(mapping.scale());
+
+        // Publish native Dock tab strips (including overflowed tabs, close actions, and overflow trigger).
+        if let Some(DockA11yChrome {
+            surface: dock_surface,
+            dock,
+            bindings,
+        }) = chrome
+        {
+            for solved_tabs in dock_surface.layout().all_tabs() {
+                let Some(strip) = dock_surface.strip(solved_tabs.node) else {
+                    continue;
+                };
+                let Some(header) = solved_tabs.header_bounds else {
+                    continue;
+                };
+                let list_id = dock_chrome_node_id(1, solved_tabs.node, None);
+                let mut list_children = Vec::new();
+                for member in &solved_tabs.members {
+                    let title = match member.key {
+                        TabKey::Item(item) => {
+                            let surface = bindings
+                                .get(&item)
+                                .copied()
+                                .unwrap_or(SurfaceId(item.get()));
+                            app.pane_title(surface).unwrap_or("Pane")
+                        }
+                        TabKey::Layout(_) => member.layout_title.as_deref().unwrap_or("Group"),
+                    };
+                    let tab_id = dock_chrome_node_id(2, solved_tabs.node, Some(member.key));
+                    let visible_tab = strip.tabs.iter().find(|entry| entry.key == member.key);
+                    let bounds = visible_tab
+                        .map(|entry| entry.visible_bounds)
+                        .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+                        .or(strip.overflow_menu)
+                        .unwrap_or(header);
+                    let mut tab = Node::new(Role::Tab);
+                    tab.set_label(title);
+                    tab.set_selected(member.selected);
+                    tab.set_bounds(dock_rect(bounds, mapping));
+                    tab.add_action(Action::Click);
+                    tab.add_action(Action::Focus);
+                    let closable = match member.key {
+                        TabKey::Item(item) => {
+                            dock.policy().effective_close(item) != ClosePolicy::Disabled
+                        }
+                        TabKey::Layout(node) => {
+                            let items = dock.items_in_node(node);
+                            !items.is_empty()
+                                && items.iter().all(|&item| {
+                                    dock.policy().effective_close(item) != ClosePolicy::Disabled
+                                })
+                        }
+                    };
+                    if closable {
+                        let close_id = dock_chrome_node_id(3, solved_tabs.node, Some(member.key));
+                        let close_bounds = visible_tab
+                            .and_then(|entry| entry.close_bounds)
+                            .unwrap_or(bounds);
+                        let mut close = Node::new(Role::Button);
+                        close.set_label(format!("Close {title}"));
+                        close.set_bounds(dock_rect(close_bounds, mapping));
+                        close.add_action(Action::Click);
+                        tab.set_children(vec![close_id]);
+                        self.chrome_actions
+                            .insert(close_id, DockChromeAction::CloseTab { key: member.key });
+                        nodes.push((close_id, close));
+                    }
+                    self.chrome_actions.insert(
+                        tab_id,
+                        DockChromeAction::ActivateTab {
+                            tabs_node: solved_tabs.node,
+                            key: member.key,
+                        },
+                    );
+                    list_children.push(tab_id);
+                    nodes.push((tab_id, tab));
+                }
+                if let Some(overflow_rect) = strip.overflow_menu {
+                    let overflow_id = dock_chrome_node_id(4, solved_tabs.node, None);
+                    let mut overflow = Node::new(Role::Button);
+                    overflow.set_label("More tabs");
+                    overflow.set_expanded(
+                        dock_surface
+                            .popup()
+                            .is_some_and(|popup| popup.tabs_node == solved_tabs.node),
+                    );
+                    overflow.set_bounds(dock_rect(overflow_rect, mapping));
+                    overflow.add_action(Action::Click);
+                    self.chrome_actions.insert(
+                        overflow_id,
+                        DockChromeAction::ToggleOverflow {
+                            tabs_node: solved_tabs.node,
+                        },
+                    );
+                    list_children.push(overflow_id);
+                    nodes.push((overflow_id, overflow));
+                }
+                let mut list = Node::new(Role::TabList);
+                list.set_bounds(dock_rect(header, mapping));
+                list.set_children(list_children);
+                children.push(list_id);
+                nodes.push((list_id, list));
+            }
+        }
         for &(surface, pane) in panes {
             let Some((ui, _)) = surfaces.get_mut(&surface) else {
                 continue;

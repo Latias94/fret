@@ -1888,3 +1888,204 @@ export template Scene {
     );
     assert_eq!(image.size(), [480, 288]);
 }
+
+fn painted_glyphs(ui: &mut FretTester, labels: &[&str], scale: f32) -> Vec<Vec<(u16, u16)>> {
+    use fret_core::{
+        NodeKind,
+        paint::{extract_draw_list_unobserved, inspect_text_runs},
+        text::TextLayoutCache,
+    };
+
+    let mut text = TextLayoutCache::new();
+    *text.font_collection_mut() = ui.text_cache().font_collection().clone();
+    let mut draw = DrawList::new();
+    extract_draw_list_unobserved(
+        &ui.tree,
+        ui.root(),
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
+    let mut runs = vec![Vec::new(); labels.len()];
+    let mut nodes = vec![None; labels.len()];
+    inspect_text_runs(
+        &ui.tree,
+        ui.root(),
+        &mut text,
+        &draw,
+        1.0,
+        |node, run, _| {
+            let Some(NodeKind::Text(value)) = ui.tree.kind(node) else {
+                return;
+            };
+            let Some(index) = labels
+                .iter()
+                .zip(&runs)
+                .position(|(label, glyphs)| *label == value.as_str() && glyphs.is_empty())
+            else {
+                return;
+            };
+            nodes[index] = Some(node);
+            runs[index].extend(
+                run.glyphs
+                    .iter()
+                    .map(|glyph| (glyph.key.glyph_id, glyph.key.size_px_q4)),
+            );
+        },
+    );
+    for (label, run) in labels.iter().zip(&runs) {
+        assert_eq!(
+            run.len(),
+            label.chars().count(),
+            "{label}: expected every glyph"
+        );
+    }
+    if scale == 2.0 {
+        use fret_tooling::oracle::{TextScaleSample, inspect_text_scale_overlay_tail_glyphs};
+        let sample =
+            TextScaleSample::capture(&ui.tree, ui.root(), &mut text, &draw, 16.0 * scale, 1.0);
+        for (label, node) in labels.iter().zip(nodes) {
+            let finding = inspect_text_scale_overlay_tail_glyphs(&ui.tree, &sample, node.unwrap());
+            assert_eq!(finding.verdict, OracleVerdict::Pass, "{label}: {finding:?}");
+        }
+    }
+    runs
+}
+
+#[test]
+fn gpu_numeric_readouts_keep_their_glyph_order_and_scale_live() {
+    let game = r#"@fret(1)
+import "@fret-ui/game/tokens.fret"
+import "@fret-ui/game/components/combat_vitals.fret"
+import "@fret-ui/game/components/scoreboard.fret"
+import "@fret-ui/hud/compass_bar.fret"
+import "@fret-ui/hud/minimap_frame.fret"
+import "@fret-ui/hud/resource_bar.fret"
+import "@fret-ui/hud/dialog_box.fret"
+import "@fret-ui/hud/quest_tracker.fret"
+import "@fret-ui/hud/radial_wheel.fret"
+export template Scene {
+    row { width: 100%; height: 100%; padding: 20px; gap: 20px; bg: $(hud.curtain)
+        col { gap: 12px; width: 480px; flex-shrink: 0; align-items: "start"
+            VitalBar(current: 0.36, readout: "36 / 100") { root { width: 390px } }
+            ResourceBar(label: "Stamina", readout: "27 / 50") { root { width: 390px } }
+            CompassBar(heading: "NE 042°")
+            MinimapFrame(coordinates: "E 128 · N 064 · 1x") { root { width: 420px } }
+            Scoreboard() { root { width: 480px } }
+        }
+        col { gap: 12px; flex-grow: 1; align-items: "start"
+            DialogBox(speaker: "Navigator", line: "Return to the dock.")
+            QuestTracker(quests: [{ id: "dock", label: "Reach the dock", objectives: [{ id: "key", label: "Recover the key" }] }])
+            RadialWheel(items: [{ id: "signal", label: "Signal" }, { id: "guard", label: "Guard" }])
+        }
+    }
+}
+"#;
+    let app = r#"@fret(1)
+import "@fret-ui/app/themes/dark.fret"
+import "@fret-ui/app/components/pagination.fret"
+import "@fret-ui/app/components/carousel.fret"
+export template Scene {
+    state page: Int = 1
+    col { width: 100%; height: 100%; padding: 20px; gap: 20px; bg: $(surface.base); align-items: "start"
+        Pagination(page <=> page, page_count: 2)
+        Carousel(page <=> page, slides: [{ id: 1, label: "First" }, { id: 2, label: "Second" }])
+    }
+}
+"#;
+    let studio = r#"@fret(1)
+import "@fret-ui/studio/themes/dark.fret"
+import "@fret-ui/studio/components/property_row.fret"
+import "@fret-ui/studio/components/log_console.fret"
+import "@fret-ui/studio/components/timeline_editor.fret"
+export template Scene {
+    col { width: 100%; height: 100%; padding: 20px; gap: 20px; bg: $(surface.base)
+        ColorField(hdr: true, exposure: "+1.50 EV") { root { width: 480px } }
+        LogConsole(rows: [{ id: 1, time: "12:34:56.789", message: "Renderer initialized" }], filters: false)
+        TimelineEditor(ruler: [{ id: "tick", x: 48px, major: true, label: "01:23:45:12" }]) { root { height: 130px } }
+    }
+}
+"#;
+    let app_readouts = ["1 / 2", "1 / 2"];
+    for (name, source, viewport, labels) in [
+        (
+            "hud",
+            game,
+            [1040, 780],
+            &[
+                "36 / 100",
+                "27 / 50",
+                "NE 042°",
+                "E 128 · N 064 · 1x",
+                "K / D / A",
+                "Callsign",
+                "Navigator",
+                "Return to the dock.",
+                "Reach the dock",
+                "Recover the key",
+                "Signal",
+            ][..],
+        ),
+        ("app", app, [580, 230], &app_readouts[..]),
+        (
+            "studio",
+            studio,
+            [960, 400],
+            &["+1.50 EV", "01:23:45:12"][..],
+        ),
+    ] {
+        let mut ui = mount_dynamic_scene(source, viewport, 1.0, Direction::Ltr, |_| {});
+        let size = [viewport[0] as f32, viewport[1] as f32];
+        let baseline = painted_glyphs(&mut ui, labels, 1.0);
+        let mut gpu = GoldenRenderer::new().unwrap();
+        ui.pump(Duration::ZERO).unwrap();
+        let baseline_image = gpu.capture(&ui, viewport).unwrap().image;
+        let environment = SurfaceEnvironment::new(ViewportMetrics::new(size), 1.0, 1.0);
+        for (direction, factor) in [
+            (Direction::Rtl, 1.0),
+            (Direction::Rtl, 2.0),
+            (Direction::Ltr, 2.0),
+            (Direction::Ltr, 1.0),
+        ] {
+            let env = environment.with_font_scale(factor);
+            ui.store.set_system_locale(
+                Some(if direction.is_rtl() { "ar" } else { "en-US" }),
+                direction,
+            );
+            ui.store.set_surface_environment(&ui.tree, ui.root(), env);
+            ui.set_viewport(env.viewport);
+            ui.pump(Duration::ZERO).unwrap();
+            assert_eq!(ui.tree.root_direction(), direction);
+            let scaled = painted_glyphs(&mut ui, labels, factor);
+            for ((label, base), actual) in labels.iter().zip(&baseline).zip(&scaled) {
+                for (&(glyph, ppem), &(actual_glyph, actual_ppem)) in base.iter().zip(actual) {
+                    if name != "hud" || labels[..5].contains(label) {
+                        assert_eq!(glyph, actual_glyph, "{label} {direction:?} {factor}x");
+                    }
+                    assert!(
+                        (f32::from(actual_ppem) - factor * f32::from(ppem)).abs() <= 1.0,
+                        "{label}: {actual_ppem} vs {ppem} at {factor}x"
+                    );
+                }
+            }
+            if factor == 2.0 && name == "studio" {
+                painted_glyphs(&mut ui, &["12:34:56.789"], factor);
+            }
+            ui.pump(Duration::ZERO).unwrap();
+            let image = gpu.capture(&ui, viewport).unwrap().image;
+            if factor == 1.0 && !direction.is_rtl() {
+                assert_eq!(image.bytes(), baseline_image.bytes(), "{name} 1x LTR reset");
+            } else {
+                assert_ne!(
+                    image.bytes(),
+                    baseline_image.bytes(),
+                    "{name} {direction:?} {factor}x"
+                );
+            }
+            if factor == 2.0 && direction.is_rtl() {
+                maybe_save_artifact(&format!("z4c_{name}_rtl_2x"), &image);
+            }
+        }
+    }
+}

@@ -2281,6 +2281,7 @@ impl UiTree {
         let generation = self.input.seat_generations.entry(seat).or_default();
         *generation = generation.wrapping_add(1);
         self.clear_seat_pointer_hovers(seat);
+        self.retire_seat_pointers(seat);
         self.input.pointer_drift.remove(&seat);
         self.input.pointer_seats.retain(|_, owner| *owner != seat);
         self.scope_tree.forget_seat(seat);
@@ -2673,8 +2674,11 @@ impl UiTree {
                     let ui_hover = self
                         .pointer_hit_in_for_device(root, device, id)
                         .is_some_and(|target| {
-                            self.input_route_policy(root, target)
-                                != crate::InputRoutePolicy::EngineOnly
+                            self.input_route_policy_for_seat(
+                                root,
+                                self.pointer_device_seat(device),
+                                target,
+                            ) != crate::InputRoutePolicy::EngineOnly
                         });
                     let mut cleared = false;
                     for index in 0..self.input.captures.len() {

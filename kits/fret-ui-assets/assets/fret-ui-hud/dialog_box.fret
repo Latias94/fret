@@ -16,12 +16,12 @@ style (.hud-dialog) {
 }
 style (.hud-dialog-speaker) {
     color: $(hud.accent)
-    font-size: 13px
+    font-size: 0.8125rem
     font-weight: 700
 }
 style (.hud-dialog-line) {
     color: $(hud.ink)
-    font-size: 15px
+    font-size: 0.9375rem
 }
 style (.hud-dialog-actions) {
     flex-wrap: "wrap"

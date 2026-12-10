@@ -61,11 +61,9 @@ export struct CrossHotbarSet {
     south: CrossHotbarAction? = null
 }
 
-template FaceAction {
+template FaceSlotButton {
     param ability: CrossHotbarAction? = null
     param glyph: String
-    param row_index: Int
-    param column_index: Int
     param cooldown_label: String
     param empty_label: String
     param allow_cooldown_queue: Bool
@@ -78,8 +76,7 @@ template FaceAction {
     let cooling_down = activation.reason == "cooldown"
     button &cell @class(activation-cooldown, cooling_down) {
         class: "hud-cross-cell"
-        grid-row: row_index
-        grid-column: column_index
+        flex-grow: 1
         aria-label: f"{glyph}, {label}{activation.label != "" ? f", {activation.label}" : ""}"
         disabled: !enabled
         on click => {
@@ -96,6 +93,34 @@ template FaceAction {
                 class: "game-slot-activation-status"
                 text-align: "center"
             }
+        }
+    }
+}
+
+template FaceAction {
+    param ability: CrossHotbarAction? = null
+    param glyph: String
+    param row_index: Int
+    param column_index: Int
+    param cooldown_label: String
+    param empty_label: String
+    param allow_cooldown_queue: Bool
+    event activate(RowKey)
+
+    box {
+        key: "cross-slot"
+        grid-row: row_index
+        grid-column: column_index
+        min-width: 0px
+        align-items: "stretch"
+        if (ability != null) {
+            for occupant in ([ability]) key (occupant.id) @bounded(max: 1) {
+                FaceSlotButton(ability: occupant, glyph: glyph, cooldown_label: cooldown_label, empty_label: empty_label, allow_cooldown_queue: allow_cooldown_queue) {
+                    on activate(id) => emit self::activate(id)
+                }
+            }
+        } else {
+            FaceSlotButton(glyph: glyph, cooldown_label: cooldown_label, empty_label: empty_label, allow_cooldown_queue: allow_cooldown_queue)
         }
     }
 }

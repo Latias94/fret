@@ -273,3 +273,102 @@ fn progress_removes_the_numeric_accesskit_readout_when_it_becomes_indeterminate(
     assert_eq!(progress.label(), Some("Download: Calculating"));
     check_range_ratio_parity(progress, VisualRange::Indeterminate, 0.0).unwrap();
 }
+
+#[test]
+fn slider_track_commit_normalizes_and_disabled_thumb_drag_rolls_back() {
+    for (axis, direction) in [
+        ("horizontal", "ltr"),
+        ("horizontal", "rtl"),
+        ("vertical", "ltr"),
+    ] {
+        let mut ui = super::mount(
+            r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import { Slider } from "@fret-ui/app/components/slider.fret"
+extern reading: Number
+extern locked: Bool
+extern axis: String
+extern direction: String
+export template Main {
+    col { width: 100%; height: 100%; padding: 24px; direction: direction; disabled: locked
+        Slider(value <=> reading, step: 5, orientation: axis) { root { width: 280px } }
+    }
+}
+"#,
+            &[
+                ("reading", 25.0.into()),
+                ("locked", false.into()),
+                ("axis", axis.into()),
+                ("direction", direction.into()),
+            ],
+        );
+        let thumb = node(&ui, "slider_thumb");
+        let track = node(&ui, "slider_track");
+        let mouse = PointerId::Mouse;
+        let bounds = ui.tree.visual_bounds(track).unwrap();
+        let handle = ui.tree.visual_bounds(thumb).unwrap();
+        let point = |value: f32| {
+            if axis == "vertical" {
+                [
+                    bounds.x + bounds.width * 0.5,
+                    bounds.y
+                        + handle.height * 0.5
+                        + (bounds.height - handle.height) * (1.0 - value),
+                ]
+            } else {
+                [
+                    bounds.x
+                        + handle.width * 0.5
+                        + (bounds.width - handle.width)
+                            * if direction == "rtl" {
+                                1.0 - value
+                            } else {
+                                value
+                            },
+                    bounds.y + bounds.height * 0.5,
+                ]
+            }
+        };
+        let middle = point(0.5);
+        assert_eq!(
+            ui.tree.hit_test(ui.root(), middle),
+            Some(track),
+            "{axis} {direction} {bounds:?}, thumb {:?}",
+            ui.tree.visual_bounds(thumb)
+        );
+        ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(mouse, middle));
+        ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(mouse, middle));
+        frame(&mut ui);
+        let requested = super::commit(&mut ui, "reading", 50.0.into());
+        super::reject(&mut ui, &requested);
+        assert_eq!(Projection::new(&ui).node(thumb).numeric_value(), Some(25.0));
+
+        let farther = point(0.7);
+        ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(mouse, farther));
+        ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(mouse, farther));
+        frame(&mut ui);
+        let requested = super::commit(&mut ui, "reading", 70.0.into());
+        super::accept(&mut ui, &requested, 45.0.into());
+        assert_eq!(Projection::new(&ui).node(thumb).numeric_value(), Some(45.0));
+
+        let start = center(&ui, thumb);
+        let end = point(0.7);
+        ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(mouse, start));
+        move_pointer(&mut ui, mouse, start, end);
+        assert_eq!(ui.tree.pointer_capture(mouse).unwrap().target, thumb);
+        assert!(control(&ui, "slider").draft_value().is_some());
+        set(&mut ui, "locked", true);
+        assert!(ui.tree.pointer_capture(mouse).is_none());
+        assert!(control(&ui, "slider").draft_value().is_none());
+        ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(mouse, end));
+        frame(&mut ui);
+        assert!(ui.take_output().actions.iter().all(|action| !matches!(
+            action,
+            fret_core::UiAction::SetPath {
+                phase: fret_core::EditPhase::Commit,
+                ..
+            }
+        )));
+        assert_eq!(Projection::new(&ui).node(thumb).numeric_value(), Some(45.0));
+    }
+}

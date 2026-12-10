@@ -112,7 +112,7 @@ impl Collection {
         }
     }
 
-    pub(super) fn sync_bound_query(&mut self, tree: &UiTree) {
+    pub(super) fn sync_bound_query(&mut self, tree: &UiTree) -> bool {
         if !self.composing(tree)
             && std::mem::take(&mut self.query_read_pending)
             && let Some(query) = self.bound_query.clone()
@@ -120,8 +120,10 @@ impl Collection {
             self.inline_input_value = query.clone();
             if self.filter_query != query {
                 self.apply_query(tree, query);
+                return true;
             }
         }
+        false
     }
 }
 

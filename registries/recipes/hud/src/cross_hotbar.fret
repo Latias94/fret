@@ -28,7 +28,7 @@ export struct CrossHotbarSet {
     south: CrossHotbarAction? = null
 }
 
-component FaceAction(
+component FaceSlotButton(
     ability: CrossHotbarAction?,
     glyph: String,
     name: String,
@@ -86,6 +86,45 @@ component FaceAction(
                 font_numeric: .tabular,
                 selectable: false,
             )
+        }
+    }
+}
+
+component FaceAction(
+    ability: CrossHotbarAction?,
+    glyph: String,
+    name: String,
+    empty_label: String,
+    cooldown_label: String,
+    queue: Bool,
+) {
+    event activate(RowKey)
+
+    col(w: .fill) {
+        if let occupant = ability {
+            for entry in [occupant] key entry.id {
+                FaceSlotButton(
+                    ability: entry,
+                    glyph: glyph,
+                    name: name,
+                    empty_label: empty_label,
+                    cooldown_label: cooldown_label,
+                    queue: queue,
+                ) {
+                    on activate(id) => emit self::activate(id)
+                }
+            }
+        } else {
+            FaceSlotButton(
+                ability: null,
+                glyph: glyph,
+                name: name,
+                empty_label: empty_label,
+                cooldown_label: cooldown_label,
+                queue: queue,
+            ) {
+                on activate(id) => emit self::activate(id)
+            }
         }
     }
 }

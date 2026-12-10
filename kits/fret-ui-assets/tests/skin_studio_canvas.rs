@@ -233,6 +233,43 @@ template Fixture {
     assert_text(&ui, "timeline-snap", "Snap on");
     assert_text(&ui, "timeline-fps", "24 fps");
 
+    let scrub = timeline
+        .begin_scrub(timeline.time_axis().time_to_screen(1.5))
+        .unwrap();
+    assert_eq!(
+        timeline.begin_loop_drag(fret_timeline::TimeRangePart::End, f64::from(pane.x)),
+        Err(fret_timeline::TimelineError::Busy)
+    );
+    ui.with_mount(|tree, store, base, mounted| {
+        binding.flush(&timeline, pane, base, tree, store, mounted)
+    })
+    .unwrap()
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_text(&ui, "timeline-playhead", "Frame 36");
+    assert_text(&ui, "timeline-loop", "Loop on");
+    assert!(timeline.cancel(scrub.id).is_some());
+    let original_loop = timeline.snapshot().loop_region().unwrap();
+    let end = timeline.time_axis().time_to_screen(original_loop.end);
+    let drag = timeline
+        .begin_loop_drag(fret_timeline::TimeRangePart::End, end)
+        .unwrap();
+    assert!(timeline.drag_transport(drag.id, end + 50.0).is_some());
+    assert_eq!(
+        timeline.begin_scrub(end),
+        Err(fret_timeline::TimelineError::Busy)
+    );
+    assert_ne!(
+        timeline.loop_region_view(pane).unwrap().region,
+        original_loop
+    );
+    assert!(timeline.cancel(drag.id).is_some());
+    assert_eq!(
+        timeline.loop_region_view(pane).unwrap().region,
+        original_loop
+    );
+    assert_eq!(timeline.playhead(), 0.0);
+
     ui.click(
         &Finder::Label("Curve").and(Finder::Role(SemanticsRole::RadioButton)),
         true,
@@ -422,5 +459,226 @@ fn studio_canvas_sources_have_no_diagnostics() {
             &TagScope::default(),
         );
         assert!(diagnostics.is_empty(), "{file}: {diagnostics:#?}");
+    }
+}
+
+#[test]
+fn graph_mount_retires_wire_preview_on_escape_and_port_removal() {
+    use fret_core::{EditPhase, KeyCode};
+    use fret_graph::{GraphEdit, PortDirection, PortId, PortSide, PortSlot, PortSpec};
+
+    #[derive(Default)]
+    struct Journal(Vec<GraphTransaction>);
+
+    impl TransactionSink<GraphTransaction> for Journal {
+        type Receipt = ();
+        type Rejection = std::convert::Infallible;
+
+        fn apply(&mut self, transaction: GraphTransaction) -> Result<(), Self::Rejection> {
+            self.0.push(transaction);
+            Ok(())
+        }
+    }
+
+    let mut texture = GraphNode::new(GraphNodeId(1), "Texture", [0.0, 0.0], [96.0, 56.0]);
+    texture.ports.push(PortSpec {
+        key: PortId(1),
+        label: "Color".into(),
+        direction: PortDirection::Output,
+        type_tag: "color".into(),
+        slot: PortSlot::Anchored {
+            side: PortSide::Right,
+            fraction: 0.5,
+        },
+    });
+    let mut material = GraphNode::new(GraphNodeId(2), "Material", [190.0, 0.0], [96.0, 56.0]);
+    material.ports.push(PortSpec {
+        key: PortId(1),
+        label: "Base color".into(),
+        direction: PortDirection::Input,
+        type_tag: "color".into(),
+        slot: PortSlot::Anchored {
+            side: PortSide::Left,
+            fraction: 0.5,
+        },
+    });
+    let snapshot = GraphSnapshot::new([texture, material.clone()], [], []).unwrap();
+    let mut graph = GraphController::new(
+        snapshot,
+        Rect::new(0.0, 0.0, 1.0, 1.0),
+        GraphConfig::default(),
+    )
+    .unwrap();
+    let mut store = DataStore::new();
+    let path = store.path("graph.view");
+    assert!(store.set(path, GraphProjection::read(&graph).to_value()));
+    let mut ui = mount(
+        r#"
+extern readonly graph_view: GraphViewState = "graph.view"
+template Fixture {
+    NodeGraph(projection: graph_view) { root { height: 220px } }
+}
+"#,
+        "dark",
+        (520.0, 220.0),
+        store,
+    );
+    let canvas = node(&ui, "graph-canvas");
+    assert!(graph.set_viewport(bounds(&ui, canvas)));
+    assert!(graph.set_view([143.0, 28.0], 1.0));
+    assert!(ui.tree.set_focus_in(ui.root(), canvas));
+    let binding = ui
+        .with_mount(|tree, store, _, mounted| GraphMount::bind(tree, store, mounted, canvas, path))
+        .unwrap()
+        .unwrap();
+    let publish = |ui: &mut FretTester, graph: &GraphController| {
+        assert!(
+            ui.with_mount(|tree, store, _, mounted| binding.publish(graph, tree, store, mounted))
+                .unwrap()
+        );
+        ui.pump(Duration::ZERO).unwrap();
+    };
+    let start = graph.view().data_to_screen([96.0, 28.0]).map(|v| v as f32);
+    let end = graph.view().data_to_screen([190.0, 28.0]).map(|v| v as f32);
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    #[cfg(not(target_arch = "wasm32"))]
+    let native = |ui: &FretTester| {
+        use fret_a11y::{Accessibility, GraftTarget, accesskit};
+        use fret_core::text::TextLayoutCache;
+
+        let mut bridge = Accessibility::default();
+        bridge.set_active(true);
+        let update = bridge
+            .update(
+                &ui.tree,
+                ui.root(),
+                &mut TextLayoutCache::new(),
+                GraftTarget {
+                    tree_id: accesskit::TreeId::ROOT,
+                    scale: 1.0,
+                },
+            )
+            .pop()
+            .unwrap();
+        assert_eq!(Some(update.focus), bridge.published_id(canvas));
+        update
+    };
+    let mut journal = Journal::default();
+    for remove_port in [false, true] {
+        journal.0.clear();
+        for input in [
+            GraphInput::Press {
+                pointer,
+                button,
+                position: start,
+                modifiers: Modifiers::default(),
+                space_held: false,
+                selection_tool: Default::default(),
+            },
+            GraphInput::Move {
+                pointer,
+                position: end,
+            },
+        ] {
+            assert!(graph.handle_input(input, &GraphHost, &mut journal).unwrap());
+        }
+        publish(&mut ui, &graph);
+        assert_eq!(
+            ui.tree.state_attr(canvas, "data-graph-connection"),
+            Some("valid")
+        );
+        let status = Finder::Role(SemanticsRole::Status).find(&ui.snapshot());
+        assert_eq!(status.len(), 1);
+        assert!(
+            matches!(ui.tree.kind(status[0]).and_then(|node| node.text_content()), Some(TextContent::Plain(text)) if text == "Valid connection")
+        );
+        assert_eq!(ui.tree.focused(), Some(canvas));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let update = native(&ui);
+            let statuses: Vec<_> = update
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.role() == fret_a11y::accesskit::Role::Status)
+                .collect();
+            assert!(
+                statuses
+                    .iter()
+                    .any(|(_, node)| { node.value().or(node.label()) == Some("Valid connection") }),
+                "{statuses:?}"
+            );
+        }
+
+        if remove_port {
+            let replacement = GraphSnapshot::new([material.clone()], [], []).unwrap();
+            graph.replace_snapshot(replacement, &mut journal).unwrap();
+        } else {
+            assert!(
+                graph
+                    .handle_input(
+                        GraphInput::Key {
+                            key: KeyCode::Escape,
+                            modifiers: Modifiers::default(),
+                            pressed: true
+                        },
+                        &GraphHost,
+                        &mut journal
+                    )
+                    .unwrap()
+            );
+        }
+        publish(&mut ui, &graph);
+        assert!(graph.connection_preview().is_none());
+        assert!(
+            ui.tree
+                .state_attr(canvas, "data-graph-connection")
+                .is_none()
+        );
+        assert!(
+            Finder::Role(SemanticsRole::Status)
+                .find(&ui.snapshot())
+                .is_empty()
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(
+            !native(&ui)
+                .nodes
+                .iter()
+                .any(|(_, node)| { node.role() == fret_a11y::accesskit::Role::Status })
+        );
+        graph
+            .handle_input(
+                GraphInput::Release {
+                    pointer,
+                    button,
+                    position: end,
+                },
+                &GraphHost,
+                &mut journal,
+            )
+            .unwrap();
+        assert!(matches!(
+            journal.0.first(),
+            Some(GraphTransaction {
+                phase: EditPhase::Begin,
+                edit: GraphEdit::Connect { .. },
+                ..
+            })
+        ));
+        assert_eq!(
+            journal
+                .0
+                .iter()
+                .filter(|sample| sample.phase == EditPhase::Cancel)
+                .count(),
+            1
+        );
+        assert!(
+            journal
+                .0
+                .iter()
+                .all(|sample| sample.phase != EditPhase::Commit)
+        );
     }
 }

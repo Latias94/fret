@@ -68,6 +68,7 @@ export component Carousel(
                 f"{page} / {page_count:.0}",
                 color: $AppTokens.text.secondary,
                 role: .status,
+                direction: .ltr,
                 selectable: false,
             ) as export part status: Skin<Paint, Typography>
             row(skin: AppControl, a11y_label: next_label) as export part next: Skin<Paint> {

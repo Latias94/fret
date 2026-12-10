@@ -156,7 +156,7 @@ export template VitalBar {
             class: "game-vital-header"
             text(label) @class(critical, critical) { class: "game-vital-label" }
             if (readout != "") {
-                text(readout) { class: "game-vital-readout" }
+                text(readout) { class: "game-vital-readout"; text-direction: "ltr" }
             }
         }
         box &track @class(critical, critical && !segmented) export @part(track) {

@@ -83,8 +83,13 @@ export component VitalBar(
                 selectable: false,
             )
             if readout != "" {
-                text(readout, font_numeric: .tabular, color: $GameTokens.muted, selectable: false)
-                    as export part readout: Skin<Paint, Typography>
+                text(
+                    readout,
+                    font_numeric: .tabular,
+                    direction: .ltr,
+                    color: $GameTokens.muted,
+                    selectable: false,
+                ) as export part readout: Skin<Paint, Typography>
             }
         }
         row &track(

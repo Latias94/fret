@@ -181,6 +181,14 @@ impl TextEditState {
         }
     }
 
+    pub(crate) fn accepts_preedit(&self) -> bool {
+        !matches!(self.ime_commit, ImeCommitState::Retired)
+    }
+
+    pub(crate) fn accepts_direct_commit(&self) -> bool {
+        matches!(self.ime_commit, ImeCommitState::Idle)
+    }
+
     pub(super) fn resume_ime(&mut self) {
         match self.ime_commit {
             ImeCommitState::Pending(_) => self.advance_ime_epoch(ImeCommitState::Idle),

@@ -320,6 +320,81 @@ fn snap_requires_a_visible_port_marker() {
 }
 
 #[test]
+fn compact_threshold_hides_pointer_ports_but_keeps_the_keyboard_marker() {
+    let mut graph = make_shader_graph(1, Rect::new(0.0, 0.0, 160.0, 100.0));
+    let mut host = ShaderHost {
+        document: graph.snapshot().clone(),
+        phases: Vec::new(),
+        undo: Vec::new(),
+    };
+    let paint = GraphPaint::default();
+    let mut output = GraphRenderOutput::default();
+    let reference = PortRef::new(A, FLOAT_IN);
+    let marker_count = |output: &GraphRenderOutput, color| {
+        output
+            .draw_list()
+            .commands()
+            .iter()
+            .filter(|command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == color))
+            .count()
+    };
+
+    assert!(graph.set_view([76.0, 66.0], 0.36));
+    assert_eq!(graph.lod(), GraphLodTier::Compact);
+    assert!(graph.detail_opacity() > 0.0);
+    assert_eq!(
+        graph.hit_test(port(&graph, A, FLOAT_IN)),
+        GraphHit::Port(reference)
+    );
+    build_graph_scene(&graph, &paint, WIRE_MATERIAL, &mut output);
+    assert_eq!(
+        marker_count(
+            &output,
+            Color {
+                a: paint.port.a * graph.detail_opacity(),
+                ..paint.port
+            }
+        ),
+        6
+    );
+
+    assert!(graph.set_view([76.0, 66.0], 0.35));
+    assert_eq!(graph.lod(), GraphLodTier::Compact);
+    assert_eq!(graph.detail_opacity(), 0.0);
+    let point = port(&graph, A, FLOAT_IN);
+    assert_eq!(graph.visible_ports().count(), 0);
+    assert_eq!(graph.hit_test(point), GraphHit::NodeBody(A));
+    send(&mut graph, movement(point), &ShaderRules, &mut host);
+    assert_eq!(graph.hover(), GraphHit::NodeBody(A));
+    build_graph_scene(&graph, &paint, WIRE_MATERIAL, &mut output);
+    assert_eq!(marker_count(&output, paint.selection), 0);
+
+    for key in [
+        fret_core::KeyCode::Tab,
+        fret_core::KeyCode::Character("]".into()),
+    ] {
+        send(
+            &mut graph,
+            GraphInput::Key {
+                key,
+                modifiers: Default::default(),
+                pressed: true,
+            },
+            &ShaderRules,
+            &mut host,
+        );
+    }
+    assert_eq!(graph.focused_port(), Some(reference));
+    assert_eq!(graph.hit_test(point), GraphHit::NodeBody(A));
+    build_graph_scene(&graph, &paint, WIRE_MATERIAL, &mut output);
+    assert_eq!(marker_count(&output, paint.selection), 1);
+    assert!(output.draw_list().commands().iter().any(|command| {
+        matches!(command, DrawCmd::SdfQuad { bounds, fill, .. }
+            if *fill == paint.selection && bounds.contains(point[0], point[1]))
+    }));
+}
+
+#[test]
 fn compact_connection_feedback_paints_over_neighboring_markers() {
     let mut target = shader_node(1);
     target.ports.extend((0..12).map(|index| PortSpec {
@@ -485,7 +560,7 @@ fn shader_overview_keeps_500_keyed_cards_wires_and_headers() {
         let point = screen(&graph, middle);
         assert_round_trip(&graph, middle);
         assert_eq!(graph.hit_test(point), GraphHit::Edge(EdgeId(1)));
-        let expected_port = if tier.shows_ports() {
+        let expected_port = if zoom > 0.35 {
             GraphHit::Port(PortRef::new(A, FLOAT_OUT))
         } else {
             GraphHit::NodeBody(A)
@@ -1003,6 +1078,121 @@ export template Shader {
     let revision = store.revision(path);
     assert!(binding.publish(&graph, &mut tree, &mut store, &mounted));
     assert_eq!(store.revision(path), revision);
+    assert!(announcements.pull(&tree).is_empty());
+}
+
+#[test]
+fn mounted_graph_exposes_active_node_and_port_to_accessibility_until_they_disappear() {
+    let compiled = parse_blueprint(
+        r#"@fret(1)
+extern readonly graph_state: Object? = "shader.graph"
+export template Shader {
+    graph_canvas { key: "graph"; aria-label: "Shader graph"; width: 600px; height: 200px }
+}"#,
+    )
+    .unwrap()
+    .compile(&[GRAPH_CANVAS_TAG])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("shader.graph");
+    let mut mounted = compiled
+        .mount(
+            &mut tree,
+            &mut store,
+            "Shader",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut base = BaseRuntime::default();
+    base.attach(&mut tree, &mut store, &mounted).unwrap();
+    let root = tree.find_by_key(mounted.root(), "graph").unwrap();
+    let binding = GraphMount::bind(&mut tree, &store, &mounted, root, path).unwrap();
+    let mut announcements = tree.subscribe_a11y_announcements(mounted.root());
+    let mut graph = make_shader_graph(1, Rect::new(0.0, 0.0, 600.0, 200.0));
+    let mut host = ShaderHost {
+        document: graph.snapshot().clone(),
+        phases: Vec::new(),
+        undo: Vec::new(),
+    };
+    let mut publish = |graph: &GraphController, tree: &mut UiTree, expected| {
+        assert!(binding.publish(graph, tree, &mut store, &mounted));
+        base.flush(tree, &mut store, &mut mounted).unwrap();
+        let semantics = tree.semantic_node(root).unwrap();
+        assert_eq!(semantics.role, fret_core::semantics::SemanticsRole::Group);
+        assert_eq!(semantics.label.as_deref(), Some("Shader graph"));
+        assert_eq!(semantics.description.as_deref(), expected);
+    };
+    publish(&graph, &mut tree, None);
+    for (key, description, announcement, active_port) in [
+        (
+            fret_core::KeyCode::Tab,
+            "Active node: UV Scale",
+            "Active node: UV Scale",
+            None,
+        ),
+        (
+            fret_core::KeyCode::Character("]".into()),
+            "Active node: UV Scale. Active port: Float",
+            "Active port: Float",
+            Some("0:1"),
+        ),
+        (
+            fret_core::KeyCode::Character("]".into()),
+            "Active node: UV Scale. Active port: Float",
+            "Active port: Float",
+            Some("0:2"),
+        ),
+    ] {
+        send(
+            &mut graph,
+            GraphInput::Key {
+                key,
+                modifiers: Default::default(),
+                pressed: true,
+            },
+            &ShaderRules,
+            &mut host,
+        );
+        publish(&graph, &mut tree, Some(description));
+        assert_eq!(
+            tree.state_attr(root, "data-graph-active-descendant"),
+            Some("0")
+        );
+        assert_eq!(tree.state_attr(root, "data-graph-active-port"), active_port);
+        let messages = announcements.pull(&tree);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, announcement);
+        publish(&graph, &mut tree, Some(description));
+        assert!(announcements.pull(&tree).is_empty());
+    }
+
+    assert!(graph.set_view([76.0, 66.0], 0.35));
+    publish(
+        &graph,
+        &mut tree,
+        Some("Active node: UV Scale. Active port: Float"),
+    );
+    assert_eq!(tree.state_attr(root, "data-graph-active-port"), Some("0:2"));
+    assert!(announcements.pull(&tree).is_empty());
+
+    let node = GraphNode::new(A, "UV Transform", [20.0, 20.0], [112.0, 92.0]);
+    let without_port = GraphSnapshot::new([node], [], []).unwrap();
+    graph.replace_snapshot(without_port, &mut host).unwrap();
+    publish(&graph, &mut tree, Some("Active node: UV Transform"));
+    assert_eq!(tree.state_attr(root, "data-graph-active-port"), None);
+    let messages = announcements.pull(&tree);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text, "Active node: UV Transform");
+
+    graph
+        .replace_snapshot(GraphSnapshot::default(), &mut host)
+        .unwrap();
+    publish(&graph, &mut tree, None);
+    assert_eq!(tree.state_attr(root, "data-graph-active-descendant"), None);
     assert!(announcements.pull(&tree).is_empty());
 }
 

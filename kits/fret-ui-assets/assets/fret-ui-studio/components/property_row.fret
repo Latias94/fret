@@ -762,6 +762,7 @@ export template ColorField {
             text &exposure_badge {
                 class: "studio-color-badge"
                 value: exposure
+                text-direction: "ltr"
             }
         }
     }

@@ -5,8 +5,8 @@
 use std::{collections::HashMap, hash::Hash, ops::Range};
 
 use fret_core::{
-    ChangeSource, NodeId, NodeKind, NodeStyle, OccupantEpoch, OccupantId, SeatId, TreeId, UiTree,
-    behaviors::Interaction, semantics::SemanticsRole,
+    ChangeSource, NodeId, NodeKind, NodeStyle, OccupantEpoch, OccupantId, SeatId, SeatStamp,
+    TreeId, UiTree, behaviors::Interaction, semantics::SemanticsRole,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -357,6 +357,7 @@ pub struct VirtualFocusRequest<K> {
     pub surface: NodeId,
     /// Seat whose focus ownership must still match.
     pub seat: SeatId,
+    pub(crate) seat_stamp: SeatStamp,
     /// Sequence assigned by [`VirtualFocus`] when the request was admitted.
     pub sequence: u64,
     owner: OccupantId,
@@ -378,6 +379,7 @@ impl<K> VirtualFocusRequest<K> {
         !self.invalidated
             && self.owner.node == owner
             && self.owner.is_live_in(tree)
+            && tree.is_seat_stamp_live(self.seat_stamp)
             && self.focus_revision == tree.focus_revision_for_seat(self.seat)
             && tree.focused_for_seat(self.seat) == Some(owner)
             && tree.focus_surface(self.seat) == Some(self.surface)
@@ -448,23 +450,27 @@ impl<K> VirtualFocusRequest<K> {
 
 /// Reveal on request, then validate ownership and slot occupancy before publishing focus.
 #[derive(Debug)]
-pub struct VirtualFocus<K> {
+pub struct VirtualFocus<K, S = SeatId> {
     pending: SmallVec<[VirtualFocusRequest<K>; 1]>,
-    cursors: FxHashMap<SeatId, K>,
+    cursors: FxHashMap<S, K>,
     sequence: u64,
 }
 
 impl<K> Default for VirtualFocus<K> {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, S: Eq + Hash> VirtualFocus<K, S> {
+    fn new() -> Self {
         Self {
             pending: SmallVec::new(),
             cursors: FxHashMap::default(),
             sequence: 0,
         }
     }
-}
 
-impl<K> VirtualFocus<K> {
     /// Moves focus to the live collection owner and records a request for the logical item.
     ///
     /// A successfully admitted request replaces the seat's previous request.
@@ -493,6 +499,7 @@ impl<K> VirtualFocus<K> {
             key,
             surface,
             seat,
+            seat_stamp: tree.seat_stamp(seat),
             sequence: self.sequence.wrapping_add(1),
             owner: owner_occupant,
             presenting: presenting_root(tree, owner),
@@ -576,19 +583,22 @@ impl<K> VirtualFocus<K> {
         Some(self.pending.remove(index))
     }
 
-    pub(crate) fn cursor(&self, seat: SeatId) -> Option<&K> {
+    pub(crate) fn cursor(&self, seat: S) -> Option<&K> {
         self.cursors.get(&seat)
     }
 
-    pub(crate) fn cursors(&self) -> impl Iterator<Item = (SeatId, &K)> {
+    pub(crate) fn cursors(&self) -> impl Iterator<Item = (S, &K)>
+    where
+        S: Copy,
+    {
         self.cursors.iter().map(|(&seat, key)| (seat, key))
     }
 
-    pub(crate) fn set_cursor(&mut self, seat: SeatId, key: K) {
+    pub(crate) fn set_cursor(&mut self, seat: S, key: K) {
         self.cursors.insert(seat, key);
     }
 
-    pub(crate) fn remove_cursor(&mut self, seat: SeatId) {
+    pub(crate) fn remove_cursor(&mut self, seat: S) {
         self.cursors.remove(&seat);
     }
 
@@ -635,6 +645,19 @@ impl<K> VirtualFocus<K> {
     /// Discards all pending reveals without changing the tree's focus.
     pub fn clear(&mut self) {
         self.pending.clear();
+    }
+}
+
+impl<K> VirtualFocus<K, SeatStamp> {
+    pub(crate) fn stamped() -> Self {
+        Self::new()
+    }
+
+    pub(crate) fn prune_cursors(&mut self, tree: &UiTree) -> bool {
+        let before = self.cursors.len();
+        self.cursors
+            .retain(|&stamp, _| tree.is_seat_stamp_live(stamp));
+        self.cursors.len() != before
     }
 }
 

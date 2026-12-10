@@ -22,9 +22,7 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::window::WindowId;
 
-#[cfg(test)]
-use super::super::docking::DOCK_SURFACE;
-use super::super::docking::{DockContact, dock_metrics};
+use super::super::docking::{DOCK_SURFACE, DockContact, dock_metrics};
 use super::super::input::{
     MOMENTUM_HANDOFF_WINDOW, NativeScroll, PhysicalPress, ScrollMotion,
     cancel_intercepted_key_chord, dispatch_surface_input, intercept_skips_input,
@@ -1000,6 +998,27 @@ fn retired_overlay_keeps_native_momentum_off_the_page_after_escape_or_click() {
     assert_eq!(fresh.phase, ScrollPhase::Started);
 }
 
+fn resolve_raw_mouse_device<P: Copy + Default>(
+    native: &crate::driver_core::PointerSequences<P>,
+    dock_presses: Option<&std::collections::HashSet<(InputDeviceId, PointerId)>>,
+    device: InputDeviceId,
+) -> InputDeviceId {
+    if device == InputDeviceId::DEFAULT
+        || native.primary_press(device).is_some()
+        || dock_presses.is_some_and(|presses| presses.contains(&(device, PointerId::Mouse)))
+    {
+        return device;
+    }
+    let has_default_press = native.primary_press(InputDeviceId::DEFAULT).is_some()
+        || dock_presses
+            .is_some_and(|presses| presses.contains(&(InputDeviceId::DEFAULT, PointerId::Mouse)));
+    if has_default_press {
+        InputDeviceId::DEFAULT
+    } else {
+        device
+    }
+}
+
 fn locked_motion(
     owner: LockOwner,
     cursor: Option<PhysicalPosition<f64>>,
@@ -1585,6 +1604,55 @@ fn locked_motion_without_a_native_cursor_still_delivers_fps_delta() {
 
 #[cfg(test)]
 #[test]
+fn raw_device_motion_maps_to_anonymous_window_press_without_breaking_multidevice() {
+    use std::collections::HashSet;
+
+    let mut native = crate::driver_core::PointerSequences::<[f64; 2]>::default();
+    let hw_a = native.device(Some(101));
+    let hw_b = native.device(Some(202));
+
+    // Without any active press, raw hardware device IDs remain distinct.
+    assert_eq!(resolve_raw_mouse_device(&native, None, hw_a), hw_a);
+
+    // Win32 sends WindowEvent::PointerButton with device_id: None (DEFAULT) while raw
+    // DeviceEvent::PointerMotion carries the physical mouse handle. Resolve to DEFAULT so
+    // locked scrubs and raw releases match the active press.
+    native.begin_press(
+        InputDeviceId::DEFAULT,
+        PointerId::Mouse,
+        PointerButton::Primary,
+        HostWindowId::PRIMARY,
+    );
+    assert_eq!(
+        resolve_raw_mouse_device(&native, None, hw_a),
+        InputDeviceId::DEFAULT
+    );
+    native.end_press(
+        InputDeviceId::DEFAULT,
+        PointerId::Mouse,
+        PointerButton::Primary,
+    );
+
+    // Same for dock chrome presses recorded under DEFAULT on Win32.
+    let dock_presses = HashSet::from([(InputDeviceId::DEFAULT, PointerId::Mouse)]);
+    assert_eq!(
+        resolve_raw_mouse_device(&native, Some(&dock_presses), hw_a),
+        InputDeviceId::DEFAULT
+    );
+
+    // When WindowEvent reports a concrete hardware device ID, another mouse must NOT alias it.
+    native.begin_press(
+        hw_a,
+        PointerId::Mouse,
+        PointerButton::Primary,
+        HostWindowId::PRIMARY,
+    );
+    assert_eq!(resolve_raw_mouse_device(&native, None, hw_a), hw_a);
+    assert_eq!(resolve_raw_mouse_device(&native, None, hw_b), hw_b);
+}
+
+#[cfg(test)]
+#[test]
 fn locked_relative_motion_matches_absolute_motion_under_reference_scaling() {
     use fret_core::{UiScalePolicy, UiScaleSnap};
 
@@ -1876,15 +1944,31 @@ impl<A: HostApp> Driver<A> {
             .copied()
             .filter(|&source| only.is_none_or(|only| only == source))
             .collect();
+        let matching_middle: Vec<_> = dock
+            .middle_presses
+            .iter()
+            .copied()
+            .filter(|&source| only.is_none_or(|only| only == source))
+            .collect();
         let has_gesture = dock.has_active_manipulation();
         let has_popup = only.is_none() && dock.chrome.has_open_popup();
-        if !has_gesture && !has_popup {
+        let has_middle = !matching_middle.is_empty();
+        if !has_gesture && !has_popup && !has_middle {
             return false;
         }
-        if only.is_some() && matching_presses.is_empty() {
+        if only.is_some() && matching_presses.is_empty() && matching_middle.is_empty() {
             return false;
         }
-        let cancelled = dock.input.cancel(&mut dock.dock, &mut dock.chrome);
+        for &source in &matching_middle {
+            dock.middle_presses.remove(&source);
+        }
+        if has_middle {
+            dock.input.pointer_leave(DOCK_SURFACE);
+        }
+        let cancelled = dock.input.cancel(&mut dock.dock, &mut dock.chrome) || has_middle;
+        if !dock.chrome.has_open_popup() {
+            dock.popup_highlight = None;
+        }
         for &source in &matching_presses {
             dock.swallowed_release.insert(source);
             dock.dock_presses.remove(&source);
@@ -1960,6 +2044,9 @@ impl<A: HostApp> Driver<A> {
             .or(hovered)
             .map(|item| dock.surface(item));
         let dock_press = dock.dock_presses.remove(&contact);
+        if dock.middle_presses.remove(&contact) {
+            dock.input.pointer_leave(DOCK_SURFACE);
+        }
         if dock_press && dock.has_active_manipulation() {
             dock.input.cancel(&mut dock.dock, &mut dock.chrome);
             if self.session.drag.is_empty() && !dock.has_active_manipulation() {
@@ -2049,6 +2136,12 @@ impl<A: HostApp> Driver<A> {
             InputEvent::DoubleTap { position, .. } => (Mouse::DoubleTap, position),
             InputEvent::PointerCancel { .. } => {
                 if press.is_some_and(|press| press.button != PointerButton::Primary) {
+                    if press.is_some_and(|press| press.button == PointerButton::Middle)
+                        && dock.middle_presses.remove(&contact)
+                    {
+                        dock.input.pointer_leave(DOCK_SURFACE);
+                        return None;
+                    }
                     return dock
                         .hovered
                         .get(&contact)
@@ -2064,6 +2157,9 @@ impl<A: HostApp> Driver<A> {
                     .map(|surface| (surface, event.clone()));
             }
             InputEvent::PointerLeave { .. } => {
+                if dock.middle_presses.remove(&contact) || source == PointerId::Mouse {
+                    dock.input.pointer_leave(DOCK_SURFACE);
+                }
                 if source == PointerId::Mouse
                     && !dock.has_active_manipulation()
                     && let Some(window) = self.session.windows.get_mut(&id)
@@ -2266,9 +2362,36 @@ impl<A: HostApp> Driver<A> {
         }
 
         let dock_press = dock.dock_presses.contains(&contact);
+        let middle_release = matches!(phase, Mouse::Up(PointerButton::Middle))
+            && dock.middle_presses.remove(&contact);
         let ending = matches!(phase, Mouse::Up(PointerButton::Primary));
-        if dock_press && pane_lock.is_some() && ending {
-            self.retire_dock_pointer(event_loop, contact, press);
+        if dock_press && pane_lock.is_some() {
+            if ending {
+                self.retire_dock_pointer(event_loop, contact, press);
+            } else {
+                let _ = self.cancel_dock_pointer(event_loop, id);
+            }
+            return None;
+        }
+        if middle_release {
+            if pane_lock.is_some() {
+                dock.input.pointer_leave(DOCK_SURFACE);
+                return None;
+            }
+            let frame = dock.presented.as_ref()?;
+            let point = position.unwrap_or(LogicalPoint::ZERO);
+            let metrics = dock_metrics();
+            match dock.input.pointer_up(
+                &mut dock.dock,
+                &mut dock.chrome,
+                &frame.surface,
+                point,
+                PointerButton::Middle,
+                &metrics,
+            ) {
+                Ok(out) => self.apply_dock_outcome(event_loop, out),
+                Err(error) => self.app.on_error(id, &error.to_string()),
+            }
             return None;
         }
         if ending {
@@ -2380,8 +2503,12 @@ impl<A: HostApp> Driver<A> {
                 ) {
                     Ok((route, out)) => {
                         outcome = out;
-                        if route == PointerRoute::Dock && button == PointerButton::Primary {
-                            dock.dock_presses.insert(contact);
+                        if route == PointerRoute::Dock {
+                            if button == PointerButton::Primary {
+                                dock.dock_presses.insert(contact);
+                            } else if button == PointerButton::Middle {
+                                dock.middle_presses.insert(contact);
+                            }
                         }
                         route
                     }
@@ -2568,7 +2695,18 @@ impl<A: HostApp> Driver<A> {
             self.mouse(event_loop, id, device, Mouse::Move(delta));
         } else if let Some(movement) = locked_motion(
             owner,
-            self.session.drag.native.cursor(id, device).position,
+            self.session
+                .drag
+                .native
+                .cursor(id, device)
+                .position
+                .or_else(|| {
+                    self.session
+                        .drag
+                        .native
+                        .cursor(id, InputDeviceId::DEFAULT)
+                        .position
+                }),
             window.input_mapping(),
             scrub_mapping,
             delta,
@@ -4233,8 +4371,229 @@ impl<A: HostApp> Driver<A> {
             {
                 self.cancel_window_drags(event_loop, id);
             }
-            self.dispatch(event_loop, id, event)
+            if id == HostWindowId::PRIMARY
+                && self.session.dock_modal_pane().is_none()
+                && self.handle_dock_popup_key(event_loop, &event)
+            {
+                return consumed;
+            }
+            let response = self.dispatch(event_loop, id, event.clone());
+            if !response.consumed
+                && id == HostWindowId::PRIMARY
+                && self.session.dock_modal_pane().is_none()
+                && self.handle_dock_tab_cycle_key(event_loop, &event)
+            {
+                return consumed;
+            }
+            response
         });
+    }
+
+    fn handle_dock_popup_key(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        event: &InputEvent,
+    ) -> bool {
+        let InputEvent::KeyDown { stroke, .. } = event else {
+            return false;
+        };
+        let Some(dock) = self.session.dock.as_mut() else {
+            return false;
+        };
+        if !dock.chrome.has_open_popup() {
+            return false;
+        }
+        let Some((tabs_node, members)) = dock
+            .presented
+            .as_ref()
+            .and_then(|frame| frame.surface.popup())
+            .map(|popup| (popup.tabs_node, popup.members.clone()))
+        else {
+            return false;
+        };
+        if members.is_empty() {
+            return false;
+        }
+        let current_idx = dock
+            .popup_highlight
+            .and_then(|key| members.iter().position(|member| member.key == key))
+            .or_else(|| members.iter().position(|member| member.selected))
+            .unwrap_or(0);
+        match stroke.key {
+            fret_core::KeyCode::Arrow(fret_core::NavDirection::Down) => {
+                let next = (current_idx + 1) % members.len();
+                dock.popup_highlight = Some(members[next].key);
+                let _ = dock.dock.select_tab(tabs_node, members[next].key);
+                if let Some(strip) = dock
+                    .presented
+                    .as_ref()
+                    .and_then(|frame| frame.surface.strip(tabs_node))
+                {
+                    dock.chrome
+                        .ensure_tab_visible(tabs_node, members[next].key, strip);
+                }
+                self.request_dock_redraw();
+                true
+            }
+            fret_core::KeyCode::Arrow(fret_core::NavDirection::Up) => {
+                let prev = (current_idx + members.len() - 1) % members.len();
+                dock.popup_highlight = Some(members[prev].key);
+                let _ = dock.dock.select_tab(tabs_node, members[prev].key);
+                if let Some(strip) = dock
+                    .presented
+                    .as_ref()
+                    .and_then(|frame| frame.surface.strip(tabs_node))
+                {
+                    dock.chrome
+                        .ensure_tab_visible(tabs_node, members[prev].key, strip);
+                }
+                self.request_dock_redraw();
+                true
+            }
+            fret_core::KeyCode::Home => {
+                let key = members[0].key;
+                dock.popup_highlight = Some(key);
+                let _ = dock.dock.select_tab(tabs_node, key);
+                if let Some(strip) = dock
+                    .presented
+                    .as_ref()
+                    .and_then(|frame| frame.surface.strip(tabs_node))
+                {
+                    dock.chrome.ensure_tab_visible(tabs_node, key, strip);
+                }
+                self.request_dock_redraw();
+                true
+            }
+            fret_core::KeyCode::End => {
+                let key = members[members.len() - 1].key;
+                dock.popup_highlight = Some(key);
+                let _ = dock.dock.select_tab(tabs_node, key);
+                if let Some(strip) = dock
+                    .presented
+                    .as_ref()
+                    .and_then(|frame| frame.surface.strip(tabs_node))
+                {
+                    dock.chrome.ensure_tab_visible(tabs_node, key, strip);
+                }
+                self.request_dock_redraw();
+                true
+            }
+            fret_core::KeyCode::Enter
+            | fret_core::KeyCode::NumpadEnter
+            | fret_core::KeyCode::Space => {
+                let key = members[current_idx].key;
+                let _ = dock.dock.select_tab(tabs_node, key);
+                if let Some(strip) = dock
+                    .presented
+                    .as_ref()
+                    .and_then(|frame| frame.surface.strip(tabs_node))
+                {
+                    dock.chrome.ensure_tab_visible(tabs_node, key, strip);
+                }
+                dock.chrome.close_popup();
+                dock.popup_highlight = None;
+                dock.pending_focus = key.item();
+                dock.pending_reveal = key.item();
+                let target_surface = key.item().map(|item| dock.surface(item));
+                let effects = dock.dock.drain_effects();
+                self.run_dock_effects(event_loop, effects);
+                if let Some(surface) = target_surface {
+                    let previous = self.session.active_document_context();
+                    self.change_dock_focus(event_loop, Some(surface));
+                    self.publish_document_change(previous);
+                }
+                self.request_dock_redraw();
+                true
+            }
+            fret_core::KeyCode::Escape => {
+                dock.chrome.close_popup();
+                dock.popup_highlight = None;
+                self.request_dock_redraw();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_dock_tab_cycle_key(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        event: &InputEvent,
+    ) -> bool {
+        let InputEvent::KeyDown { stroke, .. } = event else {
+            return false;
+        };
+        let mods = stroke.modifiers;
+        if !mods.ctrl || mods.alt || mods.meta {
+            return false;
+        }
+        let step: isize = match stroke.key {
+            fret_core::KeyCode::Tab => {
+                if mods.shift {
+                    -1
+                } else {
+                    1
+                }
+            }
+            fret_core::KeyCode::PageDown if !mods.shift => 1,
+            fret_core::KeyCode::PageUp if !mods.shift => -1,
+            _ => return false,
+        };
+        let active_surface = self
+            .session
+            .windows
+            .get(&HostWindowId::PRIMARY)
+            .and_then(|window| window.active);
+        let Some(dock) = self.session.dock.as_mut() else {
+            return false;
+        };
+        let Some(frame) = dock.presented.as_ref() else {
+            return false;
+        };
+        let active_item = active_surface.and_then(|surface| dock.bound_item(surface));
+        let tabs = active_item
+            .and_then(|item| {
+                let target_key = dockspace::TabKey::Item(item);
+                frame
+                    .surface
+                    .layout()
+                    .all_tabs()
+                    .find(|group| group.members.iter().any(|member| member.key == target_key))
+            })
+            .or_else(|| frame.surface.layout().all_tabs().next());
+        let Some(group) = tabs else {
+            return false;
+        };
+        if group.members.len() < 2 {
+            return false;
+        }
+        let tabs_node = group.node;
+        let current = group
+            .members
+            .iter()
+            .position(|member| member.selected)
+            .unwrap_or(0);
+        let len = group.members.len() as isize;
+        let next = (current as isize + step).rem_euclid(len) as usize;
+        let next_key = group.members[next].key;
+        if dock.dock.select_tab(tabs_node, next_key).is_err() {
+            return false;
+        }
+        if let Some(strip) = frame.surface.strip(tabs_node) {
+            dock.chrome.ensure_tab_visible(tabs_node, next_key, strip);
+        }
+        dock.pending_focus = next_key.item();
+        dock.pending_reveal = next_key.item();
+        let target_surface = next_key.item().map(|item| dock.surface(item));
+        let effects = dock.dock.drain_effects();
+        self.run_dock_effects(event_loop, effects);
+        if let Some(surface) = target_surface {
+            let previous = self.session.active_document_context();
+            self.change_dock_focus(event_loop, Some(surface));
+            self.publish_document_change(previous);
+        }
+        self.request_dock_redraw();
+        true
     }
 
     pub(super) fn route_device_event(
@@ -4243,7 +4602,12 @@ impl<A: HostApp> Driver<A> {
         device_id: Option<DeviceId>,
         event: DeviceEvent,
     ) {
-        let device = self.session.drag.native.device(platform_device(device_id));
+        let raw_device = self.session.drag.native.device(platform_device(device_id));
+        let device = resolve_raw_mouse_device(
+            &self.session.drag.native,
+            self.session.dock.as_ref().map(|dock| &dock.dock_presses),
+            raw_device,
+        );
         if let DeviceEvent::Button { button, state } = event {
             self.flush_mouse_motion(event_loop);
             // A native window can receive the same release later in this event batch.
