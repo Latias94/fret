@@ -216,7 +216,7 @@ impl DockContainer {
         if self.keys.is_some() {
             self.items.get(&surface).copied()
         } else {
-            (surface.0 != 0).then(|| ItemId::new(surface.0))
+            ItemId::try_new(surface.0)
         }
     }
 

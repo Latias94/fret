@@ -53,12 +53,7 @@ fn hosted(config: SharedGpuConfig) -> Result<HostSession, HostError> {
 }
 
 fn driver<A: HostApp>(session: HostSession, app: A) -> Driver<A> {
-    Driver {
-        session,
-        app,
-        check_popup_lifetimes: false,
-        gpu_recovery: GpuRecovery::default(),
-    }
+    Driver::new(session, app)
 }
 
 fn schedule_loss(driver: &mut Driver<impl HostApp>) -> Instant {

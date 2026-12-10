@@ -11,7 +11,7 @@ use fret_render::DamageRegion;
 use fret_render::DrawList;
 #[cfg(feature = "backend-wgpu")]
 use fret_wgpu::{FrameStats, PassTargetKey};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 
 use super::super::docking::DockContainer;
 #[cfg(feature = "vello")]
@@ -25,7 +25,7 @@ use super::super::{
 };
 use super::dock_paint::{DockPalette, Painter, compose_pane, compose_surface};
 use super::drag::MOUSE_CANCEL;
-use super::input::{apply_input_lock, redraw_after_input};
+use super::input::{RawReleaseWait, apply_input_lock, redraw_after_input};
 use super::{ActionServices, Driver, deliver_host_effects, publish_host_effects};
 #[cfg(feature = "backend-cpu")]
 use crate::cpu::PresentFrame;
@@ -1469,8 +1469,8 @@ impl<A: HostApp> Driver<A> {
     pub(super) fn wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.flush_mouse_motion(event_loop);
         self.flush_dock_desktop_motion(event_loop);
-        self.flush_native_releases(event_loop);
         let now = Instant::now();
+        let raw_release_wait = self.flush_native_releases(event_loop, now);
         self.retire_blocked_scrolls(event_loop, now);
         self.expire_dock_scroll(event_loop, now);
         if let Some(dock) = &mut self.session.dock
@@ -1596,6 +1596,10 @@ impl<A: HostApp> Driver<A> {
                 .next_timer_deadline()
                 .map(|due| dock.input_clock + due)
         });
+        let raw_release_deadline = match raw_release_wait {
+            RawReleaseWait::Until(due) => Some(due),
+            RawReleaseWait::None | RawReleaseWait::Poll => None,
+        };
         let mut deadline = interval
             .map(|ms| now + Duration::from_millis(ms))
             .into_iter()
@@ -1603,6 +1607,7 @@ impl<A: HostApp> Driver<A> {
             .chain(dock_scroll)
             .chain(dock_timer)
             .chain(a11y_deadline)
+            .chain(raw_release_deadline)
             .chain(self.session.shutdown_deadline)
             .min();
         let modal = self.session.modal_input_lock();
@@ -1686,7 +1691,11 @@ impl<A: HostApp> Driver<A> {
                 deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
             }
         }
-        super::super::window::wait_until(event_loop, now, deadline);
+        if raw_release_wait == RawReleaseWait::Poll {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        } else {
+            super::super::window::wait_until(event_loop, now, deadline);
+        }
     }
 }
 

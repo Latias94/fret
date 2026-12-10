@@ -576,3 +576,225 @@ fn select_enter_and_confirm_commit_the_enabled_projected_highlight() {
         assert!(actions(&mut scene).is_empty());
     }
 }
+
+#[test]
+fn select_outside_press_swallows_first_click_and_respects_host_veto() {
+    let build = |controlled: bool| {
+        let open_prop = if controlled { "open <=> shown" } else { "" };
+        let source = format!(
+            r#"@fret(1)
+extern selected: String?
+extern shown: Bool
+extern samples: Float
+template Main {{
+    row {{
+        gap: 16px
+        select {{
+            key: "collection"; width: 120px
+            value <=> selected
+            {open_prop}
+            button @part(trigger) {{ key: "opener"; width: 120px; height: 24px }}
+            col @part(content) {{
+                key: "popup"
+                text("Aster") @part(option) {{ key: "aster"; height: 24px }}
+                text("Birch") @part(option) {{ key: "birch"; height: 24px }}
+            }}
+        }}
+        drag_number {{
+            key: "samples_field"; width: 120px; height: 24px
+            value <=> samples; step: 1
+            text_input @part(input) {{ key: "samples_input"; width: 64px; height: 24px }}
+            button("+") @part(increase) {{ key: "samples_plus"; width: 32px; height: 24px }}
+        }}
+        button("Outside") {{ key: "outside"; width: 80px; height: 24px }}
+    }}
+}}
+"#
+        );
+        let mut scene = Scene::new(
+            &source,
+            &[
+                ("selected", "aster".into()),
+                ("shown", controlled.into()),
+                ("samples", 8.0.into()),
+            ],
+        );
+        scene.layout();
+        scene
+    };
+
+    // 1. Uncontrolled Select: first outside click on `drag_number` `+` swallows the click
+    //    (preventing accidental activation of underlying controls) and queues dismissal;
+    //    second click after dismissal increments `samples`.
+    let mut uncontrolled = build(false);
+    uncontrolled.click("opener");
+    uncontrolled.layout();
+    assert!(
+        collection(&uncontrolled)
+            .open_state(&uncontrolled.tree)
+            .presented
+    );
+
+    uncontrolled.click("samples_plus");
+    assert!(
+        actions(&mut uncontrolled).is_empty(),
+        "first outside click while Select is open must swallow activation of underlying controls"
+    );
+    let attempt = uncontrolled.tree.drain_dismiss_attempts().next().unwrap();
+    assert_eq!(attempt.root, uncontrolled.node("popup"));
+    assert_eq!(
+        attempt.reason,
+        fret_core::behaviors::DismissReason::PointerDownOutside
+    );
+    assert!(uncontrolled.base.dismiss_attempt(
+        &mut uncontrolled.tree,
+        &mut uncontrolled.store,
+        attempt
+    ));
+    assert!(
+        !collection(&uncontrolled)
+            .open_state(&uncontrolled.tree)
+            .presented
+    );
+
+    uncontrolled.click("samples_plus");
+    let published = actions(&mut uncontrolled);
+    assert!(
+        published.iter().any(|action| matches!(
+            action,
+            UiAction::SetPath {
+                path,
+                phase: EditPhase::Commit,
+                mode: EditMode::Absolute(UiValue::F64(value)),
+                ..
+            } if *path == uncontrolled.store.path("samples") && (*value - 9.0).abs() < 1e-6
+        )),
+        "expected Samples + step commit on click after Select closes, got {published:?}"
+    );
+
+    // 2. Host veto on uncontrolled Select: stays open and follow-up PointerMove does NOT spuriously blur-close.
+    uncontrolled.click("opener");
+    uncontrolled.layout();
+    assert!(
+        collection(&uncontrolled)
+            .open_state(&uncontrolled.tree)
+            .presented
+    );
+    uncontrolled.click("outside");
+    let vetoed = uncontrolled.tree.drain_dismiss_attempts().next().unwrap();
+    assert!(uncontrolled.base.resolve_collection_dismissal(
+        &mut uncontrolled.tree,
+        &uncontrolled.store,
+        vetoed,
+        false
+    ));
+    assert!(
+        collection(&uncontrolled)
+            .open_state(&uncontrolled.tree)
+            .presented
+    );
+    let _ = uncontrolled.send(InputEvent::PointerMove {
+        id: fret_core::PointerId::Mouse,
+        point: [10.0, 10.0],
+        delta: [2.0, 0.0],
+    });
+    assert!(
+        collection(&uncontrolled)
+            .open_state(&uncontrolled.tree)
+            .presented,
+        "a host-vetoed Select must stay open across follow-up PointerMove events"
+    );
+
+    // 3. Controlled Select: first outside click swallows activation and proposes open=false;
+    //    if host vetoes, follow-up PointerMove must NOT re-emit a close proposal even if focus
+    //    has moved outside.
+    let mut controlled = build(true);
+    flush(&mut controlled);
+    assert!(
+        collection(&controlled)
+            .open_state(&controlled.tree)
+            .presented
+    );
+    controlled.click("samples_plus");
+    let published = actions(&mut controlled);
+    assert!(
+        !published.iter().any(|action| matches!(
+            action,
+            UiAction::SetPath { path, .. } if *path == controlled.store.path("samples")
+        )),
+        "first outside click while controlled Select is open must not step underlying Samples +"
+    );
+    assert!(published.iter().any(|action| matches!(
+        action,
+        UiAction::SetPath {
+            path,
+            phase: EditPhase::Commit,
+            mode: EditMode::Absolute(UiValue::Bool(false)),
+            ..
+        } if *path == controlled.store.path("shown")
+    )));
+    // Host vetoes by leaving `shown = true` and focus is outside; PointerMove must not spam close.
+    focus(&mut controlled, "outside");
+    let _ = controlled.send(InputEvent::PointerMove {
+        id: fret_core::PointerId::Mouse,
+        point: [12.0, 12.0],
+        delta: [2.0, 0.0],
+    });
+    assert!(
+        collection(&controlled)
+            .open_state(&controlled.tree)
+            .presented
+    );
+    assert!(
+        actions(&mut controlled).is_empty(),
+        "vetoed controlled Select must not spam open=false on follow-up PointerMove"
+    );
+}
+
+#[test]
+fn managed_overlay_click_through_policies_match_control_roles() {
+    for kind in ["select", "combobox", "autocomplete"] {
+        let mut scene = mount(kind, "", Some("aster"));
+        press(&mut scene, KeyCode::Arrow(NavDirection::Down));
+        let layers: Vec<_> = scene
+            .tree
+            .surface_layers(scene.mount.root())
+            .filter(|layer| layer.kind == fret_core::behaviors::LayerKind::Popover)
+            .collect();
+        assert_eq!(layers.len(), 1, "{kind} must present one Popover layer");
+        assert!(
+            !layers[0].click_through_dismiss,
+            "{kind} dropdown list must swallow its dismissing outside click"
+        );
+        assert!(
+            layers[0].managed_dismissal,
+            "{kind} managed layer must enable managed_dismissal"
+        );
+    }
+
+    let mut popover = Scene::new(
+        r#"@fret(1)
+extern shown: Bool
+template Main {
+    popover {
+        key: "pop"; open <=> shown
+        button("Open") @part(trigger) { key: "trigger"; width: 100px; height: 24px }
+        col @part(content) { key: "content"; text("Body") }
+    }
+}
+"#,
+        &[("shown", true.into())],
+    );
+    popover.layout();
+    let layers: Vec<_> = popover
+        .tree
+        .surface_layers(popover.mount.root())
+        .filter(|layer| layer.kind == fret_core::behaviors::LayerKind::Popover)
+        .collect();
+    assert_eq!(layers.len(), 1);
+    assert!(
+        layers[0].click_through_dismiss,
+        "non-modal Popover must allow click-through dismissal"
+    );
+    assert!(layers[0].managed_dismissal);
+}

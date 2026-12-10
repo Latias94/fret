@@ -521,7 +521,10 @@ impl BaseRuntime {
                             && trigger.is_some()
                             && trigger == layer.anchor;
                         layer.prefer_anchor_focus_on_close = parent.is_some();
-                        layer.managed_dismissal = true;
+                        crate::overlay::apply_managed_layer_policy(
+                            layer,
+                            crate::overlay::OverlayDismissMode::SwallowOutsidePress,
+                        );
                         // Root menu-bar dropdowns need the same anchor-to-panel bridge as
                         // nested submenus. There is no parent layer for these roots.
                         layer.safe_corridor = parent.is_some() || from_bar;

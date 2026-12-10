@@ -239,6 +239,127 @@ fn a_blocked_trackpad_end_cleans_up_without_applying_its_final_delta() {
 }
 
 const PRIMARY_DEVICE_BUTTON: u32 = if cfg!(target_os = "linux") { 1 } else { 0 };
+const RAW_RELEASE_RECONCILE_GRACE: std::time::Duration = std::time::Duration::from_millis(16);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingRawRelease {
+    pub(super) press: super::super::input::NativePress,
+    pub(super) observed_at: Instant,
+    pub(super) deferred_after_redraw: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RawReleaseWait {
+    None,
+    Poll,
+    Until(Instant),
+}
+
+impl RawReleaseWait {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Poll, _) | (_, Self::Poll) => Self::Poll,
+            (Self::Until(a), Self::Until(b)) => Self::Until(a.min(b)),
+            (Self::Until(t), Self::None) | (Self::None, Self::Until(t)) => Self::Until(t),
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawReleaseDecision {
+    ReconcileNow,
+    Defer(RawReleaseWait),
+}
+
+fn decide_raw_release(
+    entry: &mut PendingRawRelease,
+    now: Instant,
+    interrupted_by_redraw: bool,
+    window_can_deliver_release: bool,
+) -> RawReleaseDecision {
+    if !window_can_deliver_release {
+        return RawReleaseDecision::ReconcileNow;
+    }
+    if interrupted_by_redraw && !entry.deferred_after_redraw {
+        entry.deferred_after_redraw = true;
+        return RawReleaseDecision::Defer(RawReleaseWait::Poll);
+    }
+    match entry.observed_at.checked_add(RAW_RELEASE_RECONCILE_GRACE) {
+        Some(deadline) if now < deadline => {
+            RawReleaseDecision::Defer(RawReleaseWait::Until(deadline))
+        }
+        _ => RawReleaseDecision::ReconcileNow,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn raw_release_reconciliation_waits_for_queue_drain_and_bounds_lost_releases() {
+    let observed = Instant::now();
+    let press = super::super::input::NativePress {
+        id: PhysicalPress {
+            device: InputDeviceId::DEFAULT,
+            pointer: PointerId::Mouse,
+            button: PointerButton::Primary,
+            sequence: fret_core::input::PhysicalSequenceId(1),
+        },
+        window: HostWindowId::PRIMARY,
+        position: None,
+    };
+
+    // 1. Out-of-window / unfocused / blocked releases reconcile immediately (0ms).
+    let mut outside = PendingRawRelease {
+        press,
+        observed_at: observed,
+        deferred_after_redraw: false,
+    };
+    assert_eq!(
+        decide_raw_release(&mut outside, observed, true, false),
+        RawReleaseDecision::ReconcileNow
+    );
+
+    // 2. RedrawRequested interrupting PeekMessageW requests exactly one Poll drain pass.
+    let mut entry = PendingRawRelease {
+        press,
+        observed_at: observed,
+        deferred_after_redraw: false,
+    };
+    assert_eq!(
+        decide_raw_release(&mut entry, observed, true, true),
+        RawReleaseDecision::Defer(RawReleaseWait::Poll)
+    );
+    assert!(entry.deferred_after_redraw);
+
+    // 3. A second consecutive redraw-interrupted turn does not busy-spin Poll; it sleeps until grace deadline.
+    let deadline = observed + RAW_RELEASE_RECONCILE_GRACE;
+    assert_eq!(
+        decide_raw_release(
+            &mut entry,
+            observed + std::time::Duration::from_millis(1),
+            true,
+            true
+        ),
+        RawReleaseDecision::Defer(RawReleaseWait::Until(deadline))
+    );
+
+    // 4. An uninterrupted empty queue still grants the bounded cross-stream grace window.
+    assert_eq!(
+        decide_raw_release(
+            &mut entry,
+            observed + std::time::Duration::from_millis(8),
+            false,
+            true
+        ),
+        RawReleaseDecision::Defer(RawReleaseWait::Until(deadline))
+    );
+
+    // 5. Once the bounded grace window elapses without WindowEvent::PointerButton, reconcile cleanly.
+    assert_eq!(
+        decide_raw_release(&mut entry, deadline, false, true),
+        RawReleaseDecision::ReconcileNow
+    );
+}
 
 #[derive(Clone, Copy)]
 enum ScrollReceiver {
@@ -3964,6 +4085,7 @@ impl<A: HostApp> Driver<A> {
                     .file_drag_event(event_loop, &mut window.files, event, !modal_blocked);
             }
             WindowEvent::RedrawRequested => {
+                self.dispatch_interrupted_by_redraw = true;
                 if let Err(error) = self.redraw(event_loop, id)
                     && !self.session.gpu_is_lost()
                 {
@@ -4822,8 +4944,73 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    pub(super) fn flush_native_releases(&mut self, event_loop: &dyn ActiveEventLoop) {
-        for released in self.session.drag.native.take_releases() {
+    pub(super) fn flush_native_releases(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        now: Instant,
+    ) -> RawReleaseWait {
+        for press in self.session.drag.native.take_releases() {
+            if !self
+                .pending_raw_releases
+                .iter()
+                .any(|entry| entry.press.id == press.id)
+            {
+                self.pending_raw_releases.push(PendingRawRelease {
+                    press,
+                    observed_at: now,
+                    deferred_after_redraw: false,
+                });
+            }
+        }
+        let interrupted_by_redraw = std::mem::take(&mut self.dispatch_interrupted_by_redraw);
+        if self.pending_raw_releases.is_empty() {
+            return RawReleaseWait::None;
+        }
+        let pending = std::mem::take(&mut self.pending_raw_releases);
+        let mut ready = Vec::new();
+        let mut retained = Vec::new();
+        let mut wait = RawReleaseWait::None;
+        for mut entry in pending {
+            let still_active = self
+                .session
+                .drag
+                .native
+                .primary_press(entry.press.id.device)
+                .is_some_and(|active| active.id == entry.press.id);
+            if !still_active {
+                continue;
+            }
+            let window_can_deliver_release = !self.session.modal_blocks_window(entry.press.window)
+                && self
+                    .session
+                    .windows
+                    .get(&entry.press.window)
+                    .is_some_and(|window| {
+                        !window.retiring
+                            && window.has_focus()
+                            && !window.cursor_outside
+                            && !self
+                                .session
+                                .drag
+                                .native
+                                .cursor(entry.press.window, entry.press.id.device)
+                                .outside
+                    });
+            match decide_raw_release(
+                &mut entry,
+                now,
+                interrupted_by_redraw,
+                window_can_deliver_release,
+            ) {
+                RawReleaseDecision::ReconcileNow => ready.push(entry.press),
+                RawReleaseDecision::Defer(next_wait) => {
+                    retained.push(entry);
+                    wait = wait.combine(next_wait);
+                }
+            }
+        }
+        self.pending_raw_releases = retained;
+        for released in ready {
             let Some(released) = self.session.drag.native.reconcile_release(released) else {
                 continue;
             };
@@ -4839,6 +5026,7 @@ impl<A: HostApp> Driver<A> {
                 self.cancel_native_press(event_loop, released);
             }
         }
+        wait
     }
 
     pub(super) fn flush_dock_desktop_motion(&mut self, event_loop: &dyn ActiveEventLoop) {

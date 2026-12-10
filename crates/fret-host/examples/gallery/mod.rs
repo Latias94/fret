@@ -3057,4 +3057,54 @@ mod tests {
         assert_eq!(ui.tree.surface_layers(root).count(), 0);
         Ok(())
     }
+
+    #[test]
+    fn quality_select_outside_click_on_samples_increase_dismisses_first_then_steps() -> Result<()> {
+        let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
+        let screen = SCREEN;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
+        select_page(&mut gallery, &mut ui, screen, "Workspace & Settings")?;
+
+        let samples_path = gallery
+            .app
+            .local_path(id, &ui, "samples")
+            .ok_or("missing gallery samples binding")?;
+        assert_eq!(ui.store.get(samples_path), Some(&UiValue::F64(8.0)));
+
+        let trigger = find_node_by_key(&ui.tree, ui.root, "select_trigger")
+            .ok_or("missing Quality select")?;
+        click_node(&mut gallery, id, &mut ui, trigger, screen)?;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
+        assert_eq!(
+            ui.tree.layers().paint_order().count(),
+            1,
+            "Quality select dropdown must be open before clicking Samples +"
+        );
+
+        let increase = find_node_by_key(&ui.tree, ui.root, "number_increase")
+            .ok_or("missing Samples + button")?;
+        // 1st click outside an open Select closes the dropdown and swallows activation.
+        click_node(&mut gallery, id, &mut ui, increase, screen)?;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
+        assert_eq!(
+            ui.tree.layers().paint_order().count(),
+            0,
+            "first outside click on Samples + must close the Quality dropdown"
+        );
+        assert_eq!(
+            ui.store.get(samples_path),
+            Some(&UiValue::F64(8.0)),
+            "first outside click must be swallowed by the open Select dropdown"
+        );
+
+        // 2nd click now steps Samples cleanly.
+        click_node(&mut gallery, id, &mut ui, increase, screen)?;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
+        assert_eq!(
+            ui.store.get(samples_path),
+            Some(&UiValue::F64(9.0)),
+            "second click on Samples + must increment Samples once the dropdown is closed"
+        );
+        Ok(())
+    }
 }

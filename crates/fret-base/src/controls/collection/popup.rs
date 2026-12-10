@@ -51,6 +51,15 @@ impl CollectionOpenRequest {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CollectionFocusSettle {
+    /// Edge-triggered blur during input dispatch: only closes when focus actually
+    /// transitioned out of the collection branch during this event.
+    Transition { before: Option<NodeId> },
+    /// Programmatic focus settlement requested explicitly by the host.
+    Programmatic,
+}
+
 impl Collection {
     pub(crate) fn is_controlled_open(&self) -> bool {
         self.authored_open.is_some()
@@ -139,6 +148,12 @@ impl Collection {
 
     pub(super) fn popup(&self) -> bool {
         self.kind != ControlKind::Listbox
+    }
+
+    pub(super) fn defers_focus_close(&self, tree: &UiTree) -> bool {
+        self.content.is_some_and(|content| {
+            tree.has_pending_outside_press(content) || tree.has_pending_dismiss_attempt(content)
+        })
     }
 }
 
@@ -378,6 +393,10 @@ impl BaseRuntime {
             })
         }
         .with(|layer| {
+            crate::overlay::apply_managed_layer_policy(
+                layer,
+                crate::overlay::OverlayDismissMode::SwallowOutsidePress,
+            );
             layer.dismiss_on_escape = true;
             layer.dismiss_on_backdrop = true;
         });
@@ -588,7 +607,13 @@ impl BaseRuntime {
     /// Settles collection popups after the host changes focus programmatically.
     pub fn settle_collection_focus(&mut self, tree: &mut UiTree, surface: NodeId, seat: SeatId) {
         if self.owner.is_some_and(|owner| owner.0 == tree.id()) {
-            self.settle_collection_popups(tree, surface, seat, ChangeSource::Programmatic);
+            self.settle_collection_popups(
+                tree,
+                surface,
+                seat,
+                ChangeSource::Programmatic,
+                CollectionFocusSettle::Programmatic,
+            );
         }
     }
 
@@ -598,6 +623,7 @@ impl BaseRuntime {
         surface: NodeId,
         seat: SeatId,
         source: ChangeSource,
+        focus_settle: CollectionFocusSettle,
     ) {
         let focused = tree.focused_for_seat(seat);
         let closing: SmallVec<[ControlId; 2]> = tree
@@ -605,18 +631,22 @@ impl BaseRuntime {
             .filter_map(|layer| {
                 let owner = self.part_owner(layer.root)?;
                 let collection = self.collection(owner.control)?;
+                let root = self.controls[owner.control].root;
+                let focus_left = !collection.palette()
+                    && !collection.defers_focus_close(tree)
+                    && focused.is_none_or(|focus| !collection.contains_focus(tree, root, focus))
+                    && match focus_settle {
+                        CollectionFocusSettle::Programmatic => true,
+                        CollectionFocusSettle::Transition { before } => {
+                            before != focused
+                                && before
+                                    .is_some_and(|node| collection.contains_focus(tree, root, node))
+                        }
+                    };
                 (collection.open.presented
                     && collection.opening_seat == seat
-                    && (!collection.layer_live(tree)
-                        || !collection.palette()
-                            && focused.is_none_or(|focus| {
-                                !collection.contains_focus(
-                                    tree,
-                                    self.controls[owner.control].root,
-                                    focus,
-                                )
-                            })))
-                .then_some(owner.control)
+                    && (!collection.layer_live(tree) || focus_left))
+                    .then_some(owner.control)
             })
             .collect();
         for id in closing {

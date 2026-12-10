@@ -1354,6 +1354,9 @@ mod live {
                 Driver::<()>::native_modal_blocks_background_close(events, &proxy);
                 Driver::<()>::native_dock_ime(events, &proxy);
                 Driver::<()>::native_popup_retry(events, &proxy);
+                raw_release_split_by_redraw_preserves_window_release_and_cancels_when_lost(
+                    events, &proxy,
+                );
                 events.exit();
             }
 
@@ -1433,13 +1436,7 @@ mod live {
             proxy: &HostEventProxy,
         ) -> Self {
             session.proxy = Some(proxy.clone());
-            let mut driver = Self {
-                session,
-                app,
-                check_popup_lifetimes: false,
-                #[cfg(feature = "backend-wgpu")]
-                gpu_recovery: Default::default(),
-            };
+            let mut driver = Self::new(session, app);
             driver.can_create_surfaces(events);
             assert!(driver.session.fatal.is_none(), "{:?}", driver.session.fatal);
             driver
@@ -1668,6 +1665,233 @@ mod live {
         assert_eq!(deltas, [[8.0, 0.0], [-4.0, 0.0]]);
         assert_eq!(driver.session.windows[&PRIMARY].scrub_press, Some(press.id));
         driver.native_test_button(events, ElementState::Released);
+    }
+
+    fn raw_release_split_by_redraw_preserves_window_release_and_cancels_when_lost(
+        events: &dyn ActiveEventLoop,
+        proxy: &HostEventProxy,
+    ) {
+        use winit::event::{DeviceEvent, DeviceId};
+        use winit::event_loop::ControlFlow;
+
+        const RAW_RELEASE_UI: &str = r#"@fret(1)
+extern selected: String?
+template Main {
+    state clicks: Int = 0
+    row {
+        width: 400px; height: 300px; gap: 16px; padding: 12px
+        select {
+            key: "quality"; width: 160px; value <=> selected
+            button("Quality") @part(trigger) { key: "trigger"; width: 160px; height: 32px }
+            col @part(content) {
+                key: "popup"
+                text("Balanced") @part(option) { key: "balanced"; height: 24px }
+                text("High") @part(option) { key: "high"; height: 24px }
+            }
+        }
+        button("+") {
+            key: "outside_plus"; width: 80px; height: 32px
+            on click => set clicks = clicks + 1
+        }
+        text(f"{clicks}") { key: "clicks_label"; width: 40px; height: 32px }
+    }
+}
+"#;
+        let program = fret_data::parse_blueprint(RAW_RELEASE_UI).unwrap();
+        let mut tree = UiTree::new();
+        let mut store = fret_data::DataStore::new();
+        let selected = store.path("selected");
+        assert!(store.set(selected, fret_data::UiValue::Str("balanced".into())));
+        let mut controls = fret_base::BaseRuntime::default();
+        let mount = controls
+            .mount(&mut tree, &mut store, program, "Main", Default::default())
+            .unwrap();
+        let root = mount.root();
+        let ui = HostedSurface::new(tree, store, controls, root);
+
+        struct RawReleaseApp(fret_data::patch::MountedBlueprint);
+        impl HostApp for RawReleaseApp {
+            fn frame_mounts(
+                &mut self,
+                _: SurfaceId,
+            ) -> impl Iterator<Item = &mut fret_data::patch::MountedBlueprint> {
+                std::iter::once(&mut self.0)
+            }
+        }
+
+        let mut driver = Driver::open_native_test_window(
+            Driver::<RawReleaseApp>::native_test_session(ui),
+            RawReleaseApp(mount),
+            events,
+            proxy,
+        );
+        driver.native_test_event(events, PRIMARY, WindowEvent::Focused(true));
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+
+        let center_of = |driver: &Driver<RawReleaseApp>, key: &str| {
+            let ui = &driver.session.surfaces[&SurfaceId::ROOT].0;
+            let node = ui.tree.find_by_key(ui.root, key).unwrap();
+            let rect = ui.tree.visual_bounds(node).unwrap();
+            [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
+        };
+
+        // 1. Open the Quality select dropdown.
+        let trigger_pos = center_of(&driver, "trigger");
+        driver.native_test_move(events, trigger_pos);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.native_test_button(events, ElementState::Released);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        assert_eq!(
+            driver.session.surfaces[&SurfaceId::ROOT]
+                .0
+                .tree
+                .layers()
+                .paint_order()
+                .count(),
+            1,
+            "Select dropdown must be open"
+        );
+
+        // 2. Click outside `+`, splitting WM_INPUT (DeviceEvent::Button Released) and
+        //    WM_LBUTTONUP (WindowEvent::PointerButton Released) across RedrawRequested + about_to_wait!
+        let plus_pos = center_of(&driver, "outside_plus");
+        driver.native_test_move(events, plus_pos);
+        driver.native_test_button(events, ElementState::Pressed);
+        let raw_button = if cfg!(target_os = "linux") { 1 } else { 0 };
+        driver.route_device_event(
+            events,
+            Some(DeviceId::from_raw(42)),
+            DeviceEvent::Button {
+                button: raw_button,
+                state: ElementState::Released,
+            },
+        );
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        driver.about_to_wait(events);
+
+        // Redraw interruption must request one immediate Poll pass instead of cancelling the press!
+        assert_eq!(events.control_flow(), ControlFlow::Poll);
+        assert!(
+            driver
+                .session
+                .drag
+                .native
+                .primary_press(InputDeviceId::DEFAULT)
+                .is_some(),
+            "in-window primary press must survive RedrawRequested + about_to_wait"
+        );
+
+        // Next pump delivers WM_LBUTTONUP -> Select closes cleanly (first outside click swallowed)!
+        driver.native_test_button(events, ElementState::Released);
+        driver.about_to_wait(events);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+
+        assert!(driver.pending_raw_releases.is_empty());
+        let ui = &driver.session.surfaces[&SurfaceId::ROOT].0;
+        let label = ui.tree.find_by_key(ui.root, "clicks_label").unwrap();
+        assert!(matches!(
+            ui.tree.kind(label),
+            Some(NodeKind::Text(text)) if text.as_str() == "0"
+        ));
+        assert_eq!(
+            ui.tree.layers().paint_order().count(),
+            0,
+            "Select dropdown must close once WM_LBUTTONUP arrives"
+        );
+
+        // 2b. Second click on `+` (even split by WM_INPUT + RedrawRequested) activates the button!
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.route_device_event(
+            events,
+            Some(DeviceId::from_raw(42)),
+            DeviceEvent::Button {
+                button: raw_button,
+                state: ElementState::Released,
+            },
+        );
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        driver.about_to_wait(events);
+        assert_eq!(events.control_flow(), ControlFlow::Poll);
+        driver.native_test_button(events, ElementState::Released);
+        driver.about_to_wait(events);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        assert!(driver.pending_raw_releases.is_empty());
+        let ui = &driver.session.surfaces[&SurfaceId::ROOT].0;
+        let label = ui.tree.find_by_key(ui.root, "clicks_label").unwrap();
+        assert!(matches!(
+            ui.tree.kind(label),
+            Some(NodeKind::Text(text)) if text.as_str() == "1"
+        ));
+
+        // 3. Fast flick outside window: WM_INPUT arrives BEFORE PointerLeft (no WM_LBUTTONUP ever comes).
+        //    Once PointerLeft sets cursor_outside, about_to_wait immediately reconciles and cancels (0 leak).
+        driver.native_test_move(events, plus_pos);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.route_device_event(
+            events,
+            Some(DeviceId::from_raw(42)),
+            DeviceEvent::Button {
+                button: raw_button,
+                state: ElementState::Released,
+            },
+        );
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        driver.about_to_wait(events);
+        assert!(
+            driver
+                .session
+                .drag
+                .native
+                .primary_press(InputDeviceId::DEFAULT)
+                .is_some()
+        );
+        driver.native_test_event(
+            events,
+            PRIMARY,
+            WindowEvent::PointerLeft {
+                device_id: None,
+                position: None,
+                primary: true,
+                kind: PointerSource::Mouse.into(),
+            },
+        );
+        driver.about_to_wait(events);
+        assert!(
+            driver
+                .session
+                .drag
+                .native
+                .primary_press(InputDeviceId::DEFAULT)
+                .is_none(),
+            "raw release must not leak once the cursor leaves the window"
+        );
+        assert!(driver.pending_raw_releases.is_empty());
+
+        // 4. Even if neither WM_LBUTTONUP nor PointerLeft ever arrives, the bounded grace deadline cancels.
+        driver.native_test_move(events, plus_pos);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.route_device_event(
+            events,
+            Some(DeviceId::from_raw(42)),
+            DeviceEvent::Button {
+                button: raw_button,
+                state: ElementState::Released,
+            },
+        );
+        driver.about_to_wait(events);
+        assert_eq!(driver.pending_raw_releases.len(), 1);
+        driver.pending_raw_releases[0].observed_at -= std::time::Duration::from_millis(32);
+        driver.about_to_wait(events);
+        assert!(
+            driver
+                .session
+                .drag
+                .native
+                .primary_press(InputDeviceId::DEFAULT)
+                .is_none(),
+            "raw release must reconcile after bounded grace window even without PointerLeft"
+        );
+        assert!(driver.pending_raw_releases.is_empty());
     }
 
     fn modal_sibling_retires_captured_touch_before_deferred_blur(

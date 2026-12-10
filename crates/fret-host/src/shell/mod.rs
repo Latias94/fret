@@ -1430,13 +1430,7 @@ impl HostSession {
         #[cfg(target_os = "linux")]
         self.x11.connect();
         app.ready(proxy);
-        let handler = Driver {
-            session: self,
-            app,
-            check_popup_lifetimes: false,
-            #[cfg(feature = "backend-wgpu")]
-            gpu_recovery: Default::default(),
-        };
+        let handler = Driver::new(self, app);
         #[cfg(target_os = "ios")]
         return events.run_app(handler).map_err(Into::into);
         #[cfg(not(target_os = "ios"))]

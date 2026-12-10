@@ -37,8 +37,24 @@ pub(super) struct Driver<A> {
     pub(super) session: HostSession,
     pub(super) app: A,
     pub(super) check_popup_lifetimes: bool,
+    dispatch_interrupted_by_redraw: bool,
+    pending_raw_releases: Vec<input::PendingRawRelease>,
     #[cfg(feature = "backend-wgpu")]
     pub(super) gpu_recovery: GpuRecovery,
+}
+
+impl<A> Driver<A> {
+    pub(in crate::session) fn new(session: HostSession, app: A) -> Self {
+        Self {
+            session,
+            app,
+            check_popup_lifetimes: false,
+            dispatch_interrupted_by_redraw: false,
+            pending_raw_releases: Vec::new(),
+            #[cfg(feature = "backend-wgpu")]
+            gpu_recovery: Default::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

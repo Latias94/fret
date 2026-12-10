@@ -54,13 +54,7 @@ fn primary_close_plan_covers_hidden_tabs_and_contained_panes() {
     );
     layout(&mut session);
 
-    let mut driver = Driver {
-        session,
-        app: App,
-        check_popup_lifetimes: false,
-        #[cfg(feature = "backend-wgpu")]
-        gpu_recovery: Default::default(),
-    };
+    let mut driver = Driver::new(session, App);
     let plan = driver.make_close_plan(PRIMARY, driver.session.window_surfaces(PRIMARY));
     assert_eq!(plan.window(), PRIMARY);
     assert_eq!(plan.surfaces(), [DOCUMENT, INACTIVE, FLOATING]);
