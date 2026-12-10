@@ -83,6 +83,7 @@ impl<'a> Anatomy<'a> {
         &mut self,
         parent: Option<usize>,
         part: Option<&'a str>,
+        self_part: Option<&'a str>,
         control: Option<TagSpec>,
         attachment: Option<Attachment<'a>>,
         span: SourceSpan,
@@ -93,6 +94,9 @@ impl<'a> Anatomy<'a> {
             self.parts.entry(key).or_default().push(index);
         }
         let control = control.filter(TagSpec::is_part_boundary);
+        if let Some(name) = self_part.filter(|_| control.is_some()) {
+            self.parts.entry((index, name)).or_default().push(index);
+        }
         self.nodes.push(Site {
             parent,
             boundary: control.map(|_| index).or(boundary),
@@ -168,6 +172,15 @@ impl<'a> Anatomy<'a> {
                 }
                 for &index in sites {
                     let site = &self.nodes[index];
+                    if index == root {
+                        if matches!(part.placement, PartPlacement::DescendantOf(_)) {
+                            return Err(error(
+                                ControlAttachErrorKind::Misplaced(part.placement),
+                                site.span,
+                            ));
+                        }
+                        continue;
+                    }
                     let parent = site.parent.expect("a part belongs to an ancestor boundary");
                     let placed = match part.placement {
                         PartPlacement::Descendant => true,
@@ -215,6 +228,7 @@ impl MountedBundle {
             anatomy.node(
                 node.parent,
                 node.part_name.as_deref(),
+                node.self_part.as_deref(),
                 crate::schema::registered_tag(&self.tags, &node.tag).copied(),
                 attached.get(&node.node).copied().map(Attachment::Admitted),
                 SourceSpan::default(),
@@ -295,18 +309,20 @@ impl FretBundle {
                         continue;
                     }
                     rom::NODE => {
-                        let part = wraps
-                            .is_none()
-                            .then(|| {
-                                owner
-                                    .children(index)
-                                    .find(|(_, item)| item.tag == rom::PART)
-                                    .and_then(|(_, item)| self.string(item.symbol))
-                            })
-                            .flatten();
+                        let authored_part = owner
+                            .children(index)
+                            .find(|(_, item)| item.tag == rom::PART)
+                            .and_then(|(_, item)| self.string(item.symbol));
+                        let part = wraps.is_none().then_some(authored_part).flatten();
                         let tag = self.string(record.symbol).ok_or(rom::INVALID)?;
                         let spec =
                             wraps.or_else(|| crate::schema::registered_tag(tags, tag).copied());
+                        let self_part = wraps
+                            .zip(authored_part)
+                            .filter(|(spec, name)| {
+                                spec.parts().iter().any(|part| part.name == *name)
+                            })
+                            .map(|(_, name)| name);
                         let may_attach = parent.is_none()
                             || owner.children(index).any(|(_, item)| {
                                 item.tag == rom::DIRECTIVE_ATTACHMENT
@@ -315,6 +331,7 @@ impl FretBundle {
                         let node = anatomy.node(
                             parent,
                             part,
+                            self_part,
                             spec,
                             may_attach.then_some(Attachment::Deferred),
                             span((owner.id, index as u32)).unwrap_or_default(),
