@@ -1142,3 +1142,35 @@ template Main {
         ui.assert_selected("new", "new-panel");
     }
 }
+
+#[test]
+fn manual_tab_rejection_releases_the_removed_selection_fallback_once() {
+    let source = CONTROLLED.replace("state selected: String = \"a\"", "state selected: String = \"a\"\nstate has_a: Bool = true")
+        .replace("key: \"tabs\"", "key: \"tabs\"; activation: \"manual\"")
+        .replace("box @part(tab) { key: \"a\" }\n        box @part(tab) { key: \"b\" }\n        box @part(tab) { key: \"c\" }", "if (has_a) { box @part(tab) { key: \"a\" } }\n        box @part(tab) { key: \"c\" }\n        box @part(tab) { key: \"b\" }");
+    let mut ui = TestUi::new(&source);
+    ui.focus("b");
+    ui.key(KeyCode::Enter, false);
+    let requested = ui.actions();
+    assert!(
+        matches!(requested.as_slice(), [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("b"))
+    );
+    let key = ui.base.edit_key_for_action(&requested[0]).unwrap();
+    ui.set("has_a", false);
+    assert!(ui.actions().is_empty());
+    assert!(ui.base.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "veto".into(),
+            message: "Selection rejected".into()
+        })
+    ));
+    let fallback = ui.actions();
+    assert!(
+        matches!(fallback.as_slice(), [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("c")),
+        "{fallback:?}"
+    );
+    assert!(ui.actions().is_empty());
+}

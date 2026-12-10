@@ -897,3 +897,109 @@ fn malformed_replacement_skin_preserves_the_attached_picker() {
     skin.click("perceptual");
     assert_eq!(skin.picker.picker().plane(), ColorPlane::Okhsl);
 }
+
+#[test]
+fn color_drag_is_owned_by_the_physical_device_even_when_pointer_ids_match() {
+    use fret_core::{InputDeviceId, input::PointerDispatchOptions};
+    let mut skin = Skin::new();
+    let track = skin.node("sheet");
+    let start = skin.point(track, 0.5, 0.5);
+    let end = skin.point(track, 0.9, 0.9);
+    let surface = skin.mount.root();
+    let a = InputDeviceId(41);
+    let b = InputDeviceId(42);
+    let send = |skin: &mut Skin, device, event: InputEvent| {
+        let mut response = skin.tree.dispatch_with_pointer_options(
+            surface,
+            event.clone(),
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(device),
+                collect_gestures: None,
+            },
+        );
+        skin.picker
+            .handle_input(
+                &mut skin.tree,
+                &mut skin.store,
+                surface,
+                &event,
+                &mut response,
+            )
+            .unwrap();
+    };
+    send(
+        &mut skin,
+        a,
+        PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, start),
+    );
+    assert_eq!(
+        skin.tree
+            .pointer_capture_for_device(a, PointerId::Mouse)
+            .unwrap()
+            .target,
+        track
+    );
+    let preview = skin.color();
+    let _ = skin.events();
+    send(
+        &mut skin,
+        b,
+        PointerPhase::Move([1.0, 1.0]).at(PointerId::Mouse, end),
+    );
+    send(
+        &mut skin,
+        b,
+        PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, end),
+    );
+    assert_eq!(skin.color(), preview);
+    assert!(skin.events().is_empty());
+    send(
+        &mut skin,
+        a,
+        PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, end),
+    );
+    assert!(matches!(
+        skin.events().as_slice(),
+        [ColorPickerEvent::Edit(ColorEdit {
+            phase: EditPhase::Commit,
+            ..
+        })]
+    ));
+}
+
+#[test]
+fn color_drag_cancels_on_reconcile_when_open_picker_becomes_uneditable() {
+    for prop in ["read-only", "disabled"] {
+        let source = SKIN
+            .replace(
+                "template InkPanel",
+                "extern blocked: Bool\ntemplate InkPanel",
+            )
+            .replace(
+                "key: \"workbench\"",
+                &format!("key: \"workbench\"\n        {prop}: blocked"),
+            );
+        let mut skin = Skin::with_source(&source);
+        let track = skin.node("sheet");
+        let start = skin.point(track, 0.5, 0.5);
+        assert!(
+            skin.pointer(PointerPhase::Down(PointerButton::Primary), start)
+                .consumed
+        );
+        assert_ne!(skin.color(), HDR);
+        let _ = skin.events();
+        let path = skin.store.path("blocked");
+        assert!(skin.store.set(path, true.into()));
+        skin.flush();
+        assert_eq!(skin.color(), HDR, "{prop}");
+        assert!(skin.tree.pointer_capture(PointerId::Mouse).is_none());
+        assert!(matches!(
+            skin.events().as_slice(),
+            [ColorPickerEvent::Edit(ColorEdit {
+                phase: EditPhase::Cancel,
+                ..
+            })]
+        ));
+    }
+}

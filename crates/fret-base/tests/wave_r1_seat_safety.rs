@@ -460,3 +460,96 @@ fn number_wheel_attributes_commit_to_secondary_mouse_seat() {
         "expected wheel commit on SECONDARY, got {actions:?}"
     );
 }
+
+#[test]
+fn binding_capture_ignores_modifier_lock_and_unidentified_keys_until_chord() {
+    for allow in [true, false] {
+        let source = format!(
+            r#"@fret(1)
+            extern binding: String
+            template Main {{
+                input_capture {{ key: "capture"; value <=> binding; allow-modifiers: {allow}
+                    button @part(trigger) {{ key: "trigger"; width: 80px; height: 25px }}
+                }}
+            }}
+        "#
+        );
+        let mut ui = Ui::mount(&source, &[("binding", "Unset".into())]);
+        let trigger = ui.node("trigger");
+        let id = ui.control("capture");
+        assert!(ui.tree.set_focus_in(ui.mount.root(), trigger));
+        assert!(ui.dispatch(confirm(SeatId::PRIMARY)).consumed);
+        let ctrl = fret_core::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        for key in [
+            fret_core::KeyCode::Modifier,
+            fret_core::KeyCode::CapsLock,
+            fret_core::KeyCode::NumLock,
+            fret_core::KeyCode::Unidentified,
+        ] {
+            assert!(
+                ui.dispatch(InputEvent::KeyDown {
+                    stroke: fret_core::KeyStroke::logical(key, ctrl),
+                    repeat: false
+                })
+                .consumed
+            );
+            assert!(ui.runtime.input_capture_is_armed(id));
+            assert!(ui.actions().is_empty());
+        }
+        assert!(
+            ui.dispatch(InputEvent::KeyDown {
+                stroke: fret_core::KeyStroke::logical(
+                    fret_core::KeyCode::Character("k".into()),
+                    ctrl
+                ),
+                repeat: false
+            })
+            .consumed
+        );
+        assert!(!ui.runtime.input_capture_is_armed(id));
+        let expected = if allow { "Ctrl+Key(K)" } else { "Key(K)" };
+        assert_eq!(ui.actions().iter().filter(|action| matches!(action, UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(value), .. } if value.as_str() == Some(expected))).count(), 1);
+    }
+}
+
+#[test]
+fn first_frame_after_seat_retirement_clears_capture_and_pick_projections() {
+    let mut ui = Ui::mount(
+        r#"@fret(1)
+        template Main {
+            col {
+                slot_transfer {
+                    box @part(slot) { key: "slot"; item-key: "item"; width: 80px; height: 25px }
+                }
+                input_capture {
+                    button @part(trigger) { key: "trigger"; width: 80px; height: 25px }
+                }
+            }
+        }
+    "#,
+        &[],
+    );
+    for node in ["slot", "trigger"] {
+        assert!(
+            ui.tree
+                .set_focus_for_seat(ui.mount.root(), SECONDARY, ui.node(node))
+        );
+        assert!(ui.dispatch(confirm(SECONDARY)).consumed);
+    }
+    let slot = ui.node("slot");
+    let trigger = ui.node("trigger");
+    assert_eq!(ui.tree.state_attr(slot, "data-picked"), Some("true"));
+    assert_eq!(ui.tree.state_attr(trigger, "data-capturing"), Some("true"));
+    ui.tree.retire_input_seat(SECONDARY);
+    ui.runtime.advance(
+        &mut ui.tree,
+        &mut ui.store,
+        1,
+        std::time::Duration::from_millis(16),
+    );
+    assert_eq!(ui.tree.state_attr(slot, "data-picked"), None);
+    assert_eq!(ui.tree.state_attr(trigger, "data-capturing"), None);
+}

@@ -158,12 +158,6 @@ impl BaseRuntime {
                         let _ = self.aim_radial_stick(input.tree, input.surface, seat, id, vector);
                         return Some(true);
                     }
-                    InputEvent::GamepadAxis {
-                        axis: axis @ (GamepadAxis::L2 | GamepadAxis::R2),
-                        ..
-                    } => self
-                        .sample_radial_trigger(input, id, *axis)
-                        .then_some(ChangeSource::Gamepad),
                     InputEvent::Navigate { direction, .. } => {
                         if self.step_radial_ring(input.tree, input.surface, seat, id, *direction) {
                             return Some(true);
@@ -364,42 +358,104 @@ impl BaseRuntime {
         Some(true)
     }
 
-    fn sample_radial_trigger(
+    pub(in crate::runtime) fn route_radial_trigger_sample(
         &mut self,
-        input: &RoutedInput<'_>,
-        id: ControlId,
-        axis: GamepadAxis,
-    ) -> bool {
-        let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
-            return false;
-        };
-        let (surface, seat) = (input.surface, input.seat);
-        let value = input.tree.gamepad_axis(seat, axis);
-        let stamp = RadialTriggerPress {
-            surface,
-            seat_stamp: input.tree.seat_stamp(seat),
-            axis,
-            focus_revision: input.tree.focus_revision_for_seat(seat),
-        };
-        let previous = menu.trigger_presses.iter().position(|press| {
-            (press.surface, press.seat_stamp.seat, press.axis) == (surface, seat, axis)
-        });
-        let released = if value >= TRIGGER_PRESS {
-            if let Some(index) = previous {
-                menu.trigger_presses[index] = stamp;
-            } else {
-                menu.trigger_presses.push(stamp);
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        response: &mut fret_core::input::InputResponse,
+    ) {
+        let seat = response.seat;
+        if matches!(
+            event,
+            InputEvent::PointerMove { .. }
+                | InputEvent::PointerDown { .. }
+                | InputEvent::Cancel { .. }
+                | InputEvent::WindowFocus(false)
+        ) {
+            for press in self.radial_triggers.values_mut().filter(|press| {
+                if matches!(event, InputEvent::WindowFocus(false)) {
+                    press
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.surface == surface)
+                } else {
+                    press.seat.seat == seat
+                }
+            }) {
+                press.owner = None;
             }
-            false
-        } else if value < TRIGGER_RELEASE
-            && let Some(index) = previous
-        {
-            menu.trigger_presses.swap_remove(index) == stamp
-        } else {
-            return false;
+        }
+        let InputEvent::GamepadAxis {
+            axis: axis @ (GamepadAxis::L2 | GamepadAxis::R2),
+            value,
+            ..
+        } = *event
+        else {
+            return;
         };
-        self.track_radial_seat(id, surface, seat);
-        released
+        let key = (seat, axis);
+        let seat_stamp = tree.seat_stamp(seat);
+        if self
+            .radial_triggers
+            .get(&key)
+            .is_some_and(|press| press.seat != seat_stamp)
+        {
+            self.radial_triggers.remove(&key);
+        }
+        if value >= TRIGGER_PRESS && !self.radial_triggers.contains_key(&key) {
+            let owner = tree.focused_for_seat(seat).and_then(|node| {
+                let (id, _) = self.target(tree, node)?;
+                let control = &self.controls[id];
+                (control.spec.kind == ControlKind::RadialMenu
+                    && tree.window_has_focus(surface)
+                    && tree.input_route_policy_for_seat(surface, seat, node)
+                        != fret_core::InputRoutePolicy::EngineOnly
+                    && tree.can_interact_for_seat(
+                        surface,
+                        seat,
+                        control.root,
+                        Interaction::Activate,
+                    ))
+                .then(|| RadialTriggerOwner {
+                    id,
+                    surface,
+                    focus_revision: tree.focus_revision_for_seat(seat),
+                })
+            });
+            self.radial_triggers.insert(
+                key,
+                RadialTriggerPress {
+                    seat: seat_stamp,
+                    owner,
+                },
+            );
+        } else if value < TRIGGER_RELEASE
+            && let Some(owner) = self
+                .radial_triggers
+                .remove(&key)
+                .and_then(|press| press.owner)
+            && owner.surface == surface
+            && tree.window_has_focus(surface)
+            && owner.focus_revision == tree.focus_revision_for_seat(seat)
+            && let Some(control) = self.controls.get(owner.id)
+            && let Behavior::Menus(menu) = &control.behavior
+            && let Some(target) = menu.radial_target(tree, control, surface, seat)
+        {
+            let _ = self.activate_menus(
+                tree,
+                store,
+                surface,
+                owner.id,
+                target,
+                seat,
+                ChangeSource::Gamepad,
+                false,
+            );
+            response.consumed = true;
+            response.verdict = fret_core::input::InputRoutingVerdict::ControlDefault;
+        }
     }
 
     /// Updates a radial menu from a caller-supplied stick direction and magnitude.
@@ -638,9 +694,14 @@ impl BaseRuntime {
         surface: NodeId,
         seat: SeatId,
     ) {
-        if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
-            menu.trigger_presses
-                .retain(|press| (press.surface, press.seat_stamp.seat) != (surface, seat));
+        for press in self.radial_triggers.values_mut().filter(|press| {
+            press.seat.seat == seat
+                && press
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.id == id && owner.surface == surface)
+        }) {
+            press.owner = None;
         }
         self.clear_radial_aim(tree, id, surface, seat);
     }
@@ -672,10 +733,6 @@ impl BaseRuntime {
             .aims
             .iter()
             .any(|aim| (aim.surface, aim.seat_stamp.seat) == key)
-            || menu
-                .trigger_presses
-                .iter()
-                .any(|press| (press.surface, press.seat_stamp.seat) == key)
         {
             let active = self.radial_aims.entry(key).or_default();
             if !active.contains(&id) {
@@ -709,11 +766,16 @@ impl RadialPointer {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RadialTriggerPress {
+#[derive(Debug)]
+pub(in crate::runtime) struct RadialTriggerPress {
+    seat: SeatStamp,
+    owner: Option<RadialTriggerOwner>,
+}
+
+#[derive(Debug)]
+struct RadialTriggerOwner {
+    id: ControlId,
     surface: NodeId,
-    seat_stamp: SeatStamp,
-    axis: GamepadAxis,
     focus_revision: u64,
 }
 

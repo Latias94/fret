@@ -3,12 +3,9 @@
 //! Arms on activation, intercepts the next key chord, mouse button, or gamepad input before
 //! normal UI/menu routing can consume or leak it, and cancels cleanly on Escape/Cancel/blur.
 
-use std::time::Duration;
-
 use fret_core::{
     ChangeReason, ChangeSource, FocusMode, InputDeviceId, InputEvent, InputResponse,
-    InputRoutingVerdict, Modifiers, NodeId, OccupantId, PseudoState as P, SeatId, SeatStamp,
-    UiTree,
+    InputRoutingVerdict, NodeId, OccupantId, PseudoState as P, SeatId, SeatStamp, UiTree,
     behaviors::Interaction,
     input::{ControlKeys, GamepadAxis, KeyCode, NavDirection, PointerButton},
     semantics::SemanticsRole as R,
@@ -238,11 +235,17 @@ impl InputCapture {
                 Self::disarm_and_cancel(runtime, tree, id, target, ChangeSource::Keyboard);
                 true
             }
+            InputEvent::KeyDown { stroke, .. }
+                if stroke.key.is_modifier()
+                    || stroke.key == KeyCode::Unidentified && stroke.physical_key.is_none() =>
+            {
+                true
+            }
             InputEvent::KeyDown {
                 stroke,
                 repeat: false,
             } => {
-                let chord = format_key_chord(&stroke.key, stroke.modifiers, allow_modifiers);
+                let chord = format_key_chord(stroke, allow_modifiers);
                 Self::commit_binding(
                     runtime,
                     tree,
@@ -489,17 +492,24 @@ impl InputCapture {
         Self::arm(runtime, input.tree, id, surface, seat)
     }
 
-    pub(crate) fn advance(
-        _runtime: &mut BaseRuntime,
-        _tree: &mut UiTree,
-        _store: &mut DataStore,
-        _id: ControlId,
-        _elapsed: Duration,
-    ) {
+    pub(crate) fn advance(runtime: &mut BaseRuntime, tree: &mut UiTree) {
+        let retired: SmallVec<[_; 4]> = runtime
+            .armed_captures
+            .values()
+            .filter_map(|&id| {
+                let (target, armed) = Self::armed_state(runtime, id)?;
+                (!tree.is_seat_stamp_live(armed.seat_stamp)).then_some((id, target))
+            })
+            .collect();
+        for (id, target) in retired {
+            Self::disarm_and_cancel(runtime, tree, id, target, ChangeSource::Programmatic);
+        }
     }
 }
 
-fn format_key_chord(key: &KeyCode, modifiers: Modifiers, allow_modifiers: bool) -> SmolStr {
+fn format_key_chord(stroke: &fret_core::input::KeyStroke, allow_modifiers: bool) -> SmolStr {
+    let modifiers = stroke.modifiers;
+    let key = &stroke.key;
     let mut out = String::new();
     if allow_modifiers {
         if modifiers.ctrl {
@@ -520,6 +530,11 @@ fn format_key_chord(key: &KeyCode, modifiers: Modifiers, allow_modifiers: bool) 
             out.push_str("Key(");
             out.push_str(&ch.to_uppercase());
             out.push(')');
+        }
+        KeyCode::Unidentified => {
+            if let Some(key) = stroke.physical_key {
+                out.push_str(&format!("PhysicalKey({})", key.0));
+            }
         }
         KeyCode::Space => out.push_str("Space"),
         KeyCode::Enter => out.push_str("Enter"),

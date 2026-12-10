@@ -253,6 +253,9 @@ impl Swipe {
     }
 
     fn sample(&mut self, distance: f32, now: Duration) {
+        if distance == self.sample_distance {
+            return;
+        }
         let elapsed = self.sample_age_ns(now);
         if elapsed == 0 {
             return;
@@ -318,10 +321,11 @@ impl Swipe {
             && self.velocity >= SWIPE_FLING_SPEED
             && distance >= self.offset.abs() - 1.0
             && distance > input.tree.gesture_slop(self.lease.pointer());
+        let eligible = self.claimed || self.drawer.is_some();
         let dismissed = held
             && distance.is_finite()
             && distance >= cross.abs()
-            && (self.claimed && distance >= threshold || fling);
+            && (eligible && distance >= threshold || fling);
         self.offset = distance.max(0.0) * self.direction.sign();
         self.claimed |= dismissed;
         SwipeResult {

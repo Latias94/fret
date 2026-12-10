@@ -287,6 +287,7 @@ impl PortTransaction<'_> {
             surface_occupant,
             source,
             reason,
+            intent: crate::write::EditIntent::Interaction,
             mode: DraftMode::Absolute,
             phase: DraftPhase::Editing,
             text: None,
@@ -1247,6 +1248,7 @@ impl BaseRuntime {
                     self.mark_field_submit_receipt(key, outcome);
                     self.settle_range_focus(tree, key, outcome);
                     self.settle_tab_activation(tree, store, key, outcome);
+                    self.resume_pin_edit(tree, store, key);
                 }
                 SettlementOutcome::Retired => {
                     self.settle_range_focus(tree, key, outcome);
@@ -2121,6 +2123,7 @@ impl BaseRuntime {
             self.mark_field_submit_receipt(key, outcome);
             self.settle_range_focus(tree, key, outcome);
             self.settle_tab_activation(tree, store, key, outcome);
+            self.resume_pin_edit(tree, store, key);
         }
         self.project(tree, key.control);
         true
@@ -2167,6 +2170,10 @@ impl BaseRuntime {
     ) {
         let pin = self.controls[key.control].spec.kind == ControlKind::PinInput;
         let was_complete = pin && self.pin_input_is_complete(key.control);
+        let reset = self.controls[key.control]
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.intent == crate::write::EditIntent::FormReset);
         let Some((source, reason, current)) = self
             .controlled_port(key.control)
             .and_then(|mut port| port.accept(tree, key, &value, revision, readback))
@@ -2207,7 +2214,7 @@ impl BaseRuntime {
         if !pin
             && !self
                 .collection(key.control)
-                .is_some_and(|collection| collection.preserves_editor_on_accept(tree))
+                .is_some_and(|collection| collection.preserves_editor_on_accept(tree, key))
             && let Some(input) = control.part(INPUT)
         {
             let _ = tree.cancel_text_editing(input);
@@ -2239,7 +2246,7 @@ impl BaseRuntime {
             }
         }
         if current {
-            if pin && changed && !was_complete {
+            if pin && changed && !was_complete && !reset {
                 self.emit_pin_input_complete(tree, key, source);
             }
             self.collection_accepted(tree, key);
@@ -2251,6 +2258,7 @@ impl BaseRuntime {
         }
         self.settle_range_focus(tree, key, outcome);
         self.settle_tab_activation(tree, store, key, outcome);
+        self.resume_pin_edit(tree, store, key);
     }
 
     pub(super) fn publish_value(

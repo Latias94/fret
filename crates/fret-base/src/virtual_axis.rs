@@ -365,6 +365,7 @@ pub struct VirtualFocusRequest<K> {
     focus_revision: u64,
     invalidated: bool,
     pub(crate) range: Option<VirtualRange<K>>,
+    pub(crate) rename: bool,
 }
 
 impl<K> VirtualFocusRequest<K> {
@@ -499,6 +500,7 @@ impl<K> VirtualFocus<K> {
             focus_revision: tree.focus_revision_for_seat(seat),
             invalidated: false,
             range: None,
+            rename: false,
         };
         if !request.is_current(tree, owner) {
             return false;
@@ -529,6 +531,18 @@ impl<K> VirtualFocus<K> {
     /// Iterates the stored requests across seats, including any awaiting validation.
     pub fn iter(&self) -> impl Iterator<Item = &VirtualFocusRequest<K>> {
         self.pending.iter()
+    }
+
+    pub(crate) fn request_rename(&mut self, tree: &UiTree, owner: NodeId, seat: SeatId) -> bool {
+        let Some(request) = self
+            .pending
+            .iter_mut()
+            .find(|request| request.seat == seat && request.is_current(tree, owner))
+        else {
+            return false;
+        };
+        request.rename = true;
+        true
     }
 
     pub(crate) fn set_range(&mut self, seat: SeatId, range: VirtualRange<K>) -> bool {

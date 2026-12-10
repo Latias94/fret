@@ -1,7 +1,7 @@
 //! Unified inventory/hotbar `slot_transfer` controller supporting mouse drag-drop and
 //! gamepad/keyboard pick-move-swap-cancel in a single headless state machine.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use fret_core::{
     ChangeSource, EventKind, FocusMode, InputEvent, NodeId, OccupantId, PseudoState as P, SeatId,
@@ -11,7 +11,7 @@ use fret_core::{
     semantics::SemanticsRole as R,
 };
 use fret_data::{
-    DataStore, UiValue,
+    UiValue,
     schema::{PropSpec, PropType},
 };
 use rustc_hash::FxHashMap;
@@ -311,6 +311,7 @@ impl SlotTransfer {
         let Some(pick) = cancelled else {
             return false;
         };
+        runtime.picked_transfers.remove(&id);
         pick.emit_cancel(tree, &runtime.controls[id], source);
         runtime.project(tree, id);
         true
@@ -376,6 +377,7 @@ impl SlotTransfer {
             contact,
             hovered: None,
         });
+        runtime.picked_transfers.insert(id);
         let _ = runtime.emit_control_action(tree, id, origin, "pickup", Some(payload));
         runtime.project(tree, id);
     }
@@ -427,6 +429,7 @@ impl SlotTransfer {
         destination: Option<SlotOccupant>,
         source: ChangeSource,
     ) {
+        runtime.picked_transfers.remove(&id);
         let control = &runtime.controls[id];
         let destination = destination.filter(|slot| {
             slot.node() != pick.source.node()
@@ -778,13 +781,26 @@ impl SlotTransfer {
         true
     }
 
-    pub(crate) fn advance(
-        _runtime: &mut BaseRuntime,
-        _tree: &mut UiTree,
-        _store: &mut DataStore,
-        _id: ControlId,
-        _elapsed: Duration,
-    ) {
+    pub(crate) fn advance(runtime: &mut BaseRuntime, tree: &mut UiTree) {
+        let mut retired = SmallVec::<[_; 4]>::new();
+        runtime.picked_transfers.retain(|&id| {
+            let Some(Behavior::SlotTransfer(transfer)) =
+                runtime.controls.get(id).map(|control| &control.behavior)
+            else {
+                return false;
+            };
+            let Some(pick) = &transfer.active else {
+                return false;
+            };
+            if !tree.is_seat_stamp_live(pick.seat_stamp) {
+                retired.push(id);
+                return false;
+            }
+            true
+        });
+        for id in retired {
+            Self::cancel_active(runtime, tree, id, ChangeSource::Programmatic);
+        }
     }
 }
 

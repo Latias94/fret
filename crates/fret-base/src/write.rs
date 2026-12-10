@@ -113,6 +113,12 @@ impl DraftMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditIntent {
+    Interaction,
+    FormReset,
+}
+
 #[derive(Debug)]
 pub(crate) struct Draft {
     pub key: EditKey,
@@ -126,6 +132,7 @@ pub(crate) struct Draft {
     pub surface_occupant: OccupantId,
     pub source: ChangeSource,
     pub reason: ChangeReason,
+    pub intent: EditIntent,
     pub mode: DraftMode,
     pub phase: DraftPhase,
     pub text: Option<SmolStr>,

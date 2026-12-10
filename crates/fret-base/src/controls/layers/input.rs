@@ -62,7 +62,11 @@ impl BaseRuntime {
         let mut dismissed: SmallVec<[NodeId; 4]> = SmallVec::new();
         for attempt in attempts {
             if let Some(owner) = self.part_owner(attempt.root) {
-                let click_through = self.controls[owner.control].spec.kind == ControlKind::Popover
+                let click_through = input
+                    .tree
+                    .surface_layers(input.surface)
+                    .find(|layer| layer.root == attempt.root)
+                    .is_some_and(|layer| layer.click_through_dismiss)
                     && attempt.reason == DismissReason::PointerDownOutside
                     && matches!(input.event, InputEvent::PointerUp { .. })
                     && input
@@ -451,6 +455,7 @@ impl BaseRuntime {
                 seat,
                 source,
                 open: true,
+                allow_unavailable: false,
                 dismiss: None,
                 reason: fret_core::ChangeReason::TriggerToggle,
             },

@@ -1873,6 +1873,38 @@ fn number_wheel_can_be_explicitly_enabled_without_a_modifier() {
 }
 
 #[test]
+fn number_wheel_focus_gate_preserves_outer_scroll_until_editor_focus() {
+    let mut ui = Surface::new(
+        &number_source(
+            "default-value: 20; wheel-adjust: true; wheel-focus-required: true",
+            BOUNDS,
+        ),
+        &[],
+    );
+    let scroller = ui.node("case");
+    let before = ui.state("caliper").accepted_value().clone();
+    let point = ui.center("knurl");
+    assert!(ui.dispatch(InputEvent::Wheel {
+        id: PointerId::Mouse,
+        point,
+        delta: [0.0, 8.0],
+        modifiers: Modifiers::default(),
+    }));
+    assert_eq!(ui.state("caliper").accepted_value(), &before);
+    assert!(ui.tree.scroll_offset(scroller)[1] > 0.0);
+
+    ui.focus("dial");
+    let point = ui.center("knurl");
+    assert!(ui.dispatch(InputEvent::Wheel {
+        id: PointerId::Mouse,
+        point,
+        delta: [0.0, -20.0],
+        modifiers: Modifiers::default(),
+    }));
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(22.0));
+}
+
+#[test]
 fn number_logarithmic_scrub_is_multiplicative_and_requires_positive_bounds() {
     let mut ui = Surface::new(
         &number_source("default-value: 10", "min: 1; max: 100; log-scale: true"),

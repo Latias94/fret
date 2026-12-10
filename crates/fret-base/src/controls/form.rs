@@ -1,9 +1,9 @@
 use std::{borrow::Cow, fmt, ops::Range, sync::Arc};
 
 use fret_core::{
-    ChangeReason, ChangeSource, CommitPolicy, EditPhase, EventKind, FocusMode, InputEvent,
-    InputResponse, KeyCode, NodeId, NodeKind, OccupantId, PseudoState as P, SeatId, TransactionId,
-    UiAction, UiTree, WriteBinding,
+    ChangeReason, ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, FocusMode,
+    InputEvent, InputResponse, KeyCode, NodeId, NodeKind, OccupantId, PseudoState as P, SeatId,
+    TransactionId, UiAction, UiTree, WriteBinding,
     behaviors::{InputRoutePolicy, Interaction},
     input::{
         ClipboardRequest, ControlKeys, EditReceiptDependency, InputRoutingVerdict, InputSample,
@@ -181,6 +181,19 @@ pub(crate) struct PinInput {
     editor: Option<PinEditor>,
     private_editor: bool,
     last_accepted: UiValue,
+    queued: Option<PendingIntent<PinEdit>>,
+}
+
+struct PinEdit {
+    text: SmolStr,
+    source: ChangeSource,
+    reason: ChangeReason,
+}
+
+impl fmt::Debug for PinEdit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("PinEdit").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1518,12 +1531,16 @@ impl BaseRuntime {
         let private = control.secret;
         let local = matches!(control.port, ValuePort::Local(_));
         let invalid = control.issue().is_some();
+        let key = control.edit_key();
         let Behavior::Form(behavior) = &mut control.behavior else {
             return;
         };
         let FormBehavior::PinInput(pin) = behavior.as_mut() else {
             return;
         };
+        pin.queued.take_if(|queued| {
+            !key.is_some_and(|key| queued.matches_key(&key)) || !queued.is_live(tree)
+        });
         let Some(projector) = &self.projector else {
             return;
         };
@@ -1550,7 +1567,7 @@ impl BaseRuntime {
                 .set(P::READ_ONLY, !(writable || pin.private_editor && local));
             projection.pseudo.set(P::INVALID, invalid && !private);
             projector.project(tree, control.spec, input, Some(INPUT), projection);
-            if !pin.private_editor {
+            if !pin.private_editor && pin.queued.is_none() {
                 let composing = tree.text_commit_is_ime(input);
                 let text = pin.normalized(value.as_str().unwrap_or_default());
                 if composing && pin.last_accepted != accepted {
@@ -2297,6 +2314,9 @@ impl BaseRuntime {
             return false;
         };
         fields.sort_unstable();
+        for &field in &fields {
+            self.refresh_field(tree, field, false, false);
+        }
         let pending: SmallVec<[ControlId; 8]> = self
             .active_edits
             .iter()
@@ -2309,6 +2329,9 @@ impl BaseRuntime {
             let Some((field, _)) = self.live_field(tree, field) else {
                 continue;
             };
+            if field.private {
+                continue;
+            }
             let Some(((owner, value), target)) = field.initial.clone().zip(field.target) else {
                 continue;
             };
@@ -2322,6 +2345,14 @@ impl BaseRuntime {
                         continue;
                     };
                     if control.generation != binding.generation
+                        || control.root != binding.root
+                        || !control.writable()
+                        || control.secret
+                        || control.port.is_secret(store)
+                        || !control.accepts_edit(&value)
+                        || tree
+                            .semantic_flags(target.owner)
+                            .intersects(SemanticsFlags::SECRET | SemanticsFlags::READ_ONLY)
                         || control.accepted_value() == &value && !pending.contains(&binding.id)
                     {
                         continue;
@@ -2332,23 +2363,62 @@ impl BaseRuntime {
                         seat: SeatId::PRIMARY,
                         source: ChangeSource::Programmatic,
                     };
-                    self.commit_value_proposal(
-                        tree,
-                        store,
-                        binding.id,
-                        origin,
-                        EditProposal::absolute(
-                            value,
-                            EditPhase::Commit,
-                            ChangeReason::Programmatic,
-                        ),
-                    );
+                    let reason = ChangeReason::Programmatic;
+                    if self.begin_edit(tree, binding.id, origin, reason).is_some() {
+                        if let Some(draft) = &mut self.controls[binding.id].draft {
+                            draft.intent = crate::write::EditIntent::FormReset;
+                        }
+                        if self
+                            .preview_edit(
+                                tree,
+                                binding.id,
+                                EditProposal::absolute(value, EditPhase::Commit, reason),
+                            )
+                            .is_none()
+                            || self.submit(tree, store, binding.id).is_none()
+                        {
+                            self.cancel_edit(tree, binding.id, false, reason);
+                            self.project(tree, binding.id);
+                        }
+                    }
                 }
-                FieldValueOwner::NativeText(editor, _) => {
+                FieldValueOwner::NativeText(editor, writer) => {
                     if editor.is_live_in(tree)
+                        && !tree
+                            .semantic_flags(editor.node)
+                            .intersects(SemanticsFlags::SECRET | SemanticsFlags::READ_ONLY)
+                        && field
+                            .native_write
+                            .filter(|(node, _)| *node == editor.node)
+                            .map(|(_, write)| write)
+                            == writer
                         && let Some(text) = value.as_str()
                     {
-                        let _ = tree.set_semantic_text_value(surface, editor.node, text);
+                        if tree
+                            .semantic_flags(editor.node)
+                            .contains(SemanticsFlags::DISABLED)
+                        {
+                            let can_restore = writer.is_none_or(|binding| {
+                                store.writer_authority(binding.path) != WriterAuthority::ReadOnly
+                                    && store.public_value(binding.path).is_some()
+                                    && (store.public_value(binding.path) == Some(&value)
+                                        || tree.edit_bound_value(
+                                            editor.node,
+                                            "value",
+                                            fret_core::input::ValueEdit {
+                                                mode: EditMode::Absolute(value.clone()),
+                                                phase: EditPhase::Commit,
+                                                trigger: binding.commit,
+                                                source_kind: ChangeSource::Programmatic,
+                                            },
+                                        ))
+                            });
+                            if can_restore {
+                                let _ = tree.set_text_authoritative(editor.node, text);
+                            }
+                        } else {
+                            let _ = tree.set_semantic_text_value(surface, editor.node, text);
+                        }
                         for id in self.fields_at(tree, editor.node) {
                             self.refresh_field(tree, id, false, false);
                         }
@@ -2794,16 +2864,19 @@ impl BaseRuntime {
             return false;
         };
         let private = pin.is_private(tree, control);
-        if let Some(paste) = paste
-            .filter(|_| input.target == Some(node) && (private || !control.waiting_for_receipt()))
-        {
+        if let Some(paste) = paste.filter(|_| input.target == Some(node)) {
             let previous = if private {
                 None
             } else {
-                control
-                    .draft_value()
-                    .unwrap_or_else(|| control.accepted_value())
-                    .as_str()
+                pin.queued
+                    .as_ref()
+                    .map(|queued| queued.payload.text.as_str())
+                    .or_else(|| {
+                        control
+                            .draft_value()
+                            .unwrap_or_else(|| control.accepted_value())
+                            .as_str()
+                    })
             };
             pin.filter_pasted_editor(tree, paste, previous);
         }
@@ -2845,11 +2918,23 @@ impl BaseRuntime {
         if !control.writable() || control.port.is_secret(input.store) {
             return false;
         }
+        pin.filter_editor(tree, node);
         if control.waiting_for_receipt() {
+            self.queue_pin_edit(
+                tree,
+                id,
+                node,
+                input.surface,
+                source,
+                if input.ime_commit {
+                    ChangeReason::ImeCommit
+                } else {
+                    ChangeReason::Typing
+                },
+            );
             self.sync_pin_input(tree, id);
             return confirm;
         }
-        pin.filter_editor(tree, node);
         let Some(edit) = tree.text_edit(node) else {
             return false;
         };
@@ -2896,6 +2981,95 @@ impl BaseRuntime {
             tree.set_text_editing(node, true);
         }
         confirm && (changed || pending)
+    }
+
+    fn queue_pin_edit(
+        &mut self,
+        tree: &UiTree,
+        id: ControlId,
+        node: NodeId,
+        surface: NodeId,
+        source: ChangeSource,
+        reason: ChangeReason,
+    ) {
+        let control = &mut self.controls[id];
+        let Some(key) = control.edit_key().filter(|_| control.waiting_for_receipt()) else {
+            return;
+        };
+        let Some(edit) = tree.text_edit(node) else {
+            return;
+        };
+        let changed = control.draft_value().and_then(UiValue::as_str) != Some(edit.draft());
+        let Behavior::Form(behavior) = &mut control.behavior else {
+            return;
+        };
+        let FormBehavior::PinInput(pin) = behavior.as_mut() else {
+            return;
+        };
+        pin.queued = changed
+            .then(|| {
+                let owner = tree.occupant_id(surface)?;
+                let editor = pin.editor?.occupant;
+                Some(PendingIntent::from_occupants(
+                    key,
+                    owner,
+                    editor,
+                    tree.seat_stamp(key.seat),
+                    PinEdit {
+                        text: edit.draft().into(),
+                        source,
+                        reason,
+                    },
+                ))
+            })
+            .flatten();
+    }
+
+    pub(super) fn resume_pin_edit(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        key: EditKey,
+    ) {
+        let private = self
+            .pin_input(key.control)
+            .is_none_or(|pin| pin.is_private(tree, &self.controls[key.control]));
+        let control = &mut self.controls[key.control];
+        let Behavior::Form(behavior) = &mut control.behavior else {
+            return;
+        };
+        let FormBehavior::PinInput(pin) = behavior.as_mut() else {
+            return;
+        };
+        let Some(queued) = pin.queued.take_if(|queued| queued.matches_key(&key)) else {
+            return;
+        };
+        if !queued.is_live(tree)
+            || pin.input(tree) != Some(queued.target.node)
+            || private
+            || control.accepted_value().as_str() == Some(queued.payload.text.as_str())
+        {
+            return;
+        }
+        if self.controls[key.control].edit_key() == Some(key) {
+            self.cancel_edit(tree, key.control, false, queued.payload.reason);
+        }
+        self.commit_value_proposal(
+            tree,
+            store,
+            key.control,
+            EditOrigin {
+                target: queued.target.node,
+                surface: queued.surface.node,
+                seat: key.seat,
+                source: queued.payload.source,
+            },
+            EditProposal::absolute(
+                UiValue::from(queued.payload.text.as_str()),
+                EditPhase::Commit,
+                queued.payload.reason,
+            ),
+        );
     }
 
     /// Notifies Base after the host applies a text replacement outside the input dispatcher.
@@ -2949,6 +3123,13 @@ impl BaseRuntime {
                         ChangeReason::Typing,
                     );
                 }
+            }
+            if self.controls[id].waiting_for_receipt()
+                && self
+                    .pin_input(id)
+                    .is_some_and(|pin| !pin.is_private(tree, &self.controls[id]))
+            {
+                self.queue_pin_edit(tree, id, editor, surface, source, ChangeReason::Typing);
             }
             self.project(tree, id);
         } else if let Some(id) = self.text_field_at(tree, editor)

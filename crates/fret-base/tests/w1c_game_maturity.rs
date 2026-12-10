@@ -1851,3 +1851,82 @@ fn typewriter_honors_tree_reduced_motion_clicks_part_children_and_respects_disab
         "first Confirm under tree.reduced_motion() should advance directly: {actions:?}"
     );
 }
+
+#[test]
+fn radial_trigger_requires_a_new_press_after_focus_or_pointer_handoff() {
+    let source = r#"@fret(1)
+        action chose(String)
+        template Main {
+            col {
+                radial_menu { key: "wheel"; width: 200px; height: 200px; value: ""
+                    on change(value) => {
+                        if (value != null) { emit chose(value ?? "") }
+                    }
+                    box @part(item) { key: "east"; item-key: "east"; width: 30px; height: 30px }
+                    box @part(item) { key: "west"; item-key: "west"; width: 30px; height: 30px }
+                }
+                button { key: "outside"; width: 100px; height: 28px }
+            }
+        }
+    "#;
+    for change_focus in [false, true] {
+        let (mut tree, mut store, mut mount, mut runtime) = mount_base(source);
+        let root = mount.root();
+        let seat = SeatId::PRIMARY;
+        let wheel = tree.find_by_key(root, "wheel").unwrap();
+        let outside = tree.find_by_key(root, "outside").unwrap();
+        let trigger = |value| InputEvent::GamepadAxis {
+            seat,
+            axis: GamepadAxis::R2,
+            value,
+        };
+        let aim = InputEvent::GamepadAxis {
+            seat,
+            axis: GamepadAxis::RightStickX,
+            value: 0.9,
+        };
+        assert!(tree.set_focus_for_seat(root, seat, wheel));
+        send(&mut runtime, &mut tree, &mut store, root, aim.clone());
+        send(&mut runtime, &mut tree, &mut store, root, trigger(0.9));
+        if change_focus {
+            assert!(tree.set_focus_for_seat(root, seat, outside));
+            assert!(tree.set_focus_for_seat(root, seat, wheel));
+        } else {
+            send(
+                &mut runtime,
+                &mut tree,
+                &mut store,
+                root,
+                InputEvent::PointerMove {
+                    id: PointerId::Mouse,
+                    point: [10.0, 10.0],
+                    delta: [1.0, 0.0],
+                },
+            );
+        }
+        send(&mut runtime, &mut tree, &mut store, root, aim);
+        assert!(
+            tree.pseudo_state(tree.find_by_key(root, "east").unwrap())
+                .contains(fret_core::PseudoState::SELECTED)
+        );
+        send(&mut runtime, &mut tree, &mut store, root, trigger(0.8));
+        send(&mut runtime, &mut tree, &mut store, root, trigger(0.0));
+        assert!(
+            store
+                .publish_frame(&mut tree, [&mut mount])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
+        send(&mut runtime, &mut tree, &mut store, root, trigger(0.9));
+        send(&mut runtime, &mut tree, &mut store, root, trigger(0.0));
+        let actions = store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .actions;
+        assert!(
+            matches!(&actions[..], [action] if matches!(action.action, UiAction::Trigger { .. })),
+            "expected one confirmation after re-arming (focus handoff: {change_focus}), got {actions:?}"
+        );
+    }
+}
