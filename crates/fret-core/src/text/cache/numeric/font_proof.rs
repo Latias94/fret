@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 pub(super) fn independent(font: swash::FontRef<'_>, ids: &mut SmallVec<[u16; 32]>) -> Option<()> {
     let table = |tag| font.table(u32::from_be_bytes(tag));
-    if [*b"mort", *b"morx", *b"kerx", *b"kern", *b"trak"]
+    if [*b"mort", *b"morx", *b"kerx", *b"DMAP"]
         .into_iter()
         .any(|tag| table(tag).is_some())
     {
@@ -51,6 +51,11 @@ pub(super) fn independent(font: swash::FontRef<'_>, ids: &mut SmallVec<[u16; 32]
             }
         }
     }
+    // Tracking adds the same advance to each ASCII grapheme at the probed size.
+    // Legacy kerning can change an individual pair, including substituted glyphs.
+    if let Some(kern) = table(*b"kern") {
+        legacy_kern_is_zero(Table(kern), ids)?;
+    }
     if let Some(gpos) = table(*b"GPOS") {
         for (kind, data) in subtables(gpos, 9)? {
             match kind {
@@ -61,6 +66,35 @@ pub(super) fn independent(font: swash::FontRef<'_>, ids: &mut SmallVec<[u16; 32]
                 _ => return None,
             }
         }
+    }
+    Some(())
+}
+
+fn legacy_kern_is_zero(table: Table<'_>, ids: &[u16]) -> Option<()> {
+    // The OpenType version 0 table stores explicit pairs in format 0. Other
+    // versions and formats can contain state machines or class adjustments.
+    if table.u16(0)? != 0 {
+        return None;
+    }
+    let mut offset = 4;
+    for _ in 0..table.count(2)? {
+        let length = table.count(offset + 2)?;
+        if length < 14 {
+            return None;
+        }
+        let pairs = Table(table.0.get(offset..offset.checked_add(length)?)?);
+        if pairs.u16(0)? != 0 || pairs.u16(4)? & !0xf != 0 {
+            return None;
+        }
+        for index in 0..pairs.count(6)? {
+            let at = 14 + index * 6;
+            let (left, right, adjustment) =
+                (pairs.u16(at)?, pairs.u16(at + 2)?, pairs.u16(at + 4)?);
+            if adjustment != 0 && ids.contains(&left) && ids.contains(&right) {
+                return None;
+            }
+        }
+        offset += length;
     }
     Some(())
 }
@@ -269,4 +303,25 @@ fn class(data: Table<'_>, glyph: u16) -> Option<usize> {
         _ => return None,
     }
     Some(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_kern_rejects_only_pairs_reachable_by_the_repertoire() {
+        let kern = [0_u16, 1, 0, 20, 1, 1, 6, 0, 0, 12, 13, 0xff80].map(u16::to_be_bytes);
+        let kern = kern.as_flattened();
+        assert_eq!(legacy_kern_is_zero(Table(kern), &[12, 14]), Some(()));
+        assert_eq!(legacy_kern_is_zero(Table(kern), &[12, 13]), None);
+        assert_eq!(legacy_kern_is_zero(Table(&kern[..22]), &[12, 14]), None);
+    }
+
+    #[test]
+    fn covered_ligature_components_require_full_shaping() {
+        let table = Table(font_test_data::gsub::LIGATURESUBSTFORMAT1_TABLE);
+        assert_eq!(ligatures_miss(table, &[0x19, 0x28]), Some(()));
+        assert_eq!(ligatures_miss(table, &[0x19, 0x28, 0x17]), None);
+    }
 }

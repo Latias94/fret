@@ -376,7 +376,6 @@ impl WgpuUiRenderer {
             }
             source
         };
-        let mut admission_pins = Vec::new();
         if let Some(sandbox) = &mut state.sandbox {
             self.validate_attachment_size(pass.pixel_extent)?;
             self.validate_target(target)?;
@@ -384,22 +383,14 @@ impl WgpuUiRenderer {
             if let Some(private) = &mut sandbox.private {
                 private.begin_frame();
             }
-            admission_pins = std::mem::take(&mut self.admission_glyph_pins);
         }
-        let admitted = if offsets.is_empty() {
-            self.preflight_compositing(state, list, &mut pass, &resolve, &mut admission_pins)
-        } else {
-            Ok(None)
-        };
-        let admitted = match admitted {
-            Ok(admitted) => admitted,
-            Err(error) => {
-                if signature.sandbox.is_some() {
-                    admission_pins.clear();
-                    self.admission_glyph_pins = admission_pins;
-                }
-                return Err(error);
+        let (admitted, mut admitted_pins) = if offsets.is_empty() {
+            match self.preflight_compositing(state, list, &mut pass, &resolve)? {
+                Some((stats, pins)) => (Some(stats), Some(pins)),
+                None => (None, None),
             }
+        } else {
+            (None, None)
         };
         state.prepared = None;
         state.last_stats = FrameStats::default();
@@ -431,9 +422,15 @@ impl WgpuUiRenderer {
             .expect("unique frame glyph pins")
             .pages;
         pins.clear();
-        if signature.sandbox.is_some() {
-            std::mem::swap(pins, &mut admission_pins);
-            self.admission_glyph_pins = admission_pins;
+        if let Some(mut preflight_pins) = admitted_pins.take() {
+            if signature.sandbox.is_some() {
+                std::mem::swap(pins, &mut preflight_pins);
+            } else {
+                preflight_pins.clear();
+            }
+            if preflight_pins.capacity() <= super::MAX_GLYPH_PIN_SCRATCH_CAP {
+                self.glyph_pin_scratch = preflight_pins;
+            }
         }
         let geometry = &mut state.geometry;
         let groups = &mut state.frame_buffers.scroll_groups;
@@ -708,8 +705,7 @@ impl WgpuUiRenderer {
         list: &DrawList,
         pass: &mut PreparedPass,
         fonts: &impl Fn(u32) -> Option<fret_render::FontSource<'a>>,
-        pins: &mut Vec<crate::atlas::GlyphPagePin>,
-    ) -> Result<Option<FrameStats>, RenderError> {
+    ) -> Result<Option<(FrameStats, Vec<crate::atlas::GlyphPagePin>)>, RenderError> {
         if pass.signature.sandbox.is_none()
             && !super::admission::needs_compositing_preflight(
                 list,
@@ -724,10 +720,12 @@ impl WgpuUiRenderer {
         let mut revisions = std::mem::take(&mut self.admission_revisions);
         revisions.textures.clear();
         revisions.materials.clear();
+        let mut pins = std::mem::take(&mut self.glyph_pin_scratch);
+        pins.clear();
         let glyphs = state
             .sandbox
             .as_deref_mut()
-            .map(|sandbox| (pins, Some(sandbox), &mut state.glyph_ink));
+            .map(|sandbox| (&mut pins, Some(sandbox), &mut state.glyph_ink));
         let checked = self
             .collect(
                 &mut geometry,
@@ -762,7 +760,7 @@ impl WgpuUiRenderer {
             {
                 std::mem::swap(&mut geometry, &mut state.geometry);
                 std::mem::swap(&mut revisions, &mut state.revisions);
-                Ok(Some(stats))
+                Ok(Some((stats, std::mem::take(&mut pins))))
             }
             Ok(_) => {
                 geometry.batcher.invalidate();
@@ -785,6 +783,10 @@ impl WgpuUiRenderer {
                 Ok(None)
             }
         };
+        pins.clear();
+        if pins.capacity() <= super::MAX_GLYPH_PIN_SCRATCH_CAP {
+            self.glyph_pin_scratch = pins;
+        }
         revisions.textures.clear();
         self.admission_geometry = geometry;
         self.admission_revisions = revisions;
@@ -1092,6 +1094,82 @@ fn translation(matrix: Matrix) -> Option<[f32; 2]> {
         && matrix[3][2..] == IDENTITY[3][2..]
         && matrix[3].into_iter().all(f32::is_finite))
     .then_some([matrix[3][0], matrix[3][1]])
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn warmed_hud_fill_update_reuses_batch_and_upload_storage() {
+    use fret_render::{Color, Rect};
+
+    const SIDE: usize = 100;
+    const QUADS: usize = SIDE * SIDE;
+    const SAMPLES: usize = 200;
+    let (adapter, device, queue) = super::noop_device();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm)
+        .with_depth_format(wgpu::TextureFormat::Depth32Float);
+    let surface = UiSurface::Offscreen {
+        width: 800.0,
+        height: 800.0,
+        scale_factor: 1.0,
+    };
+    let mut list = DrawList::new();
+    for index in 0..QUADS {
+        list.push_quad(
+            Rect::new(
+                (index % SIDE) as f32 * 8.0,
+                (index / SIDE) as f32 * 8.0,
+                8.0,
+                8.0,
+            ),
+            Color::BLACK,
+            Default::default(),
+            1.0,
+            Default::default(),
+        );
+    }
+    let mut frame = |color| {
+        let DrawCmd::SdfQuad { fill, .. } = &mut list.commands_mut()[QUADS - 1] else {
+            unreachable!();
+        };
+        *fill = color;
+        let (stats, _) = renderer
+            .prepare_frame(
+                &mut state,
+                &queue,
+                (&list, &[]),
+                (target, surface),
+                &font_resolver(|_| None),
+                |_, _, bytes| {
+                    std::hint::black_box(bytes);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!((stats.quad_instances, stats.draw_calls), (QUADS as u32, 1));
+        stats.instance_upload_bytes
+    };
+    frame(Color::BLACK);
+    assert_eq!(frame(Color::WHITE), 16);
+    let mut allocated = [0; SAMPLES];
+    for (sample, bytes) in allocated.iter_mut().enumerate() {
+        *bytes = allocation_counter::measure(|| {
+            let fill = if sample.is_multiple_of(2) {
+                Color::BLACK
+            } else {
+                Color::WHITE
+            };
+            assert_eq!(frame(fill), 16);
+        })
+        .bytes_total;
+    }
+    let max = allocated.into_iter().max().unwrap();
+    println!(
+        "HUD batching: {max} B/frame max, {} B over {SAMPLES} frames",
+        allocated.iter().sum::<u64>()
+    );
+    assert_eq!(max, 0);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -147,6 +147,7 @@ records! {
         reveal_groups: Vec<RevealGroup>, has_reveal_groups: bool,
         modifier_unit: Option<TextModifierUnit>,
         probe: Option<ProbeLayout>, layout_bytes: usize,
+        changing_misses: u8,
     }
 }
 
@@ -413,7 +414,7 @@ fn layout_bytes(layout: &TextLayout) -> usize {
         .saturating_add(layout.inline_boxes().len().saturating_mul(256))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct CapTrim {
     height: f32,
     trim_descent: bool,
@@ -581,7 +582,7 @@ struct TextShaper {
     fonts: FontContext,
     fallbacks: fallback::FontFallbacks,
     scratch: LayoutContext<Brush>,
-    editor_reference: TextLayout,
+    probe_layout: TextLayout,
     font_db_rev: u64,
     by_face: FxHashMap<u64, SmallVec<[u32; 1]>>,
     instances: Vec<GlyphFont>,
@@ -607,7 +608,7 @@ impl TextShaper {
                 source_cache: SourceCache::new_shared(),
             },
             scratch: LayoutContext::new(),
-            editor_reference: TextLayout::new(),
+            probe_layout: TextLayout::new(),
             fallbacks: Default::default(),
             font_db_rev: 0,
             #[cfg(test)]
@@ -631,7 +632,7 @@ impl TextShaper {
         self.ellipses = FxHashMap::default();
         self.numeric_profiles.clear();
         self.short_layouts.clear();
-        self.editor_reference.clear();
+        self.probe_layout.clear();
         self.keycaps.clear();
         self.next_ellipsis_gc = 64;
     }
@@ -732,7 +733,7 @@ impl TextShaper {
         presentation: TextPresentation,
     ) -> Option<EditorLine> {
         const REFERENCE_CAP: &str = "H";
-        let mut layout = std::mem::take(&mut self.editor_reference);
+        let mut layout = std::mem::take(&mut self.probe_layout);
         self.build(&mut layout, REFERENCE_CAP, None, None, style, scale);
         layout.break_all_lines(None);
         let trim = self.cap_trim(&layout, REFERENCE_CAP, style, presentation);
@@ -749,7 +750,7 @@ impl TextShaper {
                 ],
             }
         });
-        self.editor_reference = layout;
+        self.probe_layout = layout;
         metrics
     }
 
@@ -931,6 +932,7 @@ impl TextShaper {
         } else if style_changed || entry.editor_line.is_none() {
             entry.editor_line = self.measure_editor_reference(style, scale, presentation);
         }
+        let text_changed = entry.font_rev.is_some() && entry.text != text;
         entry.font_rev = Some(self.font_db_rev);
         entry.presentation = presentation;
         entry.rich = rich.cloned();
@@ -948,7 +950,7 @@ impl TextShaper {
         entry.map = map;
         // Collapsed counters can reuse a proven single line using the display bytes.
         let counter = match entry.map.as_deref() {
-            None if style.tabular_nums => Some(text),
+            None => Some(text),
             Some(DisplayMap::Collapsed {
                 spaces,
                 isolates: None,
@@ -980,13 +982,20 @@ impl TextShaper {
         let short = (plain_public && entry.map.is_none())
             .then(|| self.short_layouts.slot(text, style, scale))
             .flatten();
-        if let Some(layout) =
-            short.and_then(|slot| self.short_layouts.get(slot, text, style, scale))
+        // A node that repeatedly changes to uncached labels keeps exclusive Parley storage;
+        // static and toggling short labels continue to share cached layouts.
+        let use_short_cache = !text_changed || entry.changing_misses < 2;
+        if use_short_cache
+            && let Some(layout) =
+                short.and_then(|slot| self.short_layouts.get(slot, text, style, scale))
         {
             entry.layout_bytes = layout_bytes(&layout);
             entry.layout = layout;
             self.set_canonical_width(entry);
             return true;
+        }
+        if text_changed && short.is_some() {
+            entry.changing_misses = entry.changing_misses.saturating_add(1);
         }
 
         self.record_reshape(key);
@@ -1008,7 +1017,9 @@ impl TextShaper {
             layout.break_all_lines(None);
             if layout.len() == 1 {
                 self.set_canonical_width(entry);
-                self.short_layouts.insert(slot, text, style, &entry.layout);
+                if !text_changed || entry.changing_misses <= 1 {
+                    self.short_layouts.insert(slot, text, style, &entry.layout);
+                }
             }
         }
         true
@@ -2644,6 +2655,179 @@ mod tests {
         include_bytes!("../../../../registries/fret-ui-app/fonts/InterVariable.ttf");
     const JETBRAINS_MONO: &[u8] =
         include_bytes!("../../../../registries/fret-ui-app/fonts/JetBrainsMonoVariable.ttf");
+
+    const INTER_VARIABLE: &[u8] =
+        include_bytes!("../../../../registries/fret-ui-app/fonts/InterVariable.ttf");
+
+    #[test]
+    fn proportional_hud_formats_match_parley_and_reuse_proven_subsets() {
+        let mut cache = TextLayoutCache::new();
+        let mut parley = TextLayoutCache::new();
+        for cache in [&mut cache, &mut parley] {
+            assert_eq!(cache.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+        }
+        let mut tree = UiTree::new();
+        let id = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        let key = (tree.id(), id);
+        let style = TextStyle::default().with(|style| style.wrap = false);
+        let shape = |cache: &mut TextLayoutCache, value, full| {
+            let entry = cache.shape(
+                key,
+                TextContent::Plain(value),
+                style.resolved(12.0),
+                (None, 1.5),
+                TextPresentation::default(),
+                (ShapePurpose::Display, full),
+            );
+            (entry.numeric.is_some(), entry.glyphs.clone())
+        };
+        for value in ["-9,876!", "+50%", "x12", "42 fps"] {
+            let (numeric, actual) = shape(&mut cache, value, false);
+            assert!(numeric, "{value}");
+            assert_eq!(actual, shape(&mut parley, value, true).1, "{value}");
+        }
+        let probes = cache.shaper.shapes;
+        for value in [
+            "1234!", "1,234", "-999", "123", "50%", "42", "11", "00", "1,111!",
+        ] {
+            let (numeric, actual) = shape(&mut cache, value, false);
+            assert!(numeric, "{value}");
+            assert_eq!(actual, shape(&mut parley, value, true).1, "{value}");
+        }
+        assert_eq!(cache.shaper.shapes, probes);
+
+        // Noto Sans kerns To, so the label must keep its Parley position data.
+        let (numeric, actual) = shape(&mut cache, "1To", false);
+        assert!(!numeric);
+        assert_eq!(actual, shape(&mut parley, "1To", true).1);
+    }
+
+    #[test]
+    fn tnum_and_proportional_counters_match_parley_bypass_on_inter() {
+        let mut cache = TextLayoutCache::new();
+        let mut parley = TextLayoutCache::new();
+        for cache in [&mut cache, &mut parley] {
+            assert_eq!(cache.register_font_bytes(INTER_VARIABLE), 1);
+        }
+        let mut tree = UiTree::new();
+        let id = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        let key = (tree.id(), id);
+        for tabular_nums in [false, true] {
+            let style = TextStyle::default().with(|style| {
+                style.wrap = false;
+                style.tabular_nums = tabular_nums;
+                style.line_height = LineHeight::FontSizeRelative(1.4);
+                style.text_box_trim = TextBoxTrim::CapBaseline;
+            });
+            for value in ["11.11", "88.88", "-1,234!", "+90%"] {
+                let actual = cache.shape(
+                    key,
+                    TextContent::Plain(value),
+                    style.resolved(14.0),
+                    (None, 1.5),
+                    TextPresentation::default(),
+                    (ShapePurpose::Display, false),
+                );
+                let expected = parley.shape(
+                    key,
+                    TextContent::Plain(value),
+                    style.resolved(14.0),
+                    (None, 1.5),
+                    TextPresentation::default(),
+                    (ShapePurpose::Display, true),
+                );
+                assert_eq!(
+                    actual.glyphs, expected.glyphs,
+                    "tnum={tabular_nums} {value}"
+                );
+                assert_eq!(
+                    actual.cap_trim, expected.cap_trim,
+                    "tnum={tabular_nums} {value}"
+                );
+                assert_eq!(
+                    cache.measure_intrinsic(
+                        key,
+                        value,
+                        style.resolved(14.0),
+                        AvailableSpace::MaxContent,
+                        1.5
+                    ),
+                    parley.measure_intrinsic(
+                        key,
+                        value,
+                        style.resolved(14.0),
+                        AvailableSpace::MaxContent,
+                        1.5
+                    ),
+                    "tnum={tabular_nums} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toggling_short_labels_keep_shared_shaping_across_nodes() {
+        let mut cache = TextLayoutCache::new();
+        assert_eq!(cache.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+        let mut tree = UiTree::new();
+        let keys: Vec<_> = (0..8)
+            .map(|_| {
+                let id = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+                (tree.id(), id)
+            })
+            .collect();
+        let style = TextStyle::default().with(|style| style.wrap = false);
+        let shape_all = |cache: &mut TextLayoutCache, value| {
+            for &key in &keys {
+                let entry = cache.shape(
+                    key,
+                    TextContent::Plain(value),
+                    style.resolved(12.0),
+                    (None, 1.0),
+                    TextPresentation::default(),
+                    (ShapePurpose::Display, false),
+                );
+                assert!(entry.numeric.is_none());
+            }
+        };
+        shape_all(&mut cache, "On");
+        shape_all(&mut cache, "Off");
+        let shapes_after_warm = cache.shaper.shapes;
+        for _ in 0..4 {
+            shape_all(&mut cache, "On");
+            shape_all(&mut cache, "Off");
+        }
+        assert_eq!(cache.shaper.shapes, shapes_after_warm);
+    }
+
+    #[test]
+    fn changing_kerned_labels_reuse_their_parley_layout_storage() {
+        let mut cache = TextLayoutCache::new();
+        assert_eq!(cache.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+        let mut tree = UiTree::new();
+        let id = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        let key = (tree.id(), id);
+        let style = TextStyle::default().with(|style| style.wrap = false);
+        let mut shape = |value| {
+            let entry = cache.shape(
+                key,
+                TextContent::Plain(value),
+                style.resolved(12.0),
+                (None, 1.0),
+                TextPresentation::default(),
+                (ShapePurpose::Display, false),
+            );
+            assert!(entry.numeric.is_none());
+            assert_eq!(entry.glyphs.len(), 3);
+            Arc::as_ptr(&entry.layout)
+        };
+        shape("1To");
+        shape("2To");
+        let retained = shape("3To");
+        for value in ["4To", "1To", "2To", "1To", "5To"] {
+            assert_eq!(shape(value), retained);
+        }
+    }
 
     #[test]
     fn inter_vertical_auto_hinting_concentrates_horizontal_ink_without_changing_advances() {
