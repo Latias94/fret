@@ -48,6 +48,7 @@ typedef struct FretChainedStruct {
 } FretChainedStruct;
 
 enum { FRET_CHAIN_SESSION_LIMITS = 1 };
+enum { FRET_DIRECTION_LTR = 0, FRET_DIRECTION_RTL = 1 };
 
 /* Vtable invariants match C allocation plus explicit alignment. Every callback receives
  * user_data first. realloc takes pointer, old size, new size, and alignment in that order.
@@ -108,6 +109,7 @@ typedef struct FretSessionDesc {
     float scale;
     uint32_t action_capacity;
     uint32_t action_str_capacity;
+    uint32_t direction; /* FRET_DIRECTION_LTR or FRET_DIRECTION_RTL. */
     FretVirtualSource rows;
 } FretSessionDesc;
 typedef struct FretSessionLimits {
@@ -123,12 +125,17 @@ typedef struct FretFrameDesc {
     float height;
     float scale;
 } FretFrameDesc;
+typedef struct FretNameList {
+    const FretBytes *names; /* Nonempty UTF-8 names, each borrowed for the load call. */
+    size_t count;
+} FretNameList;
 typedef struct FretAssetDesc {
     const FretChainedStruct *next_in_chain;
-    FretBytes bytes;
-    FretBytes manifest_json;
-    FretBytes template_name;
-    FretBytes sandbox_namespace;
+    FretBytes bytes; /* ABI v1 App .fretb. */
+    FretBytes entry_name; /* Component name, defaults to Main when empty. */
+    uint8_t host_schema_hash[16]; /* Trusted build-time hash of the five 0x0A tables. */
+    FretNameList externs; /* Granted public extern keys from the host contract. */
+    FretNameList actions; /* Granted action names from the host contract. */
 } FretAssetDesc;
 
 #define FRET_TELEMETRY_LANES 8
@@ -229,11 +236,15 @@ FretStatus fret_context_create(FretContextPool *, const FretContextDesc *, FretC
 FretStatus fret_context_destroy(FretContextPool *, FretContextHandle);
 FretStatus fret_session_create(FretContextPool *, FretContextHandle, const FretSessionDesc *, FretSessionHandle *);
 FretStatus fret_session_destroy(FretContextPool *, FretContextHandle, FretSessionHandle);
+/* Verifies the App and schema pin before instantiating the entry.
+ * Apps with controller wraps currently return FRET_ERR_UNSUPPORTED.
+ */
 FretStatus fret_session_load_fretb(FretContextPool *, FretContextHandle, FretSessionHandle, const FretAssetDesc *);
 /* Invalidates the mounted nodes, publishes cancellation, and leaves input suspended. */
 FretStatus fret_session_unload_fretb(FretContextPool *, FretContextHandle, FretSessionHandle);
 FretStatus fret_session_register_font(FretContextPool *, FretContextHandle, FretSessionHandle, FretBytes);
 FretStatus fret_session_frame(FretContextPool *, FretContextHandle, FretSessionHandle, const FretFrameDesc *, FretRenderPacket *);
+/* Resolves an entry component's authored &handle without the & prefix, or a retained node key. */
 FretStatus fret_session_find_node(FretContextPool *, FretContextHandle, FretSessionHandle, FretBytes, FretNodeHandle *);
 FretStatus fret_session_hit_test(FretContextPool *, FretContextHandle, FretSessionHandle, float, float, FretNodeHandle *);
 FretStatus fret_session_pointer(FretContextPool *, FretContextHandle, FretSessionHandle, uint32_t phase, float x, float y, float dx, float dy, uint32_t *consumed);
@@ -249,11 +260,12 @@ FretStatus fret_session_bind_telemetry(FretContextPool *, FretContextHandle, Fre
 FretStatus fret_session_tick_telemetry(FretContextPool *, FretContextHandle, FretSessionHandle, uint32_t *changed_mask);
 FretStatus fret_session_pull_virtual_rows(FretContextPool *, FretContextHandle, FretSessionHandle, uint64_t first, uint32_t count, FretVirtualRows *);
 /* Pulls and stages the requested visible band plus overscan for an authored one-dimensional
- * adapter of String/Any labels. The provider must return the exact clipped band in source
- * order with globally unique keys. Its state must serve the requested version during the
- * pull and any subsequent key queries. Lookup callbacks must be thread-safe and remain live
- * until session destruction. Match authored overscan and advance revision on each change;
- * advance generation on provider replacement. Stage before load, or between retained frames.
+ * VirtualAdapter<String>. adapter_id names the extern used by the loop. The provider returns
+ * the exact clipped band in source order with globally unique keys. Its state must serve the
+ * requested version during the pull and any subsequent key queries. Lookup callbacks must be
+ * thread-safe and remain live until session destruction. Match authored overscan and advance
+ * revision on each change. Advance generation on provider replacement. Stage the window before
+ * loading the App. Updates on a mounted App currently return FRET_ERR_UNSUPPORTED.
  */
 FretStatus fret_session_set_virtual_window(FretContextPool *, FretContextHandle, FretSessionHandle, const FretVirtualWindowDesc *);
 FretStatus fret_session_intern(FretContextPool *, FretContextHandle, FretSessionHandle, FretBytes, FretSymbolId *);

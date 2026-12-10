@@ -1,11 +1,11 @@
-use std::{collections::BTreeMap, ptr, time::Duration};
+use std::{collections::BTreeSet, ptr, time::Duration};
 
 use fret_base::{
     BaseRuntime, CONTROL_TAGS, EditKey, UiSurfaceRuntime, WriteOutcome, WriteRejection,
 };
 use fret_core::{
-    ChangeReason, FrameClockSample, InputEvent, NodeEligibility, NodeId, NodeKind, NodeStyle,
-    OccupantId, UiAction, UiTree,
+    ChangeReason, Direction, FrameClockSample, InputEvent, NodeEligibility, NodeId, NodeKind,
+    NodeStyle, OccupantId, UiAction, UiTree,
     input::DispatchOptions,
     layout::ViewportMetrics,
     paint::PaintCache,
@@ -13,10 +13,14 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, MountId, SandboxPolicy,
+    DataStore, PathId, SurfaceEnvironment,
     frame::{PublishedAction, PublishedBatch, SettlementOutcome, SurfaceFrame, SurfaceFrameInput},
-    patch::{FretbHost, MountOptions, MountedBlueprint, VirtualAdapters, VirtualWindowSnapshot},
-    schema::EngineSchemaManifest,
+    patch::VirtualAdapters,
+    runtime::{BundleMountOptions, FretBundle, MountedBundle},
+};
+use fret_loader::{
+    DOMAIN_HOSTABI, EXTERN_FLAG_CONTAINS_SECRET, EXTERN_FLAG_IS_OUTER_SECRET, MountProfile,
+    SectionKind, blake3_64, blake3_128_domain,
 };
 use fret_render::DrawList;
 
@@ -43,13 +47,26 @@ pub(crate) struct Session {
     size: SurfaceSize,
     clock: FrameClockSample,
     rows: FretVirtualSource,
-    staged_rows: BTreeMap<String, VirtualWindowSnapshot>,
+    staged_rows: VirtualAdapters,
     max_rows: u32,
     pub(crate) max_asset: usize,
     active: Buffer<Lease>,
     pending: Buffer<Lease>,
     a11y: A11yStream,
     suspended: bool,
+}
+
+pub(crate) struct AppAsset<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) entry: &'a str,
+    pub(crate) host_schema_hash: [u8; 16],
+    pub(crate) externs: &'a [&'a str],
+    pub(crate) actions: &'a [&'a str],
+}
+
+struct App {
+    mount: MountedBundle,
+    extern_paths: Vec<PathId>,
 }
 
 #[derive(Clone, Copy)]
@@ -139,13 +156,17 @@ impl SurfaceSize {
         )
         .with_clock(clock)
     }
+
+    fn environment(self) -> SurfaceEnvironment {
+        SurfaceEnvironment::new(ViewportMetrics::new(self.logical), self.scale, self.scale)
+    }
 }
 
 struct Ui {
     tree: UiTree,
     store: DataStore,
     controls: BaseRuntime,
-    mount: Option<MountedBlueprint>,
+    app: Option<App>,
     root: NodeId,
     text: TextLayoutCache,
     paint: PaintCache,
@@ -154,15 +175,16 @@ struct Ui {
 }
 
 impl Ui {
-    fn new() -> Self {
+    fn new(direction: Direction) -> Self {
         let mut tree = UiTree::new();
+        tree.set_root_language(direction, None);
         let root = tree.spawn(NodeKind::Box, NodeStyle::default());
         let announcements = tree.subscribe_a11y_announcements(root);
         Self {
             tree,
             store: DataStore::new(),
             controls: BaseRuntime::default(),
-            mount: None,
+            app: None,
             root,
             text: TextLayoutCache::new(),
             paint: PaintCache::new(),
@@ -197,8 +219,14 @@ impl Ui {
             );
         }
         let published = runtime
-            .publish(self.mount.iter_mut(), |_, _, _, _| {})
+            .publish([], |_, _, _, _| {})
             .map_err(|_| FRET_ERR_REJECTED)?;
+        if let Some(app) = &mut self.app {
+            app.mount.set_surface_environment(size.environment());
+            app.mount
+                .flush(runtime.frame.tree, runtime.frame.store)
+                .map_err(|_| FRET_ERR_REJECTED)?;
+        }
         if paint {
             let _ = runtime.finish_with_context(
                 metrics,
@@ -238,6 +266,11 @@ impl Session {
         {
             return Err(FRET_ERR_INVALID_ARGUMENT);
         }
+        let direction = match desc.direction {
+            FRET_DIRECTION_LTR => Direction::Ltr,
+            FRET_DIRECTION_RTL => Direction::Rtl,
+            _ => return Err(FRET_ERR_INVALID_ARGUMENT),
+        };
         Ok(Self {
             ingress: Owned::new(FretTelemetryIngress::default(), allocator)?,
             symbols: Symbols::new(allocator),
@@ -246,7 +279,7 @@ impl Session {
                 reserve(desc.action_capacity, 64),
                 reserve(desc.action_str_capacity, 4096),
             )?,
-            ui: Ui::new(),
+            ui: Ui::new(direction),
             exposures: Buffer::new(allocator),
             bindings: TelemetryBindings::default(),
             packet: PacketBuilder::new(allocator),
@@ -257,7 +290,7 @@ impl Session {
                 monotonic_ns: 0,
             },
             rows: desc.rows,
-            staged_rows: BTreeMap::new(),
+            staged_rows: VirtualAdapters::default(),
             max_rows: if limits.max_virtual_rows == 0 {
                 DEFAULT_WINDOW_ROWS
             } else {
@@ -274,83 +307,87 @@ impl Session {
         })
     }
 
-    pub(crate) fn load(
-        &mut self,
-        bytes: &[u8],
-        manifest: &str,
-        template: &str,
-        namespace: &str,
-    ) -> FretResult<()> {
-        if self.ui.mount.is_some() {
+    pub(crate) fn load(&mut self, asset: AppAsset<'_>) -> FretResult<()> {
+        if self.ui.app.is_some() {
             return Err(FRET_ERR_BUSY);
         }
-        if bytes.len() > self.max_asset || manifest.len() > self.max_asset {
-            return Err(FRET_ERR_CAPACITY);
+        let AppAsset {
+            bytes,
+            entry,
+            host_schema_hash,
+            externs,
+            actions,
+        } = asset;
+        let profile = MountProfile {
+            max_app_bundle_bytes: self.max_asset as u32,
+            ..MountProfile::default()
+        };
+        let bundle = FretBundle::from_fretb(bytes, &profile).map_err(|_| FRET_ERR_ASSET)?;
+        let host_bus = bundle
+            .section(SectionKind::HostBusBindings)
+            .ok_or(FRET_ERR_ASSET)?;
+        if bundle.header().binding_hash != host_schema_hash
+            || blake3_128_domain(DOMAIN_HOSTABI, &[], host_bus) != host_schema_hash
+        {
+            return Err(FRET_ERR_ASSET);
         }
-        let manifest = EngineSchemaManifest::from_json(manifest).map_err(|_| FRET_ERR_ASSET)?;
-        let namespace = (!namespace.is_empty()).then(|| MountId(namespace.into()));
-        let policy = namespace
-            .as_ref()
-            .map_or_else(SandboxPolicy::trusted, |id| {
-                SandboxPolicy::for_mount(id.clone())
-            });
-        let program = FretbHost::new(&manifest, CONTROL_TAGS)
-            .and_then(|host| host.load_fretb(bytes, &policy, namespace.as_ref()))
-            .map_err(|_| FRET_ERR_ASSET)?;
-        let mut adapters = VirtualAdapters::default();
-        for (id, snapshot) in &self.staged_rows {
-            adapters
-                .insert(id.as_str(), snapshot.clone())
-                .map_err(virtual_adapter_status)?;
+        let bus = bundle.host_bus().ok_or(FRET_ERR_ASSET)?;
+        if bus.header.control_wrap_count != 0 {
+            // BaseRuntime attaches controllers through a source mount today.
+            return Err(FRET_ERR_UNSUPPORTED);
         }
-        let mut mount = program
+        let public_externs: BTreeSet<_> = (0..bus.header.extern_count as usize)
+            .filter_map(|index| bus.extern_slot(index))
+            .filter(|desc| {
+                desc.flags & (EXTERN_FLAG_IS_OUTER_SECRET | EXTERN_FLAG_CONTAINS_SECRET) == 0
+            })
+            .map(|desc| desc.key_hash)
+            .collect();
+        let mut extern_paths: Vec<_> = externs
+            .iter()
+            .filter(|name| public_externs.contains(&blake3_64(name.as_bytes())))
+            .map(|name| self.ui.store.path(name))
+            .collect();
+        extern_paths.sort_unstable();
+        extern_paths.dedup();
+        let mount = bundle
             .mount(
+                if entry.is_empty() { "Main" } else { entry },
                 &mut self.ui.tree,
                 &mut self.ui.store,
-                if template.is_empty() {
-                    "Main"
-                } else {
-                    template
-                },
-                MountOptions {
-                    namespace,
-                    track_changes: true,
-                    virtual_adapters: Some(adapters),
+                BundleMountOptions {
+                    extern_paths: &extern_paths,
+                    actions,
+                    tags: CONTROL_TAGS,
+                    host_schema_hash: Some(host_schema_hash),
+                    environment: Some(self.size.environment()),
+                    virtual_adapters: Some(&self.staged_rows),
+                    profile,
                     ..Default::default()
                 },
             )
             .map_err(|_| FRET_ERR_ASSET)?;
-        if self
-            .ui
-            .controls
-            .attach(&mut self.ui.tree, &mut self.ui.store, &mount)
-            .is_err()
-        {
-            self.ui
-                .controls
-                .unmount(&mut self.ui.tree, &mut self.ui.store, &mut mount);
-            return Err(FRET_ERR_ASSET);
-        }
-        let _ = mount.take_delta(&mut self.ui.store);
         let root = mount.root();
         self.ui.announcements = self.ui.tree.subscribe_a11y_announcements(root);
         let _ = self.ui.tree.remove_subtree(self.ui.root);
         self.ui.root = root;
-        self.ui.mount = Some(mount);
-        self.staged_rows.clear();
+        self.ui.app = Some(App {
+            mount,
+            extern_paths,
+        });
+        self.staged_rows = VirtualAdapters::default();
         Ok(())
     }
 
     pub(crate) fn unload(&mut self) -> FretResult<()> {
-        if self.ui.mount.is_none() {
+        if self.ui.app.is_none() {
             return Err(FRET_ERR_NOT_FOUND);
         }
         self.cancel(FRET_CANCEL_HOST)?;
-        if let Some(mut mount) = self.ui.mount.take() {
-            self.ui
-                .controls
-                .unmount(&mut self.ui.tree, &mut self.ui.store, &mut mount);
-        }
+        let app = self.ui.app.take().ok_or(FRET_ERR_NOT_FOUND)?;
+        app.mount
+            .unmount(&mut self.ui.tree, &mut self.ui.store)
+            .map_err(|_| FRET_ERR_REJECTED)?;
         self.ui.root = self.ui.tree.spawn(NodeKind::Box, NodeStyle::default());
         self.ui.announcements = self.ui.tree.subscribe_a11y_announcements(self.ui.root);
         self.exposures.clear();
@@ -373,7 +410,18 @@ impl Session {
         if tape.len() > self.max_asset {
             return Err(FRET_ERR_CAPACITY);
         }
-        apply_patch(tape, &self.symbols, &mut self.ui.store, &mut self.actions)
+        let extern_paths = self
+            .ui
+            .app
+            .as_ref()
+            .map_or(&[][..], |app| &app.extern_paths);
+        apply_patch(
+            tape,
+            &self.symbols,
+            &mut self.ui.store,
+            extern_paths,
+            &mut self.actions,
+        )
     }
 
     pub(crate) fn render(&mut self, desc: FretFrameDesc) -> FretResult<FretRenderPacket> {
@@ -455,11 +503,6 @@ impl Session {
         }
         self.active.clear();
         self.pending.clear();
-        if let Some(mount) = &self.ui.mount {
-            self.ui
-                .controls
-                .cancel_mount_edits(&mut self.ui.tree, mount);
-        }
         if let Some(node) = self.ui.tree.focused() {
             self.ui.tree.cancel_node_edits(node);
         }
@@ -529,7 +572,13 @@ impl Session {
     }
 
     pub(crate) fn locate(&self, key: &str) -> Option<NodeId> {
-        self.ui.tree.find_by_key(self.ui.root, key)
+        self.ui
+            .app
+            .as_ref()?
+            .mount
+            .named_node(key)
+            .filter(|&node| self.ui.tree.kind(node).is_some())
+            .or_else(|| self.ui.tree.find_by_key(self.ui.root, key))
     }
 
     pub(crate) fn hit(&mut self, point: [f32; 2]) -> Option<NodeId> {
@@ -654,25 +703,17 @@ impl Session {
         if desc.adapter_id.len > self.max_asset {
             return Err(FRET_ERR_CAPACITY);
         }
+        if self.ui.app.is_some() {
+            // MountedBundle accepts a snapshot at admission. In-place window updates need
+            // the runtime's incremental virtual adapter publication seam.
+            return Err(FRET_ERR_UNSUPPORTED);
+        }
         // SAFETY: The ABI caller supplies readable descriptor bytes and provider callbacks
         // and state that remain live throughout the session and its retained snapshots.
         let (id, snapshot) = unsafe { build_virtual_window(self.rows, desc, self.max_rows)? };
-        if let Some(mount) = &mut self.ui.mount {
-            return mount
-                .set_virtual_adapter(id, snapshot)
-                .map_err(virtual_adapter_status);
-        }
-        if let Some(previous) = self.staged_rows.get(&id) {
-            let old = previous.revision();
-            let new = snapshot.revision();
-            if new.generation < old.generation
-                || (new.generation == old.generation && new.revision <= old.revision)
-            {
-                return Err(FRET_ERR_STALE_HANDLE);
-            }
-        }
-        self.staged_rows.insert(id, snapshot);
-        Ok(())
+        self.staged_rows
+            .insert(id, snapshot)
+            .map_err(virtual_adapter_status)
     }
 
     fn record(&mut self, batch: PublishedBatch) -> FretResult<()> {

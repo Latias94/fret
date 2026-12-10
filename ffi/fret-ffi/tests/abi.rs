@@ -42,6 +42,7 @@ fn c99_and_rust_agree_on_public_structs() {
         scale,
         action_capacity,
         action_str_capacity,
+        direction,
         rows
     );
     layout!(FretSessionLimits, chain, max_asset_bytes, max_virtual_rows);
@@ -54,13 +55,15 @@ fn c99_and_rust_agree_on_public_structs() {
         height,
         scale
     );
+    layout!(FretNameList, names, count);
     layout!(
         FretAssetDesc,
         next_in_chain,
         bytes,
-        manifest_json,
-        template_name,
-        sandbox_namespace
+        entry_name,
+        host_schema_hash,
+        externs,
+        actions
     );
     layout!(FretVirtualRow, key, label);
     layout!(FretVirtualRows, rows, count, reserved);
@@ -219,6 +222,8 @@ fn c99_and_rust_agree_on_public_structs() {
 #[test]
 fn abi_v1_fixed_width_records() {
     assert_eq!(FRET_ABI_VERSION, 1);
+    assert_eq!(FRET_DIRECTION_LTR, fret_core::Direction::Ltr as u32);
+    assert_eq!(FRET_DIRECTION_RTL, fret_core::Direction::Rtl as u32);
     assert_eq!(size_of::<FretContextHandle>(), 8);
     assert_eq!(size_of::<FretSessionHandle>(), 8);
     assert_eq!(size_of::<FretNodeHandle>(), 8);

@@ -26,8 +26,11 @@ context, session, and node handles are local to the original pool. Handle `0`
 is null. Within the pool, handles from destroyed contexts or sessions and nodes
 from unloaded mounts return `FRET_ERR_STALE_HANDLE`.
 
-Pass zeroed descriptors, or null pointers to select defaults. A default frame
-uses the current viewport, initially 640 × 480 logical pixels at scale 1.
+Pass zeroed context and session descriptors, or null pointers to select
+defaults. A default frame uses the current viewport, initially 640 × 480
+logical pixels at scale 1.
+The session defaults to left-to-right layout. Set `FretSessionDesc.direction`
+to `FRET_DIRECTION_RTL` to use right-to-left layout.
 Set `FretFrameDesc.monotonic_ns` and `delta_seconds` from the host clock when
 animations or timers should advance. Known extensions start with
 `FretChainedStruct` and the advertised `s_type`. The session limits extension
@@ -37,7 +40,7 @@ Independent pools can run on different UI threads.
 ```c
 #include "fret.h"
 
-/* asset holds verified-format bytes and the engine's matching manifest JSON. */
+/* asset holds the App .fretb bytes and the engine's pinned HostSchemaHash. */
 FretStatus record_ui(const FretAssetDesc *asset) {
     FretContextPool pool = {0};
     FretContextHandle context = {0};
@@ -54,13 +57,21 @@ FretStatus record_ui(const FretAssetDesc *asset) {
 }
 ```
 
-A retained host keeps the session across frames. `FretAssetDesc` takes the
-host's trusted engine manifest and the untrusted `.fretb` input separately.
-Supply `sandbox_namespace` to admit mods under the per-mount sandbox policy.
-The empty namespace selects the trusted-asset policy after portable format and
-manifest verification. Register host font bytes before measuring or painting
-text. `fret_session_unload_fretb` retires the mounted nodes and suspends input.
-Call `fret_session_resume` when the host is ready to accept input again.
+A retained host keeps the session across frames. Build an `@fret(1)` App and
+pass its ABI v1 `.fretb` bytes in `FretAssetDesc.bytes`. Copy the 16-byte
+`HostSchemaHash` from the engine's trusted build into `host_schema_hash`. The
+bridge checks the pin against both the bundle header and all five tables of
+`0x0A HostBusBindings`, including entry ports. An empty `entry_name` selects
+`Main`. Supply the host's allowed public extern keys and action names in
+`externs` and `actions`. The descriptor and name arrays are borrowed for the
+load call. [Package and binary ABI specification](../../docs/fret-pkg-abi-spec.md#35-hostbusbindings-0x0a-app-only-5-lexicographically-sorted-32-b-tables)
+
+Use the name of an entry component's `&handle` with `fret_session_find_node`,
+or pass a retained host slot key. Register host font bytes before measuring or
+painting text. `fret_session_unload_fretb` retires the mounted nodes and
+suspends input. Call `fret_session_resume` when the host is ready to accept
+input again. Loading an App with `wraps` descriptors currently returns
+`FRET_ERR_UNSUPPORTED` pending controller attachment for `MountedBundle`.
 
 The optional `FretAllocator` vtable owns ABI allocations, including session
 slots, telemetry queues, packet buffers and action storage. The empty vtable
@@ -102,14 +113,14 @@ examples live with the render packet sources. [Render packet and shaders](shader
   The provider supplies a borrowed slice of stable row keys and UTF-8 labels.
   Use the returned rows to populate the host's visible window, then release
   the borrow before invoking the provider again. For a retained `.fretb`
-  `@virtual` adapter of one-dimensional labels, call
-  `fret_session_set_virtual_window` with an adapter ID, generation, revision,
-  visible band, overscan, and row height. Stage the initial window before
-  loading the asset and subsequent revisions between frames. This path copies
-  only the bounded labels into Fret's retained snapshot. Host key queries can
-  resolve off-window rows without fetching their values. Supply both lookup
-  callbacks, or use global row indices as stable keys. Re-stage the window
-  for a new mount after unload.
+  `@virtual` loop over a `VirtualAdapter<String>` extern, call
+  `fret_session_set_virtual_window` with the extern name, generation, revision,
+  visible band, overscan, and row height. Stage the window before loading the
+  App. The bridge copies only the bounded labels into Fret's retained snapshot.
+  Host key queries can resolve off-window rows without fetching their values.
+  Supply both lookup callbacks, or use global row indices as stable keys.
+  Window updates on a mounted App currently return `FRET_ERR_UNSUPPORTED`
+  pending retained adapter publication for `MountedBundle`.
 - **Channel C · patches and actions.** Intern path names and repeated strings
   once and reuse their `FretSymbolId` values. Use the patch tape to write
   public host paths. Read back typed actions and per-record write results from

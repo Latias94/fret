@@ -72,12 +72,13 @@ std::string read_file(const char* path) {
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
-void check_unload(fret::Session& session, const char* asset_path, const char* manifest_path) {
+void check_unload(fret::Session& session, const char* asset_path, const char* hash_path) {
     const auto asset = read_file(asset_path);
-    const auto manifest = read_file(manifest_path);
+    const auto hash = read_file(hash_path);
     FretAssetDesc desc{};
     desc.bytes = fret::to_bytes(asset);
-    desc.manifest_json = fret::to_bytes(manifest);
+    check(hash.size() == sizeof(desc.host_schema_hash));
+    std::memcpy(desc.host_schema_hash, hash.data(), hash.size());
 
     check(session.load_fretb(desc) == Status::Ok);
     const auto frame = session.frame();
@@ -102,7 +103,7 @@ void check_unload(fret::Session& session, const char* asset_path, const char* ma
 
 } // namespace
 
-// Optionally pass a .fretb with a visible painted node keyed "target" and its schema manifest JSON.
+// Optionally pass an App .fretb with a painted &target node and its 16-byte HostSchemaHash file.
 int main(int argc, char** argv) {
     check(argc == 1 || argc == 3);
     check(fret::abi_version() == FRET_ABI_VERSION);

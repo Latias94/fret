@@ -34,13 +34,13 @@ pub type FretVirtualIndexOfFn = unsafe extern "C" fn(
     index: *mut u64,
 ) -> FretStatus;
 
-/// Requests a published window of read-only UTF-8 labels. The adapter declares `row_type: String`.
+/// Requests a window of read-only UTF-8 labels for a `VirtualAdapter<String>` extern.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FretVirtualWindowDesc {
     /// Reserved for descriptor extensions. Pass null.
     pub next_in_chain: *const FretChainedStruct,
-    /// UTF-8 adapter ID from the mount's schema.
+    /// UTF-8 `VirtualAdapter<String>` extern name used by the authored loop.
     pub adapter_id: FretBytes,
     /// Nonzero provider lifetime. Advance when replacing the provider or reusing its keys.
     pub generation: u64,
@@ -170,7 +170,7 @@ pub(crate) fn virtual_adapter_status(error: VirtualAdapterError) -> FretStatus {
     }
 }
 
-/// Builds a snapshot for `VirtualAdapters::insert` or `MountedBlueprint::set_virtual_adapter`.
+/// Builds a snapshot for `VirtualAdapters::insert`.
 /// Borrows the pulled rows and retains only the selected labels as owned `UiValue::Str` values.
 /// Visible rows and overscan must fit `max_rows`. A nonempty pull must return the exact band,
 /// in source order, with globally unique keys. With both callbacks null, each row key must
@@ -322,11 +322,10 @@ mod tests {
         sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     };
 
-    use fret_core::{NodeKind, UiTree};
+    use fret_core::UiTree;
     use fret_data::{
         DataStore, parse_blueprint,
         patch::{CustomTagSpec, MountOptions, VirtualAdapters},
-        schema::{AdapterDescriptor, AdapterTopology},
     };
 
     use super::*;
@@ -336,7 +335,7 @@ mod tests {
     const FIRST: u64 = 100;
     const GENERATION: u64 = 5;
     const REVISION: u64 = 7;
-    const ID: &str = "ffi.rows";
+    const ID: &str = "rows";
 
     struct Rows<'a> {
         rows: &'a [FretVirtualRow],
@@ -454,21 +453,6 @@ mod tests {
 
     #[test]
     fn pulled_labels_mount_and_reconcile_by_stable_index_key() {
-        fn adapters() -> Vec<AdapterDescriptor> {
-            vec![AdapterDescriptor {
-                id: ID.into(),
-                viewport: "root".into(),
-                topology: AdapterTopology::Fixed,
-                dimensions: 1,
-                capacity: 4,
-                row_type: Some("String".into()),
-                cell_type: None,
-                writable_fields: Default::default(),
-                reset: "ffi.reset".into(),
-                lease: "ffi.lease".into(),
-            }]
-        }
-
         let rows = [
             row(FIRST, b"Zero"),
             row(FIRST + 1, b"One"),
@@ -481,19 +465,17 @@ mod tests {
         staged.insert(id.as_str(), snapshot).unwrap();
         let program = parse_blueprint(
             r#"@fret(1)
-template Main {
-    ffi_viewport @virtual(adapter: "ffi.rows") {
-        key: "viewport"
-        for row @virtual(adapter: "ffi.rows", capacity: 4, overscan: 1) {
-            text { value: row; }
+extern readonly rows: VirtualAdapter<String>
+export component Main() {
+    ffi_viewport(key: "viewport") {
+        for row, _index in @virtual(rows, extent: 20px, capacity: 4, overscan: 1) {
+            text(row)
         }
     }
 }"#,
         )
         .unwrap()
-        .compile(&[CustomTagSpec::new("ffi_viewport", &[])
-            .with_adapters(adapters)
-            .with_projected_contract("ffi", 1)])
+        .compile(&[CustomTagSpec::new("ffi_viewport", &[])])
         .unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -508,10 +490,12 @@ template Main {
                 },
             )
             .unwrap();
-        let viewport = tree.find_by_key(mounted.root(), "viewport").unwrap();
+        let viewport = tree
+            .find_by_key(mounted.root(), "viewport")
+            .expect("the authored viewport key is visible to the host");
         assert_eq!(tree.children(viewport).len(), 4);
         let one = tree.children(viewport)[1];
-        assert!(matches!(tree.kind(one), Some(NodeKind::Text(text)) if text == "One"));
+        assert_eq!(tree.text_content(one).unwrap().as_str(), "One");
 
         let (_, snapshot) = source
             .build(
