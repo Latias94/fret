@@ -5,6 +5,7 @@ use fret_syntax::{GreenElement, GreenNode, SyntaxKind as K};
 use super::{FormatError, FormatOptions, Printed, TextEdit};
 
 const HEADER: &str = "@fret(1)";
+const STORY_PRAGMA: &str = "// fret-story ";
 
 #[derive(Clone, Copy, Default)]
 enum Gap {
@@ -21,7 +22,9 @@ enum Gap {
     Track {
         end: usize,
     },
-    Header,
+    Header {
+        leading_newline: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,16 +313,27 @@ impl<'a> Layout<'a> {
     }
 
     fn place_header(&mut self) {
-        let first = usize::from(self.atoms.first().is_some_and(|a| a.kind == K::Bom));
+        let bom = usize::from(self.atoms.first().is_some_and(|a| a.kind == K::Bom));
+        let mut first = bom;
+        while self
+            .atoms
+            .get(first)
+            .is_some_and(|a| a.kind == K::LineComment && self.text(a).starts_with(STORY_PRAGMA))
+        {
+            first += 1;
+        }
         if !self.atoms.get(first).is_some_and(|a| is_comment(a.kind)) {
             return;
         }
         self.moved_header = self
             .atoms
             .iter()
-            .position(|atom| atom.kind == K::FretHeader);
+            .position(|atom| atom.kind == K::FretHeader)
+            .filter(|&header| first < header);
         if let Some(header) = self.moved_header {
-            self.atoms[first].before = Gap::Header;
+            self.atoms[first].before = Gap::Header {
+                leading_newline: first > bom,
+            };
             // If a doc was trailing the header, keep it detached after moving
             // the revision in front of the preamble.
             let end = self.atoms[header].range.end;
@@ -344,13 +358,15 @@ impl<'a> Layout<'a> {
             if self.omitted(index) {
                 continue;
             }
-            if matches!(right.before, Gap::Header) {
-                gaps[index] = Gap::Header;
+            if let Gap::Header { leading_newline } = right.before {
+                gaps[index] = Gap::Header { leading_newline };
             } else if let Some(left) = previous.map(|i: usize| &self.atoms[i])
                 && (is_comment(left.kind) || is_comment(right.kind))
             {
                 let lines = self.line_breaks(left, right);
-                gaps[index] = if self.detached_doc.is_some() && self.detached_doc == previous {
+                gaps[index] = if left.kind == K::Bom {
+                    Gap::Spaces(0)
+                } else if self.detached_doc.is_some() && self.detached_doc == previous {
                     Gap::Lines(2)
                 } else if lines > 0 || is_line_comment(left.kind) {
                     Gap::Lines(lines.max(1))
@@ -659,7 +675,7 @@ impl<'a> Layout<'a> {
                     Gap::Suffix { lines: count, .. } => lines += count,
                     Gap::Track { .. } => width += 1,
                     Gap::Lines(n) => lines += n,
-                    Gap::Auto | Gap::TopLevel(_) | Gap::Header => {}
+                    Gap::Auto | Gap::TopLevel(_) | Gap::Header { .. } => {}
                 }
                 let text = self.text(atom);
                 width += text.chars().count();
@@ -766,7 +782,7 @@ impl Printer<'_> {
         let len = match gap {
             Gap::Lines(n) => n + indent,
             Gap::Spaces(n) => n,
-            Gap::Header => HEADER.len() + 1,
+            Gap::Header { leading_newline } => HEADER.len() + 1 + usize::from(leading_newline),
             _ => return Err(FormatError::UnstableLayout),
         };
         self.reserve(len + usize::from(comma))?;
@@ -783,7 +799,10 @@ impl Printer<'_> {
                 self.text.extend(std::iter::repeat_n(' ', n));
                 self.column += n + usize::from(comma);
             }
-            Gap::Header => {
+            Gap::Header { leading_newline } => {
+                if leading_newline {
+                    self.text.push('\n');
+                }
                 self.text.push_str(HEADER);
                 self.text.push('\n');
                 self.column = 0;

@@ -665,6 +665,35 @@ fn keeps_preamble_docs_detached_from_the_first_declaration() {
 }
 
 #[test]
+fn preserves_leading_story_pragma_before_fret_header() {
+    let story = concat!(
+        "// fret-story {\"schema\": 1, \"id\": \"app.sample\", \"title\": \"Sample\", \"symbols\": [\"Button\"], \"viewport\": [640, 480]}\n",
+        "@fret(1)\n",
+        "@story(\"app.sample\")\n\n",
+        "export component Story() {\n    col(w: 100%)\n}\n",
+    );
+    let formatted = verified(story, FormatOptions::default());
+    assert_eq!(formatted, story);
+
+    let with_preamble = concat!(
+        "\u{feff}// fret-story {\"schema\": 1, \"id\": \"app.sample\", \"title\": \"Sample\", \"symbols\": [\"Button\"], \"viewport\": [640, 480]}\n",
+        "/* preamble */\n",
+        "@fret(1)\n",
+        "const n:Int=1\n",
+    );
+    let formatted = verified(with_preamble, FormatOptions::default());
+    assert_eq!(
+        formatted,
+        concat!(
+            "\u{feff}// fret-story {\"schema\": 1, \"id\": \"app.sample\", \"title\": \"Sample\", \"symbols\": [\"Button\"], \"viewport\": [640, 480]}\n",
+            "@fret(1)\n",
+            "/* preamble */\n\n",
+            "const n: Int = 1\n",
+        )
+    );
+}
+
+#[test]
 fn keeps_postfix_and_infix_tokens_on_their_side_of_hard_newlines() {
     let source = r#"@fret(1)
 fn tuple()->(Int,Int){let x=other
