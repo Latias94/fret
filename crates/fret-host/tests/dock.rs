@@ -273,3 +273,69 @@ fn close_plan_veto_preserves_the_visible_item_and_a_fresh_approval_closes_it() {
         assert_eq!(visible_items(&settled), expected);
     }
 }
+
+#[test]
+fn middle_click_closes_tab_and_pointer_leave_cancels_pending_middle_press() {
+    let policy = DockPolicy {
+        allow_contained_floating: true,
+        allow_multiview: false,
+        close: ClosePolicy::Immediate,
+        ..DockPolicy::default()
+    };
+    let mut dock = Dockspace::from_layout(split_layout(), policy).unwrap();
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let metrics = StaticMetrics::default();
+    let initial = solve(&dock, &mut chrome, 80.0);
+    let point = tab_point(&initial, OTHER_TAB);
+
+    // Middle press followed by pointer_leave must cancel pending close without removing the tab.
+    input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &initial,
+            point,
+            PointerButton::Middle,
+            PointerClearance::Unobstructed,
+            &metrics,
+        )
+        .unwrap();
+    input.pointer_leave(PRIMARY);
+    input
+        .pointer_up(
+            &mut dock,
+            &mut chrome,
+            &initial,
+            point,
+            PointerButton::Middle,
+            &metrics,
+        )
+        .unwrap();
+    assert!(dock.item_location(OTHER_TAB).is_some());
+
+    // A completed middle-click down + up on the same tab closes it immediately.
+    input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &initial,
+            point,
+            PointerButton::Middle,
+            PointerClearance::Unobstructed,
+            &metrics,
+        )
+        .unwrap();
+    let out = input
+        .pointer_up(
+            &mut dock,
+            &mut chrome,
+            &initial,
+            point,
+            PointerButton::Middle,
+            &metrics,
+        )
+        .unwrap();
+    assert!(out.repaint);
+    assert!(dock.item_location(OTHER_TAB).is_none());
+}

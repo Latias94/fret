@@ -1262,14 +1262,24 @@ impl<A: HostApp> Driver<A> {
         {
             return;
         }
-        let panes: Vec<_> = dock
-            .presented
+        let Some(frame) = dock.presented.as_ref() else {
+            return;
+        };
+        let panes: Vec<_> = frame
+            .surface
+            .panes()
             .iter()
-            .flat_map(|frame| frame.surface.panes())
             .map(|&pane| (dock.surface(pane.item), pane))
             .collect();
-        dock.a11y.publish(
-            &panes,
+        dock.a11y.publish_with_chrome(
+            (
+                &panes,
+                Some(super::super::docking::DockA11yChrome {
+                    surface: &frame.surface,
+                    dock: &dock.dock,
+                    bindings: &dock.bindings,
+                }),
+            ),
             window.active.filter(|_| window.has_focus()),
             window.input_mapping(),
             (&mut host.surfaces, &mut host.text, &mut self.app),
@@ -1480,6 +1490,12 @@ impl<A: HostApp> Driver<A> {
         self.settle_native_drags(event_loop);
         self.drain_transferred_drag_events(event_loop);
         let modal = self.session.modal_input_lock();
+        if modal.is_some()
+            && (self.session.dock_modal_pane().is_some()
+                || self.session.modal_blocks_window(HostWindowId::PRIMARY))
+        {
+            let _ = self.cancel_dock_pointer(event_loop, HostWindowId::PRIMARY);
+        }
         let blocked_ime: Vec<_> = self
             .session
             .windows
@@ -1590,6 +1606,12 @@ impl<A: HostApp> Driver<A> {
             .chain(self.session.shutdown_deadline)
             .min();
         let modal = self.session.modal_input_lock();
+        if modal.is_some()
+            && (self.session.dock_modal_pane().is_some()
+                || self.session.modal_blocks_window(HostWindowId::PRIMARY))
+        {
+            let _ = self.cancel_dock_pointer(event_loop, HostWindowId::PRIMARY);
+        }
         let host = &mut self.session;
         let mut expired_shortcuts = Vec::new();
         for (&id, window) in &host.windows {

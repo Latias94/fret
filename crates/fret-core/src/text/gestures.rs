@@ -110,7 +110,11 @@ impl UiTree {
         let mut span = self
             .selection_span_at(id, edit, point, unit)
             .unwrap_or([previous[1]; 2]);
-        if extend && (edit.is_editing() || edit.selection_gesture().is_some()) {
+        if extend
+            && (edit.is_editing()
+                || edit.selection_gesture().is_some()
+                || (!focused_now && self.focused() == Some(id)))
+        {
             span[0] = previous[0];
         }
         let preserve = focused_now

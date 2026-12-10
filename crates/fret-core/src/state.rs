@@ -1157,8 +1157,12 @@ impl UiTree {
         let count = self.focus_within.get(id).copied().unwrap_or_default();
         self.move_focus_counts(previous, self.state_parent(id), count);
         let changed = self.refresh_pseudo_sources(id);
-        if changed.contains(P::READ_ONLY) && self.pseudo_state(id).contains(P::READ_ONLY) {
-            self.on_lifecycle_transition(Transition::NodeReadOnly(id));
+        if changed.contains(P::READ_ONLY) {
+            if self.pseudo_state(id).contains(P::READ_ONLY) {
+                self.on_lifecycle_transition(Transition::NodeReadOnly(id));
+            } else {
+                self.resume_read_only_edits(id);
+            }
         }
     }
 
@@ -1288,6 +1292,8 @@ impl UiTree {
         };
         if let Some(transition) = transition {
             self.on_lifecycle_transition(transition);
+        } else if changed.contains(P::READ_ONLY) && !self.pseudo_state(id).contains(P::READ_ONLY) {
+            self.resume_read_only_edits(id);
         }
         self.invalidate_pointer_geometry();
         true

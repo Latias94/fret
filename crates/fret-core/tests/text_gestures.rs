@@ -778,3 +778,73 @@ fn visual_arrow_skips_an_internal_caret_in_a_styled_grapheme() {
     assert!(tree.dispatch(root, move_right, Default::default()).consumed);
     assert_eq!(tree.copy_selection(root), Some("e\u{301}"));
 }
+
+#[test]
+fn readonly_shift_click_preserves_keyboard_selection_anchor() {
+    use fret_core::{KeyCode, KeyStroke, NavDirection, PseudoState};
+
+    let mut tree = UiTree::new();
+    let input = field(&mut tree, "hello world");
+    tree.set_pseudo_state(input, PseudoState::READ_ONLY, true);
+    let _text = view(&mut tree);
+    assert!(tree.set_focus_in(input, input));
+    assert!(!tree.is_text_editing(input));
+
+    // Establish keyboard selection from byte 0 via Home + Shift+Right.
+    let home = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Home, Modifiers::default()),
+        repeat: false,
+    };
+    assert!(tree.dispatch(input, home, Default::default()).consumed);
+    let shift_right = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Arrow(NavDirection::Right),
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        ),
+        repeat: false,
+    };
+    assert!(
+        tree.dispatch(input, shift_right, Default::default())
+            .consumed
+    );
+    assert_eq!(tree.copy_selection(input), Some("h"));
+
+    // Shift+Click near the end of the text must extend from the keyboard anchor (0), not collapse!
+    let _ = tree.dispatch(
+        input,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Modifier,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        },
+        Default::default(),
+    );
+    let end_point = [190.0, 14.0];
+    let _ = tree.dispatch(
+        input,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: end_point,
+        },
+        Default::default(),
+    );
+    let _ = tree.dispatch(
+        input,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: end_point,
+        },
+        Default::default(),
+    );
+    assert_eq!(tree.copy_selection(input), Some("hello world"));
+}
