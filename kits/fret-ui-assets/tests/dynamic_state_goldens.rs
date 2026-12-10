@@ -2002,7 +2002,7 @@ import "@fret-ui/studio/components/timeline_editor.fret"
 export template Scene {
     col { width: 100%; height: 100%; padding: 20px; gap: 20px; bg: $(surface.base)
         ColorField(hdr: true, exposure: "+1.50 EV") { root { width: 480px } }
-        LogConsole(rows: [{ id: 1, time: "12:34:56.789", message: "Renderer initialized" }], filters: false)
+        LogConsole(rows: [{ id: 1, time: "12:34:56.789", level: "success", message: "Renderer initialized", repeats: 1234 }], filters: false)
         TimelineEditor(ruler: [{ id: "tick", x: 48px, major: true, label: "01:23:45:12" }]) { root { height: 130px } }
     }
 }
@@ -2032,7 +2032,7 @@ export template Scene {
             "studio",
             studio,
             [960, 400],
-            &["+1.50 EV", "01:23:45:12"][..],
+            &["+1.50 EV", "01:23:45:12", "Success", "×1234"][..],
         ),
     ] {
         let mut ui = mount_dynamic_scene(source, viewport, 1.0, Direction::Ltr, |_| {});
@@ -2071,6 +2071,17 @@ export template Scene {
             }
             if factor == 2.0 && name == "studio" {
                 painted_glyphs(&mut ui, &["12:34:56.789"], factor);
+            }
+            if name == "studio" {
+                let severity = ui.tree.node_ids().find(|&node| {
+                    matches!(ui.tree.kind(node), Some(fret_core::NodeKind::Text(text)) if text == "Success")
+                }).expect("success severity cell");
+                let repeat = find(&ui, Finder::Key("repeats"));
+                let severity = ui.tree.bounds(severity).unwrap();
+                let repeat = ui.tree.bounds(repeat).unwrap();
+                assert!((severity.width - 58.0 * factor).abs() <= 1.0);
+                assert!((repeat.width - 58.0 * factor).abs() <= 1.0);
+                assert_eq!(repeat.x < severity.x, direction.is_rtl());
             }
             ui.pump(Duration::ZERO).unwrap();
             let image = gpu.capture(&ui, viewport).unwrap().image;

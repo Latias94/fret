@@ -154,3 +154,35 @@ fn failed_lock_degrades_to_warp_suppresses_echoes_and_scrubs_infinitely() {
     assert_eq!(warps.last().copied(), Some(origin));
     assert!(!grab.is_active());
 }
+
+#[test]
+fn confined_grab_uses_each_finite_window_displacement_once() {
+    let mut grab = ContinuousGrab::new();
+    assert_eq!(
+        grab.begin(
+            Some([100.0, 80.0]),
+            [800.0, 600.0],
+            |mode| mode == CursorGrab::Confine,
+            |_| false
+        ),
+        ContinuousGrabMode::Confined,
+    );
+    assert!(!grab.uses_device_motion());
+    for (position, expected) in [
+        ([112.0, 76.0], Some([12.0, -4.0])),
+        ([112.0, 76.0], None),
+        ([f64::NAN, 0.0], None),
+        ([108.0, 78.0], Some([-4.0, 2.0])),
+    ] {
+        assert_eq!(grab.on_device_motion([12.0, -4.0]), None);
+        assert_eq!(
+            grab.on_cursor_moved(position, |_| panic!("a confined pointer cannot warp")),
+            expected
+        );
+    }
+    assert_eq!(
+        grab.end(|mode| mode == CursorGrab::Release, |_| true),
+        Some([100.0, 80.0])
+    );
+    assert_eq!(grab.on_cursor_moved([108.0, 78.0], |_| false), None);
+}

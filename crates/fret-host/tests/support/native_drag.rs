@@ -62,14 +62,21 @@ fn mouse_release_after_cursor_left_does_not_click_at_the_last_in_window_point() 
     let mapping = SurfaceCoordinates::new([80, 40], 1.0, 1.0).mapping();
     let cursor = Some(PhysicalPosition::new(2.0, 2.0));
     let pointer = PointerId::Mouse;
-    let down =
-        native_mouse_event(Mouse::Down(PointerButton::Primary), mapping, cursor, false).unwrap();
+    let down = native_mouse_event(
+        Mouse::Down(PointerButton::Primary),
+        mapping,
+        cursor,
+        false,
+        true,
+    )
+    .unwrap();
     let _ = ui.tree.dispatch(root, down, Default::default());
     let moved = native_mouse_event(
         Mouse::Move([-1.0, -1.0]),
         mapping,
         Some(PhysicalPosition::new(1.0, 1.0)),
         false,
+        true,
     )
     .unwrap();
     let _ = ui.tree.dispatch(root, moved, Default::default());
@@ -85,11 +92,48 @@ fn mouse_release_after_cursor_left_does_not_click_at_the_last_in_window_point() 
         mapping,
         Some(PhysicalPosition::new(1.0, 1.0)),
         true,
+        true,
     )
     .unwrap();
     let _ = ui.tree.dispatch(root, release, Default::default());
     assert!(ui.tree.pointer_capture(pointer).is_none());
     assert!(ui.tree.pending_actions().is_empty());
+}
+
+#[test]
+fn captured_native_mouse_keeps_finite_positions_outside_the_client() {
+    let mapping = SurfaceCoordinates::new([80, 40], 2.0, 1.0).mapping();
+    let cursor = Some(PhysicalPosition::new(-24.0, 54.0));
+    let up = Mouse::Up(PointerButton::Primary);
+    assert!(matches!(
+        native_mouse_event(up, mapping, cursor, true, true),
+        Some(fret_core::InputEvent::PointerUp {
+            point: [-12.0, 27.0],
+            ..
+        })
+    ));
+    assert!(matches!(
+        native_mouse_event(Mouse::Move([-3.0, 2.0]), mapping, cursor, true, true),
+        Some(fret_core::InputEvent::PointerMove {
+            point: [-12.0, 27.0],
+            delta: [-3.0, 2.0],
+            ..
+        })
+    ));
+    assert!(
+        native_mouse_event(
+            Mouse::Down(PointerButton::Primary),
+            mapping,
+            cursor,
+            true,
+            true
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        native_mouse_event(up, mapping, cursor, true, false),
+        Some(fret_core::InputEvent::PointerUp { point, .. }) if point.iter().all(|axis| axis.is_nan())
+    ));
 }
 
 #[test]

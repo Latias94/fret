@@ -277,21 +277,26 @@ impl CollectionTopology<RowKey> for Items<'_> {
             seat,
             surface,
         }) = self.live
-            && let Some(occupant) = slots.item_occupant(tree, key, location.place)
         {
-            let node = occupant.node;
-            let semantics = tree.semantic_flags(node);
-            flags.set(
-                ItemEligibility::VISIBLE,
-                NodeEligibility::projects_semantics(semantics),
-            );
-            let surface = surface.unwrap_or_else(|| tree.interaction_root(node));
-            let enabled = !semantics.contains(SemanticsFlags::DISABLED)
-                && tree.can_interact_for_seat(surface, seat, node, Interaction::Activate);
-            flags.set(
-                ItemEligibility::FOCUSABLE | ItemEligibility::SELECTABLE,
-                enabled,
-            );
+            if let Some(occupant) = slots.item_occupant(tree, key, location.place) {
+                let node = occupant.node;
+                let semantics = tree.semantic_flags(node);
+                flags.set(
+                    ItemEligibility::VISIBLE,
+                    NodeEligibility::projects_semantics(semantics),
+                );
+                let surface = surface.unwrap_or_else(|| tree.interaction_root(node));
+                let enabled = !semantics.contains(SemanticsFlags::DISABLED)
+                    && tree.can_interact_for_seat(surface, seat, node, Interaction::Activate);
+                flags.set(
+                    ItemEligibility::FOCUSABLE | ItemEligibility::SELECTABLE,
+                    enabled,
+                );
+            } else if let Some(&(generation, cached)) = slots.cached_eligibility.get(key)
+                && generation == location.generation
+            {
+                flags = cached;
+            }
         }
         if self.selectable_endpoints && !flags.is_selectable() {
             flags.remove(ItemEligibility::EXISTS);

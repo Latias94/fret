@@ -97,6 +97,12 @@ layer components {
         inset-shadow-color: $(border.focus)
         inset-shadow-spread: 2px
     }
+    style (.studio-asset-picker-row:disabled) {
+        bg: $(surface.input)
+    }
+    style (.studio-asset-picker-label:disabled) {
+        color: $(text.disabled)
+    }
     style (.studio-asset-picker-results:focus-visible) {
         ring-color: $(border.focus)
         ring-width: 2
@@ -120,6 +126,7 @@ export template AssetPickerPopover {
             width: 100%
             slot trigger {
                 AssetReferenceField(label: label, reference: reference) {
+                    root { aria-expanded: open }
                     on activate => emit self::open()
                 }
             }

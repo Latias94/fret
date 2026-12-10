@@ -125,10 +125,13 @@ impl<A: HostApp> Driver<A> {
         match self.session.drag.route(id, device, event) {
             Some(MouseRoute::Pointer(press)) => {
                 if let Some(window) = self.session.windows.get(&id)
-                    && let Some(input) =
-                        self.session
-                            .drag
-                            .input_event(id, device, event, window.input_mapping())
+                    && let Some(input) = self.session.drag.input_event(
+                        id,
+                        device,
+                        event,
+                        window.input_mapping(),
+                        press,
+                    )
                 {
                     self.dispatch_native_pointer(event_loop, id, input, device, press);
                 }
@@ -166,10 +169,13 @@ impl<A: HostApp> Driver<A> {
         } else if drag.is_attached()
             && drag.window == id
             && let Some(window) = self.session.windows.get(&id)
-            && let Some(event) =
-                self.session
-                    .drag
-                    .input_event(id, press.device, up, window.input_mapping())
+            && let Some(event) = self.session.drag.input_event(
+                id,
+                press.device,
+                up,
+                window.input_mapping(),
+                Some(press),
+            )
         {
             self.dispatch_transferred_pointer(event_loop, id, drag.surface, event, press);
         }

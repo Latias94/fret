@@ -1,14 +1,15 @@
 use fret_a11y::accesskit::{Action, Live, Role};
 use fret_base::{Collection, WriteIssue};
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, NavDirection, NodeId, NodeKind, UiAction, Utf16Range,
-    semantics::SemanticsRole,
+    ChangeSource, InputEvent, KeyCode, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
+    UiAction, Utf16Range, input::PointerPhase, layout::Direction, semantics::SemanticsRole,
 };
 use fret_data::{UiValue, frame::SettlementOutcome};
 use fret_test::{Finder, FretTester};
 
 use super::{
-    Projection, accept, commit, control, focus, frame, mount, node, one, part, press, reject, set,
+    Projection, accept, center, commit, control, focus, frame, mount, node, one, part, press,
+    reject, set,
 };
 
 const COMBOBOX: &str = r#"@fret(1)
@@ -314,6 +315,143 @@ fn combobox_enter_neither_selects_nor_reannounces_empty_or_disabled_results() {
         assert!(ui.take_output().actions.is_empty());
         assert_eq!(control(&ui, "combobox").accepted_value(), &UiValue::Null);
     }
+}
+
+#[test]
+fn rtl_autocomplete_preserves_typed_commits_and_ime_across_host_receipts() {
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import { Autocomplete } from "@fret-ui/app/components/combobox.fret"
+extern picked: RowKey
+export template Main {
+    col { width: 100%; height: 100%; padding: 16px
+        Autocomplete(value <=> picked, label: "Species", items: [
+            { id: 7, label: "Aster" },
+            { id: "7", label: "Birch", disabled: true },
+        ])
+    }
+}
+"#,
+        &[("picked", "".into())],
+    );
+    ui.store.set_system_locale(Some("ar"), Direction::Rtl);
+    frame(&mut ui);
+    let editor = node(&ui, "autocomplete_input");
+    let popup = part(&ui, "autocomplete", "content");
+    press(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert!(ui.tree.resolved_layout_direction(editor).is_rtl());
+    assert!(press(&mut ui, KeyCode::Arrow(NavDirection::Down)).consumed);
+    let aster = option(&ui, "Aster");
+    let birch = option(&ui, "Birch");
+    let native = Projection::new(&ui);
+    assert!(native.node(birch).is_disabled());
+    assert!(!native.node(birch).supports_action(Action::Click));
+    active(&ui, editor, Some(aster));
+    let click = |ui: &mut FretTester, target| {
+        let point = center(ui, target);
+        for phase in [
+            PointerPhase::Move([0.0; 2]),
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            ui.dispatch(phase.at(PointerId::Mouse, point));
+        }
+        frame(ui);
+    };
+    click(&mut ui, birch);
+    assert!(ui.take_output().actions.is_empty());
+    active(&ui, editor, Some(aster));
+
+    for accepted in [false, true] {
+        click(&mut ui, aster);
+        let write = commit(&mut ui, "picked", UiValue::I64(7));
+        assert!(matches!(
+            write,
+            UiAction::SetPath {
+                source_kind: ChangeSource::Mouse,
+                ..
+            }
+        ));
+        assert_eq!(
+            control(&ui, "autocomplete").accepted_value().as_str(),
+            Some("")
+        );
+        begin_preedit(&mut ui, editor);
+        let token = ui.tree.capture_ime_commit(editor).unwrap();
+        assert!(press(&mut ui, KeyCode::Enter).consumed);
+        assert!(ui.take_output().actions.is_empty());
+        active(&ui, editor, Some(aster));
+        if accepted {
+            accept(&mut ui, &write, UiValue::I64(7));
+            assert_eq!(
+                control(&ui, "autocomplete").accepted_value(),
+                &UiValue::I64(7)
+            );
+        } else {
+            reject(&mut ui, &write);
+            assert!(matches!(
+                control(&ui, "autocomplete").issue(),
+                Some(WriteIssue::Rejected(_))
+            ));
+            assert_eq!(
+                control(&ui, "autocomplete").accepted_value().as_str(),
+                Some("")
+            );
+        }
+        assert!(ui.tree.layers().contains(popup));
+        active(&ui, editor, Some(aster));
+        assert_eq!(
+            Projection::new(&ui).node(aster).is_selected(),
+            Some(accepted)
+        );
+        check_preedit(&ui, editor);
+        assert_eq!(ui.tree.capture_ime_commit(editor), Some(token));
+        assert!(
+            ui.dispatch(InputEvent::ImePreedit {
+                text: "".into(),
+                selection_utf16: None
+            })
+            .consumed
+        );
+        frame(&mut ui);
+        assert_eq!(ui.tree.marked_range_utf16(editor), None);
+        assert!(ui.take_output().actions.is_empty());
+    }
+
+    assert!(
+        ui.dispatch(InputEvent::TextCommit("Local draft".into()))
+            .consumed
+    );
+    frame(&mut ui);
+    active(&ui, editor, None);
+    assert_eq!(collection(&ui, editor).filter_query(), "Local draft");
+    assert!(press(&mut ui, KeyCode::Enter).consumed);
+    let write = commit(&mut ui, "picked", "Local draft".into());
+    assert!(matches!(
+        write,
+        UiAction::SetPath {
+            source_kind: ChangeSource::Keyboard,
+            ..
+        }
+    ));
+    frame(&mut ui);
+    active(&ui, editor, None);
+    assert_eq!(
+        control(&ui, "autocomplete").accepted_value(),
+        &UiValue::I64(7)
+    );
+    accept(&mut ui, &write, "Local draft".into());
+    ui.pump_until_settled().unwrap();
+    active(&ui, editor, None);
+    assert_eq!(
+        control(&ui, "autocomplete").accepted_value().as_str(),
+        Some("Local draft")
+    );
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "Local draft");
+    assert!(!ui.tree.layers().contains(popup));
+    assert!(ui.take_output().actions.is_empty());
 }
 
 const SELECT: &str = r#"@fret(1)

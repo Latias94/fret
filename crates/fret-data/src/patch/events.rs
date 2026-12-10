@@ -1430,7 +1430,18 @@ impl DataStore {
             Some(epoch) => live && tree.transition_epoch(event.source) == Some(epoch),
             None => live,
         };
+        let edit = event.edit_proposal();
         if !current || !event.input_is_current(tree) {
+            if let Some(edit) = edit.filter(|edit| edit.phase == EditPhase::Commit) {
+                staged.push_settlement(
+                    EditSettlement {
+                        tx: edit.tx,
+                        occupant: event.source_occupant(),
+                        outcome: SettlementOutcome::Retired,
+                    },
+                    None,
+                );
+            }
             return;
         }
         if let Some(EditReceiptDependency { occupant, tx }) = event.edit_dependency() {
@@ -1453,7 +1464,6 @@ impl DataStore {
         let handler = Arc::clone(handler);
         let program = Arc::clone(&routes.program);
         let mount = routes.mount;
-        let edit = event.edit_proposal();
         let prepared = self.with_event_action_checkpoint(|store| {
             Prepared::evaluate(
                 store,

@@ -47,6 +47,10 @@ layer components {
     style (.workbench-option[data-active="true"]) {
         bg: $(surface.hover)
     }
+    style (.workbench-option:selected) {
+        inset-shadow-color: $(accent.primary)
+        inset-shadow-spread: 2px
+    }
     style (.workbench-input) {
         width: 0px
         min-width: 0px

@@ -9,6 +9,7 @@ use winit::{
     window::{Window, WindowAttributes},
 };
 
+use super::super::window::surface_origin;
 use super::super::{HostSession, SurfacePaintIdentity};
 use crate::HostWindowId;
 
@@ -87,13 +88,13 @@ pub fn outer_bounds(window: &dyn Window) -> Option<PhysicalRect> {
     .ok()
 }
 
-pub fn client_bounds(window: &dyn Window, outer: PhysicalRect) -> Option<PhysicalRect> {
-    let position = window.surface_position();
+pub fn client_bounds(window: &dyn Window) -> Option<PhysicalRect> {
+    let position = surface_origin(window)?;
     let size = window.surface_size();
     let scale = desktop_scale(window);
     PhysicalRect::new(
-        outer.x() + f64::from(position.x) / scale,
-        outer.y() + f64::from(position.y) / scale,
+        f64::from(position.x) / scale,
+        f64::from(position.y) / scale,
         f64::from(size.width) / scale,
         f64::from(size.height) / scale,
     )

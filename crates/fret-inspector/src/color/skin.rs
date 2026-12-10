@@ -975,7 +975,13 @@ impl ColorPickerController {
         };
         self.invalid = None;
         self.cancel_sample();
-        if kind == (ColorEditKind::Alpha { session: false }) || self.color_changed(before, kind) {
+        // An explicit channel edit may change other selected targets even when the
+        // representative color already has the requested value.
+        if matches!(
+            kind,
+            ColorEditKind::RgbOnly | ColorEditKind::Alpha { session: false }
+        ) || self.color_changed(before, kind)
+        {
             self.commit(tree, kind, tx, before.linear);
         }
     }
@@ -1082,15 +1088,17 @@ impl ColorPickerController {
         if !self.open || !self.parts.live(tree, store) {
             return Ok(());
         }
-        let escape = matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut())
-            || matches!(
-                event,
-                InputEvent::Cancel {
-                    seat: SeatId::PRIMARY,
-                    ..
-                }
-            );
+        let cancel_seat = match event {
+            InputEvent::KeyDown { stroke, .. }
+                if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut() =>
+            {
+                Some(response.seat)
+            }
+            InputEvent::Cancel { seat, .. } => Some(*seat),
+            _ => None,
+        };
         if let Some(gesture) = self.gesture.filter(|gesture| gesture.surface == surface) {
+            let escape = cancel_seat == Some(gesture.seat.seat);
             if !gesture.eligible(tree, self.parts.root) {
                 self.cancel_gesture(tree);
                 return self.publish(tree, store);
@@ -1142,6 +1150,7 @@ impl ColorPickerController {
         }
         self.queue_unchanged_alpha_commit(tree, store, surface, event, response);
         let was_sampling = self.sample.is_some();
+        let escape = cancel_seat == Some(SeatId::PRIMARY);
         if escape || matches!(event, InputEvent::WindowFocus(false)) {
             self.cancel_sample();
             response.consumed |= escape && was_sampling;

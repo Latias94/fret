@@ -8,13 +8,13 @@ use std::{
 
 use fret_base::{NodePool, NodeSlotToken, VirtualFocus, VirtualFocusRequest};
 use fret_core::{
-    DragEffect, DragPreview, DragPreviewContent, FocusMode, NavDirection, NodeId, NodeKind,
-    NodeStyle, OccupantId, PointerFilter, PointerId, PseudoState, SeatId, SpringLoad,
-    SpringLoadEvent, TreeError, TreeId, UiAction, UiTree,
+    DragEffect, DragPreview, DragPreviewContent, FocusMode, ItemEligibility, NavDirection,
+    NodeEligibility, NodeId, NodeKind, NodeStyle, OccupantId, PointerFilter, PointerId,
+    PseudoState, SeatId, SpringLoad, SpringLoadEvent, TreeError, TreeId, UiAction, UiTree,
     behaviors::{Interaction, SelectionMode},
     input::{ControlKeys, DragKindId, DragPayload, DragSession, DropTarget, DropZone, DropZones},
     layout::{EdgeInsets, Length, Position},
-    semantics::{SemanticsActions, SemanticsRole},
+    semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
 };
 use fret_data::reflect::SmolStr;
 
@@ -36,6 +36,7 @@ pub(crate) struct Slots {
     collection: Option<CollectionRoot>,
     rows: HashMap<usize, NodeId>,
     targets: HashMap<NodeId, ResidentSlot>,
+    pub(super) cached_eligibility: HashMap<RowKey, (u64, ItemEligibility)>,
     pub(super) selection_presses: HashMap<PointerId, OccupantId>,
     drag_mapper: Option<DragPayloadMapper>,
     payloads: HashMap<NodeId, Option<DragPayload>>,
@@ -116,6 +117,7 @@ impl Default for Slots {
             collection: None,
             rows: HashMap::new(),
             targets: HashMap::new(),
+            cached_eligibility: HashMap::new(),
             selection_presses: HashMap::new(),
             drag_mapper: None,
             payloads: HashMap::new(),
@@ -580,6 +582,7 @@ impl Grid {
             .is_none()
             .then(|| self.group_payload())
             .flatten();
+        self.snapshot_live_eligibility(tree, parent);
         let mut pool = std::mem::take(&mut self.slots.pool);
         pool.reconcile_revision(
             tree,
@@ -797,8 +800,57 @@ impl Grid {
         {
             self.cancel_focus(request.seat);
         }
+        self.snapshot_live_eligibility(tree, parent);
         self.publish_collection_semantics(tree, parent);
         Ok(plan)
+    }
+
+    fn snapshot_live_eligibility(&mut self, tree: &UiTree, parent: NodeId) {
+        let parent_flags = tree.semantic_flags(parent);
+        let parent_disabled = parent_flags.contains(SemanticsFlags::DISABLED);
+        let parent_visible = NodeEligibility::projects_semantics(parent_flags);
+        let mut live_updates = Vec::new();
+        for (&node, resident) in &self.slots.targets {
+            if !resident.token.occupant().is_live_in(tree) {
+                continue;
+            }
+            if let GridSlot::Item(key) = &resident.tile.slot
+                && let Some(location) = self.locations.get(key)
+            {
+                let semantics = tree.semantic_flags(node);
+                let mut flags = ItemEligibility::all();
+                if parent_visible {
+                    flags.set(
+                        ItemEligibility::VISIBLE,
+                        NodeEligibility::projects_semantics(semantics),
+                    );
+                }
+                if !parent_disabled {
+                    let enabled = !semantics.contains(SemanticsFlags::DISABLED);
+                    flags.set(
+                        ItemEligibility::FOCUSABLE | ItemEligibility::SELECTABLE,
+                        enabled,
+                    );
+                }
+                live_updates.push((key.clone(), location.generation, flags));
+            }
+        }
+        for (key, generation, flags) in live_updates {
+            if flags == ItemEligibility::all() {
+                self.slots.cached_eligibility.remove(&key);
+            } else {
+                self.slots
+                    .cached_eligibility
+                    .insert(key, (generation, flags));
+            }
+        }
+        self.slots
+            .cached_eligibility
+            .retain(|key, (generation, _)| {
+                self.locations
+                    .get(key)
+                    .is_some_and(|loc| loc.generation == *generation)
+            });
     }
 
     fn recover_recycled_focus(&mut self, tree: &mut UiTree, parent: NodeId, plan: &GridPlan) {
@@ -931,6 +983,7 @@ impl Grid {
             }
         }
         self.slots.managed_focus = false;
+        self.slots.cached_eligibility.clear();
         self.slots.occupancies.clear();
         if let Some(drop) = self.slots.root_drop.take() {
             let _ = tree.remove_subtree(drop.node);

@@ -1,11 +1,12 @@
 use std::{sync::Arc, time::Duration};
 
-use fret_a11y::accesskit::Role;
+use fret_a11y::accesskit::{Action, Role};
 use fret_base::{ControlId, TreeRow, TreeViewSkin};
 use fret_core::{
-    ActiveInputDevice, InputEvent, KeyCode, NavDirection, NodeId, PointerId, PseudoState, SeatId,
-    UiAction,
+    ActiveInputDevice, EditMode, EditPhase, InputEvent, KeyCode, NavDirection, NodeId, PointerId,
+    PseudoState, SeatId, UiAction,
     input::{DragKindId, DropTarget, DropZone},
+    layout::Direction,
     semantics::SemanticsRole,
 };
 use fret_data::UiValue;
@@ -13,7 +14,8 @@ use fret_render::BorderStyle;
 use fret_test::{FretTester, assert_retained_topology};
 
 use super::{
-    AccessFrame, center, down, keyed, labelled_role, mount, move_to, press, replace_text, tick, up,
+    AccessFrame, center, click, down, keyed, labelled, labelled_role, mount, move_to, press,
+    replace_text, tick, up,
 };
 
 const OUTLINE: &str = r#"
@@ -80,6 +82,150 @@ fn row(ui: &FretTester, control: ControlId, key: &str) -> NodeId {
         .unwrap()
         .row_node(key)
         .expect("mounted outliner row")
+}
+
+#[test]
+fn rtl_asset_picker_waits_for_host_open_and_escapes_to_its_default_trigger() {
+    for keyboard in [true, false] {
+        let mut ui = mount(
+            r#"
+            import "@fret-ui/studio/components/asset_picker_popover.fret"
+            extern shown: Bool
+            extern query: String
+            action show()
+            action choose_asset(RowKey)
+            "#,
+            r#"
+            button("Before") { key: "before"; height: 28px }
+            AssetPickerPopover(open <=> shown, query <=> query, label: "Texture", can_clear: false) {
+                on open => emit show()
+                on pick(id) => emit choose_asset(id)
+            }
+            "#,
+            &[("shown", false.into()), ("query", "".into())],
+        );
+        ui.store.set_system_locale(Some("ar"), Direction::Rtl);
+        let trigger = keyed(&ui, "asset-field");
+        let results = keyed(&ui, "asset_picker_results");
+        let panel = keyed(&ui, "asset-picker-panel");
+        let control = ui.base.control(results).unwrap();
+        ui.with_mount(|tree, store, base, mount| {
+            base.set_tree_view_rows(
+                tree,
+                store,
+                control,
+                [
+                    TreeRow {
+                        disabled: true,
+                        ..TreeRow::new("locked", "Locked texture")
+                    },
+                    TreeRow::new("linen", "Linen"),
+                ],
+            )
+            .unwrap();
+            base.set_tree_view_skin(
+                tree,
+                store,
+                mount,
+                control,
+                TreeViewSkin::new(Arc::clone(mount.module()), "AssetPickerRow", 8),
+            )
+            .unwrap();
+        })
+        .unwrap();
+        tick(&mut ui);
+        assert!(ui.tree.resolved_layout_direction(trigger).is_rtl());
+        assert_eq!(
+            AccessFrame::read(&ui).node(trigger).is_expanded(),
+            Some(false)
+        );
+        press(&mut ui, KeyCode::Tab);
+        assert_eq!(ui.tree.focused(), Some(keyed(&ui, "before")));
+        if keyboard {
+            press(&mut ui, KeyCode::Tab);
+            assert_eq!(ui.tree.focused(), Some(trigger));
+            press(&mut ui, KeyCode::Enter);
+        } else {
+            click(&mut ui, trigger);
+        }
+        let requests = ui.take_output().actions;
+        assert!(
+            matches!(requests.as_slice(), [UiAction::Trigger { action, source, seat: SeatId::PRIMARY, .. }]
+            if *source == trigger && ui.store.action_interner().resolve(*action) == Some("show")),
+            "{requests:?}"
+        );
+        for _ in 0..3 {
+            tick(&mut ui);
+            assert_eq!(ui.tree.focused(), Some(trigger));
+            assert!(!ui.tree.layers().contains(panel));
+            assert_eq!(
+                AccessFrame::read(&ui).node(trigger).is_expanded(),
+                Some(false)
+            );
+            assert!(ui.take_output().actions.is_empty());
+        }
+
+        let shown = ui.store.path("shown");
+        assert!(ui.store.set(shown, true.into()));
+        ui.pump_until_settled().unwrap();
+        let search = labelled(&ui, "Search assets");
+        let access = AccessFrame::read(&ui);
+        assert_eq!(access.node(trigger).is_expanded(), Some(true));
+        assert_eq!(access.update.focus, access.id(search));
+        assert!(ui.tree.layers().contains(panel));
+        let [locked, linen] = ["locked", "linen"].map(|key| row(&ui, control, key));
+        assert!(ui.tree.resolved_layout_direction(locked).is_rtl());
+        assert!(access.node(locked).is_disabled());
+        assert!(!access.node(locked).supports_action(Action::Click));
+        assert!(!access.node(linen).is_disabled());
+        assert_ne!(
+            ui.tree.style(locked).unwrap().background,
+            ui.tree.style(linen).unwrap().background
+        );
+        let caption = |node| ui.tree.style(ui.tree.children(node)[0]).unwrap().text_color;
+        assert_ne!(caption(locked), caption(linen));
+
+        press(&mut ui, KeyCode::Tab);
+        assert_eq!(ui.tree.focused(), Some(results));
+        press(&mut ui, KeyCode::Home);
+        let access = AccessFrame::read(&ui);
+        assert_eq!(
+            access.node(results).active_descendant(),
+            Some(access.id(linen))
+        );
+        click(&mut ui, locked);
+        assert!(ui.take_output().actions.is_empty());
+        assert_eq!(ui.tree.focused(), Some(results));
+        let access = AccessFrame::read(&ui);
+        assert_eq!(
+            access.node(results).active_descendant(),
+            Some(access.id(linen))
+        );
+        press(&mut ui, KeyCode::Enter);
+        let picks = ui.take_output().actions;
+        assert!(
+            matches!(picks.as_slice(), [UiAction::Trigger { action, payload: Some(key), seat: SeatId::PRIMARY, .. }]
+            if ui.store.action_interner().resolve(*action) == Some("choose_asset") && key.as_str() == Some("linen")),
+            "{picks:?}"
+        );
+
+        press(&mut ui, KeyCode::Escape);
+        let requests = ui.take_output().actions;
+        assert!(
+            matches!(requests.as_slice(), [UiAction::SetPath {
+            path, mode: EditMode::Absolute(UiValue::Bool(false)), phase: EditPhase::Commit, ..
+        }] if *path == shown),
+            "{requests:?}"
+        );
+        assert!(ui.store.set(shown, false.into()));
+        ui.pump_until_settled().unwrap();
+        let access = AccessFrame::read(&ui);
+        assert_eq!(access.node(trigger).is_expanded(), Some(false));
+        assert_eq!(access.update.focus, access.id(trigger));
+        assert_eq!(ui.tree.focused(), Some(trigger));
+        assert!(!ui.tree.layers().contains(panel));
+        assert!(ui.take_output().actions.is_empty());
+    }
 }
 
 #[test]

@@ -637,7 +637,27 @@ def build_wasm_pkg(out_dir: Path, target_dir: Path, release: bool) -> Path:
     return pkg_dir
 
 
-def run_browser_e2e(pkg_dir: Path, browser: str, timeout_s: float) -> dict:
+def browser_gpu_flags(software_gpu: bool | None) -> list[str]:
+    if not sys.platform.startswith("linux"):
+        return []
+    if software_gpu is None:
+        software_gpu = bool(os.environ.get("CI")) or not any(
+            node.exists() for node in Path("/dev/dri").glob("renderD*")
+        )
+    flags = ["--enable-unsafe-swiftshader"]
+    if software_gpu:
+        flags.extend((
+            "--use-angle=swiftshader",
+            "--use-vulkan=swiftshader",
+            "--enable-features=Vulkan",
+            "--use-webgpu-adapter=swiftshader",
+        ))
+    return flags
+
+
+def run_browser_e2e(
+    pkg_dir: Path, browser: str, timeout_s: float, *, software_gpu: bool | None = None
+) -> dict:
     done = threading.Event()
     holder: dict[str, dict | None] = {"report": None}
 
@@ -709,10 +729,9 @@ def run_browser_e2e(pkg_dir: Path, browser: str, timeout_s: float) -> dict:
         f"--user-data-dir={user_data_dir}",
         "--enable-logging=stderr",
         "--v=0",
+        *browser_gpu_flags(software_gpu),
+        url,
     ]
-    if sys.platform.startswith("linux"):
-        chrome_cmd.append("--enable-unsafe-swiftshader")
-    chrome_cmd.append(url)
     print(f"[wasm-e2e] launching headless browser: {browser}")
     proc = subprocess.Popen(
         chrome_cmd,
@@ -752,6 +771,11 @@ def main() -> int:
     parser.add_argument("--pkg-dir", help="Reuse pre-built wasm-bindgen pkg directory")
     parser.add_argument("--release", action="store_true", help="Build wasm32 in release profile")
     parser.add_argument("--timeout", type=float, default=60.0, help="Browser execution timeout (seconds)")
+    parser.add_argument(
+        "--software-gpu",
+        action=argparse.BooleanOptionalAction,
+        help="Use SwiftShader Vulkan on Linux (automatic in CI or without a DRM render node)",
+    )
     args = parser.parse_args()
 
     browser = find_browser(args.browser)
@@ -773,7 +797,7 @@ def main() -> int:
             pkg_dir = build_wasm_pkg(scratch, target_dir, args.release)
 
         started = time.monotonic()
-        report = run_browser_e2e(pkg_dir, browser, args.timeout)
+        report = run_browser_e2e(pkg_dir, browser, args.timeout, software_gpu=args.software_gpu)
         elapsed = time.monotonic() - started
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

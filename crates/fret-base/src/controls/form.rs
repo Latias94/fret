@@ -154,7 +154,7 @@ pub(crate) const PIN_INPUT: ControlSpec = ControlSpec {
             Some(INPUT),
             Role::TextInput,
             P::READ_ONLY.union(P::INVALID),
-            &[],
+            &["data-pin-pattern", "data-pin-length"],
         ),
         project(Some(SLOT), Role::Auto, P::empty(), PIN_SLOT_ATTRS),
     ],
@@ -229,6 +229,14 @@ enum PinPattern {
 }
 
 impl PinPattern {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Numeric => "numeric",
+            Self::Alphanumeric => "alphanumeric",
+            Self::Any => "any",
+        }
+    }
+
     fn accepts(self, ch: char) -> bool {
         match self {
             Self::Numeric => ch.is_ascii_digit(),
@@ -1566,6 +1574,12 @@ impl BaseRuntime {
                 .pseudo
                 .set(P::READ_ONLY, !(writable || pin.private_editor && local));
             projection.pseudo.set(P::INVALID, invalid && !private);
+            // Native accessibility edits need the PIN policy before Core limits the draft.
+            projection.attr("data-pin-pattern", pin.pattern.as_str());
+            projection.attr(
+                "data-pin-length",
+                smol_str::format_smolstr!("{}", pin.length),
+            );
             projector.project(tree, control.spec, input, Some(INPUT), projection);
             if !pin.private_editor && pin.queued.is_none() {
                 let composing = tree.text_commit_is_ime(input);

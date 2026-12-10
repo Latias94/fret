@@ -90,8 +90,8 @@ impl From<PatchError> for ValidationIssue {
     }
 }
 use crate::store::{
-    BindingExpr, DataStore, DroppedMounts, FlushStats, MountToken, StoreId, in_closing_layer,
-    next_id,
+    BindingExpr, DataStore, DroppedMounts, FlushStats, MountToken, RowWatches, StoreId,
+    in_closing_layer, next_id,
 };
 use crate::value::{MountId, PathId, PathOrigin, UiValue};
 
@@ -673,7 +673,7 @@ struct PrepareFlags<'a> {
 struct PreparedTree {
     nodes: DesiredForest,
     watched: FxHashSet<PathId>,
-    watched_rows: FxHashSet<PathId>,
+    watched_rows: RowWatches,
     has_links: bool,
     node_ref_epoch: Option<NodeRefEpoch>,
     instances: Instances,
@@ -738,7 +738,7 @@ impl PreparedApply {
         let Some(desired) = &plan.desired else {
             return false;
         };
-        desired.watched.contains(&path) || desired.watched_rows.contains(&path)
+        desired.watched.contains(&path) || desired.watched_rows.contains_key(&path)
     }
 }
 

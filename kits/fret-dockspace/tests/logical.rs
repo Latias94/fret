@@ -305,6 +305,67 @@ fn clicking_background_contained_pane_raises_its_frame_while_delivering_the_pres
 }
 
 #[test]
+fn clicking_background_floating_title_focuses_its_selected_tab_without_dragging() {
+    let back_id = FloatingId::new(1);
+    let front_id = FloatingId::new(2);
+    let inactive_tab = ItemId::new(22);
+    let bounds = LogicalRect::new(40.0, 60.0, 220.0, 160.0).unwrap();
+    let mut dock = make_dock([
+        FloatingSpec::new(
+            back_id,
+            DockRoot::new(
+                RootId::new(2),
+                DockNode::tabs([inactive_tab, FLOAT]).with_selected(1),
+            ),
+            bounds,
+        ),
+        FloatingSpec::new(
+            front_id,
+            DockRoot::new(RootId::new(3), DockNode::pane(FRONT)),
+            LogicalRect::new(150.0, 90.0, 200.0, 150.0).unwrap(),
+        ),
+    ]);
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let mut titles = TabTextNodes::new();
+    let mut text = TextLayoutCache::new();
+    let solved = solve(&dock, &mut chrome, &mut titles, &mut text, 500.0);
+    assert_eq!(solved.background_floating_for(FLOAT), Some(back_id));
+    let title = center(solved.layout().contained[0].title_bounds);
+
+    let (route, down) = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            title,
+            PointerButton::Primary,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(route, PointerRoute::Dock);
+    assert!(down.repaint && down.manipulating);
+    assert!(input.has_active_gesture(&dock));
+    assert!(!dock.has_active_gesture());
+    let up = input
+        .pointer_up(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            title,
+            PointerButton::Primary,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(down.focus_item, Some(FLOAT));
+    assert_eq!(up.focus_item, None);
+    assert!(!input.has_active_gesture(&dock));
+    assert_eq!(dock.contained_floatings(SURFACE), [front_id, back_id]);
+    assert_eq!(dock.floating_bounds(SURFACE, back_id), Some(bounds));
+}
+
+#[test]
 fn only_the_splitter_press_is_admitted_to_the_host_continuation_set() {
     for scroll_first in [true, false] {
         for cancel_second in [true, false] {

@@ -9,8 +9,13 @@ pub use measurements::RowMeasurementToken;
 use crate::{AutoFitRequest, ColumnOrderChange, marquee::MarqueeViewport};
 
 use std::{
-    borrow::Cow, collections::HashMap, hash::Hash, iter::successors, marker::PhantomData,
-    ops::Range, time::Duration,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    iter::successors,
+    marker::PhantomData,
+    ops::Range,
+    time::Duration,
 };
 
 use fret_base::{NodePool, NodeSlotToken, PoolChange, ScrollAlign, Typeahead, VirtualFocus};
@@ -206,7 +211,13 @@ struct TableInteraction<'a> {
 }
 
 impl TableInteraction<'_> {
-    fn allows<K: Eq + Hash>(self, pool: &NodePool<K>, key: &K, intent: Interaction) -> bool {
+    fn allows<K: Eq + Hash>(
+        self,
+        pool: &NodePool<K>,
+        disabled: &HashSet<K>,
+        key: &K,
+        intent: Interaction,
+    ) -> bool {
         let node = match pool.slot_token(key).map(NodeSlotToken::occupant) {
             Some(occupant)
                 if occupant.is_live_in(self.tree)
@@ -215,7 +226,12 @@ impl TableInteraction<'_> {
                 occupant.node
             }
             Some(_) => return false,
-            None => self.root,
+            None => {
+                if disabled.contains(key) {
+                    return false;
+                }
+                self.root
+            }
         };
         self.tree
             .can_interact_for_seat(self.surface, self.seat, node, intent)
@@ -363,6 +379,9 @@ pub struct MountedTable {
     clips: HashMap<NodeId, [Option<NodeId>; 3]>,
     row_targets: SlotTargets<TableRowKey>,
     cell_targets: SlotTargets<CellKey>,
+    disabled_rows: HashSet<TableRowKey>,
+    disabled_cells: HashSet<CellKey>,
+    disabled_binding_revision: u64,
     resident_measurements: Option<ResidentMeasurements>,
     disabled_core_anchor: bool,
     focus: VirtualFocus<FocusRequest>,
@@ -385,8 +404,10 @@ pub struct MountedTable {
 
 impl MountedTable {
     fn new(root: NodeId) -> Self {
+        let table = Table::default();
+        let disabled_binding_revision = table.binding_revision;
         Self {
-            table: Table::default(),
+            table,
             root,
             authored_row_height: DEFAULT_ROW_HEIGHT,
             semantic_root: None,
@@ -401,6 +422,9 @@ impl MountedTable {
             clips: HashMap::new(),
             row_targets: HashMap::new(),
             cell_targets: HashMap::new(),
+            disabled_rows: HashSet::new(),
+            disabled_cells: HashSet::new(),
+            disabled_binding_revision,
             resident_measurements: None,
             disabled_core_anchor: false,
             focus: VirtualFocus::default(),
@@ -598,6 +622,7 @@ impl MountedTable {
             })
         });
         let revision = self.table.binding_revision;
+        self.snapshot_disabled_slots(tree);
         let pending = &mut self.pending_cells;
         pending.clear();
         self.cells
@@ -755,10 +780,55 @@ impl MountedTable {
                 }
             }
         }
+        self.snapshot_disabled_slots(tree);
         self.stage_focus(tree, window, &existing_focus);
         self.commit_ready_focus(tree, false);
         self.resident_measurements = ResidentMeasurements::for_window(window);
         Ok(())
+    }
+
+    fn snapshot_disabled_slots(&mut self, tree: &UiTree) {
+        if self.disabled_binding_revision != self.table.binding_revision {
+            self.disabled_rows.clear();
+            self.disabled_cells.clear();
+            self.disabled_binding_revision = self.table.binding_revision;
+        }
+        let root_disabled = tree
+            .semantic_flags(self.root)
+            .contains(SemanticsFlags::DISABLED);
+        if !root_disabled {
+            for (&node, (key, occupant)) in &self.row_targets {
+                if !occupant.is_live_in(tree) {
+                    continue;
+                }
+                if tree.semantic_flags(node).contains(SemanticsFlags::DISABLED) {
+                    self.disabled_rows.insert(key.clone());
+                } else {
+                    self.disabled_rows.remove(key);
+                }
+            }
+            for (&node, (key, occupant)) in &self.cell_targets {
+                if !occupant.is_live_in(tree) {
+                    continue;
+                }
+                let row_disabled = self
+                    .disabled_rows
+                    .contains(&TableRowKey::Data(key.row.clone()));
+                if !row_disabled {
+                    if tree.semantic_flags(node).contains(SemanticsFlags::DISABLED) {
+                        self.disabled_cells.insert(key.clone());
+                    } else {
+                        self.disabled_cells.remove(key);
+                    }
+                }
+            }
+        }
+        self.disabled_rows
+            .retain(|key| self.table.order.index(key).is_some());
+        self.disabled_cells.retain(|key| {
+            self.table.order.positions.contains_key(&key.row)
+                && self.table.columns.rank(&key.column).is_some()
+        });
     }
 
     /// Reveals a projected row. Take the offset with [`Self::take_scroll_request_in`],
@@ -887,13 +957,21 @@ impl MountedTable {
                 seat: request.seat,
             };
             match &request.key.target {
-                FocusTarget::Row(key) => access.allows(&self.rows, key, Interaction::Activate),
+                FocusTarget::Row(key) => {
+                    access.allows(&self.rows, &self.disabled_rows, key, Interaction::Activate)
+                }
                 FocusTarget::Cell(key) => {
                     access.allows(
                         &self.rows,
+                        &self.disabled_rows,
                         &TableRowKey::Data(key.row.clone()),
                         Interaction::Activate,
-                    ) && access.allows(&self.cells, key, Interaction::Activate)
+                    ) && access.allows(
+                        &self.cells,
+                        &self.disabled_cells,
+                        key,
+                        Interaction::Activate,
+                    )
                 }
             }
         });
@@ -1076,7 +1154,7 @@ impl MountedTable {
         intent: Interaction,
     ) -> bool {
         self.interaction(tree, surface, seat)
-            .allows(&self.rows, key, intent)
+            .allows(&self.rows, &self.disabled_rows, key, intent)
     }
 
     fn interaction<'a>(
@@ -1099,10 +1177,15 @@ impl MountedTable {
         key: &RowKey,
         op: SelectionOp,
     ) -> bool {
-        let pool = &self.rows;
+        let (pool, disabled) = (&self.rows, &self.disabled_rows);
         self.table
             .select_projected_row(access.seat, key, op, |key| {
-                access.allows(pool, &TableRowKey::Data(key.clone()), Interaction::Activate)
+                access.allows(
+                    pool,
+                    disabled,
+                    &TableRowKey::Data(key.clone()),
+                    Interaction::Activate,
+                )
             })
     }
 
@@ -1112,14 +1195,20 @@ impl MountedTable {
         key: &CellKey,
         op: SelectionOp,
     ) -> bool {
-        let (rows, cells) = (&self.rows, &self.cells);
+        let (rows, cells, disabled_rows, disabled_cells) = (
+            &self.rows,
+            &self.cells,
+            &self.disabled_rows,
+            &self.disabled_cells,
+        );
         self.table
             .select_projected_cell(access.seat, key, op, |key| {
                 access.allows(
                     rows,
+                    disabled_rows,
                     &TableRowKey::Data(key.row.clone()),
                     Interaction::Activate,
-                ) && access.allows(cells, key, Interaction::Activate)
+                ) && access.allows(cells, disabled_cells, key, Interaction::Activate)
             })
     }
 
@@ -1211,6 +1300,7 @@ impl MountedTable {
             if matcher.push_for(tree, owner, now, text) {
                 let table = &self.table;
                 let slots = &self.rows;
+                let disabled_rows = &self.disabled_rows;
                 let rows = &table.order.rows;
                 let access = TableInteraction {
                     tree,
@@ -1221,7 +1311,7 @@ impl MountedTable {
                 let next = matcher.find(rows.len(), Some(current), |index| {
                     let key = &rows[index].key;
                     access
-                        .allows(slots, key, Interaction::Activate)
+                        .allows(slots, disabled_rows, key, Interaction::Activate)
                         .then(|| row_search_label(table, slots, tree, key))
                 });
                 if let Some(next) = next {
@@ -1235,9 +1325,14 @@ impl MountedTable {
             InputEvent::KeyDown { stroke, .. } => {
                 if stroke.primary_letter_for(tree.shortcut_platform(), b'a') {
                     let access = self.interaction(tree, surface, seat);
-                    let rows = &self.rows;
+                    let (rows, disabled_rows) = (&self.rows, &self.disabled_rows);
                     return self.table.select_all_rows_for_seat(seat, |key| {
-                        access.allows(rows, &TableRowKey::Data(key.clone()), Interaction::Activate)
+                        access.allows(
+                            rows,
+                            disabled_rows,
+                            &TableRowKey::Data(key.clone()),
+                            Interaction::Activate,
+                        )
                     });
                 }
                 (stroke.key.clone(), stroke.modifiers)
@@ -1309,7 +1404,7 @@ impl MountedTable {
         };
         let Some(next) = navigate_indexed(
             candidates.iter().map(|row| &row.key),
-            |key| access.allows(&self.rows, key, Interaction::Activate),
+            |key| access.allows(&self.rows, &self.disabled_rows, key, Interaction::Activate),
             direction,
         ) else {
             return true;
@@ -1338,9 +1433,15 @@ impl MountedTable {
     ) -> bool {
         let access = self.interaction(tree, surface, seat);
         if !tree.window_has_focus(surface)
-            || !access.allows(&self.cells, &key, Interaction::Activate)
+            || !access.allows(
+                &self.cells,
+                &self.disabled_cells,
+                &key,
+                Interaction::Activate,
+            )
             || !access.allows(
                 &self.rows,
+                &self.disabled_rows,
                 &TableRowKey::Data(key.row.clone()),
                 Interaction::Activate,
             )
@@ -1384,6 +1485,7 @@ impl MountedTable {
                     |column| {
                         access.allows(
                             &self.cells,
+                            &self.disabled_cells,
                             &CellKey {
                                 row: key.row.clone(),
                                 column: column.clone(),
@@ -1405,10 +1507,12 @@ impl MountedTable {
                 let eligible = |row: &RowKey| {
                     access.allows(
                         &self.rows,
+                        &self.disabled_rows,
                         &TableRowKey::Data(row.clone()),
                         Interaction::Activate,
                     ) && access.allows(
                         &self.cells,
+                        &self.disabled_cells,
                         &CellKey {
                             row: row.clone(),
                             column: key.column.clone(),
@@ -1459,7 +1563,12 @@ impl MountedTable {
             }
             _ => return false,
         }
-        if !access.allows(&self.cells, &key, Interaction::Activate) {
+        if !access.allows(
+            &self.cells,
+            &self.disabled_cells,
+            &key,
+            Interaction::Activate,
+        ) {
             return true;
         }
         if extend {
@@ -2263,6 +2372,8 @@ impl MountedTable {
         self.clips.clear();
         self.row_targets.clear();
         self.cell_targets.clear();
+        self.disabled_rows.clear();
+        self.disabled_cells.clear();
         self.resident_measurements = None;
         self.focus.clear();
         self.focus_ready.clear();
