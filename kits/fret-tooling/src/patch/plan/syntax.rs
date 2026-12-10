@@ -1,48 +1,79 @@
 use fret_syntax::{SyntaxElement, SyntaxToken};
 
 use super::*;
-use crate::format::{format_fragment, minimize_edit};
 
 pub(super) fn is_list_item(node: &SyntaxNode) -> bool {
     use K::*;
     matches!(
         node.kind(),
         Import
+            | Reexport
             | Enum
+            | EnumCase
             | Struct
-            | Choreo
-            | Edge
-            | StyleFact
-            | Template
+            | Field
+            | TypeAlias
+            | ConstDecl
+            | ContextDecl
+            | FnDecl
+            | PureAlias
+            | Component
             | Param
+            | SkinParam
+            | Event
+            | Out
             | Extern
             | State
             | Computed
             | Action
+            | Tokens
+            | TokenGroup
+            | TokenField
             | Theme
-            | LayerBlock
-            | SharedStyle
-            | InlineStyle
+            | ThemeGroup
+            | ThemeField
+            | Skin
+            | SkinSpread
+            | PartSkin
+            | WhenBlock
+            | ModOverride
+            | ModPart
             | Keyframes
             | Frame
             | Keymap
+            | Choreo
+            | Edge
+            | Handoff
+            | MotionCue
+            | MotionTarget
+            | Track
             | Node
+            | Actual
+            | RootSpread
             | Property
             | IfNode
             | MatchNode
             | NodeArm
             | ForNode
+            | Let
             | Slot
+            | FillSlot
             | Provide
             | Consume
             | CommandContext
             | ContextEntry
+            | ContextMask
             | On
             | IfHandler
+            | MatchHandler
+            | HandlerArm
             | SetOp
             | EmitOp
-            | StandaloneBlock
-            | StandaloneLeaf
+            | Directive
+            | ExportPart
+            | OverridePart
+            | RecordField
+            | RecordSpread
     )
 }
 
@@ -61,16 +92,15 @@ fn rich_text_argument(list: &SyntaxNode) -> Option<SyntaxToken> {
     if list.kind() != K::RecordExpr {
         return None;
     }
-    let argument = list
-        .parent()
-        .filter(|parent| parent.kind() == K::RecordField)?;
+    let argument = list.parent().filter(|parent| parent.kind() == K::Arg)?;
     let callee = argument
         .parent()
         .filter(|parent| parent.kind() == K::CallExpr)
         .and_then(|parent| child(parent, K::Name))?;
     (compact_name(&callee) == "t")
-        .then(|| head_tokens(argument).next())
+        .then(|| child(argument, K::SurfaceKey))
         .flatten()
+        .and_then(|key| ast::token(&key, K::Ident))
 }
 
 pub(super) fn accepts_inline(list: &SyntaxNode, entry: &SyntaxNode) -> bool {
@@ -169,93 +199,101 @@ impl Fragment {
 
     pub(super) fn in_parent(parent: &SyntaxNode, text: &str) -> Result<Self> {
         let (prefix, suffix) = match parent.kind() {
-            K::Module => ("@fret(1)\n", "\n"),
-            K::Template => ("@fret(1)\ntemplate Fragment {\n", "\n}\n"),
-            K::Node => ("@fret(1)\ntemplate Fragment {\nbox {\n", "\n}\n}\n"),
-            K::Theme => ("@fret(1)\ntheme fragment {\n", "\n}\n"),
-            K::LayerBlock => ("@fret(1)\nlayer base {\n", "\n}\n"),
-            K::InlineStyle | K::SharedStyle => ("@fret(1)\nstyle (box) {\n", "\n}\n"),
-            K::Handler | K::IfHandler => (
-                "@fret(1)\ntemplate Fragment { box { on click => {\n",
-                "\n}\n}\n}\n",
-            ),
-            K::Slot | K::IfNode | K::ForNode | K::NodeArm => {
-                ("@fret(1)\ntemplate Fragment { if (true) {\n", "\n}\n}\n")
-            }
-            K::MatchNode => ("@fret(1)\ntemplate Fragment { match (true) {\n", "\n}\n}\n"),
+            K::Module => ("", "\n"),
+            K::ComponentBody => ("component Fragment() {\n", "\n}\n"),
+            K::NodeBody => ("component Fragment() { row {\n", "\n} }\n"),
+            K::CompParams => ("component Fragment(", "\n) {}\n"),
+            K::Actuals => ("component Fragment() { row(", "\n) }\n"),
+            K::Body => ("component Fragment() { if true {\n", "\n} }\n"),
+            K::MatchNode => ("component Fragment() { match true {\n", "\n} }\n"),
+            K::Theme | K::ThemeGroup => ("theme fragment for Sample {\n", "\n}\n"),
+            K::Tokens | K::TokenGroup => ("tokens Fragment {\n", "\n}\n"),
+            K::SkinBody => ("skin Fragment {\n", "\n}\n"),
+            K::SkinLeafBody | K::WhenBlock => ("skin Fragment { part leaf {\n", "\n} }\n"),
+            K::ModBody => ("@mod override Fragment {\n", "\n}\n"),
+            K::ModPartBody => ("@mod override Fragment { part leaf {\n", "\n} }\n"),
+            K::Keyframes => ("keyframes fragment {\n", "\n}\n"),
+            K::Frame => ("keyframes fragment { from {\n", "\n} }\n"),
+            K::Keymap => ("keymap {\n", "\n}\n"),
+            K::Enum => ("enum Fragment {", "\n}\n"),
+            K::Struct => ("struct Fragment {\n", "\n}\n"),
             K::Choreo => (
-                "@fret(1)\ntemplate Fragment { choreography mode (true) {\n",
-                "\n}\n}\n",
+                "component Fragment() { choreography mode(true) {\n",
+                "\n} }\n",
             ),
-            K::StandaloneBlock if key(parent).as_deref() == Some("style-facts") => {
-                ("@fret(1)\n@style-facts {\n", "\n}\n")
-            }
-            K::Keyframes => ("@fret(1)\nkeyframes fragment {\n", "\n}\n"),
-            K::Frame => ("@fret(1)\nkeyframes fragment { from {\n", "\n}\n}\n"),
-            K::Keymap => ("@fret(1)\nkeymap {\n", "\n}\n"),
+            K::Edge => (
+                "component Fragment() { choreography mode(true) { from * -> true {\n",
+                "\n} } }\n",
+            ),
+            K::MotionTarget => (
+                "component Fragment() { choreography mode(true) { from * -> true { &target {\n",
+                "\n} } } }\n",
+            ),
             K::CommandContext => (
-                "@fret(1)\ntemplate Fragment { box { command-context {\n",
-                "\n}\n}\n}\n",
+                "component Fragment() { row { command_context {\n",
+                "\n} } }\n",
             ),
-            K::StandaloneBlock if key(parent).as_deref() == Some("tokens") => {
-                ("@fret(1)\n@tokens {\n", "\n}\n")
-            }
+            K::Handler => ("component Fragment() { row { on press => {\n", "\n} } }\n"),
+            K::MatchHandler => (
+                "component Fragment() { row { on press => { match true {\n",
+                "\n} } } }\n",
+            ),
+            K::RecordExpr => ("const fragment: Int = {", "\n}\n"),
             _ => return Err(conflict("unsupported declaration list")),
         };
         Self::wrapped(text, prefix, suffix, is_list_item)
     }
 
-    pub(super) fn rich_text_inline(text: &str) -> Result<Self> {
-        Self::wrapped(
-            text,
-            "@fret(1)\ntemplate Fragment { rich_text(t(\"message\", inline: {",
-            "\n})) }\n",
-            is_rich_text_inline,
-        )
-    }
-
-    pub(super) fn export_part(text: &str) -> Result<Self> {
-        Self::wrapped(
-            text,
-            "@fret(1)\ntemplate Fragment { box ",
-            "\n}\n",
-            |node| node.kind() == K::ExportPart,
-        )
+    pub(super) fn part_spec(text: &str) -> Result<Self> {
+        Self::wrapped(text, "component Fragment() { row ", "\n}\n", |node| {
+            node.kind() == K::PartSpec
+        })
     }
 
     pub(super) fn property(text: &str) -> Result<Self> {
-        Self::wrapped(
-            text,
-            "@fret(1)\ntemplate Fragment { box {\n",
-            "\n}\n}\n",
-            |node| node.kind() == K::Property,
-        )
+        Self::wrapped(text, "skin Fragment {\n", "\n}\n", |node| {
+            node.kind() == K::Property
+        })
+    }
+
+    pub(super) fn record_field(text: &str) -> Result<Self> {
+        Self::wrapped(text, "const fragment: Int = {", "\n}\n", |node| {
+            node.kind() == K::RecordField
+        })
     }
 
     pub(super) fn actual(text: &str) -> Result<Self> {
-        Self::wrapped(
-            text,
-            "@fret(1)\ntemplate Fragment { box(",
-            ")\n}\n",
-            |node| node.kind() == K::Actual,
-        )
+        Self::wrapped(text, "component Fragment() { row(", "\n) }\n", |node| {
+            node.kind() == K::Actual
+        })
     }
 
     pub(super) fn attachment(owner: K, text: &str) -> Result<Self> {
         let (prefix, suffix) = match owner {
-            K::Node => ("@fret(1)\ntemplate Fragment { box ", "\n}\n"),
-            K::Template => ("@fret(1)\ntemplate Fragment ", " {}\n"),
-            K::Param => ("@fret(1)\ntemplate Fragment { param value: Bool ", "\n}\n"),
-            K::Extern => ("@fret(1)\nextern value: Bool ", "\n"),
-            K::State => ("@fret(1)\nstate value: Bool = true ", "\n"),
-            K::Action => ("@fret(1)\naction value() ", "\n"),
-            K::Theme => ("@fret(1)\ntheme fragment ", " {}\n"),
-            K::InlineStyle | K::SharedStyle => ("@fret(1)\nstyle (box) ", " {}\n"),
+            K::Node => ("component Fragment() { row ", "\n}\n"),
+            K::IfNode => ("component Fragment() { if true ", " {} }\n"),
+            K::MatchNode => ("component Fragment() { match true ", " { _ => {} } }\n"),
+            K::NodeArm => ("component Fragment() { match true { _ => ", " {} } }\n"),
+            K::ForSource => ("component Fragment() { for item in ", " {} }\n"),
+            K::ForNode => (
+                "component Fragment() { for outer in [1] key outer { for item in [2] key item ",
+                " {} } }\n",
+            ),
             _ => return Err(conflict("unsupported attachment owner")),
         };
         Self::wrapped(text, prefix, suffix, |node| {
             node.kind() == K::DirectiveAttachment
         })
+    }
+
+    pub(super) fn suffix(owner: K, text: &str) -> Result<Self> {
+        let (prefix, suffix) = match owner {
+            K::Param => ("component Fragment(value: Bool ", ") {}\n"),
+            K::SkinParam => ("skin Fragment(value: Bool ", ") {}\n"),
+            K::PartSpec => ("component Fragment() { row as part item ", "\n}\n"),
+            _ => ("component Fragment() ", " {}\n"),
+        };
+        Self::wrapped(text, prefix, suffix, |node| node.kind() == K::DeclSuffix)
     }
 
     fn wrapped(
@@ -264,9 +302,11 @@ impl Fragment {
         suffix: &str,
         accept: impl Fn(&SyntaxNode) -> bool,
     ) -> Result<Self> {
-        let source = format!("{prefix}{text}{suffix}");
+        let header = "@fret(1)\n";
+        let source = format!("{header}{prefix}{text}{suffix}");
         let parsed = strict(&source)?;
-        let range = TextRange::new(prefix.len() as u32, (prefix.len() + text.len()) as u32);
+        let start = header.len() + prefix.len();
+        let range = TextRange::new(start as u32, (start + text.len()) as u32);
         let root = parsed.root();
         let mut matches = root.descendants().filter(|node| {
             if !accept(node) || node.range().start < range.start || node.range().start >= range.end
@@ -320,18 +360,6 @@ impl Planner<'_> {
         let range = declaration_range(old);
         let edits = declaration_edits(old, new);
         self.record(input, range, edits)
-    }
-
-    pub(super) fn print_fragment(&self, fragment: &Fragment) -> Result<String> {
-        let text = declaration(&fragment.node);
-        let parsed = match fragment.node.kind() {
-            K::Property | K::Node | K::On | K::Slot => fret_syntax::parse_body_item(text),
-            K::State | K::Computed => fret_syntax::parse_top_item(text),
-            _ => return Ok(text.into()),
-        };
-        let printed =
-            format_fragment(&check_parse(parsed)?).map_err(|error| conflict(error.to_string()))?;
-        Ok(printed)
     }
 }
 
@@ -436,4 +464,80 @@ fn declaration_edits(old: &SyntaxNode, new: &SyntaxNode) -> Vec<TextEdit> {
     }
     emit(old_cursor, end_old, new_cursor, end_new);
     edits
+}
+
+fn minimize_edit(start: usize, old: &str, new: &str) -> Option<TextEdit> {
+    if old == new {
+        return None;
+    }
+    let mut prefix = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(old, new)| old == new)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum::<usize>();
+    if splits_crlf(old, prefix) || splits_crlf(new, prefix) {
+        prefix -= 1;
+    }
+    let mut suffix = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(old, new)| old == new)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum::<usize>();
+    if splits_crlf(old, old.len() - suffix) || splits_crlf(new, new.len() - suffix) {
+        suffix -= 1;
+    }
+    Some(TextEdit {
+        start: start + prefix,
+        end: start + old.len() - suffix,
+        replacement: new[prefix..new.len() - suffix].to_owned(),
+    })
+}
+
+// LSP positions cannot address the boundary between CR and LF.
+fn splits_crlf(text: &str, at: usize) -> bool {
+    at > 0 && text.as_bytes().get(at - 1..=at) == Some(b"\r\n")
+}
+
+/// The item, contiguous leading docs and same-line trailing comments.
+pub(super) fn owned_item_range(node: &SyntaxNode) -> TextRange {
+    let core = declaration_range(node);
+    let start = node
+        .leading_doc_comments()
+        .first()
+        .map_or(core.start, |doc| doc.range().start);
+    let parent = node.parent().unwrap_or(node);
+    let mut leaves = Vec::new();
+    flatten(parent, &mut leaves);
+    let mut end = core.end;
+    for token in leaves
+        .iter()
+        .skip_while(|token| token.range().start < core.end)
+    {
+        match token.kind() {
+            K::Whitespace | K::Semicolon => {}
+            K::LineComment | K::DocComment | K::BlockComment => {
+                end = token.range().end;
+                if token.text().contains('\n') {
+                    break;
+                }
+            }
+            _ => break,
+        }
+        if token.kind() == K::Semicolon {
+            end = token.range().end;
+        }
+    }
+    TextRange::new(start, end)
+}
+
+pub(super) fn comma_list(node: &SyntaxNode) -> bool {
+    node.parent().is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            K::RecordExpr | K::Actuals | K::CompParams | K::Enum
+        )
+    })
 }

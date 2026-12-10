@@ -85,7 +85,12 @@ impl SymbolKind {
                 | Self::Context
                 | Self::Constant
                 | Self::Function
+                | Self::Action
+                | Self::Extern
+                | Self::Skin
                 | Self::Theme
+                | Self::TokenSchema
+                | Self::TokenAlias
                 | Self::Keyframes
         )
     }
@@ -97,22 +102,26 @@ impl ReferenceKind {
         match self {
             Self::ImportAlias => symbol == S::ImportAlias,
             Self::ImportItem => symbol.module_symbol(),
-            Self::Node | Self::Selector => symbol == S::Template,
+            Self::Node => symbol == S::Template,
             Self::Value => symbol.is_value() || symbol == S::Action,
             Self::Constant => symbol == S::Constant,
             Self::Write => symbol.is_value() && symbol != S::Constant,
             Self::Call => matches!(symbol, S::Function | S::Action),
-            Self::Action => matches!(symbol, S::Action | S::Param),
+            Self::Action => symbol == S::Action,
             Self::Handle => symbol == S::Handle,
+            Self::TokenRoot => matches!(symbol, S::TokenSchema | S::TokenAlias),
             Self::Token => symbol == S::Token,
             Self::Type | Self::TypeQualifier => symbol.is_type(),
             Self::EnumCase => symbol == S::EnumCase,
             Self::Context => symbol == S::Context,
+            Self::Skin => symbol == S::Skin,
             Self::Theme => symbol == S::Theme,
             Self::Keyframes => symbol == S::Keyframes,
             Self::Param => symbol == S::Param,
-            Self::PublicPart => symbol == S::PublicPart,
-            Self::PartExport => matches!(symbol, S::PrivatePart | S::PublicPart),
+            Self::Event => symbol == S::Event,
+            Self::Output => symbol == S::Output,
+            Self::Slot => symbol == S::Slot,
+            Self::PublicPart | Self::PartExport => symbol == S::PublicPart,
         }
     }
 }
@@ -190,8 +199,9 @@ impl DocumentIndex {
         resolve: &impl Fn(&DocumentIndex, &str) -> Option<&'a DocumentIndex>,
         use_local: impl Fn(&Symbol) -> bool,
     ) -> Result<Option<(SymbolSite<'a>, SymbolSite<'a>)>, RenameError> {
+        use ReferenceKind as R;
         let span = reference.span.bytes;
-        if reference.kind == ReferenceKind::ImportItem {
+        if reference.kind == R::ImportItem {
             return Ok(self
                 .imported_item(span, resolve)
                 .map(|item| (item.declaration, item.binding)));
@@ -240,7 +250,83 @@ impl DocumentIndex {
             }
             Ok(Some((first.declaration, first.binding)))
         };
-        if reference.kind != ReferenceKind::EnumCase
+        if reference.kind == R::Token
+            || reference.kind == R::TokenRoot
+                && lookup(R::TokenRoot, qualifier, &reference.name)?.is_none()
+        {
+            let owner = reference
+                .owner
+                .as_deref()
+                .map_or_else(|| qualified(qualifier, &reference.name), str::to_owned);
+            if matches!(owner.as_str(), "view" | "env") {
+                return Ok(None);
+            }
+            let (prefix, name) = split_owner(&owner);
+            let schema = lookup(R::TokenRoot, prefix, name)?.map(|(site, _)| site);
+            let (schema, alias) = if schema.is_some() {
+                (schema, None)
+            } else {
+                let alias = lookup(R::ImportAlias, prefix, name)?;
+                let prefix = format!("{owner}::");
+                let mut visible =
+                    self.imported_symbols(offset, resolve)
+                        .into_iter()
+                        .filter(|item| {
+                            item.declaration.symbol().kind == SymbolKind::TokenSchema
+                                && item
+                                    .spelling
+                                    .strip_prefix(&prefix)
+                                    .is_some_and(|suffix| !suffix.contains("::"))
+                        });
+                let schema = visible.next().map(|item| item.declaration);
+                if visible.next().is_some() {
+                    return Ok(None);
+                }
+                (schema, alias)
+            };
+            let Some(schema) = schema else {
+                return Ok(None);
+            };
+            return if reference.kind == R::TokenRoot {
+                Ok(alias)
+            } else {
+                member_of(schema, R::Token, &reference.name)
+            };
+        }
+        if let Some(owner) = reference.owner.as_deref()
+            && matches!(
+                reference.kind,
+                R::Param | R::Event | R::Output | R::Slot | R::PublicPart | R::PartExport
+            )
+        {
+            let handle_owner;
+            let owner = if let Some(handle) = owner.strip_prefix('&') {
+                let Some((site, _)) = lookup(R::Handle, None, handle)? else {
+                    return Ok(None);
+                };
+                let Some(name) = site
+                    .syntax()
+                    .as_ref()
+                    .and_then(|node| node.parent())
+                    .and_then(super::index::name)
+                else {
+                    return Ok(None);
+                };
+                handle_owner = name;
+                handle_owner.as_str()
+            } else {
+                owner
+            };
+            let (prefix, name) = split_owner(owner);
+            let mut target = lookup(R::Node, prefix, name)?;
+            if target.is_none() && reference.kind == R::Param {
+                target = lookup(R::Skin, prefix, name)?;
+            }
+            return target.map_or(Ok(None), |(site, _)| {
+                member_of(site, reference.kind, &reference.name)
+            });
+        }
+        if reference.kind != R::EnumCase
             && let Some(found) = lookup(reference.kind, qualifier, &reference.name)?
         {
             return Ok(Some(found));
@@ -350,9 +436,8 @@ impl<'a, 'r, F: Fn(&DocumentIndex, &str) -> Option<&'a DocumentIndex>> Imports<'
             .enumerate()
             .filter_map(|(id, symbol)| {
                 if symbol.visibility == Visibility::Private
-                    || symbol.scope != module && symbol.kind != SymbolKind::Token
-                    || !(symbol.kind.module_symbol()
-                        || matches!(symbol.kind, SymbolKind::Token | SymbolKind::ImportAlias))
+                    || symbol.scope != module
+                    || !(symbol.kind.module_symbol() || symbol.kind == SymbolKind::ImportAlias)
                 {
                     return None;
                 }
@@ -417,6 +502,39 @@ fn selectable_exports<'a, 'items>(
 
 fn qualified(prefix: Option<&str>, name: &str) -> String {
     prefix.map_or_else(|| name.to_owned(), |prefix| format!("{prefix}::{name}"))
+}
+
+fn split_owner(owner: &str) -> (Option<&str>, &str) {
+    owner
+        .rsplit_once("::")
+        .map_or((None, owner), |(prefix, name)| (Some(prefix), name))
+}
+
+fn member_of<'a>(
+    site: SymbolSite<'a>,
+    kind: ReferenceKind,
+    name: &str,
+) -> Result<Option<(SymbolSite<'a>, SymbolSite<'a>)>, RenameError> {
+    let scope = site.symbol().declaration.bytes;
+    let mut candidates = site
+        .index
+        .symbols()
+        .iter()
+        .enumerate()
+        .filter(|(_, symbol)| {
+            symbol.name == name && kind.accepts(symbol.kind) && symbol.scope == scope
+        });
+    let Some((id, _)) = candidates.next() else {
+        return Ok(None);
+    };
+    if candidates.next().is_some() {
+        return Err(RenameError::Ambiguous);
+    }
+    let member = SymbolSite {
+        index: site.index,
+        id,
+    };
+    Ok(Some((member, member)))
 }
 
 fn same_package(from: &str, target: &str) -> bool {

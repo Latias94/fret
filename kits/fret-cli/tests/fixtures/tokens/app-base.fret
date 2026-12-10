@@ -1,4 +1,3 @@
 @fret(1)
 
-export import "@fret-ui/app/core.fret"
-export import "@fret-ui/app/themes/light.fret"
+export import { Button } from "@fret_ui/app/components/button.fret"

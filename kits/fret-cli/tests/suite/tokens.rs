@@ -1,10 +1,7 @@
 use std::{fs, io::BufReader, path::Path, process::Command};
 
-use fret_data::{
-    PathId,
-    expr::{CompiledExpr, EvalScratch},
-};
-use fret_render::Color;
+use fret_data::runtime::FretBundle;
+use fret_render::{Color, oklab_to_linear_srgb};
 use serde_json::Value;
 
 fn fret(dir: &Path, args: &[&str], success: bool) -> String {
@@ -27,45 +24,54 @@ fn check(dir: &Path, path: &str, success: bool) -> Value {
     serde_json::from_str(&fret(dir, &["tokens", "check", path, "--json"], success)).unwrap()
 }
 
-fn color(source: &str) -> Color {
-    CompiledExpr::compile_expr(source, |_| PathId::LOCALE_REV)
-        .unwrap()
-        .evaluate(&[], None, &mut EvalScratch::default(), None)
-        .as_color()
-        .unwrap()
-}
-
 #[test]
 fn wcag_option_applies_to_text_in_every_theme() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let help = fret(dir, &["tokens", "check", "--help"], true);
     assert!(help.contains("--wcag <aa|aaa>"), "{help}");
+    fs::create_dir(dir.join("src")).unwrap();
     fs::write(
-        dir.join("theme.fret"),
+        dir.join("fret.toml"),
+        "[package]\nname = 'contrast'\nversion = '0.1.0'\nrole = 'app'\nentry = 'src/theme.fret'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/theme.fret"),
         r#"@fret(1)
-@tokens {
-    export surface.base: Color = #fff
-    export text.primary: Color = #666
-    export text.disabled: Color = #666
-    export border.strong: Color = #666
+
+export tokens Palette {
+    surface { base: Color = #fff }
+    text {
+        primary: Color = #666
+        disabled: Color = $Palette.text.primary
+    }
+    border { strong: Color = #666 }
 }
-theme high_contrast @theme(contrast: true) {
-    @tokens { text.primary: #666 }
+export theme light for Palette {}
+export theme high_contrast for Palette extends light {
+    text { primary = #666 }
 }
 "#,
     )
     .unwrap();
-    assert_eq!(check(dir, "theme.fret", false)["status"], "failed");
+    assert_eq!(check(dir, "src/theme.fret", false)["status"], "failed");
     for (level, minimum, success) in [("aa", 4.5, true), ("aaa", 7.0, false)] {
         let output = fret(
             dir,
-            &["tokens", "check", "theme.fret", "--wcag", level, "--json"],
+            &[
+                "tokens",
+                "check",
+                "src/theme.fret",
+                "--wcag",
+                level,
+                "--json",
+            ],
             success,
         );
         let report: Value = serde_json::from_str(&output).unwrap();
         let pairs = report["pairs"].as_array().unwrap();
-        for (theme, disabled) in [("base", 3.0), ("high-contrast", 4.5)] {
+        for (theme, disabled) in [("light", 3.0), ("high-contrast", 4.5)] {
             for (rule, expected) in [
                 ("text", minimum),
                 ("disabled-text", disabled),
@@ -79,6 +85,31 @@ theme high_contrast @theme(contrast: true) {
             }
         }
     }
+    let report: Value = serde_json::from_str(&fret(
+        dir,
+        &[
+            "tokens",
+            "check",
+            "src/theme.fret",
+            "--wcag",
+            "aa",
+            "--apca-threshold",
+            "100",
+            "--json",
+        ],
+        false,
+    ))
+    .unwrap();
+    let pair = report["pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pair| pair["theme"] == "light" && pair["rule"] == "text")
+        .unwrap();
+    assert_eq!(pair["status"], "failed", "{pair}");
+    assert_eq!(pair["min_lc"], 100.0, "{pair}");
+    assert!(pair["cr"].as_f64().unwrap() >= 4.5, "{pair}");
+    assert!(pair["lc"].as_f64().unwrap().abs() < 100.0, "{pair}");
 }
 
 #[test]
@@ -110,7 +141,10 @@ fn failed_wcag_pairs_suggest_the_nearest_passing_lightness() {
             ratio(Color::from_hex(lit).unwrap()) >= minimum,
             "{suggestion}"
         );
-        assert!(ratio(color(&format!("oklch({}, 0.08, 245)", lightness + 0.003))) < minimum);
+        let hue = 245_f64.to_radians();
+        let [r, g, b] =
+            oklab_to_linear_srgb([lightness + 0.003, 0.08 * hue.cos(), 0.08 * hue.sin()]);
+        assert!(ratio(Color::from_linear(r as f32, g as f32, b as f32, 1.0)) < minimum);
     }
     assert!(
         pairs
@@ -160,7 +194,7 @@ fn derives_distinct_semantic_states_that_pass_the_contrast_gate() {
                     .iter()
                     .find(|pair| {
                         pair["theme"] == mode
-                            && pair["foreground"] == "text.on-accent"
+                            && pair["foreground"] == "text.on_accent"
                             && pair["background"] == background
                     })
                     .unwrap()
@@ -201,22 +235,13 @@ fn imports_shadcn_cssvars_as_app_semantic_color_layers() {
         true,
     );
     let source = fs::read_to_string(dir.join("brand.fret")).unwrap();
-    let blueprint = fret_data::parse_blueprint(&source).unwrap();
-    blueprint.compile(&[]).unwrap();
-    assert!(source.contains("surface.base: Color = #f6fbff"), "{source}");
-    assert!(
-        source.contains("text.on-accent: Color = #ffffff"),
-        "{source}"
-    );
-    assert!(
-        source.contains("border.focus: Color = #1670cabf"),
-        "{source}"
-    );
-    assert!(
-        source.contains("theme dark @theme(palette: \"dark\")"),
-        "{source}"
-    );
-    assert!(source.contains("surface.base: #101828"), "{source}");
+    FretBundle::compile_single_module(&source).unwrap();
+    assert!(source.contains("export tokens AppPalette"), "{source}");
+    assert!(source.contains("base: Color = #f6fbff"), "{source}");
+    assert!(source.contains("on_accent: Color = #ffffff"), "{source}");
+    assert!(source.contains("focus: Color = #1670cabf"), "{source}");
+    assert!(source.contains("theme dark for AppPalette"), "{source}");
+    assert!(source.contains("base = #101828"), "{source}");
     assert!(!source.contains("chart-1"), "{source}");
 
     fs::write(
@@ -237,13 +262,20 @@ fn imports_shadcn_cssvars_as_app_semantic_color_layers() {
 fn imported_and_derived_palettes_color_the_builtin_app_button() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
+    let project = dir.join("preview");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("fret.toml"),
+        "[package]\nname = 'brand_preview'\nversion = '0.1.0'\nrole = 'app'\nentry = 'src/app-button.fret'\n\n[dependencies]\n\"@fret_ui/app\" = '1.0.0'\n",
+    )
+    .unwrap();
     for (name, source) in [
         (
-            "app-base.fret",
+            "src/app-base.fret",
             include_str!("../fixtures/tokens/app-base.fret"),
         ),
         (
-            "app-button.fret",
+            "src/app-button.fret",
             include_str!("../fixtures/tokens/app-button.fret"),
         ),
         (
@@ -251,7 +283,11 @@ fn imported_and_derived_palettes_color_the_builtin_app_button() {
             include_str!("../fixtures/tokens/shadcn.json"),
         ),
     ] {
-        fs::write(dir.join(name), source).unwrap();
+        if name.ends_with(".fret") {
+            fs::write(project.join(name), source).unwrap();
+        } else {
+            fs::write(dir.join(name), source).unwrap();
+        }
     }
 
     fret(
@@ -263,12 +299,12 @@ fn imported_and_derived_palettes_color_the_builtin_app_button() {
             "shadcn",
             "shadcn.json",
             "-o",
-            "brand.fret",
+            "preview/src/brand.fret",
         ],
         true,
     );
     assert_app_button_fills(
-        dir,
+        &project,
         ["#0068a5", "#80c5ff"].map(|hex| Color::from_hex(hex).unwrap()),
     );
 
@@ -294,29 +330,31 @@ fn imported_and_derived_palettes_color_the_builtin_app_button() {
             .iter()
             .find(|pair| {
                 pair["theme"] == mode
-                    && pair["foreground"] == "text.on-accent"
+                    && pair["foreground"] == "text.on_accent"
                     && pair["background"] == "accent.primary"
             })
             .unwrap();
         serde_json::from_value::<Color>(pair["background_color"].clone()).unwrap()
     });
     assert_ne!(fills[0], fills[1]);
-    assert_app_button_fills(dir, fills);
+    fs::copy(dir.join("brand.fret"), project.join("src/brand.fret")).unwrap();
+    assert_app_button_fills(&project, fills);
 }
 
 fn assert_app_button_fills(dir: &Path, fills: [Color; 2]) {
-    for (mode, fill) in ["light", "dark"].into_iter().zip(fills) {
+    for ((mode, entry), fill) in [("light", "LightButton"), ("dark", "DarkButton")]
+        .into_iter()
+        .zip(fills)
+    {
         let image = format!("button-{mode}.png");
         let report = fret(
             dir,
             &[
                 "preview",
-                "app-button.fret",
+                "src/app-button.fret",
                 "--builtin",
                 "--entry",
-                "Main",
-                "--theme",
-                mode,
+                entry,
                 "--backend",
                 "cpu",
                 "--size",
@@ -390,12 +428,9 @@ fn cli_round_trips_all_dtcg_modes_and_selects_one_by_name() {
     );
     assert!(source.is_empty());
     let source = fs::read_to_string(dir.join("mode.fret")).unwrap();
-    fret_data::parse_blueprint(&source)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
-    assert!(source.contains("palette.brand: #cc3300bf"), "{source}");
-    assert!(source.contains("palette.brand-opacity: 0.875"), "{source}");
+    FretBundle::compile_single_module(&source).unwrap();
+    assert!(source.contains("brand: Color = #cc3300bf"), "{source}");
+    assert!(source.contains("\"brand-opacity\" = 0.875"), "{source}");
     let exported = fret(
         dir,
         &[
@@ -431,10 +466,13 @@ fn cli_round_trips_all_dtcg_modes_and_selects_one_by_name() {
     assert_eq!(dark["outline"], base["outline"]);
     let authored = fret(dir, &["tokens", "dtcg-to-fret", "modes.json"], true);
     assert!(
-        authored.contains("@theme(palette: \"light\")"),
+        authored.contains("theme dtcg_theme_4c69676874 for DtcgTokens"),
         "{authored}"
     );
-    assert!(authored.contains("@theme(palette: \"dark\")"), "{authored}");
+    assert!(
+        authored.contains("theme dtcg_theme_4461726b for DtcgTokens"),
+        "{authored}"
+    );
     let selected = fret(
         dir,
         &["tokens", "fret-to-dtcg", "mode.fret", "--theme", "Dark"],
@@ -453,10 +491,13 @@ fn cli_round_trips_all_dtcg_modes_and_selects_one_by_name() {
         &["tokens", "dtcg-to-fret", "figma.json", "--theme", "Dark"],
         true,
     );
-    let selected = fret_data::parse_blueprint(&single).unwrap();
-    assert_eq!(selected.declarations("theme").count(), 1);
-    assert_eq!(selected.declarations("tokens").count(), 0);
-    assert!(single.contains("palette.brand-opacity: 0.875"), "{single}");
+    FretBundle::compile_single_module(&single).unwrap();
+    assert_eq!(single.matches("export theme ").count(), 1);
+    assert_eq!(single.matches("export tokens ").count(), 1);
+    assert!(
+        single.contains("\"brand-opacity\": Number = 0.875"),
+        "{single}"
+    );
     assert!(single.contains("0.734567890123456789"), "{single}");
     fret(
         dir,
@@ -487,9 +528,8 @@ fn tokens_studio_modes_use_selected_sets_and_precedence() {
         true,
     );
     let source = fs::read_to_string(dir.join("studio.fret")).unwrap();
-    let blueprint = fret_data::parse_blueprint(&source).unwrap();
-    assert_eq!(blueprint.declarations("theme").count(), 2);
-    blueprint.compile(&[]).unwrap();
+    assert_eq!(source.matches("export theme ").count(), 2);
+    FretBundle::compile_single_module(&source).unwrap();
 
     let output = fret(
         dir,
@@ -537,7 +577,7 @@ fn tokens_studio_modes_use_selected_sets_and_precedence() {
     );
     let round_trip = fs::read_to_string(dir.join("day.fret")).unwrap();
     assert!(
-        round_trip.contains("accent.primary: $(swatches.brand)"),
+        round_trip.contains("primary: Color = $DtcgMode") && round_trip.contains(".swatches.brand"),
         "{round_trip}"
     );
     let selected = fret(

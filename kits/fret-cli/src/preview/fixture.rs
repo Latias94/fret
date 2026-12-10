@@ -9,14 +9,17 @@ use fret_core::{
     text::{Blob, TextLayoutCache},
 };
 use fret_data::{
-    BlueprintError, ColorScheme, DataStore, PathOrigin, PropExpr, SurfaceEnvironment, UiBlueprint,
-    UiValue,
+    ColorScheme, DataStore, PathOrigin, PathPrivacy, SurfaceEnvironment, UiBlueprint, UiValue,
     blueprint::BlueprintManifest,
-    i18n::{L10nRequest, Localizer, PseudoLocalizer},
-    patch::MountedBlueprint,
+    i18n::{InputPrompt, L10nRequest, Localizer},
+    runtime::FretBundle,
 };
 use fret_render::{Color, TextureId};
 use fret_tooling::oracle::OracleRepro;
+use fret_tooling::syntax::{
+    ast::{self, AstNode as _},
+    decode_string_literal,
+};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -104,83 +107,14 @@ impl Fixture {
     }
 
     pub(super) fn environment(&self, viewport: ViewportMetrics) -> SurfaceEnvironment {
-        let mut env = SurfaceEnvironment::new(viewport, self.scale, self.scale);
+        let mut env = SurfaceEnvironment::new(viewport, self.scale, self.scale)
+            .with_font_scale(self.text_scale);
         env.color_scheme = Some(match self.theme {
             PreviewTheme::Light => ColorScheme::Light,
             PreviewTheme::Dark | PreviewTheme::HighContrast => ColorScheme::Dark,
         });
         env.high_contrast = matches!(self.theme, PreviewTheme::HighContrast);
         env
-    }
-
-    pub(super) fn apply_named_themes(
-        &self,
-        blueprint: &UiBlueprint,
-        mounted: &mut MountedBlueprint,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-    ) -> Result<(), BlueprintError> {
-        let is_contrast = |node: &fret_data::BlueprintNode| {
-            node.prop("high-contrast")
-                .is_some_and(|prop| matches!(prop.value, PropExpr::Literal(UiValue::Bool(true))))
-        };
-        let palette = match self.theme {
-            PreviewTheme::Light => "light",
-            PreviewTheme::Dark | PreviewTheme::HighContrast => "dark",
-        };
-        let mut scopes = BTreeMap::<_, Vec<_>>::new();
-        for theme in blueprint.declarations("theme") {
-            scopes
-                .entry(blueprint.namespace(theme.span.file_id))
-                .or_default()
-                .push(theme);
-        }
-        let qualified = |node: &fret_data::BlueprintNode| {
-            node.arg(0).and_then(|name| name.as_str()).map(|name| {
-                blueprint
-                    .canonical_name(node.span.file_id, name)
-                    .into_owned()
-                    .into()
-            })
-        };
-        let mut palettes = Vec::new();
-        let mut contrast = Vec::new();
-        for scoped in scopes.values() {
-            let themes = || scoped.iter().rev().copied();
-            let system_palette = themes().any(|node| {
-                node.prop("color-scheme").and_then(|prop| prop.as_str()) == Some(palette)
-            });
-            let named_palette = (!system_palette)
-                .then(|| {
-                    themes().find(|node| {
-                        node.arg(0).and_then(|arg| arg.as_str()) == Some(palette)
-                            && node.prop("color-scheme").is_none()
-                            && !is_contrast(node)
-                    })
-                })
-                .flatten();
-            palettes.extend(named_palette.and_then(qualified));
-            if matches!(self.theme, PreviewTheme::HighContrast) {
-                let system = themes().find(|node| is_contrast(node));
-                let named = themes().find(|node| {
-                    matches!(
-                        node.arg(0).and_then(|arg| arg.as_str()),
-                        Some("high-contrast" | "high_contrast")
-                    ) && node.prop("color-scheme").is_none()
-                });
-                // A manually selected palette must still be below the contrast overrides.
-                let selected = match system {
-                    Some(_) if named_palette.is_some() => system,
-                    None => named,
-                    Some(_) => None,
-                };
-                contrast.extend(selected.and_then(qualified));
-            }
-        }
-        if !palettes.is_empty() || !contrast.is_empty() {
-            mounted.set_themes(tree, store, palettes.into_iter().chain(contrast))?;
-        }
-        Ok(())
     }
 
     pub(super) fn rtl(&self) -> bool {
@@ -221,15 +155,9 @@ impl Fixture {
             revision,
             locale,
             direction,
-            pseudo: self.pseudo_l10n,
             lookups: Arc::clone(&lookups),
         };
-        let localizer: Box<dyn Localizer> = if self.pseudo_l10n {
-            Box::new(PseudoLocalizer::new(localizer, direction))
-        } else {
-            Box::new(localizer)
-        };
-        store.set_localizer(Some(localizer));
+        store.set_localizer(Some(Box::new(localizer)));
         lookups
     }
 }
@@ -238,8 +166,8 @@ pub(super) fn text_cache() -> TextLayoutCache {
     let mut text = TextLayoutCache::new();
     let mut builtin = fret_ui_assets::BuiltinAssetProvider::new();
     for uri in [
-        "@fret-ui/app/fonts/InterVariable.ttf",
-        "@fret-ui/app/fonts/JetBrainsMonoVariable.ttf",
+        "@fret_ui/app/fonts/InterVariable.ttf",
+        "@fret_ui/app/fonts/JetBrainsMonoVariable.ttf",
     ] {
         if let fret_data::asset::AssetStatus::Ready { bytes, .. } =
             fret_data::asset::AssetProvider::fetch(&mut builtin, uri)
@@ -261,7 +189,6 @@ struct FixtureLocalizer {
     revision: u64,
     locale: &'static str,
     direction: Direction,
-    pseudo: bool,
     lookups: Localizations,
 }
 
@@ -278,32 +205,16 @@ impl Localizer for FixtureLocalizer {
         self.direction
     }
 
-    fn format(&self, request: &L10nRequest<'_>, out: &mut String) -> bool {
-        let mut name = String::new();
-        if let Some(domain) = request.domain {
-            name.push_str(domain);
-            name.push_str("::");
-        }
-        name.push_str(request.key);
-        if let Some(attr) = request.attr {
-            name.push('.');
-            name.push_str(attr);
-        }
+    fn format(&self, _: &L10nRequest<'_>, _: &mut String) -> bool {
+        false
+    }
+
+    fn input_prompt(&self, action: &str, _: &str, _: bool) -> Option<InputPrompt> {
         self.lookups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(name);
-        if self.pseudo {
-            // A message key supplies representative text when the host catalog is absent.
-            out.push_str(request.key);
-            for (_, arg) in request.args() {
-                if let Some(value) = arg.as_str() {
-                    out.push(' ');
-                    out.push_str(value);
-                }
-            }
-        }
-        self.pseudo
+            .insert(action.to_owned());
+        None
     }
 }
 
@@ -313,18 +224,48 @@ pub(super) fn install_data(
     manifest: &BlueprintManifest,
     data: Option<&Value>,
 ) -> CliResult<BTreeSet<String>> {
-    let extern_types: BTreeMap<_, _> = blueprint
-        .declarations("extern")
-        .filter_map(|node| {
-            let name = node.arg(0)?.as_str()?;
-            let kind = node
-                .arg(1)
-                .or_else(|| node.prop("@type"))
-                .and_then(|entry| entry.as_str())?;
-            let nullable = node.prop("@nullable").is_some() || kind.ends_with('?');
-            Some((name, (kind, nullable)))
-        })
-        .collect();
+    let mut extern_types = BTreeMap::new();
+    for snapshot in &blueprint.source_snapshots {
+        let source = std::str::from_utf8(snapshot.bytes())?;
+        let Some(module) = super::source_module(source) else {
+            continue;
+        };
+        for declaration in module
+            .items()
+            .filter_map(|item| ast::Extern::cast(item.syntax().clone()))
+        {
+            let Some(symbol) = declaration.name().and_then(|name| name.segments().next()) else {
+                continue;
+            };
+            let name = declaration
+                .host_name()
+                .and_then(|token| decode_string_literal(token.text()))
+                .unwrap_or_else(|| symbol.text().to_owned());
+            let Some(mut ty) = declaration.type_expr().filter(|_| host_path(&name)) else {
+                continue;
+            };
+            let mut secret = declaration.is_secret();
+            if ty
+                .name()
+                .and_then(|name| name.segments().next())
+                .is_some_and(|name| name.text() == "Secret")
+            {
+                secret = true;
+                if let Some(inner) = ty.arguments().and_then(|args| args.types().next()) {
+                    ty = inner;
+                }
+            }
+            let kind = ty
+                .name()
+                .and_then(|name| name.segments().next())
+                .map(|token| token.text().to_owned());
+            let path = store.path(&name);
+            if secret {
+                let _ = store.set_privacy(path, PathPrivacy::Secret);
+            }
+            extern_types.insert(name, (kind, ty.is_nullable()));
+        }
+    }
     let mut supplied = BTreeSet::new();
     if let Some(data) = data {
         let values = data
@@ -351,7 +292,7 @@ pub(super) fn install_data(
             if !host_path(path) {
                 return Err(format!("preview data key {path:?} must name a host path").into());
             }
-            let kind = extern_types.get(path).map(|(kind, _)| *kind);
+            let kind = extern_types.get(path).and_then(|(kind, _)| kind.as_deref());
             let value = mock_value(value, kind)
                 .map_err(|error| format!("preview data {path:?}: {error}"))?;
             let id = store.path(path);
@@ -360,17 +301,14 @@ pub(super) fn install_data(
         }
     }
 
-    // Strict @fret(1) conditions and ternaries reject Null on non-nullable Bool externs.
-    // Seed unprovided host Bool paths with false without marking them supplied so
-    // missing_host_data still reports them as host_data coverage limits.
+    // Seed missing non-nullable conditions while keeping host_data coverage visible.
     for (path, (kind, nullable)) in extern_types {
         if !nullable
-            && kind.eq_ignore_ascii_case("bool")
-            && host_path(path)
-            && !supplied.contains(path)
-            && store.find_path(path).and_then(|id| store.get(id)).is_none()
+            && kind.as_deref() == Some("Bool")
+            && !supplied.contains(&path)
+            && let Some(id) = store.find_path(&path)
+            && store.get(id).is_none_or(|value| value == &UiValue::Null)
         {
-            let id = store.path(path);
             let _ = store.set(id, UiValue::Bool(false));
         }
     }
@@ -392,21 +330,23 @@ fn mock_value(value: &Value, kind: Option<&str>) -> CliResult<UiValue> {
         let parts = value.as_array().filter(|parts| parts.len() == size)?;
         parts.iter().map(scalar).collect::<Option<Vec<_>>>()
     };
-    let base_kind = kind.map(|kind| kind.trim_end_matches('?'));
-    let typed = match base_kind {
-        Some("float" | "Float" | "f32" | "f64") => number(value).map(UiValue::F64),
-        Some("vec2" | "Vec2") => vector(2)
+    let typed = match kind {
+        Some("Number" | "Ratio" | "RatioScale" | "Angle" | "Duration") => {
+            number(value).map(UiValue::F64)
+        }
+        Some("u64") => value.as_u64().map(UiValue::U64),
+        Some("Vec2") => vector(2)
             .and_then(|parts| parts.try_into().ok())
             .map(UiValue::Vec2),
-        Some("vec3" | "Vec3") => vector(3)
+        Some("Vec3") => vector(3)
             .and_then(|parts| parts.try_into().ok())
             .map(UiValue::Vec3),
-        Some("vec4" | "Vec4") => vector(4)
+        Some("Vec4") => vector(4)
             .and_then(|parts| parts.try_into().ok())
             .map(UiValue::Vec4),
-        Some("color" | "Color") => value.as_str().and_then(Color::from_hex).map(UiValue::Color),
-        Some("length" | "Length") => scalar(value).map(|value| UiValue::Length(Length::Px(value))),
-        Some("texture" | "Texture") => value
+        Some("Color") => value.as_str().and_then(Color::from_hex).map(UiValue::Color),
+        Some("Length") => scalar(value).map(|value| UiValue::Length(Length::Px(value))),
+        Some("Texture") => value
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
             .map(|id| UiValue::Texture(TextureId(id))),
@@ -472,6 +412,7 @@ pub(super) fn report_limits(
     report: &mut PreviewReport,
     missing: &BTreeSet<&str>,
     localizations: &Localizations,
+    bundle: Option<&FretBundle>,
 ) {
     for &name in missing {
         report.limit(RUNTIME_PHASES, "host_data", name, None);
@@ -480,6 +421,18 @@ pub(super) fn report_limits(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for lookup in lookups.iter() {
-        report.limit(RUNTIME_PHASES, "localization_catalog", lookup, None);
+        report.limit(RUNTIME_PHASES, "input_prompt", lookup, None);
+    }
+    if report.fixture.pseudo_l10n
+        && let Some(bundle) = bundle
+    {
+        let mut locales = (0..=u16::MAX)
+            .map_while(|id| bundle.locale(id))
+            .filter(|locale| !locale.is_empty())
+            .peekable();
+        let locale = report.fixture.locale;
+        if locales.peek().is_some() && !locales.any(|entry| entry.eq_ignore_ascii_case(locale)) {
+            report.limit(RUNTIME_PHASES, "localization_catalog", locale, None);
+        }
     }
 }

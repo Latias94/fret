@@ -10,44 +10,59 @@ impl Planner<'_> {
         expect: &PatchExpect,
         replacement: &str,
     ) -> Result<()> {
-        let (name, actual) = match slot {
+        let (path, actual) = match slot {
             PatchPropertySlot::Bare { property } => (property, false),
             PatchPropertySlot::Actual { property } => (property, true),
         };
-        if !matches!(
-            target.node.kind(),
-            K::Node | K::SharedStyle | K::InlineStyle
-        ) || actual && target.node.kind() != K::Node
-        {
-            return Err(conflict("property slot requires a node or a style rule"));
+        let mut segments = path.split('.');
+        let property = segments
+            .next()
+            .filter(|name| fret_syntax::is_value_name(name))
+            .ok_or_else(|| conflict("expected a property key"))?;
+        let fields: Vec<_> = segments.collect();
+        if !fields.iter().all(|name| fret_syntax::is_value_name(name)) {
+            return Err(conflict("invalid record field path"));
         }
-        let canonical = self.canonical(target, name)?;
-        self.claim_slot(target, SlotFamily::Property, &canonical)?;
-        let mut matching = Vec::new();
-        let actuals = child(&target.node, K::Actuals);
-        for node in property_nodes(&target.node) {
-            if let Some(key) = property_name(&node)
-                && self.canonical(target, &key)? == canonical
+        let body =
+            if actual {
+                if target.node.kind() != K::Node {
+                    return Err(conflict("named arguments require a node"));
+                }
+                child(&target.node, K::Actuals)
+            } else {
+                Some(property_body(&target.node).ok_or_else(|| {
+                    conflict("bare properties require a skin, when, part, or frame")
+                })?)
+            };
+        let list = body.as_ref();
+        let property_name = self.canonical(target, property)?;
+        let mut candidates = Vec::new();
+        for node in list
+            .into_iter()
+            .flat_map(SyntaxNode::children)
+            .filter(|node| node.kind() == if actual { K::Actual } else { K::Property })
+        {
+            if let Some(key) = key(&node)
+                && self.canonical(target, &key)? == property_name
             {
-                matching.push(node);
+                candidates.push(node);
             }
         }
-        let old = slot_candidate(matching)?;
-        if old
-            .as_ref()
-            .is_some_and(|node| node.kind() != if actual { K::Actual } else { K::Property })
-        {
-            return Err(conflict("canonical slot exists in another binding site"));
+        let old = slot_candidate(candidates)?;
+        if !fields.is_empty() {
+            let old = old.ok_or_else(|| conflict("record property is missing"))?;
+            return self.record_property(target, &old, &fields, expect, replacement);
         }
+        self.claim_slot(target, SlotFamily::Property, &property_name)?;
         check_expect(old.as_ref(), expect, true)?;
         let fragment = if actual {
             Fragment::actual(replacement)?
         } else {
             Fragment::property(replacement)?
         };
-        let new_name = property_name(&fragment.node)
-            .ok_or_else(|| conflict("replacement must name a property"))?;
-        if self.canonical(target, &new_name)? != canonical {
+        let new_name =
+            key(&fragment.node).ok_or_else(|| conflict("replacement must name a property"))?;
+        if self.canonical(target, &new_name)? != property_name {
             return Err(conflict(
                 "replacement changes the addressed canonical property",
             ));
@@ -55,35 +70,92 @@ impl Planner<'_> {
         if let Some(old) = old {
             return self.replace_syntax(&target.input, &old, &fragment.node);
         }
-        let text = self.print_fragment(&fragment)?;
+        let text = declaration(&fragment.node);
         if actual {
-            if let Some(actuals) = actuals {
-                let close = closing_token(&actuals, K::RParen)?;
-                let previous = actuals
-                    .children_with_tokens()
-                    .filter(|element| !element.kind().is_trivia() && element.range().start < close)
-                    .last();
-                let separator = if previous
-                    .as_ref()
-                    .is_some_and(|token| matches!(token.kind(), K::LParen | K::Comma))
-                {
-                    ""
-                } else {
-                    ", "
-                };
-                let edit = format!("{separator}{text}");
-                self.insert_at(&target.input, close, edit)
+            if let Some(list) = list {
+                self.append_comma(&target.input, list, K::RParen, text)
             } else {
-                let offset = child(&target.node, K::Ref)
-                    .or_else(|| child(&target.node, K::Name))
+                let end = target
+                    .node
+                    .children()
+                    .filter(|node| matches!(node.kind(), K::Ref | K::Name))
+                    .last()
                     .ok_or_else(|| conflict("node has no name"))?
                     .range()
                     .end;
-                self.insert_at(&target.input, offset, format!("({text})"))
+                self.insert_at(&target.input, end, format!("({text})"))
             }
         } else {
-            self.append_body(target, &text)
+            self.append_to_list(
+                &target.input,
+                list.ok_or_else(|| conflict("missing property body"))?,
+                text,
+            )
         }
+    }
+
+    fn record_property(
+        &mut self,
+        target: &Resolved,
+        root_property: &SyntaxNode,
+        fields: &[&str],
+        expect: &PatchExpect,
+        replacement: &str,
+    ) -> Result<()> {
+        let mut record = record_value(root_property)
+            .ok_or_else(|| conflict("property has no explicit record value"))?;
+        let Some((field, parents)) = fields.split_last() else {
+            return Err(conflict("expected a record field"));
+        };
+        for parent in parents {
+            let old =
+                find_field(&record, parent)?.ok_or_else(|| conflict("record path is missing"))?;
+            record = record_value(&old)
+                .ok_or_else(|| conflict("record path crosses a non-record value"))?;
+        }
+        let old = find_field(&record, field)?;
+        let location = Resolved {
+            input: target.input.clone(),
+            node: record.clone(),
+        };
+        self.claim_slot(&location, SlotFamily::Property, field)?;
+        check_expect(old.as_ref(), expect, false)?;
+        let fragment = Fragment::record_field(replacement)?;
+        if key(&fragment.node).as_deref() != Some(*field) {
+            return Err(conflict("replacement changes the addressed record field"));
+        }
+        if let Some(old) = old {
+            self.replace_syntax(&target.input, &old, &fragment.node)
+        } else {
+            self.append_comma(
+                &target.input,
+                &record,
+                K::RBrace,
+                declaration(&fragment.node),
+            )
+        }
+    }
+
+    fn append_comma(
+        &mut self,
+        input: &Input,
+        list: &SyntaxNode,
+        closer: K,
+        text: &str,
+    ) -> Result<()> {
+        let close = closing_token(list, closer)?;
+        let previous = list
+            .children_with_tokens()
+            .filter(|element| !element.kind().is_trivia() && element.range().start < close)
+            .last();
+        let separator = if previous
+            .is_some_and(|token| matches!(token.kind(), K::LParen | K::LBrace | K::Comma))
+        {
+            ""
+        } else {
+            ", "
+        };
+        self.insert_at(input, close, format!("{separator}{text}"))
     }
 
     fn canonical(&self, target: &Resolved, name: &str) -> Result<String> {
@@ -106,43 +178,51 @@ impl Planner<'_> {
         let target = self.resolve(target)?;
         let kind = match family {
             SlotFamily::State => K::State,
+            SlotFamily::Default if matches!(target.node.kind(), K::Skin | K::SkinParam) => {
+                K::SkinParam
+            }
             SlotFamily::Default => K::Param,
             SlotFamily::Computed => K::Computed,
             _ => return Err(conflict("expected state, default, or computed slot")),
         };
-        self.claim_slot(&target, family, name)?;
-        let old = if target.node.kind() == kind {
+        let direct = target.node.kind() == kind;
+        let list = if direct {
+            target.node.parent().cloned()
+        } else {
+            match target.node.kind() {
+                K::Component if family == SlotFamily::Default => child(&target.node, K::CompParams),
+                K::Component => child(&target.node, K::ComponentBody),
+                K::Module | K::CompParams | K::ComponentBody | K::Skin => Some(target.node.clone()),
+                _ => None,
+            }
+        }
+        .ok_or_else(|| {
+            conflict("value slot requires a module, component, skin, or named declaration")
+        })?;
+        let old = if direct {
             if declaration_name(&target.node).as_deref() != Some(name) {
                 return Err(conflict("target declaration has a different name"));
             }
             Some(target.node.clone())
-        } else if matches!(target.node.kind(), K::Module | K::Template) {
+        } else {
             slot_candidate(
-                target
-                    .node
-                    .children()
+                list.children()
                     .filter(|node| {
                         node.kind() == kind && declaration_name(node).as_deref() == Some(name)
                     })
                     .collect(),
             )?
-        } else {
-            return Err(conflict(
-                "value slot requires a module, template, or named declaration",
-            ));
         };
+        let container = Resolved {
+            input: target.input.clone(),
+            node: list.clone(),
+        };
+        self.claim_slot(&container, family, name)?;
         if family == SlotFamily::Default {
             return self.default_value(target, old, expect, replacement);
         }
         check_expect(old.as_ref(), expect, false)?;
-        let parent = if target.node.kind() == kind {
-            target
-                .node
-                .parent()
-                .ok_or_else(|| conflict("missing declaration parent"))?
-        } else {
-            &target.node
-        };
+        let parent = &list;
         let fragment = Fragment::in_parent(parent, replacement)?;
         if fragment.node.kind() != kind || declaration_name(&fragment.node).as_deref() != Some(name)
         {
@@ -151,8 +231,7 @@ impl Planner<'_> {
         if let Some(old) = old {
             self.replace_syntax(&target.input, &old, &fragment.node)
         } else {
-            let text = self.print_fragment(&fragment)?;
-            self.append_body(&target, &text)
+            self.append_to_list(&target.input, &list, declaration(&fragment.node))
         }
     }
 
@@ -195,29 +274,16 @@ impl Planner<'_> {
         if target.node.kind() != K::Node {
             return Err(conflict("public endpoint requires a node attachment"));
         }
-        let owner = ancestors(&target.node)
-            .find(|node| node.kind() == K::Template)
-            .ok_or_else(|| conflict("endpoint has no owning template"))?;
-        let slot_owner = Resolved {
-            input: target.input.clone(),
-            node: owner.clone(),
-        };
-        self.claim_slot(&slot_owner, SlotFamily::Endpoint, endpoint)?;
+        self.claim_slot(&target, SlotFamily::Endpoint, endpoint)?;
         let old = slot_candidate(
-            owner
-                .descendants()
+            target
+                .node
+                .children()
                 .filter(|node| endpoint_name(node).as_deref() == Some(endpoint))
                 .collect(),
         )?;
-        if old.as_ref().is_some_and(|node| {
-            !node
-                .parent()
-                .is_some_and(|parent| same(parent, &target.node))
-        }) {
-            return Err(conflict("endpoint is already declared at another site"));
-        }
         check_expect(old.as_ref(), expect, false)?;
-        let fragment = Fragment::export_part(replacement)?;
+        let fragment = Fragment::part_spec(replacement)?;
         if endpoint_name(&fragment.node).as_deref() != Some(endpoint) {
             return Err(conflict(
                 "replacement must declare the addressed public endpoint",
@@ -226,39 +292,31 @@ impl Planner<'_> {
         if let Some(old) = old {
             self.replace_syntax(&target.input, &old, &fragment.node)
         } else {
-            let start = target
+            let header = target
                 .node
-                .children_with_tokens()
-                .find(|element| element.kind() == K::LBrace)
-                .map_or_else(
-                    || declaration_range(&target.node).end,
-                    |element| element.range().start,
-                );
+                .children()
+                .take_while(|node| node.kind() != K::NodeBody)
+                .last()
+                .ok_or_else(|| conflict("node has no header"))?;
             self.insert_at(
                 &target.input,
-                start,
-                format!(" {} ", declaration(&fragment.node)),
+                declaration_range(&header).end,
+                format!(" {}", declaration(&fragment.node)),
             )
         }
     }
 
-    fn append_body(&mut self, target: &Resolved, text: &str) -> Result<()> {
-        let source = self.source(&target.input);
+    fn append_to_list(&mut self, input: &Input, list: &SyntaxNode, text: &str) -> Result<()> {
+        let source = self.source(input);
         let newline = line_ending(source);
-        if target.node.kind() == K::Module {
-            let end = target.node.range().end;
+        if list.kind() == K::Module {
+            let end = list.range().end;
             let prefix = if source.ends_with('\n') { "" } else { newline };
-            return self.insert_at(&target.input, end, format!("{prefix}{text}{newline}"));
+            return self.insert_at(input, end, format!("{prefix}{text}{newline}"));
         }
-        if let Ok(close) = closing_token(&target.node, K::RBrace) {
-            let (pos, prefix, suffix) = super::insertion_layout(source, close, "    ");
-            return self.insert_at(&target.input, pos, format!("{prefix}{text}{suffix}"));
-        }
-        if target.node.kind() != K::Node {
-            return Err(conflict("target has no declaration list"));
-        }
-        let end = declaration_range(&target.node).end;
-        self.insert_at(&target.input, end, format!(" {{ {text} }}"))
+        let close = closing_token(list, K::RBrace)?;
+        let (pos, prefix, suffix) = super::insertion_layout(source, close, "    ");
+        self.insert_at(input, pos, format!("{prefix}{text}{suffix}"))
     }
 
     fn insert_at(&mut self, input: &Input, offset: u32, text: String) -> Result<()> {
@@ -274,41 +332,39 @@ fn closing_token(node: &SyntaxNode, kind: K) -> Result<u32> {
         .ok_or_else(|| conflict("missing closing delimiter"))
 }
 
-fn property_name(node: &SyntaxNode) -> Option<String> {
+fn property_body(node: &SyntaxNode) -> Option<SyntaxNode> {
     match node.kind() {
-        K::Property => key(node),
-        K::Actual if child(node, K::Binding).is_some() => head_tokens(node)
-            .find(|token| token.kind() == K::Ident)
-            .map(|token| token.text().into()),
-        K::DirectiveAttachment => {
-            child(node, K::DirectivePayload).and_then(|payload| key(&payload))
+        K::Skin => child(node, K::SkinBody),
+        K::PartSkin | K::OverridePart => child(node, K::SkinLeafBody),
+        K::ModPart => child(node, K::ModPartBody),
+        K::SkinBody | K::SkinLeafBody | K::ModPartBody | K::WhenBlock | K::Frame => {
+            Some(node.clone())
         }
         _ => None,
     }
 }
 
-fn property_nodes(node: &SyntaxNode) -> Vec<SyntaxNode> {
-    let mut properties = Vec::new();
-    for child in node.children() {
-        match child.kind() {
-            K::Property => properties.push(child),
-            K::Actuals => {
-                properties.extend(child.children().filter(|node| node.kind() == K::Actual))
-            }
-            K::StandaloneBlock if matches!(key(&child).as_deref(), Some("a11y" | "focus")) => {
-                properties.extend(child.children().filter(|node| node.kind() == K::Property))
-            }
-            K::DirectiveAttachment if key(&child).as_deref() == Some("forward") => {
-                properties.push(child)
-            }
-            _ => {}
-        }
+fn record_value(node: &SyntaxNode) -> Option<SyntaxNode> {
+    if node.kind() == K::Actual {
+        child(&child(node, K::Binding)?, K::RecordExpr)
+    } else {
+        child(node, K::RecordExpr)
     }
-    properties
+}
+
+fn find_field(record: &SyntaxNode, name: &str) -> Result<Option<SyntaxNode>> {
+    slot_candidate(
+        record
+            .children()
+            .filter(|field| field.kind() == K::RecordField && key(field).as_deref() == Some(name))
+            .collect(),
+    )
 }
 
 fn canonical(snapshot: &PatchSnapshot, uri: &str, node: &SyntaxNode, name: &str) -> Result<String> {
-    if let Some(tag_name) = child(node, K::Name).map(|name| compact_name(&name)) {
+    if node.kind() == K::Node
+        && let Some(tag_name) = crate::semantic::index::name(node)
+    {
         let default_scope = TagScope::default();
         let scope = snapshot.tag_scopes.get(uri).unwrap_or(&default_scope);
         if let Some(descriptor) = scope
@@ -320,7 +376,7 @@ fn canonical(snapshot: &PatchSnapshot, uri: &str, node: &SyntaxNode, name: &str)
                 .into());
         }
     }
-    Ok(fret_data::schema::canonical_property("", name).into())
+    Ok(name.into())
 }
 
 pub(super) fn validate_candidate_slots(
@@ -328,13 +384,33 @@ pub(super) fn validate_candidate_slots(
     uri: &str,
     parsed: &Parse,
 ) -> Result<()> {
-    let mut endpoints = BTreeSet::new();
     for node in parsed.root().descendants() {
-        if matches!(node.kind(), K::Node | K::InlineStyle | K::SharedStyle) {
+        if matches!(
+            node.kind(),
+            K::Actuals
+                | K::SkinBody
+                | K::SkinLeafBody
+                | K::ModPartBody
+                | K::WhenBlock
+                | K::RecordExpr
+                | K::Frame
+        ) {
+            let owner = if node.kind() == K::Actuals {
+                node.parent().unwrap_or(&node)
+            } else {
+                &node
+            };
             let mut properties = BTreeSet::new();
-            for property in property_nodes(&node) {
-                if let Some(name) = property_name(&property)
-                    && !properties.insert(canonical(snapshot, uri, &node, &name)?)
+            for property in node.children() {
+                if matches!(
+                    property.kind(),
+                    K::RootSpread | K::SkinSpread | K::RecordSpread
+                ) {
+                    properties.clear();
+                }
+                if matches!(property.kind(), K::Actual | K::Property | K::RecordField)
+                    && let Some(name) = key(&property)
+                    && !properties.insert(canonical(snapshot, uri, owner, &name)?)
                 {
                     return Err(conflict(format!(
                         "candidate has duplicate canonical property `{name}`"
@@ -342,11 +418,20 @@ pub(super) fn validate_candidate_slots(
                 }
             }
         }
-        if matches!(node.kind(), K::Module | K::Template) {
+        if matches!(node.kind(), K::Module | K::Component | K::Skin) {
             let mut values = BTreeSet::new();
+            let params = child(&node, K::CompParams);
+            let body = child(&node, K::ComponentBody);
             for value in node
                 .children()
-                .filter(|node| matches!(node.kind(), K::State | K::Param | K::Computed | K::Extern))
+                .chain(params.iter().flat_map(SyntaxNode::children))
+                .chain(body.iter().flat_map(SyntaxNode::children))
+                .filter(|node| {
+                    matches!(
+                        node.kind(),
+                        K::State | K::Param | K::SkinParam | K::Computed | K::Extern | K::Out
+                    )
+                })
             {
                 if let Some(name) = declaration_name(&value)
                     && !values.insert(name.clone())
@@ -355,30 +440,35 @@ pub(super) fn validate_candidate_slots(
                 }
             }
         }
-        if let Some(endpoint) = endpoint_name(&node)
-            && let Some(owner) = ancestors(&node).find(|node| node.kind() == K::Template)
-            && !endpoints.insert((owner.range().start, endpoint.clone()))
-        {
-            return Err(conflict(format!(
-                "candidate has duplicate endpoint `{endpoint}`"
-            )));
+        if node.kind() == K::Node {
+            let mut parts = BTreeSet::new();
+            let body = child(&node, K::NodeBody);
+            for part in node
+                .children()
+                .chain(body.iter().flat_map(SyntaxNode::children))
+            {
+                if let Some(endpoint) = endpoint_name(&part)
+                    && !parts.insert(endpoint.clone())
+                {
+                    return Err(conflict(format!(
+                        "candidate has duplicate endpoint `{endpoint}`"
+                    )));
+                }
+            }
         }
     }
     Ok(())
 }
 
 fn endpoint_name(node: &SyntaxNode) -> Option<String> {
-    if node.kind() != K::ExportPart {
-        return None;
-    }
-    key(node)
+    (matches!(node.kind(), K::PartSpec | K::ExportPart)
+        && head_tokens(node).any(|token| token.text() == "export"))
+    .then(|| key(node))
+    .flatten()
 }
 
 fn declaration_name(node: &SyntaxNode) -> Option<String> {
-    tokens(node)
-        .filter(|token| token.kind() == K::Ident)
-        .nth(1)
-        .map(|token| token.text().into())
+    crate::semantic::index::name(node)
 }
 
 fn slot_candidate(mut candidates: Vec<SyntaxNode>) -> Result<Option<SyntaxNode>> {
@@ -412,13 +502,18 @@ fn check_expect(old: Option<&SyntaxNode>, expect: &PatchExpect, property: bool) 
 }
 
 fn binding_mode(node: &SyntaxNode) -> Option<BindingMode> {
-    let binding = child(node, K::Binding)?;
-    if child(&binding, K::Writable).is_some() {
-        return Some(BindingMode::Write);
-    }
-    let expression = ast::child::<ast::Expr>(&binding)?;
-    let expression = ast::AstNode::syntax(&expression);
-    let dynamic = expression
+    let value = if node.kind() == K::Actual {
+        let binding = ast::child::<ast::Binding>(node)?;
+        match binding.mode()? {
+            // The wire mode represents a writable route. The exact declaration
+            // precondition distinguishes `<=>` from `<=>?` and pins its policy.
+            ast::BindingMode::Write | ast::BindingMode::Forward => return Some(BindingMode::Write),
+            ast::BindingMode::Read => binding.expression()?,
+        }
+    } else {
+        ast::child::<ast::Expr>(node)?
+    };
+    let dynamic = ast::AstNode::syntax(&value)
         .descendants()
         .any(|node| matches!(node.kind(), K::NameExpr | K::Query | K::Ref | K::CallExpr));
     Some(if dynamic {

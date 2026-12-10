@@ -45,11 +45,28 @@ simple shader, and per-step work. The GPU backend measures uploads on a repeated
 `warmed_frame_allocs` reports `null` with status `unsupported` until allocator instrumentation is
 available. `preview --trace` and `stress --trace` include frame-level work in the report.
 
-Source commands resolve relative input paths under `--root`, or use the input file's directory by
-default. The nearest `fret-lock.json` supplies installed package directories. Imports resolve
-relative to the declaring file. Repeat `--package @org/pkg=<dir>` to
-mount a package directory explicitly. You can pass a package URI as the source file. `--builtin`
-adds the embedded App, Studio, and icon registries below filesystem mappings.
+Source commands use the nearest `fret.toml` and resolve its package dependencies and exports.
+Relative imports begin with `./` or `../` and resolve from the declaring module. `--root` sets
+the command's working directory. `fret-lock.json` and `--package @org/pkg=<dir>` provide asset
+locations for installed packages. Use `--builtin` to preview an embedded source URI such as
+`@fret_ui/stories/src/app/pin_input.fret`.
+
+### Custom controllers
+
+Export the host's `TagDescriptor` JSON and declare its path in the project's `fret.toml`.
+
+```toml
+[controls]
+catalog = "controls/editor.fret-controls.json"
+```
+
+The catalog path is literal and relative to the package directory. Use the `.fret-controls.json`
+suffix for editor watching. The authoring tools merge the file with the standard control
+catalog. Use `--catalog <path>` on a source command, `fret mcp`, or `fret-lsp` to override it while
+keeping the standard controls. A descriptor can be a single record or part of a catalog, with an
+optional digest to pin its canonical JSON. Malformed descriptors, repeated IDs, and names that
+resolve to the same runtime controller raise a catalog error. Preview uses descriptor-backed
+registrations for static structure and reports limits for behavior supplied by your host.
 
 ## Patch a workspace
 
@@ -59,12 +76,9 @@ Save this Native source as `hud.fret`.
 @fret(1)
 
 state selected: Bool = false
-template GameHud {
-    button &boost {
-        width: 160px
-        height: 36px
-        value: selected ? "Boost armed" : "Arm boost"
-        on click => set selected = !selected
+export component GameHud() {
+    row &boost(w: 160dp, h: 36dp, role: .button, a11y_label: selected ? "Boost armed" : "Arm boost") {
+        on press => set selected = !selected
     }
 }
 ```
@@ -89,15 +103,15 @@ transient host values for both previews. `--preview-out` saves the candidate as 
 ## Get context, fix, and verify
 
 ```sh
-fret context-pack text_input select '$(space.md)' --format json
-fret context-pack --source ui/settings.fret Settings --format json
-fret fixes ui/settings.fret --format json
-fret apply-and-verify ui/settings.fret --edits fixes.json --format json
-fret stress ui/settings.fret --size 800x600 --format json
+fret context-pack text_input select '$app.space.md' --format json
+fret context-pack --source src/settings.fret Settings --format json
+fret fixes src/settings.fret --format json
+fret apply-and-verify src/settings.fret --edits fixes.json --format json
+fret stress src/settings.fret --size 800x600 --format json
 ```
 
 The context pack fits a 1,200-token estimate in both text and compact JSON. It includes grammar,
-contracts, and selected tag, template, or token information. `truncated` indicates omitted detail.
+contracts, and selected control, component, or token information. `truncated` indicates omitted detail.
 `fixes` reports byte-span edits, source versions, and confidence. To apply a fix, put its `uri`,
 `version`, and `edits` into a `{ "files": [...] }` batch. Combine nonoverlapping edits from the
 same source version in one file record and review edits whose confidence is `needs_review`.
@@ -107,7 +121,7 @@ and runs CPU and oracle checks on an in-memory candidate before publishing the c
 A failed check leaves every file unchanged. Use `--verify <entry.fret>` for additional entry
 files and `--data <mock.json>` when host values are required. Every edited source must be loaded
 by a verified entry. `stress` needs no fixture file. It supplies typed inputs to parameterized
-templates in memory and runs Empty, Dense, Overflow, RTL, 2× text, and High Contrast cases. The
+components in memory and runs Empty, Dense, Overflow, RTL, 2× text, and High Contrast cases. The
 report identifies any limits to synthesized data or preview coverage.
 
 ## Install a registry recipe

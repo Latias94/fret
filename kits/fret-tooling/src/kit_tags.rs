@@ -28,6 +28,7 @@ pub(super) const TAGS: &[CustomTagSpec] = &[
         .with_projected_contract("fret-graph", 1),
     CustomTagSpec::new("timeline_dope_sheet", &[]).with_projected_contract("fret-timeline", 1),
     CustomTagSpec::new("timeline_curve_editor", &[]).with_projected_contract("fret-timeline", 1),
+    CustomTagSpec::new("timeline_panes", &[]).with_projected_contract("fret-timeline", 1),
     CustomTagSpec::new("game_resource_bar", &[])
         .with_parts(&[
             PartSpec::required("current").with_max_count(1),

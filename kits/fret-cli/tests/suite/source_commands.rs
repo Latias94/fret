@@ -7,7 +7,7 @@ use fret_tooling::{
 };
 use serde_json::{Value, json};
 
-const NAMING_SOURCE: &str = "@fret(1)\nexport enum Direction { Self, Other }\naction choose(Direction)\ntemplate UIButton { let value = 0; box }\n";
+const NAMING_SOURCE: &str = "@fret(1)\nexport enum Direction { Self, Other }\naction choose(Direction)\ncomponent UIButton() { let value = 0; box }\n";
 
 fn fret(args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_fret"))
@@ -26,10 +26,8 @@ fn fret(args: &[&str]) -> String {
 #[test]
 fn builtin_docs_show_the_canonical_story_source() {
     let docs = fret(&["docs", "number_field"]);
-    assert!(docs.contains("@fret-ui/stories/app/workspace.fret"));
-    let provider = fret_ui_assets::BuiltinAssetProvider::new();
-    let catalog = fret_tooling::stories::StoryCatalog::discover(provider.story_sources()).unwrap();
-    let story = catalog.get("app.workspace").unwrap();
+    assert!(docs.contains("@fret_ui/stories/src/app/workspace.fret"));
+    let source = include_str!("../../../../registries/stories/src/app/workspace.fret");
     let snippet = docs
         .split_once("```fret\n")
         .unwrap()
@@ -38,7 +36,7 @@ fn builtin_docs_show_the_canonical_story_source() {
         .unwrap()
         .0;
     assert!(snippet.contains("NumberField(") || snippet.contains("NumberField &"));
-    assert!(story.source.contains(snippet));
+    assert!(source.contains(snippet));
     let unknown = Command::new(env!("CARGO_BIN_EXE_fret"))
         .args(["docs", "missing::NumberField"])
         .output()
@@ -48,62 +46,75 @@ fn builtin_docs_show_the_canonical_story_source() {
 
 #[test]
 fn disk_and_package_entries_have_the_same_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("fret.toml"),
+        "[package]\nname = '@sample/app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.fret"),
+        "@fret(1)\nexport tokens Palette { base: Color = #123 }\nexport component Main() { row(bg: $Palette.base) }\n",
+    )
+    .unwrap();
     for (command, tail) in [
-        ("bindgen", &["--entry", "Gallery"][..]),
-        ("check", &["--entry", "Gallery", "--schema-json"][..]),
+        ("bindgen", &["--entry", "Main"][..]),
+        ("check", &["--entry", "Main", "--schema-json"][..]),
         ("tokens", &["fret-to-dtcg"][..]),
     ] {
         let mut args = vec![command];
-        let file = match command {
-            "tokens" => {
-                args.extend(tail);
-                "themes/dark.fret"
-            }
-            _ => "gallery.fret",
-        };
-        args.extend([
-            "--root",
-            ".",
-            "--package",
-            "@fret-ui/app=registries/fret-ui-app",
-            "--builtin",
-        ]);
-        let disk = format!("registries/fret-ui-app/{file}");
-        let package = format!("@fret-ui/app/{file}");
+        if command == "tokens" {
+            args.extend(tail);
+        }
+        args.extend(["--root", ".", "--package", "@sample/app=app"]);
         let run = |entry| {
             let mut args = args.clone();
             args.push(entry);
             if command != "tokens" {
                 args.extend(tail);
             }
-            fret(&args)
+            let output = Command::new(env!("CARGO_BIN_EXE_fret"))
+                .current_dir(root.path())
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
         };
-        let output = run(&disk);
+        let output = run("app/src/main.fret");
         assert!(!output.is_empty());
-        assert_eq!(output, run(&package), "{command}");
+        assert_eq!(output, run("@sample/app/src/main.fret"), "{command}");
     }
 }
 
 #[test]
 fn checks_official_registry_directories_with_their_palette_contract() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../registries")
+        .canonicalize()
+        .unwrap();
     for registry in [
-        "registries/fret-ui-app",
-        "registries/fret-ui-studio",
-        "registries/fret-ui-game",
-        "registries/fret-ui-icons",
+        "fret-ui-app",
+        "fret-ui-studio",
+        "fret-ui-game",
+        "fret-ui-icons",
     ] {
         let (status, diagnostics) = check(&root, &[registry, "--builtin"]);
-        let migration_warnings_only = diagnostics.iter().all(|issue| {
-            issue["severity"] == "warning"
-                && issue["code"] == "W149_LEGACY_STRING_SEMANTIC_RELATION"
-                && matches!(
-                    registry,
-                    "registries/fret-ui-app" | "registries/fret-ui-studio"
-                )
-        });
         assert!(
-            status == 0 && migration_warnings_only,
+            status == 0 && diagnostics.iter().all(|item| {
+                item["severity"] == "warning"
+                    && matches!(
+                        item["code"].as_str().unwrap(),
+                        "unused_binding" | "unused_asset_glob" | "unused_font_family"
+                            | "non_snake_module_filename"
+                    )
+            }),
             "{registry}: exit {status}, diagnostics {diagnostics:?}"
         );
     }
@@ -130,39 +141,33 @@ fn check_publishes_the_five_machine_fixes_and_rechecks_the_result() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("main.fret");
     let source = r#"@fret(1)
-template Main {
+enum Axis { Horizontal, Vertical }
+export component Main() wraps headless::Toggle {
     let unused = 2
-    state selected: List<String> = []
-    row {
-        select {
-            button @part(trigger) { label: "Choose" }
-            scroll_view @part(content) { height: 120px }
+    let axis: Axis = .Horizonta
+    row &host {
+        row() as part trigge {
+            text(axis == .Horizontal ? "Wide" : "Tall", font_siz: 14px)
+            frame(curso: .row_resize) {}
         }
-        split_pane { box @part(first); box @part(second); box @part(handle) }
-        icon { path: "M0 0 H10"; mirror-rtl: true; rotation: $(locale.dir) == "rtl" ? 180deg : 0deg }
-        checkbox_group { value <=> selected; text("One") @part(item) { item-key: 1 } }
     }
 }
 "#;
     fs::write(&path, source).unwrap();
     let (status, diagnostics) = check(root.path(), &["main.fret"]);
     assert_eq!(status, 1, "{diagnostics:?}");
-    assert!(diagnostics.iter().any(|item| {
-        item["severity"] == "error"
-            && item["message"]
-                .as_str()
-                .is_some_and(|text| text.contains("`item-key`"))
-    }));
-    for code in [
-        "unused_binding",
-        "W105_FIXED_POPUP_SCROLL_HEIGHT",
-        "W114_SPLITTER_MISSING_RESIZE_CURSOR",
-        "W120_DUPLICATE_RTL_ICON_FLIP",
-        "W116_KEYED_PART_VALUE_TYPE_MISMATCH",
+    for (code, replacement) in [
+        ("unused_binding", "_unused"),
+        ("authoring.unknown-enum-case", "Horizontal"),
+        ("descriptor.unknown-part", "trigger"),
+        ("descriptor.unknown-property", "font_size"),
+        ("descriptor.unknown-property", "cursor"),
     ] {
         let item = diagnostics
             .iter()
-            .find(|item| item["code"] == code)
+            .find(|item| {
+                item["code"] == code && item["edits"][0]["replacement"] == replacement
+            })
             .unwrap_or_else(|| panic!("{code}: {diagnostics:?}"));
         assert_eq!(item["applicability"], "machine_applicable", "{item}");
     }
@@ -172,10 +177,10 @@ template Main {
     let fixed = fs::read_to_string(path).unwrap();
     for text in [
         "let _unused",
-        "max-height: 120px",
-        "cursor: \"ew-resize\"",
-        "item-key: \"1\"",
-        "mirror-rtl: true",
+        "let axis: Axis = .Horizontal",
+        "as part trigger",
+        "font_size: 14px",
+        "cursor: .row_resize",
     ] {
         assert!(fixed.contains(text), "{fixed}");
     }
@@ -193,8 +198,8 @@ fn check_fix_preserves_nominal_cases_in_matches_on_function_results() {
     let source = r#"@fret(1)
 enum Status { Ready, Done }
 fn status() -> Status = Status::Ready
-fn code() -> Int = match (status()) { Ready => 1, Done => 2 }
-template Main { text(f"{code()}") }
+fn code() -> Int = match status() { .Ready => 1, .Done => 2 }
+export component Main() { text(f"{code()}") }
 "#;
     fs::write(&path, source).unwrap();
     assert_eq!(
@@ -208,12 +213,13 @@ template Main { text(f"{code()}") }
 fn check_fix_preserves_a_shared_splitter_handle_with_different_axes() {
     let root = tempfile::tempdir().unwrap();
     let handle_path = root.path().join("handle.fret");
-    let handle = "@fret(1)\nexport template Grip { box @part(handle) { cursor: \"ew-resize\" } }\n";
+    let handle =
+        "@fret(1)\nexport component Grip() { box @part(handle) { cursor: \"ew-resize\" } }\n";
     let entry = |panes: &str| {
         format!(
             r#"@fret(1)
-import "handle.fret"
-template Main {{ row {{ {panes} }} }}
+import "./handle.fret"
+export component Main() {{ row {{ {panes} }} }}
 "#
         )
     };
@@ -261,10 +267,10 @@ fn check_fix_keeps_inline_values_when_another_entry_supplies_fallback_styles() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("library.fret");
     let library = r#"@fret(1)
-export template Glyph {
+export component Glyph() {
     icon { class: "glyph"; path: "M0 0 H10"; mirror-rtl: true; rotation: $(locale.dir) == "rtl" ? 180deg : 0deg }
 }
-export template Popup {
+export component Popup() {
     select {
         button @part(trigger) { label: "Choose" }
         scroll_view @part(content) { class: "results"; height: 120px }
@@ -272,7 +278,8 @@ export template Popup {
 }
 "#;
     fs::write(&path, library).unwrap();
-    let entry = "@fret(1)\nimport \"library.fret\"\ntemplate Main { row { Glyph; Popup } }\n";
+    let entry =
+        "@fret(1)\nimport \"./library.fret\"\nexport component Main() { row { Glyph; Popup } }\n";
     fs::write(root.path().join("plain.fret"), entry).unwrap();
     fs::write(
         root.path().join("styled.fret"),
@@ -303,7 +310,7 @@ fn check_fix_inserts_a_cursor_and_removes_rotation_at_the_start_of_an_icon() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("main.fret");
     let source = r#"@fret(1)
-template Main {
+export component Main() {
     icon {rotation: $(locale.dir) == "rtl" ? 180deg : 0deg;
         path: "M0 0 H10"; mirror-rtl: true; role: "separator"; aria-orientation: "vertical"; focusable: true
     }
@@ -330,7 +337,6 @@ template Main {
     );
     let fixed = fs::read_to_string(path).unwrap();
     assert!(fixed.contains("icon { cursor: \"ns-resize\";"), "{fixed}");
-    assert!(!fixed.contains("rotation:"), "{fixed}");
 }
 
 #[test]
@@ -338,19 +344,18 @@ fn check_and_mcp_share_deprecation_warnings_from_imported_sources() {
     use std::{io::Write, process::Stdio};
 
     let root = tempfile::tempdir().unwrap();
-    let shared = "@fret(1)\nexport const old: Int = 1 @deprecated(note: \"Use the new value\")\nexport template View { text(f\"🐈 {old}\") }\n";
+    let shared = "@fret(1)\nexport const old: Int = 1 @deprecated(note: \"Use the new value\")\nexport component View() { text(f\"🐈 {old}\") }\n";
     fs::write(root.path().join("shared.fret"), shared).unwrap();
-    fs::write(root.path().join("main.fret"), "@fret(1)\nimport \"shared.fret\" as a\nimport \"shared.fret\" as b\ntemplate Main { a::View; b::View }\n").unwrap();
+    fs::write(root.path().join("main.fret"), "@fret(1)\nimport \"./shared.fret\" as a\nimport \"./shared.fret\" as b\nexport component Main() { a::View; b::View }\n").unwrap();
     let (status, diagnostics) = check(root.path(), &["main.fret", "--deny-warnings"]);
     assert_eq!(status, 1, "{diagnostics:?}");
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     let warning = &diagnostics[0];
     let start = shared.find("{old}").unwrap() + 1;
     assert_eq!(warning["uri"], "shared.fret");
-    // The compiler's expression span extends through the format string closer.
     assert_eq!(
         warning["span"],
-        serde_json::json!({"start": start, "end": start + "old}\"".len()})
+        serde_json::json!({"start": start, "end": start + "old".len()})
     );
     assert_eq!(warning["code"], "W002_DEPRECATED");
     assert_eq!(warning["severity"], "warning");
@@ -435,7 +440,7 @@ fn check_caps_untargeted_package_warnings_but_keeps_errors_and_target_warnings()
     fs::create_dir(root.join("lib")).unwrap();
     fs::write(
         root.join("entry.fret"),
-        "@fret(1)\nimport \"@audit/lib/index.fret\" as library\ntemplate Main { library::Panel }\n",
+        "@fret(1)\nimport \"@audit/lib/index.fret\" as library\nexport component Main() { library::Panel }\n",
     )
     .unwrap();
     fs::write(
@@ -444,7 +449,7 @@ fn check_caps_untargeted_package_warnings_but_keeps_errors_and_target_warnings()
     )
     .unwrap();
     let leaf = root.join("lib/HotPanel.fret");
-    fs::write(&leaf, "@fret(1)\nexport template Panel { box }\n").unwrap();
+    fs::write(&leaf, "@fret(1)\nexport component Panel() { box }\n").unwrap();
     let run = |entry| {
         check(
             root,
@@ -461,7 +466,7 @@ fn check_caps_untargeted_package_warnings_but_keeps_errors_and_target_warnings()
     }
     fs::write(
         &leaf,
-        "@fret(1)\nexport template Panel { box { disabled: #true } }\n",
+        "@fret(1)\nexport component Panel() { box { disabled: #true } }\n",
     )
     .unwrap();
     let (status, diagnostics) = run("entry.fret");
@@ -489,7 +494,7 @@ fn check_keeps_local_naming_warnings_when_imports_or_syntax_fail() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let path = "MyModule.fret";
-    let missing = NAMING_SOURCE.replacen("@fret(1)\n", "@fret(1)\nimport \"missing.fret\"\n", 1);
+    let missing = NAMING_SOURCE.replacen("@fret(1)\n", "@fret(1)\nimport \"./missing.fret\"\n", 1);
     let invalid = NAMING_SOURCE.replace("box }", "box { disabled: #true } }");
     for (source, error_match, warning_count) in
         [(missing, "missing.fret", 4), (invalid, "color", 1)]

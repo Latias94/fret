@@ -4,7 +4,6 @@ use fret_syntax::{Parse, SyntaxKind as K, SyntaxNode, TextRange, ast};
 
 use super::address::{self, *};
 use super::*;
-use crate::format::owned_item_range;
 
 pub fn patch_declaration_digest(node: &SyntaxNode) -> String {
     sha256(node.text().as_bytes())
@@ -167,7 +166,6 @@ impl Planner<'_> {
     fn resolve(&self, target: &PatchTarget) -> Result<Resolved> {
         if let Some(handle) = &target.batch_handle {
             if !target.site.is_empty()
-                || target.style.is_some()
                 || target.path.is_some()
                 || target.projection.is_some()
                 || target.edit_scope.is_some()
@@ -247,13 +245,10 @@ impl Planner<'_> {
                     .node
                     .parent()
                     .ok_or_else(|| conflict("anchor has no parent"))?;
-                let fragment = if is_rich_text_inline_list(parent) {
-                    let fragment = Fragment::rich_text_inline(replacement)?;
+                let fragment = Fragment::in_parent(parent, replacement)?;
+                if is_rich_text_inline_list(parent) {
                     require_inline_entry(parent, &fragment.node)?;
-                    fragment
-                } else {
-                    Fragment::in_parent(parent, replacement)?
-                };
+                }
                 let index = self.creations.len();
                 if let Some(handle) = handle
                     && (handle.is_empty() || self.handles.insert(handle.clone(), index).is_some())
@@ -282,17 +277,23 @@ impl Planner<'_> {
                 }
                 self.ensure_structural(&target)?;
                 let owned = owned_item_range(&target.node);
-                if target.node.kind() == K::RecordField || anchor.node.kind() == K::RecordField {
+                if syntax::comma_list(&target.node) || syntax::comma_list(&anchor.node) {
                     let list = anchor
                         .node
                         .parent()
                         .ok_or_else(|| conflict("anchor has no parent"))?;
-                    if !is_rich_text_inline(&target.node) {
-                        return Err(conflict(
-                            "only a rich text inline entry can move into this list",
-                        ));
+                    if !syntax::comma_list(&target.node)
+                        || !syntax::comma_list(&anchor.node)
+                        || !target
+                            .node
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == list.kind())
+                    {
+                        return Err(conflict("move requires matching comma-separated lists"));
                     }
-                    require_inline_entry(list, &target.node)?;
+                    if is_rich_text_inline_list(list) {
+                        require_inline_entry(list, &target.node)?;
+                    }
                     let source = self.source(&target.input);
                     let end = syntax::declaration_range(&target.node).end;
                     let (range, entry, trailing_comment) =
@@ -319,14 +320,16 @@ impl Planner<'_> {
             PatchOp::Remove { target, expect } => {
                 let target = self.resolve(target)?;
                 self.node_expect(&target, expect)?;
-                if target.node.kind() == K::RecordField {
+                if syntax::comma_list(&target.node) {
                     let owned = owned_item_range(&target.node);
                     let end =
                         syntax::inline_delimiter(&target.node).map_or(owned.end, |comma| comma.end);
                     return self.remove(&target, TextRange::new(owned.start, end));
                 }
                 let range = match target.node.kind() {
-                    K::DirectiveAttachment | K::ExportPart => target.node.range(),
+                    K::DirectiveAttachment | K::DeclSuffix | K::PartSpec => {
+                        syntax::declaration_range(&target.node)
+                    }
                     _ => owned_item_range(&target.node),
                 };
                 self.remove(&target, range)
@@ -344,19 +347,11 @@ impl Planner<'_> {
                     .ok_or_else(|| conflict("cannot replace the module"))?;
                 let fragment = match target.node.kind() {
                     K::DirectiveAttachment => Fragment::attachment(parent.kind(), replacement)?,
-                    K::ExportPart => Fragment::export_part(replacement)?,
-                    K::RecordField => Fragment::rich_text_inline(replacement)?,
+                    K::DeclSuffix => Fragment::suffix(parent.kind(), replacement)?,
+                    K::PartSpec => Fragment::part_spec(replacement)?,
                     _ => Fragment::in_parent(parent, replacement)?,
                 };
-                if matches!(
-                    expect.kind,
-                    PatchRole::StyleFacts | PatchRole::Fact | PatchRole::RichTextInline
-                ) && (!expect.kind.matches(&fragment.node)
-                    || fragment.node.kind() != target.node.kind())
-                {
-                    return Err(conflict("replacement has a different syntactic role"));
-                }
-                if target.node.kind() == K::RecordField {
+                if is_rich_text_inline_list(parent) {
                     require_inline_entry(parent, &fragment.node)?;
                 }
                 fragment.reject_outer_comments()?;
@@ -379,8 +374,10 @@ impl Planner<'_> {
     fn ensure_structural(&self, target: &Resolved) -> Result<()> {
         if matches!(target.input, Input::Created(_))
             || !(is_list_item(&target.node)
-                || matches!(target.node.kind(), K::DirectiveAttachment | K::ExportPart)
-                || is_rich_text_inline(&target.node))
+                || matches!(
+                    target.node.kind(),
+                    K::DirectiveAttachment | K::DeclSuffix | K::PartSpec
+                ))
         {
             return Err(conflict("expected a baseline declaration or attachment"));
         }
@@ -412,26 +409,31 @@ impl Planner<'_> {
         expected_parent: &PatchTarget,
     ) -> Result<(Option<SyntaxNode>, Option<SyntaxNode>)> {
         let parent = self.resolve(expected_parent)?;
-        let record = is_rich_text_inline_list(&parent.node);
-        let member = |node: &SyntaxNode| {
-            if record {
-                node.kind() == K::RecordField
-            } else {
-                is_list_item(node)
-            }
-        };
-        if parent.input != target.input
-            || !target
-                .node
+        let actual_parent = target
+            .node
+            .parent()
+            .ok_or_else(|| conflict("missing physical parent"))?;
+        let accepts_parent = same(actual_parent, &parent.node)
+            || matches!(
+                actual_parent.kind(),
+                K::ComponentBody
+                    | K::NodeBody
+                    | K::SkinBody
+                    | K::SkinLeafBody
+                    | K::ModBody
+                    | K::ModPartBody
+                    | K::Body
+                    | K::CompParams
+                    | K::Actuals
+            ) && actual_parent
                 .parent()
-                .is_some_and(|node| same(node, &parent.node))
-            || !member(&target.node)
-        {
+                .is_some_and(|owner| same(owner, &parent.node));
+        if parent.input != target.input || !accepts_parent || !is_list_item(&target.node) {
             return Err(conflict("parent or declaration-list membership differs"));
         }
         let mut siblings = Vec::new();
         let mut found = false;
-        for element in parent.node.children_with_tokens() {
+        for element in actual_parent.children_with_tokens() {
             match element {
                 fret_syntax::SyntaxElement::Token(token)
                     if matches!(token.kind(), K::LBrace | K::RBrace) =>
@@ -441,7 +443,7 @@ impl Planner<'_> {
                     }
                     siblings.clear();
                 }
-                fret_syntax::SyntaxElement::Node(node) if member(&node) => {
+                fret_syntax::SyntaxElement::Node(node) if is_list_item(&node) => {
                     found |= same(&node, &target.node);
                     siblings.push(node);
                 }
@@ -576,15 +578,21 @@ impl Planner<'_> {
             let mut text =
                 slice(creation.fragment.parsed.source(), creation.fragment.range).to_owned();
             let offset = creation.fragment.range.start as usize;
+            let mut end = syntax::declaration_range(&creation.fragment.node).end as usize - offset;
             for edit in drain_edits(self.writes.remove(&input)).into_iter().rev() {
                 if edit.start < offset || edit.end > creation.fragment.range.end as usize {
                     return Err(conflict("batch-local edit escaped its declaration"));
                 }
-                text.replace_range(edit.start - offset..edit.end - offset, &edit.replacement);
+                let start = edit.start - offset;
+                let old_end = edit.end - offset;
+                if old_end <= end {
+                    end = end - (old_end - start) + edit.replacement.len();
+                }
+                text.replace_range(start..old_end, &edit.replacement);
             }
-            if creation.fragment.node.kind() == K::RecordField {
-                let end = syntax::declaration_range(&creation.fragment.node).end as usize;
-                let (entry, trailing) = text.split_at(end - offset);
+            if syntax::comma_list(&creation.anchor.node) {
+                let (entry, trailing) = text.split_at(end);
+                let trailing = trailing.strip_prefix(',').unwrap_or(trailing);
                 self.insert_inline_before(
                     &creation.anchor,
                     &format!("{entry},{trailing}"),
@@ -681,5 +689,5 @@ pub(super) fn line_ending(source: &str) -> &'static str {
 
 mod slots;
 mod syntax;
-use syntax::{declaration, is_list_item};
+use syntax::{declaration, is_list_item, owned_item_range};
 pub(crate) use syntax::{is_rich_text_inline, is_rich_text_inline_list};

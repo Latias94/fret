@@ -37,6 +37,15 @@ impl Number {
     pub(super) fn is_i64(&self) -> bool {
         self.as_i64().is_some()
     }
+
+    /// Fret numeric literals have no exponent suffix.
+    pub(super) fn fret_literal(&self) -> String {
+        if self.0.contains(['e', 'E']) {
+            self.as_f64().expect("validated finite number").to_string()
+        } else {
+            self.0.clone()
+        }
+    }
 }
 
 impl fmt::Display for Number {

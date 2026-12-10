@@ -1,0 +1,15 @@
+@fret(1)
+
+import "./nested/shared.fret" as shared
+
+export component Main(show: Bool = true, inventory_count: Int = 2) {
+    let compact = t("compact")
+    col() {
+        text(t("title"))
+        text(f"{compact}: {t("headline", args: { name: t("guest") })} {show ? t("visible") : t("hidden")} {t("offline")}")
+        text(t("items", args: { context: "toolbar", count: inventory_count }))
+        text("{t('ignored-literal')}")
+        text(f"{{t('ignored-escaped')}}")
+        shared::Label()
+    }
+}

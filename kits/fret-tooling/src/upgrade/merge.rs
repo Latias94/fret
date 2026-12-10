@@ -503,7 +503,6 @@ impl<'a, 'b> Merged<'a, 'b> {
                 }
             }
         }
-        output.check_property_slots();
         output
     }
 
@@ -622,63 +621,6 @@ impl<'a, 'b> Merged<'a, 'b> {
         weave(primary, secondary)
     }
 
-    fn check_property_slots(&mut self) {
-        let mut conflicts = Vec::new();
-        for id in 0..self.selected.len() {
-            let Some(selection) = self.selected[id] else {
-                continue;
-            };
-            if !self
-                .alignment
-                .at(id, selection.content)
-                .is_some_and(|site| site.role == K::Node)
-            {
-                continue;
-            }
-            let mut names = BTreeMap::new();
-            for child in self
-                .alignment
-                .children(id, selection.content)
-                .flat_map(|group| self.order.get(&group).into_iter().flatten())
-            {
-                let Some(value) = self.selected[*child] else {
-                    continue;
-                };
-                let Some(site) = self.alignment.at(*child, value.content) else {
-                    continue;
-                };
-                if !matches!(site.role, K::Property | K::Actual) || site.label.starts_with('$') {
-                    continue;
-                }
-                if let Some(other) = names.insert(&site.label, *child) {
-                    let text = |side| {
-                        self.alignment
-                            .text(*child, side)
-                            .or_else(|| self.alignment.text(other, side))
-                    };
-                    let base = text(BASE);
-                    conflicts.push(UpgradeConflict {
-                        address: self
-                            .alignment
-                            .address(id, selection.content)
-                            .into_iter()
-                            .chain([site.label.clone()])
-                            .collect(),
-                        kind: if base.is_some() {
-                            ConflictKind::EditEdit
-                        } else {
-                            ConflictKind::AddAdd
-                        },
-                        base,
-                        local: text(LOCAL),
-                        upstream: text(UPSTREAM),
-                    });
-                }
-            }
-        }
-        self.conflicts.extend(conflicts);
-    }
-
     fn render(&self, id: usize, output: &mut String) {
         let Some(selection) = self.selected[id] else {
             return;
@@ -762,14 +704,14 @@ impl<'a, 'b> Merged<'a, 'b> {
         let side = self.selected[id].expect("merged site").content;
         let site = align.at(id, side).expect("selected CST site");
         match site.role {
-            K::Node | K::Slot => !align.children(id, side).any(|child| {
+            K::Node | K::Slot | K::FillSlot => !align.children(id, side).any(|child| {
                 self.selected[child].is_some_and(|selection| {
                     align
                         .at(child, selection.content)
                         .is_some_and(|site| site.label == "$body0" && site.present_list())
                 })
             }),
-            K::On | K::StandaloneBlock => !align.docs[side].text[site.core.clone()].ends_with('}'),
+            K::On => !align.docs[side].text[site.core.clone()].ends_with('}'),
             _ => !site
                 .children
                 .iter()

@@ -5,12 +5,12 @@ use std::{
     env,
     ffi::OsString,
     io::{self, Write as _},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use fret_tooling::{
     registry_lock::read_package_mappings,
-    sha256, standard_tags,
+    sha256,
     upgrade::{
         self, FileDrift, FileUpgrade, InputSide, NativeUpgradeFs, ProjectionSnapshot,
         ProjectionSource, UpgradeConflict, UpgradeFs, UpgradeState,
@@ -26,10 +26,10 @@ use crate::{
 };
 
 pub(super) const DIFF_USAGE: &str =
-    "Usage: fret diff <imported-recipe> [--from <source>] [--root <dir>] [--format human|json]
+    "Usage: fret diff <imported-recipe> [--from <source>] [--root <dir>] [--catalog <path>] [--format human|json]
 Omit --from to compare local files against the pinned registry projection.";
 pub(super) const USAGE: &str = "Usage: fret upgrade <imported-recipe> [--plan|--apply|--rollback] \
-[--from <source>] [--root <dir>] [--format human|json]
+[--from <source>] [--root <dir>] [--catalog <path>] [--format human|json]
 Plan is the default. Rollback restores the last applied upgrade if its published state is unchanged.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -57,6 +57,7 @@ struct Options {
     action: Action,
     recipe: String,
     root: PathBuf,
+    catalog: Option<PathBuf>,
     from: Option<String>,
     json: bool,
 }
@@ -97,6 +98,7 @@ fn dispatch(mut args: impl Iterator<Item = OsString>, diff: bool) -> CliResult<b
     let mut action = None;
     let mut from = None;
     let mut root = None;
+    let mut catalog = None;
     let mut json = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -114,6 +116,11 @@ fn dispatch(mut args: impl Iterator<Item = OsString>, diff: bool) -> CliResult<b
             }
             Some("--from") => set_once(&mut from, utf8(next(&mut args, &arg)?)?, "--from")?,
             Some("--root") => set_once(&mut root, PathBuf::from(next(&mut args, &arg)?), "--root")?,
+            Some("--catalog") => set_once(
+                &mut catalog,
+                PathBuf::from(next(&mut args, &arg)?),
+                "--catalog",
+            )?,
             Some("--format") => {
                 let value = next(&mut args, &arg)?;
                 let selected = match value.to_str() {
@@ -137,6 +144,7 @@ fn dispatch(mut args: impl Iterator<Item = OsString>, diff: bool) -> CliResult<b
         action,
         recipe: recipe.ok_or(usage)?,
         root: root.map_or_else(env::current_dir, Ok)?,
+        catalog,
         from,
         json: json.unwrap_or_default(),
     };
@@ -196,7 +204,14 @@ fn execute(options: &Options, report: &mut Report) -> CliResult<Status> {
         });
     }
 
-    let (source, files, builtin) = registry.upstream(&root, package, options.from.as_deref())?;
+    let project_sources = Sources {
+        root: Some(root.path().to_owned()),
+        catalog: options.catalog.clone(),
+        ..Sources::default()
+    };
+    let (project, _) = project_sources.resolve(root.path())?;
+    let catalog = project.catalog();
+    let (source, files) = registry.upstream(&root, package, options.from.as_deref(), catalog)?;
     let plan = upgrade::plan(&current, &source, &files)?;
     report.upstream = Some(source);
     report.candidate_directory = read_package_mappings(&plan.candidate().lock)?.remove(package);
@@ -223,19 +238,32 @@ fn execute(options: &Options, report: &mut Report) -> CliResult<Status> {
         Action::Diff => Ok(Status::Different),
         Action::Plan => Ok(Status::Planned),
         Action::Apply => {
-            let sources = Sources {
-                pinned_root: Some(root.clone()),
-                builtin,
-                ..Sources::default()
-            };
-            let input = format!("{package}/{}", snapshot.source.entry);
-            let (files, _) = sources.resolve(Path::new(&input))?;
-            let mut fallback = files.into_provider()?;
+            let packages = crate::add::package_roots(&root)?;
             let location = receipt::Location::new(&root, package)?;
             let pending = location.stage()?;
             root.verify()?;
-            let Some(undo) =
-                upgrade::apply_checked(&mut disk, &plan, Some(&mut *fallback), &standard_tags())?
+            let Some(undo) = upgrade::apply_checked(&mut disk, &plan, |source, staged| {
+                let project = crate::files::installed::compile(
+                    &source.package,
+                    packages
+                        .iter()
+                        .map(|(name, directory)| (name.as_str(), directory)),
+                    Some(staged),
+                );
+                if let Some(project) = &project {
+                    let roots = fret_data::asset::PackageRoots::new();
+                    if let Some(error) = crate::check::project_diagnostics(project, &roots, catalog)
+                        .into_iter()
+                        .find(|item| item.severity == fret_tooling::Severity::Error)
+                    {
+                        return Err(upgrade::UpgradeError::Validation {
+                            path: error.uri.clone(),
+                            message: error.compact(),
+                        });
+                    }
+                }
+                upgrade::validate_compilation(source, project)
+            })?
             else {
                 return Ok(Status::NoOp);
             };

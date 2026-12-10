@@ -1,45 +1,17 @@
 @fret(1)
 
-@style-facts {
-    variant: String
-}
-@tokens {
-    primary: #282830
-}
-theme brand {
-    @tokens {
-        primary: #ffbb88
-    }
-}
-layer components {
-    export style (.panel[variant="outline"]) {
-        bg: $(primary)
-    }
+export tokens PanelTokens as panel { primary: Color = #282830 }
+export theme brand for PanelTokens { primary = #ffbb88 }
+enum Variant { Outline, Solid }
+export skin PanelSkin(tone: Variant = .Outline) {
+    bg: $panel.primary
+    when tone == .Outline { opacity: 0.8 }
 }
 action panel_open() = "panel.open"
-export template Panel {
-    param label: String = "Open"
-    button @fact(variant, "outline") {
-        value: label
-        class: "panel"
-        on click => emit panel_open()
-        @cue(click, "panel-open.ogg")
+export component Panel(label: String = "Open") {
+    row(skin: PanelSkin(), a11y_label: label, role: .button) as export part surface: Skin<Paint> {
+        on press => emit panel_open()
+        text(label, selectable: false)
+        slot body
     }
-    sprite {
-        texture: $(asset::mark)
-    }
-    box {
-        font: "ui.ttf"
-        image: "mark.png"
-    }
-    box {
-        font: "body.otf"
-    }
-    sprite {
-        texture: "panel.png"
-    }
-    text {
-        value: $(locale.tag)
-    }
-    slot body
 }

@@ -1,28 +1,7 @@
 @fret(1)
 
-theme dark @theme(palette: "dark") {
-    @tokens {
-        dark-only: #222222
-    }
-}
-theme light @theme(palette: "light") {
-    @tokens {
-        light-only: #dddddd
-    }
-}
-style (.swatch) {
-    border-color: $(dark-only)
-}
-template Child {
-    box {
-        class: "swatch"
-        bg: $(dark-only)
-    }
-}
-template Main {
-    Child() @theme(apply: dark)
-    box @theme(apply: light) {
-        color: $(light-only)
-        Child()
-    }
+tokens Swatches as ui { surface: Color = #222222 }
+theme light for Swatches { light_only = #dddddd }
+export component Main() {
+    col @theme(apply: light) { box(bg: $ui.surface) }
 }

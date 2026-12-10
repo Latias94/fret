@@ -1,98 +1,83 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fret_data::{
-    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, SymbolKind, UiBlueprint, UiValue,
-    VisibleBinding,
+    BlueprintError, UiBlueprint,
     asset::{AssetUri, Visibility},
     blueprint::BlueprintManifest,
     patch::CustomTagSpec,
-    schema::{
-        BUILTIN_TAGS, GENERAL_PROPS, PATTERNED_PROPS, PartPlacement, PropSpec, PropType,
-        author_type_name, canonical_property, property_aliases, selector_variants,
-    },
+    schema::{DescriptorCatalog, PropertyDescriptor, TagDescriptor},
+};
+use fret_syntax::{
+    SyntaxKind as K, SyntaxNode,
+    ast::{self, AstNode},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+
+use crate::{
+    catalog,
+    project_docs::{
+        SourceModules, component_slots, expression_docs, host_name, key_text, name, parse_module,
+        token_fields, visibility,
+    },
+};
 
 /// Versioned tag descriptors and authored declarations from one or more checked documents.
 #[derive(Debug, Serialize)]
 pub struct ProjectSchema {
     schema_version: u32,
-    general_props: Vec<Value>,
-    patterned_props: Vec<Value>,
-    tags: Vec<Value>,
+    #[serde(serialize_with = "serialize_properties")]
+    general_props: &'static [PropertyDescriptor],
+    patterned_props: &'static [Value],
+    #[serde(serialize_with = "serialize_tags")]
+    tags: Vec<TagDescriptor>,
     expressions: Vec<Value>,
     semantic_tokens: &'static [&'static str],
     #[serde(serialize_with = "map_values")]
     externs: BTreeMap<String, Value>,
     #[serde(serialize_with = "map_values")]
-    templates: BTreeMap<Declaration, Value>,
+    components: Declarations,
     #[serde(serialize_with = "map_values")]
-    types: BTreeMap<Declaration, Value>,
+    types: Declarations,
     #[serde(
         serialize_with = "map_values",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    constants: BTreeMap<Declaration, Value>,
+    constants: Declarations,
     #[serde(
         serialize_with = "map_values",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    functions: BTreeMap<Declaration, Value>,
+    functions: Declarations,
     #[serde(
         serialize_with = "map_values",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    contexts: BTreeMap<Declaration, Value>,
+    contexts: Declarations,
     #[serde(serialize_with = "map_values")]
-    themes: BTreeMap<Declaration, Value>,
+    themes: Declarations,
     #[serde(serialize_with = "map_values")]
-    keyframes: BTreeMap<Declaration, Value>,
+    keyframes: Declarations,
+    #[serde(serialize_with = "map_values")]
+    token_schemas: Declarations,
     #[serde(serialize_with = "map_values")]
     tokens: BTreeMap<String, Token>,
     #[serde(serialize_with = "map_values")]
-    styles: BTreeMap<Declaration, Value>,
+    skins: Declarations,
     #[serde(serialize_with = "map_values")]
     actions: BTreeMap<String, Value>,
     #[serde(serialize_with = "map_values")]
     assets: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Declaration {
-    name: String,
-    namespace: String,
-    theme: Option<String>,
-    scope: Option<String>,
-    source: Option<String>,
-    offset: usize,
-}
+type Declarations = BTreeMap<(String, Option<String>, u32), Value>;
 
-impl Declaration {
-    fn key(
-        name: &str,
-        blueprint: &UiBlueprint,
-        span: SourceSpan,
-        theme: Option<&str>,
-        scope: Option<&str>,
-    ) -> Self {
-        Self {
-            name: name.to_owned(),
-            namespace: blueprint.namespace(span.file_id).to_owned(),
-            theme: theme.map(str::to_owned),
-            scope: scope.map(str::to_owned),
-            source: uri(blueprint, span).map(str::to_owned),
-            offset: span.start,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct Token {
     name: String,
     themes: BTreeSet<String>,
     #[serde(serialize_with = "map_values")]
-    declarations: BTreeMap<Declaration, Value>,
+    declarations: Declarations,
 }
 
 fn map_values<K, V: Serialize, S: serde::Serializer>(
@@ -102,172 +87,193 @@ fn map_values<K, V: Serialize, S: serde::Serializer>(
     serializer.collect_seq(map.values())
 }
 
+fn property_json(property: &PropertyDescriptor, tag: Option<&TagDescriptor>) -> Value {
+    let mut entry = json!(property);
+    entry["name"] = json!(property.key);
+    entry["kind"] = json!(property.kind);
+    entry["aliases"] = json!(property.aliases);
+    entry["required"] = json!(property.required);
+    let variants: Vec<_> = tag
+        .into_iter()
+        .flat_map(|tag| &tag.variants)
+        .filter(|variant| variant.id == property.kind)
+        .flat_map(|variant| &variant.cases)
+        .map(|case| &case.name)
+        .collect();
+    entry["enum_values"] = json!(variants);
+    entry
+}
+
+fn serialize_properties<S: serde::Serializer>(
+    properties: &[PropertyDescriptor],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(
+        properties
+            .iter()
+            .map(|property| property_json(property, None)),
+    )
+}
+
+fn serialize_tags<S: serde::Serializer>(
+    tags: &[TagDescriptor],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(tags.iter().map(|tag| {
+        let mut entry = json!(tag);
+        entry["name"] = json!(tag.key);
+        entry["digest"] = json!(tag.digest());
+        entry["properties"] = Value::Array(
+            tag.properties
+                .iter()
+                .map(|property| property_json(property, Some(tag)))
+                .collect(),
+        );
+        entry
+    }))
+}
+
 impl ProjectSchema {
     pub fn new(custom: &[CustomTagSpec]) -> Self {
-        let general_props = GENERAL_PROPS
-            .iter()
-            .filter(|spec| {
-                crate::catalog::general_descriptor_properties()
-                    .iter()
-                    .any(|p| p.key == spec.name)
-            })
-            .map(|spec| (spec.name, property("", *spec)))
-            .collect::<BTreeMap<_, _>>()
-            .into_values()
-            .collect();
-        let mut tags = BTreeMap::new();
-        for (tag, descriptor) in custom
-            .iter()
-            .filter(|tag| !tag.tag.contains('-'))
-            .map(|tag| (tag, crate::catalog::authoring_descriptor(tag)))
-            .chain(BUILTIN_TAGS.iter().filter_map(|tag| {
-                crate::catalog::builtin_authoring_descriptor(tag)
-                    .map(|descriptor| (tag, descriptor))
-            }))
-        {
-            tags.entry(descriptor.key.clone()).or_insert_with(|| {
-                let specialized = GENERAL_PROPS.iter().copied().filter(|spec| {
-                    canonical_property(tag.tag, spec.name) == spec.name
-                        && property_aliases(tag.tag, spec.name).ne(property_aliases("", spec.name))
-                });
-                let builtins = BUILTIN_TAGS.iter().filter(|builtin| builtin.tag == tag.tag);
-                let mut props: BTreeMap<_, _> = specialized
-                    .chain(builtins.flat_map(|builtin| builtin.properties()))
-                    .map(|spec| (spec.name, spec))
-                    .collect();
-                props.extend(tag.properties().map(|spec| (spec.name, spec)));
-                let properties: Vec<_> = descriptor.properties.iter().filter_map(|author| {
-                    if author.key == "arg" || author.key.starts_with("on-") { return None; }
-                    if let Some(spec) = props.get(author.key.as_str()) {
-                        return Some(property(tag.tag, *spec));
-                    }
-                    if GENERAL_PROPS.iter().any(|spec| spec.name == author.key) { return None; }
-                    Some(json!({"name": author.key, "kind": author.kind.to_ascii_lowercase(), "enum_values": [], "aliases": author.aliases, "required": author.required}))
-                }).collect();
-                let parts: Vec<_> = tag
-                    .parts()
-                    .iter()
-                    .map(|part| {
-                        let (placement, parent) = match part.placement {
-                            PartPlacement::Descendant => ("descendant", None),
-                            PartPlacement::DescendantOf(parent) => ("descendant-of", Some(parent)),
-                            PartPlacement::DirectChild => ("direct-child", None),
-                            PartPlacement::DirectChildOrChildOf(parent) => {
-                                ("direct-child-or-child-of", Some(parent))
-                            }
-                        };
-                        json!({"name": part.name, "placement": placement, "parent_part": parent,
-                        "min_count": part.min_count, "max_count": part.max_count,
-                        "required_when": part.required_when, "paired_key": part.paired_key})
-                    })
-                    .collect();
-                let ports: Vec<_> = tag
-                    .ports()
-                    .iter()
-                    .map(|port| {
-                        json!({"name": port.name, "kind": schema_name(port.kind),
-                        "default_prop": port.default_prop, "request_action": port.request_action})
-                    })
-                    .collect();
-                let projections: Vec<_> = tag
-                    .projections()
-                    .iter()
-                    .map(|projection| {
-                        let pseudo_states: Vec<_> = projection
-                            .pseudo_states
-                            .iter_names()
-                            .map(|(name, _)| name.to_ascii_lowercase().replace('_', "-"))
-                            .collect();
-                        json!({"part": projection.part.map(|part| part.0),
-                        "role": schema_name(projection.role), "pseudo_states": pseudo_states,
-                        "state_attrs": projection.state_attrs})
-                    })
-                    .collect();
-                let control = tag.control_metadata();
-                let keyed_parts: Vec<_> = control.keyed_parts.iter().map(|part| part.0).collect();
-                json!({"name": descriptor.key, "aliases": [], "properties": properties,
-                    "parts": parts, "ports": ports, "projections": projections,
-                    "focus_owner": control.focus_owner.map(|part| part.0),
-                    "active_descendant_target": control.active_descendant_target.map(|part| part.0),
-                    "keyed_parts": keyed_parts, "visual_outputs": control.visual_outputs,
-                    "parked_input_keepalive": control.parked_input_keepalive})
-            });
+        let mut tags = crate::standard_descriptor_catalog();
+        for spec in custom {
+            let descriptor = catalog::authoring_descriptor(spec);
+            if tags.get(&descriptor.package, &descriptor.key).is_none() {
+                let _ = tags.register(descriptor);
+            }
         }
+        Self::with_catalog(custom, &tags)
+    }
+
+    /// Describes the authoring catalog supplied to project checking. The catalog owns tag contracts.
+    pub fn with_catalog(_tags: &[CustomTagSpec], catalog: &DescriptorCatalog) -> Self {
         Self {
             schema_version: 1,
-            general_props,
-            patterned_props: PATTERNED_PROPS
-                .iter()
-                .filter(|spec| spec.name != "on-*")
-                .map(|spec| property("", *spec))
-                .collect(),
-            tags: tags.into_values().collect(),
-            expressions: crate::project_docs::expression_docs(),
+            general_props: crate::catalog::general_descriptor_properties(),
+            patterned_props: &[],
+            tags: catalog.iter().cloned().collect(),
+            expressions: expression_docs(),
             semantic_tokens: &crate::SEMANTIC_TOKENS,
             externs: BTreeMap::new(),
-            templates: BTreeMap::new(),
+            components: BTreeMap::new(),
             types: BTreeMap::new(),
             constants: BTreeMap::new(),
             functions: BTreeMap::new(),
             contexts: BTreeMap::new(),
             themes: BTreeMap::new(),
             keyframes: BTreeMap::new(),
+            token_schemas: BTreeMap::new(),
             tokens: BTreeMap::new(),
-            styles: BTreeMap::new(),
+            skins: BTreeMap::new(),
             actions: BTreeMap::new(),
             assets: BTreeMap::new(),
         }
     }
 
-    /// Adds declarations from an already loaded and compiled document and one of its manifests.
+    /// Adds authored contracts visible from the loaded root and host capabilities in the manifest.
     pub fn add(&mut self, blueprint: &UiBlueprint, manifest: &BlueprintManifest) {
-        for node in &blueprint.declarations {
-            if !matches!(node.tag.as_str(), "template" | "theme") {
-                self.declaration(blueprint, node, None, None);
-            }
+        let modules = SourceModules::new(blueprint);
+        let visible: Vec<_> = modules.visible(modules.root()).collect();
+        for &(symbol, binding) in &visible {
+            let uri = modules.uri(binding.file).map(AssetUri::as_str);
+            self.add_declaration(uri, symbol, &binding.node, binding.visibility);
         }
-        self.add_exported_helpers(blueprint);
-        for node in blueprint.declarations("extern") {
-            let Some(name) = node.arg(0).and_then(BlueprintEntry::as_str) else {
+        for (theme_name, binding) in &visible {
+            let Some(theme) = ast::Theme::cast(binding.node.clone()) else {
                 continue;
             };
-            let Some(kind) = node.prop("@type").and_then(BlueprintEntry::as_str) else {
+            let Some(schema) = theme
+                .schema()
+                .and_then(|schema| modules.resolve(binding.file, &name(schema)))
+            else {
                 continue;
             };
-            let read = manifest
-                .read_paths
-                .iter()
-                .any(|entry| !entry.instance_local && entry.name == name);
-            let write = manifest
-                .write_paths
-                .iter()
-                .any(|entry| !entry.instance_local && entry.name == name);
-            if !read && !write {
-                continue;
+            for &(schema_name, spelling) in &visible {
+                if spelling.file == schema.file && spelling.node.range() == schema.node.range() {
+                    let uri = modules.uri(binding.file).map(AssetUri::as_str);
+                    self.add_tokens(uri, schema_name, &binding.node, Some(theme_name));
+                }
             }
-            let read_only = node
-                .prop("read-only")
-                .is_some_and(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true))));
-            self.externs.entry(name.to_owned()).or_insert_with(|| {
-                json!({"name": name, "kind": kind, "readable": true, "writable": !read_only,
-                    "source_uri": uri(blueprint, node.span)})
-            });
         }
-        for entry in &manifest.actions {
-            let name = entry.name.as_str();
-            self.actions.entry(name.to_owned()).or_insert_with(|| {
-                json!({
-                    "name": name, "source_uri": uri(blueprint, entry.span),
-                })
-            });
+
+        let paths: BTreeSet<_> = manifest
+            .read_paths
+            .iter()
+            .chain(&manifest.write_paths)
+            .filter(|entry| !entry.instance_local)
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let actions: BTreeSet<_> = manifest
+            .actions
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        for file in modules.files() {
+            let uri = modules.uri(file).map(AssetUri::as_str);
+            if let Some(uri) = uri {
+                self.asset(uri);
+            }
+            for item in modules
+                .module(file)
+                .into_iter()
+                .flat_map(ast::Module::items)
+            {
+                let node = item.syntax();
+                self.add_host_declaration(uri, node, |host, action| {
+                    if action {
+                        actions.contains(host)
+                    } else {
+                        paths.contains(host)
+                    }
+                });
+            }
         }
         for entry in &manifest.assets {
-            let name = entry.name.as_str();
-            self.asset(name);
+            self.asset(entry.name.as_str());
         }
-        for dep in &blueprint.dependencies {
-            self.asset(dep.uri.as_str());
+    }
+
+    /// Adds the declarations authored in one module, including a library with no App bundle.
+    /// Imports are not expanded. Call this for each source to include its declarations.
+    pub fn add_source(&mut self, uri: &str, source: &str) -> Result<(), BlueprintError> {
+        let module = parse_module(source)?;
+        let uri = Some(uri);
+        let mut schemas = BTreeMap::new();
+        let mut themes = Vec::new();
+        for item in module.items() {
+            let node = item.syntax();
+            let Some(symbol) = ast::child::<ast::Name>(node).map(name) else {
+                continue;
+            };
+            let access = visibility(node);
+            self.add_declaration(uri, &symbol, node, access);
+            self.add_host_declaration(uri, node, |_, _| true);
+            if let Some(tokens) = ast::Tokens::cast(node.clone()) {
+                let alias = tokens.alias().map(name);
+                if let Some(alias) = &alias {
+                    self.add_declaration(uri, alias, node, access);
+                }
+                schemas.insert(symbol, alias);
+            } else if let Some(theme) = ast::Theme::cast(node.clone()) {
+                themes.push((symbol, theme));
+            }
         }
+        for (theme_name, theme) in themes {
+            let Some(schema) = theme.schema().map(name) else {
+                continue;
+            };
+            for (canonical, alias) in &schemas {
+                if canonical == &schema || alias.as_ref() == Some(&schema) {
+                    for spelling in std::iter::once(canonical).chain(alias) {
+                        self.add_tokens(uri, spelling, theme.syntax(), Some(&theme_name));
+                    }
+                }
+            }
+        }
+        if let Some(uri) = uri {
+            self.asset(uri);
+        }
+        Ok(())
     }
 
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
@@ -276,29 +282,30 @@ impl ProjectSchema {
         Ok(output)
     }
 
-    pub(crate) fn tag(&self, query: &str) -> Option<&Value> {
-        self.tags.iter().find(|value| {
-            value["name"] == query
-                || value["aliases"]
-                    .as_array()
-                    .is_some_and(|aliases| aliases.iter().any(|alias| alias == query))
-        })
+    pub(crate) fn tag(&self, query: &str) -> Option<&TagDescriptor> {
+        if let Some((package, key)) = query.rsplit_once("::") {
+            return self
+                .tags
+                .iter()
+                .find(|tag| tag.package == package && tag.key == key);
+        }
+        let mut candidates = self.tags.iter().filter(|tag| tag.key == query);
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)
     }
 
-    pub(crate) fn property(&self, query: &str) -> Option<&Value> {
-        if let Some((tag, property)) = query.split_once('.')
-            && let Some(tag) = self.tag(tag)
-        {
-            return tag["properties"]
-                .as_array()?
-                .iter()
-                .find(|value| value["name"] == property)
-                .or_else(|| self.property(property));
+    pub(crate) fn property(&self, query: &str) -> Option<&PropertyDescriptor> {
+        if let Some((tag, property)) = query.rsplit_once('.') {
+            let tag = self.tag(tag)?;
+            return catalog::canonical_descriptor_property(tag, property);
         }
         self.general_props
             .iter()
-            .chain(&self.patterned_props)
-            .find(|value| value["name"] == query)
+            .find(|property| property.key == query || property.aliases.contains(query))
+    }
+
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &Value> {
+        self.expressions.iter()
     }
 
     pub(crate) fn extern_entries(&self) -> impl Iterator<Item = &Value> {
@@ -306,7 +313,7 @@ impl ProjectSchema {
     }
 
     pub(crate) fn authored(&self, query: &str) -> Vec<&Value> {
-        self.templates
+        self.components
             .values()
             .chain(self.types.values())
             .chain(self.constants.values())
@@ -314,20 +321,20 @@ impl ProjectSchema {
             .chain(self.contexts.values())
             .chain(self.themes.values())
             .chain(self.keyframes.values())
-            .chain(self.styles.values())
+            .chain(self.token_schemas.values())
+            .chain(self.skins.values())
             .chain(self.actions.values())
             .filter(|value| {
-                value["name"] == query
-                    || value["selector"] == query
-                    || value["name"]
-                        .as_str()
-                        .is_some_and(|name| name.rsplit("::").next() == Some(query))
+                value["name"]
+                    .as_str()
+                    .is_some_and(|name| name == query || name.rsplit("::").next() == Some(query))
+                    || value["symbol"] == query
             })
             .chain(
                 self.tokens
-                    .values()
-                    .filter(|value| value.name == format!("${query}"))
-                    .flat_map(|value| value.declarations.values()),
+                    .get(&format!("${query}"))
+                    .into_iter()
+                    .flat_map(|token| token.declarations.values()),
             )
             .collect()
     }
@@ -338,175 +345,117 @@ impl ProjectSchema {
             .or_insert_with(|| json!({"uri": name}));
     }
 
-    fn add_exported_helpers(&mut self, blueprint: &UiBlueprint) {
-        let package_reexports = blueprint
-            .dependencies
-            .iter()
-            .flat_map(|source| &source.projection.imports)
-            .any(|edge| edge.visibility == Visibility::Package);
-        let nodes: BTreeMap<_, _> = blueprint
-            .declarations
-            .iter()
-            .map(|node| ((node.span.file_id, node.span.start), node))
-            .collect();
-        for binding in blueprint.visible_bindings(0) {
-            let span = binding.declaration;
-            let Some(&node) = nodes.get(&(span.file_id, span.start)) else {
-                continue;
+    fn add_host_declaration(
+        &mut self,
+        uri: Option<&str>,
+        node: &SyntaxNode,
+        include: impl Fn(&str, bool) -> bool,
+    ) {
+        if let Some(extern_) = ast::Extern::cast(node.clone()) {
+            let Some(symbol) = extern_.name().map(name) else {
+                return;
             };
-            let name = binding.spelling;
-            let file = node.span.file_id;
-            let declared = node.visibility();
-            let visibility = if package_reexports && file != 0 && declared == Visibility::Public {
-                binding_visibility(blueprint, binding, declared)
-            } else {
-                declared
-            };
-            if binding.kind == SymbolKind::Template {
-                self.templates.insert(
-                    Declaration::key(name, blueprint, span, None, None),
-                    template_entry(
-                        blueprint,
-                        node,
-                        name,
-                        uri(blueprint, span),
-                        blueprint.namespace(file),
-                        visibility,
-                    ),
-                );
-                for child in &node.children {
-                    self.declaration(blueprint, child, None, Some(name));
-                }
-                continue;
-            }
-            if binding.kind == SymbolKind::Theme {
-                for child in &node.children {
-                    self.declaration(blueprint, child, Some(name), None);
-                }
-            }
-            if visibility == Visibility::Private {
-                continue;
-            }
-            let (group, mut entry) = match node.tag.as_str() {
-                "@enum" | "@struct" | "@alias" => (&mut self.types, type_entry(blueprint, node)),
-                "@const" => (&mut self.constants, type_entry(blueprint, node)),
-                "@fn" => (&mut self.functions, type_entry(blueprint, node)),
-                "@context" => (&mut self.contexts, type_entry(blueprint, node)),
-                "theme" => (
-                    &mut self.themes,
+            let host = host_name(extern_.host_name(), &symbol);
+            if include(&host, false) {
+                let ty = extern_.type_expr();
+                let secret = extern_.is_secret()
+                    || ty.as_ref().is_some_and(|ty| {
+                        ty.syntax()
+                            .descendants()
+                            .filter_map(ast::TypeExpr::cast)
+                            .any(|ty| ty.name().map(name).as_deref() == Some("Secret"))
+                    });
+                self.externs.entry(host.clone()).or_insert_with(|| {
                     json!({
-                        "color_scheme": node.prop("color-scheme").and_then(BlueprintEntry::as_str),
-                        "high_contrast": node.prop("high-contrast").and_then(literal).and_then(UiValue::as_bool),
-                    }),
-                ),
-                "keyframes" => (&mut self.keyframes, keyframes_entry(blueprint, node)),
-                _ => continue,
+                        "name": host, "symbol": symbol, "kind": type_text(ty), "readable": true,
+                        "writable": !extern_.is_readonly(), "secret": secret, "source_uri": uri,
+                    })
+                });
+            }
+        } else if let Some(action) = ast::Action::cast(node.clone()) {
+            let Some(symbol) = action.name().map(name) else {
+                return;
             };
-            entry["name"] = json!(name);
-            entry["namespace"] = json!(blueprint.namespace(file));
-            entry["source_uri"] = json!(uri(blueprint, node.span));
-            entry["exported"] = json!(true);
-            entry["visibility"] = json!(visibility_name(visibility));
-            group.insert(
-                Declaration::key(name, blueprint, node.span, None, None),
-                entry,
-            );
+            let host = host_name(action.host_name(), &symbol);
+            if include(&host, true) {
+                self.actions.entry(host.clone()).or_insert_with(|| json!({
+                    "name": host, "symbol": symbol, "source_uri": uri, "payload": payload(action.payload()),
+                }));
+            }
         }
     }
 
-    fn declaration(
+    fn add_declaration(
         &mut self,
-        blueprint: &UiBlueprint,
-        node: &BlueprintNode,
-        theme: Option<&str>,
-        scope: Option<&str>,
+        uri: Option<&str>,
+        symbol: &str,
+        node: &SyntaxNode,
+        access: Visibility,
     ) {
-        match node.tag.as_str() {
-            "tokens" => {
-                for child in &node.children {
-                    self.token(blueprint, child, theme, scope);
-                }
-            }
-            "style" => self.style(blueprint, node, theme, scope, None),
-            "layer" if scope.is_none() => {
-                let layer = node.arg(0).and_then(BlueprintEntry::as_str);
-                for child in node.children.iter().filter(|child| child.tag == "style") {
-                    self.style(blueprint, child, theme, scope, layer);
-                }
-            }
-            "import" => {}
-            _ if theme.is_some() && scope.is_none() => self.token(blueprint, node, theme, None),
-            _ if scope.is_some() => {
-                for child in &node.children {
-                    self.declaration(blueprint, child, theme, scope);
-                }
-            }
-            _ => {}
+        let kind = node.kind();
+        if kind == K::Tokens {
+            self.add_tokens(uri, symbol, node, None);
         }
-    }
-
-    fn style(
-        &mut self,
-        blueprint: &UiBlueprint,
-        node: &BlueprintNode,
-        theme: Option<&str>,
-        scope: Option<&str>,
-        layer: Option<&str>,
-    ) {
-        let Some(selector) = node.arg(0).and_then(BlueprintEntry::as_str) else {
-            return;
+        let (group, mut entry) = match kind {
+            K::Component => (&mut self.components, component_entry(node)),
+            K::Struct | K::Enum | K::TypeAlias => (&mut self.types, type_entry(node)),
+            K::ConstDecl | K::FnDecl | K::ContextDecl => {
+                if access == Visibility::Private {
+                    return;
+                }
+                let group = match kind {
+                    K::ConstDecl => &mut self.constants,
+                    K::FnDecl => &mut self.functions,
+                    _ => &mut self.contexts,
+                };
+                (group, helper_entry(node))
+            }
+            K::Theme => (&mut self.themes, theme_entry(node)),
+            K::Keyframes => (&mut self.keyframes, keyframes_entry(node)),
+            K::Tokens => (&mut self.token_schemas, json!({"declaration": node.text()})),
+            K::Skin => (&mut self.skins, skin_entry(node)),
+            _ => return,
         };
-        let variants: Vec<_> = selector_variants(selector)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(name, value)| json!({"name": name, "value": value}))
-            .collect();
-        let recipe: Vec<_> = node
-            .children
-            .iter()
-            .map(|node| recipe(blueprint, node))
-            .collect();
-        let mut style = json!({
-            "selector": selector, "source_uri": uri(blueprint, node.span), "exported": node.exported,
-            "namespace": blueprint.namespace(node.span.file_id), "scope": scope, "theme": theme,
-            "variants": variants, "recipe": recipe,
-        });
-        if let Some(layer) = layer {
-            style["layer"] = json!(layer);
-        }
-        self.styles.insert(
-            Declaration::key(selector, blueprint, node.span, theme, scope),
-            style,
+        entry["name"] = json!(symbol);
+        entry["namespace"] = json!(
+            symbol
+                .rsplit_once("::")
+                .map_or("", |(namespace, _)| namespace)
+        );
+        entry["source_uri"] = json!(uri);
+        entry["exported"] = json!(access != Visibility::Private);
+        entry["visibility"] = json!(visibility_name(access));
+        group.insert(
+            (
+                symbol.to_owned(),
+                uri.map(str::to_owned),
+                node.range().start,
+            ),
+            entry,
         );
     }
 
-    fn token(
+    fn add_tokens(
         &mut self,
-        blueprint: &UiBlueprint,
-        node: &BlueprintNode,
+        uri: Option<&str>,
+        schema: &str,
+        binding: &SyntaxNode,
         theme: Option<&str>,
-        scope: Option<&str>,
     ) {
-        let raw_name = format!("${}", node.tag.trim_start_matches('$'));
-        let name = blueprint.canonical_token(node.span.file_id, &raw_name);
-        let token = self
-            .tokens
-            .entry(name.to_string())
-            .or_insert_with(|| Token {
-                name: name.to_string(),
-                themes: BTreeSet::new(),
-                declarations: BTreeMap::new(),
+        for (suffix, node) in token_fields(binding) {
+            let name = format!("${schema}{suffix}");
+            let token = self.tokens.entry(name.clone()).or_insert_with(|| Token {
+                name: name.clone(),
+                ..Token::default()
             });
-        if let Some(theme) = theme {
-            token.themes.insert(theme.to_owned());
+            if let Some(theme) = theme {
+                token.themes.insert(theme.to_owned());
+            }
+            token.declarations.insert((theme.unwrap_or_default().to_owned(), uri.map(str::to_owned), node.range().start), json!({
+                "name": name, "schema": schema, "theme": theme, "source_uri": uri,
+                "type": type_text(ast::child::<ast::TypeExpr>(&node)), "value": expression(ast::child::<ast::Expr>(&node)),
+            }));
         }
-        let source = uri(blueprint, node.span);
-        token.declarations.insert(
-            Declaration::key(&name, blueprint, node.span, theme, scope),
-            json!({"theme": theme, "source_uri": source, "scope": scope,
-                "namespace": blueprint.namespace(node.span.file_id),
-                "value": node.arg(0).map(|entry| entry_value(blueprint, entry))}),
-        );
     }
 }
 
@@ -518,288 +467,191 @@ fn visibility_name(visibility: Visibility) -> &'static str {
     }
 }
 
-fn binding_visibility(
-    blueprint: &UiBlueprint,
-    binding: VisibleBinding<'_>,
-    declared: Visibility,
-) -> Visibility {
-    // VisibleBinding identifies the linked declaration. The import projections
-    // retain each visibility cap, including those on selective re-exports.
-    let mut projection = BindingVisibility {
-        blueprint,
-        binding,
-        declared,
-        visited: BTreeMap::new(),
-    };
-    projection.resolve(0, binding.spelling).unwrap_or(declared)
+fn type_text(ty: Option<ast::TypeExpr>) -> Option<String> {
+    ty.map(|ty| ty.syntax().text().trim().to_owned())
 }
 
-struct BindingVisibility<'a> {
-    blueprint: &'a UiBlueprint,
-    binding: VisibleBinding<'a>,
-    declared: Visibility,
-    visited: BTreeMap<(u32, &'a str), Option<Visibility>>,
+fn expression(value: Option<ast::Expr>) -> Option<Value> {
+    value.map(|value| json!({"kind": "expression", "value": value.syntax().text().trim()}))
 }
 
-impl<'a> BindingVisibility<'a> {
-    fn resolve(&mut self, file: u32, name: &'a str) -> Option<Visibility> {
-        if file == self.binding.declaration.file_id && name == self.binding.declaration_name {
-            return Some(self.declared);
-        }
-        if let Some(&visibility) = self.visited.get(&(file, name)) {
-            return visibility;
-        }
-        let source = self.blueprint.dependencies.get(file as usize)?;
-        let mut imported = None;
-        let mut exported = None;
-        for edge in &source.projection.imports {
-            if file != 0 && edge.visibility == Visibility::Private {
-                continue;
-            }
-            let target = &self.blueprint.dependencies[edge.target as usize];
-            if target.projection.activation != source.projection.activation {
-                continue;
-            }
-            let target_name = if let Some(items) = &edge.selection {
-                items
-                    .iter()
-                    .find(|item| item.alias.as_ref().unwrap_or(&item.name) == name)
-                    .map(|item| item.name.as_str())
-            } else if let Some(alias) = &edge.alias {
-                name.strip_prefix(alias.as_str())
-                    .and_then(|name| name.strip_prefix("::"))
-            } else {
-                Some(name)
-            };
-            let Some(visibility) = target_name.and_then(|name| self.resolve(edge.target, name))
-            else {
-                continue;
-            };
-            if visibility == Visibility::Private
-                || visibility == Visibility::Package
-                    && package_scope(&source.uri) != package_scope(&target.uri)
-            {
-                continue;
-            }
-            if edge.visibility == Visibility::Private {
-                imported = imported.max(Some(visibility));
-            } else {
-                exported = exported.max(Some(visibility.min(edge.visibility)));
-            }
-        }
-        let visibility = exported.or(imported);
-        self.visited.insert((file, name), visibility);
-        visibility
-    }
-}
-
-fn package_scope(uri: &AssetUri) -> (Option<&str>, Option<&str>) {
-    (
-        uri.scheme(),
-        uri.package_id()
-            .or_else(|| uri.scheme_path()?.split('/').next()),
-    )
-}
-
-fn literal(entry: &BlueprintEntry) -> Option<&UiValue> {
-    match &entry.value {
-        PropExpr::Literal(value) => Some(value),
-        _ => None,
-    }
-}
-
-fn type_entry(blueprint: &UiBlueprint, node: &BlueprintNode) -> Value {
-    let members: Vec<_> = node
-        .children
+fn type_parameters(node: &SyntaxNode) -> Vec<String> {
+    ast::child::<ast::TypeParams>(node)
         .iter()
-        .map(|member| {
-            let mut entry = json!({
-                "name": member.arg(0).and_then(BlueprintEntry::as_str),
-                "type": member.prop("@type").and_then(BlueprintEntry::as_str),
-                "default": member.prop("default").map(|entry| entry_value(blueprint, entry)),
-            });
-            if node.tag == "@enum" && !member.children.is_empty() {
-                let fields: Vec<_> = member
-                    .children
-                    .iter()
-                    .map(|field| {
-                        json!({
-                            "name": field.arg(0).and_then(BlueprintEntry::as_str),
-                            "type": field.prop("@type").and_then(BlueprintEntry::as_str),
-                        })
-                    })
-                    .collect();
-                entry["fields"] = json!(fields);
-            }
-            entry
-        })
-        .collect();
-    let mut entry = json!({"kind": node.tag.trim_start_matches('@'), "members": members});
-    if let Some(ty) = node.prop("@type").and_then(BlueprintEntry::as_str) {
-        entry["type"] = json!(ty);
+        .flat_map(|params| params.names())
+        .map(|token| token.text().to_owned())
+        .collect()
+}
+
+fn payload(data: Option<ast::PayloadDecl>) -> Value {
+    let Some(data) = data else { return Value::Null };
+    if let Some(ty) = data.positional() {
+        return json!({"type": type_text(Some(ty))});
     }
-    if let Some(params) = node.prop("@type-params").and_then(BlueprintEntry::as_str) {
-        entry["type_parameters"] = json!(
-            params
-                .trim_matches(['<', '>'])
-                .split(',')
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-        );
+    let fields: Vec<_> = data.fields().map(|field| json!({"name": field.key().map(key_text), "type": type_text(field.type_expr())})).collect();
+    json!({"fields": fields})
+}
+
+fn type_entry(node: &SyntaxNode) -> Value {
+    let (kind, members) = if let Some(enumeration) = ast::Enum::cast(node.clone()) {
+        let members = enumeration
+            .cases()
+            .map(|case| {
+                let data = payload(case.payload());
+                let mut member =
+                    json!({"name": case.name().map(name), "type": data["type"], "default": null});
+                if let Some(fields) = data.get("fields") {
+                    member["fields"] = fields.clone();
+                }
+                member
+            })
+            .collect();
+        ("enum", members)
+    } else if let Some(record) = ast::Struct::cast(node.clone()) {
+        let members = record.fields().map(|field| json!({"name": field.key().map(key_text), "type": type_text(field.type_expr()), "default": expression(field.default_value())})).collect();
+        ("struct", members)
+    } else {
+        ("alias", Vec::new())
+    };
+    let mut entry =
+        json!({"kind": kind, "members": members, "type_parameters": type_parameters(node)});
+    if let Some(ty) = type_text(ast::child::<ast::TypeExpr>(node)) {
+        entry["type"] = json!(ty);
     }
     entry
 }
 
-fn keyframes_entry(blueprint: &UiBlueprint, node: &BlueprintNode) -> Value {
-    let frames: Vec<_> = node
-        .children
+fn helper_entry(node: &SyntaxNode) -> Value {
+    let mut entry = json!({"type": type_text(ast::child::<ast::TypeExpr>(node)), "value": expression(ast::child::<ast::Expr>(node))});
+    if let Some(function) = ast::FnDecl::cast(node.clone()) {
+        let parameters: Vec<_> = function.parameters().iter().flat_map(|params| params.parameters()).map(|param| json!({
+            "name": param.binder().and_then(|binder| binder.identifier()).map(|token| token.text().to_owned()),
+            "type": type_text(param.type_expr()),
+        })).collect();
+        entry["parameters"] = json!(parameters);
+        entry["type_parameters"] = json!(type_parameters(node));
+    }
+    entry
+}
+
+fn component_entry(node: &SyntaxNode) -> Value {
+    let Some(component) = ast::Component::cast(node.clone()) else {
+        return Value::Null;
+    };
+    let mut params = Vec::new();
+    let mut root = None;
+    for param in component
+        .parameters()
         .iter()
-        .map(|frame| {
-            let properties: Vec<_> = frame
-                .children
-                .iter()
-                .map(|node| recipe(blueprint, node))
-                .collect();
+        .flat_map(|params| params.parameters())
+    {
+        let mode = match param.mode() {
+            ast::ParamMode::Input => "input",
+            ast::ParamMode::Inout => "inout",
+            ast::ParamMode::RequiredInout => "inout!",
+            ast::ParamMode::RootProps => {
+                root = param
+                    .root_capabilities()
+                    .map(|caps| caps.capabilities().map(name).collect::<Vec<_>>());
+                continue;
+            }
+        };
+        params.push(json!({"name": param.name().map(name), "type": type_text(param.type_expr()), "default": expression(param.default_value()), "mode": mode}));
+    }
+    let events: Vec<_> = component
+        .items()
+        .filter_map(|item| ast::Event::cast(item.syntax().clone()))
+        .map(|event| json!({"name": event.name().map(name), "payload": payload(event.payload())}))
+        .collect();
+    let outputs: Vec<_> = component.items().filter_map(|item| ast::Out::cast(item.syntax().clone()))
+        .map(|output| json!({"name": output.name().map(name), "type": type_text(output.type_expr())})).collect();
+    let parts: BTreeSet<_> = node
+        .descendants()
+        .filter_map(|node| {
+            if let Some(part) = ast::PartSpec::cast(node.clone()).filter(ast::PartSpec::is_exported)
+            {
+                Some(key_text(part.name()?))
+            } else if let Some(part) = ast::ExportPart::cast(node) {
+                Some(key_text(part.name()?))
+            } else {
+                None
+            }
+        })
+        .collect();
+    json!({"params": params, "root_capabilities": root, "slots": component_slots(node), "events": events,
+        "outputs": outputs, "parts": parts, "type_parameters": type_parameters(node),
+        "wraps": component.wraps().and_then(|wraps| wraps.controller()).map(name)})
+}
+
+fn theme_entry(node: &SyntaxNode) -> Value {
+    let Some(theme) = ast::Theme::cast(node.clone()) else {
+        return Value::Null;
+    };
+    let overrides: Vec<_> = token_fields(node)
+        .into_iter()
+        .map(|(path, field)| {
             json!({
-                "offset": frame.arg(0).and_then(literal).and_then(UiValue::as_f64),
-                "recipe": properties,
+                "path": path, "value": expression(ast::child::<ast::Expr>(&field)),
             })
+        })
+        .collect();
+    json!({"schema": theme.schema().map(name), "extends": theme.base().map(name), "overrides": overrides})
+}
+
+fn keyframes_entry(node: &SyntaxNode) -> Value {
+    let Some(keyframes) = ast::Keyframes::cast(node.clone()) else {
+        return Value::Null;
+    };
+    let frames: Vec<_> = keyframes
+        .frames()
+        .map(|frame| {
+            let offset = frame.position().and_then(|token| match token.text() {
+                "from" => Some(0.0),
+                "to" => Some(1.0),
+                other => Some(
+                    other
+                        .strip_suffix('%')?
+                        .replace('_', "")
+                        .parse::<f64>()
+                        .ok()?
+                        / 100.0,
+                ),
+            });
+            json!({"offset": offset, "recipe": recipe(frame.syntax())})
         })
         .collect();
     json!({"frames": frames})
 }
 
-fn schema_name(value: impl std::fmt::Debug) -> String {
-    let name = format!("{value:?}");
-    let mut result = String::with_capacity(name.len());
-    for (index, ch) in name.chars().enumerate() {
-        if index > 0 && ch.is_ascii_uppercase() {
-            result.push('-');
-        }
-        result.push(ch.to_ascii_lowercase());
-    }
-    result
-}
-
-fn uri(blueprint: &UiBlueprint, span: SourceSpan) -> Option<&str> {
-    blueprint
-        .source_snapshot(span.file_id)?
-        .uri()
-        .map(|uri| uri.as_str())
-}
-
-fn property(tag: &str, spec: PropSpec) -> Value {
-    let (kind, values) = property_type(spec.kind);
-    let aliases = property_aliases(tag, spec.name).collect::<Vec<_>>();
-    json!({"name": spec.name, "kind": kind, "enum_values": values, "aliases": aliases, "required": spec.required})
-}
-
-pub(crate) fn property_type(kind: PropType) -> (String, &'static [&'static str]) {
-    match kind {
-        PropType::Any => ("any".to_owned(), &[][..]),
-        PropType::Bool => ("bool".to_owned(), &[][..]),
-        PropType::Text => ("text".to_owned(), &[][..]),
-        PropType::Color => ("color".to_owned(), &[][..]),
-        PropType::Length => ("length".to_owned(), &[][..]),
-        PropType::Scalar => ("scalar".to_owned(), &[][..]),
-        PropType::Asset => ("asset".to_owned(), &[][..]),
-        PropType::Value(kind) => (author_type_name(kind).to_owned(), &[][..]),
-        PropType::Enum(values) => ("enum".to_owned(), values),
-    }
-}
-
-fn template_entry(
-    blueprint: &UiBlueprint,
-    node: &BlueprintNode,
-    name: &str,
-    source: Option<&str>,
-    namespace: &str,
-    visibility: Visibility,
-) -> Value {
-    let params: Vec<_> = node
-        .children
-        .iter()
-        .filter(|child| child.tag == "param")
-        .map(|param| {
-            json!({
-                "name": param.arg(0).and_then(BlueprintEntry::as_str),
-                "type": param.prop("@type").and_then(BlueprintEntry::as_str),
-                "default": param.arg(1).map(|entry| entry_value(blueprint, entry)),
-            })
-        })
-        .collect();
-    let mut slots = BTreeSet::new();
-    collect_slots(&node.children, &mut slots);
-    json!({
-        "name": name, "source_uri": source, "namespace": namespace,
-        "exported": node.exported, "visibility": visibility_name(visibility), "params": params, "slots": slots,
-    })
-}
-
-fn collect_slots<'a>(nodes: &'a [BlueprintNode], slots: &mut BTreeSet<&'a str>) {
-    for node in nodes {
-        if let Some(name) = match node.tag.as_str() {
-            "slot" => node.arg(0).and_then(BlueprintEntry::as_str),
-            "host_slot" => node.host_slot_key(),
-            _ => None,
-        } {
-            slots.insert(name);
-        }
-        if node.tag == "use" {
-            for child in &node.children {
-                if child.tag == "slot" {
-                    collect_slots(&child.children, slots);
-                } else {
-                    collect_slots(std::slice::from_ref(child), slots);
-                }
-            }
-        } else {
-            collect_slots(&node.children, slots);
-        }
-    }
-}
-
-fn recipe(blueprint: &UiBlueprint, node: &BlueprintNode) -> Value {
-    let entries: Vec<_> = node
-        .entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "name": entry.name.as_deref(), "value": entry_value(blueprint, entry),
-            })
-        })
-        .collect();
-    let children: Vec<_> = node
-        .children
-        .iter()
-        .map(|node| recipe(blueprint, node))
-        .collect();
-    json!({"property": node.tag.as_str(), "entries": entries, "children": children})
-}
-
-pub(crate) fn entry_value(blueprint: &UiBlueprint, entry: &BlueprintEntry) -> Value {
-    let result = match &entry.value {
-        PropExpr::Literal(value) => {
-            let value = match value {
-                UiValue::Null => Value::Null,
-                UiValue::Bool(value) => json!(value),
-                UiValue::Str(value) => json!(value.as_ref()),
-                UiValue::I64(value) => json!(value),
-                UiValue::U64(value) => json!(value),
-                UiValue::F64(value) => json!(value),
-                _ => json!(value),
-            };
-            ("literal", value)
-        }
-        PropExpr::Expression(value) => ("expression", json!(value.as_str())),
-        PropExpr::WriteTarget(value) => ("binding", json!(value.as_str())),
-        PropExpr::Token(value) => (
-            "token",
-            json!(blueprint.canonical_token(entry.span.file_id, value)),
-        ),
-        PropExpr::Asset(value) => ("asset", json!(value.as_str())),
+fn skin_entry(node: &SyntaxNode) -> Value {
+    let Some(skin) = ast::Skin::cast(node.clone()) else {
+        return Value::Null;
     };
-    json!({"kind": result.0, "value": result.1, "annotation": entry.annotation.as_deref()})
+    let params: Vec<_> = skin.parameters().map(|param| json!({
+        "name": param.name().map(name), "type": type_text(param.type_expr()), "default": expression(param.default_value()),
+    })).collect();
+    json!({"params": params, "recipe": skin.body().map(|body| recipe(body.syntax()))})
+}
+
+fn recipe(node: &SyntaxNode) -> Vec<Value> {
+    node.children().filter_map(|child| {
+        Some(match child.kind() {
+            K::Property => {
+                let prop = ast::Property::cast(child)?;
+                json!({"property": prop.key().map(key_text), "value": expression(prop.value())})
+            }
+            K::WhenBlock => {
+                let when = ast::WhenBlock::cast(child)?;
+                json!({"when": expression(when.condition()), "recipe": recipe(when.syntax())})
+            }
+            K::PartSkin => {
+                let part = ast::PartSkin::cast(child)?;
+                json!({"part": part.key().map(key_text), "recipe": part.body().map(|body| recipe(body.syntax()))})
+            }
+            K::SkinSpread | K::Directive | K::EmitOp | K::Let => json!({"source": child.text().trim()}),
+            _ => return None,
+        })
+    }).collect()
 }
 
 #[cfg(test)]

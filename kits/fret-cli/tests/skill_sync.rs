@@ -5,6 +5,10 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use fret_tooling::syntax::{
+    ast::{self, AstNode},
+    parse,
+};
 use serde_json::{Value, json};
 
 const SKILL: &str = include_str!("../../../.agents/skills/fret-authoring/SKILL.md");
@@ -129,12 +133,14 @@ fn skill_is_under_300_lines_and_cli_examples_preview_cleanly() {
     }
 }
 
-fn exported_entry(source: &str) -> Option<&str> {
-    source.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("export template ")?;
-        rest.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .next()
-            .filter(|name| !name.is_empty())
+fn exported_entry(source: &str) -> Option<String> {
+    let parsed = parse(source);
+    let module = ast::Module::cast(parsed.root())?;
+    module.components().find_map(|component| {
+        if component.visibility()?.is_package() {
+            return None;
+        }
+        Some(component.name()?.segments().next()?.text().to_owned())
     })
 }
 
@@ -163,7 +169,7 @@ fn authoring_skill_and_best_practices_fret_blocks_check_and_preview_cleanly() {
                 "--format",
                 "json",
             ];
-            if let Some(entry) = entry {
+            if let Some(entry) = entry.as_deref() {
                 check_args.extend(["--entry", entry]);
                 preview_args.extend(["--entry", entry]);
             }
@@ -180,9 +186,29 @@ fn cookbook_fret_blocks_compile_with_the_builtin_packages() {
     assert!(COOKBOOK.lines().count() <= 180);
     let blocks = fenced_blocks(COOKBOOK, "fret");
     assert!(!blocks.is_empty());
-    let dir = tempfile::tempdir().unwrap();
     for (index, source) in blocks.into_iter().enumerate() {
-        let file = format!("cookbook_{}.fret", index + 1);
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!("src/cookbook_{}.fret", index + 1);
+        fs::create_dir(dir.path().join("src")).unwrap();
+        let module = ast::Module::cast(parse(&source).root()).unwrap();
+        let imports_app = module.items().any(|item| {
+            ast::Import::cast(item.syntax().clone())
+                .and_then(|import| import.source())
+                .and_then(|token| fret_tooling::syntax::decode_string_literal(token.text()))
+                .is_some_and(|path| path == "@fret_ui/app" || path.starts_with("@fret_ui/app/"))
+        });
+        let dependencies = if imports_app {
+            "\n[dependencies]\n\"@fret_ui/app\" = \"1.0.0\"\n"
+        } else {
+            ""
+        };
+        fs::write(dir.path().join("fret.toml"), format!(r#"[package]
+name = "cookbook"
+version = "1.0.0"
+role = "app"
+entry = "{file}"
+{dependencies}
+"#)).unwrap();
         fs::write(dir.path().join(&file), source).unwrap();
         check(dir.path(), &file);
     }
@@ -190,52 +216,32 @@ fn cookbook_fret_blocks_compile_with_the_builtin_packages() {
 
 #[test]
 fn quick_reference_matches_the_live_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.fret"),
+        "@fret(1)\nexport component Main() { row() }\n",
+    )
+    .unwrap();
     let schema = fret_json(
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        &[
-            "check",
-            "tests/fixtures/check/valid.fret",
-            "--deny-warnings",
-            "--schema-json",
-        ],
+        dir.path(),
+        &["check", "main.fret", "--deny-warnings", "--schema-json"],
     );
-    let skill = QUICKREF.replace("\r\n", "\n");
-    let (_, reference) = skill.split_once("## Schema quick reference\n").unwrap();
-    let (reference, _) = reference.split_once("\n## ").unwrap();
-    let (_, version) = reference.split_once("schema version `").unwrap();
-    let (version, _) = version.split_once('`').unwrap();
-    assert_eq!(schema["schema_version"], version.parse::<u64>().unwrap());
-
-    let rows: Vec<_> = reference
+    assert_eq!(schema["schema_version"], 1);
+    let (_, section) = QUICKREF
+        .split_once("## Six Layout Topologies & Single-Slot `Size`")
+        .unwrap();
+    let (table, _) = section.split_once("\n## ").unwrap();
+    let topologies: Vec<_> = table
         .lines()
-        .filter(|line| line.starts_with('|'))
-        .skip(2)
+        .filter_map(|line| {
+            line.strip_prefix("| `")?
+                .split_once('`')
+                .map(|(name, _)| name)
+        })
         .collect();
-    assert!(rows.len() >= 7, "expected the pinned quick-reference rows");
-    for row in rows {
-        let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
-        let [scope, property, kind, values] = cells.as_slice() else {
-            panic!("invalid quick-reference row: {row}");
-        };
-        let scope = scope.trim_matches('`');
-        let property = property.trim_matches('`');
-        let props = if scope == "general" {
-            &schema["general_props"]
-        } else {
-            let tag = named(&schema["tags"], scope);
-            &tag["properties"]
-        };
-        let descriptor = named(props, property);
-        let values: Vec<_> = if *values == "—" {
-            Vec::new()
-        } else {
-            values
-                .split(',')
-                .map(|value| value.trim().trim_matches('`'))
-                .collect()
-        };
-        assert_eq!(descriptor["kind"], kind.trim_matches('`'), "{row}");
-        assert_eq!(descriptor["enum_values"], json!(values), "{row}");
+    assert_eq!(topologies, ["row", "col", "flow", "grid", "stack", "frame"]);
+    for topology in topologies {
+        assert_eq!(named(&schema["tags"], topology)["package"], "fret-data");
     }
 }
 
@@ -307,7 +313,7 @@ fn downstream_hud_patch_can_be_previewed_committed_and_rolled_back() {
     assert!(ROUTING_SNIPPET.contains("`.agents/skills/fret-authoring/SKILL.md`"));
     let hud = fenced_blocks(CLI_README, "fret")
         .into_iter()
-        .find(|block| block.contains("\ntemplate GameHud {"))
+        .find(|block| exported_entry(block).as_deref() == Some("GameHud"))
         .expect("the CLI README must include its Game HUD example");
     let workspace = tempfile::tempdir().unwrap();
     let dir = workspace.path();

@@ -1,7 +1,3 @@
 @fret(1)
 
-template Main {
-    box {
-        algn-items: "center"
-    }
-}
+export component Main() { box(algne_x: .center) }

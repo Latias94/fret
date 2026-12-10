@@ -45,7 +45,7 @@ pub fn inspect_text_contrast(input: TextContrastInput<'_>) -> Option<OracleFindi
     {
         return None;
     }
-    let content = tree.kind(node)?.text_content()?;
+    let content = tree.text_content(node)?;
     let (text, uniform) = match content {
         TextContent::Plain(text) => (text, true),
         TextContent::Rich(rich) => (

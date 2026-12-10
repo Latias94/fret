@@ -1,22 +1,10 @@
 @fret(1)
 
-style (.outer) {
-    color: $(missing)
-}
-template Main {
-    box {
-        class: "outer"
-        @tokens {
-            subtree: #aabbcc
-        }
-        box {
-            color: $(subtree)
-        }
-    }
-    box {
-        width: $(env.vw) + 1
-    }
-    text &other {
-        aria-label: "主题"; label: $(subtree)
+tokens Palette as ui { surface: Color = #aabbcc }
+skin Panel { bg: $ui.missing }
+export component Main() {
+    col(skin: Panel()) {
+        box(bg: $ui.surface)
+        text &other("主题", color: $ui.subtree)
     }
 }

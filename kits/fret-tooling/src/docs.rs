@@ -6,6 +6,7 @@ use fret_data::schema::{
     BindingMode, DescriptorCatalog, PartDescriptor, PayloadDescriptor, Placement,
     PropertyDescriptor, TagDescriptor,
 };
+use fret_syntax::ast::{self, AstNode};
 
 use super::catalog::{
     TagScope, canonical_descriptor_property, presence_port, standard_catalog, validate_descriptor,
@@ -193,7 +194,7 @@ pub enum SkinError {
 }
 
 /// Generate a syntax- and descriptor-validated skin for the descriptor's package.
-/// Required inputs become template parameters supplied by the caller.
+/// Required inputs become component parameters supplied by the caller.
 pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
     fret_data::schema::validate_descriptor(tag)?;
     let counts = validate_descriptor(tag)?;
@@ -202,10 +203,9 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
         package: tag.package.clone(),
         ..Default::default()
     };
-    let child_tag = scope
-        .resolve(&catalog, "box")
-        .map_err(|error| SkinError::InvalidSource(error.to_string()))?
-        .ok_or_else(|| SkinError::InvalidSource("missing descriptor for box".into()))?;
+    let child_tag = catalog
+        .get("fret-data", "col")
+        .ok_or_else(|| SkinError::InvalidSource("missing descriptor for col".into()))?;
     let mut children: BTreeMap<&str, Vec<(&PartDescriptor, u32)>> = BTreeMap::new();
     let mut root = None;
     for (part, count) in tag
@@ -225,31 +225,39 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
         }
     }
 
-    let template = if tag.key == "MinimalSkin" {
+    let component = if tag.key == "MinimalSkin" {
         "ControlSkin"
     } else {
         "MinimalSkin"
     };
-    let mut output = format!("@fret(1)\n\ntemplate {template} {{\n");
-    let mut properties = String::new();
+    let mut parameters = Vec::new();
+    let mut properties = Vec::new();
     for (index, property) in tag
         .properties
         .iter()
         .enumerate()
         .filter(|(_, property)| property.required)
     {
-        let ty = source_type(property);
+        let key = source_key(&property.key);
+        if tag.key == "host_slot" && key == "key" {
+            properties.push("key: \"control\"".into());
+            continue;
+        }
+        let ty = input_type(property);
         let input = format!("skin_input_{index}");
-        let _ = writeln!(output, "    param {input}: {ty}");
-        if property.modes.contains(&BindingMode::Read)
+        let (mode, operator) = if property.modes.contains(&BindingMode::Read)
             || property.modes.contains(&BindingMode::Fixed)
         {
-            let _ = writeln!(properties, "        {}: {input}", property.key);
+            ("", ": ")
+        } else if property.modes.contains(&BindingMode::Write) {
+            ("inout! ", " <=> ")
         } else {
-            let state = format!("skin_value_{index}");
-            let _ = writeln!(output, "    state {state}: {ty} = {input}");
-            let _ = writeln!(properties, "        {} <=> {state}", property.key);
-        }
+            return Err(SkinError::InvalidSource(format!(
+                "no binding mode for `{key}`"
+            )));
+        };
+        parameters.push(format!("{mode}{input}: {ty}"));
+        properties.push(format!("{key}{operator}{input}"));
     }
     if let Some(port) = presence_port(tag)
         && !canonical_descriptor_property(tag, &port.property)
@@ -259,38 +267,44 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
         && !property.required
         && property.modes.contains(&BindingMode::Fixed)
     {
-        let _ = writeln!(properties, "        {}: true", property.key);
+        properties.push(format!("{}: true", source_key(&property.key)));
     }
-    let _ = write!(output, "    {} &control", tag.key);
-    if let Some(part) = root {
-        let _ = write!(output, " @part({})", part.id);
-        if let Some(key) = &part.key
-            && !canonical_descriptor_property(tag, key).is_some_and(|property| property.required)
-        {
-            write_part_key(&mut properties, tag, tag, key, 0, "        ")?;
-        }
-    }
-    output.push_str(" {\n");
-    output.push_str(&properties);
-    write_parts(&mut output, tag, child_tag, &children, "root", 2)?;
-    if let Some(part) = root.filter(|part| part.id != "root") {
-        write_parts(&mut output, tag, child_tag, &children, &part.id, 2)?;
-    }
-    output.push_str("    }\n}\n");
-    let index = super::semantic::DocumentIndex::new("generated_skin.fret", &output);
-    if let Some(diagnostic) = super::diagnostics::source_diagnostics(&index, &catalog, &scope)
-        .into_iter()
-        .find(|diagnostic| diagnostic.severity == crate::Severity::Error)
+    if let Some(key) = root.and_then(|part| part.key.as_deref())
+        && !canonical_descriptor_property(tag, key).is_some_and(|property| property.required)
     {
-        return Err(SkinError::InvalidSource(diagnostic.message));
+        properties.push(part_key(tag, tag, key, 0)?);
     }
-    let control = index
-        .parse()
+    let mut output = format!(
+        "@fret(1)\n\nexport component {component}({}) {{\n    {} &control",
+        parameters.join(", "),
+        tag.key
+    );
+    if !properties.is_empty() {
+        let _ = write!(output, "({})", properties.join(", "));
+    }
+    if let Some(part) = root {
+        let _ = write!(output, " as part {}", source_key(&part.id));
+    }
+    if children.is_empty() {
+        output.push_str("\n}\n");
+    } else {
+        output.push_str(" {\n");
+        write_parts(&mut output, tag, child_tag, &children, "root", 2)?;
+        if let Some(part) = root.filter(|part| part.id != "root") {
+            write_parts(&mut output, tag, child_tag, &children, &part.id, 2)?;
+        }
+        output.push_str("    }\n}\n");
+    }
+    let parsed = fret_syntax::parse(&output);
+    if let Some(diagnostic) = parsed.diagnostics().first() {
+        return Err(SkinError::InvalidSource(diagnostic.message.clone()));
+    }
+    let control = parsed
         .root()
         .descendants()
-        .find(|node| node.kind() == fret_syntax::SyntaxKind::Node)
+        .find_map(ast::Node::cast)
         .ok_or_else(|| SkinError::InvalidSource("missing control root".into()))?;
-    super::parts::validate_control_parts(&control, tag, &catalog, &scope)
+    super::parts::validate_control_parts(control.syntax(), tag, &catalog, &scope)
         .map_err(SkinError::InvalidSource)?;
     Ok(output)
 }
@@ -311,17 +325,26 @@ fn skin_catalog(tag: &TagDescriptor) -> Result<Cow<'static, DescriptorCatalog>, 
     Ok(Cow::Owned(catalog))
 }
 
-fn source_type(property: &PropertyDescriptor) -> String {
+pub(crate) fn source_type(property: &PropertyDescriptor) -> String {
+    format!(
+        "{}{}",
+        property.kind,
+        if property.nullable { "?" } else { "" }
+    )
+}
+
+fn input_type(property: &PropertyDescriptor) -> String {
     let kind = match property.kind.as_str() {
-        "Any" | "Null" => "Value",
         "I64" => "Int",
         "U64" => "u64",
         "Scalar" | "F64" => "Number",
-        "Object" => "Map<Value>",
-        "List" => "List<Value>",
         kind => kind,
     };
     format!("{kind}{}", if property.nullable { "?" } else { "" })
+}
+
+pub(super) fn source_key(key: &str) -> String {
+    key.replace('-', "_")
 }
 
 fn write_parts(
@@ -346,23 +369,15 @@ fn write_parts(
                     "source byte limit exceeded".into(),
                 ));
             }
-            let _ = write!(output, "{indent}box @part({})", part.id);
+            let _ = write!(output, "{indent}{}", child_tag.key);
+            if let Some(key) = &part.key {
+                let _ = write!(output, "({})", part_key(tag, child_tag, key, occurrence)?);
+            }
+            let _ = write!(output, " as part {}", source_key(&part.id));
             let has_children = occurrence == 0 && children.contains_key(part.id.as_str());
-            if has_children || part.key.is_some() {
+            if has_children {
                 output.push_str(" {\n");
-                if let Some(key) = &part.key {
-                    write_part_key(
-                        output,
-                        tag,
-                        child_tag,
-                        key,
-                        occurrence,
-                        &format!("{indent}    "),
-                    )?;
-                }
-                if has_children {
-                    write_parts(output, tag, child_tag, children, &part.id, depth + 1)?;
-                }
+                write_parts(output, tag, child_tag, children, &part.id, depth + 1)?;
                 let _ = writeln!(output, "{indent}}}");
             } else {
                 output.push('\n');
@@ -372,14 +387,12 @@ fn write_parts(
     Ok(())
 }
 
-fn write_part_key(
-    output: &mut String,
+fn part_key(
     tag: &TagDescriptor,
     owner: &TagDescriptor,
     key: &str,
     occurrence: u32,
-    indent: &str,
-) -> Result<(), SkinError> {
+) -> Result<String, SkinError> {
     let error = || {
         SkinError::InvalidSource(format!(
             "part key `{key}` cannot be expressed on `{}`",
@@ -388,6 +401,7 @@ fn write_part_key(
     };
     let expected = canonical_descriptor_property(tag, key).ok_or_else(error)?;
     let property = canonical_descriptor_property(owner, key)
+        .or_else(|| canonical_descriptor_property(owner, &source_key(key)))
         .filter(|property| property.modes.contains(&BindingMode::Fixed))
         .ok_or_else(error)?;
     let supports = |kind: &str, literal: &str| match kind {
@@ -405,6 +419,5 @@ fn write_part_key(
         "u64" => format!("{occurrence}u64"),
         _ => occurrence.to_string(),
     };
-    let _ = writeln!(output, "{indent}{key}: {value}");
-    Ok(())
+    Ok(format!("{}: {value}", source_key(key)))
 }

@@ -1,0 +1,24 @@
+@fret(1)
+
+import { StatusBar, StudioTokens, studio_high_contrast, studio_light } from "@fret_ui/studio"
+import { Story as Editors } from "@fret_ui/stories/studio/editors.fret"
+
+component Panel() {
+    col(w: 100vw, h: 100vh, bg: $StudioTokens.surface.frame) {
+        StatusBar(label: "Scene ready", metric: "16 ms", tone: .Success)
+    }
+}
+
+export component Light() {
+    frame @theme(apply: studio_light) { Panel() }
+}
+
+export component Dark() {
+    frame @theme(apply: $env.prefers_high_contrast ? studio_high_contrast : StudioTokens) {
+        Panel()
+    }
+}
+
+export component Outliner() {
+    Editors()
+}

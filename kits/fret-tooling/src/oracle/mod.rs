@@ -171,7 +171,7 @@ pub enum Measurements {
     PaintCoverage {
         laid_out_nodes: usize,
         emitted_primitives: usize,
-        aria_hidden_nodes: usize,
+        paint_hidden_nodes: usize,
     },
     Constraints {
         guards: Vec<String>,

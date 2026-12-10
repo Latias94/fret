@@ -1,8 +1,4 @@
 @fret(1)
 
-@tokens {
-    accent: #123456
-}
-export style (.accent) {
-    bg: $(accent)
-}
+export tokens Accents as ui { accent: Color = #123456 }
+export skin Accent { bg: $ui.accent }

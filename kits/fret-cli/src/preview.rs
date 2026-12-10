@@ -21,17 +21,21 @@ use fret_core::{UiTree, layout::ViewportMetrics, paint::PaintCache};
 use fret_data::{
     BlueprintError, DataStore, MountId, UiBlueprint,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
-    blueprint::BlueprintManifest,
+    blueprint::{BlueprintManifest, parse_story_id},
     frame::{SurfaceFrame, SurfaceFrameInput},
     patch::{CompiledModule, CustomTagSpec, EnvironmentScope, MountOptions},
+    runtime::FretBundle,
     sandbox::{BlueprintDraft, SandboxPolicy},
 };
 use fret_render::{Color, DrawList, Rect, UiSurface};
+use fret_tooling::catalog::ProjectCatalog;
 use fret_tooling::oracle::baseline::{AUDIT_BASELINE_FILE_NAME, AuditBaseline, AuditDate};
 use fret_tooling::oracle::{self, OracleFinding, OracleReport, OracleRepro, OracleVerdict};
 use fret_tooling::patch::PatchPreview;
+use fret_tooling::project::ProjectCompilation;
 use fret_tooling::stress::{self, StressLimit, StressVariant};
-use fret_tooling::{Diagnostic, Severity, check_error, standard_tags};
+use fret_tooling::syntax::ast::{self, AstNode, ParamMode};
+use fret_tooling::{Diagnostic, Severity, check_error};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -44,12 +48,12 @@ use self::{
     pixels::CpuReport,
 };
 
-pub(super) const USAGE: &str = "Usage: fret preview <source.fret> [--entry <template>] [--check] \
+pub(super) const USAGE: &str = "Usage: fret preview <source.fret> [--entry <component>] [--check] \
 [-o|--output|--out <preview.png>] [--format human|json] [--theme light|dark|high-contrast] \
 [--size <width>x<height>] [--scale <dpi-scale>] [--rtl] [--pseudo-l10n] [--data <mock.json>] \
 [--text-scale <factor>] [--focus <key>] [--resting-border <key>] \
 [--oracle] [--trace] [--overlay <annotated.png>] \
-[--backend cpu|gpu] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
+[--backend cpu|gpu] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin] [--catalog <path>]";
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -71,6 +75,8 @@ pub(super) enum PreviewBackend {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct PreviewOptions {
+    #[serde(skip)]
+    pub catalog: ProjectCatalog,
     pub entry: Option<String>,
     /// Logical viewport dimensions before DPI scaling.
     pub size: [u32; 2],
@@ -101,6 +107,7 @@ pub(super) struct PreviewOptions {
 impl Default for PreviewOptions {
     fn default() -> Self {
         Self {
+            catalog: ProjectCatalog::default(),
             entry: None,
             size: [800, 600],
             scale: 1.0,
@@ -318,17 +325,25 @@ impl PreviewReport {
         uri: &AssetUri,
         entry: &str,
         options: &PreviewOptions,
-        parameters: &[&str],
+        parameters: &[String],
+        generic: bool,
     ) -> CliResult<Self> {
         let mut report = Self::new(uri, options)?;
         report.entry = Some(entry.into());
         report.phases.static_check = Status::Passed;
-        report.phases.interaction = Some(Status::Limited);
-        for &param in parameters {
-            report.limit(&[Phase::Mount], "required_parameter", param, None);
-        }
+        report.limit_entry(entry, parameters, generic);
         report.finish_runtime();
         Ok(report)
+    }
+
+    fn limit_entry(&mut self, entry: &str, parameters: &[String], generic: bool) {
+        self.phases.mount = Status::Limited;
+        for param in parameters {
+            self.limit(&[Phase::Mount], "required_parameter", param, None);
+        }
+        if generic {
+            self.limit(&[Phase::Mount], "type_arguments", entry, None);
+        }
     }
 
     fn record_oracle(&mut self, mut finding: OracleFinding) {
@@ -607,17 +622,11 @@ pub(super) fn preview_uri(
     uri: &AssetUri,
     options: &PreviewOptions,
 ) -> CliResult<PreviewResult> {
-    let tags = standard_tags();
     match load_blueprint(provider, uri) {
         Ok(LoadOutcome::Ready(blueprint)) => {
             if options.stress_variant.is_some()
-                && let Ok(entry) = entry_name(
-                    &blueprint,
-                    options.entry.as_deref().or_else(|| {
-                        story_header(&blueprint).map(|_| fret_tooling::stories::STORY_ENTRY)
-                    }),
-                )
-                && let Some((fixture, source)) = stress::parameter_fixture(&blueprint, entry)
+                && let Ok(entry) = requested_entry(&blueprint, options)
+                && let Some((wrapper, source)) = stress::parameter_fixture(&blueprint, entry)
             {
                 let mut overlay = fret_tooling::SourceOverlay {
                     provider,
@@ -627,14 +636,14 @@ pub(super) fn preview_uri(
                     &mut overlay,
                     uri,
                     &PreviewOptions {
-                        entry: Some(fixture),
+                        entry: Some(wrapper),
                         ..options.clone()
                     },
                 )?;
                 result.report.entry = Some(entry.to_owned());
                 return Ok(result);
             }
-            preview_blueprint(provider, uri, &blueprint, options)
+            preview_candidate(provider, uri, Candidate::Source(&blueprint), options, None)
         }
         Ok(LoadOutcome::Pending { uris, .. }) => {
             let mut report = PreviewReport::new(uri, options)?;
@@ -655,7 +664,7 @@ pub(super) fn preview_uri(
         }
         Err(error) => {
             let mut report = PreviewReport::new(uri, options)?;
-            report.diagnostics = crate::check::load_diagnostics(&error, uri, &tags);
+            report.diagnostics = crate::check::load_diagnostics(&error, uri, &options.catalog);
             report.phases.static_check = Status::Failed;
             report.oracle.limit(
                 oracle::CoverageLimit::SurfaceUnavailable,
@@ -666,14 +675,112 @@ pub(super) fn preview_uri(
     }
 }
 
-/// Checks a loaded candidate and mounts it in a fresh, reproducible preview fixture.
-pub(super) fn preview_blueprint(
+/// Runs the same preview pipeline on a manifest-backed App, including linked dependencies.
+pub(super) fn preview_project(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
-    blueprint: &UiBlueprint,
+    project: &ProjectCompilation,
     options: &PreviewOptions,
 ) -> CliResult<PreviewResult> {
-    preview_candidate(provider, uri, Candidate::Source(blueprint), options, None)
+    prepare_project(provider, uri, project, &options.catalog).render(options)
+}
+
+/// Retains the checked mount adapter when presenting a project in multiple fixtures.
+pub(super) struct PreparedProject<'a> {
+    uri: &'a AssetUri,
+    pub(super) compiled: Option<Arc<CompiledModule>>,
+    pub(super) bundle: Option<&'a FretBundle>,
+    pub(super) diagnostics: Vec<Diagnostic>,
+}
+
+impl PreparedProject<'_> {
+    pub(super) fn render(&self, options: &PreviewOptions) -> CliResult<PreviewResult> {
+        if let Some(compiled) = &self.compiled {
+            preview_checked(
+                self.uri,
+                Candidate::Project {
+                    blueprint: compiled.documents(),
+                    bundle: self.bundle,
+                },
+                Some(compiled),
+                self.diagnostics.clone(),
+                options,
+                None,
+            )
+        } else {
+            let mut report = PreviewReport::new(self.uri, options)?;
+            report.diagnostics.clone_from(&self.diagnostics);
+            report.phases.static_check = Status::Failed;
+            report.finish_runtime();
+            Ok(PreviewResult { report, png: None })
+        }
+    }
+}
+
+pub(super) fn prepare_project<'a>(
+    provider: &dyn AssetProvider,
+    uri: &'a AssetUri,
+    project: &'a ProjectCompilation,
+    catalog: &ProjectCatalog,
+) -> PreparedProject<'a> {
+    let (blueprint, mut diagnostics) = project_blueprint(provider, project, uri, catalog);
+    let compiled = blueprint.and_then(|blueprint| match blueprint.compile(catalog.tags()) {
+        Ok(compiled) => Some(compiled),
+        Err(error) => {
+            diagnostics.extend(check_error(&error, uri.as_str(), catalog.tags()));
+            None
+        }
+    });
+    PreparedProject {
+        uri,
+        compiled,
+        bundle: project.bundle.as_ref(),
+        diagnostics,
+    }
+}
+
+pub(super) fn project_blueprint(
+    provider: &dyn AssetProvider,
+    project: &ProjectCompilation,
+    uri: &AssetUri,
+    catalog: &ProjectCatalog,
+) -> (Option<UiBlueprint>, Vec<Diagnostic>) {
+    let mut diagnostics =
+        crate::check::project_diagnostics(project, provider.package_roots(), catalog);
+    if diagnostics
+        .iter()
+        .any(|item| item.severity == Severity::Error)
+    {
+        return (None, diagnostics);
+    }
+    if let Some(source) = project.entry_source()
+        && uri.rel_path().ends_with(".fret")
+        && !project.matches_entry(uri)
+    {
+        diagnostics.push(Diagnostic::unresolved(
+            uri.as_str(),
+            format!(
+                "preview the App entry `{}` and select its component with --entry",
+                source.uri()
+            ),
+        ));
+        return (None, diagnostics);
+    }
+    let blueprint = match project.blueprint() {
+        Ok(Some(blueprint)) => Some(blueprint),
+        Ok(None) => {
+            diagnostics.push(Diagnostic::unresolved(
+                uri.as_str(),
+                "preview requires an App bundle; mount this component from an App entry",
+            ));
+            None
+        }
+        Err(error) => {
+            diagnostics.extend(check_error(&error, uri.as_str(), catalog.tags()));
+            None
+        }
+    };
+    (blueprint, diagnostics)
 }
 
 pub(super) fn preview_patch_baseline(
@@ -718,6 +825,10 @@ pub(super) fn preview_draft(
 
 enum Candidate<'a> {
     Source(&'a UiBlueprint),
+    Project {
+        blueprint: &'a UiBlueprint,
+        bundle: Option<&'a FretBundle>,
+    },
     Draft {
         draft: &'a BlueprintDraft,
         policy: &'a SandboxPolicy,
@@ -729,7 +840,15 @@ impl<'a> Candidate<'a> {
     fn source(&self) -> &'a UiBlueprint {
         match self {
             Self::Source(source) => source,
+            Self::Project { blueprint, .. } => blueprint,
             Self::Draft { draft, .. } => draft.source(),
+        }
+    }
+
+    fn bundle(&self) -> Option<&'a FretBundle> {
+        match self {
+            Self::Project { bundle, .. } => *bundle,
+            _ => None,
         }
     }
 }
@@ -741,27 +860,55 @@ fn preview_candidate(
     options: &PreviewOptions,
     patch_mount: Option<&mut Option<PatchPreview>>,
 ) -> CliResult<PreviewResult> {
-    let mut report = PreviewReport::new(uri, options)?;
-    let tags = standard_tags();
     let blueprint = candidate.source();
-    report.story = story_header(blueprint).map(|header| header.id);
-    let (compiled, diagnostics) = crate::check::inspect_blueprint(blueprint, provider, &tags);
+    let (compiled, diagnostics) =
+        crate::check::inspect_blueprint(blueprint, provider, &options.catalog);
+    preview_checked(
+        uri,
+        candidate,
+        compiled.as_ref(),
+        diagnostics,
+        options,
+        patch_mount,
+    )
+}
+
+fn preview_checked(
+    uri: &AssetUri,
+    candidate: Candidate<'_>,
+    compiled: Option<&Arc<CompiledModule>>,
+    diagnostics: Vec<Diagnostic>,
+    options: &PreviewOptions,
+    patch_mount: Option<&mut Option<PatchPreview>>,
+) -> CliResult<PreviewResult> {
+    let mut report = PreviewReport::new(uri, options)?;
+    let blueprint = candidate.source();
+    report.story = story_id(blueprint);
     let has_errors = diagnostics
         .iter()
         .any(|item| item.severity == Severity::Error);
     report.diagnostics = diagnostics;
     let png = if let Some(compiled) = compiled.filter(|_| !has_errors) {
-        let entry = options.entry.as_deref().or_else(|| {
-            report
-                .story
-                .is_some()
-                .then_some(fret_tooling::stories::STORY_ENTRY)
-        });
-        match entry_name(blueprint, entry) {
+        match requested_entry(blueprint, options) {
             Ok(entry) => match compiled.manifest(entry) {
                 Ok(manifest) => {
                     report.entry = Some(entry.to_owned());
                     report.phases.static_check = Status::Passed;
+                    if let Some(component) = entry_module(blueprint).and_then(|module| {
+                        module.components().find(|component| {
+                            component_name(component)
+                                .as_ref()
+                                .is_some_and(|name| name.text() == entry)
+                        })
+                    }) {
+                        let required = component_parameters(&component);
+                        let generic = component.type_params().is_some();
+                        if !required.is_empty() || generic {
+                            report.limit_entry(entry, &required, generic);
+                            report.finish_runtime();
+                            return Ok(PreviewResult { report, png: None });
+                        }
+                    }
                     let check_text_scale = options.text_scale == 2.0;
                     let mut unscaled = None;
                     if check_text_scale {
@@ -777,7 +924,7 @@ fn preview_candidate(
                         render_entry(
                             &mut control,
                             &candidate,
-                            &compiled,
+                            compiled,
                             &manifest,
                             &control_options,
                             None,
@@ -791,7 +938,7 @@ fn preview_candidate(
                     render_entry(
                         &mut report,
                         &candidate,
-                        &compiled,
+                        compiled,
                         &manifest,
                         options,
                         patch_mount,
@@ -802,7 +949,7 @@ fn preview_candidate(
                     )?
                 }
                 Err(error) => {
-                    report.blueprint_error(Phase::Static, &error, &tags);
+                    report.blueprint_error(Phase::Static, &error, options.catalog.tags());
                     None
                 }
             },
@@ -819,31 +966,57 @@ fn preview_candidate(
     Ok(PreviewResult { report, png })
 }
 
-fn story_header(blueprint: &UiBlueprint) -> Option<fret_tooling::stories::StoryHeader> {
-    let source = blueprint.source_snapshot(0)?;
-    fret_tooling::stories::parse_story_header(std::str::from_utf8(source.bytes()).ok()?).ok()
+pub(super) fn source_module(source: &str) -> Option<ast::Module> {
+    ast::Module::cast(fret_tooling::syntax::parse(source).root())
+}
+
+pub(super) fn entry_module(blueprint: &UiBlueprint) -> Option<ast::Module> {
+    source_module(std::str::from_utf8(blueprint.source_snapshot(0)?.bytes()).ok()?)
+}
+
+pub(super) fn component_name(
+    component: &ast::Component,
+) -> Option<fret_tooling::syntax::SyntaxToken> {
+    component.name()?.segments().next()
+}
+
+pub(super) fn component_parameters(component: &ast::Component) -> Vec<String> {
+    let Some(parameters) = component.parameters() else {
+        return Vec::new();
+    };
+    parameters
+        .parameters()
+        .filter(|param| {
+            param.mode() == ParamMode::RequiredInout
+                || (param.mode() == ParamMode::Input && param.default_value().is_none())
+        })
+        .filter_map(|param| Some(param.name()?.segments().next()?.text().to_owned()))
+        .collect()
 }
 
 pub(super) fn skin_entry(
     uri: &AssetUri,
     compiled: &Arc<CompiledModule>,
+    bundle: Option<&FretBundle>,
     entry: &str,
-    mount_entry: &str,
     options: &PreviewOptions,
 ) -> CliResult<PreviewReport> {
     let mut report = PreviewReport::new(uri, options)?;
     report.entry = Some(entry.into());
     report.phases.static_check = Status::Passed;
     report.phases.interaction = Some(Status::Limited);
-    let manifest = compiled.manifest(mount_entry)?;
+    let manifest = compiled.manifest(entry)?;
     render_entry(
         &mut report,
-        &Candidate::Source(compiled.documents()),
+        &Candidate::Project {
+            blueprint: compiled.documents(),
+            bundle,
+        },
         compiled,
         &manifest,
         options,
         None,
-        RenderMode::SkinSuite { mount_entry },
+        RenderMode::SkinSuite,
     )?;
     report.finish_runtime();
     Ok(report)
@@ -857,20 +1030,49 @@ fn entry_name<'a>(
         return Ok(entry);
     }
     let entries: Vec<_> = blueprint
-        .declarations("template")
+        .declarations("component")
         .filter(|entry| entry.span.file_id == 0)
-        .filter_map(|entry| entry.arg(0)?.as_str())
+        .filter_map(|entry| {
+            Some((
+                entry.arg(0)?.as_str()?,
+                entry.exported && entry.prop("@export-package").is_none(),
+            ))
+        })
         .collect();
-    match entries.as_slice() {
+    let mut exported: Vec<_> = entries
+        .iter()
+        .filter_map(|&(name, public)| public.then_some(name))
+        .collect();
+    if exported.is_empty() {
+        exported.extend(entries.into_iter().map(|(name, _)| name));
+    }
+    match exported.as_slice() {
         [entry] => Ok(entry),
-        [] => {
-            Err("no template declared in the entry source; pass --entry to select an import".into())
-        }
+        [] => Err("no component declared in the entry source".into()),
         _ => Err(format!(
-            "select a template with --entry ({})",
-            entries.join(", ")
+            "select a component with --entry ({})",
+            exported.join(", ")
         )),
     }
+}
+
+fn story_id(blueprint: &UiBlueprint) -> Option<String> {
+    let source = std::str::from_utf8(blueprint.source_snapshot(0)?.bytes()).ok()?;
+    parse_story_id(source).ok().flatten().map(|(id, _)| id)
+}
+
+fn requested_entry<'a>(
+    blueprint: &'a UiBlueprint,
+    options: &'a PreviewOptions,
+) -> Result<&'a str, String> {
+    entry_name(
+        blueprint,
+        options.entry.as_deref().or_else(|| {
+            story_id(blueprint)
+                .is_some()
+                .then_some(fret_tooling::stories::STORY_ENTRY)
+        }),
+    )
 }
 
 enum RenderMode<'a> {
@@ -878,9 +1080,7 @@ enum RenderMode<'a> {
         text_scale: bool,
         unscaled: Option<&'a oracle::TextScaleSample>,
     },
-    SkinSuite {
-        mount_entry: &'a str,
-    },
+    SkinSuite,
 }
 
 fn render_entry(
@@ -898,13 +1098,10 @@ fn render_entry(
     let warmup = fixture.frames;
     let blueprint = candidate.source();
     let locale = fixture.install_locale(&mut tree, &mut store);
-    let entry = match mode {
-        RenderMode::Preview { .. } => report
-            .entry
-            .as_deref()
-            .expect("the entry has been validated"),
-        RenderMode::SkinSuite { mount_entry } => mount_entry,
-    };
+    let entry = report
+        .entry
+        .as_deref()
+        .expect("the entry has been validated");
     let tags = compiled.custom_tags();
     let stress = match options.stress_variant {
         Some(variant) => match stress::synthesize(compiled, entry, variant) {
@@ -929,16 +1126,18 @@ fn render_entry(
         manifest,
         options.data.as_ref(),
     )?);
-    let mut viewport = ViewportMetrics::new(options.size.map(|n| n as f32));
-    viewport.root_font_size *= options.text_scale;
+    let environment = fixture.environment(ViewportMetrics::new(options.size.map(|n| n as f32)));
+    let viewport = environment.viewport;
     let mut mount = MountOptions {
         track_changes: true,
-        environment: EnvironmentScope::Initial(fixture.environment(viewport)),
+        environment: EnvironmentScope::Initial(environment),
         ..MountOptions::default()
     };
     let mut base = BaseRuntime::default();
     let mounted = match candidate {
-        Candidate::Source(_) => compiled.mount(&mut tree, &mut store, entry, mount),
+        Candidate::Source(_) | Candidate::Project { .. } => {
+            compiled.mount(&mut tree, &mut store, entry, mount)
+        }
         Candidate::Draft {
             draft,
             policy,
@@ -956,7 +1155,7 @@ fn render_entry(
             }
         }
     };
-    let mut mounted = match mounted.and_then(|mut mounted| {
+    let mut mounted = match mounted.and_then(|mounted| {
         if let Some(stress) = &stress
             && let Some(synthesis) = &mut report.synthesis
         {
@@ -964,7 +1163,6 @@ fn render_entry(
                 .limits
                 .extend(stress.install_local_state(&mounted, &mut store));
         }
-        fixture.apply_named_themes(blueprint, &mut mounted, &mut tree, &mut store)?;
         base.attach(&mut tree, &mut store, &mounted)?;
         Ok(mounted)
     }) {
@@ -981,7 +1179,7 @@ fn render_entry(
         .as_ref()
         .map(|_| FrameWork::start(&mut tree, &mut text));
     let mut paint_cache = PaintCache::new();
-    let skin_suite = matches!(mode, RenderMode::SkinSuite { .. });
+    let skin_suite = matches!(mode, RenderMode::SkinSuite);
     let mut draw_list = DrawList::new();
     let [width, height] = viewport.size;
     let surface = UiSurface::Offscreen {
@@ -1026,7 +1224,7 @@ fn render_entry(
     report.fixture.sampled_frames = settled.sampled_frames;
     report.record_oracle(settled.wake);
     if let Some(key) = &options.resting_border {
-        if let Some(finding) = probe.runtime.tree.find_by_key(root, key).and_then(|node| {
+        if let Some(finding) = probe.node_for_key(key).and_then(|node| {
             oracle::inspect_resting_border(probe.runtime.tree, node, Color::TRANSPARENT)
         }) {
             report.record_oracle(finding);
@@ -1154,13 +1352,13 @@ fn render_entry(
             |node| {
                 probe
                     .mounted
-                    .active_prop(probe.runtime.store, node, "font-size")
+                    .active_prop(probe.runtime.store, node, "font_size")
                     .is_some()
             },
         ));
     }
     let missing = fixture::missing_host_data(manifest, probe.runtime.store, &mock);
-    fixture::report_limits(report, &missing, &locale);
+    fixture::report_limits(report, &missing, &locale, candidate.bundle());
     let locations = inspect::collect_layout(
         report,
         probe.runtime.tree,
@@ -1170,6 +1368,7 @@ fn render_entry(
         probe.runtime.text,
         inspect::LayoutFixture {
             blueprint,
+            bundle: candidate.bundle(),
             root_font_size: viewport.root_font_size,
             text_scale: options.text_scale,
             audit_bounds: options.audit.then(|| Rect::new(0.0, 0.0, width, height)),
@@ -1306,7 +1505,7 @@ pub(super) fn run_with_defaults(
                 println!("{USAGE}");
                 return Ok(true);
             }
-            Some("--root" | "--package" | "--builtin") => {
+            Some("--root" | "--package" | "--builtin" | "--catalog") => {
                 source_option(&mut sources, &arg, &mut args)?;
             }
             Some("--entry") => set_once(&mut options.entry, utf8(value()?)?, "--entry")?,
@@ -1329,7 +1528,7 @@ pub(super) fn run_with_defaults(
                 }
                 set_once(&mut suite, name, "--suite")?;
             }
-            Some("--json") if skin_check => json = true,
+            Some("--json") => json = true,
             Some("--rtl") => options.rtl = true,
             Some("--pseudo-l10n") => options.pseudo_l10n = true,
             Some("--size") => options.size = logical_size(&utf8(value()?)?)?,
@@ -1378,7 +1577,9 @@ pub(super) fn run_with_defaults(
         return Err("--overlay requires --backend cpu".into());
     }
     let (files, input) = sources.resolve(&input)?;
+    options.catalog = files.catalog().clone();
     let uri = files.project_uri(&input)?;
+    let project = files.compile_entry(&uri)?;
     if suite.is_some() {
         if options.png || matches!(options.backend, PreviewBackend::Gpu) {
             return Err(
@@ -1387,7 +1588,7 @@ pub(super) fn run_with_defaults(
         }
         options.probe_first_focus = false;
         let mut provider = files.into_provider()?;
-        return crate::skin::check_suite(&mut *provider, &uri, &options, json);
+        return crate::skin::check_suite(&mut *provider, &uri, project.as_ref(), &options, json);
     }
     let baseline = if check {
         load_audit_baseline(&files, &uri)?
@@ -1395,7 +1596,10 @@ pub(super) fn run_with_defaults(
         None
     };
     let mut provider = files.into_provider()?;
-    let PreviewResult { mut report, png } = preview_uri(&mut *provider, &uri, &options)?;
+    let PreviewResult { mut report, png } = match project.as_ref() {
+        Some(project) => preview_project(&mut *provider, &uri, project, &options)?,
+        None => preview_uri(&mut *provider, &uri, &options)?,
+    };
     if let Some((baseline, file, today)) = baseline {
         report.apply_baseline(&baseline, &file, today);
     }
@@ -1462,7 +1666,7 @@ pub(super) fn logical_size(input: &str) -> CliResult<[u32; 2]> {
 
 #[cfg(test)]
 mod tests {
-    use fret_core::NodeKind;
+    use fret_core::text::TextContent;
     use fret_data::{
         asset::{AssetBytes, MemoryAssetProvider},
         parse_blueprint,
@@ -1473,27 +1677,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlay_story_switches_imported_background_and_text_tokens() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let sources = Sources {
-            root: Some(root),
-            builtin: true,
-            ..Sources::default()
-        };
-        let (files, input) = sources
-            .resolve(Path::new("registries/stories/app/overlays.fret"))
+    fn lexical_theme_switches_background_and_text_tokens() {
+        let blueprint = parse_blueprint(
+            r#"@fret(1)
+tokens Palette {
+    background: Color = #121212
+    foreground: Color = #f5f5f5
+}
+theme light for Palette {
+    background = #fafafa
+    foreground = #1f1f1f
+}
+theme contrast for Palette {
+    background = #000
+    foreground = #fff
+}
+component Stage() {
+    col(bg: $Palette.background) { text("Last action: None", color: $Palette.foreground) }
+}
+export component Light() {
+    col @theme(apply: light) { Stage() }
+}
+export component Dark() {
+    col @theme(apply: $env.prefers_high_contrast ? contrast : Palette) { Stage() }
+}
+"#,
+        )
+        .unwrap();
+        let compiled = blueprint
+            .compile(PreviewOptions::default().catalog.tags())
             .unwrap();
-        let uri = files.project_uri(&input).unwrap();
-        let mut assets = files.into_provider().unwrap();
-        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut *assets, &uri).unwrap() else {
-            panic!("official story should load");
-        };
-        let compiled = blueprint.clone().compile(&standard_tags()).unwrap();
         let viewport = ViewportMetrics::new([720.0, 760.0]);
-        for (theme, background, text) in [
-            (PreviewTheme::Light, "#FAFAFA", "#1F1F1F"),
-            (PreviewTheme::Dark, "#121212", "#F5F5F5"),
-            (PreviewTheme::HighContrast, "#000000", "#FFFFFF"),
+        for (theme, entry, background, text) in [
+            (PreviewTheme::Light, "Light", "#FAFAFA", "#1F1F1F"),
+            (PreviewTheme::Dark, "Dark", "#121212", "#F5F5F5"),
+            (PreviewTheme::HighContrast, "Dark", "#000000", "#FFFFFF"),
         ] {
             let options = PreviewOptions {
                 theme,
@@ -1503,22 +1721,19 @@ mod tests {
             let fixture = Fixture::new(&options).unwrap();
             let mut tree = UiTree::new();
             let mut store = DataStore::new();
-            let mut mounted = compiled
+            let _mounted = compiled
                 .mount(
                     &mut tree,
                     &mut store,
-                    "Story",
+                    entry,
                     MountOptions {
                         environment: EnvironmentScope::Initial(fixture.environment(viewport)),
                         ..Default::default()
                     },
                 )
                 .unwrap();
-            fixture
-                .apply_named_themes(&blueprint, &mut mounted, &mut tree, &mut store)
-                .unwrap();
             let caption = tree.node_ids().find(|&node| {
-                matches!(tree.kind(node), Some(NodeKind::Text(label)) if label.starts_with("Last action:"))
+                matches!(tree.text_content(node), Some(TextContent::Plain(label)) if label.starts_with("Last action:"))
             }).unwrap();
             let stage = tree.parent(caption).unwrap();
             assert_eq!(
@@ -1543,8 +1758,8 @@ mod tests {
                 uri.as_str(),
                 AssetBytes::Static(
                     br#"@fret(1)
-            import "caption.fret" as parts
-            template Main { parts::Caption(); }
+            import { Caption } from "./caption.fret"
+            export component Main() { Caption() }
         "#,
                 ),
             )
@@ -1555,7 +1770,7 @@ mod tests {
                 caption,
                 AssetBytes::Static(
                     br#"@fret(1)
-            export template Caption { text &caption("Before") { key: "caption"; width: 72px; height: 24px; } }
+            export component Caption() { text &caption("Before", key: "caption", w: 72px, h: 24px) }
         "#,
                 ),
             )
@@ -1571,13 +1786,8 @@ mod tests {
                 caption,
                 r#"@fret(1)
 
-export template Caption {
-    text &caption {
-        key: "caption"
-        value: "After"
-        width: 96px
-        height: 24px
-    }
+export component Caption() {
+    text &caption("After", key: "caption", w: 96px, h: 24px)
 }
 "#,
             ),
@@ -1616,20 +1826,16 @@ export template Caption {
     }
 
     #[test]
-    fn preview_draft_enforces_the_callers_namespace_and_host_read_policy() {
+    fn preview_draft_does_not_substitute_a_trusted_mount_for_a_sandbox() {
         let mut assets = MemoryAssetProvider::default();
         let uri = AssetUri::new("draft.fret").unwrap();
         let draft = BlueprintDraft::new(
             parse_blueprint(
                 r#"@fret(1)
 
-extern host_caption: String = "host.caption"
-template Main {
-    text &caption {
-        value: host_caption
-        width: 96px
-        height: 24px
-    }
+extern readonly host_caption: String = "host.caption"
+export component Main() {
+    text &caption(host_caption, w: 96px, h: 24px)
 }
 "#,
             )
@@ -1658,17 +1864,37 @@ template Main {
             "{denied:#?}"
         );
         assert_eq!(denied.report.phases.mount, Status::Failed, "{denied:#?}");
-        assert!(denied.report.issues.iter().any(
-            |issue| issue.kind == "draft_validation" && issue.message.contains("host.caption")
-        ));
+        assert!(denied.report.issues.iter().any(|issue| {
+            issue.kind == "draft_validation"
+                && issue.message.contains("cannot enforce a blueprint sandbox policy")
+        }), "{denied:#?}");
         assert!(denied.png.is_none());
         policy.allow_read("host.caption");
-        let allowed = preview_draft(
+        let unsupported = preview_draft(
             &mut assets,
             &uri,
             &draft,
             &options,
             &policy,
+            Some(namespace.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            unsupported.report.phases.mount,
+            Status::Failed,
+            "{unsupported:#?}"
+        );
+        assert!(unsupported.report.issues.iter().any(|issue| {
+            issue.kind == "draft_validation"
+                && issue.message.contains("cannot enforce a blueprint sandbox policy")
+        }), "{unsupported:#?}");
+        assert!(unsupported.png.is_none());
+        let allowed = preview_draft(
+            &mut assets,
+            &uri,
+            &draft,
+            &options,
+            &SandboxPolicy::trusted(),
             Some(namespace),
         )
         .unwrap();

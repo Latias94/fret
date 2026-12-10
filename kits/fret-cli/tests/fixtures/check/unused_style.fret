@@ -1,22 +1,6 @@
 @fret(1)
 
-style (.correct:hover) {
-    opacity: 0.9
-}
-style (.misspelled) {
-    opacity: 0.8
-}
-export style (.exported) {
-    opacity: 0.7
-}
-style (.forwarded) {
-    opacity: 0.6
-}
-template Wrapper {
-    forward root: Props<Paint>
-    box ...root { class: "forwarded" }
-}
-template Main {
-    box @class(correct, true)
-    Wrapper { root { class: "caller" } }
-}
+skin Active { opacity: 0.9 }
+skin Unused { opacity: 0.8 }
+export skin Public { opacity: 0.7 }
+export component Main() { let scratch = 1; box(skin: Active()) }

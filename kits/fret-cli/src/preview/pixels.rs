@@ -149,3 +149,41 @@ fn encode_png([width, height]: [u32; 2], pixels: &[u8]) -> CliResult<Vec<u8>> {
     writer.finish()?;
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use fret_render::{Affine2d, DrawCmd, MaterialId, Rect};
+
+    use super::*;
+
+    #[test]
+    fn cpu_evidence_counts_material_and_non_affine_commands() {
+        let mut list = DrawList::new();
+        let bounds = Rect::new(0.0, 0.0, 4.0, 4.0);
+        list.push_material(bounds, MaterialId(43), &[], 1.0, 6);
+        let mut matrix = Affine2d::IDENTITY.matrix();
+        matrix[0][3] = 0.1;
+        list.push_transform(matrix);
+        list.push(DrawCmd::PopTransform);
+        let stats = CpuUiRenderer::new()
+            .render(
+                &list,
+                CpuTarget {
+                    pixels: &mut [0; 64],
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    format: Default::default(),
+                    scale_factor: 1.0,
+                },
+                DamageRegion::FULL,
+                &TextLayoutCache::new(),
+            )
+            .unwrap();
+        let mut text = Vec::new();
+        CpuReport::from(stats).write_text(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("cpu unsupported_materials=1"), "{text}");
+        assert!(text.contains("cpu unsupported_transforms=1"), "{text}");
+    }
+}

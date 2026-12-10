@@ -1,0 +1,14 @@
+@fret(1)
+
+extern readonly player_health: Number = "player.health"
+extern player_level: Int = "player.level"
+extern player_score: Int = "player.score"
+extern hud_zoom: Number = "hud.zoom"
+action cast() = "hud.cast"
+
+export component Hud() {
+    row(w: 100dp, role: .button, a11y_label: "Cast") {
+        on press => emit cast()
+        text(f"Health {player_health:.1}, level {player_level}, score {player_score}, zoom {hud_zoom:.1}")
+    }
+}

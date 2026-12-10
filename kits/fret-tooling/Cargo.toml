@@ -12,6 +12,7 @@ exclude = ["/tests/"]
 
 [dependencies]
 fret-base.workspace = true
+fret-compiler.workspace = true
 fret-core.workspace = true
 fret-data.workspace = true
 fret-datetime = { version = "0.2.0", path = "../fret-datetime" }
@@ -25,6 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 thiserror.workspace = true
+toml = "1.2"
 
 [lints]
 workspace = true

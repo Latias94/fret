@@ -1,16 +1,18 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsString,
-    fmt::Write as _,
     io::{self, Write as _},
+    sync::Arc,
 };
 
 use fret_data::{
-    BlueprintEntry, BlueprintNode, UiBlueprint, UiValue,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
     patch::CompiledModule,
+    runtime::FretBundle,
 };
-use fret_tooling::{Diagnostic, Severity, Source, SourceOverlay, standard_tags};
+use fret_tooling::project::ProjectCompilation;
+use fret_tooling::syntax::ast::AstNode as _;
+use fret_tooling::{Diagnostic, Severity};
 use serde::Serialize;
 
 use crate::{
@@ -56,6 +58,7 @@ struct RuntimeCheck {
 pub(super) fn check_suite(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
+    project: Option<&ProjectCompilation>,
     options: &PreviewOptions,
     json: bool,
 ) -> CliResult<bool> {
@@ -72,57 +75,35 @@ pub(super) fn check_suite(
             entries: BTreeMap::new(),
         },
     };
-    let tags = standard_tags();
-    match load_blueprint(provider, uri) {
-        Ok(LoadOutcome::Ready(blueprint)) => {
-            let (compiled, diagnostics) = check::inspect_blueprint(&blueprint, provider, &tags);
-            suite.l1.diagnostics = diagnostics;
-            if let Some(compiled) = &compiled {
-                check_write_paths(compiled, uri, &mut suite.l1.diagnostics)?;
+    if let Some(project) = project {
+        let prepared = preview::prepare_project(provider, uri, project, &options.catalog);
+        suite.inspect(
+            prepared.compiled.as_ref(),
+            prepared.bundle,
+            prepared.diagnostics,
+            uri,
+            options,
+        )?;
+    } else {
+        match load_blueprint(provider, uri) {
+            Ok(LoadOutcome::Ready(blueprint)) => {
+                let (compiled, diagnostics) =
+                    check::inspect_blueprint(&blueprint, provider, &options.catalog);
+                suite.inspect(compiled.as_ref(), None, diagnostics, uri, options)?;
             }
-            if let Some(compiled) = compiled
-                && !suite
-                    .l1
-                    .diagnostics
-                    .iter()
-                    .any(|item| item.severity == Severity::Error)
-            {
-                let entries = exported_entries(&blueprint, &compiled, options.entry.as_deref());
-                if entries.is_empty() {
-                    let message = options.entry.as_ref().map_or_else(
-                        || "no exported control templates in the skin".into(),
-                        |entry| format!("unknown entry template `{entry}`"),
-                    );
-                    suite
-                        .l1
-                        .diagnostics
-                        .push(Diagnostic::unresolved(uri.as_str(), message));
-                } else {
-                    suite.l1.status = "passed";
-                    suite.l2.entries = mount_entries(provider, uri, &compiled, options, entries)?;
-                    suite.l2.status = if suite.l2.entries.values().any(PreviewReport::has_failures)
-                    {
-                        "failed"
-                    } else if suite
-                        .l2
-                        .entries
-                        .values()
-                        .any(PreviewReport::has_runtime_limits)
-                    {
-                        "limited"
-                    } else {
-                        "passed"
-                    };
-                    suite.status = suite.l2.status;
-                }
+            Ok(LoadOutcome::Pending { uris, .. }) => suite.l1.diagnostics.extend(
+                uris.iter()
+                    .map(|uri| Diagnostic::unresolved(uri.as_str(), "waiting for skin source")),
+            ),
+            Err(error) => {
+                suite.l1.diagnostics = check::load_diagnostics(&error, uri, &options.catalog)
             }
         }
-        Ok(LoadOutcome::Pending { uris, .. }) => suite.l1.diagnostics.extend(
-            uris.iter()
-                .map(|uri| Diagnostic::unresolved(uri.as_str(), "waiting for skin source")),
-        ),
-        Err(error) => suite.l1.diagnostics = check::load_diagnostics(&error, uri, &tags),
     }
+    write_suite(suite, json)
+}
+
+fn write_suite(mut suite: Suite<'_>, json: bool) -> CliResult<bool> {
     let success = suite.status != "failed";
     let mut stdout = io::stdout().lock();
     if json {
@@ -142,158 +123,76 @@ pub(super) fn check_suite(
     Ok(success)
 }
 
-fn check_write_paths(
-    compiled: &CompiledModule,
-    uri: &AssetUri,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> CliResult<()> {
-    let blueprint = compiled.documents();
-    let read_only: BTreeSet<_> = blueprint
-        .declarations("extern")
-        .filter(|node| {
-            node.prop("read-only")
-                .is_some_and(|prop| prop.value == fret_data::PropExpr::Literal(UiValue::Bool(true)))
-        })
-        .filter_map(|node| node.arg(0).and_then(BlueprintEntry::as_str))
-        .collect();
-    if read_only.is_empty() {
-        return Ok(());
-    }
-    let mut reported = BTreeSet::new();
-    for write in compiled.manifest_all()?.write_paths {
-        let span = write.span;
-        if write.instance_local
-            || !read_only.contains(write.name.as_str())
-            || !reported.insert((span.file_id, span.start, span.len))
-        {
-            continue;
-        }
-        let source = blueprint.source_snapshot(span.file_id);
-        let uri = source.and_then(|source| source.uri()).unwrap_or(uri);
-        let mut diagnostic = Diagnostic::unresolved(
-            uri.as_str(),
-            format!("write route targets read-only extern `{}`", write.name),
-        );
-        diagnostic.code = "E_SKIN_READ_ONLY";
-        diagnostic.span = span.into();
-        if let Some(source) = source {
-            let offsets = source.line_offsets();
-            let start = span.start.min(source.bytes().len());
-            diagnostic.line = offsets.partition_point(|&offset| offset <= start);
-            diagnostic.column =
-                String::from_utf8_lossy(&source.bytes()[offsets[diagnostic.line - 1]..start])
-                    .chars()
-                    .count()
-                    + 1;
-        }
-        diagnostics.push(diagnostic);
-    }
-    Ok(())
-}
-
-fn exported_entries<'a>(
-    blueprint: &'a UiBlueprint,
-    compiled: &CompiledModule,
-    selected: Option<&str>,
-) -> BTreeMap<String, &'a BlueprintNode> {
-    let mut public = BTreeSet::new();
-    let mut pending = vec![0];
-    while let Some(file) = pending.pop() {
-        if public.insert(file)
-            && let Some(dependency) = blueprint.dependencies.get(file as usize)
-        {
-            pending.extend(
-                dependency
-                    .projection
-                    .imports
-                    .iter()
-                    .filter(|edge| edge.exported)
-                    .map(|edge| edge.target),
-            );
-        }
-    }
-    blueprint
-        .declarations("template")
-        .filter_map(|template| {
-            let file = template.span.file_id;
-            let name = blueprint.canonical_name(file, template.arg(0)?.as_str()?);
-            let inspect = selected.map_or_else(
-                || template.exported && public.contains(&file),
-                |selected| name == selected,
-            );
-            (inspect && compiled.is_entry_template(&name)).then(|| (name.into_owned(), template))
-        })
-        .collect()
-}
-
-fn mount_entries(
-    provider: &mut dyn AssetProvider,
-    uri: &AssetUri,
-    compiled: &std::sync::Arc<CompiledModule>,
-    options: &PreviewOptions,
-    entries: BTreeMap<String, &BlueprintNode>,
-) -> CliResult<BTreeMap<String, PreviewReport>> {
-    let blueprint = compiled.documents();
-    let mut reports = BTreeMap::new();
-    let mut wrappers = BTreeMap::new();
-    let mut extra = String::new();
-    let mut next_wrapper = 0;
-    for (entry, template) in entries {
-        let mut parameters = template
-            .children
-            .iter()
-            .filter(|node| node.tag == "param")
-            .peekable();
-        if parameters.peek().is_none() {
-            reports.insert(
-                entry.clone(),
-                preview::skin_entry(uri, compiled, &entry, &entry, options)?,
-            );
-            continue;
-        }
-        let required: Vec<_> = parameters
-            .filter(|param| param.prop("required").is_some())
-            .filter_map(|node| node.arg(0).and_then(BlueprintEntry::as_str))
-            .collect();
-        if !required.is_empty() {
-            reports.insert(
-                entry.clone(),
-                PreviewReport::unprovided_parameters(uri, &entry, options, &required)?,
-            );
-            continue;
-        }
-        let default_call_entry = loop {
-            let name = format!("FretSkinFixture{next_wrapper}");
-            next_wrapper += 1;
-            if !compiled.is_entry_template(&name) {
-                break name;
-            }
+impl Suite<'_> {
+    fn inspect(
+        &mut self,
+        compiled: Option<&Arc<CompiledModule>>,
+        bundle: Option<&FretBundle>,
+        diagnostics: Vec<Diagnostic>,
+        uri: &AssetUri,
+        options: &PreviewOptions,
+    ) -> CliResult<()> {
+        self.l1.diagnostics = diagnostics;
+        let Some(compiled) = compiled.filter(|_| {
+            !self
+                .l1
+                .diagnostics
+                .iter()
+                .any(|item| item.severity == Severity::Error)
+        }) else {
+            return Ok(());
         };
-        writeln!(extra, "\ntemplate {default_call_entry} {{ {entry}(); }}")?;
-        wrappers.insert(entry, default_call_entry);
+        let module = preview::entry_module(compiled.documents())
+            .ok_or("expected an @fret(1) skin module")?;
+        for component in module.components() {
+            let Some(name) = preview::component_name(&component) else {
+                continue;
+            };
+            let entry = name.text();
+            let selected = options.entry.as_deref().map_or_else(
+                || {
+                    component
+                        .visibility()
+                        .is_some_and(|visibility| !visibility.is_package())
+                },
+                |selected| entry == selected,
+            );
+            if !selected || !compiled.is_entry_template(entry) {
+                continue;
+            }
+            let required = preview::component_parameters(&component);
+            let generic = component.type_params().is_some();
+            let report = if required.is_empty() && !generic {
+                preview::skin_entry(uri, compiled, bundle, entry, options)?
+            } else {
+                PreviewReport::unprovided_parameters(uri, entry, options, &required, generic)?
+            };
+            self.l2.entries.insert(entry.to_owned(), report);
+        }
+        if self.l2.entries.is_empty() {
+            let message = options.entry.as_ref().map_or_else(
+                || "no exported components in the skin".into(),
+                |entry| format!("unknown entry component `{entry}`"),
+            );
+            self.l1
+                .diagnostics
+                .push(Diagnostic::unresolved(uri.as_str(), message));
+            return Ok(());
+        }
+        self.l1.status = "passed";
+        self.l2.status = if self.l2.entries.values().any(PreviewReport::has_failures) {
+            "failed"
+        } else if self
+            .l2
+            .entries
+            .values()
+            .any(PreviewReport::has_runtime_limits)
+        {
+            "limited"
+        } else {
+            "passed"
+        };
+        self.status = self.l2.status;
+        Ok(())
     }
-    if wrappers.is_empty() {
-        return Ok(reports);
-    }
-    let source = blueprint
-        .source_snapshot(0)
-        .ok_or("skin source snapshot is missing")?;
-    let mut text = std::str::from_utf8(source.bytes())?.to_owned();
-    text.push_str(&extra);
-    let sources = BTreeMap::from([(uri.to_string(), Source::new(uri.as_str(), text))]);
-    let mut overlay = SourceOverlay {
-        provider,
-        sources: &sources,
-    };
-    let LoadOutcome::Ready(fixture) = load_blueprint(&mut overlay, uri)? else {
-        return Err("waiting for imports in the skin fixture".into());
-    };
-    let fixture = fixture.compile(compiled.custom_tags())?;
-    for (entry, wrapper) in wrappers {
-        reports.insert(
-            entry.clone(),
-            preview::skin_entry(uri, &fixture, &entry, &wrapper, options)?,
-        );
-    }
-    Ok(reports)
 }

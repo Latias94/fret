@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use fret_tooling::sha256;
+use fret_data::asset::{AssetProvider, AssetStatus};
+use fret_tooling::{
+    project::{MANIFEST_FILENAME, read_manifest},
+    sha256,
+};
 use fret_ui_assets::BuiltinAssetProvider;
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +60,6 @@ pub(super) struct Resolution {
     pub origin: Origin,
     pub recipes: Vec<Recipe>,
     pub files: BTreeMap<String, Vec<u8>>,
-    pub host_assets: BTreeSet<String>,
 }
 
 pub(super) fn resolve(
@@ -67,13 +70,13 @@ pub(super) fn resolve(
     restrict_local: bool,
 ) -> CliResult<Resolution> {
     let mut source = Source::open(root, from, transport, restrict_local)?;
-    let (manifest, origin, host_assets) = match &source {
+    let (manifest, origin) = match &source {
         Source::Builtin(provider) => builtin_manifest(provider)?,
         _ => {
             let (bytes, origin) = source.manifest()?;
             let manifest = serde_json::from_slice(&bytes)
                 .map_err(|error| format!("invalid registry manifest: {error}"))?;
-            (manifest, origin, BTreeSet::new())
+            (manifest, origin)
         }
     };
     if manifest.schema_version != 1 {
@@ -139,7 +142,6 @@ pub(super) fn resolve(
         origin,
         recipes,
         files,
-        host_assets,
     })
 }
 
@@ -261,12 +263,23 @@ fn visit<'a>(
     Ok(height)
 }
 
-fn builtin_manifest(
-    provider: &BuiltinAssetProvider,
-) -> CliResult<(Manifest, Origin, BTreeSet<String>)> {
+fn builtin_manifest(provider: &BuiltinAssetProvider) -> CliResult<(Manifest, Origin)> {
     let catalog = provider.manifest();
     let version = &catalog.version;
-    let mut host_assets = BTreeSet::new();
+    let mut reader = BuiltinAssetProvider::new();
+    let mut manifests = BTreeMap::new();
+    for package in &catalog.packages {
+        let id = &package.package_id;
+        let uri = format!("{id}/{MANIFEST_FILENAME}");
+        let AssetStatus::Ready { bytes, .. } = reader.fetch(&uri) else {
+            return Err(format!("missing embedded manifest {uri}").into());
+        };
+        let manifest = read_manifest(std::str::from_utf8(bytes.as_ref())?)?;
+        if manifest.name != *id {
+            return Err(format!("{uri}: package name must be {id}").into());
+        }
+        manifests.insert(id.as_str(), manifest);
+    }
     let mut recipes = Vec::new();
     for package in &catalog.packages {
         let id = &package.package_id;
@@ -274,9 +287,6 @@ fn builtin_manifest(
         let files = package
             .assets
             .iter()
-            // Gallery wrappers belong to the embedded catalog. Including them in component
-            // recipes would make the components depend on the stories that consume them.
-            .filter(|entry| entry.uri.strip_prefix(&package_prefix) != Some("gallery.fret"))
             .map(|entry| {
                 let path = entry
                     .uri
@@ -289,38 +299,30 @@ fn builtin_manifest(
                 })
             })
             .collect::<CliResult<Vec<_>>>()?;
-        host_assets.extend(
-            package
-                .cue_uris
-                .iter()
-                .filter(|uri| !package.assets.iter().any(|asset| &asset.uri == *uri))
-                .cloned(),
-        );
-        let dependencies: &[&str] = match id.as_str() {
-            "@fret-ui/app" => &["@fret-ui/icons"],
-            "@fret-ui/hud" => &["@fret-ui/game"],
-            "@fret-ui/studio" => &["@fret-ui/app", "@fret-ui/icons"],
-            "@fret-ui/stories" => &[
-                "@fret-ui/app",
-                "@fret-ui/game",
-                "@fret-ui/hud",
-                "@fret-ui/icons",
-                "@fret-ui/studio",
-            ],
-            _ => &[],
-        };
+        let manifest = &manifests[id.as_str()];
+        let entry = manifest
+            .exports
+            .get(".")
+            .or(manifest.entry.as_ref())
+            .ok_or_else(|| format!("{id}: missing package entry or root export"))?;
         recipes.push(Recipe {
             id: id.clone(),
-            version: version.clone(),
+            version: package_version(manifest),
             license: "MIT OR Apache-2.0".into(),
-            entry: "index.fret".into(),
-            dependencies: dependencies
-                .iter()
-                .map(|&recipe| Dependency {
-                    recipe: recipe.into(),
-                    version: version.clone(),
+            entry: entry.clone(),
+            dependencies: manifest
+                .dependencies
+                .keys()
+                .map(|name| {
+                    let dependency = manifests
+                        .get(name.as_str())
+                        .ok_or_else(|| format!("{id}: missing embedded dependency {name}"))?;
+                    Ok(Dependency {
+                        recipe: name.clone(),
+                        version: package_version(dependency),
+                    })
                 })
-                .collect(),
+                .collect::<CliResult<_>>()?,
             required_kits: package.required_kits.clone(),
             files,
         });
@@ -333,6 +335,10 @@ fn builtin_manifest(
         Origin::Builtin {
             version: version.clone(),
         },
-        host_assets,
     ))
+}
+
+fn package_version(manifest: &fret_tooling::project::PackageManifest) -> String {
+    let [major, minor, patch] = manifest.version;
+    format!("{major}.{minor}.{patch}")
 }

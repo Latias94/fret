@@ -23,6 +23,10 @@ fn fret(dir: &Path, args: &[&str], success: bool) -> Value {
     })
 }
 
+fn token_is(value: &Value, path: &str) -> bool {
+    value.as_str().is_some_and(|name| name.ends_with(path))
+}
+
 #[test]
 fn independent_brand_passes_tokens_and_skin_checks() {
     let temp = tempfile::tempdir().unwrap();
@@ -49,8 +53,9 @@ fn independent_brand_passes_tokens_and_skin_checks() {
         let theme_source = fs::read_to_string(dir.join(&theme)).unwrap();
         let skin_source = fs::read_to_string(dir.join(&skin)).unwrap();
         assert!(theme_source.starts_with("@fret(1)\n"));
-        assert!(skin_source.contains("@part(trigger)"));
-        assert!(!skin_source.contains("@fret-ui/"));
+        let trigger = "as export part trigger: Skin<Paint, Typography>";
+        assert!(skin_source.contains(trigger));
+        assert!(!skin_source.contains("@fret_ui/"));
 
         for optional in [&[][..], &["--apca"][..]] {
             let mut args = vec!["tokens", "check", &theme, "--json"];
@@ -61,7 +66,9 @@ fn independent_brand_passes_tokens_and_skin_checks() {
             for mode in ["light", "dark", "high-contrast"] {
                 let pair = pairs
                     .iter()
-                    .find(|pair| pair["theme"] == mode && pair["foreground"] == "text.on-accent")
+                    .find(|pair| {
+                        pair["theme"] == mode && token_is(&pair["foreground"], "text.on_accent")
+                    })
                     .unwrap();
                 assert!(pair["cr"].as_f64().unwrap() >= 4.5, "{pair}");
                 if !optional.is_empty() {
@@ -130,11 +137,7 @@ fn independent_brand_passes_tokens_and_skin_checks() {
         assert_eq!(fs::read_to_string(dir.join(&skin)).unwrap(), skin_source);
         fret(dir, &force, true);
 
-        fs::write(
-            dir.join(&skin),
-            skin_source.replacen("@part(trigger)", "", 1),
-        )
-        .unwrap();
+        fs::write(dir.join(&skin), skin_source.replacen(trigger, "", 1)).unwrap();
         let broken = fret(
             dir,
             &["skin", "check", &skin, "--suite=l1-l2", "--json"],
@@ -150,24 +153,26 @@ fn independent_brand_passes_tokens_and_skin_checks() {
 }
 
 #[test]
-fn skin_suite_mounts_reexported_templates_with_defaults() {
+fn skin_suite_mounts_a_reexported_component_with_defaults_through_an_entry() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::write(
         dir.join("controls.fret"),
         r#"@fret(1)
-export template Caption {
-    param label: String = "Default caption"
+export component Caption(label: String = "Default caption") {
     text(label)
 }
 "#,
     )
     .unwrap();
-    fs::write(
-        dir.join("skin.fret"),
-        "@fret(1)\nexport import \"controls.fret\" as brand\n",
-    )
-    .unwrap();
+    let entry = r#"@fret(1)
+export import "./controls.fret" as brand
+
+export component CaptionPreview() {
+    brand::Caption()
+}
+"#;
+    fs::write(dir.join("skin.fret"), entry).unwrap();
     let report = fret(
         dir,
         &["skin", "check", "skin.fret", "--suite", "l1-l2", "--json"],
@@ -175,13 +180,12 @@ export template Caption {
     );
     assert_eq!(report["l2"]["status"], "passed", "{report}");
     assert!(
-        report["l2"]["entries"]["brand::Caption"]["semantics"]
+        report["l2"]["entries"]["CaptionPreview"]["semantics"]
             .to_string()
             .contains("Default caption"),
         "{report}"
     );
-    let original = fs::read_to_string(dir.join("skin.fret")).unwrap();
-    assert!(!original.contains("FretSkinFixture"));
+    assert_eq!(fs::read_to_string(dir.join("skin.fret")).unwrap(), entry);
 }
 
 #[test]
@@ -194,10 +198,10 @@ fn low_contrast_override_reports_exact_pair_and_source_sites() {
         true,
     );
     let overlay = r#"@fret(1)
-import "north.fret" as north
-export theme audit @theme(palette: "light") {
-    @tokens {
-        override north::text.primary: $(north::surface.base)
+import { BrandTokens } from "./north.fret"
+export theme light for BrandTokens {
+    text {
+        primary = $BrandTokens.surface.base
     }
 }
 "#;
@@ -208,16 +212,17 @@ export theme audit @theme(palette: "light") {
         false,
     );
     assert_eq!(report["status"], "failed");
-    let pair = report["pairs"]
+    let mut pairs = report["pairs"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|pair| {
+        .filter(|pair| {
             pair["theme"] == "light"
-                && pair["foreground"] == "north::text.primary"
-                && pair["background"] == "north::surface.base"
-        })
-        .unwrap();
+                && token_is(&pair["foreground"], "text.primary")
+                && token_is(&pair["background"], "surface.base")
+        });
+    let pair = pairs.next().unwrap();
+    assert!(pairs.next().is_none(), "{report}");
     assert_eq!(pair["status"], "failed", "{pair}");
     assert_eq!(pair["cr"].as_f64(), Some(1.0), "{pair}");
     assert_eq!(pair["lc"].as_f64(), Some(0.0), "{pair}");
@@ -225,7 +230,7 @@ export theme audit @theme(palette: "light") {
     let start = at["span"]["start"].as_u64().unwrap() as usize;
     let end = at["span"]["end"].as_u64().unwrap() as usize;
     assert_eq!(at["uri"], "low.fret");
-    assert_eq!(&overlay[start..end], "$(north::surface.base)");
+    assert_eq!(&overlay[start..end], "$BrandTokens.surface.base");
     assert_eq!(pair["background_source"]["uri"], "north.fret");
     assert_eq!(pair["foreground_source"]["line"], 5);
 }
@@ -235,12 +240,20 @@ fn tokens_check_composites_colors_and_enforces_the_selected_thresholds() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let theme = r#"@fret(1)
-@tokens {
-    export surface.base: Color = linear_rgba(1, 1, 1, 1)
-    export surface.raised: Color = #00000033
-    export text.primary: Color = $(brand.ink)
-    brand.ink: oklch(0, 0, 0deg, 0.9)
-    export border.focus: Color = #767676
+export tokens TestTokens {
+    surface {
+        base: Color = linear_rgba(1.0, 1.0, 1.0, 1.0)
+        raised: Color = #00000033
+    }
+    text {
+        primary: Color = $TestTokens.brand.ink
+    }
+    brand {
+        ink: Color = with_alpha(oklch(0.0, 0.0, 0deg), 0.9)
+    }
+    border {
+        focus: Color = #767676
+    }
 }
 "#;
     fs::write(dir.join("theme.fret"), theme).unwrap();
@@ -253,7 +266,10 @@ fn tokens_check_composites_colors_and_enforces_the_selected_thresholds() {
     let pairs = report["pairs"].as_array().unwrap();
     let pair = pairs
         .iter()
-        .find(|pair| pair["foreground"] == "text.primary" && pair["background"] == "surface.raised")
+        .find(|pair| {
+            token_is(&pair["foreground"], "text.primary")
+                && token_is(&pair["background"], "surface.raised")
+        })
         .unwrap();
     let cr = pair["cr"].as_f64().unwrap();
     assert!((cr - 0.85 / 0.13).abs() < 1e-5, "{pair}");
@@ -266,12 +282,19 @@ fn tokens_check_composites_colors_and_enforces_the_selected_thresholds() {
         .iter()
         .find(|pair| pair["status"] == "failed")
         .unwrap();
-    assert_eq!(failed["foreground"], "text.primary");
+    assert!(token_is(&failed["foreground"], "text.primary"), "{failed}");
     assert!(failed["cr"].as_f64().unwrap() > 4.5, "{failed}");
     assert!(failed["lc"].as_f64().unwrap().abs() < 100.0, "{failed}");
     assert_eq!(failed["min_lc"], 100.0);
 
-    fs::write(dir.join("theme.fret"), format!("{theme}\nexport theme hc @theme(contrast: true) {{\n    @tokens {{ text.primary: #767676 }}\n}}\n")).unwrap();
+    let high_contrast = r#"
+export theme high_contrast for TestTokens {
+    text {
+        primary = #767676
+    }
+}
+"#;
+    fs::write(dir.join("theme.fret"), format!("{theme}{high_contrast}")).unwrap();
     let report = check(&[], false);
     let failed = report["pairs"]
         .as_array()
@@ -300,10 +323,9 @@ fn skin_suite_distinguishes_static_runtime_and_fixture_limits() {
     source(
         r#"@fret(1)
 extern readonly checked: Bool = "fixture.checked"
-export template Sample {
-    toggle {
-        value <=> checked
-        box @part(trigger) { width: 80px; height: 24px; aria-label: "Toggle" }
+export component Sample() wraps headless::Toggle {
+    row(value <=> checked, w: 80px, h: 24px, a11y_label: "Toggle") as part trigger {
+        text("Toggle")
     }
 }
 "#,
@@ -318,8 +340,8 @@ export template Sample {
 
     source(
         r#"@fret(1)
-export template Sample {
-    box { width: 80px; height: 24px; role: "buton" }
+export component Sample() {
+    frame(w: 80px, h: 24px, role: "buton") {}
 }
 "#,
     );
@@ -329,8 +351,8 @@ export template Sample {
 
     source(
         r#"@fret(1)
-export template Sample {
-    text_input { width: 80px; height: 24px }
+export component Sample() {
+    text_input(w: 80px, h: 24px)
 }
 "#,
     );
@@ -349,8 +371,7 @@ export template Sample {
 
     source(
         r#"@fret(1)
-export template Sample {
-    param caption: String
+export component Sample(caption: String) {
     text(caption)
 }
 "#,

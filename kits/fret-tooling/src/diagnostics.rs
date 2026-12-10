@@ -1,8 +1,10 @@
 //! Stable diagnostics over a Fret source revision and its descriptor projection.
 
+use std::fmt::Write as _;
+
 pub use crate::compiler_diagnostics::{
-    Applicability, BlueprintChecks, Diagnostic, DiagnosticTag, RelatedSpan, Severity, apply_fixes,
-    check_blueprint, check_error,
+    Applicability, Diagnostic, DiagnosticTag, RelatedSpan, Severity, apply_fixes, check_blueprint,
+    check_error,
 };
 
 use fret_data::schema::{DescriptorCatalog, TagDescriptor};
@@ -10,8 +12,8 @@ use fret_syntax::{DiagnosticCode, TextRange};
 
 use super::catalog::TagScope;
 use super::semantic::{
-    DescriptorSite, DescriptorSiteKind, DocumentIndex, Location, ProjectedTag, Projection, Span,
-    SymbolKind, resolve_projected_tag,
+    DescriptorSite, DescriptorSiteKind, DocumentIndex, Location, ProjectedTag, Projection,
+    ReferenceKind, Span, SymbolKind, imported_document, resolve_projected_tag,
 };
 use crate::{Source, TextEdit};
 
@@ -22,6 +24,8 @@ mod quotes;
 pub enum SourceDiagnosticCode {
     Syntax(DiagnosticCode),
     AmbiguousTag,
+    UnknownController,
+    UnknownComponent,
     UnknownProperty,
     UnknownPart,
     UnknownPublicPart,
@@ -29,7 +33,6 @@ pub enum SourceDiagnosticCode {
     UnknownOutput,
     InvalidBinding,
     InvalidDirectiveOwner,
-    InvalidClipPolygon,
     MissingInoutForwarding,
     UnknownEnumCase,
     NonStandardAcronym,
@@ -73,6 +76,8 @@ impl SourceDiagnosticCode {
                 _ => "syntax.other",
             },
             Self::AmbiguousTag => "descriptor.ambiguous-tag",
+            Self::UnknownController => "descriptor.unknown-controller",
+            Self::UnknownComponent => "authoring.unknown-component",
             Self::UnknownProperty => "descriptor.unknown-property",
             Self::UnknownPart => "descriptor.unknown-part",
             Self::UnknownPublicPart => "descriptor.unknown-public-part",
@@ -80,7 +85,6 @@ impl SourceDiagnosticCode {
             Self::UnknownOutput => "descriptor.unknown-output",
             Self::InvalidBinding => "descriptor.invalid-binding",
             Self::InvalidDirectiveOwner => "descriptor.invalid-directive-owner",
-            Self::InvalidClipPolygon => "authoring.invalid-clip-polygon",
             Self::MissingInoutForwarding => "authoring.missing-inout-forwarding",
             Self::UnknownEnumCase => "authoring.unknown-enum-case",
             Self::NonStandardAcronym => "non_standard_acronym",
@@ -237,6 +241,48 @@ pub fn source_diagnostics(
     )
 }
 
+/// Marks authored uses of deprecated declarations in the resolved module graph.
+pub fn deprecation_diagnostics(
+    projection: &Projection<'_>,
+    documents: &[Projection<'_>],
+) -> Vec<Diagnostic> {
+    let index = projection.index;
+    index
+        .references()
+        .iter()
+        .filter(|reference| {
+            !matches!(
+                reference.kind,
+                ReferenceKind::ImportItem | ReferenceKind::ImportAlias
+            )
+        })
+        .filter_map(|reference| {
+            let (target, _) = index
+                .resolve_reference(reference, |from, path| {
+                    imported_document(projection, documents, from, path)
+                })
+                .ok()??;
+            let deprecated = target.symbol().deprecation.as_ref()?;
+            let mut message = format!("`{}` is deprecated", reference.name);
+            if let Some(since) = &deprecated.since {
+                let _ = write!(message, " since {since}");
+            }
+            if let Some(note) = &deprecated.note {
+                let _ = write!(message, ": {note}");
+            }
+            let mut diagnostic = Diagnostic::deprecated_usage(
+                index.uri(),
+                index.revision(),
+                reference.span.bytes,
+                message,
+            );
+            diagnostic.line = reference.span.start.line + 1;
+            diagnostic.column = reference.span.start.character + 1;
+            Some(diagnostic)
+        })
+        .collect()
+}
+
 /// Check a document and run source lints with its resolved physical import projections.
 pub fn projection_diagnostics(
     projection: &Projection<'_>,
@@ -271,6 +317,24 @@ pub fn projection_diagnostics(
         return diagnostics;
     }
     diagnostics.extend(crate::lint::naming_lints(projection, documents));
+    use fret_syntax::ast::{AstNode, WrapsClause};
+    diagnostics.extend(index.parse().root().descendants().filter_map(|node| {
+        let controller = WrapsClause::cast(node)?.controller()?;
+        let name = controller
+            .segments()
+            .map(|token| token.text().to_owned())
+            .collect::<Vec<_>>()
+            .join("::");
+        if !name.starts_with("headless::") || !matches!(scope.resolve(catalog, &name), Ok(None)) {
+            return None;
+        }
+        Some(SourceDiagnostic::new(
+            index,
+            SourceDiagnosticCode::UnknownController,
+            index.span(controller.syntax().range())?,
+            format!("no control catalog registration for `{name}`"),
+        ))
+    }));
     for template in index
         .symbols()
         .iter()
@@ -341,6 +405,24 @@ pub fn projection_diagnostics(
                     diagnostics.push(SourceDiagnostic::new(index, code, primary, message));
                 }
             }
+            Ok(None) if site.kind == DescriptorSiteKind::Tag => {
+                let Some((namespace, _)) = site.owner.split_once("::") else {
+                    continue;
+                };
+                if index.imports().iter().any(|import| {
+                    import.alias.as_deref() == Some(namespace)
+                        && projection.imports.get(&import.path).is_some_and(|target| {
+                            documents.iter().any(|document| document.index.uri() == target)
+                        })
+                }) {
+                    diagnostics.push(SourceDiagnostic::new(
+                        index,
+                        SourceDiagnosticCode::UnknownComponent,
+                        primary,
+                        format!("unknown component `{}`", site.owner),
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -370,11 +452,7 @@ fn syntax_quick_fix(index: &DocumentIndex, syntax: &fret_syntax::Diagnostic) -> 
                 replacement,
             }],
         )
-    } else if syntax
-        .message
-        .starts_with("node handle `&name` must appear before")
-        && subject.len() > 1
-    {
+    } else if syntax.message == "node handle must precede the property list" && subject.len() > 1 {
         let node = index.parse().root().descendants().find(|node| {
             node.kind() == K::Node
                 && node
@@ -434,7 +512,9 @@ fn unknown_member<'a>(
     tag: &'a TagDescriptor,
     site: &DescriptorSite,
 ) -> Option<(SourceDiagnosticCode, Vec<&'a str>)> {
-    use super::catalog::{canonical_descriptor_property, general_descriptor_properties};
+    use super::catalog::{
+        canonical_descriptor_property, general_descriptor_properties, matches_source_key,
+    };
     use DescriptorSiteKind as D;
     use SourceDiagnosticCode as C;
     if site.name.is_empty() {
@@ -442,6 +522,15 @@ fn unknown_member<'a>(
     }
     // Unknown directives are legal opaque additions at the syntax boundary.
     if matches!(site.kind, D::Tag | D::Directive) {
+        return None;
+    }
+    // The compiler checks v1 properties and native events on built-in wrapped roots.
+    // Their reflected controller contract covers ports and parts, with the root shape
+    // coming from the authored primitive or component receiving the properties.
+    if site.owner.starts_with("headless::")
+        && matches!(site.kind, D::Property | D::Event)
+        && super::catalog::standard_catalog().get(&tag.package, &tag.key).is_some()
+    {
         return None;
     }
     let (code, members) = match site.kind {
@@ -462,7 +551,6 @@ fn unknown_member<'a>(
             C::UnknownPart,
             tag.parts
                 .iter()
-                .filter(|p| !super::parts::is_implicit_root_part(p))
                 .map(|p| p.id.as_str())
                 .collect::<Vec<_>>(),
         ),
@@ -470,6 +558,7 @@ fn unknown_member<'a>(
             C::UnknownPublicPart,
             tag.public_parts.iter().map(|p| p.key.as_str()).collect(),
         ),
+        D::Event if tag.package == "fret-data" => return None,
         D::Event => (
             C::UnknownEvent,
             tag.events.iter().map(|e| e.key.as_str()).collect(),
@@ -485,7 +574,19 @@ fn unknown_member<'a>(
         ),
         D::Tag | D::Directive => return None,
     };
-    (!members.contains(&site.name.as_str())).then_some((code, members))
+    let known = members
+        .iter()
+        .any(|key| matches_source_key(key, &site.name));
+    // The compiler owns the set of primitive properties. Retain precise spelling fixes
+    // for reflected names while leaving other properties to the compiler.
+    if known
+        || (site.kind == D::Property
+            && tag.package == "fret-data"
+            && unique_typo(&site.name, members.iter().copied()).is_none())
+    {
+        return None;
+    }
+    Some((code, members))
 }
 
 fn site_error(
@@ -493,10 +594,12 @@ fn site_error(
     site: &DescriptorSite,
 ) -> Option<(SourceDiagnosticCode, String)> {
     use fret_data::schema::BindingMode;
-    if site.kind == DescriptorSiteKind::Property
+    if tag.package != "fret-data"
+        && site.kind == DescriptorSiteKind::Property
         && site.binding_write
         && let Some(property) = super::catalog::canonical_descriptor_property(tag, &site.name)
         && !property.modes.contains(&BindingMode::Write)
+        && !native_record_port(tag, property)
     {
         return Some((
             SourceDiagnosticCode::InvalidBinding,
@@ -520,6 +623,16 @@ fn site_error(
         ));
     }
     None
+}
+
+fn native_record_port(tag: &TagDescriptor, property: &fret_data::schema::PropertyDescriptor) -> bool {
+    property.kind == "Object"
+        && super::catalog::standard_catalog().get(&tag.package, &tag.key) == Some(tag)
+        && tag.ports.iter().any(|port| {
+            port.property == property.key
+                && port.phase == fret_data::schema::PortPhase::Value
+                && port.request.is_none()
+        })
 }
 
 fn one_typo(left: &str, right: &str) -> bool {

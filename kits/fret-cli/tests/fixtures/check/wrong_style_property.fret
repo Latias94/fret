@@ -1,5 +1,4 @@
 @fret(1)
 
-style (.panel) {
-    algn-items: "center"
-}
+skin CardSkin { algn_x: .center }
+export component Main() { box(skin: CardSkin()) }

@@ -1,22 +1,22 @@
 mod catalog;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ffi::OsString,
     path::{Path, PathBuf},
 };
 
-use fret_data::{
-    PathId, PropExpr, SourceSpan, UiBlueprint,
-    asset::{AssetUri, LoadOutcome, load_blueprint},
-    expr::{CompiledExpr, PathAccess},
+use fret_cli::dtcg::source::{load_modules, location};
+use fret_tooling::syntax::{
+    ast::{self, AstNode},
+    decode_string_literal,
 };
 
 use self::catalog::{Catalog, PatternKey};
-use super::{CliResult, files::Sources, next, source_option, utf8};
+use super::{CliResult, files::Sources, source_option};
 
-pub(super) const USAGE: &str = "Usage: fret l10n <source.fret|dir> [<catalog.ftl|dir>...] \
-[--domain <name>=<catalog.ftl|dir>]... [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
+pub(super) const USAGE: &str = "Usage: fret l10n <source.fret|dir> <catalog.ftl|dir>... \
+[--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Call {
@@ -25,12 +25,10 @@ struct Call {
     parameters: BTreeSet<String>,
 }
 
-type CallsByDomain = BTreeMap<Option<String>, BTreeSet<Call>>;
-
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let mut input = None;
     let mut sources = Sources::default();
-    let mut catalogs = BTreeMap::<Option<String>, Vec<PathBuf>>::new();
+    let mut catalogs = Vec::new();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
@@ -40,22 +38,11 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             Some("--root" | "--package" | "--builtin") => {
                 source_option(&mut sources, &arg, &mut args)?;
             }
-            Some("--domain") => {
-                let pair = utf8(next(&mut args, &arg)?)?;
-                let (name, path) = pair
-                    .split_once('=')
-                    .filter(|(name, path)| !name.trim().is_empty() && !path.is_empty())
-                    .ok_or("expected --domain <name>=<catalog.ftl|dir>")?;
-                catalogs
-                    .entry(Some(name.to_owned()))
-                    .or_default()
-                    .push(PathBuf::from(path));
-            }
             Some(flag) if flag.starts_with('-') => {
                 return Err(format!("unknown option {flag:?}").into());
             }
             _ if input.is_none() => input = Some(PathBuf::from(arg)),
-            _ => catalogs.entry(None).or_default().push(PathBuf::from(arg)),
+            _ => catalogs.push(PathBuf::from(arg)),
         }
     }
     let input = input.ok_or(USAGE)?;
@@ -63,26 +50,11 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
         return Err(USAGE.into());
     }
 
-    let mut calls = load_calls(&input, &sources)?;
+    let calls = load_calls(&input, &sources)?;
     let mut errors = Vec::new();
-    for (domain, paths) in catalogs {
-        let domain_calls = calls.remove(&domain).unwrap_or_default();
-        for path in paths {
-            if let Err(error) = check_catalog(&path, &domain_calls, &mut errors) {
-                errors.push(error.to_string());
-            }
-        }
-    }
-    for (domain, calls) in calls {
-        let name = match domain {
-            Some(domain) => format!("domain `{domain}`"),
-            None => "the default domain".to_owned(),
-        };
-        for call in calls {
-            errors.push(format!(
-                "{}: missing catalog for {} (key `{}`)",
-                call.location, name, call.key
-            ));
+    for path in catalogs {
+        if let Err(error) = check_catalog(&path, &calls, &mut errors) {
+            errors.push(error.to_string());
         }
     }
     for error in &errors {
@@ -91,64 +63,82 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     Ok(errors.is_empty())
 }
 
-fn load_calls(input: &Path, sources: &Sources) -> CliResult<CallsByDomain> {
+fn load_calls(input: &Path, sources: &Sources) -> CliResult<BTreeSet<Call>> {
     let (mut files, path) = sources.resolve(input)?;
     let (uris, _) = files.project_uris(&path)?;
     let mut provider = files.into_provider()?;
-    let mut calls = CallsByDomain::new();
-    for uri in uris {
-        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut *provider, &uri)? else {
-            return Err(format!("{uri}: waiting for an imported asset").into());
-        };
-        collect_calls(&blueprint, &uri, &mut calls)?;
+    let mut calls = BTreeSet::new();
+    for (uri, module) in load_modules(&mut *provider, uris)? {
+        for call in module
+            .syntax
+            .syntax()
+            .descendants()
+            .filter_map(ast::CallExpr::cast)
+        {
+            let Some(name) = call.name() else { continue };
+            let mut segments = name.segments();
+            let Some(name) = segments.next() else {
+                continue;
+            };
+            if name.text() == "t" && segments.next().is_none() {
+                let location = location(
+                    uri.as_str(),
+                    module.syntax.syntax().text(),
+                    name.range().start,
+                );
+                calls.insert(read_call(&call, location)?);
+            }
+        }
     }
     Ok(calls)
 }
 
-fn collect_calls(
-    blueprint: &UiBlueprint,
-    uri: &AssetUri,
-    calls: &mut CallsByDomain,
-) -> CliResult<()> {
-    let mut nodes: Vec<_> = blueprint.declarations.iter().rev().collect();
-    while let Some(node) = nodes.pop() {
-        nodes.extend(node.children.iter().rev());
-        for entry in node.entries.iter() {
-            let PropExpr::Expression(code) = &entry.value else {
-                continue;
+fn read_call(call: &ast::CallExpr, location: String) -> CliResult<Call> {
+    let mut args = call.arguments();
+    let key = args
+        .next()
+        .and_then(|arg| match arg.value()? {
+            ast::Expr::Literal(literal) => decode_string_literal(literal.value()?.text()),
+            _ => None,
+        })
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| format!("{location}: expected a literal localization key"))?;
+    let (name, attribute) = key
+        .split_once('.')
+        .map_or((key.as_str(), None), |(name, attr)| (name, Some(attr)));
+    let mut parameters = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for arg in args {
+        let name = arg.key().and_then(|key| key.identifier());
+        let name = name.as_ref().map(|token| token.text());
+        if !matches!(name, Some("args" | "inline"))
+            || !seen.insert(name.unwrap_or_default().to_owned())
+        {
+            return Err(
+                format!("{location}: expected one `args` and one `inline` record at most").into(),
+            );
+        }
+        let Some(ast::Expr::Record(record)) = arg.value() else {
+            return Err(format!("{location}: expected a localization argument record").into());
+        };
+        for item in record.items() {
+            let ast::RecordEntry::Field(field) = item else {
+                return Err(format!("{location}: expected explicit localization fields").into());
             };
-            // Extraction only visits localization calls. Runtime reads, including
-            // linked outputs and capability probes, all use an untyped placeholder.
-            let expr = CompiledExpr::compile_expr_with_access(code, |_| {
-                Ok(PathAccess::whole(PathId::LOCALE_REV))
-            })
-            .map_err(|error| format!("{}: {error}", source_location(blueprint, uri, entry.span)))?;
-            expr.visit_localizations(|usage| {
-                let parameters: BTreeSet<_> = usage.names.iter().map(ToString::to_string).collect();
-                calls
-                    .entry(usage.domain.map(str::to_owned))
-                    .or_default()
-                    .insert(Call {
-                        location: source_location(blueprint, uri, entry.span),
-                        key: PatternKey::new(usage.key, usage.attr),
-                        parameters,
-                    });
-            });
+            if let Some(name) = field.key().and_then(|key| key.identifier())
+                && !parameters.insert(name.text().to_owned())
+            {
+                return Err(
+                    format!("{location}: duplicate localization field `{}`", name.text()).into(),
+                );
+            }
         }
     }
-    Ok(())
-}
-
-fn source_location(blueprint: &UiBlueprint, uri: &AssetUri, span: SourceSpan) -> String {
-    let Some(source) = blueprint.source_snapshot(span.file_id) else {
-        return uri.to_string();
-    };
-    let byte = span.start.min(source.bytes().len());
-    let lines = source.line_offsets();
-    let line = lines.partition_point(|&start| start <= byte);
-    let text = &source.bytes()[lines[line - 1]..byte];
-    let column = std::str::from_utf8(text).map_or(1, |text| text.chars().count() + 1);
-    format!("{}:{line}:{column}", source.uri().unwrap_or(uri))
+    Ok(Call {
+        location,
+        key: PatternKey::new(name, attribute),
+        parameters,
+    })
 }
 
 fn check_catalog(path: &Path, calls: &BTreeSet<Call>, errors: &mut Vec<String>) -> CliResult<()> {

@@ -16,7 +16,7 @@ use crate::{
     machine_fix::lint_edits::mark_unused,
     semantic::{
         DocumentIndex, Projection, bytes,
-        index::{child, name, trimmed},
+        index::{child, name},
     },
 };
 
@@ -41,12 +41,6 @@ pub(crate) fn check(
     let mut locals = BindingUses {
         index,
         visible: &visible,
-        actions: root
-            .children()
-            .filter(|item| item.kind() == K::Action)
-            .filter_map(|item| declaration_name(&item))
-            .map(|token| text_at(index.source(), token.range()))
-            .collect(),
         scopes: vec![HashMap::new()],
         bindings: Vec::new(),
     };
@@ -60,31 +54,12 @@ pub(crate) fn check(
             BindingForm::Local => {
                 format!("Prefix it with `_` (`_{local}`) or discard with `_` if intentionally unused.")
             }
-            BindingForm::UnresolvedPattern => {
-                format!("If this pattern binds a value, prefix it with `_` (`_{local}`) or discard with `_`.")
-            }
             BindingForm::EventShorthand => {
                 format!("For a named field, write `{local}: _{local}`. For a positional payload, discard with `_`.")
             }
-            BindingForm::NamedPatternField => {
-                format!("Write `{local}: _` to discard the binding and keep matching the field.")
-            }
         };
-        let mut issue = SourceDiagnostic::warning(
-            index,
-            Code::UnusedBinding,
-            binding.range,
-            format!("Unused binding `{local}`. {hint}"),
-        )?;
-        if !matches!(binding.form, BindingForm::UnresolvedPattern) {
-            issue.fixes.extend(mark_unused(
-                index,
-                &root,
-                binding.range,
-                local,
-                !matches!(binding.form, BindingForm::Local),
-            ));
-        }
+        let mut issue = SourceDiagnostic::warning(index, Code::UnusedBinding, binding.range, format!("Unused binding `{local}`. {hint}"))?;
+        issue.fixes.extend(mark_unused(index, &root, binding.range, local, matches!(binding.form, BindingForm::EventShorthand)));
         Some(issue)
     }));
     diagnostics
@@ -109,7 +84,7 @@ fn check_declaration(
     if let Some(token) = declared_name.as_ref()
         && matches!(
             node.kind(),
-            K::Template | K::Struct | K::Enum | K::TypeAlias | K::Keymap
+            K::Component | K::Skin | K::Tokens | K::Struct | K::Enum | K::TypeAlias | K::Keymap
         )
     {
         diagnostics.extend(acronym(index, token));
@@ -117,10 +92,19 @@ fn check_declaration(
     if rust_api {
         diagnostics.extend(declared_name.and_then(|token| keyword(index, &token)));
     }
-    for member in node.children() {
+    let member_container =
+        |member: &SyntaxNode| matches!(member.kind(), K::CompParams | K::ComponentBody);
+    let members = node.children().flat_map(|member| {
+        if member_container(&member) {
+            member.children().collect::<Vec<_>>()
+        } else {
+            vec![member]
+        }
+    });
+    for member in members {
         match member.kind() {
             K::EnumCase => {
-                if let Some(token) = identifiers(&member).next() {
+                if let Some(token) = declaration_name(&member) {
                     diagnostics.extend(acronym(index, &token));
                     // Bindgen capitalizes each word. Only a single word can become `Self`.
                     if rust_api
@@ -139,11 +123,7 @@ fn check_declaration(
                 }
             }
             K::Field if rust_api => {
-                diagnostics.extend(
-                    identifiers(&member)
-                        .next()
-                        .and_then(|token| keyword(index, &token)),
-                );
+                diagnostics.extend(surface_key(&member).and_then(|token| keyword(index, &token)));
             }
             K::Param | K::Event | K::Out if rust_api => {
                 diagnostics
@@ -166,9 +146,10 @@ fn check_payload_fields(
     diagnostics: &mut Vec<SourceDiagnostic>,
 ) {
     diagnostics.extend(
-        node.children()
-            .filter(|field| field.kind() == K::PayloadField)
-            .filter_map(|field| keyword(index, &identifiers(&field).next()?)),
+        ast::child::<ast::PayloadDecl>(node)
+            .iter()
+            .flat_map(ast::PayloadDecl::fields)
+            .filter_map(|field| keyword(index, &surface_key(field.syntax())?)),
     );
 }
 
@@ -198,8 +179,7 @@ fn reachable_types(
                                 && !generics
                                     .as_ref()
                                     .is_some_and(|params| params.contains(name.as_str()))
-                                && let Some(target) =
-                                    visible.resolve(index.uri(), &name, Namespace::Type)
+                                && let Some(target) = visible.resolve(index.uri(), &name)
                                 && target.index.uri() == index.uri()
                             {
                                 pending.push(target.node.clone());
@@ -208,11 +188,14 @@ fn reachable_types(
                     }
                     K::Field
                     | K::EnumCase
+                    | K::PayloadDecl
                     | K::PayloadField
                     | K::Param
                     | K::Out
                     | K::Event
                     | K::FnParams
+                    | K::CompParams
+                    | K::ComponentBody
                     | K::FnParam => signature.push(part),
                     _ => {}
                 }
@@ -223,37 +206,15 @@ fn reachable_types(
 }
 
 fn declaration_name(node: &SyntaxNode) -> Option<SyntaxToken> {
-    match node.kind() {
-        K::Template | K::Struct | K::Enum | K::TypeAlias => {
-            identifiers(&child(node, K::Name)?).next()
-        }
-        K::ConstDecl
-        | K::ContextDecl
-        | K::FnDecl
-        | K::Theme
-        | K::Keymap
-        | K::Action
-        | K::Extern
-        | K::State
-        | K::Computed
-        | K::Param
-        | K::Event
-        | K::Out
-        | K::Let => identifiers(node)
-            .skip(usize::from(is_exported(node)) + 1)
-            .find(|token| match node.kind() {
-                K::Extern => !matches!(token.text(), "readonly" | "secret"),
-                K::Param => token.text() != "inout",
-                _ => true,
-            }),
-        _ => None,
-    }
+    identifiers(&child(node, K::Name)?).next()
+}
+
+fn surface_key(node: &SyntaxNode) -> Option<SyntaxToken> {
+    identifiers(&child(node, K::SurfaceKey)?).next()
 }
 
 fn is_exported(node: &SyntaxNode) -> bool {
-    tokens(node)
-        .next()
-        .is_some_and(|token| token.text() == "export")
+    child(node, K::PackageVisibility).is_some()
 }
 
 fn is_api(node: &SyntaxNode) -> bool {
@@ -429,12 +390,6 @@ fn snake_case(stem: &str) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum Namespace {
-    Template,
-    Type,
-}
-
-#[derive(Clone, Copy)]
 struct Declaration<'a> {
     index: &'a DocumentIndex,
     node: &'a SyntaxNode,
@@ -459,7 +414,6 @@ impl<'a> ValueType<'a> {
 
 struct Module<'a> {
     index: &'a DocumentIndex,
-    templates: HashMap<&'a str, SyntaxNode>,
     types: HashMap<&'a str, SyntaxNode>,
     imports: Vec<ModuleImport<'a>>,
 }
@@ -469,17 +423,15 @@ impl<'a> Module<'a> {
         let index = projection.index;
         let mut module = Self {
             index,
-            templates: HashMap::new(),
             types: HashMap::new(),
             imports: Vec::new(),
         };
         for node in index.parse().root().children() {
             let declarations = match node.kind() {
-                K::Import => {
+                K::Import | K::Reexport => {
                     module.imports.extend(ModuleImport::new(projection, &node));
                     continue;
                 }
-                K::Template => &mut module.templates,
                 _ if is_named_type(&node) => &mut module.types,
                 _ => continue,
             };
@@ -562,7 +514,7 @@ impl<'a> VisibleIndex<'a> {
         }
     }
 
-    fn resolve(&self, uri: &str, name: &str, namespace: Namespace) -> Option<Declaration<'_>> {
+    fn resolve(&self, uri: &str, name: &str) -> Option<Declaration<'_>> {
         let mut pending = vec![(uri, name, 0)];
         let mut seen = HashSet::new();
         let mut found: Option<Declaration<'_>> = None;
@@ -581,11 +533,7 @@ impl<'a> VisibleIndex<'a> {
                 continue;
             }
             let module = module.get_or_init(|| Module::new(projection));
-            let declarations = match namespace {
-                Namespace::Template => &module.templates,
-                Namespace::Type => &module.types,
-            };
-            if let Some(node) = declarations.get(name)
+            if let Some(node) = module.types.get(name)
                 && (depth == 0 || is_exported(node))
             {
                 let declaration = Declaration {
@@ -644,7 +592,7 @@ impl<'a> VisibleIndex<'a> {
             item.list_depth += 1;
             return Some(item);
         }
-        let declaration = self.resolve(uri, &name, Namespace::Type)?;
+        let declaration = self.resolve(uri, &name)?;
         match declaration.node.kind() {
             K::Enum | K::Struct => Some(ValueType {
                 declaration,
@@ -691,15 +639,12 @@ struct Binding {
 
 enum BindingForm {
     Local,
-    UnresolvedPattern,
     EventShorthand,
-    NamedPatternField,
 }
 
 struct BindingUses<'a> {
     index: &'a DocumentIndex,
     visible: &'a VisibleIndex<'a>,
-    actions: HashSet<&'a str>,
     scopes: Vec<HashMap<&'a str, Local<'a>>>,
     bindings: Vec<Binding>,
 }
@@ -708,9 +653,12 @@ impl<'a> BindingUses<'a> {
     fn visit(&mut self, node: &SyntaxNode) {
         let opens_scope = matches!(
             node.kind(),
-            K::Template
+            K::Component
                 | K::Node
                 | K::IfNode
+                | K::IfHandler
+                | K::ElseNode
+                | K::ElseHandler
                 | K::ForNode
                 | K::On
                 | K::Handler
@@ -721,24 +669,16 @@ impl<'a> BindingUses<'a> {
                 | K::ValueArm
                 | K::HandlerArm
                 | K::Slot
+                | K::FillSlot
         );
         if opens_scope {
             self.scopes.push(HashMap::new());
         }
         match node.kind() {
-            K::Node => self.visit_node(node),
             K::ForNode => self.visit_loop(node),
-            K::IfNode => self.visit_if(node),
+            K::IfNode | K::IfHandler => self.visit_if(node),
             K::NodeArm | K::ValueArm | K::HandlerArm => self.visit_arm(node),
             K::Slot => self.visit_slot_declaration(node),
-            K::EmitOp => {
-                if let Some(token) = unqualified_name(node)
-                    && !self.actions.contains(token.text())
-                {
-                    self.read(&token);
-                }
-                self.visit_children(node);
-            }
             K::CallExpr
                 if unqualified_name(node).is_some_and(|token| token.text() == "input_prompt") =>
             {
@@ -760,25 +700,26 @@ impl<'a> BindingUses<'a> {
                 }
             }
             K::Writable => {
-                if let Some(token) = identifiers(node).next() {
+                if let Some(token) = unqualified_name(node) {
                     self.read(&token);
                 }
+                self.visit_children(node);
             }
-            K::OpaqueTree => {}
+            K::DirectivePayload => {}
             _ => self.visit_children(node),
         }
         // A value declaration's initializer reads the environment before its binding.
         match node.kind() {
-            K::Let | K::FnParam | K::BindField => {
-                let binder = match node.kind() {
-                    K::Let => declaration_name(node),
-                    K::FnParam => identifiers(node).next(),
-                    _ => identifiers(node).last(),
-                };
-                if let Some(token) = binder {
-                    let form = if node.kind() == K::BindField
-                        && !tokens(node).any(|token| token.kind() == K::Colon)
-                    {
+            K::Let => {
+                if let Some(pattern) = ast::child::<ast::LetPattern>(node) {
+                    self.bind_let(&pattern, self.binding_type(node));
+                }
+            }
+            K::FnParam | K::BindField | K::FillArg => {
+                if let Some(token) =
+                    ast::child::<ast::LocalBind>(node).and_then(|binder| binder.identifier())
+                {
+                    let form = if node.kind() == K::BindField && surface_key(node).is_none() {
                         BindingForm::EventShorthand
                     } else {
                         BindingForm::Local
@@ -798,9 +739,9 @@ impl<'a> BindingUses<'a> {
                 }
             }
             K::Consume => {
-                if let Some(token) = identifiers(node)
-                    .skip_while(|token| token.text() != "as")
-                    .nth(1)
+                if let Some(token) = ast::Consume::cast(node.clone())
+                    .and_then(|item| item.local_name())
+                    .and_then(|name| name.segments().next())
                 {
                     self.define(
                         &token,
@@ -841,154 +782,141 @@ impl<'a> BindingUses<'a> {
     }
 
     fn visit_if(&mut self, node: &SyntaxNode) {
-        // A structural if stores both branch bodies directly on the same CST node.
-        for element in node.children_with_tokens() {
-            match element {
-                SyntaxElement::Node(child) => self.visit(&child),
-                SyntaxElement::Token(token)
-                    if token.kind() == K::Ident && token.text() == "else" =>
-                {
+        for item in node.children() {
+            if let Some(condition) = ast::IfCond::cast(item.clone())
+                && let Some(let_condition) = condition.let_condition()
+            {
+                let mut ty = None;
+                if let Some(value) = let_condition.expression() {
+                    self.visit(value.syntax());
+                    ty = self.expression_type(value.syntax());
+                }
+                if let Some(pattern) = let_condition.pattern() {
+                    self.bind_pattern(&pattern, ty, &mut HashSet::new());
+                }
+            } else {
+                if matches!(item.kind(), K::ElseNode | K::ElseHandler) {
                     self.scopes.last_mut().expect("if scope").clear();
                 }
-                _ => {}
+                self.visit(&item);
             }
         }
     }
 
     fn visit_loop(&mut self, node: &SyntaxNode) {
-        let mut header = tokens(node).peekable();
-        let item = header.nth(1);
-        let index = header
-            .next_if(|token| token.kind() == K::Comma)
-            .and_then(|_| header.next());
-        let mut children = node.children();
-        let mut item_type = None;
-        if header.next().is_some_and(|token| token.text() == "in")
-            && let Some(input) = children.next()
-        {
-            self.visit(&input);
-            item_type = self.expression_type(&input).and_then(ValueType::list_item);
+        let Some(loop_) = ast::ForNode::cast(node.clone()) else {
+            return;
+        };
+        let source = loop_.source();
+        let item_type = source
+            .as_ref()
+            .and_then(ast::ForSource::iterable)
+            .and_then(|input| {
+                self.visit(input.syntax());
+                self.expression_type(input.syntax())
+                    .and_then(ValueType::list_item)
+            });
+        for (index, pattern) in loop_.patterns().enumerate() {
+            self.bind_let(&pattern, if index == 0 { item_type } else { None });
         }
-        if let Some(token) = item {
-            self.bind(&token, item_type, BindingForm::Local);
+        if let Some(source) = source {
+            if let Some(virtualization) = source.virtualization() {
+                self.visit(virtualization.syntax());
+            }
+            if let Some(key) = source.key_expression() {
+                self.visit(key.syntax());
+            }
         }
-        if let Some(token) = index {
-            self.bind(&token, None, BindingForm::Local);
+        for directive in loop_.directives() {
+            self.visit(directive.syntax());
         }
-        for child in children {
-            self.visit(&child);
+        if let Some(body) = loop_.body() {
+            self.visit(body.syntax());
+        }
+    }
+
+    fn bind_let(&mut self, pattern: &ast::LetPattern, ty: Option<ValueType<'a>>) {
+        if let Some(token) = pattern.binder().and_then(|binder| binder.identifier()) {
+            self.bind(&token, ty, BindingForm::Local);
+        }
+        for element in pattern.elements() {
+            self.bind_let(&element, None);
         }
     }
 
     fn visit_arm(&mut self, node: &SyntaxNode) {
-        let Some(owner) = node.parent() else {
-            return;
-        };
-        // Resolve the scrutinees before any pattern binding can shadow them.
-        let types: Vec<_> = owner
-            .children()
-            .map_while(Expr::cast)
-            .map(|expr| self.expression_type(expr.syntax()))
-            .collect();
-        let mut names = HashSet::new();
+        let ty = node
+            .parent()
+            .and_then(ast::child::<Expr>)
+            .and_then(|value| self.expression_type(value.syntax()));
         for child in node.children() {
-            match child.kind() {
-                K::Pattern => {
-                    self.bind_pattern(&child, types.first().copied().flatten(), false, &mut names);
-                }
-                K::TuplePattern => {
-                    for (pattern, ty) in child.children().zip(types.iter().copied()) {
-                        self.bind_pattern(&pattern, ty, false, &mut names);
-                    }
-                }
-                _ => self.visit(&child),
+            if let Some(pattern) = ast::Pattern::cast(child.clone()) {
+                self.bind_pattern(&pattern, ty, &mut HashSet::new());
+            } else {
+                self.visit(&child);
             }
         }
     }
 
     fn bind_pattern(
         &mut self,
-        pattern: &SyntaxNode,
+        pattern: &ast::Pattern,
         ty: Option<ValueType<'a>>,
-        field_shorthand: bool,
         names: &mut HashSet<&'a str>,
     ) {
-        let nominal = ty.and_then(ValueType::nominal);
-        for case in pattern.children().filter(|node| node.kind() == K::Case) {
-            if tokens(&case).any(|token| token.kind() == K::LParen) {
-                self.bind_payload(&case, nominal, names);
-                continue;
-            }
-            let binder = unqualified_name(&case)
-                .filter(|token| token.text().starts_with(|ch: char| ch.is_ascii_lowercase()))
-                .or_else(|| only_identifier(&case).filter(|token| token.text().starts_with('_')));
-            let Some(token) = binder else {
-                continue;
-            };
-            if token.text() == "_" || !field_shorthand && enum_case(nominal, token.text()).is_some()
-            {
-                continue;
-            }
-            let name = text_at(self.index.source(), token.range());
-            if names.insert(name) {
-                let form = if field_shorthand {
-                    BindingForm::NamedPatternField
-                } else if ty.is_none() && child(&case, K::Name).is_some() {
-                    // An unresolved type may get its case labels from a descriptor.
-                    BindingForm::UnresolvedPattern
-                } else {
-                    BindingForm::Local
-                };
-                self.bind(&token, ty, form);
+        for case in pattern.cases() {
+            if let Some(binder) = case.binder().and_then(|binder| binder.identifier()) {
+                if names.insert(text_at(self.index.source(), binder.range())) {
+                    self.bind(&binder, ty, BindingForm::Local);
+                }
+            } else if let Some(tuple) = case.tuple() {
+                for element in tuple.elements() {
+                    self.bind_pattern(&element, None, names);
+                }
+            } else if let Some(dot) = case.dot_case() {
+                let nominal = ty.and_then(ValueType::nominal);
+                let variant = dot
+                    .member()
+                    .and_then(|member| enum_case(nominal, member.text()));
+                self.bind_payload(dot.arguments(), nominal, variant, names);
+            } else if let Some(variant) = case.variant() {
+                let spelling = variant.syntax().text();
+                if let Some((qualifier, label)) = spelling.rsplit_once("::") {
+                    let nominal = self.visible.resolve(self.index.uri(), qualifier.trim());
+                    let variant = enum_case(nominal, label.trim());
+                    self.bind_payload(case.arguments(), nominal, variant, names);
+                }
             }
         }
     }
 
     fn bind_payload(
         &mut self,
-        case: &SyntaxNode,
+        args: impl Iterator<Item = ast::PatArg>,
         nominal: Option<Declaration<'a>>,
+        variant: Option<SyntaxNode>,
         names: &mut HashSet<&'a str>,
     ) {
-        let Some(constructor) = name(case) else {
-            return;
-        };
-        let (nominal, label) = if let Some((qualifier, label)) = constructor.rsplit_once("::") {
-            (
-                self.visible
-                    .resolve(self.index.uri(), qualifier, Namespace::Type),
-                label,
-            )
-        } else {
-            (nominal, constructor.as_str())
-        };
-        let variant = enum_case(nominal, label);
-        for arg in case.children().filter(|node| node.kind() == K::PatArg) {
-            let Some(pattern) = child(&arg, K::Pattern) else {
+        let payload = variant.as_ref().and_then(ast::child::<ast::PayloadDecl>);
+        for arg in args {
+            let Some(pattern) = arg.pattern() else {
                 continue;
             };
-            let explicit = identifiers(&arg).next();
-            let mut cases = pattern.children();
-            let shorthand = cases
-                .next()
-                .filter(|case| {
-                    cases.next().is_none() && !tokens(case).any(|token| token.kind() == K::LParen)
-                })
-                .and_then(|case| unqualified_name(&case));
-            let field = explicit.as_ref().or(shorthand.as_ref()).and_then(|key| {
-                variant.as_ref()?.children().find(|node| {
-                    node.kind() == K::PayloadField
-                        && identifiers(node)
-                            .next()
-                            .is_some_and(|field| field.text() == key.text())
-                })
+            let arg_type = payload.as_ref().and_then(|payload| {
+                let ty = if let Some(key) = surface_key(arg.syntax()) {
+                    payload
+                        .fields()
+                        .find(|field| {
+                            surface_key(field.syntax())
+                                .is_some_and(|field| field.text() == key.text())
+                        })?
+                        .type_expr()?
+                } else {
+                    payload.positional()?
+                };
+                self.visible.value_type(nominal?.index.uri(), ty.syntax())
             });
-            let is_shorthand = explicit.is_none() && field.is_some();
-            let arg_type = field.as_ref().or(variant.as_ref()).and_then(|owner| {
-                self.visible
-                    .value_type(nominal?.index.uri(), &child(owner, K::TypeExpr)?)
-            });
-            self.bind_pattern(&pattern, arg_type, is_shorthand, names);
+            self.bind_pattern(&pattern, arg_type, names);
         }
     }
 
@@ -1016,126 +944,26 @@ impl<'a> BindingUses<'a> {
         }
     }
 
-    fn visit_node(&mut self, node: &SyntaxNode) {
-        let Some(callee) = self.callee(self.index.uri(), node) else {
-            self.visit_children(node);
+    fn visit_slot_declaration(&mut self, node: &SyntaxNode) {
+        let Some(slot) = ast::Slot::cast(node.clone()) else {
             return;
         };
-        let mut projected = Vec::new();
-        let mut exports = None;
-        for child in node.children() {
-            match child.kind() {
-                K::Slot => {
-                    let slots = exports.get_or_insert_with(|| self.slot_exports(callee));
-                    let key = slot_key(self.index, &child);
-                    self.visit_slot_projection(&child, key.and_then(|key| slots.get(key)));
-                }
-                K::Node
-                | K::IfNode
-                | K::ForNode
-                | K::MatchNode
-                | K::Let
-                | K::Provide
-                | K::Consume => {
-                    projected.push(child);
-                }
-                _ => self.visit(&child),
-            }
-        }
-        if !projected.is_empty() {
-            let slots = exports.get_or_insert_with(|| self.slot_exports(callee));
-            self.scopes.push(
-                slots
-                    .get("default")
-                    .into_iter()
-                    .flatten()
-                    .map(|&name| (name, Local::default()))
-                    .collect(),
-            );
-            for child in projected {
-                self.visit(&child);
-            }
-            self.scopes.pop();
-        }
-    }
-
-    fn callee(&self, uri: &str, node: &SyntaxNode) -> Option<Declaration<'a>> {
-        let tag = name(node)?;
-        let short = tag.rsplit("::").next()?;
-        if !short.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
-            return None;
-        }
-        self.visible.resolve(uri, &tag, Namespace::Template)
-    }
-
-    fn slot_exports(&self, callee: Declaration<'a>) -> HashMap<&'a str, HashSet<&'a str>> {
-        let mut slots: HashMap<_, HashSet<_>> = HashMap::new();
-        for slot in callee
-            .node
-            .descendants()
-            .filter(|node| node.kind() == K::Slot)
-        {
-            if slot
-                .parent()
-                .filter(|owner| owner.kind() == K::Node)
-                .is_some_and(|owner| self.callee(callee.index.uri(), owner).is_some())
-            {
-                continue;
-            }
-            if let Some(key) = slot_key(callee.index, &slot) {
-                slots.entry(key).or_default().extend(
-                    slot_arguments(&slot)
-                        .into_iter()
-                        .map(|(token, _)| text_at(callee.index.source(), token.range())),
-                );
-            }
-        }
-        slots
-    }
-
-    fn visit_slot_projection(&mut self, node: &SyntaxNode, exports: Option<&HashSet<&'a str>>) {
-        let aliases: HashMap<_, _> = slot_arguments(node)
-            .into_iter()
-            .filter_map(|(key, arg)| {
-                let alias = unqualified_name(&child(&arg, K::NameExpr)?)?;
-                Some((
-                    text_at(self.index.source(), key.range()),
-                    text_at(self.index.source(), alias.range()),
-                ))
-            })
-            .collect();
-        self.scopes.push(
-            exports
-                .into_iter()
-                .flatten()
-                .map(|&name| (aliases.get(name).copied().unwrap_or(name), Local::default()))
-                .collect(),
-        );
-        self.visit_slot_body(node);
-        self.scopes.pop();
-    }
-
-    fn visit_slot_declaration(&mut self, node: &SyntaxNode) {
-        let mut exports = Vec::new();
-        for (key, arg) in slot_arguments(node) {
-            let ty = if let Some(value) = ast::child::<Expr>(&arg) {
+        for arg in slot.arguments().iter().flat_map(|args| args.arguments()) {
+            if let Some(value) = arg.expression() {
                 self.visit(value.syntax());
-                self.expression_type(value.syntax())
-            } else {
-                self.read(&key);
-                self.lookup(key.text()).and_then(|local| local.ty)
-            };
-            exports.push((key, ty));
+                if let Some(key) = arg.parameter().and_then(|name| name.segments().next()) {
+                    self.define(
+                        &key,
+                        Local {
+                            binding: None,
+                            ty: self.expression_type(value.syntax()),
+                        },
+                    );
+                }
+            }
         }
-        for (name, ty) in exports {
-            self.define(&name, Local { binding: None, ty });
-        }
-        self.visit_slot_body(node);
-    }
-
-    fn visit_slot_body(&mut self, node: &SyntaxNode) {
-        for child in node.children().filter(|child| child.kind() != K::SlotArgs) {
-            self.visit(&child);
+        if let Some(body) = slot.body() {
+            self.visit(body.syntax());
         }
     }
 
@@ -1190,27 +1018,8 @@ fn enum_case(nominal: Option<Declaration<'_>>, label: &str) -> Option<SyntaxNode
     let nominal = nominal?;
     nominal.node.children().find(|node| {
         node.kind() == K::EnumCase
-            && identifiers(node)
-                .next()
-                .is_some_and(|token| token.text() == label)
+            && declaration_name(node).is_some_and(|token| token.text() == label)
     })
-}
-
-fn slot_key<'a>(index: &'a DocumentIndex, node: &SyntaxNode) -> Option<&'a str> {
-    let key = child(node, K::SurfaceKey)?;
-    Some(text_at(index.source(), trimmed(&key).1))
-}
-
-fn slot_arguments(node: &SyntaxNode) -> Vec<(SyntaxToken, SyntaxNode)> {
-    let Some(args) = child(node, K::SlotArgs) else {
-        return Vec::new();
-    };
-    args.children()
-        .filter_map(|arg| {
-            let key = identifiers(&arg).next()?;
-            (!matches!(key.text(), "anchor" | "relay" | "part" | "handle")).then_some((key, arg))
-        })
-        .collect()
 }
 
 fn text_at(source: &str, range: TextRange) -> &str {

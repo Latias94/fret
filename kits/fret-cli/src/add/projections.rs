@@ -175,7 +175,8 @@ impl InstalledRegistry {
         root: &PinnedDirectory,
         package: &str,
         from: Option<&str>,
-    ) -> CliResult<(ProjectionSource, FileTree, bool)> {
+        catalog: &fret_tooling::catalog::ProjectCatalog,
+    ) -> CliResult<(ProjectionSource, FileTree)> {
         let recorded;
         let (from, restrict_local) = if let Some(from) = from {
             (Some(from), false)
@@ -189,8 +190,7 @@ impl InstalledRegistry {
         };
         let mut resolution =
             registry::resolve(root, package, from, &CommandTransport, restrict_local)?;
-        let builtin = matches!(resolution.origin, Origin::Builtin { .. });
-        let project = blueprints::project(&mut resolution, AddMode::Import, "")?;
+        let project = blueprints::project(&mut resolution, "", catalog)?;
         for dependency in resolution
             .recipes
             .iter()
@@ -226,7 +226,6 @@ impl InstalledRegistry {
         Ok((
             projection_source(recipe, &resolution.origin)?,
             package_tree(recipe, package_path(package)?, &project.files)?,
-            builtin,
         ))
     }
 

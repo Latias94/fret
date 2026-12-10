@@ -7,8 +7,8 @@ use std::{
 
 use serde_json::{Value, json};
 
-const ENTRY: &str = "// pinned\n@fret(1)\n\nimport \"skin.fret\"\nstate name: String = \"Old\"\n// keep\ntemplate Entry {\n    Screen(name: name)\n}\n";
-const SKIN: &str = "// keep skin\n@fret(1)\n\nexport template Screen {\n    param name: String\n    text &title {\n        value: name\n        aria-label: name\n    }\n}\n";
+const ENTRY: &str = "// pinned\n@fret(1)\n\nimport \"./skin.fret\"\nstate name: String = \"Old\"\n// keep\nexport component Entry() {\n    Screen(name: name)\n}\n";
+const SKIN: &str = "// keep skin\n@fret(1)\n\nexport component Screen(name: String) {\n    text &title(name, a11y_label: name)\n}\n";
 
 fn project(root: &Path) {
     fs::write(root.join("entry.fret"), ENTRY).unwrap();
@@ -58,7 +58,9 @@ fn cli_baseline(root: &Path, more: &[&str]) -> Value {
 fn patch_reports_a_change_to_the_generated_nominal_type() {
     let temp = tempfile::tempdir().unwrap();
     let declaration = "export enum Mode { Idle, Running(u64) }";
-    let source = format!("@fret(1)\n{declaration}\ntemplate Entry {{ box &root }}\n");
+    let source = format!(
+        "@fret(1)\n{declaration}\nextern readonly mode: Mode = \"host.mode\"\nexport component Entry() {{ row &root() {{\n    if mode == Mode::Idle {{ row() }}\n}} }}\n"
+    );
     fs::write(temp.path().join("entry.fret"), &source).unwrap();
     let baseline = cli_baseline(temp.path(), &[]);
     let operation = json!({
@@ -78,9 +80,12 @@ fn patch_reports_a_change_to_the_generated_nominal_type() {
     let changed = abi
         .as_array()
         .unwrap_or_else(|| panic!("{}", report["impact"]));
-    assert_eq!(changed[0]["symbol"], "type:Mode");
+    let change = changed
+        .iter()
+        .find(|change| change["symbol"] == "type:Mode")
+        .unwrap_or_else(|| panic!("{changed:?}"));
     assert!(
-        changed[0]["change"]["after"]
+        change["change"]["after"]
             .as_str()
             .unwrap()
             .contains("Paused")
@@ -193,7 +198,7 @@ fn patch_rejects_remapped_imports_and_keeps_mock_data_out_of_source() {
 import "@demo/skin/index.fret"
 extern readonly greeting: String = "greeting"
 state name: String = "Old"
-template Entry {
+export component Entry() {
     Screen(name: f"{greeting}, {name}")
 }
 "#;
@@ -263,14 +268,14 @@ fn patch_rejects_edits_to_one_disk_file_loaded_under_two_uris() {
 import "@demo/a/skin.fret" as a
 import "@demo/b/skin.fret" as b
 state name: String = "Old"
-template Entry {
+export component Entry() {
     box {
         a::Screen()
         b::Screen()
     }
 }
 "#;
-    let skin = "@fret(1)\n\nstate caption: String = \"Original\"\nexport template Screen {\n    text {\n        value: caption\n    }\n}\n";
+    let skin = "@fret(1)\n\nstate caption: String = \"Original\"\nexport component Screen() {\n    text {\n        value: caption\n    }\n}\n";
     fs::create_dir(root.join("skin")).unwrap();
     fs::write(root.join("skin/skin.fret"), skin).unwrap();
     fs::write(root.join("entry.fret"), entry).unwrap();
@@ -360,7 +365,7 @@ fn mcp_docs_include_the_number_field_story_usage() {
     let text = replies[1]["result"]["structuredContent"]["text"]
         .as_str()
         .unwrap();
-    assert!(text.contains("@fret-ui/stories/app/workspace.fret"));
+    assert!(text.contains("@fret_ui/stories/src/app/workspace.fret"));
     let snippet = text
         .split_once("```fret\n")
         .unwrap()
@@ -369,14 +374,12 @@ fn mcp_docs_include_the_number_field_story_usage() {
         .unwrap()
         .0;
     assert!(snippet.contains("NumberField(") || snippet.contains("NumberField &"));
-    let assets = fret_ui_assets::BuiltinAssetProvider::new();
-    assert!(assets.story_sources().any(|(uri, source)| {
-        uri.as_str() == "@fret-ui/stories/app/workspace.fret" && source.contains(snippet)
-    }));
+    let source = include_str!("../../../../registries/stories/src/app/workspace.fret");
+    assert!(source.contains(snippet), "{snippet}");
 }
 
 #[test]
-fn mcp_exposes_five_tools_and_rolls_back_sequential_draft_batches() {
+fn mcp_exposes_authoring_tools_and_rolls_back_sequential_draft_batches() {
     let temp = tempfile::tempdir().unwrap();
     project(temp.path());
     let baseline = cli_baseline(temp.path(), &[]);
@@ -414,7 +417,7 @@ fn mcp_exposes_five_tools_and_rolls_back_sequential_draft_batches() {
                 json!({"entry":"entry.fret", "rollback":true}),
             ),
             tool(6, "preview_check", json!({"entry":"entry.fret"})),
-            tool(7, "add", json!({"recipe":"@fret-ui/icons"})),
+            tool(7, "add", json!({"recipe":"@fret_ui/icons"})),
         ],
     );
     assert_eq!(responses.len(), 8);
@@ -498,7 +501,7 @@ fn mcp_rejects_paths_outside_its_workspace_before_reading_or_writing() {
         tool(
             4,
             "add",
-            json!({"recipe":"@fret-ui/icons", "dest":outside.path()}),
+            json!({"recipe":"@fret_ui/icons", "dest":outside.path()}),
         ),
     ];
     if cfg!(unix) {
@@ -528,11 +531,11 @@ fn mcp_local_registry_needs_a_directory_strictly_inside_the_workspace() {
     fs::write(root.join("catalog.json"), "malformed registry bytes").unwrap();
     let nested = root.join("local");
     fs::create_dir(&nested).unwrap();
-    let source = "@fret(1)\n\nexport template Main {\n    box {\n        width: 20px\n    }\n}\n";
+    let source = "@fret(1)\n\nexport component Main() {\n    row(w: 20px)\n}\n";
     fs::write(nested.join("main.fret"), source).unwrap();
     fs::write(nested.join("fret-registry.json"), json!({"schema_version": 1, "recipes": [{
-        "id": "@local/demo", "version": "1.0.0", "license": "MIT", "entry": "main.fret",
-        "files": [{"path": "main.fret", "uri": "main.fret", "sha256": fret_tooling::sha256(source.as_bytes())}]
+        "id": "@local/demo", "version": "1.0.0", "license": "MIT", "entry": "src/main.fret",
+        "files": [{"path": "src/main.fret", "uri": "main.fret", "sha256": fret_tooling::sha256(source.as_bytes())}]
     }]}).to_string()).unwrap();
     let call = |id, from: &Path| tool(id, "add", json!({"recipe":"demo", "from": from}));
     let responses = session(
@@ -560,7 +563,7 @@ fn mcp_local_registry_needs_a_directory_strictly_inside_the_workspace() {
         responses[2]
     );
     assert_eq!(
-        fs::read_to_string(root.join("ui/local/demo/main.fret")).unwrap(),
+        fs::read_to_string(root.join("ui/local/demo/src/main.fret")).unwrap(),
         source
     );
 }

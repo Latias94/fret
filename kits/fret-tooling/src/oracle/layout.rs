@@ -231,7 +231,7 @@ fn inspect(input: LayoutInput<'_>, viewport: Option<Rect>) -> LayoutInspection {
                 let dimensions = [style.width, style.height];
                 let tag = source.and_then(|source| source.mount.tag(node));
                 let kind = tree.kind(node);
-                let content = kind.and_then(NodeKind::text_content);
+                let content = tree.text_content(node);
                 let secret = flags.contains(SemanticsFlags::SECRET);
                 let empty_label = content.is_some_and(|text| {
                     secret || matches!(text, TextContent::Plain(value) if value.trim().is_empty())

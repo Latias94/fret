@@ -8,10 +8,17 @@ use std::{
 use fret_data::asset::{
     AssetBytes, AssetProvider, AssetStatus, AssetUri, CompositeAssetProvider, PackageRoots,
 };
-use fret_tooling::registry_lock::FRET_LOCK_FILE;
+use fret_tooling::{
+    catalog::{ProjectCatalog, discover_project_manifest},
+    project::{ProjectCompilation, ProjectFiles, compile_project},
+    registry_lock::FRET_LOCK_FILE,
+};
 use fret_ui_assets::{AssetKind, BuiltinAssetProvider};
 
 use super::CliResult;
+
+mod builtin;
+pub(crate) mod installed;
 
 #[derive(Debug, Default)]
 pub(super) struct Sources {
@@ -19,9 +26,18 @@ pub(super) struct Sources {
     pub pinned_root: Option<PinnedDirectory>,
     pub packages: BTreeMap<String, PathBuf>,
     pub builtin: bool,
+    pub catalog: Option<PathBuf>,
 }
 
 impl Sources {
+    pub(super) fn project_root(&self) -> &Path {
+        self.pinned_root
+            .as_ref()
+            .map(PinnedDirectory::path)
+            .or(self.root.as_deref())
+            .unwrap_or(Path::new("."))
+    }
+
     pub fn resolve(&self, input: &Path) -> CliResult<(Files, PathBuf)> {
         let configured_root = self
             .pinned_root
@@ -42,7 +58,7 @@ impl Sources {
             }
         }
         let starting_dir = if package_path(input) {
-            std::path::absolute(".")?
+            std::path::absolute(configured_root.unwrap_or(Path::new(".")))?
         } else if path.is_dir() {
             std::path::absolute(&path)?
         } else {
@@ -52,7 +68,18 @@ impl Sources {
                     .unwrap_or(Path::new(".")),
             )?
         };
-        let root = configured_root.unwrap_or_else(|| {
+        let manifest = discover_project_manifest(&starting_dir, |dir| {
+            if let Some(root) = &self.pinned_root
+                && !dir.starts_with(root.path())
+            {
+                return Ok(Vec::new());
+            }
+            fs::read_dir(dir)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect()
+        })?;
+        let package = manifest.as_deref().and_then(Path::parent);
+        let root = configured_root.or(package).unwrap_or_else(|| {
             starting_dir
                 .ancestors()
                 .find(|dir| dir.join(FRET_LOCK_FILE).is_file())
@@ -75,11 +102,39 @@ impl Sources {
             roots.insert(package)?;
         }
         root.directory.verify()?;
+        let catalog_root = directory(package.unwrap_or(root.directory.path()))?;
+        let catalog = ProjectCatalog::load(manifest.as_deref(), self.catalog.as_deref(), |path| {
+            root.directory.verify()?;
+            let bytes = if self.catalog.as_deref() == Some(path) {
+                if let Some(pinned) = &self.pinned_root {
+                    read_source(pinned.path(), path)?
+                } else {
+                    let explicit = path.canonicalize()?;
+                    read_source(explicit.parent().unwrap_or(Path::new(".")), &explicit)?
+                }
+            } else {
+                if let Some(pinned) = &self.pinned_root
+                    && !path.canonicalize()?.starts_with(pinned.path())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "catalog escapes the workspace",
+                    ));
+                }
+                read_source(&catalog_root, path)?
+            };
+            root.directory.verify()?;
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
         let files = Files {
             root,
             packages,
             roots,
             builtin: self.builtin,
+            catalog,
+            manifest,
+            confined: self.pinned_root.is_some(),
         };
         Ok((files, path))
     }
@@ -90,6 +145,9 @@ pub(super) struct Files {
     packages: BTreeMap<String, DiskRoot>,
     roots: PackageRoots,
     builtin: bool,
+    catalog: ProjectCatalog,
+    manifest: Option<PathBuf>,
+    confined: bool,
 }
 
 struct DiskRoot {
@@ -188,6 +246,113 @@ fn directory_identity(metadata: &Metadata) -> (u64, u64) {
 }
 
 impl Files {
+    pub(super) fn catalog(&self) -> &ProjectCatalog {
+        &self.catalog
+    }
+
+    pub(super) fn compile_project(&self) -> Option<ProjectCompilation> {
+        self.compile_project_with(|_| None)
+    }
+
+    pub(super) fn compile_entry(&self, uri: &AssetUri) -> CliResult<Option<ProjectCompilation>> {
+        if uri.package_id().is_some() {
+            if let Some(base) = uri.package_id().and_then(|id| self.packages.get(id)) {
+                if base.directory.path().join("fret.toml").is_file() {
+                    return Ok(installed::compile(
+                        uri.package_id().expect("package-qualified source"),
+                        self.packages
+                            .iter()
+                            .map(|(id, dir)| (id.as_str(), &dir.directory)),
+                        None,
+                    ));
+                }
+            } else if self.builtin {
+                return builtin::compile(uri);
+            }
+        }
+        Ok(self.compile_project())
+    }
+
+    pub(super) fn compile_project_with(
+        &self,
+        overlay: impl Fn(&Path) -> Option<Vec<u8>>,
+    ) -> Option<ProjectCompilation> {
+        let package = self.manifest.as_deref()?.parent()?.canonicalize().ok()?;
+        self.compile_at(&package, overlay)
+    }
+
+    fn compile_at(
+        &self,
+        package: &Path,
+        overlay: impl Fn(&Path) -> Option<Vec<u8>>,
+    ) -> Option<ProjectCompilation> {
+        if self.confined {
+            self.pinned_root().verify().ok()?;
+        }
+        let parent = package.parent()?;
+        let embedded = self
+            .builtin
+            .then(|| builtin::packages(parent))
+            .transpose()
+            .ok()?;
+        let inside = |path: &Path| !self.confined || path.starts_with(self.root());
+        let escapes = |path: &Path| {
+            if !inside(path) {
+                // The compiler also probes ancestor directories while finding the workspace.
+                return !self.root().starts_with(path);
+            }
+            path.canonicalize().is_ok_and(|resolved| resolved != path)
+        };
+        let fs = ProjectFiles::new(
+            |path: &Path| {
+                let disk = (inside(path) && !escapes(path))
+                    .then(|| {
+                        overlay(path).or_else(|| {
+                            let base = if self.confined {
+                                self.root()
+                            } else {
+                                path.parent()?
+                            };
+                            read_source(base, path).ok()
+                        })
+                    })
+                    .flatten();
+                disk.or_else(|| embedded.as_ref()?.read(path))
+            },
+            |path: &Path| {
+                if inside(path)
+                    && !escapes(path)
+                    && let Ok(entries) = fs::read_dir(path)
+                {
+                    return Some(
+                        entries
+                            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                            .collect(),
+                    );
+                }
+                Some(embedded.as_ref()?.list(path).cloned().collect())
+            },
+            |path: &Path| {
+                escapes(path)
+                    && embedded.as_ref().is_none_or(|assets| {
+                        assets.uri(path).is_none() && assets.list(path).next().is_none()
+                    })
+            },
+        );
+        compile_project(&fs, package, |path| {
+            embedded
+                .as_ref()
+                .and_then(|assets| assets.uri(path))
+                .map_or_else(
+                    || {
+                        self.project_uri(path)
+                            .map_or_else(|_| path.display().to_string(), |uri| uri.to_string())
+                    },
+                    ToString::to_string,
+                )
+        })
+    }
+
     pub(super) fn project_uris(&mut self, path: &Path) -> CliResult<(Vec<AssetUri>, bool)> {
         let project = !package_path(path) && path.is_dir();
         let paths = if project {
@@ -215,8 +380,8 @@ impl Files {
             return Ok(());
         }
         let package = match directory.file_name().and_then(|name| name.to_str()) {
-            Some("fret-ui-app") => "@fret-ui/app",
-            Some("fret-ui-studio") => "@fret-ui/studio",
+            Some("fret-ui-app") => "@fret_ui/app",
+            Some("fret-ui-studio") => "@fret_ui/studio",
             _ => return Ok(()),
         };
         if !self.packages.contains_key(package) {
@@ -433,7 +598,7 @@ impl Files {
         let base = &self.packages.get(package)?.directory;
         self.pinned_root().verify().ok()?;
         base.verify().ok()?;
-        let directory = base.path().join("themes");
+        let directory = base.path().join("src/themes");
         if !directory.symlink_metadata().ok()?.is_dir() {
             return None;
         }
@@ -444,7 +609,7 @@ impl Files {
             .filter_map(|entry| {
                 let name = entry.file_name();
                 self.roots
-                    .resolve(&format!("{package}/themes/{}", name.to_str()?))
+                    .resolve(&format!("{package}/src/themes/{}", name.to_str()?))
                     .ok()
             })
             .filter(|uri| uri.companion_palette_directory_scope() == Some(package))

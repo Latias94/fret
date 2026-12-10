@@ -2869,73 +2869,52 @@ mod tests {
             inspect_long_overlay_scrollability(&tree, mounted.root(), &base, viewport, 2)
         };
 
-        // 1. Internal panel clip without scroller inside a tall viewport.
         let internal_clip = r#"@fret(1)
-template Main {
-    col {
-        box { width: 200px; height: 100px }
-        select {
-            open: true
-            button("Pick") @part(trigger) { width: 120px; height: 24px }
-            col @part(content) {
-                width: 160px
-                height: 100px
-                clip-children: true
-                box { height: 60px; flex-shrink: 0 }
-                box @part(option) { item-key: "a"; width: 160px; height: 40px; flex-shrink: 0; text("A") }
-                box @part(option) { item-key: "b"; width: 160px; height: 40px; flex-shrink: 0; text("B") }
-            }
+component Choices() wraps headless::Select {
+    col(open: true) {
+        row(w: 120px, h: 24px) as export part trigger: Skin<Paint> { text("Pick") }
+        col(w: 160px, h: 100px, overflow: .clip) as export part content: Skin<Paint> {
+            box(h: 60px)
+            row(item_key: "a", w: 160px, h: 40px) as export part option: Skin<Paint> { text("A") }
+            row(item_key: "b", w: 160px, h: 40px) as export part option: Skin<Paint> { text("B") }
         }
     }
-}"#;
+}
+export component Main() { col { box(w: 200px, h: 100px); Choices() } }
+"#;
         let findings = run(internal_clip, Rect::new(0.0, 0.0, 400.0, 600.0));
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].verdict, OracleVerdict::Fail, "{findings:?}");
 
-        // 2. Unrelated scrollable help sidebar beside clipped static options.
         let side_help = r#"@fret(1)
-template Main {
-    select {
-        open: true
-        button("Pick") @part(trigger) { width: 120px; height: 24px }
-        row @part(content) {
-            width: 240px
-            height: 80px
-            clip-children: true
-            col {
-                width: 100px
-                height: 80px
-                scroll-axis: "vertical"
-                box { height: 300px; flex-shrink: 0 }
-            }
-            col {
-                width: 140px
-                height: 80px
-                clip-children: true
-                box @part(option) { item-key: "a"; width: 140px; height: 60px; flex-shrink: 0; text("A") }
-                box @part(option) { item-key: "b"; width: 140px; height: 60px; flex-shrink: 0; text("B") }
+export component Main() wraps headless::Select {
+    col(open: true) {
+        row(w: 120px, h: 24px) as export part trigger: Skin<Paint> { text("Pick") }
+        row(w: 240px, h: 80px, overflow: .clip) as export part content: Skin<Paint> {
+            scroll_view(w: 100px, h: 80px, axis: .y) { box(h: 300px) }
+            col(w: 140px, h: 80px, overflow: .clip) {
+                row(item_key: "a", w: 140px, h: 60px) as export part option: Skin<Paint> { text("A") }
+                row(item_key: "b", w: 140px, h: 60px) as export part option: Skin<Paint> { text("B") }
             }
         }
     }
-}"#;
+}
+"#;
         let findings = run(side_help, Rect::new(0.0, 0.0, 400.0, 600.0));
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].verdict, OracleVerdict::Fail, "{findings:?}");
 
-        // 3. Panel overflowing above the viewport top edge (content.y < viewport.y).
         let top_overflow = r#"@fret(1)
-template Main {
-    select {
-        open: true
-        button("Pick") @part(trigger) { width: 120px; height: 24px }
-        col @part(content) {
-            width: 160px
-            height: 80px
-            box @part(option) { item-key: "a"; width: 160px; height: 30px; flex-shrink: 0; text("A") }
-            box @part(option) { item-key: "b"; width: 160px; height: 30px; flex-shrink: 0; text("B") }
+export component Main() wraps headless::Select {
+    col(open: true) {
+        row(w: 120px, h: 24px) as export part trigger: Skin<Paint> { text("Pick") }
+        col(w: 160px, h: 80px) as export part content: Skin<Paint> {
+            row(item_key: "a", w: 160px, h: 30px) as export part option: Skin<Paint> { text("A") }
+            row(item_key: "b", w: 160px, h: 30px) as export part option: Skin<Paint> { text("B") }
         }
     }
-}"#;
+}
+"#;
         let findings = run(top_overflow, Rect::new(0.0, 60.0, 400.0, 300.0));
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].verdict, OracleVerdict::Fail, "{findings:?}");

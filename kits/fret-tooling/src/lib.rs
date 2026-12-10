@@ -15,6 +15,7 @@ pub mod oracle;
 mod overlay;
 mod parts;
 pub mod patch;
+pub mod project;
 mod project_docs;
 pub mod registry_lock;
 pub mod sandbox;
@@ -35,6 +36,7 @@ pub use diagnostics::{
 };
 pub use docs::{minimal_skin, symbol_docs};
 pub use format::{FormatError, format_edits, format_source};
+pub use fret_syntax as syntax;
 pub use overlay::SourceOverlay;
 pub use patch::{plan_patch, plan_patch_checked, validate_patch_compile};
 pub use project_docs::{SEMANTIC_TOKENS, project_symbol_docs};
@@ -44,20 +46,7 @@ pub use semantic::{
 };
 pub use source::{ByteSpan, EditError, Position, Source, TextEdit, sha256};
 
-/// Control tags and extension tags shared by Fret's authoring tools.
+/// Built-in runtime registrations for callers without a project manifest.
 pub fn standard_tags() -> Vec<fret_data::patch::CustomTagSpec> {
-    fret_base::CONTROL_TAGS
-        .iter()
-        .copied()
-        .chain([
-            fret_table::DATA_TABLE_TAG,
-            fret_grid::DATA_GRID_TAG,
-            fret_inspector::ModelInspectorParts::TAG_SPEC,
-            fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
-            fret_inspector::asset::ASSET_PICKER_TAG,
-        ])
-        .chain(fret_datetime::mount::DATETIME_TAGS.iter().copied())
-        .chain(kit_tags::TAGS.iter().copied())
-        .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
-        .collect()
+    catalog::ProjectCatalog::standard().tags().to_vec()
 }

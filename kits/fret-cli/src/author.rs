@@ -6,15 +6,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fret_data::asset::{AssetUri, LoadOutcome, load_blueprint};
+use fret_data::asset::{LoadOutcome, load_blueprint};
 use fret_tooling::{
     ProjectSchema,
-    catalog::standard_descriptor_catalog,
     diagnostics::SourceDiagnosticCode,
     docs::symbol_docs,
     format::{FormatError, format_source},
-    project_symbol_docs, standard_tags,
-    stories::StoryCatalog,
+    project::EmbeddedPackages,
+    project_symbol_docs,
+    stories::{StoryCatalog, embedded_story_sources},
 };
 use fret_ui_assets::BuiltinAssetProvider;
 
@@ -26,7 +26,7 @@ use crate::{
     utf8,
 };
 
-pub(super) const DOCS_USAGE: &str = "Usage: fret docs <symbol> [--entry <file.fret>] [--template <name>] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
+pub(super) const DOCS_USAGE: &str = "Usage: fret docs <symbol> [--entry <file.fret>] [--component <name>] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin] [--catalog <path>]";
 pub(super) const FMT_USAGE: &str =
     "Usage: fret fmt <file.fret|dir>... [--check | -o|--output|--out <file.fret>]";
 
@@ -44,10 +44,10 @@ pub(super) fn docs_run(mut args: impl Iterator<Item = OsString>) -> CliResult<bo
             Some("--entry") => {
                 set_once(&mut entry, PathBuf::from(next(&mut args, &arg)?), "--entry")?
             }
-            Some("--template") => {
-                set_once(&mut template, utf8(next(&mut args, &arg)?)?, "--template")?
+            Some("--component") => {
+                set_once(&mut template, utf8(next(&mut args, &arg)?)?, "--component")?
             }
-            Some("--root" | "--package" | "--builtin") => {
+            Some("--root" | "--package" | "--builtin" | "--catalog") => {
                 source_option(&mut sources, &arg, &mut args)?
             }
             Some(flag) if flag.starts_with('-') => {
@@ -70,72 +70,70 @@ pub(super) fn docs(
     template: Option<&str>,
     sources: &Sources,
 ) -> CliResult<String> {
-    let tags = standard_tags();
-    let mut schema = ProjectSchema::new(&tags);
-    if let Some(entry) = entry {
-        let (files, input) = sources.resolve(entry)?;
+    let (files, input) = sources.resolve(entry.unwrap_or_else(|| sources.project_root()))?;
+    let tags = files.catalog().tags();
+    let catalog = files.catalog().descriptors();
+    let mut schema = ProjectSchema::with_catalog(tags, catalog);
+    if entry.is_some() {
         let uri = files.project_uri(&input)?;
-        let mut provider = files.into_provider()?;
-        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut *provider, &uri)? else {
-            return Err("entry imports are pending".into());
+        let blueprint = if let Some(package) = files.compile_entry(&uri)? {
+            if let Some(issue) = package
+                .diagnostics
+                .iter()
+                .find(|item| item.severity == fret_tooling::Severity::Error)
+            {
+                return Err(issue.to_string().into());
+            }
+            package.blueprint()?
+        } else {
+            let mut provider = files.provider()?;
+            let LoadOutcome::Ready(blueprint) = load_blueprint(&mut *provider, &uri)? else {
+                return Err("entry imports are pending".into());
+            };
+            Some(blueprint)
         };
-        let compiled = blueprint.clone().compile(&tags)?;
-        let manifest = match template {
-            Some(name) => compiled.manifest(name)?,
-            None => compiled.manifest_all()?,
-        };
-        schema.add(&blueprint, &manifest);
+        if let Some(blueprint) = blueprint {
+            let compiled = blueprint.clone().compile(tags)?;
+            let manifest = match template {
+                Some(name) => compiled.manifest(name)?,
+                None => compiled.manifest_all()?,
+            };
+            schema.add(&blueprint, &manifest);
+        }
     } else if template.is_some() {
-        return Err("--template requires --entry".into());
+        return Err("--component requires --entry".into());
     }
-    let catalog = standard_descriptor_catalog();
     let mut text = catalog
         .iter()
         .find(|tag| tag.key == symbol || format!("{}::{}", tag.package, tag.key) == symbol)
-        .map(|tag| {
-            let mut docs = symbol_docs(tag);
-            let slot = match tag.key.as_str() {
-                "host_slot" => Some("    host_slot { key: \"control\" }\n"),
-                "render_slot" => Some("    render_slot { key: \"control\"; id: 0; }\n"),
-                _ => None,
-            };
-            if let Some(slot) = slot
-                && let Some((reference, _)) = docs.split_once("\n## Minimal Skin\n")
-            {
-                docs.truncate(reference.len());
-                let _ = writeln!(docs, "\n## Minimal Skin\n\n```fret\n@fret(1)\n\ntemplate MinimalSkin {{\n{slot}}}\n```");
-            }
-            docs
-        })
-        .or_else(|| project_symbol_docs(&schema, symbol, &tags));
+        .map(symbol_docs)
+        .or_else(|| project_symbol_docs(&schema, symbol, tags));
     let mut assets = BuiltinAssetProvider::new();
-    let catalog = StoryCatalog::discover_symbol(assets.story_sources(), symbol)?;
+    let paths = assets
+        .manifest()
+        .packages
+        .iter()
+        .flat_map(|package| package.assets.iter().map(|asset| asset.uri.as_str()));
+    let stories = StoryCatalog::discover_symbol(
+        embedded_story_sources(&mut assets, paths.clone()),
+        symbol,
+    )?;
     let mut examples = String::new();
-    for story in catalog.for_symbol(symbol) {
-        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &story.uri)? else {
-            return Err(format!("{}: story imports are pending", story.uri).into());
-        };
-        let compiled = blueprint.compile(&tags)?;
-        let Some(snippet) = story.linked_snippet_for_symbol(symbol, &compiled)? else {
-            continue;
-        };
-        writeln!(
-            examples,
-            "\n{} ({})\n\n```fret\n{}\n```",
-            story.header.title, snippet.uri, snippet.text,
-        )?;
-    }
-    if text.is_none() && examples.is_empty() && sources.builtin {
-        let (files, _) = sources.resolve(Path::new("@fret-ui/app/index.fret"))?;
-        let mut provider = files.into_provider()?;
-        for package in ["app", "studio", "icons"] {
-            let uri = AssetUri::new(&format!("@fret-ui/{package}/index.fret"))?;
-            if let LoadOutcome::Ready(blueprint) = load_blueprint(&mut *provider, &uri)? {
-                let compiled = blueprint.clone().compile(&tags)?;
-                schema.add(&blueprint, &compiled.manifest_all()?);
-            }
+    if stories.iter().next().is_some() {
+        let packages = EmbeddedPackages::new(Path::new("registry"), &mut assets, paths)?;
+        for story in stories.for_symbol(symbol) {
+            let Some(project) = packages.compile_entry(&story.uri, |_| None)? else {
+                continue;
+            };
+            let Some(snippet) = story.project_snippet_for_symbol(symbol, &project) else {
+                continue;
+            };
+            writeln!(
+                examples,
+                "\n{} ({})\n\n```fret\n{}\n```",
+                story.header.title, snippet.uri, snippet.text
+            )?;
         }
-        text = project_symbol_docs(&schema, symbol, &tags);
     }
     if !examples.is_empty() {
         let text = text.get_or_insert_with(String::new);

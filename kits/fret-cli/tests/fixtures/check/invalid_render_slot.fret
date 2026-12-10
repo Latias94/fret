@@ -1,9 +1,5 @@
 @fret(1)
 
-template Main {
-    if (false) {
-        render_slot {
-            id: 4294967296
-        }
-    }
+export component Main() {
+    if false { render_slot(id: 4294967296) }
 }

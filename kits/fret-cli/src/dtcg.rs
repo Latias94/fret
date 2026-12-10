@@ -1,7 +1,7 @@
 //! Converts a design token document and a `.fret` token layer.
 //!
 //! Scalar tokens use Fret literals and aliases. Composite tokens use quoted JSON.
-//! The `dtcg-metadata` entry identifies composite payloads and carries group metadata,
+//! The `dtcg-metadata` doc comment identifies composite payloads and carries group metadata,
 //! explicit types, and any original scalar data that Fret literals would otherwise lose.
 //! Wide-gamut colors use mountable sRGB literals and retain their original components
 //! and alpha in the round-trip metadata.
@@ -12,15 +12,14 @@ mod json;
 mod migration;
 mod modes;
 mod reference;
+#[doc(hidden)]
+pub mod source;
 mod value;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use fret_data::{
-    BlueprintEntry, UiBlueprint,
-    asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
-    parse_blueprint,
-};
+use fret_data::asset::{AssetProvider, AssetUri};
+use fret_render::Color;
 use thiserror::Error;
 
 use json::{Object, Value};
@@ -31,13 +30,11 @@ use value::Kind;
 pub enum Error {
     #[error("invalid JSON: {0}")]
     Json(String),
-    #[error(transparent)]
-    Blueprint(#[from] fret_data::BlueprintError),
     #[error("{path}: {message}")]
     Invalid { path: String, message: String },
 }
 
-/// Imports DTCG tokens into a base `@tokens` block and any supplied modes into themes.
+/// Imports DTCG tokens into a typed schema and any supplied modes into derived themes.
 ///
 /// Groups are expanded so every inherited token has a runtime declaration.
 /// Whole-token references remain live aliases. Component references use their
@@ -62,7 +59,7 @@ fn import(source: &str, theme: Option<&str>, migrate_legacy_colors: bool) -> Res
         mut base,
         mut modes,
     } = modes::read(raw)?;
-    let mut output = String::from("@fret(1)\n\n");
+    let mut output = String::from("@fret(1)\n");
     if let Some(theme) = theme {
         let selected = if modes.is_empty() {
             &mut base
@@ -71,46 +68,26 @@ fn import(source: &str, theme: Option<&str>, migrate_legacy_colors: bool) -> Res
                 .get_mut(theme)
                 .ok_or_else(|| invalid("", format!("unknown mode {theme:?}")))?
         };
-        import_layer(
-            &mut output,
-            selected,
-            Some(theme),
-            None,
-            migrate_legacy_colors,
-        )?;
+        import_layer(selected, migrate_legacy_colors)?.write_mode(&mut output, theme, None)?;
     } else {
-        import_layer(&mut output, &mut base, None, None, migrate_legacy_colors)?;
-        let palette_names = ["light", "dark"].map(|name| (name, modes.contains_key(name)));
-        let mut palettes = BTreeSet::new();
+        let base = import_layer(&mut base, migrate_legacy_colors)?;
+        if modes.is_empty() || !base.is_empty() {
+            base.write_schema(&mut output, fret::SCHEMA);
+        }
         for (name, mode) in &mut modes {
-            let palette = palette_names.into_iter().find_map(|(palette, exact)| {
-                (name.eq_ignore_ascii_case(palette)
-                    && (!exact || name == palette)
-                    && palettes.insert(palette))
-                .then_some(palette)
-            });
-            output.push('\n');
-            import_layer(
-                &mut output,
-                mode,
-                Some(name),
-                palette,
-                migrate_legacy_colors,
-            )
-            .map_err(|error| invalid(name, error.to_string()))?;
+            import_layer(mode, migrate_legacy_colors)
+                .and_then(|mode| mode.write_mode(&mut output, name, Some(&base)))
+                .map_err(|error| invalid(name, error.to_string()))?;
         }
     }
-    parse_blueprint(&output)?;
+    source::parse(&output, "<generated tokens>")?;
     Ok(output)
 }
 
 fn import_layer(
-    output: &mut String,
     json: &mut Value,
-    theme: Option<&str>,
-    palette: Option<&str>,
     migrate_legacy_colors: bool,
-) -> Result<(), Error> {
+) -> Result<fret::AuthoredLayer, Error> {
     let mut document = Document::default();
     document.read_group(group::expand(json)?.as_ref(), "")?;
     document.validate()?;
@@ -118,7 +95,7 @@ fn import_layer(
         migration::upgrade_colors(&mut document, json)?;
     }
     let resolved = reference::compile(&document, json)?;
-    fret::write_layer(output, &document, &resolved, theme, palette)
+    fret::AuthoredLayer::new(&document, &resolved)
 }
 
 /// Exports base tokens, optionally overlaid by the named theme, as DTCG JSON.
@@ -126,7 +103,9 @@ fn import_layer(
 /// Operates on the declarations in `source`. All referenced tokens must be present
 /// in the selected layers of the document.
 pub fn fret_to_dtcg(source: &str, theme: Option<&str>) -> Result<String, Error> {
-    export(fret::read(&parse_blueprint(source)?, Some(source), theme)?)
+    let uri = AssetUri::new("src/tokens.fret").map_err(|error| invalid("", error.to_string()))?;
+    let modules = BTreeMap::from([(uri.clone(), source::standalone(source)?)]);
+    export(fret::Interchange::new(&uri, &modules)?.read(theme)?)
 }
 
 /// Loads the entry and its imports, then exports its base tokens and optional named theme.
@@ -136,7 +115,8 @@ pub fn fret_to_dtcg_with_provider(
     root: &AssetUri,
     theme: Option<&str>,
 ) -> Result<String, Error> {
-    export(fret::read(&load(provider, root)?, None, theme)?)
+    let (entry, modules) = source::load_entry(provider, root)?;
+    export(fret::Interchange::new(&entry, &modules)?.read(theme)?)
 }
 
 /// Exports base tokens and each named token theme in `$extensions.fret.modes`.
@@ -147,45 +127,49 @@ pub fn fret_to_dtcg_modes_with_provider(
     provider: &mut dyn AssetProvider,
     root: &AssetUri,
 ) -> Result<String, Error> {
-    let blueprint = load(provider, root)?;
+    let (entry, modules) = source::load_entry(provider, root)?;
+    let interchange = fret::Interchange::new(&entry, &modules)?;
     let mut modes = Object::new();
-    for theme in blueprint.declarations("theme") {
-        if !theme.children.iter().any(|node| node.tag == "tokens") {
-            continue;
-        }
-        let Some(name) = theme.arg(0).and_then(BlueprintEntry::as_str) else {
-            continue;
-        };
-        let name = blueprint.canonical_name(theme.span.file_id, name);
-        let display_name = fret::display_theme_name(&name);
-        if let std::collections::btree_map::Entry::Vacant(entry) = modes.entry(display_name) {
-            let mode = fret::read(&blueprint, None, Some(&name))?;
-            entry.insert(export_json(mode)?);
-        }
+    for name in interchange.theme_names() {
+        let mode = interchange.read(Some(&name))?;
+        modes.insert(name, export_json(mode)?);
     }
-    let mut base = if !modes.is_empty() && blueprint.declarations("tokens").next().is_none() {
+    let mut base = if !modes.is_empty() && !interchange.has_base() {
         Value::Object(Object::new())
     } else {
-        export_json(fret::read(&blueprint, None, None)?)?
+        export_json(interchange.read(None)?)?
     };
     modes::attach(&mut base, modes)?;
     Ok(format!("{}\n", json::to_string_pretty(&base)))
 }
 
-fn load(provider: &mut dyn AssetProvider, root: &AssetUri) -> Result<UiBlueprint, Error> {
-    match load_blueprint(provider, root)? {
-        LoadOutcome::Ready(blueprint) => Ok(blueprint),
-        LoadOutcome::Pending { uris, .. } => Err(invalid(
-            root.as_str(),
-            format!(
-                "pending assets: {}",
-                uris.iter()
-                    .map(AssetUri::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        )),
-    }
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ColorLayer {
+    pub theme: String,
+    pub high_contrast: bool,
+    pub namespace: String,
+    pub slots: BTreeMap<String, ColorSlot>,
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ColorSlot {
+    pub uri: AssetUri,
+    pub start: u32,
+    pub end: u32,
+    pub line: usize,
+    pub column: usize,
+    pub color: Option<Color>,
+}
+
+#[doc(hidden)]
+pub fn color_layers(
+    root: &AssetUri,
+    modules: &BTreeMap<AssetUri, source::Module>,
+    color_literal: impl FnMut(&str) -> Option<Color>,
+) -> Result<Vec<ColorLayer>, Error> {
+    fret::Interchange::new(root, modules)?.color_layers(color_literal)
 }
 
 fn export(document: Document) -> Result<String, Error> {

@@ -29,7 +29,24 @@ fn projection(index: &DocumentIndex) -> Projection<'_> {
 
 #[test]
 fn indexes_cst_symbols_and_utf16_ranges() {
-    let source = "@fret(1)\r\nimport \"library.fret\" as library\r\nextern active: Bool\r\naction changed(Bool)\r\n@tokens {\r\n  space.md: 8px\r\n}\r\nexport template Card @anchor(\"card\") {\r\n  param title: String = \"标题🦊\"\r\n  state count: Number = 0\r\n  computed total: Number = count + 1\r\n  box &root {\r\n    text: f\"中文🦊 {title}\"\r\n    padding: $(space.md)\r\n    slot content\r\n    on change(value) => emit changed(active)\r\n    style(&root) { opacity: 1 }\r\n  }\r\n}\r\n";
+    let source = concat!(
+        "@fret(1)\r\n",
+        "import \"./library.fret\" as library\r\n",
+        "extern active: Bool\r\n",
+        "action changed(Bool)\r\n",
+        "tokens CardTokens as card_tokens { space { md: Length = 8px } }\r\n",
+        "theme dim for CardTokens { space { md = 4px } }\r\n",
+        "skin CardSkin { when .hover { opacity: 1.0 } }\r\n",
+        "export component Card(title: String = \"标题🦊\") {\r\n",
+        "  state count: Number = 0\r\n",
+        "  computed total: Number = count + 1\r\n",
+        "  row &root(skin: CardSkin, pad: $card_tokens.space.md) as export part face: Skin<Paint> {\r\n",
+        "    on change(value) => emit changed(active)\r\n",
+        "    text(f\"中文🦊 {title}\")\r\n",
+        "    slot content\r\n",
+        "  }\r\n",
+        "}\r\n",
+    );
     let index = DocumentIndex::new("card.fret", source);
     assert!(index.parse().is_ok(), "{:?}", index.parse().diagnostics());
     for (kind, name) in [
@@ -41,7 +58,11 @@ fn indexes_cst_symbols_and_utf16_ranges() {
         (SymbolKind::State, "count"),
         (SymbolKind::Computed, "total"),
         (SymbolKind::Handle, "root"),
-        (SymbolKind::Anchor, "card"),
+        (SymbolKind::PublicPart, "face"),
+        (SymbolKind::Skin, "CardSkin"),
+        (SymbolKind::TokenSchema, "CardTokens"),
+        (SymbolKind::TokenAlias, "card_tokens"),
+        (SymbolKind::Theme, "dim"),
         (SymbolKind::Token, "space.md"),
         (SymbolKind::Slot, "content"),
         (SymbolKind::Local, "value"),
@@ -54,7 +75,7 @@ fn indexes_cst_symbols_and_utf16_ranges() {
             "{kind:?} {name}"
         );
     }
-    assert_eq!(index.imports()[0].path, "library.fret");
+    assert_eq!(index.imports()[0].path, "./library.fret");
     let reference = index
         .references()
         .iter()
@@ -62,7 +83,7 @@ fn indexes_cst_symbols_and_utf16_ranges() {
         .unwrap();
     assert_eq!(
         reference.span.start.character,
-        "    text: f\"中文🦊 {".encode_utf16().count()
+        "    text(f\"中文🦊 {".encode_utf16().count()
     );
     assert_eq!(
         index.byte_offset(reference.span.start),
@@ -88,7 +109,7 @@ fn indexes_cst_symbols_and_utf16_ranges() {
 fn incremental_index_matches_cold_parse_and_recovers_original_bytes() {
     let index = DocumentIndex::new(
         "a.fret",
-        "@fret(1)\ntemplate Card {\n  state count: Number = 10\n  box { opacity: count }\n}\n",
+        "@fret(1)\ncomponent Card() {\n  state count: Number = 10;\n  row(opacity: count)\n}\n",
     );
     let offset = index.source().find("10").unwrap();
     let edit = TextEdit {
@@ -129,17 +150,16 @@ fn external_descriptor_drives_completion_hover_and_diagnostics() {
         package: "timeline".into(),
         ..Default::default()
     };
-    let text = "@fret(1)\ntemplate Demo {\n  Scrubber &scrubber {\n    visible: true\n    box @part(track)\n    box @visual-from(&scrubber, scrubbing)\n    on visibility_change(value) => emit changed(value)\n  }\n}\n";
+    let text = "@fret(1)\ncomponent Demo() {\n  Scrubber &scrubber(visible: true) {\n    on visibility_change(_value) => emit changed(true)\n  }\n  row @visual_from(&scrubber, .hover) { when &scrubber.scrubbing { opacity: 0.5 } }\n}\n";
     let index = DocumentIndex::new("demo.fret", text);
     assert!(index.parse().is_ok(), "{:?}", index.parse().diagnostics());
     let completion = complete(&index, &catalog, &scope, at(&index, "visible:"));
     for (kind, label) in [
         (CompletionKind::Property, "visible"),
         (CompletionKind::Port, "visibility"),
-        (CompletionKind::Part, "track"),
         (CompletionKind::Event, "visibility_change"),
         (CompletionKind::Output, "scrubbing"),
-        (CompletionKind::Directive, "visual-from"),
+        (CompletionKind::Directive, "visual_from"),
     ] {
         assert!(
             completion
@@ -150,9 +170,7 @@ fn external_descriptor_drives_completion_hover_and_diagnostics() {
     }
     let property = hover(&index, &catalog, &scope, at(&index, "visible:")).unwrap();
     assert!(property.contents.contains("Presence port visibility"));
-    let part = hover(&index, &catalog, &scope, at(&index, "track)")).unwrap();
-    assert!(part.contents.contains("Part track"));
-    let output = hover(&index, &catalog, &scope, at(&index, "scrubbing)")).unwrap();
+    let output = hover(&index, &catalog, &scope, at(&index, "scrubbing")).unwrap();
     assert!(output.contents.contains("Output scrubbing"));
     assert!(source_diagnostics(&index, &catalog, &scope).is_empty());
 
@@ -160,13 +178,11 @@ fn external_descriptor_drives_completion_hover_and_diagnostics() {
         "demo.fret",
         &text
             .replace("visible:", "visibl:")
-            .replace("@part(track)", "@part(trak)")
-            .replace(", scrubbing)", ", scrubbng)"),
+            .replace(".scrubbing", ".scrubbng"),
     );
     let diagnostics = source_diagnostics(&invalid, &catalog, &scope);
     for code in [
         SourceDiagnosticCode::UnknownProperty,
-        SourceDiagnosticCode::UnknownPart,
         SourceDiagnosticCode::UnknownOutput,
     ] {
         let diagnostic = diagnostics
@@ -190,7 +206,7 @@ fn completion_and_hover_work_on_damaged_documents_but_rename_does_not() {
         package: "timeline".into(),
         ..Default::default()
     };
-    let source = "@fret(1)\ntemplate Demo {\n  state amount: Number = 1\n  Scrubber {\n    visible: true\n    opacity: $(\n";
+    let source = "@fret(1)\ncomponent Demo() {\n  state amount: Number = 1\n  Scrubber(visible: true, opacity: $\n";
     let index = DocumentIndex::new("demo.fret", source);
     assert!(!index.parse().is_ok());
     assert!(hover(&index, &catalog, &scope, at(&index, "visible:")).is_some());
@@ -201,10 +217,7 @@ fn completion_and_hover_work_on_damaged_documents_but_rename_does_not() {
     assert!(
         source_diagnostics(&index, &catalog, &scope)
             .iter()
-            .all(
-                |diagnostic| matches!(diagnostic.code, SourceDiagnosticCode::Syntax(_))
-                    && diagnostic.fixes.is_empty()
-            )
+            .all(|diagnostic| matches!(diagnostic.code, SourceDiagnosticCode::Syntax(_)))
     );
     assert!(matches!(
         plan_rename(
@@ -220,7 +233,7 @@ fn completion_and_hover_work_on_damaged_documents_but_rename_does_not() {
 
 #[test]
 fn rename_only_cst_identifiers_and_respects_scope() {
-    let text = "@fret(1)\ntemplate A {\n  state count: Number = 1\n  box &root {\n    text: f\"count {count}\"\n    on change => set count = count + 1\n    // count\n  }\n}\ntemplate B {\n  state count: Number = 2\n  box { opacity: count }\n}\n";
+    let text = "@fret(1)\ncomponent A() {\n  state count: Number = 1\n  text &root(f\"count {count}\") {\n    on change => set count = count + 1\n    // count\n  }\n}\ncomponent B() {\n  state count: Number = 2\n  row(opacity: count)\n}\n";
     let index = DocumentIndex::new("a.fret", text);
     assert!(index.parse().is_ok(), "{:?}", index.parse().diagnostics());
     let edits = plan_rename(
@@ -253,15 +266,15 @@ fn rename_only_cst_identifiers_and_respects_scope() {
 
 #[test]
 fn rename_export_across_alias_projections_and_reject_disagreement() {
-    let definition = DocumentIndex::new("card.fret", "@fret(1)\nexport template Card { box }\n");
-    let other = DocumentIndex::new("other.fret", "@fret(1)\nexport template Card { box }\n");
+    let definition = DocumentIndex::new("card.fret", "@fret(1)\nexport component Card() { box }\n");
+    let other = DocumentIndex::new("other.fret", "@fret(1)\nexport component Card() { box }\n");
     let consumer = DocumentIndex::new(
         "app.fret",
-        "@fret(1)\nimport \"cards.fret\" as cards\ntemplate App { cards::Card }\nstyle(cards::Card) { opacity: 1 }\n",
+        "@fret(1)\nimport \"./cards.fret\" as cards\ncomponent App() { cards::Card }\n@mod override cards::Card { part surface { opacity: 0.5 } }\n",
     );
     let mapped = Projection {
         index: &consumer,
-        imports: BTreeMap::from([("cards.fret".into(), "card.fret".into())]),
+        imports: BTreeMap::from([("./cards.fret".into(), "card.fret".into())]),
     };
     let edits = plan_rename(
         &[projection(&definition), mapped.clone()],
@@ -283,7 +296,7 @@ fn rename_export_across_alias_projections_and_reject_disagreement() {
     );
     let different = Projection {
         index: &consumer,
-        imports: BTreeMap::from([("cards.fret".into(), "other.fret".into())]),
+        imports: BTreeMap::from([("./cards.fret".into(), "other.fret".into())]),
     };
     assert_eq!(
         plan_rename(
@@ -310,19 +323,19 @@ fn package_only_symbols_follow_same_package_edges_and_selective_imports() {
     );
     let barrel = DocumentIndex::new(
         "@example/ui/barrel.fret",
-        "@fret(1)\nexport(package) import { Restricted as Internal } from \"library.fret\"\nexport import { Public } from \"library.fret\"\n",
+        "@fret(1)\nexport(package) { Restricted as Internal } from \"./library.fret\"\nexport { Public } from \"./library.fret\"\n",
     );
     let inside = DocumentIndex::new(
         "@example/ui/main.fret",
-        "@fret(1)\nimport \"barrel.fret\" as ui\n",
+        "@fret(1)\nimport \"./barrel.fret\" as ui\n",
     );
     let outside = DocumentIndex::new(
         "@example/other/main.fret",
         "@fret(1)\nimport \"@example/ui/barrel.fret\" as ui\n",
     );
     let resolve = |_: &DocumentIndex, path: &str| match path {
-        "barrel.fret" | "@example/ui/barrel.fret" => Some(&barrel),
-        "library.fret" => Some(&library),
+        "./barrel.fret" | "@example/ui/barrel.fret" => Some(&barrel),
+        "./library.fret" => Some(&library),
         _ => None,
     };
     for (document, expected) in [
@@ -348,19 +361,19 @@ fn selective_reexports_check_uniqueness_after_admitting_package_symbols() {
     );
     let aliases = DocumentIndex::new(
         "@example/ui/aliases.fret",
-        "@fret(1)\nexport(package) import { restricted as shared } from \"library.fret\"\nexport theme shared {}\n",
+        "@fret(1)\nexport(package) { restricted as shared } from \"./library.fret\"\nexport theme shared for Palette {}\n",
     );
     let barrel = DocumentIndex::new(
         "@example/ui/barrel.fret",
-        "@fret(1)\nexport import { shared as leaked } from \"aliases.fret\"\n",
+        "@fret(1)\nexport { shared as leaked } from \"./aliases.fret\"\n",
     );
     let outside = DocumentIndex::new(
         "@example/other/main.fret",
         "@fret(1)\nimport \"@example/ui/barrel.fret\"\nimport { shared } from \"@example/ui/aliases.fret\"\n",
     );
     let resolve = |_: &DocumentIndex, path: &str| match path {
-        "library.fret" => Some(&library),
-        "aliases.fret" | "@example/ui/aliases.fret" => Some(&aliases),
+        "./library.fret" => Some(&library),
+        "./aliases.fret" | "@example/ui/aliases.fret" => Some(&aliases),
         "@example/ui/barrel.fret" => Some(&barrel),
         _ => None,
     };
@@ -384,32 +397,36 @@ fn selective_reexports_check_uniqueness_after_admitting_package_symbols() {
 }
 
 #[test]
-fn rename_public_part_preserves_private_mapping_and_forwarding_alias() {
+fn rename_public_part_updates_overrides_and_preserves_forwarding_aliases() {
     let library = DocumentIndex::new(
         "card.fret",
-        "@fret(1)\nexport template Card { box export @part(button = inner) }\n",
+        "@fret(1)\nexport component Card() { row as export part button: Skin<Paint> }\n",
     );
     let consumer = DocumentIndex::new(
         "app.fret",
-        "@fret(1)\nimport \"card.fret\" as lib\ntemplate App { lib::Card export @part(confirm = button) }\nstyle(lib::Card::part(button)) { opacity: 1 }\n",
+        "@fret(1)\nimport \"./card.fret\" as lib\ncomponent App() {\n  lib::Card as export part confirm = button {\n    override part button { opacity: 0.5 }\n    export part control = button\n  }\n}\n",
     );
-    let consumer_projection = |index| Projection {
-        index,
-        imports: BTreeMap::from([("card.fret".into(), "card.fret".into())]),
+    let mapped = Projection {
+        index: &consumer,
+        imports: BTreeMap::from([("./card.fret".into(), "card.fret".into())]),
     };
     let edits = plan_rename(
-        &[projection(&library), consumer_projection(&consumer)],
+        &[projection(&library), mapped],
         library.uri(),
         library.revision(),
         at(&library, "button"),
-        "primary-action",
+        "primary_action",
     )
     .unwrap();
     for (index, fragments) in [
-        (&library, &["primary-action = inner"][..]),
+        (&library, &["as export part primary_action:"][..]),
         (
             &consumer,
-            &["confirm = primary-action", "::part(primary-action)"][..],
+            &[
+                "confirm = primary_action",
+                "override part primary_action",
+                "control = primary_action",
+            ][..],
         ),
     ] {
         let plan = edits
@@ -424,51 +441,27 @@ fn rename_public_part_preserves_private_mapping_and_forwarding_alias() {
             assert!(result.text().contains(fragment));
         }
     }
-    let shorthand = DocumentIndex::new(
-        consumer.uri(),
-        &consumer.source().replace("confirm = button", "button"),
-    );
-    let shorthand_edits = plan_rename(
-        &[projection(&library), consumer_projection(&shorthand)],
-        library.uri(),
-        library.revision(),
-        at(&library, "button"),
-        "primary-action",
-    )
-    .unwrap();
-    let plan = shorthand_edits
-        .iter()
-        .find(|plan| plan.document == shorthand.uri())
-        .unwrap();
-    let changed = Source::new(shorthand.uri(), shorthand.source())
-        .apply(&plan.revision, &plan.edits)
-        .unwrap();
-    assert!(
-        changed
-            .text()
-            .contains("export @part(button = primary-action)")
-    );
 }
 
 #[test]
 fn rename_nominal_motion_and_theme_references_preserves_unrelated_strings() {
     let definition = DocumentIndex::new(
         "motion.fret",
-        "@fret(1)\nexport keyframes pulse { to { opacity: 1 } }\nexport theme dark {}\n",
+        "@fret(1)\nexport keyframes pulse { to { opacity: 1 } }\nexport theme dark for Palette {}\n",
     );
     let barrel = DocumentIndex::new(
         "barrel.fret",
-        "@fret(1)\nexport import \"motion.fret\" as skin\n",
+        "@fret(1)\nexport import \"./motion.fret\" as skin\n",
     );
     let text = r#"@fret(1)
-import "barrel.fret" as ui
+import "./barrel.fret" as ui
 enum State { Start, End }
-template Main {
+component Main() {
     state phase: State = Start
     choreography flow(phase) {
-        from Start -> End { &panel { play ui::skin::pulse duration: 100ms curve: "linear" } }
+        from Start -> End { &panel { play ui::skin::pulse duration: 100ms curve: .linear } }
     }
-    box &panel @animation(track: "pulse", frames: ui::skin::pulse, duration: 100ms, curve: "linear") @theme(apply: [ui::skin::dark]) { text("ui::skin::dark") }
+    box &panel @animation(track: "pulse", frames: ui::skin::pulse, duration: 100ms, curve: .linear) @theme(apply: [ui::skin::dark]) { text("ui::skin::dark") }
 }
 "#;
     let consumer = DocumentIndex::new("app.fret", text);
@@ -476,11 +469,11 @@ template Main {
         projection(&definition),
         Projection {
             index: &barrel,
-            imports: BTreeMap::from([("motion.fret".into(), "motion.fret".into())]),
+            imports: BTreeMap::from([("./motion.fret".into(), "motion.fret".into())]),
         },
         Projection {
             index: &consumer,
-            imports: BTreeMap::from([("barrel.fret".into(), "barrel.fret".into())]),
+            imports: BTreeMap::from([("./barrel.fret".into(), "barrel.fret".into())]),
         },
     ];
     for (old, new, expected) in [
@@ -525,134 +518,49 @@ template Main {
 }
 
 #[test]
-fn rename_updates_static_counts_and_nested_theme_applications() {
-    use fret_data::{
-        asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
-        patch::CustomTagSpec,
-        schema::{AdapterDescriptor, AdapterTopology, TagDescriptor},
-    };
-
-    fn grid_descriptor() -> TagDescriptor {
-        let mut descriptor =
-            CustomTagSpec::new("audit_grid", &[]).descriptor("audit", 1, "audit.grid");
-        descriptor.adapters.push(AdapterDescriptor {
-            id: "audit-cells".into(),
-            viewport: "root".into(),
-            topology: AdapterTopology::Fixed,
-            capacity: 16,
-            dimensions: 2,
-            row_type: None,
-            cell_type: Some("Int".into()),
-            writable_fields: Default::default(),
-            reset: "audit.reset".into(),
-            lease: "audit.lease".into(),
-        });
-        descriptor
-    }
-
-    let definitions = "@fret(1)\nexport const maximum: u64 = 4u64\nexport theme base {}\n";
-    let source = r#"@fret(1)
-import "definitions.fret" as lib
-import { maximum, base } from "definitions.fret"
-template Main {
-    param maximum: Int = 1
-    box @theme(apply: [base, ...[...[lib::base, base]]]) {
-        for row in ([1, 2]) key (row) @bounded(max: maximum) { text(f"{row}") }
-        for _ @virtual(adapter: "data-table", capacity: lib::maximum) { text("Row") }
-        for _ @virtual(adapter: "audit-cells", rows: maximum, cols: lib::maximum) { text("Cell") }
-        text(f"{maximum}")
-    }
+fn rename_updates_schema_keys_in_theme_and_qualified_queries() {
+    let library = DocumentIndex::new(
+        "palette.fret",
+        "@fret(1)\nexport tokens Palette as ink { surface { \"base\": Color = #fff } }\n",
+    );
+    let text = r#"@fret(1)
+import "./palette.fret" as colors
+export theme dim for colors::Palette { surface { base = #123 } }
+export component Main() {
+    row(bg: $colors.surface.base)
+    row(bg: $colors::ink.surface["base"])
 }
 "#;
-    let library = DocumentIndex::new("definitions.fret", definitions);
-    let main = DocumentIndex::new("main.fret", source);
-    let projections = [
+    let main = DocumentIndex::new("main.fret", text);
+    let projects = [
         projection(&library),
         Projection {
             index: &main,
-            imports: BTreeMap::from([("definitions.fret".into(), "definitions.fret".into())]),
+            imports: [("./palette.fret".into(), library.uri().into())].into(),
         },
     ];
-    let tags = [
-        fret_table::DATA_TABLE_TAG,
-        CustomTagSpec::new("audit_grid", &[]).with_authoring_descriptor(grid_descriptor),
-    ];
-    for (old, new, expected) in [
-        (
-            "maximum",
-            "limit",
-            source
-                .replace("import { maximum", "import { limit")
-                .replace("max: maximum", "max: limit")
-                .replace("rows: maximum", "rows: limit")
-                .replace("lib::maximum", "lib::limit"),
-        ),
-        ("base", "foundation", source.replace("base", "foundation")),
-    ] {
-        let plans = plan_rename(
-            &projections,
-            library.uri(),
-            library.revision(),
-            at(&library, old),
-            new,
-        )
-        .unwrap();
-        assert_eq!(plans.len(), 2, "{plans:?}");
-        let mut provider = MemoryAssetProvider::default();
-        for (index, expected) in [(&main, expected), (&library, definitions.replace(old, new))] {
-            let plan = plans
-                .iter()
-                .find(|plan| plan.document == index.uri())
-                .unwrap();
-            let renamed = Source::new(index.uri(), index.source())
-                .apply(&plan.revision, &plan.edits)
-                .unwrap();
-            assert_eq!(renamed.text(), expected);
-            provider
-                .insert(
-                    index.uri(),
-                    AssetBytes::Shared(renamed.text().as_bytes().into()),
-                )
-                .unwrap();
-        }
-        let LoadOutcome::Ready(blueprint) =
-            load_blueprint(&mut provider, &AssetUri::new(main.uri()).unwrap()).unwrap()
-        else {
-            panic!("renamed workspace did not load");
-        };
-        let compiled = blueprint.compile(&tags).unwrap();
-        compiled.manifest("Main").unwrap();
-    }
-}
-
-#[test]
-fn rename_private_part_expands_the_public_shorthand() {
-    let index = DocumentIndex::new(
-        "card.fret",
-        "@fret(1)\ntemplate Card { box @part(button) export @part(button) }\nstyle(Card::part(button)) {}\n",
-    );
     let plans = plan_rename(
-        &[projection(&index)],
-        index.uri(),
-        index.revision(),
-        at(&index, "button)"),
-        "inner",
+        &projects,
+        library.uri(),
+        library.revision(),
+        at(&library, "\"base\""),
+        "panel",
     )
     .unwrap();
-    let changed = Source::new(index.uri(), index.source())
-        .apply(index.revision(), &plans[0].edits)
+    assert_eq!(plans.len(), 2);
+    let plan = plans
+        .iter()
+        .find(|plan| plan.document == main.uri())
         .unwrap();
-    assert!(
-        changed
-            .text()
-            .contains("@part(inner) export @part(button = inner)")
-    );
-    assert!(changed.text().contains("::part(button)"));
+    let output = Source::new(main.uri(), text)
+        .apply(&plan.revision, &plan.edits)
+        .unwrap();
+    assert_eq!(output.text(), text.replace("base", "panel"));
 }
 
 #[test]
-fn scoped_slot_imports_shadow_outer_values_and_refuse_rename_targets() {
-    let source = "@fret(1)\ntemplate Grid { slot cell(row: 0) }\ntemplate Demo {\n  state row: Int = 1\n  Grid { slot cell(row) { box { opacity: row } } }\n  Grid { slot cell(row: using) { box { opacity: using } } }\n  Grid { slot cell(row: row) { box { opacity: row } } }\n  box { opacity: row }\n}\n";
+fn fill_bindings_shadow_outer_values_and_refuse_rename_targets() {
+    let source = "@fret(1)\ncomponent Grid() { slot cell(row: 0) }\ncomponent Demo() {\n  state row: Int = 1\n  Grid { fill cell(row) { row(opacity: row) } }\n  Grid { fill cell(row: using) { row(opacity: using) } }\n  Grid { fill cell(row: row) { row(opacity: row) } }\n  row(opacity: row)\n}\n";
     let index = DocumentIndex::new("slots.fret", source);
     assert!(index.parse().is_ok(), "{:?}", index.parse().diagnostics());
     let slots: Vec<_> = index
@@ -678,7 +586,7 @@ fn scoped_slot_imports_shadow_outer_values_and_refuse_rename_targets() {
         changed.text(),
         source
             .replace("state row:", "state key:")
-            .replace("  box { opacity: row }\n}", "  box { opacity: key }\n}")
+            .replace("  row(opacity: row)\n}", "  row(opacity: key)\n}")
     );
     let alias = index
         .symbols()
@@ -698,7 +606,7 @@ fn scoped_slot_imports_shadow_outer_values_and_refuse_rename_targets() {
 
     let unresolved = DocumentIndex::new(
         index.uri(),
-        "@fret(1)\ntemplate Demo { Missing { slot cell(row, other: row) { box { opacity: row } } } }\n",
+        "@fret(1)\ncomponent Demo() { Missing { fill cell(other: row) { row(opacity: row) } } }\n",
     );
     let offset = unresolved.source().rfind("row").unwrap();
     assert_eq!(
@@ -709,7 +617,7 @@ fn scoped_slot_imports_shadow_outer_values_and_refuse_rename_targets() {
             unresolved.position(offset).unwrap(),
             "local"
         ),
-        Err(RenameError::Ambiguous)
+        Err(RenameError::Unsupported(SymbolKind::SlotBinding))
     );
 }
 
@@ -717,7 +625,7 @@ fn scoped_slot_imports_shadow_outer_values_and_refuse_rename_targets() {
 fn contextual_value_names_are_valid_rename_targets() {
     let index = DocumentIndex::new(
         "value.fret",
-        "@fret(1)\ntemplate Card { state count: Int = 1; box { opacity: count } }\n",
+        "@fret(1)\ncomponent Card() { state count: Int = 1; row(opacity: count) }\n",
     );
     for name in ["key", "using"] {
         let edits = plan_rename(
@@ -733,13 +641,13 @@ fn contextual_value_names_are_valid_rename_targets() {
 }
 
 #[test]
-fn template_and_descriptor_collisions_are_reported_without_a_call_site() {
+fn component_and_descriptor_collisions_are_reported_without_a_call_site() {
     let catalog = scrubber();
     let scope = TagScope {
         package: "timeline".into(),
         ..Default::default()
     };
-    let index = DocumentIndex::new("controls.fret", "@fret(1)\ntemplate Scrubber {}\n");
+    let index = DocumentIndex::new("controls.fret", "@fret(1)\ncomponent Scrubber() {}\n");
     let diagnostic = source_diagnostics(&index, &catalog, &scope).pop().unwrap();
     assert_eq!(diagnostic.code, SourceDiagnosticCode::AmbiguousTag);
     assert!(diagnostic.message.contains("timeline::Scrubber"));
@@ -749,7 +657,7 @@ fn template_and_descriptor_collisions_are_reported_without_a_call_site() {
             .contents,
         diagnostic.message
     );
-    let index = DocumentIndex::new("controls.fret", "@fret(1)\ntemplate Card {}\n");
+    let index = DocumentIndex::new("controls.fret", "@fret(1)\ncomponent Card() {}\n");
     assert_eq!(
         plan_rename_with_catalog(
             &[projection(&index)],
@@ -769,11 +677,11 @@ fn projected_collisions_point_to_imports_and_foreign_candidate_revisions() {
     let catalog = scrubber();
     let lib = DocumentIndex::new(
         "library/card.fret",
-        "@fret(1)\nexport template Scrubber {}\n",
+        "@fret(1)\nexport component Scrubber() {}\n",
     );
     let app = DocumentIndex::new(
         "app.fret",
-        "@fret(1)\nimport \"library/card.fret\"\nimport \"timeline/ui.fret\"\ntemplate Demo { Scrubber }\n",
+        "@fret(1)\nimport \"library/card.fret\"\nimport \"timeline/ui.fret\"\ncomponent Demo() { Scrubber }\n",
     );
     let app_projection = Projection {
         index: &app,
@@ -816,7 +724,10 @@ fn projected_collisions_point_to_imports_and_foreign_candidate_revisions() {
         diagnostic.message
     );
 
-    let lib = DocumentIndex::new("library/card.fret", "@fret(1)\nexport template Card {}\n");
+    let lib = DocumentIndex::new(
+        "library/card.fret",
+        "@fret(1)\nexport component Card() {}\n",
+    );
     let timeline = DocumentIndex::new("timeline/ui.fret", "@fret(1)\n");
     let mut app_projection = app_projection;
     app_projection
@@ -855,7 +766,7 @@ fn ambiguous_descriptor_imports_point_to_the_host_resolved_paths() {
     };
     let index = DocumentIndex::new(
         "app.fret",
-        "@fret(1)\nimport \"ui/card.fret\"\nimport \"components/detail.fret\"\ntemplate Demo { Scrubber }\n",
+        "@fret(1)\nimport \"ui/card.fret\"\nimport \"components/detail.fret\"\ncomponent Demo() { Scrubber }\n",
     );
     let diagnostic = source_diagnostics(&index, &catalog, &scope).pop().unwrap();
     assert_eq!(diagnostic.code, SourceDiagnosticCode::AmbiguousTag);
@@ -874,31 +785,32 @@ fn part_typo_fixes_respect_control_cardinality_placement_and_duplicates() {
         package: "timeline".into(),
         ..Default::default()
     };
-    for body in [
-        "Scrubber { box @part(track); box @part(trak) }",
-        "Scrubber { Scrubber @part(trak) {} }",
-        "Scrubber { box @part(trak) @part(marker) }",
-        "Scrubber { box @part(track); Scrubber { box @part(trak) } }",
+    for (body, fixes) in [
+        ("Scrubber { box as part track; box as part trak }", 0),
+        ("Scrubber { Scrubber as part trak {} }", 0),
+        ("Scrubber { box as part trak as part marker }", 0),
+        ("Scrubber { box as part track; Scrubber { box as part trak } }", 1),
     ] {
         let index = DocumentIndex::new(
             "parts.fret",
-            &format!("@fret(1)\ntemplate Demo {{ {body} }}\n"),
+            &format!("@fret(1)\ncomponent Demo() {{ {body} }}\n"),
+        );
+        assert!(
+            index.parse().is_ok(),
+            "{body}: {:?}",
+            index.parse().diagnostics()
         );
         let diagnostic = source_diagnostics(&index, &catalog, &scope)
             .into_iter()
             .find(|item| item.code == SourceDiagnosticCode::UnknownPart)
-            .unwrap();
-        assert_eq!(
-            diagnostic.fixes.len(),
-            usize::from(body.contains("; Scrubber")),
-            "{body}"
-        );
+            .unwrap_or_else(|| panic!("missing part diagnostic: {body}"));
+        assert_eq!(diagnostic.fixes.len(), fixes, "{body}");
     }
 }
 
 #[test]
 fn incremental_rejection_and_parity_cover_utf16_recovery_and_import_edges() {
-    let source = "@fret(1)\r\nimport \"library.fret\" as lib\r\nexport template Card {\r\n  box { text: \"🦊\"; opacity: 1 }\r\n}\r\n";
+    let source = "@fret(1)\r\nimport \"./library.fret\" as lib\r\nexport component Card() {\r\n  text(\"🦊\", opacity: 1)\r\n}\r\n";
     let mut index = DocumentIndex::new("incremental.fret", source);
     let emoji = source.find('🦊').unwrap();
     assert_eq!(
@@ -946,10 +858,10 @@ fn incremental_rejection_and_parity_cover_utf16_recovery_and_import_edges() {
     );
     for (old, new) in [
         ("🦊", "😺🐾"),
-        ("opacity: 1", "opacity:"),
-        ("opacity: }", "opacity: 0.5 }"),
+        ("opacity: 1", "opacity: "),
+        ("opacity: )", "opacity: 0.5)"),
         ("library.fret\" as lib", "other.fret\" as other"),
-        ("export template", "template"),
+        ("export component", "component"),
     ] {
         let start = index.source().find(old).unwrap();
         let expected = index.source().replacen(old, new, 1);
@@ -979,12 +891,14 @@ fn checks_directive_owners_and_rejects_semantically_invalid_typo_fixes() {
     let catalog = scrubber();
     let mut tag = catalog.get("timeline", "Scrubber").unwrap().clone();
     tag.directives.push(fret_data::schema::DirectiveDescriptor {
-        key: "dial-mode".into(),
+        key: "visual_from".into(),
         payload: "Bool".into(),
-        owners: ["node".into()].into_iter().collect(),
+        owners: ["skin".into()].into_iter().collect(),
         capabilities: Default::default(),
         dependencies: Default::default(),
     });
+    tag.properties[1].key = "default_visible".into();
+    tag.ports[0].default = Some("default_visible".into());
     let mut catalog = fret_data::schema::DescriptorCatalog::default();
     catalog.register(tag).unwrap();
     let scope = TagScope {
@@ -993,7 +907,7 @@ fn checks_directive_owners_and_rejects_semantically_invalid_typo_fixes() {
     };
     let index = DocumentIndex::new(
         "demo.fret",
-        "@fret(1)\ntemplate Demo {\n  state shown: Bool = true\n  Scrubber @dial-mode(true) {\n    visible: true\n    visibl: false\n    defaul-visible <=> shown\n    style @dial-mode(true) {}\n  }\n}\n",
+        "@fret(1)\ncomponent Demo() {\n  state shown: Bool = true\n  Scrubber &control(visible: true, visibl: false, defaul_visible <=> shown) @visual_from(&control, .hover)\n}\n",
     );
     assert!(index.parse().is_ok(), "{:?}", index.parse().diagnostics());
     let diagnostics = source_diagnostics(&index, &catalog, &scope);

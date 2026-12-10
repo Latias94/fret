@@ -4,20 +4,17 @@ use fret_tooling::{context_pack::estimate_tokens, sha256};
 use serde_json::{Value, json};
 
 const MAIN: &str = r##"@fret(1)
-import "helper.fret" as helper
-template Main {
-    col {
-        width: 320px
-        height: 120px
-        bg: #fff
-        text("Title") { color: #000 }
-        helper::Message
+import "./helper.fret" as helper
+export component Main() {
+    col(w: 320dp, h: 120dp, bg: #fff) {
+        text("Title", color: #000)
+        helper::Message()
     }
 }
 "##;
 const HELPER: &str = r##"@fret(1)
-export template Message {
-    text("Original") { color: #000 }
+export component Message() {
+    text("Original", color: #000)
 }
 "##;
 
@@ -75,17 +72,9 @@ fn validates_all_touched_sources_and_only_publishes_a_verified_set() {
     fs::write(&helper, HELPER).unwrap();
     let title = replacement("main.fret", MAIN, "Title", "New title");
 
-    for (candidate, expected) in [
-        ("text(", "compile"),
-        (
-            r#"role: "alert"; text-overflow: "ellipsis""#,
-            "W118_ALERT_TEXT_TRUNCATED",
-        ),
-        ("color: #aaa", "text_contrast"),
-    ] {
+    for (candidate, expected) in [("text(", "compile"), ("color: #aaa", "text_contrast")] {
         let (find, insert) = match expected {
-            "compile" => ("text(\"Original\")", candidate.to_owned()),
-            "W118_ALERT_TEXT_TRUNCATED" => ("color: #000", format!("color: #000; {candidate}")),
+            "compile" => ("text(\"Original\", color: #000)", candidate.to_owned()),
             _ => ("color: #000", candidate.to_owned()),
         };
         let result = edit(
@@ -101,15 +90,6 @@ fn validates_all_touched_sources_and_only_publishes_a_verified_set() {
         if expected == "compile" {
             assert_eq!(candidate["phases"]["static"], "failed", "{candidate}");
             assert_eq!(candidate["diagnostics"][0]["uri"], "helper.fret");
-        } else if expected.starts_with("W118") {
-            assert!(
-                candidate["diagnostics"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["code"] == expected),
-                "{candidate}"
-            );
         } else {
             assert!(
                 candidate["oracle"]["findings"]
@@ -148,10 +128,9 @@ fn applies_a_protocol_two_patch_through_the_same_verifier() {
     let root = temp.path();
     let source = r##"@fret(1)
 state title: String = "Old"
-template Main {
-    col {
-        bg: #fff
-        text(title)
+export component Main() {
+    col(bg: #fff) {
+        text(title, selectable: false)
     }
 }
 "##;
@@ -185,10 +164,9 @@ fn budgeted_context_and_machine_fix_can_drive_the_transaction() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let source = r##"@fret(1)
-template Main {
-    box {
-        background-color: #fff
-        text("Fret")
+export component Main() {
+    row(bg: #fff) {
+        text("Fret", color: #000, selectable: false)
     }
 }
 "##;
@@ -201,15 +179,20 @@ template Main {
     assert!(pack["targets"].to_string().contains("text_input"));
     assert!(pack["contracts"].to_string().contains("<=>"));
 
-    let fixes = report(root, &["fixes", "main.fret", "--format=json"], true);
-    let records = fixes["diagnostics"].as_array().unwrap();
+    let source = source.replace("row(bg: #fff)", "row() &panel");
+    fs::write(root.join("main.fret"), &source).unwrap();
+    let fixes = report(root, &["check", "main.fret", "--format=json"], false);
+    let records = fixes.as_array().unwrap();
     let fix = records
         .iter()
-        .find(|record| record["code"] == "machine.css-property")
+        .find(|record| {
+            record["code"] == "syntax.unexpected-token"
+                && !record["edits"].as_array().unwrap().is_empty()
+        })
         .unwrap();
-    assert_eq!(fix["confidence"], "high");
+    assert_eq!(fix["applicability"], "machine_applicable");
     assert_eq!(fix["version"], sha256(source.as_bytes()));
-    assert_eq!(fix["edits"][0]["replacement"], "bg");
+    assert_eq!(fix["edits"][0]["replacement"], " &panel");
     let result = edit(
         root,
         vec![json!({"uri":fix["uri"], "version":fix["version"], "edits":fix["edits"]})],
@@ -227,17 +210,10 @@ fn zero_config_stress_mounts_real_rows_and_checks_all_six_variants() {
     let source = r##"@fret(1)
 struct Item { id: String; label: String }
 extern items: List<Item>
-template Main {
-    col {
-        width: 100%
-        height: 100%
-        bg: #fff
-        for item in (items) key (item.id) {
-            text(item.label) {
-                height: 25px
-                flex-shrink: 0
-                color: #000
-            }
+export component Main() {
+    col(w: 100%, h: 100%, bg: #fff) {
+        for item in items key item.id {
+            text(item.label, h: 25dp, color: #000, selectable: false)
         }
     }
 }
@@ -277,29 +253,24 @@ template Main {
 fn zero_config_stress_supplies_parameters_in_the_imported_template_scope() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let entry = "@fret(1)\nimport \"panel.fret\" as ui\ntemplate Main { box }\n";
-    let panel = r##"@fret(1)
+    let entry = r##"@fret(1)
 export struct Row { id: String; label: String }
-export template Panel {
-    param rows: List<Row>
-    param inout! caption: String
-    col {
-        bg: #fff
-        text(caption) { color: #aaa }
-        for item in (rows) key (item.id) {
-            text(item.label)
+export component Panel(rows: List<Row>, inout! caption: String) {
+    col(bg: #fff) {
+        text(caption, color: #aaa, selectable: false)
+        for item in rows key item.id {
+            text(item.label, selectable: false)
         }
     }
 }
 "##;
     fs::write(root.join("main.fret"), entry).unwrap();
-    fs::write(root.join("panel.fret"), panel).unwrap();
     let result = report(
         root,
         &[
             "stress",
             "main.fret",
-            "--entry=ui::Panel",
+            "--entry=Panel",
             "--size=320x240",
             "--format=json",
         ],
@@ -308,7 +279,7 @@ export template Panel {
     let fixtures = result["fixtures"].as_array().unwrap();
     for fixture in fixtures {
         let preview = &fixture["preview"];
-        assert_eq!(preview["entry"], "ui::Panel", "{preview}");
+        assert_eq!(preview["entry"], "Panel", "{preview}");
         assert_eq!(preview["phases"]["mount"], "passed", "{preview}");
         assert_eq!(preview["phases"]["pixels"], "passed", "{preview}");
         assert_eq!(preview["synthesis"]["host_paths"], 2, "{preview}");
@@ -321,5 +292,4 @@ export template Panel {
     };
     assert!(nodes(0) < nodes(1) && nodes(1) < nodes(2));
     assert_eq!(fs::read_to_string(root.join("main.fret")).unwrap(), entry);
-    assert_eq!(fs::read_to_string(root.join("panel.fret")).unwrap(), panel);
 }

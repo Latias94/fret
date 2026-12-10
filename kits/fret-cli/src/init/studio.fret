@@ -1,34 +1,22 @@
 @fret(1)
 
-import { SplitPanel } from "@fret-ui/studio/components/split_panel.fret"
-import "@fret-ui/studio/themes/dark.fret"
+import { SplitPanel } from "@fret_ui/studio/components/split_panel.fret"
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
 
-export template Main {
+export component Main() {
     state split: Number = 0.6
 
-    SplitPanel(ratio <=> split, min_first: 128, min_second: 128) {
-        root {
-            width: 100vw
-            height: 100vh
-        }
-        slot first {
-            col {
-                padding: 16px
-                height: 100%
-                bg: $(surface.viewport)
-                text("Scene") {
-                    color: $(text.primary)
-                }
+    SplitPanel(value <=> split, min_first: 128, min_second: 128, w: 100vw, h: 100vh) {
+        fill first {
+            col(w: 1fr, h: 1fr, pad: 16dp, bg: $StudioTokens.surface.viewport,
+                color: $StudioTokens.text.primary) {
+                text("Scene", selectable: false)
             }
         }
-        slot second {
-            col {
-                padding: 16px
-                height: 100%
-                bg: $(surface.panel)
-                text("Inspector") {
-                    color: $(text.primary)
-                }
+        fill second {
+            col(w: 1fr, h: 1fr, pad: 16dp, bg: $StudioTokens.surface.panel,
+                color: $StudioTokens.text.primary) {
+                text("Inspector", selectable: false)
             }
         }
     }

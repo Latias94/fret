@@ -11,21 +11,22 @@ use std::{
 
 use fret_bindgen::BindingPayload;
 use fret_core::{ChangeSource, EventKind, UiAction, UiTree};
-use fret_data::{
-    ActionWireEnvelope, BlueprintNode, DataStore, PropExpr, UiValue,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
+use fret_data::{ActionWireEnvelope, DataStore, UiValue, patch::CompiledModule};
+use fret_tooling::{
+    catalog::ProjectCatalog,
+    project::{ProjectFiles, compile_project},
+    syntax::{
+        SyntaxNode,
+        ast::{self, AstNode},
+        decode_string_literal, parse,
     },
-    patch::CompiledModule,
 };
-use fret_ui_assets::BuiltinAssetProvider;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const CORPUS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/ai-authoring-eval");
-const SOURCE: &str = "candidate.fret";
+const SOURCE: &str = "src/reference.fret";
 const SCHEMA: &str = "schema.json";
 
 type EvalResult<T> = Result<T, Box<dyn Error>>;
@@ -87,33 +88,161 @@ struct NodeShape {
 }
 
 impl NodeShape {
-    fn matches(&self, node: &BlueprintNode) -> bool {
-        let name = node.arg(0).and_then(|arg| arg.as_str());
-        let tag = if node.tag == "use" {
-            name.unwrap_or_default()
-        } else {
-            node.tag.as_str()
-        };
+    fn matches(&self, tag: &str, name: Option<&str>, properties: BTreeMap<String, String>) -> bool {
         tag.rsplit("::").next() == Some(self.tag.as_str())
-            && self.name.as_deref().is_none_or(|expected| name == Some(expected))
-            && self.properties.iter().all(|(property, expected)| {
-                node.prop(property).is_some_and(|entry| match expected {
+            && self
+                .name
+                .as_deref()
+                .is_none_or(|expected| name == Some(expected))
+            && self.properties.iter().all(|(key, expected)| {
+                properties.get(key).is_some_and(|value| match expected {
                     Value::Null => true,
                     Value::String(expected) => {
-                        entry.as_str() == Some(expected.as_str())
-                            || matches!(&entry.value, PropExpr::Token(token) if token == expected.as_str())
+                        value == expected || decode_string_literal(value).as_ref() == Some(expected)
                     }
-                    Value::Bool(expected) => {
-                        matches!(entry.value, PropExpr::Literal(UiValue::Bool(actual)) if actual == *expected)
+                    _ => {
+                        serde_json::from_str::<Value>(value).is_ok_and(|actual| &actual == expected)
                     }
-                    Value::Number(expected) => matches!(
-                        &entry.value,
-                        PropExpr::Literal(actual)
-                            if expected.as_i64().is_some_and(|number| actual.as_i64() == Some(number))
-                    ),
-                    _ => false,
                 })
             })
+    }
+
+    fn matches_syntax(&self, syntax: SyntaxNode) -> bool {
+        let mut properties = BTreeMap::new();
+        if let Some(node) = ast::Node::cast(syntax.clone()) {
+            for part in node.parts().filter_map(|part| part.name()) {
+                properties.insert("part".into(), authored(&part));
+            }
+            for directive in node.directives() {
+                directive_properties(&mut properties, directive);
+            }
+            for actual in node.actuals().iter().flat_map(ast::Actuals::arguments) {
+                let expression = actual
+                    .expression()
+                    .or_else(|| actual.binding()?.expression());
+                if let Some(key) = actual.key() {
+                    let mut key = authored(&key);
+                    if let Some(mode) = actual.binding().and_then(|binding| binding.mode()) {
+                        match mode {
+                            ast::BindingMode::Read => {}
+                            ast::BindingMode::Write => key.push_str(" <=>"),
+                            ast::BindingMode::Forward => key.push_str(" <=>?"),
+                        }
+                    }
+                    if let Some(ast::Expr::Record(record)) = &expression {
+                        for item in record.items() {
+                            if let ast::RecordEntry::Field(field) = item
+                                && let (Some(member), Some(value)) = (field.key(), field.value())
+                            {
+                                properties.insert(
+                                    format!("{key}.{}", authored(&member)),
+                                    authored(&value),
+                                );
+                            }
+                        }
+                    }
+                    let value = expression.map_or_else(String::new, |expr| authored(&expr));
+                    properties.insert(key, value);
+                } else if let Some(ast::Expr::Call(call)) = expression
+                    && call.name().is_some_and(|name| authored(&name) == "t")
+                    && let Some(key) = call.arguments().next().and_then(|arg| arg.value())
+                {
+                    properties.insert("t".into(), authored(&key));
+                }
+            }
+            return node
+                .name()
+                .is_some_and(|name| self.matches(&authored(&name), None, properties));
+        }
+        if let Some(component) = ast::Component::cast(syntax.clone()) {
+            if let Some(controller) = component.wraps().and_then(|wrap| wrap.controller()) {
+                properties.insert("wraps".into(), authored(&controller));
+            }
+            for param in component
+                .parameters()
+                .iter()
+                .flat_map(ast::CompParams::parameters)
+            {
+                if param.mode() == ast::ParamMode::RequiredInout
+                    && let (Some(name), Some(ty)) = (param.name(), param.type_expr())
+                {
+                    properties.insert(format!("inout! {}", authored(&name)), authored(&ty));
+                }
+            }
+            return self.matches(
+                "component",
+                component.name().map(|name| authored(&name)).as_deref(),
+                properties,
+            );
+        }
+        if let Some(theme) = ast::Theme::cast(syntax.clone()) {
+            if let Some(schema) = theme.schema() {
+                properties.insert("for".into(), authored(&schema));
+            }
+            return self.matches(
+                "theme",
+                theme.name().map(|name| authored(&name)).as_deref(),
+                properties,
+            );
+        }
+        if let Some(part) = ast::PartSpec::cast(syntax.clone()) {
+            return self.matches(
+                "part",
+                part.name().map(|name| authored(&name)).as_deref(),
+                properties,
+            );
+        }
+        if let Some(each) = ast::ForNode::cast(syntax) {
+            for directive in each.directives() {
+                directive_properties(&mut properties, directive);
+            }
+            if let Some(source) = each.source() {
+                if let Some(key) = source.key_expression() {
+                    properties.insert("key".into(), authored(&key));
+                }
+                if let Some(virtualization) = source
+                    .virtualization()
+                    .and_then(|directive| directive.payload())
+                {
+                    if let Some(adapter) = virtualization.virtual_adapter() {
+                        properties.insert("@virtual".into(), authored(&adapter));
+                    }
+                    for option in virtualization.virtual_options() {
+                        if let (Some(key), Some(value)) = (option.key(), option.value()) {
+                            properties.insert(authored(&key), authored(&value));
+                        }
+                    }
+                }
+            }
+            return self.matches("for", None, properties);
+        }
+        false
+    }
+}
+
+fn authored(node: &impl AstNode) -> String {
+    node.syntax().text().trim().to_owned()
+}
+
+fn directive_properties(
+    properties: &mut BTreeMap<String, String>,
+    directive: ast::DirectiveAttachment,
+) {
+    let Some(key) = directive.key() else { return };
+    let key = format!("@{}", authored(&key));
+    let arguments = directive
+        .payload()
+        .into_iter()
+        .flat_map(|payload| payload.arguments().collect::<Vec<_>>());
+    properties.insert(key.clone(), String::new());
+    for argument in arguments {
+        if let Some(value) = argument.value() {
+            let field = argument.key().map_or_else(
+                || key.clone(),
+                |field| format!("{key}.{}", authored(&field)),
+            );
+            properties.insert(field, authored(&value));
+        }
     }
 }
 
@@ -140,16 +269,12 @@ fn reference_candidates_match_the_corpus() {
         })
         .collect();
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+    if let Some(candidates) = env::var_os("FRET_EVAL_CANDIDATES_DIR") {
+        score_first_attempts(&corpus, scratch.path(), Path::new(&candidates));
+    }
 }
 
-#[test]
-#[ignore = "set FRET_EVAL_CANDIDATES_DIR to the saved first-attempt submissions"]
-fn score_first_attempts() {
-    let corpus = read_corpus();
-    let scratch = scratch_directory();
-    let candidates = PathBuf::from(
-        env::var_os("FRET_EVAL_CANDIDATES_DIR").expect("set FRET_EVAL_CANDIDATES_DIR"),
-    );
+fn score_first_attempts(corpus: &Corpus, scratch: &Path, candidates: &Path) {
     assert!(
         candidates.is_dir(),
         "{} is not a directory",
@@ -161,7 +286,7 @@ fn score_first_attempts() {
         .iter()
         .map(|task| {
             let source = candidates.join(format!("{}.fret", task.id));
-            let failure = evaluate(task, &source, scratch.path()).err();
+            let failure = evaluate(task, &source, scratch).err();
             passed += usize::from(failure.is_none());
             json!({
                 "id": task.id,
@@ -185,8 +310,8 @@ fn score_first_attempts() {
 fn read_corpus() -> Corpus {
     let corpus: Corpus =
         serde_json::from_str(include_str!("../../../docs/ai-authoring-eval/cases.json")).unwrap();
-    assert!(corpus.version > 0);
-    assert!(corpus.tasks.len() >= 12);
+    assert_eq!(corpus.version, 2);
+    assert_eq!(corpus.tasks.len(), 15);
     let mut ids = BTreeSet::new();
     for task in &corpus.tasks {
         assert!(
@@ -224,8 +349,25 @@ fn evaluate(task: &Task, submission: &Path, scratch: &Path) -> EvalResult<()> {
     let source = fs::read(submission)
         .map_err(|error| format!("could not read {}: {error}", submission.display()))?;
     let work = scratch.join(&task.id);
-    fs::create_dir(&work)?;
+    fs::create_dir_all(work.join("src"))?;
     fs::write(work.join(SOURCE), &source)?;
+    let mut manifest = format!(
+        "[package]\nname = \"evaluation\"\nversion = \"1.0.0\"\nrole = \"app\"\nentry = \"{SOURCE}\"\n"
+    );
+    if let Expected::Checked(Contract {
+        probe: Some(Probe::Localization { catalogs }),
+        ..
+    }) = &task.expected
+    {
+        let canonical = catalogs
+            .first()
+            .ok_or("expected a canonical localization catalog")?;
+        for catalog in catalogs {
+            fs::copy(task_dir(task).join(catalog), work.join(catalog))?;
+        }
+        manifest.push_str(&format!("\n[i18n]\ncanonical = {canonical:?}\n"));
+    }
+    fs::write(work.join("fret.toml"), manifest)?;
     let checked = fret(
         &work,
         &[
@@ -276,6 +418,7 @@ struct CheckSchema {
 #[derive(Debug, Deserialize)]
 struct ActionName {
     name: String,
+    payload: Value,
 }
 
 fn verify_contract(
@@ -286,23 +429,50 @@ fn verify_contract(
 ) -> EvalResult<()> {
     let schema: CheckSchema = serde_json::from_slice(&fs::read(work.join(SCHEMA))?)?;
     expect_equal("check externs", &schema.externs, &expected.externs)?;
-    let action_ids: BTreeSet<_> = schema.actions.iter().map(|action| &action.name).collect();
-    expect_equal(
-        "check action IDs",
-        &action_ids,
-        &expected.actions.keys().collect(),
-    )?;
+    let actions: BTreeMap<_, _> = schema
+        .actions
+        .iter()
+        .map(|action| {
+            let payload = if let Some(ty) = action.payload.get("type") {
+                json!({"value": ty})
+            } else if let Some(fields) = action.payload["fields"]
+                .as_array()
+                .filter(|fields| !fields.is_empty())
+            {
+                let fields: BTreeMap<_, _> = fields
+                    .iter()
+                    .map(|field| (field["name"].as_str().unwrap(), &field["type"]))
+                    .collect();
+                json!({"fields": fields})
+            } else {
+                json!("absent")
+            };
+            (action.name.clone(), payload)
+        })
+        .collect();
+    expect_equal("check action payloads", &actions, &expected.actions)?;
 
-    let mut local = MemoryAssetProvider::default();
-    local.insert(SOURCE, AssetBytes::Shared(source.into()))?;
-    let mut assets = CompositeAssetProvider::new(local, BuiltinAssetProvider::new())?;
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &AssetUri::new(SOURCE)?)?
-    else {
-        return Err("the offline source provider has pending assets".into());
-    };
+    let work = work.canonicalize()?;
+    let assets = ProjectFiles::new(
+        |path: &Path| fs::read(path).ok(),
+        |path: &Path| {
+            Some(
+                fs::read_dir(path)
+                    .ok()?
+                    .filter_map(|file| file.ok()?.file_name().into_string().ok())
+                    .collect(),
+            )
+        },
+        |path: &Path| path.canonicalize().is_ok_and(|canonical| canonical != path),
+    );
+    let compilation = compile_project(&assets, &work, |path| path.display().to_string())
+        .ok_or("could not compile the evaluation package")?;
+    let blueprint = compilation
+        .blueprint()?
+        .ok_or("expected a verified App bundle")?;
     let options = fret_bindgen::Options {
         entry: Some(task.entry.clone()),
-        custom_tags: fret_tooling::standard_tags(),
+        custom_tags: ProjectCatalog::default().tags().to_vec(),
         ..Default::default()
     };
     let bindings = fret_bindgen::generate(&blueprint, &options)?;
@@ -315,24 +485,32 @@ fn verify_contract(
         .iter()
         .map(|(name, payload)| (name.clone(), payload_shape(payload)))
         .collect();
+    let expected_shapes = expected
+        .actions
+        .iter()
+        .map(|(id, payload)| {
+            let shape = if let Some(fields) = payload["fields"].as_object() {
+                json!({"fields": fields.keys().collect::<BTreeSet<_>>()})
+            } else if payload.get("value").is_some() {
+                json!("value")
+            } else {
+                json!("absent")
+            };
+            (id.clone(), shape)
+        })
+        .collect();
     expect_equal(
-        "bindgen action payloads",
+        "bindgen action payload shapes",
         &bindgen_actions,
-        &expected.actions,
+        &expected_shapes,
     )?;
 
     let program = blueprint.compile(&options.custom_tags)?;
-    let manifest = program.manifest(&task.entry)?;
-    let declared_externs: BTreeSet<_> = schema
-        .externs
+    let public_externs = program.public_bundle_externs()?;
+    let actual_writes: BTreeSet<_> = public_externs
         .iter()
-        .map(|path| path.name.as_str())
-        .collect();
-    let actual_writes: BTreeSet<_> = manifest
-        .write_paths
-        .iter()
-        .filter(|path| !path.instance_local && declared_externs.contains(path.name.as_str()))
-        .map(|path| path.name.as_str())
+        .filter(|(_, readonly, _)| !readonly)
+        .map(|(name, _, _)| *name)
         .collect();
     let expected_writes = expected
         .externs
@@ -342,26 +520,31 @@ fn verify_contract(
         .collect();
     expect_equal("linked extern writers", &actual_writes, &expected_writes)?;
 
-    let mut pending: Vec<_> = program
-        .documents()
-        .declarations
-        .iter()
-        .filter(|node| {
-            node.span.file_id == 0
-                && (node.tag == "theme"
-                    || manifest
-                        .templates
-                        .iter()
-                        .any(|entry| entry.span == node.span))
-        })
+    let parsed = parse(std::str::from_utf8(&source)?);
+    let root = parsed.root();
+    let components: BTreeMap<_, _> = root
+        .children()
+        .filter_map(ast::Component::cast)
+        .filter_map(|component| Some((authored(&component.name()?), component)))
         .collect();
-    let mut nodes = Vec::new();
-    while let Some(node) = pending.pop() {
-        nodes.push(node);
-        pending.extend(node.children.iter());
+    let mut pending = vec![task.entry.clone()];
+    let mut visited = BTreeSet::new();
+    let mut nodes: Vec<_> = root
+        .children()
+        .filter(|node| node.kind() == fret_tooling::syntax::SyntaxKind::Theme)
+        .collect();
+    while let Some(name) = pending.pop() {
+        if let Some(component) = components.get(&name).filter(|_| visited.insert(name)) {
+            for node in component.syntax().descendants() {
+                if let Some(call) = ast::Node::cast(node.clone()).and_then(|node| node.name()) {
+                    pending.push(authored(&call));
+                }
+                nodes.push(node);
+            }
+        }
     }
     for shape in &expected.nodes {
-        if !nodes.iter().any(|node| shape.matches(node)) {
+        if !nodes.iter().cloned().any(|node| shape.matches_syntax(node)) {
             return Err(
                 format!("missing authored node in the entry or its themes: {shape:?}").into(),
             );
@@ -371,14 +554,11 @@ fn verify_contract(
     match &expected.probe {
         Some(Probe::Localization { catalogs }) => {
             let mut args = vec!["l10n", SOURCE];
-            for catalog in catalogs {
-                fs::copy(task_dir(task).join(catalog), work.join(catalog))?;
-                args.push(catalog);
-            }
-            require_success("l10n", &fret(work, &args)?)
+            args.extend(catalogs.iter().map(String::as_str));
+            require_success("l10n", &fret(&work, &args)?)
         }
-        Some(Probe::MountRejection { diagnostic }) => mount_rejection(task, work, diagnostic),
-        Some(Probe::ThemeContrast) => theme_contrast(work),
+        Some(Probe::MountRejection { diagnostic }) => mount_rejection(task, &work, diagnostic),
+        Some(Probe::ThemeContrast) => theme_contrast(&work),
         Some(Probe::WireActions { envelopes }) => wire_actions(&program, &task.entry, envelopes),
         None => Ok(()),
     }
@@ -387,12 +567,9 @@ fn verify_contract(
 fn payload_shape(payload: &BindingPayload) -> Value {
     match payload {
         BindingPayload::Unit => json!("absent"),
-        BindingPayload::Tuple { source_type, .. } => json!({ "value": source_type }),
+        BindingPayload::Tuple { .. } => json!("value"),
         BindingPayload::NamedFields(fields) => {
-            let fields: BTreeMap<_, _> = fields
-                .iter()
-                .map(|field| (&field.name, &field.source_type))
-                .collect();
+            let fields: BTreeSet<_> = fields.iter().map(|field| &field.name).collect();
             json!({ "fields": fields })
         }
     }
@@ -482,12 +659,19 @@ fn wire_actions(
     let markers = store.path("replay.markers");
     if !store.set(
         markers,
-        UiValue::Object(
-            BTreeMap::from([
-                ("$u64".into(), UiValue::U64(7)),
-                ("latest".into(), UiValue::U64(u64::MAX)),
-                ("pending".into(), UiValue::Null),
-            ])
+        UiValue::List(
+            [
+                ("$u64", UiValue::U64(7)),
+                ("latest", UiValue::U64(u64::MAX)),
+                ("pending", UiValue::Null),
+            ]
+            .into_iter()
+            .map(|(key, tick)| {
+                UiValue::Object(
+                    BTreeMap::from([("key".into(), key.into()), ("tick".into(), tick)]).into(),
+                )
+            })
+            .collect::<Vec<_>>()
             .into(),
         ),
     ) {
@@ -495,11 +679,11 @@ fn wire_actions(
     }
     let mounted = program.mount(&mut tree, &mut store, entry, Default::default())?;
     for (key, expected) in envelopes {
-        let button = tree
-            .find_by_key(mounted.root(), key)
+        let button = mounted
+            .named_node(key)
             .ok_or_else(|| format!("missing button {key:?}"))?;
-        if !tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic) {
-            return Err(format!("{key:?} has no click route").into());
+        if !tree.trigger(button, &EventKind::named("press"), ChangeSource::Programmatic) {
+            return Err(format!("{key:?} has no press route").into());
         }
         let actions: Vec<_> = store.publish_frame(&mut tree, [])?.into_actions().collect();
         let [

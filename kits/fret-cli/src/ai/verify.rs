@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use fret_data::{
@@ -32,8 +32,8 @@ use super::{ReadSet, builtin_sources, json_output, print_json};
 
 pub(crate) const USAGE: &str = "Usage: fret apply-and-verify <entry.fret> \
 (--edits <batch.json|-> | --ops <protocol-2-batch.json|->) [--verify <entry.fret>]... \
-[--entry <template>] [--size <width>x<height>] [--data <mock.json>] [--root <dir>] \
-[--package @org/pkg=<dir>]... [--format human|json]";
+[--entry <component>] [--size <width>x<height>] [--data <mock.json>] [--root <dir>] \
+[--package @org/pkg=<dir>]... [--catalog <path>] [--format human|json]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,7 +106,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
                     "edit proposal",
                 )?;
             }
-            Some("--root" | "--package" | "--builtin") => {
+            Some("--root" | "--package" | "--builtin" | "--catalog") => {
                 source_option(&mut sources, &arg, &mut args)?
             }
             Some(flag) if flag.starts_with('-') => {
@@ -236,29 +236,54 @@ fn verify_and_publish(
     report.files.extend(drafts.keys().cloned());
     report.status = "rolled_back";
     *stage = "verification";
-    let mut entries = vec![(main, args.template)];
+    let mut entries = vec![(main, args.template, None)];
     for entry in args.additional_entries {
         let entry = workspace_path(files.root(), &entry)?;
         let uri = files.project_uri(&entry)?;
-        if !entries.iter().any(|(entry, _)| *entry == uri) {
-            entries.push((uri, None));
+        if !entries.iter().any(|(entry, _, _)| *entry == uri) {
+            entries.push((uri, None, Some(sources.resolve(&entry)?.0)));
         }
     }
+    let mut project_inputs = BTreeMap::new();
+    let mut verified_sources = BTreeSet::new();
     let assets = {
         let mut overlay = SourceOverlay {
             provider: &mut baseline,
             sources: &drafts,
         };
         let mut proposed = ReadSet::new(&mut overlay);
-        for (uri, template) in entries {
+        for (uri, template, extra_files) in &entries {
+            let entry_files = extra_files.as_ref().unwrap_or(&files);
             let options = PreviewOptions {
-                entry: template,
+                entry: template.clone(),
                 data: args.data.clone(),
                 size,
                 audit: true,
+                catalog: entry_files.catalog().clone(),
                 ..PreviewOptions::default()
             };
-            let preview = preview::preview_uri(&mut proposed, &uri, &options)?.report;
+            let project = entry_files.compile_project_with(|path| {
+                let uri = files.project_uri(path).ok()?;
+                drafts
+                    .get(uri.as_str())
+                    .map(|source| source.text().as_bytes().to_vec())
+            });
+            let preview = if let Some(project) = project {
+                for (path, bytes) in project.input_files() {
+                    let digest = fret_tooling::sha256(bytes);
+                    if project_inputs
+                        .insert(path, digest.clone())
+                        .is_some_and(|before| before != digest)
+                    {
+                        return Err("a shared package input changed during verification".into());
+                    }
+                }
+                verified_sources.extend(project.sources.keys().cloned());
+                preview::preview_project(&mut proposed, uri, &project, &options)?
+            } else {
+                preview::preview_uri(&mut proposed, uri, &options)?
+            }
+            .report;
             if !preview.verified() {
                 report.diagnostics.push(VerifyDiagnostic {
                     stage: "verification",
@@ -275,7 +300,7 @@ fn verify_and_publish(
         return Ok(());
     }
     for uri in drafts.keys() {
-        if !assets.contains_key(uri) {
+        if !assets.contains_key(uri) && !verified_sources.contains(&paths[uri]) {
             return Err(format!("edited source {uri} was not loaded by a verified entry").into());
         }
     }
@@ -296,6 +321,24 @@ fn verify_and_publish(
         let (fresh, _) = sources.resolve(&args.entry)?;
         if fresh.root() != files.root() || lock_bytes(&fresh)? != lock {
             return Err("workspace or registry lock changed during verification".into());
+        }
+        for (path, digest) in &project_inputs {
+            let original = before
+                .then(|| paths.iter().find(|(_, target)| *target == path))
+                .flatten()
+                .map(|(uri, _)| originals[uri].text().as_bytes());
+            let actual = read_source(path.parent().unwrap_or(Path::new(".")), path)?;
+            let equal = original.map_or_else(
+                || fret_tooling::sha256(&actual) == *digest,
+                |bytes| actual == bytes,
+            );
+            if !equal {
+                return Err(format!(
+                    "package input changed during verification: {}",
+                    path.display()
+                )
+                .into());
+            }
         }
         let mut provider = fresh.provider()?;
         for (name, expected) in assets.iter().chain(

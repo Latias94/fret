@@ -1,12 +1,10 @@
-use fret_core::{ClipPath, PathId, UiValue};
-use fret_data::expr::CompiledExpr;
-use fret_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, decode_string_literal};
+use fret_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::{
     machine_fix::bindings,
     semantic::{
         Reference, ReferenceKind, SymbolSite, bytes, imported_document,
-        index::{child, direct_tokens as tokens, name, trimmed},
+        index::{child, direct_tokens as tokens, name},
     },
 };
 
@@ -24,19 +22,12 @@ pub(super) fn check(
         |from: &DocumentIndex, path: &str| imported_document(projection, documents, from, path);
     let root = index.parse().root();
     for node in root.descendants() {
-        if node.kind() == K::Property
-            && child(&node, K::SurfaceKey).is_some_and(|key| trimmed(&key).0 == "clip-path")
-            && let Some((_, expression)) = bindings::read_binding(&node)
-            && let Some(diagnostic) = polygon(index, &node, &expression, resolve)
-        {
-            diagnostics.push(diagnostic);
-        }
         if matches!(
             node.kind(),
             K::Param | K::State | K::Computed | K::ConstDecl | K::Let
         ) && let Some(expression) = node
             .children()
-            .find(|expression| matches!(expression.kind(), K::NameExpr | K::LiteralExpr))
+            .find(|expression| matches!(expression.kind(), K::DotEnum | K::NameExpr))
             && let Some(enum_site) = declared_enum(index, &node, resolve)
             && let Some(diagnostic) = enum_case(index, enum_site, &expression, resolve)
         {
@@ -54,7 +45,7 @@ pub(super) fn check(
             let Some((operator, expression)) = bindings::read_binding(&site) else {
                 continue;
             };
-            if !matches!(expression.kind(), K::NameExpr | K::LiteralExpr) {
+            if !matches!(expression.kind(), K::DotEnum | K::NameExpr) {
                 continue;
             }
             let Some(tag) = *resolved.get_or_insert_with(|| {
@@ -75,8 +66,8 @@ pub(super) fn check(
                 ProjectedTag::Template { index, symbol } if site.kind() == K::Actual => {
                     SymbolSite { index, id: symbol }
                         .syntax()
-                        .and_then(|template| {
-                            template.children().find(|param| {
+                        .and_then(|component| {
+                            child(&component, K::CompParams)?.children().find(|param| {
                                 param.kind() == K::Param
                                     && parameter_name(param)
                                         .is_some_and(|token| token.text() == key)
@@ -146,76 +137,13 @@ fn issue(
     ))
 }
 
-fn polygon<'a>(
-    index: &'a DocumentIndex,
-    property: &SyntaxNode,
-    expression: &SyntaxNode,
-    resolve: impl Fn(&DocumentIndex, &str) -> Option<&'a DocumentIndex>,
-) -> Option<SourceDiagnostic> {
-    let invalid = match expression.kind() {
-        K::LiteralExpr => {
-            let literal = tokens(expression).next()?;
-            let text = decode_string_literal(literal.text())?;
-            text.trim_start().starts_with("polygon(") && ClipPath::parse(&text).is_none()
-        }
-        K::CallExpr if name(expression)?.as_str() == "polygon" => {
-            let function = child(expression, K::Name)?;
-            let token = tokens(&function).next()?;
-            let reference = reference_at(index, token.range(), ReferenceKind::Call)?;
-            if !matches!(index.resolve_reference(reference, resolve), Ok(None))
-                || !expression.children().all(|argument| {
-                    argument.kind() == K::Name
-                        || argument.kind() == K::ListExpr
-                            && argument.children().all(literal_coordinate)
-                })
-            {
-                return None;
-            }
-            let compiled = CompiledExpr::compile_expr(expression.text(), |_| PathId(1)).ok()?;
-            compiled.dependencies().next().is_none()
-                && compiled.evaluate(&[], None, &mut Default::default(), None) == UiValue::Null
-        }
-        _ => false,
-    };
-    if !invalid {
-        return None;
-    }
-    let message = if property.parent().is_some_and(|parent| {
-        matches!(
-            parent.kind(),
-            K::SharedStyle | K::InlineStyle | K::NestedStyle
-        )
-    }) {
-        "invalid value for style property `clip-path`: invalid polygon"
-    } else {
-        "invalid polygon for `clip-path`"
-    };
-    let mut diagnostic = issue(
-        index,
-        SourceDiagnosticCode::InvalidClipPolygon,
-        trimmed(expression).1,
-        message.into(),
-    )?;
-    diagnostic.help = Some("Use 3–8 strictly convex vertices in perimeter order with `px` or `%` coordinates. Split a concave outline into separate convex shapes.".into());
-    Some(diagnostic)
-}
-
-fn literal_coordinate(node: SyntaxNode) -> bool {
-    node.kind() == K::LiteralExpr
-        || node.kind() == K::PrefixExpr
-            && tokens(&node)
-                .next()
-                .is_some_and(|token| token.kind() == K::Minus)
-            && node.children().all(|part| part.kind() == K::LiteralExpr)
-}
-
 fn enum_case<'a>(
     index: &'a DocumentIndex,
     enum_site: SymbolSite<'_>,
     expression: &SyntaxNode,
     resolve: impl Fn(&DocumentIndex, &str) -> Option<&'a DocumentIndex>,
 ) -> Option<SourceDiagnostic> {
-    let (spelling, range, qualified, quoted) = match expression.kind() {
+    let (spelling, range, qualified) = match expression.kind() {
         K::NameExpr => {
             let name = child(expression, K::Name)?;
             let identifiers: Vec<_> = tokens(&name)
@@ -239,15 +167,11 @@ fn enum_case<'a>(
                 }
                 false
             };
-            (token.text().to_owned(), token.range(), qualified, false)
+            (token.text().to_owned(), token.range(), qualified)
         }
-        K::LiteralExpr => {
-            let token = tokens(expression).next()?;
-            let text = token.text().strip_prefix('"')?.strip_suffix('"')?;
-            if !text.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-                return None;
-            }
-            (text.to_owned(), token.range(), false, true)
+        K::DotEnum => {
+            let token = tokens(expression).find(|token| token.kind() == K::Ident)?;
+            (token.text().to_owned(), token.range(), true)
         }
         _ => return None,
     };
@@ -258,12 +182,7 @@ fn enum_case<'a>(
     let cases: Vec<_> = declaration
         .children()
         .filter(|case| case.kind() == K::EnumCase)
-        .filter_map(|case| {
-            Some((
-                tokens(&case).next()?.text().to_owned(),
-                !tokens(&case).any(|token| token.kind() == K::LParen),
-            ))
-        })
+        .filter_map(|case| Some((name(&case)?, child(&case, K::PayloadDecl).is_none())))
         .collect();
     if cases.iter().any(|(case, _)| *case == spelling) {
         return None;
@@ -277,14 +196,9 @@ fn enum_case<'a>(
     )?;
     if let Some(case) = unique_typo(&spelling, cases.iter().map(|(case, _)| case.as_str()))
         && cases.iter().any(|(name, unit)| name == case && *unit)
-        && (quoted || qualified || !shadows_case(index, expression, case, range, resolve))
+        && (qualified || !shadows_case(index, expression, case, range, resolve))
     {
-        let replacement = if quoted {
-            format!("\"{case}\"")
-        } else {
-            case.to_owned()
-        };
-        diagnostic.suggest_edit(format!("Use `{replacement}`"), edit(range, replacement));
+        diagnostic.suggest_edit(format!("Use `{case}`"), edit(range, case.to_owned()));
     } else {
         diagnostic.help = Some(format!(
             "Use a declared case of `{enum_name}` with its payload, if any"
@@ -370,9 +284,9 @@ fn forwarding(
     let (op, help) = if inout && required && !source_requires_writer {
         (
             "<=>?",
-            "Use `<=>?` with a `param inout!` that guarantees a writer, or bind to compatible writable `state` with `<=>`",
+            "Use `<=>?` with an `inout!` parameter that guarantees a writer, or bind to compatible writable `state` with `<=>`",
         )
-    } else if inout {
+    } else if inout && !required {
         (
             "<=>?",
             "Use `<=>?` to forward the parameter’s supplied mode and commit policy",
@@ -380,8 +294,7 @@ fn forwarding(
     } else {
         ("<=>", "Use `<=>` to connect writable local state")
     };
-    let can_edit = required
-        && (kind == SymbolKind::State || source_requires_writer)
+    let can_edit = (source_requires_writer || required && kind == SymbolKind::State)
         && param.is_some_and(|param| same_scalar_type(&declaration, param));
     if !required {
         diagnostic.severity = Severity::Warning;
@@ -430,14 +343,12 @@ fn same_scalar_type(left: &SyntaxNode, right: &SyntaxNode) -> bool {
 
 fn is_inout(param: &SyntaxNode) -> bool {
     tokens(param)
-        .nth(1)
+        .next()
         .is_some_and(|token| token.text() == "inout")
 }
 
 fn parameter_name(param: &SyntaxNode) -> Option<SyntaxToken> {
-    tokens(param)
-        .filter(|token| token.kind() == K::Ident)
-        .nth(1 + usize::from(is_inout(param)))
+    tokens(&child(param, K::Name)?).find(|token| token.kind() == K::Ident)
 }
 
 fn reference_at(

@@ -1,7 +1,0 @@
-@fret(1)
-
-export template Label {
-    text {
-        value: t("greeting", attr: "short", args: { name: user.name })
-    }
-}

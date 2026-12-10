@@ -4,23 +4,16 @@ use std::{
     process::{Command, Output},
 };
 
-use fret_core::{UiTree, layout::Length};
-use fret_data::{
-    DataStore,
-    asset::{
-        AssetBytes, AssetProvider, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint,
-    },
-    patch::mount_blueprint,
-};
+use fret_core::{UiTree, layout::{LayoutPass, ViewportMetrics}};
+use fret_data::{DataStore, UiBlueprint, patch::mount_blueprint};
 use fret_tooling::registry_lock::FRET_LOCK_FILE as LOCK;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const PANEL: &str = "// Recipe comment\n@fret(1)\n\nimport \"../local.fret\" as local\nimport \"@test/widgets/widget.fret\" as widgets\nexport template Panel {\n    box {\n        local::Title()\n        widgets::Widget()\n    }\n}\n";
-const TITLE: &str =
-    "@fret(1)\n\nexport template Title {\n    box {\n        width: 12px\n    }\n}\n";
-const WIDGET: &str = "@fret(1)\n\nimport \"@test/base/base.fret\" as base\nexport template Widget {\n    base::Leaf()\n}\n";
-const LEAF: &str = "@fret(1)\n\nexport template Leaf {\n    box {\n        width: 42px\n    }\n}\n";
+const PANEL: &str = "// Recipe comment\n@fret(1)\n\nimport \"../local.fret\" as local\nimport \"@test/widgets/widget.fret\" as widgets\nexport component Panel() {\n    col {\n        local::Title()\n        widgets::Widget()\n    }\n}\n";
+const TITLE: &str = "@fret(1)\n\nexport component Title() {\n    row(w: 12dp)\n}\n";
+const WIDGET: &str = "@fret(1)\n\nimport \"@test/base/base.fret\" as base\nexport component Widget() {\n    base::Leaf()\n}\n";
+const LEAF: &str = "@fret(1)\n\nexport component Leaf() {\n    row(w: 42dp)\n}\n";
 
 struct Fixture {
     _directory: TempDir,
@@ -39,20 +32,20 @@ impl Fixture {
         let manifest = json!({"schema_version": 1, "recipes": [
             {
                 "id": "@test/panel", "version": "1.0.0", "license": "MIT",
-                "entry": "nested/panel.fret",
+                "entry": "src/nested/panel.fret",
                 "dependencies": [{"recipe": "@test/widgets", "version": "2.0.0"}],
-                "files": [asset(&registry, "nested/panel.fret", "panel.fret", PANEL),
-                          asset(&registry, "local.fret", "title.fret", TITLE)]
+                "files": [asset(&registry, "src/nested/panel.fret", "panel.fret", PANEL),
+                          asset(&registry, "src/local.fret", "title.fret", TITLE)]
             },
             {
                 "id": "@test/widgets", "version": "2.0.0", "license": "Apache-2.0",
-                "entry": "widget.fret",
+                "entry": "src/widget.fret",
                 "dependencies": [{"recipe": "@test/base", "version": "3.0.0"}],
-                "files": [asset(&registry, "widget.fret", "widget.fret", WIDGET)]
+                "files": [asset(&registry, "src/widget.fret", "widget.fret", WIDGET)]
             },
             {
                 "id": "@test/base", "version": "3.0.0", "license": "MIT",
-                "entry": "base.fret", "files": [asset(&registry, "base.fret", "base.fret", LEAF)]
+                "entry": "src/base.fret", "files": [asset(&registry, "src/base.fret", "base.fret", LEAF)]
             }
         ]});
         let fixture = Self {
@@ -95,9 +88,10 @@ impl Fixture {
     }
 }
 
-fn asset(directory: &Path, path: &str, uri: &str, text: &str) -> Value {
-    fs::write(directory.join(uri), text).unwrap();
-    json!({"path": path, "uri": uri, "sha256": fret_tooling::sha256(text.as_bytes())})
+fn asset(directory: &Path, path: &str, uri: &str, bytes: impl AsRef<[u8]>) -> Value {
+    let bytes = bytes.as_ref();
+    fs::write(directory.join(uri), bytes).unwrap();
+    json!({"path": path, "uri": uri, "sha256": fret_tooling::sha256(bytes)})
 }
 
 fn command(root: &Path, args: &[&str], extra: &[&str]) -> Output {
@@ -135,9 +129,9 @@ fn third_party_consumer_mounts_in_copy_and_import_modes() {
     let imported = report(&fixture.install(&["--mode", "import", "--dest", "vendor/ui"]));
     assert_eq!(
         copied_install["entry"],
-        "editable/ui/test/panel/nested/panel.fret"
+        "editable/ui/test/panel/src/nested/panel.fret"
     );
-    assert_eq!(imported["entry"], "@test/panel/nested/panel.fret");
+    assert_eq!(imported["entry"], "@test/panel/src/nested/panel.fret");
     let lock = fixture.lock();
     assert_eq!(lock["schema_version"], 1);
     assert_eq!(
@@ -155,78 +149,67 @@ fn third_party_consumer_mounts_in_copy_and_import_modes() {
             .join(copied_install["entry"].as_str().unwrap()),
     )
     .unwrap();
-    assert!(copied.starts_with("// Recipe comment\n"));
-    assert!(copied.contains("import \"../local.fret\" as local"));
-    assert!(copied.contains("import \"../../widgets/widget.fret\" as widgets"));
+    assert_eq!(copied, PANEL);
     assert_eq!(
         fs::read_to_string(
             fixture
                 .workspace
-                .join("vendor/ui/test/panel/nested/panel.fret")
+                .join("vendor/ui/test/panel/src/nested/panel.fret")
         )
         .unwrap(),
         PANEL
     );
 
-    for (added, packages) in [
-        (&copied_install, json!({})),
-        (&imported, lock["packages"].clone()),
+    for (added, dependency) in [
+        (&copied_install, "editable/ui/test/panel"),
+        (&imported, "vendor/ui/test/panel"),
     ] {
-        let consumer = format!(
-            "@fret(1)\nimport \"{}\" as recipe\ntemplate Main {{ recipe::Panel(); }}\n",
-            added["entry"].as_str().unwrap(),
+        let manifest = format!(
+            r#"[package]
+name = "consumer"
+version = "1.0.0"
+role = "app"
+entry = "src/consumer.fret"
+[dependencies]
+"@test/panel" = {{ path = "../{dependency}" }}
+"#
         );
-        fs::write(fixture.workspace.join("consumer.fret"), &consumer).unwrap();
+        let consumer = "@fret(1)\nimport { Panel } from \"@test/panel\"\nexport component Main() { Panel() }\n";
+        let project = fixture.workspace.join("consumer");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("fret.toml"), &manifest).unwrap();
+        fs::write(project.join("src/consumer.fret"), consumer).unwrap();
         success(&command(
-            &fixture.workspace,
-            &["check", "consumer.fret", "--entry", "Main"],
+            &project,
+            &["check", "src/consumer.fret", "--entry", "Main"],
             &[],
         ));
-        mount_consumer(&fixture.workspace, &consumer, added, &packages);
+        mount_consumer(&fixture.workspace, consumer, &manifest, added);
     }
 }
 
-fn mount_consumer(root: &Path, consumer: &str, added: &Value, packages: &Value) {
-    let packages = packages.as_object().unwrap();
-    let mut roots = PackageRoots::new();
-    for package in packages.keys() {
-        roots.insert(package).unwrap();
-    }
-    let mut provider = MemoryAssetProvider::new(roots);
-    for value in added["written"].as_array().unwrap() {
-        let path = value.as_str().unwrap();
-        let name = packages
-            .iter()
-            .find_map(|(id, directory)| {
-                path.strip_prefix(directory.as_str().unwrap())
-                    .and_then(|suffix| suffix.strip_prefix('/'))
-                    .map(|relative| format!("{id}/{relative}"))
-            })
-            .unwrap_or_else(|| path.into());
-        provider
-            .insert(
-                &name,
-                AssetBytes::Shared(fs::read(root.join(path)).unwrap().into()),
-            )
-            .unwrap();
-    }
-    provider
-        .insert(
-            "consumer.fret",
-            AssetBytes::Shared(consumer.as_bytes().into()),
-        )
-        .unwrap();
-    let uri = provider.package_roots().resolve("consumer.fret").unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut provider, &uri).unwrap() else {
-        panic!("installed package is pending");
-    };
+fn mount_consumer(root: &Path, consumer: &str, manifest: &str, added: &Value) {
+    let installed = added["written"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| {
+            let path = path.as_str().unwrap();
+            (path.to_owned(), fs::read(root.join(path)).unwrap())
+        });
+    let files = [
+        ("consumer/fret.toml".into(), manifest.as_bytes().to_vec()),
+        ("consumer/src/consumer.fret".into(), consumer.as_bytes().to_vec()),
+    ].into_iter().chain(installed);
+    let blueprint = UiBlueprint::from_package_files("consumer", files).unwrap();
     let mut tree = UiTree::new();
     let mount = mount_blueprint(&mut tree, &mut DataStore::new(), blueprint, "Main", None).unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([320.0, 200.0])));
     let mut widths = Vec::new();
     let mut nodes = vec![mount.root()];
     while let Some(node) = nodes.pop() {
-        if let Length::Px(width) = tree.style(node).unwrap().width {
-            widths.push(width);
+        if mount.tag(node) == Some("row") {
+            widths.push(tree.layout_box_model(node).unwrap().border.width);
         }
         nodes.extend_from_slice(tree.children(node));
     }
@@ -239,21 +222,21 @@ fn official_recipes_resolve_embedded_assets_in_both_modes() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let app = report(&command(root, &["add", "app"], &[]));
-    assert_eq!(app["entry"], "ui/fret-ui/app/index.fret");
-    let badge = fs::read_to_string(root.join("ui/fret-ui/app/components/badge.fret")).unwrap();
-    assert!(badge.contains("import \"../../icons/index.fret\" as icons"));
+    assert_eq!(app["entry"], "ui/fret_ui/app/src/index.fret");
+    let badge = fs::read_to_string(root.join("ui/fret_ui/app/src/components/badge.fret")).unwrap();
+    assert!(badge.contains("@fret_ui/icons"));
     let studio = report(&command(
         root,
-        &["add", "@fret-ui/studio", "--mode", "import"],
+        &["add", "@fret_ui/studio", "--mode", "import"],
         &[],
     ));
-    assert_eq!(studio["entry"], "@fret-ui/studio/index.fret");
+    assert_eq!(studio["entry"], "@fret_ui/studio/src/index.fret");
     assert_eq!(
-        studio["packages"]["@fret-ui/icons"],
-        ".fret/packages/fret-ui/icons"
+        studio["packages"]["@fret_ui/icons"],
+        ".fret/packages/fret_ui/icons"
     );
     assert!(
-        root.join(".fret/packages/fret-ui/studio/index.fret")
+        root.join(".fret/packages/fret_ui/studio/src/index.fret")
             .is_file()
     );
 }
@@ -265,26 +248,39 @@ fn stories_recipe_installs_with_its_component_dependencies() {
         let root = temp.path();
         let added = report(&command(
             root,
-            &["add", "@fret-ui/stories", "--mode", mode],
+            &["add", "@fret_ui/stories", "--mode", mode],
             &[],
         ));
-        let index = added["entry"].as_str().unwrap();
-        let story = index.strip_suffix("index.fret").unwrap().to_owned() + "app/workspace.fret";
-        let palette = if mode == "copy" {
-            "ui/fret-ui/app/themes/light.fret"
+        let dependency = if mode == "copy" {
+            "ui"
         } else {
-            "@fret-ui/app/themes/light.fret"
+            ".fret/packages"
         };
+        assert!(
+            added["entry"]
+                .as_str()
+                .unwrap()
+                .ends_with("stories/src/index.fret")
+        );
+        fs::create_dir_all(root.join("src")).unwrap();
         fs::write(
-            root.join("preview.fret"),
+            root.join("fret.toml"),
             format!(
-                "@fret(1)\nimport {palette:?}\nimport {story:?}\ntemplate Preview {{ Story(); }}\n"
+                r#"[package]
+name = "consumer"
+version = "1.0.0"
+role = "app"
+entry = "src/preview.fret"
+[dependencies]
+"@fret_ui/stories" = {{ path = "{dependency}/fret_ui/stories" }}
+"#
             ),
         )
         .unwrap();
+        fs::write(root.join("src/preview.fret"), "@fret(1)\nimport { Story } from \"@fret_ui/stories/app/workspace.fret\"\nexport component Preview() { Story() }\n").unwrap();
         success(&command(
             root,
-            &["check", "preview.fret", "--entry", "Preview"],
+            &["check", "src/preview.fret", "--entry", "Preview"],
             &[],
         ));
     }
@@ -307,7 +303,7 @@ fn rerun_is_content_gated_and_force_restores_a_local_edit() {
     assert_eq!(rerun["preserved"], json!([]));
     assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), file_time);
     assert_eq!(fs::metadata(&lock).unwrap().modified().unwrap(), lock_time);
-    let user_version = b"// locally edited\n@fret(1)\nexport template Panel { box; }\n";
+    let user_version = b"// locally edited\n@fret(1)\nexport component Panel() { row() }\n";
     fs::write(&file, user_version).unwrap();
     let preserved = report(&fixture.install(&[]));
     assert_eq!(preserved["preserved"], json!([initial["entry"]]));
@@ -324,21 +320,23 @@ fn rerun_is_content_gated_and_force_restores_a_local_edit() {
 fn failed_update_preserves_every_previous_output() {
     let mut fixture = Fixture::new();
     report(&fixture.install(&[]));
-    let untouched = fixture.workspace.join("ui/test/base/base.fret");
-    let edited = fixture.workspace.join("ui/test/panel/nested/panel.fret");
+    let untouched = fixture.workspace.join("ui/test/base/src/base.fret");
+    let edited = fixture
+        .workspace
+        .join("ui/test/panel/src/nested/panel.fret");
     fs::write(&edited, "// Local work\n").unwrap();
     let before = fs::read(fixture.workspace.join(LOCK)).unwrap();
     fixture.manifest["recipes"][2]["files"][0] = asset(
         &fixture.registry,
+        "src/base.fret",
         "base.fret",
-        "base.fret",
-        "@fret(1)\n\nexport template Leaf {\n    box {\n        width: 84px\n    }\n}\n",
+        "@fret(1)\n\nexport component Leaf() {\n    row(w: 84dp)\n}\n",
     );
     fixture.manifest["recipes"][0]["files"][0] = asset(
         &fixture.registry,
-        "nested/panel.fret",
+        "src/nested/panel.fret",
         "panel.fret",
-        &format!("{PANEL}// Registry update\n"),
+        format!("{PANEL}// Registry update\n"),
     );
     fixture.write_manifest();
     failure(&fixture.install(&[]), "has local changes");
@@ -350,9 +348,13 @@ fn failed_update_preserves_every_previous_output() {
 #[test]
 fn mixed_install_must_compile_before_replacing_any_files() {
     let mut fixture = Fixture::new();
-    let old_widget = format!("{WIDGET}export template Extra {{ box {{ width: 17px; }} }}\n");
-    fixture.manifest["recipes"][1]["files"][0] =
-        asset(&fixture.registry, "widget.fret", "widget.fret", &old_widget);
+    let old_widget = format!("{WIDGET}export component Extra() {{ row(w: 17dp) }}\n");
+    fixture.manifest["recipes"][1]["files"][0] = asset(
+        &fixture.registry,
+        "src/widget.fret",
+        "widget.fret",
+        &old_widget,
+    );
     fixture.write_manifest();
     let initial = report(&fixture.install(&[]));
     let entry = fixture.workspace.join(initial["entry"].as_str().unwrap());
@@ -363,13 +365,13 @@ fn mixed_install_must_compile_before_replacing_any_files() {
     let preserved = report(&fixture.install(&[]));
     assert_eq!(preserved["preserved"], json!([initial["entry"]]));
     let lock = fs::read(fixture.workspace.join(LOCK)).unwrap();
-    let installed = fixture.workspace.join("ui/test/widgets/widget.fret");
+    let installed = fixture.workspace.join("ui/test/widgets/src/widget.fret");
     let widget_before = fs::read(&installed).unwrap();
 
     fixture.manifest["recipes"][1]["files"][0] =
-        asset(&fixture.registry, "widget.fret", "widget.fret", WIDGET);
+        asset(&fixture.registry, "src/widget.fret", "widget.fret", WIDGET);
     fixture.write_manifest();
-    failure(&fixture.install(&[]), "unknown element `widgets::Extra`");
+    failure(&fixture.install(&[]), "unknown component `widgets::Extra`");
     assert_eq!(fs::read_to_string(entry).unwrap(), local);
     assert_eq!(fs::read(installed).unwrap(), widget_before);
     assert_eq!(fs::read(fixture.workspace.join(LOCK)).unwrap(), lock);
@@ -407,24 +409,24 @@ fn imports_and_literal_resources_are_confined_to_declared_verified_packages() {
     for (blueprint, error) in [
         (
             "@fret(1)\n\nimport \"@test/base/base.fret\"\n",
-            "undeclared dependency",
+            "neither a declared dependency",
         ),
         (
             "@fret(1)\n\nimport \"../../unlisted.fret\"\n",
-            "stays within its root",
+            "escapes the package `src`",
         ),
         (
             "@fret(1)\n\nimport \"../unlisted.fret\"\n",
-            "missing from the verified registry files",
+            "cannot load relative import",
         ),
         (
-            "@fret(1)\n\ntemplate Main {\n    sprite {\n        src: \"https://example.org/tracker.png\"\n    }\n}\n",
-            "outside the registry package sandbox",
+            "@fret(1)\n\nexport component Main() {\n    image(src: \"https://example.org/tracker.png\")\n}\n",
+            "[E606] missing asset",
         ),
     ] {
         fixture.manifest["recipes"][0]["files"][0] = asset(
             &fixture.registry,
-            "nested/panel.fret",
+            "src/nested/panel.fret",
             "panel.fret",
             blueprint,
         );
@@ -435,59 +437,43 @@ fn imports_and_literal_resources_are_confined_to_declared_verified_packages() {
 }
 
 #[test]
-fn native_cues_use_the_registry_asset_allowlist_and_copy_rewrite() {
+fn native_cues_use_the_verified_package_assets_in_both_modes() {
     let mut fixture = Fixture::new();
-    let recipe = |cue: &str| {
-        format!(
-            "@fret(1)\nexport template Panel {{ box {{ @cue(click, /* authored */ \"{cue}\", haptic: \"light\"); }} }}\n"
-        )
-    };
+    let recipe = "@fret(1)\nconst chime: AssetRef<Cue> = \"sounds/chime.wav\"\nexport component Panel() wraps headless::Button {\n    row(cue_asset: chime, a11y_label: \"Chime\")\n}\n";
     fixture.manifest["recipes"][0]["files"][0] = asset(
         &fixture.registry,
-        "nested/panel.fret",
+        "src/nested/panel.fret",
         "panel.fret",
-        &recipe("https://example.org/unlisted.ogg"),
+        recipe,
     );
     fixture.write_manifest();
-    failure(
-        &fixture.install(&[]),
-        "outside the registry package sandbox",
-    );
+    failure(&fixture.install(&[]), "sounds/chime.wav");
     fixture.assert_clean();
-
-    let cue = "@test/panel/sounds/chime.ogg";
-    fixture.manifest["recipes"][0]["files"][0] = asset(
-        &fixture.registry,
-        "nested/panel.fret",
-        "panel.fret",
-        &recipe(cue),
-    );
-    fixture.write_manifest();
-    failure(
-        &fixture.install(&[]),
-        "missing from the verified registry files",
-    );
-    fixture.assert_clean();
-
     fixture.manifest["recipes"][0]["files"]
         .as_array_mut()
         .unwrap()
         .push(asset(
             &fixture.registry,
-            "sounds/chime.ogg",
-            "chime.ogg",
-            "fixture cue bytes",
+            "sounds/chime.wav",
+            "chime.wav",
+            b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0",
         ));
     fixture.write_manifest();
     let copied = report(&fixture.install(&[]));
-    let copy =
-        fs::read_to_string(fixture.workspace.join(copied["entry"].as_str().unwrap())).unwrap();
-    assert_eq!(copy, recipe("../sounds/chime.ogg"));
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join(copied["entry"].as_str().unwrap())).unwrap(),
+        recipe
+    );
     report(&fixture.install(&["--mode", "import"]));
-    let imported = fixture
-        .workspace
-        .join(".fret/packages/test/panel/nested/panel.fret");
-    assert_eq!(fs::read_to_string(imported).unwrap(), recipe(cue));
+    assert_eq!(
+        fs::read_to_string(
+            fixture
+                .workspace
+                .join(".fret/packages/test/panel/src/nested/panel.fret")
+        )
+        .unwrap(),
+        recipe
+    );
 }
 
 #[test]
@@ -517,15 +503,18 @@ fn custom_lock_flags_are_rejected() {
 fn mapping_only_lock_survives_an_import_install() {
     let fixture = Fixture::new();
     let root = &fixture.workspace;
-    fs::create_dir_all(root.join("vendor/manual")).unwrap();
+    fs::create_dir_all(root.join("vendor/manual/src")).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("vendor/manual/fret.toml"), "[package]\nname = \"@manual/ui\"\nversion = \"1.0.0\"\nrole = \"library\"\n[exports]\n\"./card.fret\" = \"src/card.fret\"\n").unwrap();
+    fs::write(root.join("fret.toml"), "[package]\nname = \"consumer\"\nversion = \"1.0.0\"\nrole = \"app\"\nentry = \"src/entry.fret\"\n[dependencies]\n\"@manual/ui\" = { path = \"vendor/manual\" }\n").unwrap();
     fs::write(
-        root.join("vendor/manual/card.fret"),
-        "@fret(1)\n\nexport template Card {\n    box\n}\n",
+        root.join("vendor/manual/src/card.fret"),
+        "@fret(1)\n\nexport component Card() {\n    row()\n}\n",
     )
     .unwrap();
     fs::write(
-        root.join("entry.fret"),
-        "@fret(1)\n\nimport \"@manual/ui/card.fret\"\ntemplate Main {\n    Card()\n}\n",
+        root.join("src/entry.fret"),
+        "@fret(1)\n\nimport { Card } from \"@manual/ui/card.fret\"\nexport component Main() {\n    Card()\n}\n",
     )
     .unwrap();
     fs::write(
@@ -536,14 +525,14 @@ fn mapping_only_lock_survives_an_import_install() {
     let check = || {
         success(&command(
             root,
-            &["check", "entry.fret", "--entry", "Main"],
+            &["check", "src/entry.fret", "--entry", "Main"],
             &[],
         ))
     };
     check();
     success(&command(
         root,
-        &["bindgen", "entry.fret", "--entry", "Main"],
+        &["bindgen", "src/entry.fret", "--entry", "Main"],
         &[],
     ));
     let installed = report(&fixture.install(&["--mode", "import"]));
@@ -577,7 +566,7 @@ fn stories_install_rejects_incompatible_gallery_ownership() {
     ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let id = format!("@fret-ui/{package}");
+        let id = format!("@fret_ui/{package}");
         report(&command(root, &["add", &id, "--mode", mode], &[]));
         let lock_path = root.join(LOCK);
         let mut lock: Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
@@ -588,24 +577,24 @@ fn stories_install_rejects_incompatible_gallery_ownership() {
             .iter_mut()
             .find(|recipe| recipe["id"] == id)
             .unwrap();
-        let gallery = format!("{dest}/fret-ui/{package}/gallery.fret");
-        let original = "@fret(1)\n\nexport template Gallery {\n    box\n}\n";
+        let gallery = format!("{dest}/fret_ui/{package}/src/gallery.fret");
+        let original = "@fret(1)\n\nexport component Gallery() {\n    row()\n}\n";
         let sha256 = fret_tooling::sha256(original.as_bytes());
         let files = recipe["files"].as_array_mut().unwrap();
-        files.push(
-            json!({"path":"gallery.fret", "uri":format!("{id}/gallery.fret"), "sha256":sha256}),
-        );
-        files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        files
+            .iter_mut()
+            .find(|file| file["path"] == "src/gallery.fret")
+            .unwrap()["sha256"] = json!(sha256);
         legacy["files"][&gallery] = json!(sha256);
         let expected_record = legacy.clone();
         fs::write(&lock_path, lock.to_string()).unwrap();
         let edited_gallery = format!("// local edit\n{original}");
         fs::write(root.join(&gallery), &edited_gallery).unwrap();
-        let index = root.join(format!("{dest}/fret-ui/{package}/index.fret"));
+        let index = root.join(format!("{dest}/fret_ui/{package}/src/index.fret"));
         let edited_index = format!("// local edit\n{}", fs::read_to_string(&index).unwrap());
         fs::write(&index, &edited_index).unwrap();
 
-        let added = command(root, &["add", "@fret-ui/stories", "--mode", mode], &[]);
+        let added = command(root, &["add", "@fret_ui/stories", "--mode", mode], &[]);
         failure(&added, "incompatible registry recipes");
         assert_eq!(fs::read_to_string(&index).unwrap(), edited_index);
         assert_eq!(
@@ -646,7 +635,11 @@ fn an_explicit_manifest_filename_and_absolute_destination_are_supported() {
         report(&output)["packages"]["@test/panel"],
         "nested/packages/test/panel"
     );
-    assert!(destination.join("test/panel/nested/panel.fret").is_file());
+    assert!(
+        destination
+            .join("test/panel/src/nested/panel.fret")
+            .is_file()
+    );
 }
 
 #[cfg(unix)]

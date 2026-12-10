@@ -3,18 +3,26 @@ use std::{
     fmt::Write,
 };
 
-use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, UiBlueprint, UiValue};
+use fret_data::asset::AssetUri;
+use fret_render::Color;
+use fret_tooling::syntax::{
+    SyntaxKind, SyntaxNode,
+    ast::{self, AstNode},
+    decode_string_literal, is_value_name,
+};
 
 use super::json::{self, Number, Value};
-use super::reference::{Reference, ResolvedToken};
+use super::reference::{MAX_REFERENCE_DEPTH, Reference, ResolvedToken};
+use super::source::{Module, position};
 use super::value::{self, Kind, Projection};
-use super::{Document, Error, Object, Token, invalid, validate_path};
+use super::{ColorLayer, ColorSlot, Document, Error, Object, Token, invalid, join, validate_path};
 
-const METADATA: &str = "dtcg-metadata";
-const ESCAPED_NAME: &str = "dtcg-x";
+pub(super) const SCHEMA: &str = "DtcgTokens";
+const MODE_SCHEMA: &str = "DtcgMode";
+const METADATA: &str = "/// dtcg-metadata: ";
 const ESCAPED_THEME: &str = "dtcg_theme_";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BlockMetadata {
     groups: BTreeMap<String, Object>,
     tokens: BTreeMap<String, TokenMetadata>,
@@ -137,58 +145,140 @@ impl TokenMetadata {
     }
 }
 
-pub(super) fn write_layer(
-    output: &mut String,
-    document: &Document,
-    resolved: &BTreeMap<&str, ResolvedToken<'_>>,
-    theme: Option<&str>,
-    palette: Option<&str>,
-) -> Result<(), Error> {
-    let mut indent = "";
-    if let Some(theme) = theme {
-        if theme.trim().is_empty() {
-            return Err(invalid("", "expected a nonempty theme name"));
+pub(super) struct AuthoredLayer {
+    fields: BTreeMap<String, AuthoredField>,
+    metadata: BlockMetadata,
+}
+
+struct AuthoredField {
+    ty: &'static str,
+    value: String,
+    alias: bool,
+}
+
+impl AuthoredLayer {
+    pub(super) fn new(
+        document: &Document,
+        resolved: &BTreeMap<&str, ResolvedToken<'_>>,
+    ) -> Result<Self, Error> {
+        let mut metadata = BlockMetadata {
+            groups: document.groups.clone(),
+            ..BlockMetadata::default()
+        };
+        let mut fields = BTreeMap::new();
+        for (path, token) in &document.tokens {
+            let resolved = &resolved[path.as_str()];
+            let (field, token_metadata) = write_token(path, token, resolved)?;
+            fields.insert(path.clone(), field);
+            if let Some(token_metadata) = token_metadata {
+                metadata.tokens.insert(path.clone(), token_metadata);
+            }
         }
-        output.push_str("theme ");
-        output.push_str(&theme_name(theme));
-        if let Some(palette) = palette {
-            write!(output, " @theme(palette: {palette:?})").ok();
-        }
-        output.push_str(" {\n");
-        indent = "    ";
+        Ok(Self { fields, metadata })
     }
-    writeln!(output, "{indent}@tokens {{").ok();
-    let mut metadata = BlockMetadata {
-        groups: document.groups.clone(),
-        ..BlockMetadata::default()
-    };
-    for (path, token) in &document.tokens {
-        write!(output, "{indent}    ").ok();
-        if let Some(entry) = write_token(output, path, token, &resolved[path.as_str()])? {
-            metadata.tokens.insert(encode_path(path), entry);
-        }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.metadata.groups.is_empty()
+    }
+
+    pub(super) fn write_schema(&self, output: &mut String, schema: &str) {
         output.push('\n');
-    }
-    if !metadata.groups.is_empty() || !metadata.tokens.is_empty() {
-        write!(output, "{indent}    {METADATA}: ").ok();
-        quote(output, &json::to_string(&metadata.to_value()));
-        output.push('\n');
-    }
-    output.push_str(indent);
-    output.push_str("}\n");
-    if theme.is_some() {
+        self.write_metadata(output);
+        writeln!(output, "export tokens {schema} {{").ok();
+        self.write_fields(output, schema, true);
         output.push_str("}\n");
     }
-    Ok(())
+
+    pub(super) fn write_mode(
+        &self,
+        output: &mut String,
+        name: &str,
+        base: Option<&Self>,
+    ) -> Result<(), Error> {
+        if name.trim().is_empty() {
+            return Err(invalid("", "expected a nonempty theme name"));
+        }
+        let name = theme_name(name);
+        if base.is_some_and(|base| {
+            base.fields
+                .iter()
+                .map(|(path, field)| (path, field.ty))
+                .eq(self.fields.iter().map(|(path, field)| (path, field.ty)))
+        }) {
+            output.push('\n');
+            self.write_metadata(output);
+            writeln!(output, "export theme {name} for {SCHEMA} {{").ok();
+            self.write_fields(output, SCHEMA, false);
+            output.push_str("}\n");
+        } else {
+            // Modes with different slot shapes need their own typed schema.
+            let schema = encode_name(MODE_SCHEMA, &name);
+            self.write_schema(output, &schema);
+            writeln!(output, "\nexport theme {name} for {schema} {{}}").ok();
+        }
+        Ok(())
+    }
+
+    fn write_metadata(&self, output: &mut String) {
+        if !self.metadata.groups.is_empty() || !self.metadata.tokens.is_empty() {
+            output.push_str(METADATA);
+            quote(output, &json::to_string(&self.metadata.to_value()));
+            output.push('\n');
+        }
+    }
+
+    fn write_fields(&self, output: &mut String, schema: &str, typed: bool) {
+        let mut open = Vec::<&str>::new();
+        for (path, field) in &self.fields {
+            let segments: Vec<_> = path.split('.').collect();
+            let Some((&leaf, groups)) = segments.split_last() else {
+                continue;
+            };
+            let common = open.iter().zip(groups).take_while(|(a, b)| a == b).count();
+            close_groups(output, &mut open, common);
+            for &group in &groups[common..] {
+                output.push_str(&"    ".repeat(open.len() + 1));
+                write_key(output, group);
+                output.push_str(" {\n");
+                open.push(group);
+            }
+            output.push_str(&"    ".repeat(open.len() + 1));
+            write_key(output, leaf);
+            if typed {
+                write!(output, ": {}", field.ty).ok();
+            }
+            output.push_str(" = ");
+            if field.alias {
+                write!(output, "${schema}").ok();
+            }
+            writeln!(output, "{}", field.value).ok();
+        }
+        close_groups(output, &mut open, 0);
+    }
+}
+
+fn close_groups(output: &mut String, open: &mut Vec<&str>, depth: usize) {
+    while open.len() > depth {
+        output.push_str(&"    ".repeat(open.len()));
+        output.push_str("}\n");
+        open.pop();
+    }
+}
+
+fn write_key(output: &mut String, key: &str) {
+    if is_value_name(key) {
+        output.push_str(key);
+    } else {
+        quote(output, key);
+    }
 }
 
 fn write_token(
-    output: &mut String,
     path: &str,
     token: &Token,
     resolved: &ResolvedToken<'_>,
-) -> Result<Option<TokenMetadata>, Error> {
-    write!(output, "{}: ", encode_path(path)).ok();
+) -> Result<(AuthoredField, Option<TokenMetadata>), Error> {
+    let mut output = String::new();
     let kind = resolved.kind;
     let reference = Reference::read(&token.value, path)?;
     let mut metadata = TokenMetadata {
@@ -197,22 +287,30 @@ fn write_token(
         ..TokenMetadata::default()
     };
     if let Some(target) = resolved.alias {
-        write!(output, "$({})", encode_path(target)).ok();
+        for key in target.split('.') {
+            if is_value_name(key) {
+                write!(output, ".{key}").ok();
+            } else {
+                output.push('[');
+                quote(&mut output, key);
+                output.push(']');
+            }
+        }
         if matches!(reference, Some(Reference::Pointer(_))) {
             metadata.original = Some(token.value.clone());
         }
     } else {
         match value::project(kind, &resolved.value, path)? {
-            Projection::Number(number) => output.push_str(&number.to_string()),
+            Projection::Number(number) => output.push_str(&number.fret_literal()),
             Projection::Text(text)
                 if matches!(kind, Kind::Color | Kind::Dimension | Kind::Duration) =>
             {
                 output.push_str(&text);
             }
-            Projection::Text(text) => quote(output, &text),
+            Projection::Text(text) => quote(&mut output, &text),
             Projection::Json => {
                 metadata.json = true;
-                quote(output, &json::to_string(&token.value));
+                quote(&mut output, &json::to_string(&token.value));
             }
         }
         if !metadata.json {
@@ -224,277 +322,687 @@ fn write_token(
             if keep_preview
                 || kind == Kind::Color
                 || matches!(kind, Kind::FontFamily | Kind::FontWeight) && !token.value.is_number()
+                || value::uses_exponent(kind, &token.value)
             {
                 metadata.original = Some(token.value.clone());
             }
         }
     }
-    Ok((!metadata.properties.is_empty()
+    let keep = !metadata.properties.is_empty()
         || metadata.original.is_some()
         || metadata.pointer_property
-        || metadata.json)
-        .then_some(metadata))
-}
-
-pub(super) fn read(
-    blueprint: &UiBlueprint,
-    source: Option<&str>,
-    theme: Option<&str>,
-) -> Result<Document, Error> {
-    let mut base = Layer::default();
-    let mut has_tokens = false;
-    for node in &blueprint.declarations {
-        match node.tag.as_str() {
-            "tokens" => {
-                base.block(blueprint, node)?;
-                has_tokens = true;
-            }
-            "import" if source.is_some() => return Err(unresolved_import(node)),
-            _ => {}
-        }
-    }
-    let mut overlay = Layer::default();
-    if let Some(theme) = theme {
-        let mut found = false;
-        for layer in blueprint.declarations("theme").filter(|layer| {
-            layer
-                .arg(0)
-                .and_then(BlueprintEntry::as_str)
-                .is_some_and(|name| {
-                    let name = blueprint.canonical_name(layer.span.file_id, name);
-                    name == theme || name == theme_name(theme) || display_theme_name(&name) == theme
-                })
-        }) {
-            found = true;
-            for node in &layer.children {
-                match node.tag.as_str() {
-                    "tokens" => overlay.block(blueprint, node)?,
-                    "import" if source.is_some() => return Err(unresolved_import(node)),
-                    "style" | "layer" | "import" => {}
-                    _ => overlay.token(blueprint, node)?,
-                }
-            }
-        }
-        if !found {
-            return Err(invalid("", format!("unknown theme {theme:?}")));
-        }
-    } else if !has_tokens {
-        return Err(invalid(
-            "",
-            "expected a top-level tokens block or a selected theme",
-        ));
-    }
-
-    let mut document = Document::default();
-    let mut active = BTreeMap::new();
-    for layer in [&base, &overlay] {
-        for (path, properties) in &layer.groups {
-            document
-                .groups
-                .entry(path.clone())
-                .or_default()
-                .extend(properties.clone());
-        }
-        for (path, (name, node)) in &layer.tokens {
-            if let Some((previous, _, _)) = active.insert(path, (name, *node, layer)) {
-                check_collision(path, previous, name)?;
-            }
-        }
-    }
-    let names: BTreeSet<&str> = active.values().map(|(name, _, _)| name.as_str()).collect();
-    for (path, (_, node, layer)) in active.iter() {
-        let file = node.span.file_id;
-        let text =
-            source.or_else(|| std::str::from_utf8(blueprint.source_snapshot(file)?.bytes()).ok());
-        let kind = layer
-            .file_groups
-            .get(&file)
-            .map(|groups| super::inherited_kind(groups, path))
-            .transpose()?
-            .flatten();
-        let merged_kind = document.inherited_kind(path)?;
-        let token = read_token(
-            blueprint,
-            text,
-            &names,
-            path,
-            node,
-            TokenRead {
-                inherited: kind,
-                merged_kind,
-                metadata: layer.metadata.get(&(file, node.tag.as_str())),
-            },
-        )?;
-        document.tokens.insert((*path).clone(), token);
-    }
-    Ok(document)
-}
-
-fn unresolved_import(node: &BlueprintNode) -> Error {
-    let uri = node
-        .arg(0)
-        .and_then(BlueprintEntry::as_str)
-        .unwrap_or_default();
-    invalid(uri, "unresolved import: use fret_to_dtcg_with_provider")
-}
-
-fn check_collision(path: &str, previous: &str, name: &str) -> Result<(), Error> {
-    if previous != name {
-        return Err(invalid(
-            path,
-            format!("decoded name collision between {previous:?} and {name:?}"),
-        ));
-    }
-    Ok(())
+        || metadata.json;
+    let field = AuthoredField {
+        ty: kind.fret_type(),
+        value: output,
+        alias: resolved.alias.is_some(),
+    };
+    Ok((field, keep.then_some(metadata)))
 }
 
 #[derive(Default)]
-struct Layer<'a> {
-    groups: BTreeMap<String, Object>,
-    file_groups: BTreeMap<u32, BTreeMap<String, Object>>,
-    tokens: BTreeMap<String, (String, &'a BlueprintNode)>,
-    metadata: BTreeMap<(u32, &'a str), TokenMetadata>,
+struct Scope {
+    namespace: String,
+    names: BTreeMap<String, usize>,
+    exports: BTreeMap<String, usize>,
 }
 
-impl<'a> Layer<'a> {
-    fn block(&mut self, blueprint: &UiBlueprint, block: &'a BlueprintNode) -> Result<(), Error> {
-        if let Some(metadata) = block
-            .children
-            .iter()
-            .find(|node| node.tag.trim_start_matches('$') == METADATA)
-        {
-            let raw = metadata
-                .arg(0)
-                .and_then(BlueprintEntry::as_str)
-                .ok_or_else(|| invalid(METADATA, "expected a metadata string"))?;
-            let metadata = BlockMetadata::from_str(raw)
-                .map_err(|error| invalid(METADATA, format!("invalid metadata JSON: {error}")))?;
-            let file = block.span.file_id;
-            let scope = blueprint.namespace(file).replace("::", ".");
-            let declaring = self.file_groups.entry(file).or_default();
-            for (path, properties) in metadata.groups {
-                validate_path(&path, true)?;
-                let path = qualify(&scope, &path);
-                declaring
-                    .entry(path.clone())
-                    .or_default()
-                    .extend(properties.clone());
-                self.groups.entry(path).or_default().extend(properties);
+struct Layer {
+    uri: AssetUri,
+    scope: usize,
+    name: String,
+    theme: Option<Theme>,
+    fields: BTreeMap<String, Field>,
+    metadata: Option<BlockMetadata>,
+}
+
+struct Theme {
+    schema: String,
+    base: Option<String>,
+}
+
+struct Field {
+    ty: Option<String>,
+    expr: ast::Expr,
+}
+
+#[derive(Default)]
+pub(super) struct Interchange {
+    scopes: Vec<Scope>,
+    layers: Vec<Layer>,
+    visits: BTreeMap<(AssetUri, String), usize>,
+}
+
+impl Interchange {
+    pub(super) fn new(
+        root: &AssetUri,
+        modules: &BTreeMap<AssetUri, Module>,
+    ) -> Result<Self, Error> {
+        let mut graph = Self::default();
+        graph.load_scope(root, "", modules)?;
+        Ok(graph)
+    }
+
+    fn load_scope(
+        &mut self,
+        uri: &AssetUri,
+        namespace: &str,
+        modules: &BTreeMap<AssetUri, Module>,
+    ) -> Result<usize, Error> {
+        let identity = (uri.clone(), namespace.to_owned());
+        if let Some(&scope) = self.visits.get(&identity) {
+            return Ok(scope);
+        }
+        if self.scopes.len() >= 256 {
+            return Err(invalid(uri.as_str(), "too many imported token namespaces"));
+        }
+        let scope = self.scopes.len();
+        self.visits.insert(identity, scope);
+        self.scopes.push(Scope {
+            namespace: namespace.to_owned(),
+            ..Scope::default()
+        });
+        let module = &modules[uri];
+        for item in module.syntax.items() {
+            let node = item.syntax().clone();
+            let exported = item.visibility().is_some();
+            if let Some(tokens) = ast::Tokens::cast(node.clone()) {
+                let name = required_name(tokens.name())?;
+                let id = self.add_layer(&tokens, uri, scope, &name, None)?;
+                self.bind(scope, name, id, exported)?;
+                if let Some(alias) = tokens.alias() {
+                    self.bind(scope, name_text(&alias), id, exported)?;
+                }
+                continue;
             }
-            for token in &block.children {
-                if let Some(entry) = metadata.tokens.get(token.tag.trim_start_matches('$')) {
-                    self.metadata
-                        .insert((file, token.tag.as_str()), entry.clone());
+            if let Some(theme) = ast::Theme::cast(node.clone()) {
+                let name = required_name(theme.name())?;
+                let target = Theme {
+                    schema: required_name(theme.schema())?,
+                    base: theme.base().as_ref().map(name_text),
+                };
+                let id = self.add_layer(&theme, uri, scope, &name, Some(target))?;
+                self.bind(scope, name, id, exported)?;
+                continue;
+            }
+            let (path, alias, selection) = if let Some(import) = ast::Import::cast(node.clone()) {
+                (
+                    import.source(),
+                    import.namespace_alias(),
+                    import.selection(),
+                )
+            } else if let Some(reexport) = ast::Reexport::cast(node) {
+                (reexport.source(), None, reexport.selection())
+            } else {
+                continue;
+            };
+            let Some(path) = path.and_then(|p| decode_string_literal(p.text())) else {
+                continue;
+            };
+            let alias = alias.as_ref().map(name_text);
+            let imported_namespace = alias
+                .as_ref()
+                .map_or_else(|| namespace.to_owned(), |alias| join(namespace, alias));
+            let imported = self.load_scope(&module.imports[&path], &imported_namespace, modules)?;
+            if let Some(alias) = alias {
+                let exports = self.scopes[imported].exports.clone();
+                let schemas: BTreeSet<_> = exports
+                    .values()
+                    .filter(|&&id| self.layers[id].theme.is_none())
+                    .copied()
+                    .collect();
+                for (name, id) in exports {
+                    self.bind(scope, format!("{alias}::{name}"), id, exported)?;
+                }
+                if schemas.len() == 1
+                    && let Some(&id) = schemas.first()
+                {
+                    self.bind(scope, alias, id, exported)?;
+                }
+            } else if let Some(selection) = selection {
+                for item in selection.items() {
+                    let name = required_name(item.name())?;
+                    if let Some(&id) = self.scopes[imported].exports.get(&name) {
+                        let alias = item.alias().as_ref().map_or(name, name_text);
+                        self.bind(scope, alias, id, exported)?;
+                    }
+                }
+            } else {
+                for (name, id) in self.scopes[imported].exports.clone() {
+                    self.bind(scope, name, id, exported)?;
                 }
             }
         }
-        for token in &block.children {
-            if token.tag.trim_start_matches('$') != METADATA {
-                self.token(blueprint, token)?;
+        Ok(scope)
+    }
+
+    fn bind(&mut self, scope: usize, name: String, id: usize, exported: bool) -> Result<(), Error> {
+        let scope = &mut self.scopes[scope];
+        if let Some(previous) = scope.names.insert(name.clone(), id)
+            && previous != id
+        {
+            return Err(invalid(&name, "duplicate token or theme declaration"));
+        }
+        if exported {
+            scope.exports.insert(name, id);
+        }
+        Ok(())
+    }
+
+    fn add_layer(
+        &mut self,
+        node: &impl AstNode,
+        uri: &AssetUri,
+        scope: usize,
+        name: &str,
+        theme: Option<Theme>,
+    ) -> Result<usize, Error> {
+        let mut fields = BTreeMap::new();
+        read_fields(node.syntax(), "", &mut fields)?;
+        let metadata = node
+            .doc_comments()
+            .iter()
+            .find_map(|comment| comment.text().strip_prefix(METADATA).map(str::to_owned));
+        let metadata = metadata
+            .map(|raw| {
+                let raw = decode_string_literal(&raw)
+                    .ok_or_else(|| invalid(name, "expected a metadata string"))?;
+                BlockMetadata::from_str(&raw)
+                    .map_err(|error| invalid(name, format!("invalid metadata JSON: {error}")))
+            })
+            .transpose()?;
+        let id = self.layers.len();
+        self.layers.push(Layer {
+            uri: uri.clone(),
+            scope,
+            name: name.to_owned(),
+            theme,
+            fields,
+            metadata,
+        });
+        Ok(id)
+    }
+
+    pub(super) fn has_base(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| layer.theme.is_none() && !mode_schema(&layer.name))
+    }
+
+    pub(super) fn theme_names(&self) -> impl Iterator<Item = String> + '_ {
+        self.layers
+            .iter()
+            .filter(|layer| layer.theme.is_some())
+            .map(|layer| self.theme_name(layer))
+    }
+
+    fn theme_name(&self, layer: &Layer) -> String {
+        let local = layer
+            .name
+            .strip_prefix(ESCAPED_THEME)
+            .and_then(decode_segment)
+            .filter(|name| theme_name(name) == layer.name)
+            .unwrap_or_else(|| layer.name.clone());
+        let scope = &self.scopes[layer.scope].namespace;
+        if scope.is_empty() {
+            local
+        } else {
+            format!("{}::{local}", scope.replace('.', "::"))
+        }
+    }
+
+    fn theme_chain(&self, name: &str) -> Result<(usize, Vec<usize>), Error> {
+        let mut matches = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| layer.theme.is_some() && self.theme_name(layer) == name);
+        let (id, _) = matches
+            .next()
+            .ok_or_else(|| invalid("", format!("unknown theme {name:?}")))?;
+        if matches.next().is_some() {
+            return Err(invalid(name, "ambiguous theme name"));
+        }
+        self.theme_chain_from(id, name)
+    }
+
+    fn theme_chain_from(&self, mut id: usize, name: &str) -> Result<(usize, Vec<usize>), Error> {
+        let schema_of = |layer: &Layer, theme: &Theme| {
+            self.scopes[layer.scope]
+                .names
+                .get(&theme.schema)
+                .copied()
+                .filter(|&id| self.layers[id].theme.is_none())
+                .ok_or_else(|| invalid(name, format!("unknown token schema {:?}", theme.schema)))
+        };
+        let mut schema = None;
+        let mut chain = Vec::new();
+        while let Some(theme) = &self.layers[id].theme {
+            if chain.contains(&id) {
+                return Err(invalid(name, "circular theme inheritance"));
+            }
+            chain.push(id);
+            let layer = &self.layers[id];
+            let target = schema_of(layer, theme)?;
+            if schema
+                .replace(target)
+                .is_some_and(|previous| previous != target)
+            {
+                return Err(invalid(
+                    name,
+                    "a theme must extend a theme for the same schema",
+                ));
+            }
+            let Some(base) = &theme.base else {
+                chain.reverse();
+                return Ok((target, chain));
+            };
+            id = *self.scopes[layer.scope]
+                .names
+                .get(base)
+                .ok_or_else(|| invalid(name, format!("unknown base theme {base:?}")))?;
+        }
+        Err(invalid(name, "expected a base theme"))
+    }
+
+    pub(super) fn color_layers(
+        &self,
+        mut color_literal: impl FnMut(&str) -> Option<Color>,
+    ) -> Result<Vec<ColorLayer>, Error> {
+        let visible: BTreeSet<_> = self.scopes[0].names.values().copied().collect();
+        let mut layers = Vec::new();
+        let mut light = BTreeSet::new();
+        for &id in &visible {
+            let layer = &self.layers[id];
+            if layer.theme.is_some() {
+                let name = self.theme_name(layer);
+                let (schema, chain) = self.theme_chain_from(id, &name)?;
+                if layer.name == "light" {
+                    light.insert(schema);
+                }
+                let high_contrast = layer.name == "high_contrast";
+                let name = if high_contrast {
+                    name.replace("high_contrast", "high-contrast")
+                } else {
+                    name
+                };
+                layers.push(self.color_layer(
+                    schema,
+                    &chain,
+                    name,
+                    high_contrast,
+                    &mut color_literal,
+                ));
+            }
+        }
+        let mut base = Vec::new();
+        for id in visible {
+            let layer = &self.layers[id];
+            if layer.theme.is_none() && !light.contains(&id) {
+                base.push(self.color_layer(id, &[], "base".to_owned(), false, &mut color_literal));
+            }
+        }
+        base.extend(layers);
+        Ok(base)
+    }
+
+    fn color_layer(
+        &self,
+        schema: usize,
+        chain: &[usize],
+        theme: String,
+        high_contrast: bool,
+        color_literal: &mut impl FnMut(&str) -> Option<Color>,
+    ) -> ColorLayer {
+        let base = &self.layers[schema];
+        let scope = &self.scopes[base.scope].namespace;
+        let namespace = scope.replace('.', "::");
+        let mut slots = BTreeMap::new();
+        for (path, field) in &base.fields {
+            if field.ty.as_deref() != Some("Color") {
+                continue;
+            }
+            let (layer, expr) = self.effective_expr(schema, path, chain);
+            let range = expr.syntax().range();
+            let mut root = expr.syntax();
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            let (line, column) = position(root.text(), range.start);
+            let color = self.resolve_color(schema, path, schema, chain, color_literal, 0);
+            slots.insert(
+                path.clone(),
+                ColorSlot {
+                    uri: layer.uri.clone(),
+                    start: range.start,
+                    end: range.end,
+                    line,
+                    column,
+                    color,
+                },
+            );
+        }
+        ColorLayer {
+            theme,
+            high_contrast,
+            namespace,
+            slots,
+        }
+    }
+
+    fn effective_expr(&self, schema: usize, path: &str, chain: &[usize]) -> (&Layer, &ast::Expr) {
+        chain
+            .iter()
+            .rev()
+            .map(|&id| &self.layers[id])
+            .find_map(|layer| Some((layer, &layer.fields.get(path)?.expr)))
+            .unwrap_or_else(|| {
+                let base = &self.layers[schema];
+                (base, &base.fields[path].expr)
+            })
+    }
+
+    fn resolve_color(
+        &self,
+        schema: usize,
+        path: &str,
+        themed_schema: usize,
+        chain: &[usize],
+        color_literal: &mut impl FnMut(&str) -> Option<Color>,
+        depth: usize,
+    ) -> Option<Color> {
+        if depth >= MAX_REFERENCE_DEPTH {
+            return None;
+        }
+        let chain_for_slot = if schema == themed_schema { chain } else { &[] };
+        let (layer, expr) = self.effective_expr(schema, path, chain_for_slot);
+        match expr {
+            ast::Expr::Token(query) => {
+                let (target, path) = self.reference_target(layer.scope, path, query).ok()?;
+                self.resolve_color(
+                    target,
+                    &path,
+                    themed_schema,
+                    chain,
+                    color_literal,
+                    depth + 1,
+                )
+            }
+            _ => color_literal(expr.syntax().text().trim()),
+        }
+    }
+
+    pub(super) fn read(&self, theme: Option<&str>) -> Result<Document, Error> {
+        let (selected, themes) = match theme {
+            Some(name) => {
+                let (selected, themes) = self.theme_chain(name)?;
+                (Some(selected), themes)
+            }
+            None if !self.has_base() => {
+                return Err(invalid("", "expected a token schema or a selected theme"));
+            }
+            None => (None, Vec::new()),
+        };
+        let mut document = Document::default();
+        let mut active = BTreeMap::new();
+        let mode_scope = selected
+            .map(|id| &self.layers[id])
+            .filter(|layer| mode_schema(&layer.name))
+            .map(|layer| layer.scope);
+        for (id, layer) in self.layers.iter().enumerate() {
+            if layer.theme.is_none()
+                && (!mode_schema(&layer.name) || Some(id) == selected)
+                && !(layer.name == SCHEMA && Some(layer.scope) == mode_scope)
+            {
+                self.apply_layer(&mut document, &mut active, id, id)?;
+            }
+        }
+        if let Some(schema) = selected {
+            for id in themes {
+                self.apply_layer(&mut document, &mut active, schema, id)?;
+            }
+        }
+        for (path, (schema, layer, local)) in &active {
+            let token = self.read_token(&document, path, *schema, *layer, local)?;
+            document.tokens.insert(path.clone(), token);
+        }
+        Ok(document)
+    }
+
+    fn apply_layer<'a>(
+        &'a self,
+        document: &mut Document,
+        active: &mut BTreeMap<String, (usize, usize, &'a str)>,
+        schema: usize,
+        id: usize,
+    ) -> Result<(), Error> {
+        let scope = &self.scopes[self.layers[schema].scope].namespace;
+        let layer = &self.layers[id];
+        if let Some(metadata) = &layer.metadata {
+            for (path, properties) in &metadata.groups {
+                validate_path(path, true)?;
+                document
+                    .groups
+                    .entry(qualify(scope, path))
+                    .or_default()
+                    .extend(properties.clone());
+            }
+        }
+        for path in layer.fields.keys() {
+            if !self.layers[schema].fields.contains_key(path) {
+                return Err(invalid(path, "theme overrides an undeclared slot"));
+            }
+            let qualified = qualify(scope, path);
+            if active
+                .insert(qualified.clone(), (schema, id, path))
+                .is_some_and(|(prior, _, _)| prior != schema)
+            {
+                return Err(invalid(
+                    &qualified,
+                    "token schemas have overlapping DTCG paths",
+                ));
             }
         }
         Ok(())
     }
 
-    fn token(&mut self, blueprint: &UiBlueprint, node: &'a BlueprintNode) -> Result<(), Error> {
-        let name = qualified_source_token(blueprint, node.span.file_id, &node.tag);
-        let path = decode_symbol(&name)?;
-        if let Some((previous, _)) = self.tokens.insert(path.clone(), (name.clone(), node)) {
-            check_collision(&path, &previous, &name)?;
-        }
-        Ok(())
-    }
-}
-
-struct TokenRead<'a> {
-    inherited: Option<Kind>,
-    merged_kind: Option<Kind>,
-    metadata: Option<&'a TokenMetadata>,
-}
-
-fn read_token(
-    blueprint: &UiBlueprint,
-    source: Option<&str>,
-    names: &BTreeSet<&str>,
-    path: &str,
-    node: &BlueprintNode,
-    context: TokenRead<'_>,
-) -> Result<Token, Error> {
-    let entry = node
-        .arg(0)
-        .filter(|_| node.arg(1).is_none() && node.children.is_empty())
-        .ok_or_else(|| invalid(path, "expected exactly one token value"))?;
-    let default = TokenMetadata::default();
-    let metadata = context.metadata.unwrap_or(&default);
-    let mut properties = metadata.properties.clone();
-    let original = metadata.original.as_ref();
-    let preview = metadata.preview.as_ref();
-    let namespace = blueprint.namespace(entry.span.file_id);
-    let value = if let PropExpr::Token(target) = &entry.value {
-        let canonical = qualified_source_token(blueprint, entry.span.file_id, target);
-        let symbol = if names.contains(canonical.as_str()) {
-            canonical.as_str()
-        } else if names.contains(target.as_str()) {
-            target.as_str()
-        } else {
-            decode_symbol(&canonical)?;
-            return Err(invalid(path, format!("unknown token {canonical:?}")));
-        };
-        let target = decode_symbol(symbol)?;
-        if let Some(original) = original
-            && let Some(Reference::Pointer(pointer)) = Reference::read(original, path)?
-            && let Some(previous) = pointer.token_path()
-        {
-            if namespace.is_empty() && previous == target {
-                original.clone()
+    fn read_token(
+        &self,
+        document: &Document,
+        path: &str,
+        schema: usize,
+        id: usize,
+        local: &str,
+    ) -> Result<Token, Error> {
+        let base = &self.layers[schema];
+        let layer = &self.layers[id];
+        let field = &layer.fields[local];
+        let scope = &self.scopes[base.scope].namespace;
+        let ty = base.fields[local].ty.as_deref().unwrap_or_default();
+        let metadata = layer.metadata.as_ref().or(base.metadata.as_ref());
+        let empty = TokenMetadata::default();
+        let token_metadata = metadata
+            .and_then(|block| block.tokens.get(local))
+            .unwrap_or(&empty);
+        let mut properties = token_metadata.properties.clone();
+        let original = token_metadata.original.as_ref();
+        let preview = token_metadata.preview.as_ref();
+        let value = if let ast::Expr::Token(query) = &field.expr {
+            let target = self.read_reference(layer.scope, path, query)?;
+            if let Some(original) = original
+                && let Some(Reference::Pointer(pointer)) = Reference::read(original, path)?
+                && let Some(previous) = pointer.token_path()
+            {
+                if scope.is_empty() && previous == target {
+                    original.clone()
+                } else {
+                    pointer.retarget(&target).as_value()
+                }
             } else {
-                pointer.retarget(&target).as_value()
+                Value::from(format!("{{{target}}}"))
             }
         } else {
-            Value::from(format!("{{{target}}}"))
-        }
-    } else {
-        let expected = Kind::declared(&properties, path)?.or(context.inherited);
-        let (kind, mut value) = if metadata.json {
-            let kind =
-                expected.ok_or_else(|| invalid(path, "a JSON token requires a DTCG type"))?;
-            let raw = entry
-                .as_str()
-                .ok_or_else(|| invalid(path, "expected a quoted JSON payload"))?;
-            (
-                kind,
-                json::from_str(raw)
-                    .map_err(|error| invalid(path, format!("invalid token JSON: {error}")))?,
-            )
-        } else {
-            read_literal(source, entry, expected, original, preview, path)?
+            let inherited = metadata
+                .map(|block| super::inherited_kind(&block.groups, local))
+                .transpose()?
+                .flatten();
+            let expected = Kind::declared(&properties, path)?
+                .or(inherited.filter(|kind| kind.fret_type() == ty));
+            let (kind, mut value) = if token_metadata.json {
+                let kind =
+                    expected.ok_or_else(|| invalid(path, "a JSON token requires a DTCG type"))?;
+                let raw = literal_string(&field.expr)
+                    .ok_or_else(|| invalid(path, "expected a quoted JSON payload"))?;
+                (
+                    kind,
+                    json::from_str(&raw)
+                        .map_err(|error| invalid(path, format!("invalid token JSON: {error}")))?,
+                )
+            } else {
+                read_literal(ty, &field.expr, expected, original, preview, path)?
+            };
+            if expected.is_none()
+                || document.inherited_kind(path)? != Some(kind) && !properties.contains_key("$type")
+            {
+                properties.insert("$type".into(), Value::from(kind.as_str()));
+            }
+            if let Some(original) = original {
+                if let Some(preview) = preview
+                    && matches!(
+                        Reference::read(original, path)?,
+                        Some(Reference::Pointer(_))
+                    )
+                    && (value == *original
+                        || value::project(kind, &value, path)?
+                            == value::project(kind, preview, path)?)
+                {
+                    value = original.clone();
+                } else if value::uses_exponent(kind, original)
+                    && value::project(kind, original, path)?.literal()
+                        == Some(field.expr.syntax().text().trim().to_owned())
+                {
+                    value = original.clone();
+                }
+            }
+            if !scope.is_empty() {
+                qualify_references(&mut value, &scope.replace('.', "::"), path)?;
+            }
+            value
         };
-        if expected.is_none()
-            || context.merged_kind != Some(kind) && !properties.contains_key("$type")
-        {
-            properties.insert("$type".into(), Value::from(kind.as_str()));
+        let pointer_property = token_metadata.pointer_property && value.get("$ref").is_some();
+        Ok(Token {
+            properties,
+            value,
+            pointer_property,
+        })
+    }
+
+    fn read_reference(
+        &self,
+        scope: usize,
+        path: &str,
+        query: &ast::Query,
+    ) -> Result<String, Error> {
+        let (id, tail) = self.reference_target(scope, path, query)?;
+        Ok(qualify(
+            &self.scopes[self.layers[id].scope].namespace,
+            &tail,
+        ))
+    }
+
+    fn reference_target(
+        &self,
+        scope: usize,
+        path: &str,
+        query: &ast::Query,
+    ) -> Result<(usize, String), Error> {
+        let target = query
+            .path()
+            .ok_or_else(|| invalid(path, "expected a token path"))?;
+        let head = target
+            .head()
+            .map(|part| part.text().to_owned())
+            .collect::<Vec<_>>()
+            .join("::");
+        if matches!(head.as_str(), "env" | "view") {
+            return Err(invalid(path, "expected a local .fret token path"));
         }
-        if let (Some(original), Some(preview)) = (original, preview)
-            && matches!(
-                Reference::read(original, path)?,
-                Some(Reference::Pointer(_))
-            )
-            && (value == *original
-                || value::project(kind, &value, path)? == value::project(kind, preview, path)?)
-        {
-            value = original.clone();
+        let unknown = || invalid(path, format!("unknown token {}", query.syntax().text()));
+        let id = *self.scopes[scope].names.get(&head).ok_or_else(unknown)?;
+        let layer = &self.layers[id];
+        let tail = target
+            .segments()
+            .map(|segment| {
+                match segment {
+                    ast::TokenSegment::Field(key) => {
+                        key.identifier().map(|token| token.text().to_owned())
+                    }
+                    ast::TokenSegment::StringIndex(token) => decode_string_literal(token.text()),
+                }
+                .ok_or_else(|| invalid(path, "invalid token query segment"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(".");
+        if layer.theme.is_some() || !layer.fields.contains_key(&tail) {
+            return Err(unknown());
         }
-        if !namespace.is_empty() {
-            qualify_references(&mut value, namespace, path)?;
+        Ok((id, tail))
+    }
+}
+
+fn read_fields(
+    node: &SyntaxNode,
+    prefix: &str,
+    fields: &mut BTreeMap<String, Field>,
+) -> Result<(), Error> {
+    let mut keys = BTreeSet::new();
+    for child in node.children() {
+        let (key, value, ty) = match child.kind() {
+            SyntaxKind::TokenField => {
+                let field = ast::TokenField::cast(child.clone())
+                    .ok_or_else(|| invalid(prefix, "expected a token field"))?;
+                (field.key(), field.value(), field.type_expr())
+            }
+            SyntaxKind::ThemeField => {
+                let field = ast::ThemeField::cast(child.clone())
+                    .ok_or_else(|| invalid(prefix, "expected a theme field"))?;
+                (field.key(), field.value(), None)
+            }
+            SyntaxKind::TokenGroup => (
+                ast::TokenGroup::cast(child.clone()).and_then(|group| group.key()),
+                None,
+                None,
+            ),
+            SyntaxKind::ThemeGroup => (
+                ast::ThemeGroup::cast(child.clone()).and_then(|group| group.key()),
+                None,
+                None,
+            ),
+            _ => continue,
+        };
+        let key = key
+            .and_then(|key| key.spelling())
+            .and_then(|token| {
+                if token.kind() == SyntaxKind::Ident {
+                    Some(token.text().to_owned())
+                } else {
+                    decode_string_literal(token.text())
+                }
+            })
+            .ok_or_else(|| invalid(prefix, "expected a token key"))?;
+        let path = join(prefix, &key);
+        super::validate_name(&key, &path)?;
+        if !keys.insert(key) {
+            return Err(invalid(&path, "duplicate token or group key"));
         }
-        value
-    };
-    let pointer_property = metadata.pointer_property && value.get("$ref").is_some();
-    Ok(Token {
-        properties,
-        value,
-        pointer_property,
-    })
+        if let Some(expr) = value {
+            let ty = ty.map(|ty| ty.syntax().text().trim().to_owned());
+            fields.insert(path, Field { ty, expr });
+        } else {
+            read_fields(&child, &path, fields)?;
+        }
+    }
+    Ok(())
 }
 
 fn qualify_references(value: &mut Value, namespace: &str, path: &str) -> Result<(), Error> {
@@ -521,76 +1029,84 @@ fn qualify_references(value: &mut Value, namespace: &str, path: &str) -> Result<
     Ok(())
 }
 
+fn literal_string(expr: &ast::Expr) -> Option<String> {
+    let ast::Expr::Literal(literal) = expr else {
+        return None;
+    };
+    decode_string_literal(literal.value()?.text())
+}
+
 fn read_literal(
-    source: Option<&str>,
-    entry: &BlueprintEntry,
+    ty: &str,
+    expr: &ast::Expr,
     expected: Option<Kind>,
     original: Option<&Value>,
     preview: Option<&Value>,
     path: &str,
 ) -> Result<(Kind, Value), Error> {
-    use Kind::*;
-    let (kind, value) = match &entry.value {
-        PropExpr::Literal(UiValue::Color(color)) => {
-            let [r, g, b, a] = color.to_array().map(f64::from);
-            let [r, g, b] =
-                [r, g, b].map(|linear| value::byte_channel(value::linear_to_srgb(linear)));
-            let rgba = [r, g, b, value::byte_channel(a)];
-            let color = match original {
-                Some(original) => value::edited_color(
-                    rgba,
-                    value::rgba(preview.unwrap_or(original), path)?,
-                    original,
-                ),
-                _ => value::color_json(rgba),
-            };
-            (Color, color)
-        }
-        PropExpr::Expression(raw) => (
-            Color,
-            value::read_color_expression(raw, path)?
-                .ok_or_else(|| invalid(path, "expected a literal or a bare token reference"))?,
-        ),
-        PropExpr::Literal(UiValue::Length(_)) => {
-            let value = literal_unit(source, entry, &["px", "rem"])?
-                .ok_or_else(|| invalid(path, "dimension unit must be px or rem"))?;
-            (Dimension, value)
-        }
-        PropExpr::Literal(UiValue::I64(number)) => {
-            number_token((*number).into(), expected, original)
-        }
-        PropExpr::Literal(UiValue::U64(number)) => {
-            number_token((*number).into(), expected, original)
-        }
-        PropExpr::Literal(UiValue::F64(number)) => {
-            if let Some(quantity) = literal_unit(source, entry, &["ms", "s"])? {
-                (Duration, quantity)
+    let raw = expr.syntax().text().trim();
+    let invalid_value = || invalid(path, "expected a typed literal or a bare token reference");
+    let (kind, value) = match ty {
+        "Color" => {
+            let color = if let Some(color) = Color::from_hex(raw) {
+                let [r, g, b, a] = color.to_array().map(f64::from);
+                let [r, g, b] =
+                    [r, g, b].map(|linear| value::byte_channel(value::linear_to_srgb(linear)));
+                let rgba = [r, g, b, value::byte_channel(a)];
+                match original {
+                    Some(original) => value::edited_color(
+                        rgba,
+                        value::rgba(preview.unwrap_or(original), path)?,
+                        original,
+                    ),
+                    _ => value::color_json(rgba),
+                }
             } else {
-                let number = entry_source(source, entry)
-                    .and_then(|source| source.parse::<json::Number>().ok())
-                    .or_else(|| json::Number::from_f64(*number))
-                    .ok_or_else(|| invalid(path, "expected a finite number"))?;
-                number_token(number, expected, original)
+                value::read_color_expression(raw, path)?.ok_or_else(invalid_value)?
+            };
+            (Kind::Color, color)
+        }
+        "Length" => (
+            Kind::Dimension,
+            quantity(raw, &["px", "rem"])
+                .ok_or_else(|| invalid(path, "dimension unit must be px or rem"))?,
+        ),
+        "Duration" => (
+            Kind::Duration,
+            quantity(raw, &["ms", "s"])
+                .ok_or_else(|| invalid(path, "duration unit must be ms or s"))?,
+        ),
+        "Int" | "Number" => {
+            let number = read_number(raw).ok_or_else(invalid_value)?;
+            if expected == Some(Kind::FontWeight) {
+                let value = match original {
+                    Some(original) if matches!(value::weight(original, ""), Ok(weight) if weight.as_f64() == number.as_f64()) => {
+                        original.clone()
+                    }
+                    _ => Value::Number(number),
+                };
+                (Kind::FontWeight, value)
+            } else {
+                (Kind::Number, Value::Number(number))
             }
         }
-        _ => {
-            let text = entry
-                .as_str()
-                .ok_or_else(|| invalid(path, "expected a literal or a bare token reference"))?;
+        "String" => {
+            let text = literal_string(expr).ok_or_else(invalid_value)?;
             match expected {
-                Some(FontFamily) => {
+                Some(Kind::FontFamily) => {
                     let original = preview.or(original);
                     let value = if original.is_some_and(Value::is_string) {
                         Value::from(text)
                     } else {
-                        value::read_family(text, original.is_some_and(Value::is_array), path)?
+                        value::read_family(&text, original.is_some_and(Value::is_array), path)?
                     };
-                    (FontFamily, value)
+                    (Kind::FontFamily, value)
                 }
-                Some(kind @ (FontWeight | StrokeStyle)) => (kind, Value::from(text)),
-                _ => (String, Value::from(text)),
+                Some(kind @ (Kind::FontWeight | Kind::StrokeStyle)) => (kind, Value::from(text)),
+                _ => (Kind::String, Value::from(text)),
             }
         }
+        _ => return Err(invalid_value()),
     };
     if expected.is_some_and(|expected| expected != kind) {
         return Err(invalid(path, "token value does not match its DTCG type"));
@@ -598,63 +1114,25 @@ fn read_literal(
     Ok((kind, value))
 }
 
-fn number_token(number: Number, kind: Option<Kind>, original: Option<&Value>) -> (Kind, Value) {
-    match kind {
-        Some(Kind::Dimension) => (
-            Kind::Dimension,
-            json::obj([
-                ("value", Value::Number(number)),
-                ("unit", Value::from("px")),
-            ]),
-        ),
-        Some(Kind::Duration) => (
-            Kind::Duration,
-            json::obj([
-                ("value", Value::Number(number)),
-                ("unit", Value::from("ms")),
-            ]),
-        ),
-        Some(Kind::FontWeight) => {
-            let value = match original {
-                Some(original) if matches!(value::weight(original, ""), Ok(weight) if weight.as_f64() == number.as_f64()) => {
-                    original.clone()
-                }
-                _ => Value::Number(number),
-            };
-            (Kind::FontWeight, value)
-        }
-        _ => (Kind::Number, Value::Number(number)),
-    }
+fn read_number(raw: &str) -> Option<Number> {
+    let text = raw.replace('_', "");
+    text.parse::<Number>()
+        .ok()
+        .or_else(|| text.parse::<f64>().ok().and_then(Number::from_f64))
 }
 
-fn literal_unit(
-    source: Option<&str>,
-    entry: &BlueprintEntry,
-    units: &[&str],
-) -> Result<Option<Value>, Error> {
-    let Some(raw) = entry_source(source, entry) else {
-        return Ok(None);
+fn quantity(raw: &str, units: &[&str]) -> Option<Value> {
+    let (number, unit) = if raw == "0" {
+        (raw, *units.first()?)
+    } else {
+        units
+            .iter()
+            .find_map(|unit| raw.strip_suffix(unit).map(|number| (number, *unit)))?
     };
-    for &unit in units {
-        if let Some(number) = raw.strip_suffix(unit) {
-            let numeric = number
-                .parse::<Number>()
-                .ok()
-                .or_else(|| number.parse::<f64>().ok().and_then(Number::from_f64));
-            if let Some(number) = numeric {
-                return Ok(Some(json::obj([
-                    ("value", Value::Number(number)),
-                    ("unit", Value::from(unit)),
-                ])));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn entry_source<'a>(source: Option<&'a str>, entry: &BlueprintEntry) -> Option<&'a str> {
-    let start = entry.span.start;
-    source?.get(start..start.checked_add(entry.span.len)?)
+    Some(json::obj([
+        ("value", Value::Number(read_number(number)?)),
+        ("unit", Value::from(unit)),
+    ]))
 }
 
 fn quote(output: &mut String, text: &str) {
@@ -667,7 +1145,7 @@ fn quote(output: &mut String, text: &str) {
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
             ch if ch.is_control()
-                || matches!(ch, '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
+                || matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
             {
                 write!(output, "\\u{{{:x}}}", u32::from(ch)).ok();
             }
@@ -677,116 +1155,58 @@ fn quote(output: &mut String, text: &str) {
     output.push('"');
 }
 
-fn valid_token_segment(name: &str) -> bool {
-    name.starts_with(|ch: char| ch.is_ascii_lowercase())
-        && name.split('-').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        })
+fn required_name(name: Option<ast::Name>) -> Result<String, Error> {
+    name.as_ref()
+        .map(name_text)
+        .ok_or_else(|| invalid("", "expected a declaration name"))
 }
 
-fn encoded_segment(name: &str, reserved_root: bool) -> bool {
-    !valid_token_segment(name)
-        || name.starts_with(ESCAPED_NAME)
-        || name == METADATA
-        || reserved_root && matches!(name, "env" | "locale")
+fn name_text(name: &ast::Name) -> String {
+    name.segments()
+        .map(|token| token.text().to_owned())
+        .collect::<Vec<_>>()
+        .join("::")
 }
 
 fn theme_name(name: &str) -> String {
-    if name.starts_with(|ch: char| ch.is_ascii_lowercase())
-        && name.split('_').all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        })
+    if !name.starts_with('_')
         && !name.starts_with(ESCAPED_THEME)
-        && !matches!(name, "true" | "false" | "null")
+        && is_value_name(name)
+        && !matches!(
+            name,
+            "let"
+                | "if"
+                | "else"
+                | "match"
+                | "for"
+                | "in"
+                | "when"
+                | "as"
+                | "part"
+                | "export"
+                | "override"
+                | "slot"
+                | "fill"
+                | "on"
+                | "set"
+                | "emit"
+                | "provide"
+                | "consume"
+                | "command_context"
+        )
     {
-        return name.to_owned();
+        name.to_owned()
+    } else {
+        encode_name(ESCAPED_THEME, name)
     }
-    let mut encoded = ESCAPED_THEME.to_owned();
+}
+
+fn encode_name(prefix: &str, name: &str) -> String {
+    let mut encoded = prefix.to_owned();
     for byte in name.bytes() {
         write!(encoded, "{byte:02x}").ok();
     }
     encoded
-}
-
-pub(super) fn display_theme_name(name: &str) -> String {
-    let (scope, local) = name.rsplit_once("::").unwrap_or(("", name));
-    let decoded = local.strip_prefix(ESCAPED_THEME).and_then(decode_segment);
-    match decoded.filter(|decoded| theme_name(decoded) == local) {
-        Some(decoded) if scope.is_empty() => decoded,
-        Some(decoded) => format!("{scope}::{decoded}"),
-        None => name.to_owned(),
-    }
-}
-
-fn encode_path(path: &str) -> String {
-    let mut output = String::new();
-    for (index, name) in path.split('.').enumerate() {
-        if index > 0 {
-            output.push('.');
-        }
-        if encoded_segment(name, index == 0 && path.contains('.')) {
-            output.push_str(ESCAPED_NAME);
-            for byte in name.bytes() {
-                write!(output, "{byte:02x}").ok();
-            }
-        } else {
-            output.push_str(name);
-        }
-    }
-    output
-}
-
-fn decode_path(path: &str) -> Result<String, Error> {
-    if path.starts_with("env.") || path.starts_with("locale.") {
-        return Err(invalid(path, "expected a local .fret token path"));
-    }
-    let mut output = String::new();
-    for (index, name) in path.split('.').enumerate() {
-        if index > 0 {
-            output.push('.');
-        }
-        let decoded = name.strip_prefix(ESCAPED_NAME).and_then(decode_segment);
-        let segment = decoded.as_deref().filter(|name| {
-            super::validate_name(name, path).is_ok()
-                && encoded_segment(name, index == 0 && path.contains('.'))
-        });
-        output.push_str(segment.unwrap_or(name));
-    }
-    validate_path(&output, false)?;
-    Ok(output)
-}
-
-fn qualified_source_token(blueprint: &UiBlueprint, file_id: u32, raw: &str) -> String {
-    let local = raw.strip_prefix('$').unwrap_or(raw);
-    let namespace = blueprint.namespace(file_id);
-    if namespace.is_empty() || local.starts_with("env.") || local.starts_with("locale.") {
-        format!("${local}")
-    } else {
-        format!("${namespace}::{local}")
-    }
-}
-
-fn decode_symbol(symbol: &str) -> Result<String, Error> {
-    let name = symbol.strip_prefix('$').unwrap_or(symbol);
-    if let Some((namespace, local)) = name.rsplit_once("::") {
-        let namespace = namespace.replace("::", ".");
-        return Ok(qualify(&namespace, &decode_path(local)?));
-    }
-    decode_path(name)
-}
-
-fn qualify(scope: &str, path: &str) -> String {
-    if path.is_empty() {
-        scope.to_owned()
-    } else {
-        super::join(scope, path)
-    }
 }
 
 fn decode_segment(text: &str) -> Option<String> {
@@ -803,4 +1223,18 @@ fn decode_segment(text: &str) -> Option<String> {
         .map(|index| u8::from_str_radix(&text[index..index + 2], 16).ok())
         .collect::<Option<Vec<_>>>()?;
     String::from_utf8(bytes).ok()
+}
+
+fn mode_schema(name: &str) -> bool {
+    name.strip_prefix(MODE_SCHEMA)
+        .and_then(decode_segment)
+        .is_some()
+}
+
+fn qualify(scope: &str, path: &str) -> String {
+    if path.is_empty() {
+        scope.to_owned()
+    } else {
+        join(scope, path)
+    }
 }

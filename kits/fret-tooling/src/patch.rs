@@ -14,9 +14,9 @@ use crate::{Source, TextEdit, sha256};
 use super::catalog::TagScope;
 
 pub use impact::{
-    AbiChange, CascadeChange, CascadeRule, CascadeState, CascadeTier, Change, PatchImpactReport,
-    PatchPreview, PrivacyChange, ReloadDecision, ReloadEvidence, ReloadResetReason,
-    ReloadResources, ReloadSurvivor, preview_patch_impact,
+    AbiChange, Change, PatchImpactReport, PatchPreview, PresentationChange, PrivacyChange,
+    ReloadDecision, ReloadEvidence, ReloadResetReason, ReloadResources, ReloadSurvivor,
+    preview_patch_impact, preview_patch_impact_with,
 };
 pub use plan::{patch_declaration_digest, plan_patch};
 
@@ -32,11 +32,6 @@ macro_rules! roles {
         impl PatchRole {
             fn matches(self, node: &SyntaxNode) -> bool {
                 match self {
-                    Self::StyleFacts => node.kind() == K::StandaloneBlock
-                        && address::key(node).as_deref() == Some("style-facts"),
-                    Self::Fact => node.kind() == K::StyleFact
-                        || node.kind() == K::DirectiveAttachment
-                            && address::key(node).as_deref() == Some("fact"),
                     Self::RichTextInlineList => plan::is_rich_text_inline_list(node),
                     Self::RichTextInline => plan::is_rich_text_inline(node),
                     _ => node.kind() == match self { $(Self::$role => K::$kind),+ },
@@ -53,22 +48,44 @@ macro_rules! roles {
 roles!(
     Module => Module,
     Import => Import,
-    Template => Template,
+    Reexport => Reexport,
+    Component => Component,
+    CompParams => CompParams,
+    ComponentBody => ComponentBody,
     Param => Param,
+    SkinParam => SkinParam,
     State => State,
     Computed => Computed,
     Extern => Extern,
     Action => Action,
     Node => Node,
+    NodeBody => NodeBody,
+    Actuals => Actuals,
     Actual => Actual,
+    RootSpread => RootSpread,
     Property => Property,
+    Tokens => Tokens,
+    TokenField => TokenField,
+    TokenGroup => TokenGroup,
     Theme => Theme,
-    LayerBlock => LayerBlock,
-    SharedStyle => SharedStyle,
-    InlineStyle => InlineStyle,
+    ThemeField => ThemeField,
+    ThemeGroup => ThemeGroup,
+    Skin => Skin,
+    SkinBody => SkinBody,
+    SkinLeafBody => SkinLeafBody,
+    SkinSpread => SkinSpread,
+    PartSkin => PartSkin,
+    WhenBlock => WhenBlock,
+    ModOverride => ModOverride,
+    ModBody => ModBody,
+    ModPart => ModPart,
+    ModPartBody => ModPartBody,
     Keyframes => Keyframes,
     Frame => Frame,
     Slot => Slot,
+    Body => Body,
+    ElseNode => ElseNode,
+    FillSlot => FillSlot,
     IfNode => IfNode,
     ForNode => ForNode,
     MatchNode => MatchNode,
@@ -83,28 +100,19 @@ roles!(
     CommandContext => CommandContext,
     ContextEntry => ContextEntry,
     DirectiveAttachment => DirectiveAttachment,
-    StandaloneBlock => StandaloneBlock,
-    StandaloneLeaf => StandaloneLeaf,
+    Directive => Directive,
+    DeclSuffix => DeclSuffix,
     EnumDecl => Enum,
     RecordDecl => Struct,
     Choreography => Choreo,
     TransitionEdge => Edge,
-    StyleFacts => StandaloneBlock,
-    Fact => StyleFact,
     RichTextInline => RecordField,
     RichTextInlineList => RecordExpr,
     RecordField => RecordField,
+    PartSpec => PartSpec,
     ExportPart => ExportPart,
+    OverridePart => OverridePart,
 );
-
-/// An explicitly qualified style address. `None` denotes module scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StyleAddress {
-    pub theme: Option<String>,
-    pub layer: String,
-    pub rule_anchor: String,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,7 +187,15 @@ impl PatchSnapshot {
         let scopes: Vec<_> = self
             .tag_scopes
             .iter()
-            .map(|(uri, scope)| (uri, &scope.package, &scope.aliases, &scope.imports))
+            .map(|(uri, scope)| {
+                (
+                    uri,
+                    &scope.package,
+                    &scope.aliases,
+                    &scope.imports,
+                    &scope.import_packages,
+                )
+            })
             .collect();
         let pinned = (&self.entry, revisions, &self.context, descriptors, scopes);
         sha256(&serde_json::to_vec(&pinned).expect("snapshot metadata is JSON serializable"))
@@ -187,8 +203,7 @@ impl PatchSnapshot {
 }
 
 /// Physical document and named declaration (`$module` for the module itself).
-/// Use a lexical handle/anchor chain, a style address, or a node-only CST path
-/// from the root. Paths are valid only under the batch's exact baseline.
+/// Use a lexical handle chain or a node-only CST path from the root. Paths are valid only under the batch's exact baseline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchTarget {
@@ -199,8 +214,6 @@ pub struct PatchTarget {
     pub site: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<Vec<usize>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub style: Option<StyleAddress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,7 +242,9 @@ pub struct PatchExpect {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PatchPropertySlot {
+    /// A property in a skin, `when`, part or frame. Dot segments address record fields.
     Bare { property: String },
+    /// A named node argument. Dot segments address record fields within its value.
     Actual { property: String },
 }
 

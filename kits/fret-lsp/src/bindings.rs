@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use fret_data::asset::AssetProvider;
-use fret_syntax::SyntaxKind as K;
+use fret_syntax::ast::{Action, AstNode, Extern};
 use fret_tooling::{
     ByteSpan, Position, Source,
     semantic::{DocumentIndex, Symbol, SymbolKind},
@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::{
     files::{Files, canonical_path, is_rust_source, is_source, raw_file_path, read_text},
-    syntax::{bytes, tokens},
+    syntax::bytes,
 };
 
 #[derive(Debug)]
@@ -162,16 +162,20 @@ fn wire_name(index: &DocumentIndex, symbol: &Symbol) -> Option<String> {
     if !matches!(symbol.kind, SymbolKind::Extern | SymbolKind::Action) {
         return None;
     }
-    let declaration = index.parse().root().children().find(|node| {
-        matches!(node.kind(), K::Extern | K::Action)
-            && bytes(node.range()) == symbol.declaration.bytes
-    })?;
-    tokens(&declaration)
-        .find(|token| matches!(token.kind(), K::String | K::Raw))
-        .map_or_else(
-            || Some(symbol.name.clone()),
-            |token| fret_syntax::decode_string_literal(token.text()),
-        )
+    let declaration = index
+        .parse()
+        .root()
+        .children()
+        .find(|node| bytes(node.range()) == symbol.declaration.bytes)?;
+    let host_name = match symbol.kind {
+        SymbolKind::Extern => Extern::cast(declaration)?.host_name(),
+        SymbolKind::Action => Action::cast(declaration)?.host_name(),
+        _ => return None,
+    };
+    host_name.map_or_else(
+        || Some(symbol.name.clone()),
+        |token| fret_syntax::decode_string_literal(token.text()),
+    )
 }
 
 fn same_binding_name(left: &str, right: &str) -> bool {

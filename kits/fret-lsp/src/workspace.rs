@@ -7,11 +7,10 @@ use std::{
 
 use fret_data::{
     asset::{AssetProvider, AssetUri},
-    schema::{DescriptorCatalog, EngineSchemaManifest},
+    schema::EngineSchemaManifest,
 };
 use fret_tooling::{
     ByteSpan, Diagnostic as Issue, Severity, Source, TextEdit,
-    catalog::standard_descriptor_catalog,
     diagnostics::DiagnosticTag as IssueTag,
     semantic::{DocumentIndex, RenameDocument, RenameError, plan_rename_with_catalog},
 };
@@ -30,8 +29,8 @@ use tower_lsp_server::{
 use crate::{
     bindings::read_index,
     files::{
-        BuiltinSources, Files, canonical_path, is_rust_source, is_source, lock_path, raw_file_path,
-        read_text,
+        BuiltinSources, Files, canonical_path, catalog_path, is_rust_source, is_source, lock_path,
+        raw_file_path, read_text,
     },
     index::Location as SymbolLocation,
     positions::{apply_changes, document_edit, offset, range, span},
@@ -55,7 +54,7 @@ pub(crate) struct Workspace {
     open: BTreeMap<Uri, OpenDocument>,
     published: BTreeMap<Uri, Report>,
     builtin_sources: Arc<BuiltinSources>,
-    pub(crate) catalog: DescriptorCatalog,
+    explicit_catalog: Option<PathBuf>,
     engine_manifest: Option<EngineSchemaManifest>,
     generation: u64,
     capabilities: EditCapabilities,
@@ -82,14 +81,14 @@ pub(crate) struct Publication {
 }
 
 impl Workspace {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(explicit_catalog: Option<PathBuf>) -> Self {
         Self {
             folders: BTreeMap::new(),
             projects: BTreeMap::new(),
             open: BTreeMap::new(),
             published: BTreeMap::new(),
             builtin_sources: Arc::default(),
-            catalog: standard_descriptor_catalog(),
+            explicit_catalog,
             engine_manifest: None,
             generation: 0,
             capabilities: EditCapabilities::default(),
@@ -208,10 +207,14 @@ impl Workspace {
     }
 
     pub(crate) fn disk_changed(&mut self, uris: Vec<Uri>) -> Vec<Publication> {
+        let catalog_changed = |path: &Path| {
+            catalog_path(path)
+                || self.explicit_catalog.as_deref() == Some(path)
+                || self.projects.values().any(|project| project.catalog_input() == Some(path))
+        };
         let dirty: BTreeSet<_> = uris
             .iter()
             .filter_map(raw_file_path)
-            .filter(|path| is_source(path) || lock_path(path))
             .flat_map(|raw| {
                 let canonical = canonical_path(&raw);
                 // Also invalidate an import when a watched symlink changes its target.
@@ -222,11 +225,12 @@ impl Workspace {
                     .map(|(parent, name)| parent.join(name));
                 [Some(raw), lexical, canonical].into_iter().flatten()
             })
+            .filter(|path| is_source(path) || lock_path(path) || catalog_changed(path))
             .collect();
         if dirty.is_empty() {
             return Vec::new();
         }
-        let reset = dirty.iter().any(|path| lock_path(path));
+        let reset = dirty.iter().any(|path| lock_path(path) || catalog_changed(path));
         self.refresh(dirty, reset)
     }
 
@@ -254,10 +258,21 @@ impl Workspace {
         self.projects.retain(|root, _| active.contains_key(root));
         for (root, docs) in active {
             let initial = !self.projects.contains_key(&root);
-            let project = self
-                .projects
-                .entry(root.clone())
-                .or_insert_with(|| Project::new(root, self.builtin_sources.clone()));
+            let workspace = self
+                .folders
+                .values()
+                .filter(|path| root.starts_with(path))
+                .max_by_key(|path| path.components().count())
+                .unwrap_or(&root)
+                .clone();
+            let project = self.projects.entry(root.clone()).or_insert_with(|| {
+                Project::new(
+                    root,
+                    workspace,
+                    self.builtin_sources.clone(),
+                    self.explicit_catalog.as_deref(),
+                )
+            });
             let (affected, changed) = project.refresh(&overlays, &dirty, initial);
             for (client_uri, open) in docs {
                 let Some(uri) = project.files.logical(&open.path).filter(|_| !open.desynced) else {
@@ -284,13 +299,8 @@ impl Workspace {
                 if !initial && !affected.contains(&uri) && !traced {
                     continue;
                 }
-                let (issues, dependencies) = project.inspect(
-                    &uri,
-                    &open.source,
-                    &overlays,
-                    &self.catalog,
-                    self.engine_manifest.as_ref(),
-                );
+                let (issues, dependencies) =
+                    project.inspect(&uri, &open.source, &overlays, self.engine_manifest.as_ref());
                 let mut diagnostics = Vec::new();
                 let mut fixes = Vec::new();
                 self.generation += 1;
@@ -445,7 +455,7 @@ impl Workspace {
         let files = if let Some(project) = self.projects.get(&root) {
             &project.files
         } else {
-            standalone = Files::new(root.clone(), self.builtin_sources.clone());
+            standalone = Files::new(root.clone(), &root, self.builtin_sources.clone());
             &standalone
         };
         let mut locations = Vec::new();
@@ -532,13 +542,8 @@ impl Workspace {
                     .projects
                     .get_mut(&root)
                     .expect("active document project");
-                let (issues, _) = project.inspect(
-                    &entry,
-                    &source,
-                    &overlays,
-                    &self.catalog,
-                    self.engine_manifest.as_ref(),
-                );
+                let (issues, _) =
+                    project.inspect(&entry, &source, &overlays, self.engine_manifest.as_ref());
                 issues
                     .into_iter()
                     .filter_map(|fresh_issue| {
@@ -807,11 +812,11 @@ impl Workspace {
         let (scopes, projections): (Vec<_>, Vec<_>) = project
             .index
             .projections()
-            .map(|(uri, projection)| (project.index.scope(uri, &self.catalog), projection))
+            .map(|(uri, projection)| (project.index.scope(uri, project.catalog()), projection))
             .unzip();
         plan_rename_with_catalog(
             &projections,
-            &self.catalog,
+            project.catalog(),
             &scopes,
             index.uri(),
             index.revision(),

@@ -126,7 +126,7 @@ impl PreviewProbe<'_> {
 
     pub(super) fn focus(&mut self, key: Option<&str>) -> Result<bool, BlueprintError> {
         let root = self.input.root;
-        let target = key.and_then(|key| self.runtime.tree.find_by_key(root, key));
+        let target = key.and_then(|key| self.node_for_key(key));
         if key.is_some() && target.is_none() {
             return Ok(false);
         }
@@ -146,6 +146,13 @@ impl PreviewProbe<'_> {
                 return Ok(false);
             }
         }
+    }
+
+    pub(super) fn node_for_key(&self, key: &str) -> Option<fret_core::NodeId> {
+        self.runtime
+            .tree
+            .find_by_key(self.input.root, key)
+            .or_else(|| self.mounted.named_node(key))
     }
 
     pub(super) fn key(&mut self, code: KeyCode) -> Result<(), BlueprintError> {
@@ -215,19 +222,27 @@ mod tests {
     fn tab_dismisses_the_open_menu_and_continues_from_its_trigger() {
         let blueprint = parse_blueprint(
             r#"@fret(1)
-state open: Bool = false
-template Main {
-    col {
-        menu {
-            open <=> open
-            button("Menu") @part(trigger) { key: "trigger"; width: 80px; height: 24px }
-            col @part(content) {
-                key: "panel"
-                width: 100px
-                menu_item @part(entry) { key: "item"; aria-label: "Item"; height: 24px }
-            }
+component Item(...root: Props<Layout, A11y>) wraps headless::MenuItem {
+    row &item(...root, h: 24px, a11y_label: "Item") { text("Item") }
+}
+
+component Popup() wraps headless::Menu {
+    state open: Bool = false
+    col &menu(open <=> open) @portal_host(space: .local, clip: .surface, modal: .surface) {
+        row &trigger(key: "menu_button", w: 80px, h: 24px, a11y_label: "Menu") as part trigger {
+            text("Menu")
         }
-        button("After") { key: "after"; width: 80px; height: 24px }
+        col(key: "panel", w: 100px) as part content @portal(to: &menu)
+            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+            Item() as part entry
+        }
+    }
+}
+
+export component Main() {
+    col {
+        Popup()
+        button &after(w: 80px, h: 24px, a11y_label: "After") { text("After") }
     }
 }
 "#,
@@ -265,7 +280,7 @@ template Main {
             work: None,
         };
         probe.settle(3).unwrap();
-        assert!(probe.focus(Some("trigger")).unwrap());
+        assert!(probe.focus(Some("menu_button")).unwrap());
         let stroke = KeyStroke::logical(KeyCode::Enter, Default::default());
         for event in [
             InputEvent::KeyDown {
@@ -284,7 +299,7 @@ template Main {
         }
         probe.settle(3).unwrap();
         assert!(probe.runtime.tree.surface_layers(root).next().is_some());
-        let item = probe.runtime.tree.find_by_key(root, "item").unwrap();
+        let item = probe.mounted.named_node("item").unwrap();
         assert_eq!(probe.runtime.tree.focused(), Some(item));
         assert!(probe.focus(Some("after")).unwrap());
         probe.settle(3).unwrap();
@@ -295,7 +310,7 @@ template Main {
     fn samples_frame_requests_before_consuming_them() {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let mut mounted = parse_blueprint("@fret(1)\ntemplate Main { box {} }\n")
+        let mut mounted = parse_blueprint("@fret(1)\nexport component Main() { frame {} }\n")
             .unwrap()
             .compile(&[])
             .unwrap()

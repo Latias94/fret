@@ -8,17 +8,18 @@ use fret_data::{
     asset::{
         AssetProvider, AssetRef, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
     },
-    patch::{CompiledModule, CustomTagSpec},
+    patch::CompiledModule,
     schema::DescriptorCatalog,
 };
 use fret_tooling::{
     Applicability, Diagnostic, ProjectSchema, Severity, Source, SourceOverlay, apply_fixes,
-    catalog::{TagScope, standard_descriptor_catalog},
+    catalog::{ProjectCatalog, ProjectCatalogError, TagScope},
     check_blueprint, check_error,
     diagnostics::{
-        BlueprintChecks, SourceDiagnostic, distinct_compiler_diagnostics, projection_diagnostics,
-        source_diagnostics,
+        SourceDiagnostic, deprecation_diagnostics, distinct_compiler_diagnostics,
+        projection_diagnostics, source_diagnostics,
     },
+    project::ProjectCompilation,
     semantic::{DocumentIndex, Projection},
     sha256,
 };
@@ -93,29 +94,29 @@ impl Report {
 pub(super) fn run(
     input: &Path,
     sources: &Sources,
-    tags: &[CustomTagSpec],
     entry: Option<&str>,
     options: Options,
 ) -> CliResult<bool> {
-    let (mut files, path) = sources.resolve(input)?;
+    let (mut files, path) = match sources.resolve(input) {
+        Ok(files) => files,
+        Err(error) => {
+            let error = error.downcast::<ProjectCatalogError>()?;
+            let diagnostic = error.diagnostic(&error.path.to_string_lossy());
+            write_diagnostics(options.format, &[diagnostic], false)?;
+            return Ok(false);
+        }
+    };
     let (uris, project) = files.project_uris(&path)?;
+    let catalog = files.catalog();
     let mut provider = files.provider()?;
     let report = if options.fix {
-        fix(
+        fix(&files, &mut *provider, &uris, project, entry, &options)?
+    } else {
+        inspect(
             &files,
             &mut *provider,
             &uris,
             project,
-            tags,
-            entry,
-            &options,
-        )?
-    } else {
-        inspect_with_policy(
-            &mut *provider,
-            &uris,
-            project,
-            tags,
             entry,
             options.schema_output.is_some(),
             options.policy().as_ref(),
@@ -123,14 +124,28 @@ pub(super) fn run(
     };
     let success = report.successful(options.deny_warnings);
     let schema_stdout = success && matches!(options.schema_output, Some(None));
-    match options.format {
+    write_diagnostics(options.format, &report.diagnostics, schema_stdout)?;
+    if success && let (Some(file), Some(schema)) = (options.schema_output, report.schema) {
+        let mut schema: serde_json::Value = serde_json::from_str(&schema.to_json()?)?;
+        schema["descriptor_catalog"] = serde_json::to_value(catalog.descriptors())?;
+        write_output(file.as_deref(), &serde_json::to_string_pretty(&schema)?)?;
+    }
+    Ok(success)
+}
+
+fn write_diagnostics(
+    format: Format,
+    diagnostics: &[Diagnostic],
+    schema_stdout: bool,
+) -> CliResult<()> {
+    match format {
         Format::Human => {
-            for item in &report.diagnostics {
+            for item in diagnostics {
                 eprintln!("{item}");
             }
         }
         Format::Compact => {
-            for item in &report.diagnostics {
+            for item in diagnostics {
                 if schema_stdout {
                     eprintln!("{}", item.compact());
                 } else {
@@ -139,38 +154,133 @@ pub(super) fn run(
             }
         }
         Format::Json => {
-            let output = Diagnostic::render_json(&report.diagnostics)?;
+            let output = Diagnostic::render_json(diagnostics)?;
             if !schema_stdout {
                 println!("{output}");
-            } else if !report.diagnostics.is_empty() {
+            } else if !diagnostics.is_empty() {
                 eprintln!("{output}");
             }
         }
     }
-    if success && let (Some(file), Some(schema)) = (options.schema_output, report.schema) {
-        let mut schema: serde_json::Value = serde_json::from_str(&schema.to_json()?)?;
-        schema["descriptor_catalog"] = serde_json::to_value(standard_descriptor_catalog())?;
-        write_output(file.as_deref(), &serde_json::to_string_pretty(&schema)?)?;
-    }
-    Ok(success)
+    Ok(())
 }
 
 pub(super) fn inspect(
+    files: &Files,
     provider: &mut dyn AssetProvider,
     uris: &[AssetUri],
     project: bool,
-    tags: &[CustomTagSpec],
     entry: Option<&str>,
     schema: bool,
+    policy: Option<&SandboxPolicy>,
 ) -> CliResult<Report> {
-    inspect_with_policy(provider, uris, project, tags, entry, schema, None)
+    let package = if let [uri] = uris {
+        files.compile_entry(uri)?
+    } else {
+        files.compile_project()
+    };
+    if let Some(package) = package {
+        return inspect_package(
+            package,
+            files.catalog(),
+            provider.package_roots(),
+            uris,
+            entry,
+            schema,
+            policy,
+        );
+    }
+    inspect_sources_with_policy(
+        provider,
+        uris,
+        project,
+        files.catalog(),
+        entry,
+        schema,
+        policy,
+    )
 }
 
-fn inspect_with_policy(
+fn inspect_package(
+    package: ProjectCompilation,
+    catalog: &ProjectCatalog,
+    roots: &PackageRoots,
+    uris: &[AssetUri],
+    entry: Option<&str>,
+    schema: bool,
+    policy: Option<&SandboxPolicy>,
+) -> CliResult<Report> {
+    let mut diagnostics = project_diagnostics(&package, roots, catalog);
+    limit_package_warnings(&mut diagnostics, uris);
+    let mut schema =
+        schema.then(|| ProjectSchema::with_catalog(catalog.tags(), catalog.descriptors()));
+    if let Some(policy) = policy {
+        diagnostics.extend(fret_tooling::sandbox::preflight_sources(
+            package.sources.values().cloned(),
+            catalog.tags(),
+            policy,
+        ));
+    }
+    if (schema.is_some() || entry.is_some() || policy.is_some())
+        && !diagnostics
+            .iter()
+            .any(|item| item.severity == Severity::Error)
+        && let Some(blueprint) = package.blueprint()?
+    {
+        let compiled = blueprint.clone().compile(catalog.tags())?;
+        let manifest =
+            entry.map_or_else(|| compiled.manifest_all(), |name| compiled.manifest(name));
+        match manifest {
+            Ok(manifest) => {
+                if let Some(schema) = &mut schema {
+                    schema.add(&blueprint, &manifest);
+                }
+            }
+            Err(error) => diagnostics.extend(check_error(&error, "fret.toml", catalog.tags())),
+        }
+    } else if !diagnostics.iter().any(|item| item.severity == Severity::Error)
+        && let Some(schema) = &mut schema
+    {
+        for source in package.sources.values() {
+            schema.add_source(source.uri(), source.text())?;
+        }
+    }
+    sort_diagnostics(&mut diagnostics);
+    Ok(Report {
+        diagnostics,
+        schema,
+    })
+}
+
+pub(super) fn project_diagnostics(
+    package: &ProjectCompilation,
+    roots: &PackageRoots,
+    catalog: &ProjectCatalog,
+) -> Vec<Diagnostic> {
+    let paths: BTreeMap<_, _> = package.sources.iter().map(|(path, source)| (source.uri(), path)).collect();
+    let mut diagnostics = inspect_sources(
+        package
+            .sources
+            .values()
+            .map(|source| (source.uri(), source.text().as_bytes())),
+        roots,
+        catalog.descriptors(),
+        |uri, authored| {
+            let target = package.import_target(paths.get(uri)?, authored)?;
+            Some(target.uri().to_owned())
+        },
+    );
+    let compiler = distinct_compiler_diagnostics(&diagnostics, package.diagnostics.clone());
+    diagnostics.extend(compiler);
+    sort_diagnostics(&mut diagnostics);
+    diagnostics
+}
+
+fn inspect_sources_with_policy(
     provider: &mut dyn AssetProvider,
     uris: &[AssetUri],
     project: bool,
-    tags: &[CustomTagSpec],
+    catalog: &ProjectCatalog,
     entry: Option<&str>,
     schema: bool,
     policy: Option<&SandboxPolicy>,
@@ -184,6 +294,7 @@ fn inspect_with_policy(
         }
         let mut assets = CheckAssets {
             provider,
+            catalog,
             fetched: BTreeMap::new(),
             recovery: None,
         };
@@ -209,33 +320,27 @@ fn inspect_with_policy(
                     uri.as_str(),
                     "waiting for an imported asset",
                 ));
-                diagnostics.extend(assets.source_warnings());
+                diagnostics.extend(assets.source_diagnostics());
             }
             Err(error) => {
-                diagnostics.extend(assets.recover(&error, uri, tags));
-                diagnostics.extend(assets.source_warnings());
+                let compiler = assets.recover(&error, uri);
+                let source = assets.source_diagnostics();
+                diagnostics.extend(distinct_compiler_diagnostics(&source, compiler));
+                diagnostics.extend(source);
             }
         }
     }
-    let mut schema = schema.then(|| ProjectSchema::new(tags));
+    let tags = catalog.tags();
+    let mut schema = schema.then(|| ProjectSchema::with_catalog(tags, catalog.descriptors()));
     let mut entry_found = entry.is_none();
-    let mut checks = if entry.is_none() && policy.is_none() {
-        BlueprintChecks::with_library_palettes()
-    } else {
-        BlueprintChecks::default()
-    };
     for (uri, blueprint) in &candidates {
         if let Some(policy) = policy {
             diagnostics.extend(fret_tooling::sandbox::preflight(
                 blueprint, tags, policy, uri,
             ));
         }
-        let (compiled, compiler) = checks.check(blueprint, provider, tags);
-        diagnostics.extend(merge_source_diagnostics(
-            blueprint,
-            provider.package_roots(),
-            compiler,
-        ));
+        let (compiled, items) = inspect_blueprint(blueprint, provider, catalog);
+        diagnostics.extend(items);
         let Some(compiled) = compiled else {
             continue;
         };
@@ -256,17 +361,6 @@ fn inspect_with_policy(
             schema.add(blueprint, &compiled.manifest_all()?);
         }
     }
-    diagnostics.extend(checks.finish());
-    if !project && entry.is_none() {
-        for item in &mut diagnostics {
-            if item.message.starts_with("undefined token ")
-                || item.message.starts_with("token ") && item.message.contains("import visibility")
-            {
-                item.message
-                    .push_str("\nhelp: import a theme module or check via --entry");
-            }
-        }
-    }
     if !entry_found
         && !diagnostics
             .iter()
@@ -276,10 +370,19 @@ fn inspect_with_policy(
         let uri = uris.first().map_or("<entry>", AssetUri::as_str);
         diagnostics.push(Diagnostic::unresolved(
             uri,
-            format!("unknown template `{entry}`"),
+            format!("unknown component `{entry}`"),
         ));
     }
-    // Match the scope of the explicit check, including every package in a directory check.
+    limit_package_warnings(&mut diagnostics, uris);
+    sort_diagnostics(&mut diagnostics);
+    Ok(Report {
+        diagnostics,
+        schema,
+    })
+}
+
+// Dependency errors apply to every consumer; warnings belong to the explicitly checked packages.
+fn limit_package_warnings(diagnostics: &mut Vec<Diagnostic>, uris: &[AssetUri]) {
     let target_packages: BTreeSet<_> = uris.iter().filter_map(AssetUri::package_id).collect();
     diagnostics.retain(|item| {
         item.severity == Severity::Error
@@ -289,26 +392,24 @@ fn inspect_with_policy(
                     .is_none_or(|package| target_packages.contains(package))
             })
     });
+}
+
+fn sort_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
     diagnostics.sort_by(|a, b| {
         (&a.uri, a.span, a.severity, a.code, &a.message)
             .cmp(&(&b.uri, b.span, b.severity, b.code, &b.message))
     });
     diagnostics.dedup();
-    Ok(Report {
-        diagnostics,
-        schema,
-    })
 }
 
 pub(super) fn load_diagnostics(
     error: &BlueprintError,
     uri: &AssetUri,
-    tags: &[CustomTagSpec],
+    catalog: &ProjectCatalog,
 ) -> Vec<Diagnostic> {
-    let catalog = standard_descriptor_catalog();
-    let diagnostics = load_syntax_diagnostics(error, uri, &catalog);
+    let diagnostics = load_syntax_diagnostics(error, uri, catalog.descriptors());
     if diagnostics.is_empty() {
-        check_error(error, uri.as_str(), tags)
+        check_error(error, uri.as_str(), catalog.tags())
     } else {
         diagnostics
     }
@@ -366,18 +467,18 @@ fn convert_source_diagnostics(
 
 struct CheckAssets<'a> {
     provider: &'a mut dyn AssetProvider,
+    catalog: &'a ProjectCatalog,
     fetched: BTreeMap<String, AssetStatus>,
     recovery: Option<SyntaxRecovery>,
 }
 
 struct SyntaxRecovery {
-    catalog: DescriptorCatalog,
     damaged: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl CheckAssets<'_> {
-    fn source_warnings(&self) -> impl Iterator<Item = Diagnostic> {
+    fn source_diagnostics(&self) -> Vec<Diagnostic> {
         let sources = self
             .fetched
             .iter()
@@ -385,25 +486,16 @@ impl CheckAssets<'_> {
                 AssetStatus::Ready { bytes, .. } => Some((uri.as_str(), bytes.as_ref())),
                 _ => None,
             });
-        inspect_sources(sources, self.package_roots())
-            .into_iter()
-            .filter(|item| item.severity == Severity::Warning)
+        inspect_sources(sources, self.package_roots(), self.catalog.descriptors(), |_, _| None)
     }
 
-    fn recover(
-        &mut self,
-        error: &BlueprintError,
-        uri: &AssetUri,
-        tags: &[CustomTagSpec],
-    ) -> Vec<Diagnostic> {
-        let catalog = standard_descriptor_catalog();
-        let diagnostics = load_syntax_diagnostics(error, uri, &catalog);
+    fn recover(&mut self, error: &BlueprintError, uri: &AssetUri) -> Vec<Diagnostic> {
+        let diagnostics = load_syntax_diagnostics(error, uri, self.catalog.descriptors());
         if diagnostics.is_empty() {
-            return check_error(error, uri.as_str(), tags);
+            return check_error(error, uri.as_str(), self.catalog.tags());
         }
         self.recovery = Some(SyntaxRecovery {
             damaged: diagnostics.iter().map(|item| item.uri.clone()).collect(),
-            catalog,
             diagnostics,
         });
         // The same loader counts damaged sources as pending projections and keeps its graph limits.
@@ -414,7 +506,9 @@ impl CheckAssets<'_> {
             ..
         } = self.recovery.take().expect("active syntax recovery");
         match outcome {
-            Err(error) => diagnostics.extend(check_error(&error, uri.as_str(), tags)),
+            Err(error) => {
+                diagnostics.extend(check_error(&error, uri.as_str(), self.catalog.tags()))
+            }
             Ok(LoadOutcome::Pending { uris, .. })
                 if uris.iter().any(|uri| !damaged.contains(uri.as_str())) =>
             {
@@ -454,7 +548,7 @@ impl AssetProvider for CheckAssets<'_> {
         if let Some(recovery) = &mut self.recovery
             && let AssetStatus::Ready { bytes, .. } = &status
         {
-            let diagnostics = syntax_diagnostics(uri, bytes.as_ref(), &recovery.catalog);
+            let diagnostics = syntax_diagnostics(uri, bytes.as_ref(), self.catalog.descriptors());
             if !diagnostics.is_empty() {
                 recovery.damaged.insert(uri.to_owned());
                 recovery.diagnostics.extend(diagnostics);
@@ -472,18 +566,24 @@ impl AssetProvider for CheckAssets<'_> {
 pub(super) fn inspect_blueprint(
     blueprint: &UiBlueprint,
     provider: &mut dyn AssetProvider,
-    tags: &[CustomTagSpec],
+    catalog: &ProjectCatalog,
 ) -> (Option<std::sync::Arc<CompiledModule>>, Vec<Diagnostic>) {
-    let (compiled, compiler) = check_blueprint(blueprint, provider, tags);
+    let (compiled, compiler) = check_blueprint(blueprint, provider, catalog.tags());
     (
         compiled,
-        merge_source_diagnostics(blueprint, provider.package_roots(), compiler),
+        merge_source_diagnostics(
+            blueprint,
+            provider.package_roots(),
+            catalog.descriptors(),
+            compiler,
+        ),
     )
 }
 
 fn merge_source_diagnostics(
     blueprint: &UiBlueprint,
     roots: &PackageRoots,
+    catalog: &DescriptorCatalog,
     compiler: Vec<Diagnostic>,
 ) -> Vec<Diagnostic> {
     let sources = blueprint.source_snapshots.iter().map(|snapshot| {
@@ -492,16 +592,18 @@ fn merge_source_diagnostics(
             snapshot.bytes(),
         )
     });
-    let mut diagnostics = inspect_sources(sources, roots);
-    diagnostics.extend(distinct_compiler_diagnostics(&diagnostics, compiler));
+    let mut diagnostics = inspect_sources(sources, roots, catalog, |_, _| None);
+    let compiler = distinct_compiler_diagnostics(&diagnostics, compiler);
+    diagnostics.extend(compiler);
     diagnostics
 }
 
 fn inspect_sources<'a>(
     sources: impl Iterator<Item = (&'a str, &'a [u8])>,
     roots: &PackageRoots,
+    catalog: &DescriptorCatalog,
+    resolve: impl Fn(&str, &str) -> Option<String>,
 ) -> Vec<Diagnostic> {
-    let catalog = standard_descriptor_catalog();
     let mut documents = BTreeMap::new();
     for (uri, bytes) in sources {
         if let Ok(text) = std::str::from_utf8(bytes) {
@@ -518,6 +620,9 @@ fn inspect_sources<'a>(
                 .imports()
                 .iter()
                 .filter_map(|import| {
+                    if let Some(target) = resolve(index.uri(), &import.path) {
+                        return Some((import.path.clone(), target));
+                    }
                     let uri = uri.as_ref()?;
                     let target = roots
                         .resolve_ref(uri, &AssetRef::new(&import.path).ok()?)
@@ -530,11 +635,12 @@ fn inspect_sources<'a>(
         .collect();
     let mut diagnostics = Vec::new();
     for (projection, (_, bytes)) in projections.iter().zip(documents.values()) {
-        let scope = TagScope::for_document(projection.index, &catalog, |path| {
+        let scope = TagScope::for_document(projection.index, catalog, |path| {
             AssetUri::new(projection.imports.get(path)?).ok()
         });
-        let items = projection_diagnostics(projection, &projections, &catalog, &scope);
+        let items = projection_diagnostics(projection, &projections, catalog, &scope);
         diagnostics.extend(convert_source_diagnostics(projection.index, bytes, items));
+        diagnostics.extend(deprecation_diagnostics(projection, &projections));
     }
     diagnostics
 }
@@ -544,11 +650,11 @@ fn fix(
     provider: &mut dyn AssetProvider,
     uris: &[AssetUri],
     project: bool,
-    tags: &[CustomTagSpec],
     entry: Option<&str>,
     options: &Options,
 ) -> CliResult<Report> {
     let root = files.root();
+    let catalog = files.catalog();
     let mut originals = BTreeMap::new();
     let mut overlay = BTreeMap::<String, Source>::new();
     let mut applied = BTreeSet::new();
@@ -559,15 +665,32 @@ fn fix(
             provider,
             sources: &overlay,
         };
-        let report = inspect_with_policy(
-            &mut provider,
-            uris,
-            project,
-            tags,
-            entry,
-            options.schema_output.is_some(),
-            policy.as_ref(),
-        )?;
+        let schema = options.schema_output.is_some();
+        let package = files.compile_project_with(|path| {
+            let uri = files.project_uri(path).ok()?;
+            Some(overlay.get(uri.as_str())?.text().as_bytes().to_vec())
+        });
+        let report = if let Some(package) = package {
+            inspect_package(
+                package,
+                catalog,
+                provider.package_roots(),
+                uris,
+                entry,
+                schema,
+                policy.as_ref(),
+            )?
+        } else {
+            inspect_sources_with_policy(
+                &mut provider,
+                uris,
+                project,
+                catalog,
+                entry,
+                schema,
+                policy.as_ref(),
+            )?
+        };
         let mut edits = BTreeMap::<_, Vec<_>>::new();
         for item in report.diagnostics.iter().filter(|item| {
             !item.edits.is_empty()

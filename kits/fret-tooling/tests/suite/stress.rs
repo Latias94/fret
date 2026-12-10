@@ -7,16 +7,16 @@ use fret_data::{
     parse_blueprint,
     patch::{CompiledModule, MountOptions},
 };
-use fret_tooling::stress::{StressVariant, synthesize};
+use fret_tooling::stress::{StressVariant, parameter_fixture, synthesize};
 
 const ENTRY: &[u8] = br#"@fret(1)
-import "library.fret" as lib
-extern readonly records: List<lib::Record>? = "host.records"
+import "./library.fret" as lib
+extern readonly records: lib::Entries<lib::Record>? = "host.records"
 extern readonly visible: Bool = "host.visible"
 extern readonly secret passphrase: String = "host.passphrase"
-export template Main {
+export component Main() {
     col {
-        lib::RecordList(records: records)
+        lib::RecordList(records: records ?? [])
         lib::RecordList(records: [], heading: "Authored actual")
         if (visible) { text("Visible") }
     }
@@ -24,24 +24,23 @@ export template Main {
 "#;
 
 const LIBRARY: &[u8] = br#"@fret(1)
-export enum Status { Ready, Error(String) }
+export enum Status { Ready, Error(String), Progress(current: Int, total: Int) }
+export type Entries<T> = List<T>
 export struct Identity { code: String }
 export struct Record {
     identity: Identity
     label: String
     ordinal: u64
-    offset: Vec3
+    offset: (Number, Number, Number)
     width: Length
-    stats: Map<u64>
+    stats: List<u64>
     status: Status
     style: String = "default"
 }
-export template RecordList {
-    param records: List<Record>? = null
-    param heading: String = "Authored default"
+export component RecordList(records: List<Record> = [], heading: String = "Authored default") {
     col {
         text(heading)
-        for row in (records) key (row.identity.code) {
+        for row in records key row.identity.code {
             text(row.label)
         }
     }
@@ -101,21 +100,27 @@ fn typed_imported_records_mount_in_all_six_variants() {
         overflow.len()
     );
     assert!(matches!(field(&dense[0], "ordinal"), UiValue::U64(1)));
-    assert!(matches!(field(&dense[0], "offset"), UiValue::Vec3(_)));
+    assert_eq!(
+        field(&dense[0], "offset").as_list().unwrap(),
+        [0.625; 3].map(UiValue::F64),
+    );
     assert!(matches!(
         field(&dense[0], "width"),
         UiValue::Length(Length::Px(_))
     ));
     assert!(matches!(
-        field(field(&dense[0], "stats"), "sample-0001"),
+        field(&dense[0], "stats").as_list().unwrap()[0],
         UiValue::U64(1)
     ));
-    assert_eq!(field(&dense[0], "status").as_str(), Some("Ready"));
-    assert!(
-        field(field(&dense[1], "status"), "Error")
-            .as_str()
-            .is_some()
-    );
+    assert_eq!(field(&dense[0], "status"), &UiValue::U64(0));
+    let [UiValue::U64(1), error] = field(&dense[1], "status").as_list().unwrap() else {
+        panic!("expected the positional enum payload");
+    };
+    assert!(error.as_str().is_some());
+    let [UiValue::U64(2), progress] = field(&dense[2], "status").as_list().unwrap() else {
+        panic!("expected the named enum payload");
+    };
+    assert!(matches!(field(progress, "current"), UiValue::I64(3)));
     assert_eq!(field(&dense[0], "style").as_str(), Some("default"));
     assert_eq!(
         fixtures[2],
@@ -137,7 +142,7 @@ fn typed_imported_records_mount_in_all_six_variants() {
         let synthetic = store.get(secret).unwrap().as_str().unwrap();
         assert!(synthetic.is_empty() || synthetic.starts_with("stress-only-not-a-secret-"));
         let mounted = compiled
-            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .mount(&mut tree, &mut store, "Main", tracked())
             .unwrap();
         let text: Vec<_> = mounted
             .live_nodes()
@@ -186,21 +191,21 @@ export struct Item { id: Int; label: String }
 state rows: List<Item> = []
 state range: List<Number> = [0.25, 0.75]
 
-template Panel {
+component Panel() {
     state note: String = "Original note"
     text(note)
 }
-template Main {
+export component Main() {
     state title: String = "Original title"
     col {
         text(title)
         text(f"Range has {len(range)} entries")
-        for row in (rows) key (row.id) { text(row.label) }
-        Panel
-        Panel
+        for row in rows key row.id { text(row.label) }
+        Panel()
+        Panel()
     }
 }
-template Other {
+export component Other() {
     state title: String = "Unrelated title"
     text(title)
 }
@@ -213,24 +218,23 @@ template Other {
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
     let mut mounted = compiled
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .mount(&mut tree, &mut store, "Main", tracked())
         .unwrap();
     assert!(fixture.host_data.is_empty());
     assert!(fixture.limits.is_empty(), "{:?}", fixture.limits);
     assert!(fixture.install_local_state(&mounted, &mut store).is_empty());
     mounted.flush(&mut tree, &mut store).unwrap();
 
-    let row_path = store
-        .find_path(&mounted.namespace().qualify("rows"))
+    let rows = store
+        .get(mounted.state_path(None, "rows").unwrap())
+        .unwrap()
+        .as_list()
         .unwrap();
-    let range_path = store
-        .find_path(&mounted.namespace().qualify("range"))
-        .unwrap();
-    let rows = store.get(row_path).unwrap().as_list().unwrap();
-    assert!(rows.len() > 1);
+    assert_eq!(rows.len(), 8);
+    let range_path = mounted.state_path(None, "range").unwrap();
     assert_eq!(store.get(range_path).unwrap().as_list().unwrap().len(), 2);
     assert_eq!(
-        mounted.get_local(&store, mounted.root_instance(), "title"),
+        store.get(mounted.state_path(None, "title").unwrap()),
         Some(&"Sample title".into())
     );
     let text: Vec<_> = mounted
@@ -243,7 +247,20 @@ template Other {
             .count(),
         2
     );
-    assert!(text.contains(&field(&rows[0], "label").clone()));
+    assert!(text.contains(&"Sample label 01".into()));
+    assert!(text.contains(&"Range has 2 entries".into()));
+    let mut other_store = DataStore::new();
+    let other = compiled
+        .mount(&mut UiTree::new(), &mut other_store, "Other", tracked())
+        .unwrap();
+    assert!(
+        fixture
+            .install_local_state(&other, &mut other_store)
+            .iter()
+            .all(|limit| limit.name == "rows")
+    );
+    let title = other.state_path(None, "title").unwrap();
+    assert_eq!(other_store.get(title), Some(&"Unrelated title".into()));
 }
 
 #[test]
@@ -258,14 +275,14 @@ export struct Row {
 }
 extern readonly rows: List<Row>
 extern readonly bands: List<Band>
-template Main {
+export component Main() {
     col {
-        for row in (rows) key (row.band) {
-            for child in (row.children) key (child.id) @bounded(max: 1) {
+        for row in rows key row.band {
+            for child in row.children key child.id @bounded(max: 1) {
                 text(child.label)
             }
         }
-        for band in (bands) key (band.self) {
+        for band in bands key band {
             text("Band")
         }
     }
@@ -280,7 +297,7 @@ template Main {
     assert_eq!(rows.len(), 3);
     assert_eq!(
         fixture.host_data["bands"].as_list().unwrap(),
-        ["Low".into(), "Mid".into(), "High".into()]
+        [UiValue::U64(0), UiValue::U64(1), UiValue::U64(2)]
     );
     assert!(
         rows.iter()
@@ -306,37 +323,62 @@ template Main {
 
 #[test]
 fn reports_missing_host_capabilities_without_forging_handles_or_writers() {
-    let compiled = parse_blueprint(
+    let blueprint = parse_blueprint(
         r#"@fret(1)
-extern readonly textures: Texture?
-extern readonly shader: Material @codec("registered-material-id")
-extern readonly unknown_rows: List<Value>
-template Main {
-    param inout! caption: String
-    text(caption)
+extern readonly rows: VirtualAdapter<String>
+export component Main(inout! caption: String, heading: String = "Authored heading") {
+    col {
+        text(caption)
+        text(heading)
+        scroll_view(w: 100dp, h: 40dp) {
+            for value, index in @virtual(rows, extent: 20dp, capacity: 3) {
+                text(f"{index}: {value}")
+            }
+        }
+    }
 }
 "#,
     )
-    .unwrap()
-    .compile(&[])
     .unwrap();
+    let compiled = blueprint.clone().compile(&[]).unwrap();
     let fixture = synthesize(&compiled, "Main", StressVariant::Dense).unwrap();
-    assert_eq!(fixture.host_data["textures"], UiValue::Null);
-    assert_eq!(fixture.host_data["shader"], UiValue::I64(0));
+    assert!(fixture.host_data.is_empty());
     assert!(
-        fixture.host_data["unknown_rows"]
-            .as_list()
-            .unwrap()
-            .is_empty()
+        fixture
+            .limits
+            .iter()
+            .any(|limit| limit.name == "Main::caption" && limit.reason.contains("caller"))
     );
-    let limited: Vec<_> = fixture
-        .limits
-        .iter()
-        .map(|limit| limit.name.as_str())
-        .collect();
-    assert_eq!(
-        limited,
-        ["Main::caption", "shader", "textures", "unknown_rows"]
+    assert!(
+        fixture
+            .limits
+            .iter()
+            .any(|limit| limit.name == "rows" && limit.reason.contains("adapter"))
     );
     assert!(synthesize(&compiled, "Missing", StressVariant::Dense).is_err());
+
+    let (entry, caller) = parameter_fixture(&blueprint, "Main").unwrap();
+    assert!(
+        caller
+            .text()
+            .contains("Main(caption <=> fret_stress_fixture0_caption)")
+    );
+    assert!(!caller.text().contains("fret_stress_fixture0_heading"));
+    let wrapped = parse_blueprint(caller.text())
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let fixture = synthesize(&wrapped, &entry, StressVariant::Dense).unwrap();
+    assert_eq!(
+        fixture.host_data["fret_stress_fixture0.caption"],
+        "Sample fret stress fixture0 caption".into()
+    );
+    assert!(fixture.limits.iter().all(|limit| limit.name == "rows"));
+}
+
+fn tracked() -> MountOptions {
+    MountOptions {
+        track_changes: true,
+        ..MountOptions::default()
+    }
 }
