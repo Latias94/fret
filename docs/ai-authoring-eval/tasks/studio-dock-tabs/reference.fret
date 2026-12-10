@@ -27,7 +27,7 @@ component SplitPane(inout! value: Number, ...root: Props<Layout>) wraps headless
 component DockTabBar(tabs: List<DockTab>, inout! active: RowKey?) wraps headless::Tabs {
     event close(document: RowKey)
 
-    row(gap: 4dp, a11y_label: "Documents") as part tab_list {
+    row(gap: 4dp, a11y_label: "Documents") as part strip {
         for tab in tabs key tab.id {
             row &tab_row(gap: 4dp, pad: 4dp, item_key: tab.id) as part tab {
                 when tab.id == active { bg: #31476c }
