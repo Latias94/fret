@@ -2,7 +2,7 @@
 
 import "@fret-ui/game/tokens.fret"
 import { slot_activation } from "@fret-ui/game/components/slot_activation.fret"
-import "cue_profiles.fret"
+export import "cue_profiles.fret"
 
 @layer(components)
 
@@ -123,8 +123,8 @@ export template Hotbar {
             let show_cooldown_text = cooldown_text != "" && (cooling_down || activation.reason == "ready")
             let status = cooling_down && show_cooldown_text ? "" : activation.badge
             let cooldown_detail = cooling_down && show_cooldown_text ? f", {cooldown_text}" : ""
-            button &hotbar_slot @class(activation-disabled, activation.reason == "disabled") {
-                class: f"hud-hotbar-slot {cue ?? ""}"
+            button &hotbar_slot @class(activation-disabled, activation.reason == "disabled") @class(hud-cue-click, cue != null) {
+                class: "hud-hotbar-slot"
                 aria-label: activation.label == "" ? item.label : f"{item.label}, {activation.label}{cooldown_detail}"
                 selected: item.id == current
                 disabled: !activation.enabled

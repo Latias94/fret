@@ -53,7 +53,12 @@ style (.hud-minimap-zoom) {
     :hover:not(:disabled) { border-color: $(hud.accent) }
     :active:not(:disabled) { bg: $(hud.local-row) }
     :focus-visible { ring-width: $(hud.focus-width); ring-color: $(hud.accent) }
-    :disabled { color: $(hud.muted); opacity: $(hud.disabled-opacity); cursor: "auto" }
+    :disabled {
+        border-style: "dashed"
+        color: $(hud.muted)
+        opacity: $(hud.disabled-opacity)
+        cursor: "auto"
+    }
 }
 
 /// Set render_id to a host render slot or supply authored map content to the viewport.

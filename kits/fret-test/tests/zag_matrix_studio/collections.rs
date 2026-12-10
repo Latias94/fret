@@ -5,7 +5,7 @@ use fret_base::{ControlId, TreeRow, TreeViewSkin};
 use fret_core::{
     ActiveInputDevice, EditMode, EditPhase, InputEvent, KeyCode, NavDirection, NodeId, PointerId,
     PseudoState, SeatId, UiAction,
-    input::{DragKindId, DropTarget, DropZone},
+    input::{DragKindId, DropTarget, DropZone, PointerPhase},
     layout::Direction,
     semantics::SemanticsRole,
 };
@@ -225,6 +225,83 @@ fn rtl_asset_picker_waits_for_host_open_and_escapes_to_its_default_trigger() {
         assert_eq!(ui.tree.focused(), Some(trigger));
         assert!(!ui.tree.layers().contains(panel));
         assert!(ui.take_output().actions.is_empty());
+    }
+}
+
+#[test]
+fn default_asset_picker_trigger_proposes_close_on_click_and_keyboard_retry() {
+    for keyboard in [true, false] {
+        let mut ui = mount(
+            r#"
+import "@fret-ui/studio/components/asset_picker_popover.fret"
+extern shown: Bool
+state query: String = ""
+action show()
+"#,
+            r#"
+AssetPickerPopover(open <=> shown, query <=> query) { on open => emit show() }
+"#,
+            &[("shown", false.into())],
+        );
+        let shown = ui.store.path("shown");
+        let trigger = keyed(&ui, "asset-field");
+        let panel = keyed(&ui, "asset-picker-panel");
+        click(&mut ui, trigger);
+        assert!(matches!(
+            ui.take_output().actions.as_slice(),
+            [UiAction::Trigger { action, .. }] if ui.store.action_interner().resolve(*action) == Some("show")
+        ));
+        assert!(ui.store.set(shown, true.into()));
+        ui.pump_until_settled().unwrap();
+        let search = labelled(&ui, "Search assets");
+        assert_eq!(ui.tree.focused(), Some(search));
+        for accept_close in [false, true] {
+            if keyboard {
+                assert!(ui.tree.set_focus_in(ui.root(), trigger));
+                press(&mut ui, KeyCode::Enter);
+            } else {
+                let point = center(&ui, trigger);
+                for phase in [
+                    PointerPhase::Down(fret_core::PointerButton::Primary),
+                    PointerPhase::Up(fret_core::PointerButton::Primary),
+                ] {
+                    assert_eq!(
+                        ui.dispatch(phase.at(PointerId::Mouse, point)).target,
+                        Some(trigger),
+                        "{phase:?}"
+                    );
+                }
+                tick(&mut ui);
+            }
+            let actions = ui.take_output().actions;
+            assert!(
+                matches!(actions.as_slice(), [UiAction::SetPath {
+                    path, mode: EditMode::Absolute(UiValue::Bool(false)), phase: EditPhase::Commit, ..
+                }] if *path == shown),
+                "keyboard={keyboard}, accept={accept_close}: {actions:?}"
+            );
+            assert!(ui.tree.layers().contains(panel));
+            assert_eq!(
+                AccessFrame::read(&ui).node(trigger).is_expanded(),
+                Some(true)
+            );
+            if accept_close {
+                assert!(ui.tree.set_focus_in(ui.root(), search));
+                assert!(ui.store.set(shown, false.into()));
+                ui.pump_until_settled().unwrap();
+                assert_eq!(ui.tree.focused(), Some(trigger));
+                assert!(!ui.tree.layers().contains(panel));
+                assert_eq!(
+                    AccessFrame::read(&ui).node(trigger).is_expanded(),
+                    Some(false)
+                );
+            } else {
+                tick(&mut ui);
+                assert_eq!(ui.store.get(shown), Some(&UiValue::Bool(true)));
+                assert!(ui.tree.layers().contains(panel));
+            }
+            assert!(ui.take_output().actions.is_empty());
+        }
     }
 }
 

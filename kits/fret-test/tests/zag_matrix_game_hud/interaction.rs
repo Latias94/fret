@@ -3,7 +3,7 @@
 use fret_a11y::accesskit::{Action, Live, Role};
 use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{Modifiers, NodeKind, PseudoState, input::GamepadAxis, semantics::SemanticsRole};
-use fret_data::patch::EnvironmentScope;
+use fret_data::patch::{EnvironmentScope, MountOptions};
 use fret_render::BorderStyle;
 
 use super::{
@@ -320,6 +320,7 @@ fn radial_high_contrast_changes_the_same_disabled_sector_without_fading_it() {
         let finding = fret_tooling::oracle::inspect_high_contrast_disabled(
             &ui.tree,
             west,
+            enabled.opacity,
             &enabled_pixels,
             &disabled_pixels,
         );
@@ -329,6 +330,72 @@ fn radial_high_contrast_changes_the_same_disabled_sector_without_fading_it() {
             "{finding:?}"
         );
     }
+    silent(&mut ui);
+}
+
+#[test]
+fn minimap_zoom_and_vec3_ratio_lock_show_dashes_without_fading_in_high_contrast() {
+    let size = (510.0, 340.0);
+    let mut preferences = environment(size);
+    preferences.high_contrast = true;
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/hud/minimap_frame.fret"
+import "@fret-ui/studio/components/vec3_row.fret"
+theme high_contrast @theme(contrast: true) {
+    import "@fret-ui/game/themes/high_contrast.fret"
+    import "@fret-ui/studio/themes/high_contrast.fret"
+}
+extern blocked: Bool
+extern locked: Bool
+action zoom()
+action toggle_lock()
+template Scene {
+    col { width: 100%; height: 100%; padding: 10px; gap: 8px
+        MinimapFrame(can_zoom_in: !blocked, can_zoom_out: !blocked) {
+            on zoom_in => emit zoom()
+            on zoom_out => emit zoom()
+        }
+        Vec3Row(label: "Position", show_link: true, disabled: blocked, read_only: locked) {
+            on toggle_proportional => emit toggle_lock()
+        }
+    }
+}
+"#,
+        store([("blocked", false.into()), ("locked", false.into())]),
+        size,
+        MountOptions {
+            environment: EnvironmentScope::Initial(preferences),
+            ..Default::default()
+        },
+    );
+    let targets =
+        ["Zoom in", "Zoom out", "Lock proportional Position"].map(|name| labelled(&ui, name));
+    let enabled = targets.map(|node| ui.tree.style(node).unwrap().opacity);
+    let assert_disabled = |ui: &FretTester, index: usize| {
+        let node = targets[index];
+        let style = ui.tree.style(node).unwrap();
+        assert_eq!(style.opacity, enabled[index]);
+        assert!(style.border_width > 0.0 && style.border_color.a > 0.0);
+        assert_eq!(style.decoration.unwrap().border_style, BorderStyle::Dashed);
+        let access = AccessKitFrame::new(ui);
+        assert!(access.node(node).is_disabled());
+        assert!(!access.node(node).supports_action(Action::Click));
+    };
+    super::click(&mut ui, targets[0]);
+    take_trigger(&mut ui, "zoom", P1, None);
+    set(&mut ui, "blocked", true);
+    advance_ms(&mut ui, 150);
+    for (index, target) in targets.into_iter().enumerate() {
+        assert_disabled(&ui, index);
+        super::click(&mut ui, target);
+        silent(&mut ui);
+    }
+    set(&mut ui, "blocked", false);
+    set(&mut ui, "locked", true);
+    advance_ms(&mut ui, 150);
+    assert_disabled(&ui, 2);
+    super::click(&mut ui, targets[2]);
     silent(&mut ui);
 }
 

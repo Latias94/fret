@@ -14,11 +14,13 @@ style (.hud-chat) {
     radius: $(hud.radius)
 }
 style (.hud-chat-log) {
+    flex-direction: "column"
     gap: $(hud.space-xs) * $(view.scale)
     max-height: 132px * $(view.scale)
     scroll-axis: "vertical"
     scroll-mode: "auto"
     clip-children: true
+    :focus-visible { ring-width: $(hud.focus-width); ring-color: $(hud.accent) }
 }
 style (.hud-chat-message, .hud-chat-author) {
     min-width: 0px
@@ -90,14 +92,16 @@ export template ChatOverlay {
         opacity: $(env.reduced-motion) == true ? (open || opacity > 0 ? 1 : 0) : clamp(opacity, 0, 1)
         pointer-filter: open ? "pass" : "ignore-tree"
         if (len(messages) > 0) {
-            col &log export @part(log) {
+            scroll_view &log export @part(log) {
                 class: "hud-chat-log"
+                focusable: open
                 role: "list"
                 aria-label: label
                 for message in (messages) key (message.id) {
                     row {
                         key: message.id
                         role: "listitem"
+                        flex-shrink: 0
                         gap: $(hud.space-xs) * $(view.scale)
                         if (message.author != "") {
                             text(message.author) { class: "hud-chat-author"; max-width: 36% }

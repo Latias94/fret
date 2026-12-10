@@ -82,7 +82,8 @@ layer components {
     }
     export style (.studio-vec3-link:disabled) {
         cursor: "auto"
-        opacity: 0.5
+        opacity: $(env.high-contrast) == true ? 1 : 0.5
+        border-style: "dashed"
     }
 }
 export template Vec3Row {

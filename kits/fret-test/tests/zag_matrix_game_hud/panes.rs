@@ -1,9 +1,14 @@
 use fret_a11y::accesskit::Role;
 use fret_core::{
+    KeyCode, NodeKind, PseudoState,
     behaviors::{Interaction, Layer, LayerKind, PortalClip, PortalModal},
     layout::Direction,
+    semantics::SemanticsRole,
 };
-use fret_data::patch::{EnvironmentScope, MountOptions};
+use fret_data::{
+    UiValue,
+    patch::{EnvironmentScope, MountOptions},
+};
 use fret_test::{FretTester, assert_retained_topology};
 use fret_tooling::oracle::{
     ModalExitProbe, OracleVerdict, SeatModalProbe, inspect_dual_seat_modals,
@@ -14,6 +19,170 @@ use super::{
     AccessKitFrame, InputEvent, NavDirection, P1, P2, PointerId, cancel, center, confirm,
     environment, focus, mount, navigate, node, present, set, silent, store, take_trigger,
 };
+
+#[path = "paint_probe.rs"]
+mod paint_probe;
+
+#[test]
+fn stat_diff_card_keeps_complete_headers_and_deltas_when_text_scale_doubles() {
+    let size = (600.0, 260.0);
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/game/components/stat_diff_card.fret"
+template Scene {
+    col { key: "stat-fixture"; width: 100vw; height: 100vh; padding: 10px; bg: #060b12
+        StatDiffCard(stats: [{ id: "damage", label: "Damage", equipped: 0, candidate: 123.45, unit: "%" }])
+    }
+}
+"#,
+        store([]),
+        size,
+        MountOptions::default(),
+    );
+    let expected =
+        [
+            "Equipped", "New", "Change", "Damage", "0%", "123.45%", "+123.45%",
+        ]
+        .map(|label| {
+            let node = ui.tree.node_ids().find(|&node| {
+                matches!(ui.tree.kind(node), Some(NodeKind::Text(value)) if value == label)
+            }).unwrap_or_else(|| panic!("missing comparison text {label}"));
+            (node, label)
+        });
+    let header = expected[0].0;
+    let original = ui.tree.visual_bounds(header).unwrap().width;
+    paint_probe::assert_full_ink(&mut ui, &expected, 1.0);
+    let scaled = environment(size).with_font_scale(2.0);
+    ui.store
+        .set_surface_environment(&ui.tree, ui.root(), scaled);
+    ui.set_viewport(scaled.viewport);
+    present(&mut ui);
+    assert!(ui.tree.visual_bounds(header).unwrap().width > original);
+    paint_probe::assert_full_ink(&mut ui, &expected, 2.0);
+    #[cfg(feature = "cpu-golden")]
+    paint_probe::capture(&mut ui, "stat-diff-card-2x.png");
+
+    let narrow = environment((320.0, 420.0)).with_font_scale(2.0);
+    ui.store
+        .set_surface_environment(&ui.tree, ui.root(), narrow);
+    ui.set_viewport(narrow.viewport);
+    present(&mut ui);
+    let header_row = ui.tree.parent(header).unwrap();
+    let comparison = ui.tree.bounds(ui.tree.parent(header_row).unwrap()).unwrap();
+    let fixture = ui.tree.bounds(node(&ui, "stat-fixture")).unwrap();
+    let row = ui.tree.bounds(header_row).unwrap();
+    assert!(
+        comparison.width <= 300.0,
+        "card {comparison:?} in fixture {fixture:?}, header row {row:?}"
+    );
+    assert!(
+        row.width <= comparison.width,
+        "row {row:?} in card {comparison:?}"
+    );
+    paint_probe::assert_full_ink(&mut ui, &expected, 2.0);
+}
+
+#[test]
+fn open_chat_history_takes_tab_and_page_down_then_hands_focus_back_on_close() {
+    use fret_game::{
+        chat::{ChatOverlay, ChatTiming},
+        stack::{ActivatableStack, InputRoutePolicy},
+    };
+
+    let messages = (0_i64..24)
+        .map(|index| {
+            super::record([
+                ("id", index.into()),
+                ("author", "Pilot".into()),
+                ("body", format!("Radio message {index}").into()),
+            ])
+        })
+        .collect();
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/hud/chat_overlay.fret"
+extern opened: Bool
+extern messages: List<ChatMessage>
+state draft: String = ""
+action behind()
+template Scene {
+    col { key: "hud"; width: 400px; height: 260px
+        button("Open chat") { key: "open-chat"; height: 32px }
+        box { position: "relative"; width: 360px; height: 192px
+            button("Behind chat") { key: "behind"; focusable: false; position: "absolute"; inset: 0px; on click => emit behind() }
+            ChatOverlay(messages: messages, draft <=> draft, open: opened)
+        }
+    }
+}
+"#,
+        store([
+            ("opened", false.into()),
+            ("messages", UiValue::List(messages)),
+        ]),
+        (400.0, 260.0),
+        MountOptions::default(),
+    );
+    let hud = node(&ui, "hud");
+    let opener = node(&ui, "open-chat");
+    let chat = node(&ui, "hud-chat");
+    let mut stack =
+        ActivatableStack::new(&mut ui.tree, hud, InputRoutePolicy::GAME_AND_UI).unwrap();
+    let mut controller = ChatOverlay::new(
+        &mut ui.tree,
+        &stack,
+        chat,
+        ChatTiming {
+            hold_seconds: 2.0,
+            fade_in_seconds: 0.0,
+            fade_out_seconds: 0.1,
+        },
+    )
+    .unwrap();
+    controller.notify_message();
+    let log = super::labelled_role(&ui, "Chat", SemanticsRole::List);
+    assert_eq!(ui.tree.focus_mode(log), fret_core::FocusMode::None);
+    focus(&mut ui, P1, opener);
+    assert!(controller.set_open(&mut ui.tree, &mut stack, true).unwrap());
+    set(&mut ui, "opened", controller.project(&stack).open);
+    present(&mut ui);
+    super::key(&mut ui, KeyCode::Tab);
+    present(&mut ui);
+    assert_eq!(ui.tree.focused(), Some(log));
+    assert!(
+        ui.tree
+            .pseudo_state(log)
+            .contains(PseudoState::FOCUS_VISIBLE)
+    );
+    assert!(ui.tree.style(log).unwrap().decoration.unwrap().ring_width > 0.0);
+    let initial = ui.tree.scroll_offset(log)[1];
+    super::key(&mut ui, KeyCode::PageDown);
+    ui.pump_until_settled().unwrap();
+    assert!(ui.tree.scroll_offset(log)[1] > initial);
+    super::key(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(node(&ui, "hud-chat-input")));
+    assert!(
+        controller
+            .set_open(&mut ui.tree, &mut stack, false)
+            .unwrap()
+    );
+    set(&mut ui, "opened", controller.project(&stack).open);
+    present(&mut ui);
+    assert_eq!(stack.active_node(), hud);
+    assert_eq!(controller.project(&stack).opacity, 1.0);
+    if ui.tree.focused().is_none() {
+        super::key(&mut ui, KeyCode::Tab);
+    }
+    assert_eq!(ui.tree.focused(), Some(opener));
+    assert_eq!(ui.tree.focus_mode(log), fret_core::FocusMode::None);
+    assert!(ui.tree.find_by_key(ui.root(), "hud-chat-input").is_none());
+    let point = center(&ui, log);
+    assert_eq!(
+        ui.dispatch(super::DOWN.at(PointerId::Mouse, point)).target,
+        Some(node(&ui, "behind"))
+    );
+    ui.dispatch(super::UP.at(PointerId::Mouse, point));
+    take_trigger(&mut ui, "behind", P1, None);
+}
 
 const SIZE: (f32, f32) = (720.0, 300.0);
 const SEAT_REPLAY: &str = r#"@fret(1)

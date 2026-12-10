@@ -143,16 +143,30 @@ layer components {
         font-size: $(font.size-sm)
     }
     style (.studio-console-line) {
-        display: "grid"
-        grid-template-columns: "max(64px, 6rem - 32px) max(58px, 3.625rem) minmax(0, 1fr) max(58px, 3.625rem)"
+        width: 100%
+        min-width: 0px
+        flex-wrap: "wrap"
         min-height: $(density.row)
         column-gap: $(space.md)
         align-items: "start"
     }
+    style (.studio-console-content) {
+        min-width: 0px
+        flex-basis: min(100%, 4rem + max(58px, 3.625rem) + $(space.md) * 1px)
+        flex-grow: 1
+    }
     style (.studio-console-column) {
-        height: $(density.row)
+        width: max(58px, 3.625rem)
+        min-width: 0px
+        max-width: 100%
+        flex-shrink: 0
+        min-height: max($(density.row) * 1px, $(font.size-sm) * 1.4)
         vertical-align: "center"
-        text-overflow: "ellipsis"
+        wrap: true
+        overflow-wrap: "anywhere"
+    }
+    style (.studio-console-time) {
+        width: max(64px, 6rem - 32px)
     }
     style (.studio-console-level[level="info"]) {
         color: $(status.info)
@@ -170,19 +184,20 @@ layer components {
         text-align: "end"
     }
     style (.studio-console-message) {
-        height: $(density.row)
+        min-height: max($(density.row) * 1px, $(font.size-md) * 1.4)
         min-width: 0px
+        flex-basis: min(100%, 4rem)
+        flex-grow: 1
         vertical-align: "center"
         font-family: $(font.ui)
         font-size: $(font.size-md)
+        line-height: "1.4x"
         text-box-trim: "cap-alphabetic"
         color: $(text.primary)
-        wrap: false
-        text-overflow: "ellipsis"
+        overflow-wrap: "anywhere"
     }
     style (.studio-console-detail) {
-        grid-row: 2
-        grid-column: "3 / 5"
+        width: 100%
         min-width: 0px
         font-family: $(font.ui)
         font-size: $(font.size-sm)
@@ -263,30 +278,36 @@ export template LogRow {
             class: "studio-console-line"
             text &time @part(time) {
                 key: "time"
-                class: "studio-console-meta studio-console-column"
+                class: "studio-console-meta studio-console-column studio-console-time"
                 value: entry.time ?? time
             }
             text &level @part(severity) @fact(level, entry.level ?? level) {
                 class: "studio-console-meta studio-console-column studio-console-level"
                 value: entry.level_label ??((entry.level ?? level) == "error" ? "Error" :(entry.level ?? level) == "warning" ? "Warn" :(entry.level ?? level) == "success" ? "Success" : "Info")
             }
-            text &message @part(message) {
-                key: "message"
-                class: "studio-console-message"
-                value: entry.message ?? message
-                selectable: true
-            }
-            text &repeats @part(repeat) {
-                key: "repeats"
-                class: "studio-console-meta studio-console-column studio-console-repeat"
-                value: f"{(entry.repeats ?? repeats) > 1 ? "×" : ""}{(entry.repeats ?? repeats) > 1 ? (entry.repeats ?? repeats) : ""}"
-            }
-            text &detail @part(detail) {
-                key: "detail"
-                class: "studio-console-detail"
-                value: entry.detail ?? detail
-                selectable: true
-                display: (entry.detail ?? detail) != "" ? "flex" : "none"
+            col {
+                class: "studio-console-content"
+                row {
+                    class: "studio-console-line"
+                    text &message @part(message) {
+                        key: "message"
+                        class: "studio-console-message"
+                        value: entry.message ?? message
+                        selectable: true
+                    }
+                    text &repeats @part(repeat) {
+                        key: "repeats"
+                        class: "studio-console-meta studio-console-column studio-console-repeat"
+                        value: f"{(entry.repeats ?? repeats) > 1 ? "×" : ""}{(entry.repeats ?? repeats) > 1 ? (entry.repeats ?? repeats) : ""}"
+                    }
+                }
+                text &detail @part(detail) {
+                    key: "detail"
+                    class: "studio-console-detail"
+                    value: entry.detail ?? detail
+                    selectable: true
+                    display: (entry.detail ?? detail) != "" ? "flex" : "none"
+                }
             }
         }
     }

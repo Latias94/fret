@@ -97,6 +97,7 @@ export template DataGrid {
     param overscan: Int = 1
     param sticky_headers: Bool = true
     param anchor_end: Bool = false
+    param inout selection: Value? = null
     param empty: Bool = false
     param empty_label: String = "No items"
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
@@ -131,6 +132,7 @@ export template DataGrid {
                 overscan: overscan
                 sticky-headers: sticky_headers
                 anchor-end: anchor_end
+                selection <=>? selection
                 if (empty) {
                     slot empty {
                         text &data_grid_empty @part(empty) {
