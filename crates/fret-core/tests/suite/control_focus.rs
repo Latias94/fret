@@ -32,6 +32,75 @@ fn key(tree: &mut UiTree, root: NodeId, key: KeyCode, modifiers: Modifiers) -> b
 }
 
 #[test]
+fn control_ctrl_vertical_claim_is_opt_in_and_does_not_interrupt_ime() {
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let editor = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("editor".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
+        .unwrap();
+    tree.set_text_input(editor, Some(Default::default()));
+    assert!(tree.set_focus_in(root, editor));
+    tree.set_text_editing(editor, true);
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let arrow = KeyCode::Arrow(NavDirection::Up);
+    tree.set_control_keys(editor, ControlKeys::VERTICAL | ControlKeys::EDITING);
+    key(&mut tree, root, arrow.clone(), ctrl);
+    assert_eq!(tree.input_control_key(), None);
+
+    tree.set_control_keys(
+        editor,
+        ControlKeys::VERTICAL | ControlKeys::EDITING | ControlKeys::CTRL_VERTICAL,
+    );
+    for direction in [NavDirection::Up, NavDirection::Down] {
+        assert!(key(&mut tree, root, KeyCode::Arrow(direction), ctrl));
+        assert_eq!(tree.input_control_key(), Some(editor));
+    }
+    for (code, modifiers) in [
+        (KeyCode::Arrow(NavDirection::Left), ctrl),
+        (KeyCode::PageUp, ctrl),
+        (
+            arrow.clone(),
+            Modifiers {
+                shift: true,
+                ..ctrl
+            },
+        ),
+        (arrow.clone(), Modifiers { alt: true, ..ctrl }),
+        (arrow.clone(), Modifiers { meta: true, ..ctrl }),
+        (
+            arrow.clone(),
+            Modifiers {
+                meta: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        key(&mut tree, root, code, modifiers);
+        assert_eq!(tree.input_control_key(), None);
+    }
+    let _ = tree.dispatch(
+        root,
+        InputEvent::ImePreedit {
+            text: "編".into(),
+            selection_utf16: None,
+        },
+        Default::default(),
+    );
+    let marked = tree.marked_range_utf16(editor);
+    assert!(marked.is_some());
+    assert!(key(&mut tree, root, arrow, ctrl));
+    assert_eq!(tree.input_control_key(), None);
+    assert_eq!(tree.marked_range_utf16(editor), marked);
+}
+
+#[test]
 fn retired_focus_scope_is_not_reinstalled_by_a_nav_trap_on_the_same_slot() {
     use fret_core::{ScopeKind, behaviors::NavTrap};
 

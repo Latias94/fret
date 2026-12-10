@@ -1034,6 +1034,8 @@ impl UiTree {
     accessors! {
         /// Borrows the node's authored semantics before controller contributions are applied.
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
+        /// Borrows the primary control projection before authored fields and feedback are merged.
+        pub fn control_semantics(&self, id: NodeId) -> Option<&ControlSemantics> = self.control_semantics.get(id);
         /// Reports whether the mounted controller declares the requested semantic capability.
         pub fn has_control_semantic_action(&self, id: NodeId, action: SemanticsActions) -> bool =
             self.control_semantics.get(id).is_some_and(|control| control.actions.contains(action));

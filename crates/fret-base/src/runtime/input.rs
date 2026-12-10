@@ -5,10 +5,10 @@ use fret_core::{
     PointerId, ScrollPhase, SeatId, SequencePhase, TransactionId, UiTree, WakeReason,
     behaviors::{DismissReason, Interaction},
     input::{
-        ArenaCandidateId, CandidateState, DispatchOptions, DragAxis, GestureAdmissionError,
-        GestureEvents, GestureId, GestureSpec, HitFilter, InputDeviceId, InputOrigin,
-        InputResponse, InputRoutingVerdict, InputSample, KeyCode, Modifiers, OwnerStamp,
-        PointerButton, PointerCapture, PointerDispatchOptions, PointerLockCursor,
+        ArenaCandidateId, CandidateState, DispatchOptions, DragAxis, EventKind,
+        GestureAdmissionError, GestureEvents, GestureId, GestureSpec, HitFilter, InputDeviceId,
+        InputOrigin, InputResponse, InputRoutingVerdict, InputSample, KeyCode, Modifiers,
+        OwnerStamp, PointerButton, PointerCapture, PointerDispatchOptions, PointerLockCursor,
         PointerSequenceKey, arena::PointerSequence,
     },
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
@@ -1428,6 +1428,22 @@ impl BaseRuntime {
                 };
             }
             match (request.action, self.controls[id].spec.kind) {
+                (
+                    SemanticsActions::ACTIVATE,
+                    ControlKind::MenuItemCheckbox | ControlKind::MenuItemRadio,
+                ) if tree.can_interact_for_seat(surface, seat, owner, Interaction::Activate) => {
+                    let source = ChangeSource::Programmatic;
+                    let click = tree.with_input_origin(surface, seat, |tree| {
+                        tree.trigger_for_seat(owner, &EventKind::Click, source, seat)
+                    });
+                    let edit_key =
+                        self.activate_menus(tree, store, surface, id, owner, seat, source, false);
+                    return SemanticDispatch {
+                        handled: click || edit_key.is_some(),
+                        edit_key,
+                        consumed_activate: true,
+                    };
+                }
                 (SemanticsActions::ACTIVATE, ControlKind::Carousel)
                     if super::carousel::Carousel::activate_autoplay_toggle(
                         self,
@@ -1589,7 +1605,8 @@ impl BaseRuntime {
 
     pub(super) fn target(&self, tree: &UiTree, node: NodeId) -> Option<(ControlId, NodeId)> {
         std::iter::successors(Some(node), |&node| tree.parent(node)).find_map(|node| {
-            self.control(node)
+            self.wrapped_menu_trigger_owner(tree, node)
+                .or_else(|| self.control(node))
                 .or_else(|| self.part_owner(node).map(|owner| owner.control))
                 .map(|id| (id, node))
         })
@@ -2517,7 +2534,7 @@ impl BaseRuntime {
             } => (&KeyCode::Arrow(NavDirection::Down), Default::default()),
             _ => return false,
         };
-        if input.composing || modifiers.ctrl || modifiers.meta {
+        if input.composing || modifiers.meta {
             return false;
         }
         let Some((id, target)) = input
@@ -2535,11 +2552,15 @@ impl BaseRuntime {
             return false;
         }
         let scale = drag_number::step_factor(modifiers);
+        let step = |steps| drag_number::Event::Step {
+            steps,
+            snap: modifiers.ctrl,
+        };
         let event = match key {
-            KeyCode::Arrow(NavDirection::Up) => drag_number::Event::Step(scale),
-            KeyCode::Arrow(NavDirection::Down) => drag_number::Event::Step(-scale),
-            KeyCode::PageUp => drag_number::Event::Step(10.0 * scale),
-            KeyCode::PageDown => drag_number::Event::Step(-10.0 * scale),
+            KeyCode::Arrow(NavDirection::Up) => step(scale),
+            KeyCode::Arrow(NavDirection::Down) => step(-scale),
+            KeyCode::PageUp => step(10.0 * scale),
+            KeyCode::PageDown => step(-10.0 * scale),
             KeyCode::Home => drag_number::Event::Endpoint(false),
             KeyCode::End => drag_number::Event::Endpoint(true),
             _ => return false,

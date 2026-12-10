@@ -493,6 +493,41 @@ fn okhsl_matches_reference_red_and_round_trips_normalized_rgb() {
 }
 
 #[test]
+fn keyboard_mode_switches_publish_explicit_pressed_states_in_each_group() {
+    let mut skin = Skin::new();
+    let modes = ["cone", "perceptual", "raw", "encoded", "bytes"];
+    let assert_pressed = |skin: &Skin, plane, readout| {
+        for key in modes {
+            let semantics = skin.tree.semantic_node(skin.node(key)).unwrap();
+            assert_eq!(semantics.role, SemanticsRole::Button);
+            assert!(semantics.actions.contains(A::ACTIVATE));
+            assert_eq!(
+                semantics.pressed,
+                Some(key == plane || key == readout),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            skin.tree.semantic_node(skin.node("other")).unwrap().pressed,
+            None
+        );
+    };
+    assert_pressed(&skin, "cone", "raw");
+    for (key, plane, readout) in [
+        ("perceptual", "perceptual", "raw"),
+        ("encoded", "perceptual", "encoded"),
+        ("bytes", "perceptual", "bytes"),
+        ("cone", "cone", "bytes"),
+        ("raw", "cone", "raw"),
+    ] {
+        assert!(skin.tree.set_focus_in(skin.mount.root(), skin.node(key)));
+        skin.key(KeyCode::Enter);
+        assert_pressed(&skin, plane, readout);
+    }
+    assert_eq!(skin.color(), HDR);
+}
+
+#[test]
 fn independent_skin_preserves_hdr_on_tab_switch_hex_preview_and_close() {
     let mut skin = Skin::new();
     assert_eq!(skin.value("linear").as_color(), Some(HDR));

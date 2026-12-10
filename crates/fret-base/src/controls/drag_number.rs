@@ -150,7 +150,10 @@ impl Scrub {
 }
 
 pub(crate) enum Event<'a> {
-    Step(f64),
+    Step {
+        steps: f64,
+        snap: bool,
+    },
     Endpoint(bool),
     Wheel {
         steps: f64,
@@ -182,7 +185,7 @@ pub(crate) fn step(
         return output;
     }
     output.proposal = match event {
-        Event::Step(steps) => state.step_proposal(view.displayed, steps),
+        Event::Step { steps, snap } => state.step_proposal(view.displayed, steps, snap),
         Event::Endpoint(upper) => state
             .endpoint(upper)
             .map(|value| EditProposal::absolute(value, EditPhase::Commit, ChangeReason::StepKey)),
@@ -662,10 +665,14 @@ impl DragNumber {
         (self.valid() && endpoint.abs() < f64::MAX).then(|| self.value(endpoint))
     }
 
-    fn step_proposal(&self, current: &UiValue, steps: f64) -> Option<EditProposal> {
+    fn step_proposal(&self, current: &UiValue, steps: f64, snap: bool) -> Option<EditProposal> {
         let baseline = self.scrub_baseline(current)?;
         let delta = (self.step * steps).clamp(-f64::MAX, f64::MAX);
-        let value = self.value(baseline + delta);
+        let value = if snap {
+            self.scrub_value(baseline, baseline, delta, true)?
+        } else {
+            self.value(baseline + delta)
+        };
         if *current != UiValue::Null && scalar(&value) == Some(baseline) {
             return None;
         }
@@ -674,7 +681,7 @@ impl DragNumber {
 
     pub(crate) fn button_step(&self, control: &ControlState, part: PartId) -> Option<EditProposal> {
         self.can_step(control).then_some(())?;
-        self.step_proposal(control.displayed_value(), button_steps(part)?)
+        self.step_proposal(control.displayed_value(), button_steps(part)?, false)
     }
 
     pub(crate) fn button_step_pending(&self, control: &ControlState, part: PartId) -> bool {
@@ -688,7 +695,7 @@ impl DragNumber {
                         || matches!(draft.writer, Some(WriterAuthority::MountedLocalPath(_))))
             })
             && button_steps(part)
-                .and_then(|steps| self.step_proposal(control.draft_value()?, steps))
+                .and_then(|steps| self.step_proposal(control.draft_value()?, steps, false))
                 .is_some()
     }
 
@@ -910,6 +917,7 @@ impl DragNumber {
                     }));
             let keys = if accepts_keys && (control.draft.is_none() || self.can_step(control)) {
                 let mut keys = ControlKeys::VERTICAL
+                    | ControlKeys::CTRL_VERTICAL
                     | ControlKeys::ALT_UP
                     | ControlKeys::ALT_DOWN
                     | ControlKeys::EDITING;

@@ -110,6 +110,99 @@ mod tests {
 }
 
 impl BaseRuntime {
+    pub(in crate::runtime) fn enclosing_menu_trigger(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+    ) -> Option<ControlId> {
+        std::iter::successors(Some(node), |&node| tree.parent(node))
+            .filter_map(|node| self.part_owner(node))
+            .find(|owner| {
+                owner.part == TRIGGER && self.controls[owner.control].spec.kind == ControlKind::Menu
+            })
+            .map(|owner| owner.control)
+    }
+
+    fn resolve_menu_trigger(&self, tree: &UiTree, control: &ControlState) -> Option<OccupantId> {
+        let wrapper = control.part(TRIGGER)?;
+        if control.spec.kind == ControlKind::Menu {
+            let mut pending: SmallVec<[NodeId; 8]> =
+                tree.children(wrapper).iter().rev().copied().collect();
+            while let Some(node) = pending.pop() {
+                if tree.layers().is_layer_root(node) {
+                    continue;
+                }
+                if let Some(id) = self.control(node) {
+                    let child = &self.controls[id];
+                    if child.spec.kind == ControlKind::Button {
+                        return tree.occupant_id(child.part(TRIGGER).unwrap_or(node));
+                    }
+                    continue;
+                }
+                if tree
+                    .authored_semantics(node)
+                    .is_some_and(|semantics| semantics.role == R::Button)
+                    && let Some(trigger) = tree.occupant_id(node)
+                {
+                    return Some(trigger);
+                }
+                pending.extend(tree.children(node).iter().rev().copied());
+            }
+        }
+        tree.occupant_id(wrapper)
+    }
+
+    pub(in crate::runtime) fn menu_trigger(&self, id: ControlId) -> Option<NodeId> {
+        let control = self.controls.get(id)?;
+        let Behavior::Menus(menu) = &control.behavior else {
+            return None;
+        };
+        menu.trigger
+            .map(|target| target.node)
+            .or_else(|| control.part(TRIGGER))
+    }
+
+    pub(in crate::runtime) fn wrapped_menu_trigger_owner(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+    ) -> Option<ControlId> {
+        let &id = self.wrapped_menu_triggers.get(&node)?;
+        let Behavior::Menus(menu) = &self.controls.get(id)?.behavior else {
+            return None;
+        };
+        menu.trigger
+            .filter(|target| target.node == node && target.is_live_in(tree))
+            .map(|_| id)
+    }
+
+    pub(super) fn menu_trigger_owner(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {
+        self.wrapped_menu_trigger_owner(tree, node).or_else(|| {
+            let owner = self.part_owner(node)?;
+            (owner.part == TRIGGER && self.menu_trigger(owner.control) == Some(node))
+                .then_some(owner.control)
+        })
+    }
+
+    fn clear_wrapped_menu_trigger(&mut self, tree: &mut UiTree, id: ControlId, old: OccupantId) {
+        if self.wrapped_menu_triggers.get(&old.node) != Some(&id) {
+            return;
+        }
+        self.wrapped_menu_triggers.remove(&old.node);
+        if !old.is_live_in(tree) {
+            return;
+        }
+        if let Some(owner) = self
+            .control(old.node)
+            .or_else(|| self.part_owner(old.node).map(|owner| owner.control))
+        {
+            self.project_synced_control(tree, owner);
+        } else if let Some(projector) = &self.projector {
+            projector.clear(tree, old.node);
+            self.project_decorator_anchor(tree, old.node);
+        }
+    }
+
     pub(super) fn enclosing_menu(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {
         std::iter::successors(tree.parent(node), |&node| tree.parent(node)).find_map(|node| {
             let id = self.control(node)?;
@@ -131,12 +224,11 @@ impl BaseRuntime {
                 let Some(child) = self.control(node) else {
                     return Some(node);
                 };
-                let child = &self.controls[child];
                 if matches!(
-                    child.spec.kind,
+                    self.controls[child].spec.kind,
                     ControlKind::Menu | ControlKind::ContextMenu
                 ) {
-                    child.part(TRIGGER)
+                    self.menu_trigger(child)
                 } else {
                     Some(node)
                 }
@@ -183,7 +275,9 @@ impl BaseRuntime {
         }
         let root = control.root;
         let content = control.part(CONTENT);
-        let trigger = control.part(TRIGGER);
+        let next_trigger = self.resolve_menu_trigger(tree, control);
+        let trigger = next_trigger.map(|target| target.node);
+        let wrapped = trigger.filter(|&node| control.part(TRIGGER) != Some(node));
         let owner = self.enclosing_menu(tree, root);
         if self.anchored_overlays.contains(&id) && self.detached_menu(tree, id) {
             let close = if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
@@ -219,9 +313,13 @@ impl BaseRuntime {
         let should_open = !menu.detached && !sibling_busy && (menu.closing || accepted_open);
         let previous_parent = menu.parent;
         let previous_trigger = menu.trigger;
+        let trigger_changed = menu.kind == ControlKind::Menu
+            && menu.open.presented
+            && previous_trigger != next_trigger;
         let retiring = menu.popup()
             && (menu.open.requested_open && !should_open
-                || menu.layer.is_some() && menu.layer != content);
+                || menu.layer.is_some() && menu.layer != content
+                || trigger_changed);
         let accepted_close =
             !should_open && control.accepted == UiValue::Bool(false) && menu.layer == content;
         let delegated_close = if retiring || !should_open {
@@ -240,6 +338,14 @@ impl BaseRuntime {
         if retiring && retire_children {
             self.retire_menu_children(tree, id, accepted_close);
         }
+        if previous_trigger != next_trigger {
+            if let Some(previous) = previous_trigger {
+                self.clear_wrapped_menu_trigger(tree, id, previous);
+            }
+            if let Some(node) = wrapped {
+                self.wrapped_menu_triggers.insert(node, id);
+            }
+        }
         let control = &self.controls[id];
         let Behavior::Menus(menu) = &control.behavior else {
             return;
@@ -254,9 +360,13 @@ impl BaseRuntime {
             .context_anchor
             .flatten()
             .filter(|&anchor| tree.kind(anchor).is_some());
-        let anchor = authored_anchor
-            .or_else(|| opening.map(|entry| entry.target))
-            .or(trigger);
+        let anchor = if menu.kind == ControlKind::Menu {
+            trigger
+        } else {
+            authored_anchor
+                .or_else(|| opening.map(|entry| entry.target))
+                .or(trigger)
+        };
         let context = opening.and_then(|entry| entry.context.clone()).or_else(|| {
             (menu.kind == ControlKind::ContextMenu)
                 .then_some(trigger.or(Some(root)))
@@ -317,7 +427,7 @@ impl BaseRuntime {
             return;
         };
         menu.parent = owner;
-        menu.trigger = trigger;
+        menu.trigger = next_trigger;
         if !accepted_open {
             menu.detached = false;
         } else if sibling_busy {
@@ -336,7 +446,7 @@ impl BaseRuntime {
                 menu.focus_order.push(root);
             }
         }
-        if menu.layer != content {
+        if menu.layer != content || trigger_changed {
             if let Some(old) = menu.layer.take() {
                 tree.unregister_layer(old);
             }
@@ -495,7 +605,7 @@ impl BaseRuntime {
             self.sync_menu_bar_focus(tree, id);
         }
         if from_bar
-            && (previous_trigger != trigger || previous_parent != owner)
+            && (previous_trigger != next_trigger || previous_parent != owner)
             && let Some(bar) = owner
         {
             self.sync_menu_bar_focus(tree, bar);
@@ -523,7 +633,7 @@ impl BaseRuntime {
                 let node = part.node;
                 if let Some(nested) = self.control(node) {
                     if is_bar {
-                        if let Some(entry) = self.controls[nested].part(TRIGGER) {
+                        if let Some(entry) = self.menu_trigger(nested) {
                             activation(tree, entry, FocusMode::All, BAR_KEYS | Typeahead::KEYS);
                         } else if matches!(
                             self.controls[nested].spec.kind,
@@ -678,8 +788,12 @@ impl BaseRuntime {
             return;
         };
         let parent = menu.parent;
+        let trigger = menu.trigger;
         if menu.popup() {
             self.retire_menu_children(tree, id, false);
+        }
+        if let Some(trigger) = trigger {
+            self.clear_wrapped_menu_trigger(tree, id, trigger);
         }
         self.unlink_menu_child(parent, id);
         let root = self.controls[id].root;
@@ -739,6 +853,8 @@ impl BaseRuntime {
                 hover,
             } = pending.payload;
             if !pending.is_live(tree)
+                || self.controls[id].spec.kind == ControlKind::Menu
+                    && self.menu_trigger(id) != Some(pending.target.node)
                 || !self.menu_trigger_enabled(tree, id, pending.target.node)
                 || owner.is_some_and(|(owner, identity)| {
                     let Some(group) = self.controls.get(owner) else { return true; };
@@ -817,7 +933,7 @@ impl BaseRuntime {
         }
         let reason = intent.completion.as_ref().map_or_else(
             || {
-                if control.part(TRIGGER) == Some(intent.target) {
+                if self.menu_trigger(id) == Some(intent.target) {
                     ChangeReason::TriggerToggle
                 } else {
                     ChangeReason::Programmatic
@@ -963,11 +1079,20 @@ impl BaseRuntime {
         target: NodeId,
     ) -> bool {
         let control = &self.controls[id];
-        [Some(control.root), control.part(TRIGGER), Some(target)]
-            .into_iter()
-            .flatten()
-            .all(|node| {
-                tree.kind(node).is_some() && !tree.semantic_flags(node).contains(F::DISABLED)
+        !self.menu_trigger_loading(target)
+            && [Some(control.root), control.part(TRIGGER), Some(target)]
+                .into_iter()
+                .flatten()
+                .all(|node| {
+                    tree.kind(node).is_some() && !tree.semantic_flags(node).contains(F::DISABLED)
+                })
+    }
+
+    pub(super) fn menu_trigger_loading(&self, target: NodeId) -> bool {
+        self.control(target)
+            .or_else(|| self.part_owner(target).map(|owner| owner.control))
+            .is_some_and(|id| {
+                matches!(&self.controls[id].behavior, Behavior::Choices(choices) if choices.is_loading())
             })
     }
 

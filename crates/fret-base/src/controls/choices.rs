@@ -592,6 +592,10 @@ impl Hold {
 }
 
 impl Choices {
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
     pub(crate) fn new(kind: ControlKind) -> Self {
         Self {
             kind,
