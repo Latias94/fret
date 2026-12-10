@@ -4,10 +4,10 @@ use fret_canvas::{
     TangentSide, ViewPanner,
 };
 use fret_core::{
-    DirtyFlags, InputEvent, KeyCode, NavDirection, NodeId, NodeStyle, PointerButton, PointerId,
-    TransactionSink, UiTree,
+    DirtyFlags, InputDeviceId, InputEvent, KeyCode, NavDirection, NodeId, NodeStyle, PointerButton,
+    PointerId, TransactionSink, UiTree,
     behaviors::Interaction,
-    input::{KeyStroke, PointerCapture},
+    input::{KeyStroke, PointerCapture, PointerLockCursor},
     paint::{PaintOverlay, PaintOverlayContext},
 };
 use fret_render::{
@@ -72,6 +72,7 @@ impl Drag {
 
 #[derive(Debug, Clone, Copy)]
 struct Capture {
+    device: InputDeviceId,
     id: PointerId,
     button: PointerButton,
     drag: Drag,
@@ -118,6 +119,7 @@ impl CanvasEditors {
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
+        device: InputDeviceId,
         event: &InputEvent,
     ) -> Option<NodeId> {
         if self.lost_capture(tree) {
@@ -127,15 +129,15 @@ impl CanvasEditors {
             }
         }
         let node = if let Some(capture) = self.capture {
-            self.captured_input(tree, event, capture)
+            self.captured_input(tree, device, event, capture)
         } else {
             match *event {
                 InputEvent::PointerDown { id, button, point } => {
-                    self.begin_drag(tree, root, id, button, point)
+                    self.begin_drag(tree, root, device, id, button, point)
                 }
                 InputEvent::Wheel { id, point, .. }
                 | InputEvent::TrackpadScroll { id, point, .. } => {
-                    let point = self.curve_pointer(tree, root, id, point)?;
+                    let point = self.curve_pointer(tree, root, device, id, point)?;
                     let [_, delta] = event.scroll_delta()?;
                     (delta != 0.0
                         && self
@@ -150,7 +152,7 @@ impl CanvasEditors {
                     delta,
                     ..
                 } => {
-                    let point = self.curve_pointer(tree, root, pointer, position)?;
+                    let point = self.curve_pointer(tree, root, device, pointer, position)?;
                     self.view
                         .panner
                         .zoom_pinch(point.map(f64::from), delta)
@@ -192,11 +194,12 @@ impl CanvasEditors {
         &mut self,
         tree: &UiTree,
         root: NodeId,
+        device: InputDeviceId,
         id: PointerId,
         point: [f32; 2],
     ) -> Option<[f32; 2]> {
         let node = self.curve_plot;
-        if tree.pointer_capture(id).is_some()
+        if tree.pointer_capture_for_device(device, id).is_some()
             || tree.drag_session().is_some_and(|drag| drag.pointer() == id)
             || tree.hit_test(root, point) != Some(node)
             || !tree.can_interact_in(root, node, Interaction::Pointer)
@@ -212,6 +215,7 @@ impl CanvasEditors {
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
+        device: InputDeviceId,
         id: PointerId,
         button: PointerButton,
         point: [f32; 2],
@@ -219,16 +223,20 @@ impl CanvasEditors {
         let node = tree.hit_test(root, point)?;
         let pane = self.pane(node)?;
         let (bounds, local) = pane_point(tree, node, point)?;
-        if tree.pointer_capture(id).is_some()
+        if tree.pointer_capture_for_device(device, id).is_some()
             || !(button == PointerButton::Primary
                 || button == PointerButton::Middle && pane == Pane::Curve)
-            || !tree.capture_controller_edit_pointer(PointerCapture {
-                id,
-                button,
-                target: node,
-                pointer_lock: false,
-                cancel_on_escape: true,
-            })
+            || !tree.capture_controller_edit_pointer_for_device(
+                device,
+                PointerCapture {
+                    id,
+                    button,
+                    target: node,
+                    pointer_lock: false,
+                    cancel_on_escape: true,
+                },
+                PointerLockCursor::Hidden,
+            )
         {
             return None;
         }
@@ -238,7 +246,7 @@ impl CanvasEditors {
                 self.view.resize(bounds);
                 self.view
                     .panner
-                    .begin_pan(id, button, local.map(f64::from), false)
+                    .begin_pan_for_device(device, id, button, local.map(f64::from), false)
                     .then_some(Drag::Pan)
             }
             (Pane::Curve, _) => {
@@ -248,9 +256,14 @@ impl CanvasEditors {
             (Pane::Gradient, _) => self.start_gradient_edit(bounds, local),
         };
         if let Some(drag) = drag {
-            self.capture = Some(Capture { id, button, drag });
+            self.capture = Some(Capture {
+                device,
+                id,
+                button,
+                drag,
+            });
         } else {
-            let _ = tree.release_pointer_capture(id, node);
+            let _ = tree.release_pointer_capture_for_device(device, id, node);
         }
         Some(node)
     }
@@ -319,18 +332,18 @@ impl CanvasEditors {
     fn captured_input(
         &mut self,
         tree: &mut UiTree,
+        device: InputDeviceId,
         event: &InputEvent,
         capture: Capture,
     ) -> Option<NodeId> {
         let node = self.node(capture.drag.pane());
+        let owns = |id| (capture.device, capture.id) == (device, id);
         match *event {
-            InputEvent::PointerMove { id, point, .. } if id == capture.id => {
+            InputEvent::PointerMove { id, point, .. } if owns(id) => {
                 self.update_drag(tree, node, capture.drag, point);
                 Some(node)
             }
-            InputEvent::PointerUp { id, button, point }
-                if id == capture.id && button == capture.button =>
-            {
+            InputEvent::PointerUp { id, button, point } if owns(id) && button == capture.button => {
                 self.update_drag(tree, node, capture.drag, point);
                 self.end_drag(tree, true)
             }
@@ -340,7 +353,7 @@ impl CanvasEditors {
                 ..
             }
             | InputEvent::PointerCancel { id }
-                if id == capture.id =>
+                if owns(id) =>
             {
                 self.end_drag(tree, false)
             }
@@ -377,9 +390,11 @@ impl CanvasEditors {
             }
             Drag::Pan => {
                 if let Some(capture) = self.capture {
-                    self.view
-                        .panner
-                        .update_pan(capture.id, point.map(f64::from));
+                    self.view.panner.update_pan_for_device(
+                        capture.device,
+                        capture.id,
+                        point.map(f64::from),
+                    );
                 }
             }
         }
@@ -417,7 +432,7 @@ impl CanvasEditors {
 
     fn lost_capture(&self, tree: &UiTree) -> bool {
         self.capture.is_some_and(|capture| {
-            tree.pointer_capture(capture.id)
+            tree.pointer_capture_for_device(capture.device, capture.id)
                 .is_none_or(|owner| owner.target != self.node(capture.drag.pane()))
         })
     }
@@ -425,7 +440,7 @@ impl CanvasEditors {
     fn end_drag(&mut self, tree: &mut UiTree, commit: bool) -> Option<NodeId> {
         let capture = self.capture?;
         let node = self.node(capture.drag.pane());
-        let _ = tree.release_pointer_capture(capture.id, node);
+        let _ = tree.release_pointer_capture_for_device(capture.device, capture.id, node);
         self.finish_drag(commit);
         Some(node)
     }
@@ -438,10 +453,14 @@ impl CanvasEditors {
             (Drag::Curve(..), _) => self.settle_curve_edit(commit),
             (Drag::Gradient(..), _) => self.settle_gradient_edit(commit),
             (Drag::Pan, true) => {
-                self.view.panner.end_pan(capture.id, capture.button);
+                self.view
+                    .panner
+                    .end_pan_for_device(capture.device, capture.id, capture.button);
             }
             (Drag::Pan, false) => {
-                self.view.panner.cancel_pan(capture.id);
+                self.view
+                    .panner
+                    .cancel_pan_for_device(capture.device, capture.id);
             }
         }
         self.reconcile_selection();
@@ -1152,6 +1171,7 @@ mod tests {
             self.canvas.input(
                 &mut self.tree,
                 self.root,
+                InputDeviceId::DEFAULT,
                 &phase.at(PointerId::Mouse, point),
             )
         }
@@ -1160,6 +1180,7 @@ mod tests {
             self.canvas.input(
                 &mut self.tree,
                 self.root,
+                InputDeviceId::DEFAULT,
                 &InputEvent::KeyDown {
                     stroke: KeyStroke {
                         key,

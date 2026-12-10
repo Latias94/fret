@@ -53,7 +53,18 @@ impl Scene {
     }
 
     fn node(&self, key: &str) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), key).unwrap()
+        self.tree
+            .find_by_key(self.mount.root(), key)
+            .or_else(|| {
+                self.mount.live_nodes().find(|&node| {
+                    self.mount
+                        .active_prop(&self.store, node, "key")
+                        .as_ref()
+                        .and_then(UiValue::as_str)
+                        == Some(key)
+                })
+            })
+            .unwrap()
     }
 
     fn state(&self, key: &str) -> &ControlState {

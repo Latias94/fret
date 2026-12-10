@@ -392,9 +392,14 @@ mod native_mime {
 
 #[cfg(any(target_os = "windows", test))]
 mod windows_mime {
+    use std::num::NonZeroUsize;
+
+    use super::ClipboardError;
+
     // A u64 and the MIME name, with room for native allocation padding.
     const LENGTH_RECORD_MAX: usize =
         (size_of::<u64>() + 2 * super::MIME_LABEL_MAX + 1).next_power_of_two();
+    pub(super) const PAYLOAD_PADDING_MAX: usize = 4096;
 
     pub(super) fn registration_name(name: &str) -> std::borrow::Cow<'_, str> {
         if name.len() == 52 {
@@ -410,37 +415,58 @@ mod windows_mime {
         record
     }
 
-    pub(super) fn read_padding_record<E>(
+    pub(super) fn read_padding_record(
         mime: &str,
-        bytes: &mut Vec<u8>,
-        size: Option<std::num::NonZeroUsize>,
-        read: impl FnOnce(&mut Vec<u8>) -> Result<usize, E>,
-    ) -> Result<(), E> {
-        if size.is_some_and(|size| size.get() <= LENGTH_RECORD_MAX) {
-            let mut record = Vec::new();
-            read(&mut record)?;
-            trim_padding(mime, &record, bytes);
+        size: Option<NonZeroUsize>,
+        read: impl FnOnce(&mut [u8]) -> Result<usize, ClipboardError>,
+    ) -> Result<Option<usize>, ClipboardError> {
+        let Some(size) = size.filter(|size| size.get() <= LENGTH_RECORD_MAX) else {
+            return Ok(None);
+        };
+        let mut record = [0; LENGTH_RECORD_MAX];
+        let record = &mut record[..size.get()];
+        if read(record)? != record.len() {
+            return Ok(None);
         }
-        Ok(())
+        Ok(logical_size(mime, record))
     }
 
-    pub(super) fn trim_padding(mime: &str, record: &[u8], bytes: &mut Vec<u8>) {
-        let Some((len, name)) = record.split_first_chunk::<8>() else {
-            return;
-        };
-        let Some(padding) = name.strip_prefix(mime.as_bytes()) else {
-            return;
-        };
-        let Ok(len) = usize::try_from(u64::from_le_bytes(*len)) else {
-            return;
-        };
-        if padding.iter().all(|&byte| byte == 0)
-            && bytes
-                .get(len..)
-                .is_some_and(|tail| tail.iter().all(|&byte| byte == 0))
+    fn logical_size(mime: &str, record: &[u8]) -> Option<usize> {
+        let (len, name) = record.split_first_chunk::<8>()?;
+        let padding = name.strip_prefix(mime.as_bytes())?;
+        if padding.iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        usize::try_from(u64::from_le_bytes(*len)).ok()
+    }
+
+    pub(super) fn read_payload(
+        native_size: usize,
+        logical_size: Option<usize>,
+        limit: usize,
+        read: impl FnOnce(&mut [u8]) -> Result<usize, ClipboardError>,
+    ) -> Result<Vec<u8>, ClipboardError> {
+        let logical_size = logical_size.filter(|&len| {
+            native_size
+                .checked_sub(len)
+                .is_some_and(|padding| padding <= PAYLOAD_PADDING_MAX)
+        });
+        if native_size > limit && logical_size.is_none_or(|len| len > limit) {
+            return Err(ClipboardError::PayloadTooLarge);
+        }
+        let mut bytes = vec![0; native_size];
+        if read(&mut bytes)? != native_size {
+            return Err(ClipboardError::ContentUnavailable);
+        }
+        if let Some(len) = logical_size
+            && bytes[len..].iter().all(|&byte| byte == 0)
         {
             bytes.truncate(len);
         }
+        if bytes.len() > limit {
+            return Err(ClipboardError::PayloadTooLarge);
+        }
+        Ok(bytes)
     }
 }
 
@@ -465,21 +491,19 @@ mod native_mime {
             .filter_map(|id| raw::format_name_big(id).map(|name| (id, name)))
             .find_map(|(id, name)| name.eq_ignore_ascii_case(mime).then_some(id))
             .ok_or(ClipboardError::ContentUnavailable)?;
-        let mut bytes = Vec::new();
-        if raw::size(format).is_some_and(|size| size.get() > limit) {
-            return Err(ClipboardError::PayloadTooLarge);
-        }
-        raw::get_vec(format, &mut bytes).map_err(native_error)?;
-        if let Some(length) = register_format(LENGTH_FORMAT).filter(|id| is_format_avail(id.get()))
-        {
-            windows_mime::read_padding_record(
-                mime,
-                &mut bytes,
-                raw::size(length.get()),
-                |record| raw::get_vec(length.get(), record).map_err(native_error),
-            )?;
-        }
-        Ok(bytes)
+        let logical_size =
+            match register_format(LENGTH_FORMAT).filter(|id| is_format_avail(id.get())) {
+                Some(length) => {
+                    windows_mime::read_padding_record(mime, raw::size(length.get()), |out| {
+                        raw::get(length.get(), out).map_err(native_error)
+                    })?
+                }
+                None => None,
+            };
+        let native_size = raw::size(format).ok_or(ClipboardError::ContentUnavailable)?;
+        windows_mime::read_payload(native_size.get(), logical_size, limit, |out| {
+            raw::get(format, out).map_err(native_error)
+        })
     }
 
     pub(super) fn set(mime: &str, bytes: &[u8]) -> Result<(), ClipboardError> {
@@ -1155,18 +1179,22 @@ mod tests {
         let name = "application/vnd.fret";
         let mut record = windows_mime::length_record(name, 2);
         record.extend([0; 3]);
-        let mut padded = vec![42, 0, 0, 0];
-        windows_mime::trim_padding("application/vnd.fret.other", &record, &mut padded);
-        assert_eq!(padded, [42, 0, 0, 0]);
-        windows_mime::trim_padding(name, &windows_mime::length_record(name, 10), &mut padded);
-        assert_eq!(padded, [42, 0, 0, 0]);
-        windows_mime::trim_padding(name, &windows_mime::length_record(name, 0), &mut padded);
-        assert_eq!(padded, [42, 0, 0, 0]);
-        windows_mime::trim_padding(name, &record, &mut padded);
-        assert_eq!(padded, [42, 0]);
-        let mut empty = vec![0];
-        windows_mime::trim_padding(name, &windows_mime::length_record(name, 0), &mut empty);
-        assert!(empty.is_empty());
+        let padded = [42, 0, 0, 0];
+        let read = |mime, record: &[u8]| windows_read(mime, record, &padded, usize::MAX).unwrap();
+        assert_eq!(read("application/vnd.fret.other", &record), padded);
+        assert_eq!(read(name, &windows_mime::length_record(name, 10)), padded);
+        assert_eq!(read(name, &windows_mime::length_record(name, 0)), padded);
+        assert_eq!(read(name, &record), [42, 0]);
+        assert!(
+            windows_read(
+                name,
+                &windows_mime::length_record(name, 0),
+                &[0],
+                usize::MAX
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1190,9 +1218,11 @@ mod tests {
         assert!(mime_name(&name).is_ok());
         let mut record = windows_mime::length_record(&name, 2);
         record.resize(record.len().next_multiple_of(16), 0);
-        let mut payload = vec![0x0f, 0, 0, 0];
-        windows_mime::trim_padding(&name, &record, &mut payload);
-        assert_eq!(payload, [0x0f, 0]);
+        let payload = [0x0f, 0, 0, 0];
+        assert_eq!(
+            windows_read(&name, &record, &payload, usize::MAX).unwrap(),
+            [0x0f, 0]
+        );
     }
 
     #[test]
@@ -1200,21 +1230,69 @@ mod tests {
         use std::num::NonZeroUsize;
 
         let mime = "application/octet-stream";
-        let mut payload = vec![42, 0, 0, 0];
+        let payload = [42, 0, 0, 0];
         for size in [NonZeroUsize::new(513), NonZeroUsize::new(1 << 20), None] {
-            windows_mime::read_padding_record::<()>(mime, &mut payload, size, |_| {
+            let logical_size = windows_mime::read_padding_record(mime, size, |_| {
                 panic!("invalid clipboard length metadata must not be read");
             })
             .unwrap();
-            assert_eq!(payload, [42, 0, 0, 0]);
+            let read = windows_mime::read_payload(payload.len(), logical_size, usize::MAX, |out| {
+                out.copy_from_slice(&payload);
+                Ok(out.len())
+            })
+            .unwrap();
+            assert_eq!(read, payload);
         }
-        windows_mime::read_padding_record(mime, &mut payload, NonZeroUsize::new(512), |out| {
-            *out = windows_mime::length_record(mime, 2);
-            out.resize(512, 0);
-            Ok::<_, ()>(out.len())
+        let mut record = windows_mime::length_record(mime, 2);
+        record.resize(512, 0);
+        assert_eq!(
+            windows_read(mime, &record, &payload, usize::MAX).unwrap(),
+            [42, 0]
+        );
+    }
+
+    fn windows_read(
+        mime: &str,
+        record: &[u8],
+        payload: &[u8],
+        limit: usize,
+    ) -> Result<Vec<u8>, ClipboardError> {
+        let logical_size = windows_mime::read_padding_record(
+            mime,
+            std::num::NonZeroUsize::new(record.len()),
+            |out| {
+                out.copy_from_slice(record);
+                Ok(out.len())
+            },
+        )?;
+        windows_mime::read_payload(payload.len(), logical_size, limit, |out| {
+            out.copy_from_slice(payload);
+            Ok(out.len())
         })
-        .unwrap();
-        assert_eq!(payload, [42, 0]);
+    }
+
+    #[test]
+    fn windows_mime_checks_limits_after_validating_bounded_zero_padding() {
+        let mime = "application/octet-stream";
+        let empty = windows_mime::length_record(mime, 0);
+        assert!(windows_read(mime, &empty, &[0; 16], 0).unwrap().is_empty());
+
+        let record = windows_mime::length_record(mime, 2);
+        let padded = [42, 0, 0, 0];
+        assert_eq!(windows_read(mime, &record, &padded, 2).unwrap(), [42, 0]);
+        for attempt in [
+            windows_read(mime, &record, &padded, 1),
+            windows_read(mime, &record, &[42, 0, 7, 0], 2),
+            windows_read("application/other", &record, &padded, 2),
+        ] {
+            assert!(matches!(attempt, Err(ClipboardError::PayloadTooLarge)));
+        }
+        assert!(matches!(
+            windows_mime::read_payload(windows_mime::PAYLOAD_PADDING_MAX + 1, Some(0), 0, |_| {
+                panic!("unbounded padding must not be copied");
+            }),
+            Err(ClipboardError::PayloadTooLarge)
+        ));
     }
 
     #[test]

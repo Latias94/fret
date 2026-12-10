@@ -4,8 +4,9 @@ use bitflags::bitflags;
 use fret_core::behaviors::{ControllerGlyphFamily, DismissReason};
 use fret_core::input::ContextTag;
 use fret_core::{
-    ActionId, InputRoutePolicy as CoreRoutePolicy, NodeId, OccupantId, PointerFilter, ScopeId,
-    ScopeKind, SeatId, SeatStamp, UiTree,
+    ActionId, ActiveInputDevice, DispatchOptions, InputEvent, InputResponse,
+    InputRoutePolicy as CoreRoutePolicy, InputRoutingVerdict, NodeId, OccupantId, PointerFilter,
+    ScopeId, ScopeKind, SeatId, SeatStamp, UiTree,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -125,7 +126,7 @@ impl SeatStack {
 /// The result of giving a seat's Cancel/B input to the active presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelOutcome {
-    /// Core had a dismissal request. The request was accepted and the stack stayed open.
+    /// A Core layer claimed Cancel. `attempts` counts host-resolved dismissal receipts.
     Dismissed { attempts: u32 },
     /// No presentation claimed the input, so the current seat's stack was popped.
     Popped(Option<NodeId>),
@@ -269,15 +270,55 @@ impl ActivatableStack {
         Ok(Some(previous.root.node))
     }
 
-    /// Gives Cancel/B to Core dismissal first, then pops this seat's back stack.
+    /// Dispatches Cancel and gives Core dismissal priority over popping the stack.
+    /// Observe scoped openings around dispatch to include synchronous dismissal.
+    pub fn dispatch_cancel(
+        &mut self,
+        tree: &mut UiTree,
+        seat: SeatId,
+        device: ActiveInputDevice,
+        options: DispatchOptions<'_>,
+    ) -> Result<(InputResponse, CancelOutcome), StackError> {
+        self.check_scope(tree)?;
+        let surface = tree.interaction_root(self.hud.node);
+        let openings: SmallVec<[_; 8]> = tree
+            .surface_layers(surface)
+            .filter(|layer| in_hud_scope(tree, self.hud.node, self.scope, layer.root))
+            .filter_map(|layer| Some((layer.root, tree.layer_open_generation(layer.root)?)))
+            .collect();
+        let mut response = tree.dispatch(surface, InputEvent::Cancel { seat, device }, options);
+        let dismissed = openings
+            .into_iter()
+            .any(|(root, opening)| tree.layer_open_generation(root) != Some(opening));
+        let outcome = self.settle_cancel(tree, seat, dismissed)?;
+        if outcome != CancelOutcome::Popped(None) {
+            response.consumed = true;
+            if response.verdict == InputRoutingVerdict::PassToEngine {
+                response.verdict = InputRoutingVerdict::ConsumedByUi;
+            }
+        }
+        Ok((response, outcome))
+    }
+
+    /// Gives queued Core dismissal receipts priority over this seat's back stack.
     ///
     /// Call this after dispatching the input event through `UiTree`. Core queues a
     /// `DismissAttempt` for an eligible dropdown, dialog, or managed capture. Accepting
     /// that request here prevents the screen stack from consuming the same gesture.
+    /// Use [`Self::dispatch_cancel`] when Core may also dismiss layers synchronously.
     pub fn handle_cancel(
         &mut self,
         tree: &mut UiTree,
         seat: SeatId,
+    ) -> Result<CancelOutcome, StackError> {
+        self.settle_cancel(tree, seat, false)
+    }
+
+    fn settle_cancel(
+        &mut self,
+        tree: &mut UiTree,
+        seat: SeatId,
+        core_dismissed: bool,
     ) -> Result<CancelOutcome, StackError> {
         self.check_scope(tree)?;
         let surface = tree.interaction_root(self.hud.node);
@@ -292,17 +333,15 @@ impl ActivatableStack {
                 && attempt.reason == DismissReason::Escape
                 && scoped_roots.contains(&attempt.root)
         });
-        if !attempts.is_empty() {
-            let mut resolved = 0u32;
-            for attempt in attempts {
-                if tree.resolve_dismiss_attempt(attempt, true) {
-                    resolved = resolved.saturating_add(1);
-                }
+        let mut resolved = 0u32;
+        for attempt in attempts {
+            if tree.resolve_dismiss_attempt(attempt, true) {
+                resolved = resolved.saturating_add(1);
             }
-            if resolved > 0 {
-                self.refresh(tree)?;
-                return Ok(CancelOutcome::Dismissed { attempts: resolved });
-            }
+        }
+        if core_dismissed || resolved > 0 {
+            self.refresh(tree)?;
+            return Ok(CancelOutcome::Dismissed { attempts: resolved });
         }
         Ok(CancelOutcome::Popped(self.pop_for_seat(tree, seat)?))
     }

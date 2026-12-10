@@ -1,7 +1,8 @@
 use fret_base::{CONTROL_TAGS, ControlInputSnapshot};
 use fret_canvas::{Painter2D, Stroke};
 use fret_core::{
-    DirtyFlags, InputEvent, InputResponse, NodeId, SurfaceOrigin, UiAction, UiCue, UiTree,
+    DirtyFlags, InputDeviceId, InputEvent, InputResponse, NodeId, SurfaceOrigin, UiAction, UiCue,
+    UiTree,
     paint::{PaintOverlay, PaintOverlayContext},
 };
 use fret_data::{
@@ -118,12 +119,18 @@ impl Diagnostics {
         &mut self,
         ui: &mut HostedSurface,
         mounts: &mut [&mut MountedBlueprint],
+        device: InputDeviceId,
         event: &InputEvent,
     ) -> std::result::Result<bool, DevToolsError> {
         self.input = None;
-        let picked = self
-            .tools
-            .pick_input(&mut ui.tree, &mut ui.store, mounts, ui.root, event)?;
+        let picked = self.tools.pick_input_for_device(
+            &mut ui.tree,
+            &mut ui.store,
+            mounts,
+            ui.root,
+            device,
+            event,
+        )?;
         if !picked {
             self.input = self.tools.capture_input(&ui.tree, event);
         }

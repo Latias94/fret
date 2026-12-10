@@ -11,11 +11,7 @@ use dockspace_chrome::{SolvedPopupMenu, SolvedTabStrip, TabStripConfig, TabStrip
 use fret_core::CursorIcon;
 use fret_render::Rect;
 
-use crate::{
-    PanePlacement,
-    measure::TabLabelMeasurer,
-    pane::{contains, rect},
-};
+use crate::{PanePlacement, measure::TabLabelMeasurer, pane::rect};
 
 /// Visible tab header geometry for one solved tab entry.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -423,46 +419,18 @@ impl SolvedSurface {
 
     pub fn tab_at(&self, point: [f32; 2]) -> Option<PresentedTab> {
         let logical = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok()?;
-        for fl in self.layout.contained.iter().rev() {
-            if let Some(tab) = self.tree_tab_at(&fl.tree, point) {
-                return Some(tab);
-            }
-            if fl.clip_bounds.contains(logical) {
-                return None;
-            }
-        }
-        for dock in &self.layout.edge_docks {
-            if let Some(tree) = &dock.tree
-                && let Some(tab) = self.tree_tab_at(tree, point)
-            {
-                return Some(tab);
-            }
-        }
-        if let Some(main) = &self.layout.main {
-            return self.tree_tab_at(main, point);
-        }
-        None
-    }
-
-    fn tree_tab_at(&self, tree: &SolvedTree, point: [f32; 2]) -> Option<PresentedTab> {
-        for tabs in tree.tabs.iter().rev() {
-            let Some(strip) = self.strips.get(&tabs.node) else {
-                continue;
-            };
-            for item in strip.tabs.iter().rev() {
-                let bounds = rect(item.visible_bounds);
-                if bounds.width > 0.0 && bounds.height > 0.0 && contains(bounds, point) {
-                    return Some(PresentedTab {
-                        tabs_node: tabs.node,
-                        key: item.key,
-                        item: item.key.item(),
-                        bounds,
-                        selected: item.selected,
-                    });
-                }
-            }
-        }
-        None
+        let SurfaceHit::TabStrip {
+            tabs_node,
+            hit: TabStripHit::TabBody(key) | TabStripHit::TabClose(key),
+            ..
+        } = self.hit_test(logical)?
+        else {
+            return None;
+        };
+        self.tabs
+            .iter()
+            .find(|tab| tab.tabs_node == tabs_node && tab.key == key)
+            .copied()
     }
 
     pub fn background_floating_for(&self, item: ItemId) -> Option<FloatingId> {

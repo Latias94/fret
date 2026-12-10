@@ -473,7 +473,8 @@ mod tests {
             fs.insert_text(name, source);
         }
         let app = compile_package(&fs, "host", None, &CompileOptions::default());
-        let bundle = FretBundle::from_fretb(&app.fretb.unwrap(), &MountProfile::default()).unwrap();
+        let app_bytes = app.fretb.unwrap_or_else(|| panic!("{:?}", app.diagnostics));
+        let bundle = FretBundle::from_fretb(&app_bytes, &MountProfile::default()).unwrap();
         let patch = compile_package(
             &fs,
             "patch",
@@ -513,7 +514,7 @@ export component App() {
         Probe &probe()
         frame &via_port(opacity: &probe.result)
         for item, index in rows key index {
-            frame(opacity: item, order: index)
+            frame(opacity: item, z_index: index)
         }
         frame &sample(w: 60dp, h: 20dp, skin: Fade, border_color: with_alpha(#fff, ratio(alpha)))
             @visual_from(&trigger, .hover, .focus_visible) as export part sample: Skin<Paint> {
@@ -617,7 +618,7 @@ export component App() {
             (backing, "opacity", alpha, UiValue::F64(0.75)),
             (port, "opacity", alpha, UiValue::F64(0.75)),
             (row, "opacity", rows, UiValue::F64(0.625)),
-            (row, "order", rows, UiValue::I64(0)),
+            (row, "z_index", rows, UiValue::I64(0)),
         ] {
             mount.inspect_style(&mut tree, &store, Some(id)).unwrap();
             assert!(

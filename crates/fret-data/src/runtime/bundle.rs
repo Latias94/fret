@@ -328,6 +328,14 @@ impl FretBundle {
             .get(self.section(SectionKind::AssetAndFontTable)?, id)
     }
 
+    pub(crate) fn cue_id(&self, id: u32) -> Option<fret_core::input::CueId> {
+        let asset = self.asset(id).filter(|asset| asset.kind == 3)?;
+        let path = self.string(asset.path_id)?;
+        let path = path.strip_prefix("assets/").unwrap_or(path);
+        let name = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+        Some(fret_core::input::CueId(name.into()))
+    }
+
     /// Returns the number of bundle-local assets.
     pub fn asset_count(&self) -> u32 {
         self.0.verified.assets.asset_count

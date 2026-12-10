@@ -320,7 +320,7 @@ fn exiting_layer_is_attributed_when_its_latched_gesture_is_blocked() {
     let input = scene.latest();
     assert_eq!(input.route.blocked_by, Some(layer));
     assert!(input.blocker_exiting);
-    assert!(input.explanation.contains("exiting"));
+    assert!(input.explanation.contains("scroll owner retired"));
     let trace = scene.model("events").as_object().unwrap()["input_trace"]
         .as_list()
         .unwrap();
@@ -369,13 +369,57 @@ fn exiting_branch_is_reported_for_skipped_hits_and_descendant_blockers() {
     );
     assert!(input.blocker_exiting);
     assert!(input.explanation.contains("skipped"));
-    assert!(input.explanation.contains("exiting"));
+    assert!(input.explanation.contains("pointer filter"));
 
     assert!(!scene.tree.set_focus_in(root, nested));
     let input = scene.latest();
     assert_eq!(input.route.blocked_by, Some(nested));
     assert!(input.blocker_exiting);
-    assert!(input.explanation.contains("exiting"));
+    assert!(input.explanation.contains("ineligible"));
+}
+
+#[test]
+fn entering_exit_does_not_rewrite_a_recorded_hit_or_scroll_decision() {
+    let mut scene = Scene::new();
+    let root = scene.root;
+    let layer = scene.child(root, size(80.0, 40.0));
+    let skipped = scene.child(
+        layer,
+        size(80.0, 40.0).with(|style| style.pointer_filter = PointerFilter::IgnoreTree),
+    );
+    scene
+        .tree
+        .open_layer(root, Layer::new(layer, LayerKind::Popover))
+        .unwrap();
+    scene.layout();
+
+    let probe = PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, [20.0; 2]);
+    let _ = scene.tree.dispatch(root, probe, Default::default());
+    let hit = scene.latest();
+    assert!(hit.route.skipped_hits.iter().any(|hit| hit.node == skipped));
+    assert!(hit.explanation.contains("pointer filter"));
+    let (hit_sequence, hit_explanation) = (hit.sequence, hit.explanation);
+    assert!(scene.wheel(Modifiers::default()));
+    let wheel = scene.latest();
+    assert_eq!(wheel.route.reason, RoutingReason::OverlayBoundary);
+    assert_eq!(wheel.route.blocked_by, Some(layer));
+    let (wheel_sequence, wheel_explanation) = (wheel.sequence, wheel.explanation);
+
+    scene.tree.set_exit_transition(layer, true);
+    assert!(scene.tree.retire_layer(layer));
+    scene.sync();
+    for (sequence, expected) in [
+        (hit_sequence, hit_explanation),
+        (wheel_sequence, wheel_explanation),
+    ] {
+        let input = scene
+            .tools
+            .input_diagnostics(&scene.tree)
+            .find(|input| input.sequence == sequence)
+            .unwrap();
+        assert!(input.blocker_exiting);
+        assert_eq!(input.explanation, expected);
+    }
 }
 
 #[test]

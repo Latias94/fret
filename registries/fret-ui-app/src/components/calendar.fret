@@ -53,6 +53,17 @@ skin CalendarDaySkin {
     when .disabled { color: $AppTokens.text.disabled }
 }
 
+skin CalendarNavSkin(high_contrast: Bool) {
+    ...AppControl
+    when .disabled {
+        opacity: high_contrast ? 1.0 : 0.6
+        border_width: high_contrast ? 1px : 0px
+        border_color: $AppTokens.border.default
+        border_style: .dashed
+        cursor: .auto
+    }
+}
+
 export component Calendar(
     view: CalendarView,
     embedded: Bool = false,
@@ -109,10 +120,14 @@ export component CalendarBody(
     let first_row = len(view.rows) > 0 ? view.rows[0].key : ""
     let months = first_row == "month|0"
     let years = first_row == "year|0"
+    let high_contrast = $env.prefers_high_contrast || $AppTokens.border.strong == $AppTokens.text.primary
     col(w: 100%, gap: $AppTokens.space.xs, ...root) {
         row(w: 100%, gap: $AppTokens.space.xs, align_y: .center) {
-            row(skin: AppControl, pad_x: 4px, a11y_label: previous_year_label)
-                as export part previous_year: Skin<Paint> {
+            row(
+                skin: CalendarNavSkin(high_contrast: high_contrast),
+                pad_x: 4px,
+                a11y_label: previous_year_label,
+            ) as export part previous_year: Skin<Paint> {
                 icon($Icons.chevron_left, size: 12px, a11y: .decorative) {
                     when .rtl { transform: { scale_x: -1.0 } }
                 }
@@ -121,7 +136,7 @@ export component CalendarBody(
                 }
             }
             frame(
-                skin: AppControl,
+                skin: CalendarNavSkin(high_contrast: high_contrast),
                 pad_x: 4px,
                 a11y_label: years ? "Previous decade" : months ? previous_year_label : previous_month_label,
             ) as export part previous_month: Skin<Paint> {
@@ -129,12 +144,15 @@ export component CalendarBody(
                     when .rtl { transform: { scale_x: -1.0 } }
                 }
             }
-            frame(w: 1fr, skin: AppControl, a11y_label: drill_up_label)
-                as export part drill_up: Skin<Paint, Typography> {
+            frame(
+                w: 1fr,
+                skin: CalendarNavSkin(high_contrast: high_contrast),
+                a11y_label: drill_up_label,
+            ) as export part drill_up: Skin<Paint, Typography> {
                 text(view.label, font_weight: 600, text_align: .center, selectable: false)
             }
             frame(
-                skin: AppControl,
+                skin: CalendarNavSkin(high_contrast: high_contrast),
                 pad_x: 4px,
                 a11y_label: years ? "Next decade" : months ? next_year_label : next_month_label,
             ) as export part next_month: Skin<Paint> {
@@ -142,8 +160,11 @@ export component CalendarBody(
                     when .rtl { transform: { scale_x: -1.0 } }
                 }
             }
-            row(skin: AppControl, pad_x: 4px, a11y_label: next_year_label)
-                as export part next_year: Skin<Paint> {
+            row(
+                skin: CalendarNavSkin(high_contrast: high_contrast),
+                pad_x: 4px,
+                a11y_label: next_year_label,
+            ) as export part next_year: Skin<Paint> {
                 icon($Icons.chevron_right, size: 12px, a11y: .decorative) {
                     when .rtl { transform: { scale_x: -1.0 } }
                 }

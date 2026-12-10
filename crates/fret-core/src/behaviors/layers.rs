@@ -1657,6 +1657,13 @@ impl UiTree {
         true
     }
 
+    /// Reports whether an unresolved dismissal attempt is currently pending for `root`.
+    pub fn has_pending_dismiss_attempt(&self, root: NodeId) -> bool {
+        self.layers
+            .open_layer(root)
+            .is_some_and(|entry| entry.dismiss_attempt.is_some())
+    }
+
     pub(crate) fn has_dismiss_attempts(&self) -> bool {
         !self.layers.dismiss_attempts.is_empty()
     }

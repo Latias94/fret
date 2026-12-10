@@ -1,6 +1,6 @@
 //! Pane-local input ownership and double-precision viewport math.
 
-use fret_core::{KeyCode, PointerButton, PointerId};
+use fret_core::{InputDeviceId, KeyCode, PointerButton, PointerId};
 use fret_render::Rect;
 
 use super::geometry::{Wide, offset, rect_axis, sub};
@@ -60,7 +60,7 @@ pub struct ViewGrid {
 
 #[derive(Debug, Clone, Copy)]
 struct PanCapture {
-    pointer: PointerId,
+    contact: (InputDeviceId, PointerId),
     button: PointerButton,
     start: [f64; 2],
     center: [f64; 2],
@@ -199,6 +199,18 @@ impl ViewPanner {
         point: [f64; 2],
         space_held: bool,
     ) -> bool {
+        self.begin_pan_for_device(InputDeviceId::DEFAULT, pointer, button, point, space_held)
+    }
+
+    /// Begins a pan owned by one physical device and pointer.
+    pub fn begin_pan_for_device(
+        &mut self,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: PointerButton,
+        point: [f64; 2],
+        space_held: bool,
+    ) -> bool {
         if self.capture.is_some()
             || !self.contains(point)
             || !(button == PointerButton::Middle || button == PointerButton::Primary && space_held)
@@ -206,7 +218,7 @@ impl ViewPanner {
             return false;
         }
         self.capture = Some(PanCapture {
-            pointer,
+            contact: (device, pointer),
             button,
             start: point,
             center: self.center,
@@ -216,12 +228,27 @@ impl ViewPanner {
 
     /// Pointer currently driving the pan gesture, if any.
     pub fn captured_pointer(&self) -> Option<PointerId> {
-        self.capture.map(|capture| capture.pointer)
+        self.captured_contact().map(|(_, pointer)| pointer)
+    }
+
+    /// Physical device and pointer currently driving the pan gesture, if any.
+    pub fn captured_contact(&self) -> Option<(InputDeviceId, PointerId)> {
+        self.capture.map(|capture| capture.contact)
     }
 
     /// Returns whether the motion belongs to the active capture, even at a pan limit.
     pub fn update_pan(&mut self, pointer: PointerId, point: [f64; 2]) -> bool {
-        let Some(capture) = self.capture.filter(|capture| capture.pointer == pointer) else {
+        self.update_pan_for_device(InputDeviceId::DEFAULT, pointer, point)
+    }
+
+    /// Applies motion only from the device and pointer that own the pan.
+    pub fn update_pan_for_device(
+        &mut self,
+        device: InputDeviceId,
+        pointer: PointerId,
+        point: [f64; 2],
+    ) -> bool {
+        let Some(capture) = self.capture_for(device, pointer) else {
             return false;
         };
         self.apply_pan(capture, point);
@@ -237,7 +264,17 @@ impl ViewPanner {
 
     /// Ends the pan if the given pointer and button own the capture.
     pub fn end_pan(&mut self, pointer: PointerId, button: PointerButton) -> bool {
-        self.take_pan(pointer, button).is_some()
+        self.end_pan_for_device(InputDeviceId::DEFAULT, pointer, button)
+    }
+
+    /// Ends the pan only for the owning device, pointer, and button.
+    pub fn end_pan_for_device(
+        &mut self,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: PointerButton,
+    ) -> bool {
+        self.take_pan(device, pointer, button).is_some()
     }
 
     /// Applies the final position of the owning pointer's matching release.
@@ -247,21 +284,47 @@ impl ViewPanner {
         button: PointerButton,
         point: [f64; 2],
     ) -> bool {
-        let Some(capture) = self.take_pan(pointer, button) else {
+        self.finish_pan_for_device(InputDeviceId::DEFAULT, pointer, button, point)
+    }
+
+    /// Applies the final position only for the owning device, pointer, and button.
+    pub fn finish_pan_for_device(
+        &mut self,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: PointerButton,
+        point: [f64; 2],
+    ) -> bool {
+        let Some(capture) = self.take_pan(device, pointer, button) else {
             return false;
         };
         self.apply_pan(capture, point);
         true
     }
 
-    fn take_pan(&mut self, pointer: PointerId, button: PointerButton) -> Option<PanCapture> {
+    fn capture_for(&self, device: InputDeviceId, pointer: PointerId) -> Option<PanCapture> {
         self.capture
-            .take_if(|capture| capture.pointer == pointer && capture.button == button)
+            .filter(|capture| capture.contact == (device, pointer))
+    }
+
+    fn take_pan(
+        &mut self,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: PointerButton,
+    ) -> Option<PanCapture> {
+        self.capture
+            .take_if(|capture| capture.contact == (device, pointer) && capture.button == button)
     }
 
     /// Escape or capture loss restores the center at press time.
     pub fn cancel_pan(&mut self, pointer: PointerId) -> bool {
-        let Some(capture) = self.capture.filter(|capture| capture.pointer == pointer) else {
+        self.cancel_pan_for_device(InputDeviceId::DEFAULT, pointer)
+    }
+
+    /// Restores the press-time center only for the owning device and pointer.
+    pub fn cancel_pan_for_device(&mut self, device: InputDeviceId, pointer: PointerId) -> bool {
+        let Some(capture) = self.capture_for(device, pointer) else {
             return false;
         };
         self.center = capture.center;

@@ -32,7 +32,7 @@ fn high_contrast_disabled_state_requires_a_visible_change() {
     let enabled = [[255; 4], [0, 0, 0, 255], [255; 4], [0; 4]];
     let mut disabled = enabled;
     disabled[3] = [255, 255, 255, 0];
-    let failed = inspect_high_contrast_disabled(&tree, node, &enabled, &disabled);
+    let failed = inspect_high_contrast_disabled(&tree, node, 1.0, &enabled, &disabled);
     assert_eq!(failed.verdict, OracleVerdict::Fail);
     assert_eq!(failed.status, OracleStatus::Enforced);
     assert_eq!(failed.node_id, Some(node));
@@ -43,13 +43,45 @@ fn high_contrast_disabled_state_requires_a_visible_change() {
     {
         let mut disabled = enabled;
         disabled[index] = ink;
-        let pass = inspect_high_contrast_disabled(&tree, node, &enabled, &disabled);
+        let pass = inspect_high_contrast_disabled(&tree, node, 1.0, &enabled, &disabled);
         assert_eq!(pass.verdict, OracleVerdict::Pass, "{pass:?}");
     }
 
     tree.set_pseudo_state(node, PseudoState::DISABLED, false);
-    let failed = inspect_high_contrast_disabled(&tree, node, &enabled, &[[0; 4]; 4]);
+    let failed = inspect_high_contrast_disabled(&tree, node, 1.0, &enabled, &[[0; 4]; 4]);
     assert_eq!(failed.verdict, OracleVerdict::Fail);
+}
+
+#[test]
+fn high_contrast_disabled_rejects_fading_but_accepts_a_dashed_edge_at_equal_opacity() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, sized(80.0, 32.0));
+    tree.set_pseudo_state(node, PseudoState::DISABLED, true);
+    let white = [255; 4];
+    let black = [0, 0, 0, 255];
+    let enabled = [white, white, white, white, black, white];
+    let gray = [188, 188, 188, 255];
+    let faded = [gray, gray, gray, gray, black, gray];
+    assert!(
+        tree.node_mut(node)
+            .unwrap()
+            .apply_property("opacity", &0.5.into())
+    );
+    let finding = inspect_high_contrast_disabled(&tree, node, 1.0, &enabled, &faded);
+    assert_eq!(finding.verdict, OracleVerdict::Fail);
+    assert_eq!(
+        finding.measurements,
+        Measurements::Constraints {
+            guards: vec!["disabled_samples_require_equal_opacity".into()],
+        }
+    );
+
+    let mut disabled = tree.node_mut(node).unwrap();
+    assert!(disabled.apply_property("opacity", &1.0.into()));
+    assert!(disabled.apply_property("border-style", &"dashed".into()));
+    let dashed = [white, black, white, black, black, white];
+    let finding = inspect_high_contrast_disabled(&tree, node, 1.0, &enabled, &dashed);
+    assert_eq!(finding.verdict, OracleVerdict::Pass);
 }
 
 #[test]

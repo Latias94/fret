@@ -2,6 +2,17 @@ use fret_core::{NodeId, SeatStamp, TreeError, UiTree, behaviors::Layer};
 
 pub use fret_core::behaviors::{DismissAttempt, DismissReason};
 
+/// Explicit outside-press interaction policy for managed overlays in `fret-base`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlayDismissMode {
+    /// Dismisses the overlay on outside press and swallows the click so underlying
+    /// controls (such as a parent dialog's Close or Delete button) are not accidentally triggered.
+    SwallowOutsidePress,
+    /// Dismisses the overlay on outside press while allowing the same click to activate
+    /// eligible controls underneath (non-modal popovers).
+    ClickThroughOutsidePress,
+}
+
 /// Tracks accepted open state separately from the lifetime of its current presentation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OverlayOpenState {
@@ -55,6 +66,12 @@ impl OverlayOpenState {
         }
         resolved
     }
+}
+
+/// Applies the shared Base policy for managed overlays before presenting or updating a layer.
+pub(crate) fn apply_managed_layer_policy(layer: &mut Layer, mode: OverlayDismissMode) {
+    layer.managed_dismissal = true;
+    layer.click_through_dismiss = matches!(mode, OverlayDismissMode::ClickThroughOutsidePress);
 }
 
 pub(crate) fn present_managed_layer(

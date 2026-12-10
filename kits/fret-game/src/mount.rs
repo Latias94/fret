@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fret_base::{ControlProjector, MountedParts, Projection};
 use fret_core::{
     NodeId, NodeKind, OccupantId, PseudoState, UiTree, UiValue,
-    layout::Length,
-    semantics::{SemanticsNumeric, SemanticsRole},
+    layout::{Direction, Length},
+    semantics::{ControlSemantics, SemanticsNumeric, SemanticsRole},
 };
 use fret_data::{
     DataStore, InstanceId, PathKey,
@@ -200,11 +200,20 @@ impl PaintParts {
         }
     }
 
-    fn release(&self, tree: &mut UiTree, channel: fret_core::AttrChannel, next: Option<&Self>) {
+    fn release(
+        &self,
+        tree: &mut UiTree,
+        channel: fret_core::AttrChannel,
+        next: Option<&Self>,
+        combat_feed: bool,
+    ) {
         let mut release_carrier = |part: OccupantId, opacity| {
             if part.is_live_in(tree) && !next.is_some_and(|next| next.contains(part)) {
                 paint(tree, part, Affine2d::IDENTITY, opacity);
                 tree.clear_state_attr_channel(part.node, channel);
+                if combat_feed {
+                    tree.set_control_semantics(part.node, None);
+                }
             }
         };
         match self {
@@ -336,13 +345,21 @@ impl GameHudMount {
             .ok_or(HudMountError::UnknownTag(node))?;
         let parts = MountedParts::new(tree, mounted, node, spec);
         let paint_parts = PaintParts::read(tree, store, mounted, &parts, spec)?;
+        let projector = ControlProjector::with_channel(tree, "fret.game");
+        if spec.tag == COMBAT_FEED.tag
+            && let PaintParts::Slots(slots) = &paint_parts
+        {
+            for slot in slots {
+                project_feed_slot(tree, projector.channel(), slot.carrier, false);
+            }
+        }
         Ok(Self {
             instance: mounted.root_instance(),
             store: store.id(),
             root,
             spec,
             parts,
-            projector: ControlProjector::with_channel(tree, "fret.game"),
+            projector,
             paint_parts: Some(paint_parts),
         })
     }
@@ -384,8 +401,26 @@ impl GameHudMount {
             self.root = root;
             let next = PaintParts::read(tree, store, mounted, &self.parts, self.spec);
             let channel = self.projector.channel();
+            if self.spec.tag == COMBAT_FEED.tag
+                && let Ok(PaintParts::Slots(slots)) = &next
+            {
+                for slot in slots {
+                    if !self
+                        .paint_parts
+                        .as_ref()
+                        .is_some_and(|old| old.contains(slot.carrier))
+                    {
+                        project_feed_slot(tree, channel, slot.carrier, false);
+                    }
+                }
+            }
             if let Some(old) = self.paint_parts.take() {
-                old.release(tree, channel, next.as_ref().ok());
+                old.release(
+                    tree,
+                    channel,
+                    next.as_ref().ok(),
+                    self.spec.tag == COMBAT_FEED.tag,
+                );
             }
             self.paint_parts = Some(next?);
         }
@@ -397,7 +432,7 @@ impl GameHudMount {
         if self.root.tree == tree.id() {
             let channel = self.projector.channel();
             if let Some(parts) = self.paint_parts.take() {
-                parts.release(tree, channel, None);
+                parts.release(tree, channel, None, self.spec.tag == COMBAT_FEED.tag);
             }
             self.parts.clear(tree, &self.projector);
         }
@@ -442,12 +477,14 @@ impl GameHudMount {
             sample.preview_span(),
             [0.0, sample.shield],
         ];
+        let rtl = tree.resolved_layout_direction(self.root.node) == Direction::Rtl;
         for (&part, [start, end]) in fills.iter().zip(spans) {
+            let start_x = if rtl { 1.0 - end } else { start };
             let width = tree.local_bounds(part.node).unwrap_or_default().width;
             paint(
                 tree,
                 part,
-                Affine2d::from_cols([end - start, 0.0], [0.0, 1.0], [start * width, 0.0]),
+                Affine2d::from_cols([end - start, 0.0], [0.0, 1.0], [start_x * width, 0.0]),
                 None,
             );
         }
@@ -587,53 +624,40 @@ impl GameHudMount {
             return false;
         };
         let channel = self.projector.channel();
+        let mut entries = feed.entries(lane).enumerate().peekable();
         for slot in slots {
-            if let Some(entry) = feed.entries(lane).nth(slot.index) {
-                paint(tree, slot.carrier, Affine2d::IDENTITY, Some(1.0));
-                if slot.carrier.is_live_in(tree)
-                    && tree.state_attr(slot.carrier.node, "data-state") != Some("active")
-                {
-                    let _ = tree.set_state_attr(
-                        slot.carrier.node,
-                        channel,
-                        "data-state",
-                        Some("active"),
-                    );
-                }
-                if let Some(text) = &slot.text
-                    && text.occupant.is_live_in(tree)
-                {
-                    let mut buf = [0u8; 64];
-                    let len = format_entry(entry, &mut buf).min(buf.len());
-                    let valid_len = match std::str::from_utf8(&buf[..len]) {
-                        Ok(_) => len,
-                        Err(err) => err.valid_up_to(),
+            if !slot.carrier.is_live_in(tree) {
+                continue;
+            }
+            while entries.peek().is_some_and(|(index, _)| *index < slot.index) {
+                entries.next();
+            }
+            let entry = entries
+                .next_if(|(index, _)| *index == slot.index)
+                .map(|(_, entry)| entry);
+            project_feed_slot(tree, channel, slot.carrier, entry.is_some());
+            if let Some(entry) = entry
+                && let Some(text) = &slot.text
+                && text.occupant.is_live_in(tree)
+            {
+                let mut buf = [0u8; 64];
+                let len = format_entry(entry, &mut buf).min(buf.len());
+                let valid_len = match std::str::from_utf8(&buf[..len]) {
+                    Ok(_) => len,
+                    Err(err) => err.valid_up_to(),
+                };
+                let formatted = std::str::from_utf8(&buf[..valid_len]).unwrap_or("");
+                let unchanged = matches!(
+                    tree.kind(text.occupant.node),
+                    Some(NodeKind::Text(current)) if current.as_str() == formatted
+                );
+                if !unchanged {
+                    let value = if formatted.len() <= 23 {
+                        SmolStr::new_inline(formatted)
+                    } else {
+                        SmolStr::new(formatted)
                     };
-                    let formatted = std::str::from_utf8(&buf[..valid_len]).unwrap_or("");
-                    let unchanged = matches!(
-                        tree.kind(text.occupant.node),
-                        Some(NodeKind::Text(current)) if current.as_str() == formatted
-                    );
-                    if !unchanged {
-                        let value = if formatted.len() <= 23 {
-                            SmolStr::new_inline(formatted)
-                        } else {
-                            SmolStr::new(formatted)
-                        };
-                        text.write(tree, value);
-                    }
-                }
-            } else {
-                paint(tree, slot.carrier, Affine2d::IDENTITY, Some(0.0));
-                if slot.carrier.is_live_in(tree)
-                    && tree.state_attr(slot.carrier.node, "data-state") != Some("vacant")
-                {
-                    let _ = tree.set_state_attr(
-                        slot.carrier.node,
-                        channel,
-                        "data-state",
-                        Some("vacant"),
-                    );
+                    text.write(tree, value);
                 }
             }
         }
@@ -750,6 +774,30 @@ fn sync_bool_attr(
     if tree.state_attr(node, key) != desired {
         let _ = tree.set_state_attr(node, channel, key, desired);
     }
+}
+
+fn project_feed_slot(
+    tree: &mut UiTree,
+    channel: fret_core::AttrChannel,
+    part: OccupantId,
+    active: bool,
+) {
+    let (status, opacity) = if active {
+        ("active", 1.0)
+    } else {
+        ("vacant", 0.0)
+    };
+    paint(tree, part, Affine2d::IDENTITY, Some(opacity));
+    if tree.state_attr(part.node, "data-state") != Some(status) {
+        let _ = tree.set_state_attr(part.node, channel, "data-state", Some(status));
+    }
+    tree.set_control_semantics(
+        part.node,
+        (!active).then(|| ControlSemantics {
+            inert: true,
+            ..ControlSemantics::default()
+        }),
+    );
 }
 
 fn paint(tree: &mut UiTree, part: OccupantId, transform: Affine2d, opacity: Option<f32>) {

@@ -240,13 +240,16 @@ fn labelled(ui: &FretTester, label: &str) -> NodeId {
     ui.mounted()
         .unwrap()
         .live_nodes()
-        .find(|&node| {
+        .filter(|&node| {
             ui.tree.eligibility(node).is_painted()
                 && ui.tree.semantic_node(node).is_some_and(|semantic| {
-                    !matches!(semantic.role, SemanticsRole::Text | SemanticsRole::Menu)
-                        && semantic.label.as_deref() == Some(label)
+                    !matches!(
+                        semantic.role,
+                        SemanticsRole::Text | SemanticsRole::Menu | SemanticsRole::Group
+                    ) && semantic.label.as_deref() == Some(label)
                 })
         })
+        .min_by_key(|&node| (ui.tree.focus_mode(node) == fret_core::FocusMode::None, node))
         .unwrap_or_else(|| panic!("missing visible label {label}"))
 }
 

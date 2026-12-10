@@ -240,13 +240,14 @@ impl ElementRows {
         tree: &mut UiTree,
         store: &mut DataStore,
         viewport: NodeId,
+        host: NodeId,
         skin: &DevToolsSkin,
     ) -> Result<Self, DevToolsError> {
         if skin.row_capacity == 0 || !skin.row_height.is_finite() || skin.row_height <= 0.0 {
             return Err(DevToolsError::RowGeometry);
         }
         let canvas = tree.spawn_child(
-            viewport,
+            host,
             NodeKind::Box,
             NodeStyle::default().with(|style| {
                 style.width = Length::Percent(100.0);

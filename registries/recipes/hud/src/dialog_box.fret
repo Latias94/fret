@@ -10,7 +10,7 @@ import {
     hud_fade_out,
 } from "@fret_ui/game/components/primitives.fret"
 
-import { HudCueProfile, HudCueTokens } from "./cue_profiles.fret"
+export import { HudCueProfile, HudCueTokens, HudFeedback, accessible } from "./cue_profiles.fret"
 
 export struct DialogChoice {
     id: RowKey;
@@ -29,6 +29,7 @@ export component DialogBox(
     show_advance: Bool = false,
     show_cancel: Bool = false,
     cue: HudCueProfile? = null,
+    feedback: HudFeedback? = null,
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
     event choose(RowKey)
@@ -83,14 +84,20 @@ export component DialogBox(
                 HudButton(
                     label: choice.label,
                     disabled: choice.disabled,
+                    cue_asset: feedback?.asset,
+                    cue_haptic: feedback?.haptic ?? "light",
                     color: !choice.disabled && cue == HudCueProfile::Click ? $HudCueTokens.click : $GameTokens.ink,
                 ) as export part choice = trigger: Skin<Paint, Typography, Motion> {
                     on press => emit self::choose(choice.id)
                 }
             }
             if show_advance {
-                HudButton(label: advance_label)
-                    as export part advance = trigger: Skin<Paint, Typography, Motion> {
+                HudButton(
+                    label: advance_label,
+                    cue_asset: feedback?.asset,
+                    cue_haptic: feedback?.haptic ?? "light",
+                    color: cue == HudCueProfile::Click ? $HudCueTokens.click : $GameTokens.ink,
+                ) as export part advance = trigger: Skin<Paint, Typography, Motion> {
                     on press => emit self::advance()
                 }
             }

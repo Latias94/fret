@@ -21,7 +21,7 @@ export theme high_contrast for AppTokens {
         muted = #D4D4D4
         disabled = #AFAFAF
         on_accent = #000000
-        selection = #FFFFFF14
+        selection = #3A5F87
         on_selection = #000000
     }
     accent {

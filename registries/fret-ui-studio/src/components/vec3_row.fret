@@ -138,6 +138,8 @@ export component Vec3Row(
                         icon: $Icons.sliders,
                         checked <=>? proportional,
                         disabled: disabled || read_only,
+                        opacity: (disabled || read_only) && !$env.prefers_high_contrast ? 0.5 : 1.0,
+                        border_style: disabled || read_only ? .dashed : .solid,
                     ) {
                         on activate => emit self::toggle_proportional()
                     }

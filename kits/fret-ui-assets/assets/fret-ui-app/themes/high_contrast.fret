@@ -16,7 +16,7 @@
     export text.disabled: Color = #AFAFAF
     export text.on-accent: Color = #000000
     export text.placeholder: Color = $(text.muted)
-    export text.selection: Color = #FFFFFF14
+    export text.selection: Color = #3A5F87
     export text.caret: Color = $(text.primary)
     export accent.primary: Color = #FFFFFF
     export accent.hover: Color = #E5E5E5

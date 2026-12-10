@@ -75,8 +75,8 @@ impl Menus {
             projection.pseudo.set(P::CHECKED, checked);
             projector.project(tree, control.spec, indicator, Some(INDICATOR), projection);
         }
-        if let Some(trigger) = control.part(TRIGGER) {
-            let mut entry = Projection {
+        if let Some(wrapper) = control.part(TRIGGER) {
+            let entry = Projection {
                 state: Some(if self.open.presented {
                     "open"
                 } else {
@@ -84,61 +84,14 @@ impl Menus {
                 }),
                 ..Default::default()
             };
-            entry.pseudo.set(P::OPEN, self.open.presented);
-            entry.semantics.controls.extend(control.part(CONTENT));
-            entry.semantics.has_popup = Some(HasPopup::Menu);
-            if self.kind == ControlKind::ContextMenu {
-                let role = tree
-                    .authored_semantics(trigger)
-                    .map_or(R::Auto, |node| node.role);
-                entry.semantics.actions.set(
-                    A::SHOW_CONTEXT_MENU,
-                    control.writable() && !control.secret && !disabled(tree, trigger),
-                );
-                if control
-                    .parts
-                    .iter()
-                    .any(|part| part.node == trigger && part.owner.part == TRIGGER)
-                    && !tree.has_control_semantic_action(trigger, A::ACTIVATE)
-                {
-                    let authored_focus = self.context_authored_focus
-                        || tree.style(trigger).is_some_and(|style| {
-                            style.focus_mode != FocusMode::None || style.tab_index.is_some()
-                        });
-                    tree.set_control_focus_mode(
-                        trigger,
-                        (!authored_focus && tree.children(trigger).is_empty())
-                            .then_some(FocusMode::All),
-                    );
-                }
-                let rules = [project(
-                    Some(TRIGGER),
-                    role,
-                    P::OPEN.union(P::INVALID),
-                    OPEN_STATE,
-                )];
-                projector.project_rules(tree, trigger, &rules, Some(TRIGGER), entry);
+            if self.trigger.is_some_and(|trigger| trigger.node != wrapper) {
+                tree.set_control_activation(wrapper, false);
+                tree.set_control_keys(wrapper, ControlKeys::empty());
+                tree.set_control_focus_mode(wrapper, Some(FocusMode::None));
+                let rules = [project(Some(TRIGGER), R::Box, P::INVALID, OPEN_STATE)];
+                projector.project_rules(tree, wrapper, &rules, Some(TRIGGER), entry);
             } else {
-                if control.writable() && !control.secret && !disabled(tree, trigger) {
-                    entry.semantics.actions = A::ACTIVATE;
-                }
-                entry.semantics.focus_when_disabled = self.composite_trigger;
-                activation(
-                    tree,
-                    trigger,
-                    if self.composite_trigger && !self.focus_order.contains(&trigger) {
-                        FocusMode::Click
-                    } else {
-                        FocusMode::All
-                    },
-                    BAR_KEYS | Typeahead::KEYS,
-                );
-                let spec = if self.composite_trigger {
-                    &COMPOSITE_TRIGGER
-                } else {
-                    control.spec
-                };
-                projector.project(tree, spec, trigger, Some(TRIGGER), entry);
+                self.project_trigger(projector, tree, control, wrapper, entry, disabled);
             }
         }
         if let Some(content) = control.part(CONTENT) {
@@ -154,12 +107,110 @@ impl Menus {
                 authored.label.as_deref().is_none_or(str::is_empty)
                     && authored.labelled_by_targets().next().is_none()
             }) {
-                panel.semantics.labelled_by = control.part(TRIGGER);
+                panel.semantics.labelled_by = self.trigger.map(|target| target.node);
             }
             if self.open.presented && self.opening.as_ref().is_some_and(|opening| opening.instant) {
                 panel.attr("data-instant", "group");
             }
             projector.project(tree, control.spec, content, Some(CONTENT), panel);
         }
+    }
+
+    fn project_trigger(
+        &self,
+        projector: &ControlProjector,
+        tree: &mut UiTree,
+        control: &ControlState,
+        trigger: NodeId,
+        mut entry: Projection,
+        disabled: impl Fn(&UiTree, NodeId) -> bool,
+    ) {
+        entry.pseudo.set(P::OPEN, self.open.presented);
+        entry.semantics.controls.extend(control.part(CONTENT));
+        entry.semantics.has_popup = Some(HasPopup::Menu);
+        if self.kind == ControlKind::ContextMenu {
+            let role = tree
+                .authored_semantics(trigger)
+                .map_or(R::Auto, |node| node.role);
+            entry.semantics.actions.set(
+                A::SHOW_CONTEXT_MENU,
+                control.writable() && !control.secret && !disabled(tree, trigger),
+            );
+            if control
+                .parts
+                .iter()
+                .any(|part| part.node == trigger && part.owner.part == TRIGGER)
+                && !tree.has_control_semantic_action(trigger, A::ACTIVATE)
+            {
+                let authored_focus = self.context_authored_focus
+                    || tree.style(trigger).is_some_and(|style| {
+                        style.focus_mode != FocusMode::None || style.tab_index.is_some()
+                    });
+                tree.set_control_focus_mode(
+                    trigger,
+                    (!authored_focus && tree.children(trigger).is_empty())
+                        .then_some(FocusMode::All),
+                );
+            }
+            let rules = [project(
+                Some(TRIGGER),
+                role,
+                P::OPEN.union(P::INVALID),
+                OPEN_STATE,
+            )];
+            projector.project_rules(tree, trigger, &rules, Some(TRIGGER), entry);
+        } else {
+            if control.writable() && !control.secret && !disabled(tree, trigger) {
+                entry.semantics.actions = A::ACTIVATE;
+            }
+            entry.semantics.focus_when_disabled = self.composite_trigger;
+            self.configure_trigger_activation(tree, trigger);
+            let spec = if self.composite_trigger {
+                &COMPOSITE_TRIGGER
+            } else {
+                control.spec
+            };
+            projector.project(tree, spec, trigger, Some(TRIGGER), entry);
+        }
+    }
+
+    fn configure_trigger_activation(&self, tree: &mut UiTree, trigger: NodeId) {
+        let focus = if self.composite_trigger && !self.focus_order.contains(&trigger) {
+            FocusMode::Click
+        } else {
+            FocusMode::All
+        };
+        activation(tree, trigger, focus, BAR_KEYS | Typeahead::KEYS);
+    }
+}
+
+impl BaseRuntime {
+    pub(in crate::runtime) fn project_wrapped_menu_trigger(&self, tree: &mut UiTree, node: NodeId) {
+        let Some(id) = self.wrapped_menu_trigger_owner(tree, node) else {
+            return;
+        };
+        let control = &self.controls[id];
+        let Behavior::Menus(menu) = &control.behavior else {
+            return;
+        };
+        let mut semantics = tree.control_semantics(node).cloned().unwrap_or_default();
+        semantics.role = if menu.composite_trigger {
+            R::MenuItem
+        } else {
+            R::Button
+        };
+        semantics.actions.set(
+            A::ACTIVATE,
+            control.writable() && !control.secret && self.menu_trigger_enabled(tree, id, node),
+        );
+        semantics.aria_disabled = self.menu_trigger_loading(node);
+        semantics.focus_when_disabled = menu.composite_trigger;
+        semantics.has_popup = Some(HasPopup::Menu);
+        semantics.controls.clear();
+        semantics.controls.extend(control.part(CONTENT));
+        semantics.owned.insert(P::OPEN);
+        semantics.state.set(P::OPEN, menu.open.presented);
+        tree.set_control_semantics(node, Some(semantics));
+        menu.configure_trigger_activation(tree, node);
     }
 }

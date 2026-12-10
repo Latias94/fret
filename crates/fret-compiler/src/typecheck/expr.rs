@@ -1796,6 +1796,17 @@ impl Checker<'_> {
                                 .any(|name| bits == blake3_64(name.as_bytes()))
                         })
                 }));
+        let invalid_border_style = n == "border_style"
+            && raw_hint.is_none()
+            && (value.ty != TY_U64_ID
+                || analysis.origins(&value).flatten().any(|value| {
+                    base(value.ty) == TY_U64_ID
+                        && analysis.scalar_origin(value).is_some_and(|bits| {
+                            !["solid", "dashed"]
+                                .iter()
+                                .any(|name| bits == blake3_64(name.as_bytes()))
+                        })
+                }));
         if invalid_placement {
             self.error(site, &node, "E309", format!("`{n}` must be in 1..=64"));
         }
@@ -1805,6 +1816,14 @@ impl Checker<'_> {
                 &node,
                 "E205",
                 "display expects .auto, .none or .contents",
+            );
+        }
+        if invalid_border_style {
+            self.error(
+                site,
+                &node,
+                "E205",
+                "border_style expects .solid or .dashed",
             );
         }
         if self.role == PackageRole::Mod {
@@ -2962,7 +2981,8 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         | "middle_mouse_paste"
         | "primary_enter_submit"
         | "clear_on_escape" => TY_BOOL_ID,
-        "ime_purpose" | "input_mode" | "enter_key_hint" | "a11y" | "role" | "cursor" => TY_U64_ID,
+        "ime_purpose" | "input_mode" | "enter_key_hint" | "a11y" | "role" | "cursor"
+        | "border_style" => TY_U64_ID,
         "a11y_label" | "aria_label" => nullable(TY_STRING_ID),
         "aria_hidden" | "aria_invalid" => TY_BOOL_ID,
         _ => return None,

@@ -1,19 +1,116 @@
 use std::time::Duration;
 
-use fret_a11y::accesskit::{Action, Role};
+use fret_a11y::{
+    ActionResult,
+    accesskit::{Action, Role},
+};
 use fret_base::{ControlId, Toast, ToastId, ToastTimer};
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, PseudoState, WakeDemand,
+    InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, PseudoState, UiAction,
+    WakeDemand,
     behaviors::{MotionProperty, PlacementSide},
     input::PointerPhase,
 };
+use fret_data::{UiValue, frame::SettlementOutcome};
 use fret_test::FretTester;
 use fret_tooling::oracle::{OracleVerdict, inspect_overlay_tail_reachability};
 
+use super::live_access::LiveAccess;
 use super::{
     Projection, accept, advance, center, commit, control, focus, frame, mount, mount_at, node,
     part, parts, press, set, timer_wake,
 };
+
+#[test]
+fn command_palette_dismissal_keeps_live_relations_until_the_host_accepts() {
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/app/themes/dark.fret"
+import "@fret-ui/app/components/command_palette.fret"
+extern shown: Bool
+template Main {
+    CommandPalette(open <=> shown, items: [{ id: "export", label: "Export scene" }], show_close: true)
+}
+"#,
+        &[("shown", false.into())],
+    );
+    let trigger = node(&ui, "command_palette_trigger");
+    focus(&mut ui, trigger);
+    let mut live = LiveAccess::new(&ui);
+    let trigger_id = live.id(trigger);
+    assert_eq!(live.node(trigger).data().is_expanded(), Some(false));
+    set(&mut ui, "shown", true);
+    ui.pump_until_settled().unwrap();
+    let search = part(&ui, "command_palette", "input");
+    let results = part(&ui, "command_palette", "results");
+    let panel = part(&ui, "command_palette", "content");
+    live.replay(&ui);
+    let [panel_id, results_id, search_id] = [panel, results, search].map(|node| live.id(node));
+    assert_eq!(live.node(search).data().controls(), &[results_id]);
+    assert!(
+        live.by_id(trigger_id).is_none(),
+        "modal hides the trigger from AccessKit"
+    );
+    assert_eq!(ui.tree.focused(), Some(search));
+    assert_eq!(live.focus(), Some(search_id));
+
+    let settle_close = |ui: &mut FretTester, applied| {
+        let UiAction::SetPath {
+            source, path, tx, ..
+        } = commit(ui, "shown", false.into())
+        else {
+            unreachable!("commit checks the close proposal")
+        };
+        let outcome = if applied {
+            assert!(ui.store.set(path, false.into()));
+            SettlementOutcome::Applied {
+                revision: ui.store.revision(path).unwrap(),
+            }
+        } else {
+            SettlementOutcome::Rejected
+        };
+        assert!(ui.base.settle_collection_open_request(
+            &ui.tree,
+            ui.tree.occupant_id(source).unwrap(),
+            tx,
+            outcome,
+        ));
+    };
+    assert!(press(&mut ui, KeyCode::Escape).consumed);
+    settle_close(&mut ui, false);
+    let shown = ui.store.find_path("shown").unwrap();
+    assert_eq!(ui.store.get(shown), Some(&UiValue::Bool(true)));
+    frame(&mut ui);
+    live.replay(&ui);
+    assert_eq!(live.node(search).data().controls(), &[results_id]);
+    assert_eq!(live.focus(), Some(search_id));
+    assert!(live.by_id(trigger_id).is_none());
+    assert_eq!(live.id(panel), panel_id);
+    assert_eq!(ui.tree.focused(), Some(search));
+
+    let close = node(&ui, "command_palette_close");
+    let point = center(&ui, close);
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        ui.dispatch(phase.at(PointerId::Mouse, point));
+    }
+    frame(&mut ui);
+    settle_close(&mut ui, true);
+    ui.pump_until_settled().unwrap();
+    live.replay(&ui);
+    assert_eq!(live.node(trigger).data().is_expanded(), Some(false));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    assert_eq!(live.focus(), Some(live.id(trigger)));
+    for stale in [panel_id, results_id, search_id] {
+        assert!(live.by_id(stale).is_none());
+        assert_eq!(
+            live.action(&mut ui, stale, Action::Click),
+            ActionResult::Ignored
+        );
+    }
+}
 
 #[test]
 fn dialog_and_popover_descriptions_attach_and_retire_without_repeating_the_title() {

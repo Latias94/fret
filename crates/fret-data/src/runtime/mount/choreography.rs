@@ -9,7 +9,7 @@ use std::{
 use fret_core::{
     ClockDomain, NodeId, OccupantId, PseudoState, TreeId, UiTree,
     behaviors::{MarkerEvent, MotionProperty},
-    input::{ActionInterner, CueId, CueSpec},
+    input::{ActionInterner, CueSpec},
 };
 use fret_loader::{
     NominalTypeKind, TAINT_PUBLIC, TY_BOOL_ID, TY_DURATION_ID, resolve_choreography,
@@ -188,20 +188,16 @@ impl MountedBundle {
                                 };
                                 let value = vm::evaluate(&self.bundle, cue, &input, tree)
                                     .map_err(|_| rom::INVALID)?;
-                                let asset = value
+                                let cue = value
                                     .value()
                                     .as_asset()
-                                    .and_then(|id| self.bundle.asset(id))
-                                    .filter(|asset| asset.kind == 3)
+                                    .and_then(|id| self.bundle.cue_id(id))
                                     .ok_or(rom::INVALID)?;
-                                let path = self.bundle.string(asset.path_id).ok_or(rom::INVALID)?;
-                                let path = path.strip_prefix("assets/").unwrap_or(path);
-                                let name = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
                                 linked.markers.push(Marker::new(
                                     None,
                                     self.choreography_time(at, owner.id, &input, tree)?,
                                     AuthoredMarkerEvent::Cue(CueSpec {
-                                        cue: CueId(SmolStr::new(name)),
+                                        cue,
                                         haptic: Default::default(),
                                         param: None,
                                     }),

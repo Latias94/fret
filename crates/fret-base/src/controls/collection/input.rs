@@ -512,19 +512,19 @@ impl BaseRuntime {
                     collection.leave_focus(input.tree, owner, seat);
                     self.project(input.tree, id);
                 }
-            } else if !input.cleanup_only
-                && collection.open.presented
-                && collection.opening_seat == seat
-                && !collection.palette()
-                && focused
-                    .is_none_or(|node| !collection.contains_focus(input.tree, control.root, node))
-            {
-                self.close_collection(input.tree, id, input.source());
             }
         }
         let source = input.source();
         if !input.cleanup_only {
-            self.settle_collection_popups(input.tree, input.surface, seat, source);
+            self.settle_collection_popups(
+                input.tree,
+                input.surface,
+                seat,
+                source,
+                super::popup::CollectionFocusSettle::Transition {
+                    before: input.before,
+                },
+            );
         }
         if self.route_select_press(input) {
             return true;

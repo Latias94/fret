@@ -102,10 +102,9 @@ impl DevToolsParts {
             perf: part(PERF)?,
             perf_plot: part(PERF_PLOT)?,
         };
+        let viewport = parts.element_viewport(tree)?;
         if mount.tag(parts.element_rows) != Some("host_slot")
-            || !tree
-                .style(parts.element_rows)
-                .is_some_and(|style| style.overflow_y == Overflow::Scroll && style.scrolls())
+            || mount.tag(viewport) != Some("scroll_view")
         {
             return Err(DevToolsError::ElementsHostSlot);
         }
@@ -117,6 +116,15 @@ impl DevToolsParts {
             return Err(DevToolsError::NestedPane);
         }
         Ok(parts)
+    }
+
+    pub(crate) fn element_viewport(self, tree: &UiTree) -> Result<NodeId, DevToolsError> {
+        tree.parent(self.element_rows)
+            .filter(|&node| {
+                tree.style(node)
+                    .is_some_and(|style| style.overflow_y == Overflow::Scroll && style.scrolls())
+            })
+            .ok_or(DevToolsError::ElementsHostSlot)
     }
 
     pub fn pane(self, view: DevToolsView) -> NodeId {
