@@ -123,6 +123,7 @@ pub struct TableWindow {
     pub scroll_delta: [f64; 2],
     center_clip: Range<f64>,
     center_content: Range<f64>,
+    direction: fret_core::layout::Direction,
     sticky_groups: bool,
     sticky_inset: f64,
     measurement_revision: Option<MeasurementRevision>,
@@ -181,6 +182,7 @@ pub struct Table {
     binding_revision: u64,
     focus_revision: u64,
     geometry_revision: u64,
+    direction: fret_core::layout::Direction,
 }
 
 impl Default for Table {
@@ -213,6 +215,7 @@ impl Default for Table {
             binding_revision: 0,
             focus_revision: 0,
             geometry_revision: 0,
+            direction: fret_core::layout::Direction::Ltr,
         }
     }
 }
@@ -934,9 +937,9 @@ impl Table {
                 visible
             })
             .collect();
-        let columns = self
-            .columns
-            .window(viewport[0], scroll[0], request.overscan[0]);
+        let columns =
+            self.columns
+                .window(viewport[0], scroll[0], request.overscan[0], self.direction);
         TableWindow {
             rows,
             columns: columns.columns,
@@ -950,6 +953,7 @@ impl Table {
             ],
             center_clip: columns.clip,
             center_content: columns.center_content,
+            direction: self.direction,
             sticky_groups: request.sticky_groups,
             sticky_inset,
             measurement_revision: self.measurement_revision(),

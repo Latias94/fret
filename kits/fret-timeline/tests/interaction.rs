@@ -195,6 +195,54 @@ fn curve_key_picking_requires_the_center_inside_all_four_pane_edges() {
 }
 
 #[test]
+fn dope_sheet_picks_a_key_across_a_row_boundary() {
+    let (snapshot, _) = snapshot();
+    let timeline = TimelineController::new(snapshot);
+    let sheet = timeline.dope_sheet(PANE);
+    let mut rows = sheet.rows();
+    let first = rows.next().unwrap();
+    let second = rows.next().unwrap();
+    let point = [150.0, second.bounds.y - 1.0];
+    let dy = second.key_y() - point[1];
+    assert!(point[1] > first.key_y());
+    assert_eq!(
+        sheet.hit_test(point, dy - 1.0),
+        Some(TimelineSelectId::Track(NUMERIC))
+    );
+    assert_eq!(
+        sheet.hit_test(point, dy),
+        Some(TimelineSelectId::Key(EVENTS, KeyId::Event(8)))
+    );
+}
+
+#[test]
+fn curve_editor_ignores_fully_clipped_tangents_but_picks_visible_slivers() {
+    let (snapshot, [_, key, _]) = snapshot();
+    let mut timeline = TimelineController::new(snapshot);
+    timeline.select(
+        SeatId::PRIMARY,
+        TimelineSelectId::Key(NUMERIC, key.into()),
+        Modifiers::default(),
+    );
+    let editor = timeline.curve_editor(CURVES, 120.0);
+    let handle = editor
+        .tangent_handle(NUMERIC, key, TangentSide::Out)
+        .unwrap();
+    let [x, y] = editor
+        .data_to_screen(handle.point)
+        .map(|point| point as f32);
+    for (clipped, expected) in [(4.0, None), (1.0, Some(handle))] {
+        let pane = Rect::new(CURVES.x, CURVES.y, x - clipped, CURVES.height);
+        assert_eq!(
+            timeline
+                .curve_editor(pane, 120.0)
+                .hit_tangent([x - clipped - 0.5, y], 6.0),
+            expected
+        );
+    }
+}
+
+#[test]
 fn virtual_rows_seek_into_ten_thousand_tracks_with_constant_work_per_row() {
     let heights = [21.0_f32, 35.0, 19.0, 29.0];
     let tracks = (0..10_000)

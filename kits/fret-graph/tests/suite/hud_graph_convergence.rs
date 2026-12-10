@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use fret_core::{
@@ -136,19 +134,19 @@ fn blueprint() -> UiBlueprint {
         ("play_in_editor.fret", PLAY_IN_EDITOR),
         (
             "@fret-ui/game/tokens.fret",
-            include_bytes!("../../../registries/fret-ui-game/tokens.fret"),
+            include_bytes!("../../../../registries/fret-ui-game/tokens.fret"),
         ),
         (
             "@fret-ui/game/components/primitives.fret",
-            include_bytes!("../../../registries/fret-ui-game/components/primitives.fret"),
+            include_bytes!("../../../../registries/fret-ui-game/components/primitives.fret"),
         ),
         (
             "@fret-ui/game/components/pause_menu_shell.fret",
-            include_bytes!("../../../registries/fret-ui-game/components/pause_menu_shell.fret"),
+            include_bytes!("../../../../registries/fret-ui-game/components/pause_menu_shell.fret"),
         ),
         (
             "@fret-ui/studio/themes/dark.fret",
-            include_bytes!("../../../registries/fret-ui-studio/themes/dark.fret"),
+            include_bytes!("../../../../registries/fret-ui-studio/themes/dark.fret"),
         ),
     ] {
         assets.insert(uri, AssetBytes::Static(source)).unwrap();

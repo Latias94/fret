@@ -292,6 +292,93 @@ fn tab_edges_pages_and_space_use_the_logical_matrix() {
 }
 
 #[test]
+fn keyboard_reorder_checks_edit_eligibility_of_matrix_endpoints_and_group_members() {
+    let (mut grid, mut tree, surface, owner) = fixture();
+    grid.set_viewport([20.0, 80.0]).unwrap();
+    for (row, key) in [(1, "middle"), (2, "target")] {
+        grid.insert_cell(Cell::new(row, 0), item(key)).unwrap();
+    }
+    sync(&mut grid, &mut tree, owner);
+    assert!(tree.set_focus_in(surface, owner));
+    let first = RowKey::from("first");
+    let middle = RowKey::from("middle");
+    let target = RowKey::from("target");
+    let alt_down = || InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Arrow(NavDirection::Down),
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        ),
+        repeat: false,
+    };
+    let route = |grid: &mut Grid, tree: &mut UiTree| {
+        let event = alt_down();
+        let mut response = tree.dispatch(surface, event.clone(), Default::default());
+        grid.handle_selection_input(tree, &event, &mut response)
+    };
+    assert!(grid.select_item(&first, Modifiers::default()));
+    assert!(
+        tree.node_mut(owner)
+            .unwrap()
+            .apply_property("read-only", &true.into())
+    );
+    assert!(!route(&mut grid, &mut tree));
+    assert!(
+        tree.node_mut(owner)
+            .unwrap()
+            .apply_property("read-only", &false.into())
+    );
+    let slot = |grid: &Grid, key: &RowKey| grid.node(&GridSlot::Item(key.clone())).unwrap();
+    let middle_node = slot(&grid, &middle);
+    tree.set_pseudo_state(middle_node, PseudoState::DISABLED, true);
+    assert!(!route(&mut grid, &mut tree));
+    tree.set_pseudo_state(middle_node, PseudoState::DISABLED, false);
+    let first_node = slot(&grid, &first);
+    tree.set_pseudo_state(first_node, PseudoState::DISABLED, true);
+    assert!(!route(&mut grid, &mut tree));
+    assert_eq!(grid.cell_of(&first), Some(Cell::new(0, 0)));
+    assert_eq!(grid.cell_of(&middle), Some(Cell::new(1, 0)));
+    assert_eq!(grid.cell_of(&target), Some(Cell::new(2, 0)));
+    tree.set_pseudo_state(first_node, PseudoState::DISABLED, false);
+    assert!(route(&mut grid, &mut tree));
+    assert_eq!(grid.cell_of(&first), Some(Cell::new(1, 0)));
+    assert_eq!(grid.cell_of(&middle), Some(Cell::new(0, 0)));
+
+    grid.detach_nodes(&mut tree, |_, _| {});
+    let mut grid = Grid::new(GridLayout::Responsive {
+        tile_width: 20.0,
+        tile_height: 20.0,
+        header_height: 10.0,
+    })
+    .unwrap();
+    grid.set_viewport([20.0, 80.0]).unwrap();
+    grid.set_sections(vec![GridSection {
+        category: None,
+        items: ["first", "middle", "target"].map(item).into(),
+    }])
+    .unwrap();
+    sync(&mut grid, &mut tree, owner);
+    assert!(grid.select_item(&first, Modifiers::default()));
+    assert!(grid.select_item(
+        &middle,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }
+    ));
+    assert!(grid.selected().contains(&first));
+    let first_node = slot(&grid, &first);
+    tree.set_pseudo_state(first_node, PseudoState::DISABLED, true);
+    assert!(!route(&mut grid, &mut tree));
+    assert_eq!(grid.cell_of(&target), Some(Cell::new(2, 0)));
+    tree.set_pseudo_state(first_node, PseudoState::DISABLED, false);
+    assert!(route(&mut grid, &mut tree));
+    assert_eq!(grid.cell_of(&target), Some(Cell::new(0, 0)));
+}
+
+#[test]
 fn responsive_edges_and_pages_skip_headers_and_keep_the_desired_column() {
     let (mut tree, surface, owner) = tree_with_owner();
     let mut grid = Grid::new(GridLayout::Responsive {

@@ -199,7 +199,7 @@ impl TimelineRenderer {
                 });
                 painter.push(CanvasCmd::Circle {
                     center: position,
-                    radius: 2.6,
+                    radius: crate::curve_editor::TANGENT_HANDLE_RADIUS,
                     fill_color: color,
                     stroke: None,
                 });

@@ -10,7 +10,7 @@ use std::{
 use fret_bindgen::{Generated, Options, TargetLanguage, generate};
 use fret_data::parse_blueprint;
 
-include!("fixtures/push_constants.rs");
+include!("../fixtures/push_constants.rs");
 
 const TELEMETRY: &str = r#"@fret(1)
 struct Telemetry {
@@ -30,7 +30,7 @@ extern readonly sample: Telemetry = "hud.sample"
 #[test]
 fn generated_block_has_natural_offsets_and_an_independent_dirty_mask() {
     let generated = generate(&parse_blueprint(TELEMETRY).unwrap(), &Options::default()).unwrap();
-    let fixture = include_str!("fixtures/push_constants.rs")
+    let fixture = include_str!("../fixtures/push_constants.rs")
         .lines()
         .map(|line| {
             if line.is_empty() {
@@ -80,6 +80,15 @@ fn generated_block_has_natural_offsets_and_an_independent_dirty_mask() {
     block.set_weight(-0.0, &mut dirty);
     assert_eq!(dirty, 1 << 6);
     assert_eq!(block.get_weight().to_bits(), (-0.0_f64).to_bits());
+    let mut dirty = 0;
+    block.set_uv([0.25, 0.75], &mut dirty);
+    block.set_rotation([0.0, 0.0, 0.0, 1.0], &mut dirty);
+    block.set_armed(true, &mut dirty);
+    assert_eq!(dirty, (1 << 2) | (1 << 7) | (1 << 8));
+    assert_eq!(block.get_uv(), [0.25, 0.75]);
+    assert_eq!(block.get_rotation(), [0.0, 0.0, 0.0, 1.0]);
+    assert!(block.get_armed());
+    assert!(!block.get_active());
 }
 
 #[test]

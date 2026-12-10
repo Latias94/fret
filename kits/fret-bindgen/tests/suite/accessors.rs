@@ -9,13 +9,13 @@ use fret_data::{
     patch::{EnvironmentScope, MountOptions, patch_blueprint},
 };
 
-mod support;
+use super::support;
 
 mod generated {
-    include!("fixtures/accessors.rs");
+    include!("../fixtures/accessors.rs");
 }
 
-const SOURCE: &str = include_str!("fixtures/accessors.fret");
+const SOURCE: &str = include_str!("../fixtures/accessors.fret");
 
 #[test]
 fn instance_and_vector_handles_are_generated_and_work_on_the_live_store() {

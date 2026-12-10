@@ -1,19 +1,20 @@
 use std::{convert::Infallible, time::Duration};
 
 use fret_core::{
-    PointerButton,
+    InputDeviceId, PointerButton, PointerId,
     layout::Direction,
     text::{TextLayoutCache, TextStyle},
 };
 use fret_dockspace::{
-    DockChromeState, DockInputController, DockPainter, PanePlacement, PointerClearance,
-    PointerRoute, SolvedOpenPopup, SolvedSurface, TabLabelMeasurer, TabTextNodes,
+    DockChromeState, DockInputController, DockPainter, DockPointerButton, PanePlacement,
+    PointerClearance, PointerRoute, SolvedOpenPopup, SolvedSurface, SurfaceHit, TabLabelMeasurer,
+    TabSpringLoad, TabTextNodes,
     dockspace::{
         Axis, DefaultMetrics, DockLayout, DockNode, DockPolicy, DockRoot, DockSurface, Dockspace,
         DragModifiers, FloatingId, FloatingSpec, ItemId, LayoutDirection, LogicalPoint,
         LogicalRect, RootId, SolvedFloating, SolvedOverlay, SolvedTabs, SurfaceId, TabKey,
     },
-    dockspace_chrome::SolvedTabStrip,
+    dockspace_chrome::{SolvedTabStrip, TabStripHit},
     paint_surface,
 };
 
@@ -363,6 +364,20 @@ fn clicking_background_floating_title_focuses_its_selected_tab_without_dragging(
     assert!(!input.has_active_gesture(&dock));
     assert_eq!(dock.contained_floatings(SURFACE), [front_id, back_id]);
     assert_eq!(dock.floating_bounds(SURFACE, back_id), Some(bounds));
+    let front = solve(&dock, &mut chrome, &mut titles, &mut text, 500.0);
+    let (_, down) = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &front,
+            title,
+            PointerButton::Primary,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(down.focus_item, Some(FLOAT));
+    assert!(down.repaint);
 }
 
 #[test]
@@ -728,6 +743,179 @@ fn middle_press_cannot_close_after_a_different_release_leave_or_cancel() {
 }
 
 #[test]
+fn middle_button_close_cannot_mix_pointer_ids_or_devices() {
+    let mut dock = make_dock([]);
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let solved = solve(
+        &dock,
+        &mut chrome,
+        &mut TabTextNodes::new(),
+        &mut TextLayoutCache::new(),
+        640.0,
+    );
+    let tab = tab_center(&solved, MAIN);
+    let chrome_point = center(
+        solved
+            .strips()
+            .values()
+            .find_map(|strip| strip.trailing_space.or(strip.overflow_menu))
+            .unwrap(),
+    );
+    assert!(matches!(
+        solved.hit_test(chrome_point),
+        Some(SurfaceHit::TabStrip {
+            hit: TabStripHit::EmptySpace | TabStripHit::OverflowMenu,
+            ..
+        })
+    ));
+    for (point, expected) in [
+        (chrome_point, PointerRoute::Dock),
+        (tab, PointerRoute::Blocked),
+    ] {
+        assert_eq!(
+            input
+                .pointer_down(
+                    &mut dock,
+                    &mut chrome,
+                    &solved,
+                    point,
+                    PointerButton::Middle,
+                    CLEAR,
+                    &DefaultMetrics
+                )
+                .unwrap()
+                .0,
+            expected,
+        );
+    }
+    let release = input
+        .pointer_up(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            tab,
+            PointerButton::Middle,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(release.close_outcome, None);
+    let edge = DockPointerButton {
+        device: InputDeviceId(1),
+        pointer: PointerId::Mouse,
+        button: PointerButton::Middle,
+    };
+    let press = |input: &mut DockInputController,
+                 dock: &mut Dockspace,
+                 chrome: &mut DockChromeState,
+                 edge| {
+        input
+            .pointer_down(dock, chrome, &solved, tab, edge, CLEAR, &DefaultMetrics)
+            .unwrap()
+            .0
+    };
+    assert_eq!(
+        press(&mut input, &mut dock, &mut chrome, edge),
+        PointerRoute::Dock
+    );
+    for other in [
+        DockPointerButton {
+            device: InputDeviceId(2),
+            ..edge
+        },
+        DockPointerButton {
+            pointer: PointerId::Touch(1),
+            ..edge
+        },
+    ] {
+        assert_eq!(
+            press(&mut input, &mut dock, &mut chrome, other),
+            PointerRoute::Blocked
+        );
+        input.pointer_leave_for(SURFACE, other.device, other.pointer);
+        let release = input
+            .pointer_up(&mut dock, &mut chrome, &solved, tab, other, &DefaultMetrics)
+            .unwrap();
+        assert_eq!(release.close_outcome, None);
+        assert!(dock.item_location(MAIN).is_some());
+    }
+    let release = input
+        .pointer_up(&mut dock, &mut chrome, &solved, tab, edge, &DefaultMetrics)
+        .unwrap();
+    assert!(release.close_outcome.is_some());
+    assert!(dock.item_location(MAIN).is_none());
+}
+
+#[test]
+fn tab_drag_uses_release_position_instead_of_the_last_motion_candidate() {
+    let mut dock = make_dock([]);
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let mut titles = TabTextNodes::new();
+    let mut text = TextLayoutCache::new();
+    let solved = solve(&dock, &mut chrome, &mut titles, &mut text, 640.0);
+    let sibling = ItemId::new(2);
+    let source = tab_center(&solved, MAIN);
+    let target = solved
+        .tabs()
+        .iter()
+        .find(|tab| tab.item == Some(sibling))
+        .unwrap();
+    let target = LogicalPoint::new(
+        f64::from(target.bounds.x + target.bounds.width * 0.75),
+        f64::from(target.bounds.y + target.bounds.height * 0.5),
+    )
+    .unwrap();
+    input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            source,
+            PointerButton::Primary,
+            CLEAR,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    input
+        .pointer_move(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            LogicalPoint::new(8.0, 140.0).unwrap(),
+            DragModifiers::default(),
+            Duration::from_millis(50),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(dock.is_dragging());
+    let result = input
+        .pointer_up(
+            &mut dock,
+            &mut chrome,
+            &solved,
+            target,
+            PointerButton::Primary,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(result.repaint);
+    let actual = solve(&dock, &mut chrome, &mut titles, &mut text, 640.0);
+    let first = actual
+        .tabs()
+        .iter()
+        .find(|tab| tab.item == Some(MAIN))
+        .unwrap();
+    let second = actual
+        .tabs()
+        .iter()
+        .find(|tab| tab.item == Some(sibling))
+        .unwrap();
+    assert_eq!(first.tabs_node, second.tabs_node);
+    assert!(first.bounds.x > second.bounds.x);
+}
+
+#[test]
 fn secondary_click_on_popup_backdrop_dismisses_overflow_popup() {
     let mut dock = make_dock([]);
     let mut chrome = DockChromeState::new();
@@ -757,6 +945,24 @@ fn secondary_click_on_popup_backdrop_dismisses_overflow_popup() {
         .unwrap();
     let with_popup = solve(&dock, &mut chrome, &mut titles, &mut text, 320.0);
     assert!(with_popup.popup().is_some());
+    let tab = initial
+        .tabs()
+        .iter()
+        .find(|tab| tab.item.is_some() && !tab.selected)
+        .unwrap();
+    let point = [
+        tab.bounds.x + tab.bounds.width * 0.5,
+        tab.bounds.y + tab.bounds.height * 0.5,
+    ];
+    let dwell = Duration::from_millis(180);
+    let mut spring = TabSpringLoad::new(dwell);
+    assert_eq!(spring.update(&initial, true, Some(point), dwell / 2), None);
+    assert_eq!(spring.update(&with_popup, true, Some(point), dwell), None);
+    assert_eq!(spring.update(&initial, true, Some(point), dwell / 2), None);
+    assert_eq!(
+        spring.update(&initial, true, Some(point), dwell / 2),
+        tab.item
+    );
 
     let outside = LogicalPoint::new(20.0, 260.0).unwrap();
     let (route, outcome) = input

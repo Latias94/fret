@@ -1,7 +1,6 @@
-mod support;
-
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::support::{MOUSE, movement, press, release, screen, send};
 use fret_canvas::sample_cubic_at_t;
 use fret_core::{
     EditPhase, InputDeviceId, Modifiers, PointerButton, PointerId, TransactionId, TransactionSink,
@@ -15,7 +14,6 @@ use fret_graph::{
     geometry::{group_rect, port_anchor},
 };
 use fret_render::{DrawCmd, MaterialId, Rect};
-use support::{MOUSE, movement, press, release, screen, send};
 
 const ENTRY: GraphNodeId = GraphNodeId(1);
 const IDLE: GraphNodeId = GraphNodeId(2);

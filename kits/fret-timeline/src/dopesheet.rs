@@ -73,29 +73,37 @@ impl<'a> DopeSheet<'a> {
         let snapshot = self.timeline.snapshot();
         let scroll = snapshot.clamp_scroll(self.timeline.scroll_offset(), self.height());
         let content_y = scroll + f64::from(point[1]) - f64::from(self.bounds.y);
-        let index = snapshot.axis.lookup(content_y);
-        let track = &snapshot.tracks[*snapshot.rows.get(index)?];
-        let top = (f64::from(self.bounds.y) + (snapshot.axis.prefix(index) - scroll)) as f32;
-        let center = f64::from(top + track.height * 0.5);
-        let dy = (f64::from(point[1]) - center).abs();
+        let containing = snapshot.axis.lookup(content_y);
+        let track = &snapshot.tracks[*snapshot.rows.get(containing)?];
         let radius = f64::from(radius);
-        if dy <= radius {
+        let visible = self.visible_range();
+        let start = visible.start.max(snapshot.axis.lookup(content_y - radius));
+        let end = visible
+            .end
+            .min(snapshot.axis.lookup(content_y + radius) + 1);
+        let axis = self.time_axis();
+        let [x, y] = point.map(f64::from);
+        let mut nearest = None;
+        for index in start..end {
+            let track = &snapshot.tracks[snapshot.rows[index]];
+            let top = (f64::from(self.bounds.y) + (snapshot.axis.prefix(index) - scroll)) as f32;
+            let dy = (y - f64::from(top + track.height * 0.5)).abs();
+            if dy > radius {
+                continue;
+            }
             let dx = ((radius - dy) * (radius + dy)).sqrt();
-            let x = f64::from(point[0]);
             let start = (x - dx).max(f64::from(self.bounds.x));
             let end = (x + dx).min(right(self.bounds));
-            let axis = self.time_axis();
-            if let Some(range) = axis.visible_time(start..end)
-                && let Some(key) = track.keys_in(range).min_by(|a, b| {
-                    (axis.time_to_screen(a.time_secs) - x)
-                        .abs()
-                        .total_cmp(&(axis.time_to_screen(b.time_secs) - x).abs())
-                })
-            {
-                return Some(TimelineSelectId::Key(track.id, key.id));
+            if let Some(range) = axis.visible_time(start..end) {
+                for key in track.keys_in(range) {
+                    let distance = (axis.time_to_screen(key.time_secs) - x).hypot(dy);
+                    if distance <= radius && nearest.is_none_or(|(best, _)| distance < best) {
+                        nearest = Some((distance, TimelineSelectId::Key(track.id, key.id)));
+                    }
+                }
             }
         }
-        Some(TimelineSelectId::Track(track.id))
+        Some(nearest.map_or(TimelineSelectId::Track(track.id), |(_, key)| key))
     }
 
     /// Selects visible key centers. Crossing the pane's left edge also selects each row

@@ -1,12 +1,10 @@
-#![deny(warnings)]
-
 use fret_bindgen::{Options, generate};
 use fret_data::{DataStore, MountId, parse_blueprint};
 
-mod support;
+use super::support;
 
 mod generated {
-    include!("fixtures/empty.rs");
+    include!("../fixtures/empty.rs");
 }
 
 #[test]

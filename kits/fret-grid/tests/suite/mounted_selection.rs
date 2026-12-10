@@ -98,9 +98,9 @@ template Main {{
 
     fn sync(&mut self) {
         let delta = self.mount.take_delta(&mut self.store);
-        let errors = self.grids.apply_delta(
+        let errors = self.grids.apply_delta_with_store(
             &mut self.tree,
-            &self.store,
+            &mut self.store,
             Some(&self.mount),
             &delta,
             |_, _| {},
@@ -264,6 +264,117 @@ fn one_way_multiple_selection_sends_one_typed_request_without_optimistic_members
     grid.assert_selection(&[RowKey::Int(7), RowKey::from("7")]);
     grid.update(UiValue::List([UiValue::U64(7)].into()));
     grid.assert_selection(&[RowKey::Uint(7)]);
+}
+
+#[test]
+fn store_readback_reproposes_the_latest_intent_even_if_it_matched_the_old_value() {
+    let mut grid = MountedGrid::new("selection: picked", UiValue::U64(7));
+    grid.click(RowKey::Int(7), Modifiers::default());
+    let first = grid.publish();
+    assert!(matches!(
+        first.as_slice(),
+        [PublishedAction {
+            action: UiAction::Trigger {
+                payload: Some(UiValue::I64(7)),
+                ..
+            },
+            ..
+        }]
+    ));
+
+    grid.click(RowKey::from("7"), Modifiers::default());
+    grid.click(RowKey::Uint(7), Modifiers::default());
+    assert!(grid.publish().is_empty());
+    grid.assert_selection(&[RowKey::Uint(7)]);
+    grid.update(UiValue::I64(7));
+    grid.assert_selection(&[RowKey::Int(7)]);
+    let second = grid.publish();
+    assert!(matches!(
+        second.as_slice(),
+        [PublishedAction {
+            action: UiAction::Trigger {
+                payload: Some(UiValue::U64(7)),
+                ..
+            },
+            ..
+        }]
+    ));
+    grid.update(UiValue::U64(7));
+    grid.assert_selection(&[RowKey::Uint(7)]);
+    assert!(grid.publish().is_empty());
+}
+
+#[test]
+fn rejecting_a_controlled_selection_submits_the_latest_queued_intent() {
+    let mut grid = MountedGrid::new("selection <=> picked", UiValue::U64(7));
+    grid.click(RowKey::Int(7), Modifiers::default());
+    let events = grid.publish();
+    let [_, commit] = events.as_slice() else {
+        panic!("{events:?}")
+    };
+    let edit = grid.grids.selection_edit_key(&commit.action).unwrap();
+    grid.click(RowKey::from("7"), Modifiers::default());
+    assert!(grid.publish().is_empty());
+
+    assert!(grid.grids.acknowledge_selection_write_with_store(
+        &mut grid.tree,
+        &mut grid.store,
+        grid.node,
+        edit,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "veto".into(),
+            message: "Rejected".into()
+        }),
+    ));
+    grid.assert_selection(&[RowKey::Uint(7)]);
+    let events = grid.publish();
+    let [_, next] = events.as_slice() else {
+        panic!("{events:?}")
+    };
+    assert!(
+        matches!(next.action, UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(ref next), .. } if next.as_str() == Some("7"))
+    );
+    assert_ne!(grid.grids.selection_edit_key(&next.action).unwrap(), edit);
+}
+
+#[test]
+fn native_click_and_gamepad_confirmation_toggle_like_mouse_activation() {
+    let mut grid = MountedGrid::new("multiple: true", UiValue::Null);
+    let first = RowKey::Int(7);
+    let last = RowKey::Uint(7);
+    let surface = grid.mount.root();
+    grid.click(first.clone(), Modifiers::default());
+    let node = grid
+        .grids
+        .get(grid.node)
+        .unwrap()
+        .node(&GridSlot::Item(last.clone()))
+        .unwrap();
+    let request = SemanticActionRequest::new(&grid.tree, node, SemanticsActions::ACTIVATE, None);
+    assert!(grid.grids.handle_selection_action(
+        &mut grid.tree,
+        &mut grid.store,
+        surface,
+        grid.node,
+        request
+    ));
+    grid.assert_selection(&[first.clone(), last]);
+    assert!(grid.tree.set_focus_in(surface, grid.node));
+    assert!(grid.send(InputEvent::Confirm {
+        seat: SeatId::PRIMARY,
+        device: ActiveInputDevice::Gamepad
+    }));
+    grid.assert_selection(std::slice::from_ref(&first));
+    let stroke = KeyStroke::logical(KeyCode::GamepadSouth, Modifiers::default());
+    assert!(grid.send(InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false
+    }));
+    assert!(!grid.send(InputEvent::KeyDown {
+        stroke,
+        repeat: true
+    }));
+    grid.assert_selection(&[first, RowKey::Uint(7)]);
 }
 
 #[test]
@@ -465,6 +576,8 @@ fn changing_multiple_retires_the_pending_write_and_limits_host_readback() {
         panic!("expected a multiple-selection transaction, got {events:?}");
     };
     assert!(grid.grids.selection_edit_key(&commit.action).is_some());
+    grid.click(RowKey::from("7"), Modifiers::default());
+    assert!(grid.publish().is_empty());
     let multiple = grid.store.path("allow_many");
     assert!(grid.store.set(multiple, false.into()));
     assert!(grid.publish().is_empty());

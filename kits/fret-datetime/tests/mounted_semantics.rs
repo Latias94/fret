@@ -9,7 +9,8 @@ use fret_a11y::{
 };
 use fret_base::{PartId, WriteOutcome, WriteRejection};
 use fret_core::{
-    EditPhase, InputEvent, KeyStroke, Modifiers, NodeId, PointerButton, PointerId, PseudoState,
+    ActiveInputDevice, EditPhase, InputEvent, KeyStroke, Modifiers, NodeId, PointerButton,
+    PointerId, PseudoState, SeatId,
     behaviors::DismissReason,
     input::{InputRoutingVerdict, KeyCode, NavDirection},
     semantics::SemanticActionRequest,
@@ -1301,6 +1302,7 @@ template Picker {
             layer: "LAYER"
             open: popup_open
             dismiss-on-backdrop: true
+            dismiss-on-blur: true
             width: 120px; height: 48px; bg: #405060
         }
     }
@@ -1366,6 +1368,29 @@ template Picker {
             }
             let opening = tester.tree.layer_open_generation(dialog).unwrap();
             if reason == DismissReason::Escape {
+                if layer == "popover" {
+                    tester.dispatch_raw(InputEvent::WindowFocus(false));
+                    let [blur]: [_; 1] = tester
+                        .tree
+                        .drain_dismiss_attempts()
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap();
+                    assert_eq!(blur.reason, DismissReason::Blur);
+                    assert!(
+                        mounted
+                            .settle_date_picker_dismissal(
+                                &mut tester.tree,
+                                &mut picker,
+                                blur,
+                                false
+                            )
+                            .is_some()
+                    );
+                    assert_eq!(tester.tree.layer_open_generation(dialog), Some(opening));
+                    tester.dispatch_raw(InputEvent::WindowFocus(true));
+                    assert!(tester.tree.set_focus_in(root, input));
+                }
                 let stroke = KeyStroke::logical(KeyCode::Escape, Modifiers::default());
                 tester.dispatch_raw(InputEvent::KeyDown {
                     stroke: stroke.clone(),
@@ -1429,6 +1454,182 @@ fn segment_edge<T: Copy>(
     tester.dispatch_raw(InputEvent::KeyUp { stroke });
     assert_eq!(tester.tree.focused(), Some(segment));
     update
+}
+
+#[test]
+fn date_field_keeps_an_inflight_edit_when_an_auxiliary_error_part_changes() {
+    let skin = r#"@fret(1)
+extern show_error: Bool
+template Field {
+    date_field {
+        box @part(date-day) { width: 40px; height: 24px }
+        box @part(month) { width: 40px; height: 24px }
+        box @part(year) { width: 40px; height: 24px }
+        if (show_error) {
+            text("Invalid date") @part(error) { role: "alert" }
+        }
+    }
+}
+"#;
+    let mut store = DataStore::new();
+    let show_error = store.path("show_error");
+    assert!(store.set(show_error, false.into()));
+    let mut ui = FretTester::mount_with_options(
+        parse_blueprint(skin).unwrap(),
+        "Field",
+        (180.0, 80.0),
+        DATETIME_TAGS,
+        store,
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut mounted = ui
+        .with_mount(|tree, _, _, mount| {
+            let root = mount
+                .live_nodes()
+                .find(|&node| mount.tag(node) == Some("date_field"))
+                .unwrap();
+            DateTimeMount::bind(tree, mount, root).unwrap()
+        })
+        .unwrap();
+    let today = date(20);
+    let mut field = DateFieldState::new(Some(today), today, DateFieldOptions::default()).unwrap();
+    mounted.bind_date_field_edits(&ui.tree, &mut field).unwrap();
+    let day = mounted.parts().part(PartId("date-day")).unwrap();
+    let occupant = ui.tree.occupant_id(day).unwrap();
+    field.set_active_segment(DateSegment::Day);
+    for (revision, show) in [(1, true), (2, false)] {
+        assert!(
+            field
+                .handle_key(
+                    &KeyCode::Arrow(NavDirection::Up),
+                    Modifiers::default(),
+                    false
+                )
+                .handled
+        );
+        let commit = field
+            .commit()
+            .edits()
+            .find(|edit| edit.phase == EditPhase::Commit)
+            .unwrap();
+        assert!(ui.store.set(show_error, show.into()));
+        ui.with_mount(|tree, store, base, mount| {
+            base.flush_with_mount_deltas(tree, store, mount, |tree, _, mount, delta| {
+                mounted.sync(tree, mount, delta);
+            })
+            .unwrap();
+        })
+        .unwrap();
+        assert!(occupant.is_live_in(&ui.tree));
+        assert_eq!(mounted.parts().part(PartId("error")).is_some(), show);
+        mounted.bind_date_field_edits(&ui.tree, &mut field).unwrap();
+        assert!(
+            mounted
+                .settle_date_field(
+                    &ui.tree,
+                    &mut field,
+                    commit.key.unwrap(),
+                    WriteOutcome::Accepted {
+                        canonical: commit.value,
+                        revision
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(field.value(), commit.value);
+    }
+}
+
+#[test]
+fn secondary_gamepad_routes_to_the_focused_segment_and_detaching_unhides_meridiem() {
+    let skin = r#"@fret(1)
+template Clock {
+    time_picker {
+        row {
+            box @part(hour) { width: 40px; height: 24px }
+            box @part(minute) { width: 40px; height: 24px }
+            box @part(meridiem) { key: "period"; width: 40px; height: 24px }
+        }
+    }
+}
+"#;
+    let mut ui = FretTester::mount_with_options(
+        parse_blueprint(skin).unwrap(),
+        "Clock",
+        (200.0, 80.0),
+        DATETIME_TAGS,
+        DataStore::new(),
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut mounted = ui
+        .with_mount(|tree, _, _, mount| {
+            let root = mount
+                .live_nodes()
+                .find(|&node| mount.tag(node) == Some("time_picker"))
+                .unwrap();
+            DateTimeMount::bind(tree, mount, root).unwrap()
+        })
+        .unwrap();
+    let mut state = TimePickerState::new(
+        Time::new(9, 30, 0, 0).unwrap(),
+        TimePickerOptions {
+            format: TimeFormatSpec {
+                hour_cycle: HourCycle::Hour24,
+                show_seconds: false,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    mounted
+        .bind_time_picker_edits(&ui.tree, &mut state)
+        .unwrap();
+    assert!(mounted.project_time_picker(&mut ui.tree, &state));
+    let minute = mounted.time_segment_node(TimeSegment::Minute).unwrap();
+    let meridiem = mounted.time_segment_node(TimeSegment::Meridiem).unwrap();
+    let occupant = ui.tree.occupant_id(meridiem).unwrap();
+    assert!(!ui.tree.eligibility(meridiem).is_painted());
+    let seat = SeatId(4);
+    assert!(ui.tree.set_focus_for_seat(ui.root(), seat, minute));
+    let direction = NavDirection::Up;
+    let response = ui.dispatch_raw(InputEvent::Navigate {
+        direction,
+        seat,
+        device: ActiveInputDevice::Gamepad,
+    });
+    assert_eq!((response.target, response.seat), (Some(minute), seat));
+    assert!(response.consumed);
+    let stroke = KeyStroke::logical(KeyCode::Arrow(direction), Modifiers::default());
+    assert!(
+        !mounted
+            .time_picker_key(&ui.tree, &mut state, minute, &stroke, false)
+            .handled
+    );
+    let update = mounted.time_picker_key_for_seat(
+        &ui.tree,
+        &mut state,
+        minute,
+        &stroke,
+        false,
+        response.seat,
+    );
+    assert!(update.handled);
+    assert_eq!(
+        update.edits().last().unwrap().value,
+        Time::new(9, 31, 0, 0).unwrap()
+    );
+
+    mounted.detach(&mut ui.tree);
+    assert!(occupant.is_live_in(&ui.tree));
+    assert!(ui.tree.eligibility(meridiem).is_painted());
 }
 
 #[test]

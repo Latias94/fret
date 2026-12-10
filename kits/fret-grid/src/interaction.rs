@@ -36,7 +36,7 @@ pub(crate) struct Slots {
     collection: Option<CollectionRoot>,
     rows: HashMap<usize, NodeId>,
     targets: HashMap<NodeId, ResidentSlot>,
-    pub(super) cached_eligibility: HashMap<RowKey, (u64, ItemEligibility)>,
+    pub(super) cached_eligibility: HashMap<RowKey, (u64, ItemEligibility, bool)>,
     pub(super) selection_presses: HashMap<PointerId, OccupantId>,
     drag_mapper: Option<DragPayloadMapper>,
     payloads: HashMap<NodeId, Option<DragPayload>>,
@@ -808,6 +808,7 @@ impl Grid {
     fn snapshot_live_eligibility(&mut self, tree: &UiTree, parent: NodeId) {
         let parent_flags = tree.semantic_flags(parent);
         let parent_disabled = parent_flags.contains(SemanticsFlags::DISABLED);
+        let parent_read_only = parent_flags.contains(SemanticsFlags::READ_ONLY);
         let parent_visible = NodeEligibility::projects_semantics(parent_flags);
         let mut live_updates = Vec::new();
         for (&node, resident) in &self.slots.targets {
@@ -832,21 +833,30 @@ impl Grid {
                         enabled,
                     );
                 }
-                live_updates.push((key.clone(), location.generation, flags));
+                let read_only = if parent_read_only {
+                    self.slots.cached_eligibility.get(key).is_some_and(
+                        |&(generation, _, read_only)| {
+                            generation == location.generation && read_only
+                        },
+                    )
+                } else {
+                    semantics.contains(SemanticsFlags::READ_ONLY)
+                };
+                live_updates.push((key.clone(), location.generation, flags, read_only));
             }
         }
-        for (key, generation, flags) in live_updates {
-            if flags == ItemEligibility::all() {
+        for (key, generation, flags, read_only) in live_updates {
+            if flags == ItemEligibility::all() && !read_only {
                 self.slots.cached_eligibility.remove(&key);
             } else {
                 self.slots
                     .cached_eligibility
-                    .insert(key, (generation, flags));
+                    .insert(key, (generation, flags, read_only));
             }
         }
         self.slots
             .cached_eligibility
-            .retain(|key, (generation, _)| {
+            .retain(|key, (generation, _, _)| {
                 self.locations
                     .get(key)
                     .is_some_and(|loc| loc.generation == *generation)
@@ -1244,9 +1254,43 @@ impl Grid {
         seat: SeatId,
         direction: NavDirection,
     ) -> Result<bool, GridError> {
+        self.reorder_selection_in(None, seat, direction)
+    }
+
+    pub(super) fn reorder_selection_in(
+        &mut self,
+        mounted: Option<(&UiTree, NodeId)>,
+        seat: SeatId,
+        direction: NavDirection,
+    ) -> Result<bool, GridError> {
+        let access = mounted.map(|(tree, parent)| (tree, tree.interaction_root(parent), parent));
+        if access.is_some_and(|(tree, surface, parent)| {
+            !tree.can_interact_for_seat(surface, seat, parent, Interaction::Edit)
+        }) {
+            return Ok(false);
+        }
+        let can_edit_item = |key: &RowKey| {
+            access.is_none_or(|(tree, surface, _)| {
+                let Some(location) = self.locations.get(key) else {
+                    return false;
+                };
+                if let Some(occupant) = self.slots.item_occupant(tree, key, location.place) {
+                    tree.can_interact_for_seat(surface, seat, occupant.node, Interaction::Edit)
+                } else {
+                    self.slots.cached_eligibility.get(key).is_none_or(
+                        |&(generation, flags, read_only)| {
+                            generation != location.generation || flags.is_selectable() && !read_only
+                        },
+                    )
+                }
+            })
+        };
         let Some(key) = self.selection_cursor_for_seat(seat).cloned() else {
             return Ok(false);
         };
+        if !can_edit_item(&key) {
+            return Ok(false);
+        }
         let mut neighbor = key.clone();
         let group = self.selected().contains(&key);
         let to = loop {
@@ -1254,6 +1298,9 @@ impl Grid {
                 return Ok(false);
             };
             if !group || !self.selected().contains(&next) {
+                if !can_edit_item(&next) {
+                    return Ok(false);
+                }
                 let target = self.locations[&next].place;
                 break match target {
                     Place::Flow { section, index } => Place::Flow {
@@ -1276,6 +1323,27 @@ impl Grid {
         let Some(movement) = self.prepare_move(self, &payload, to) else {
             return Ok(false);
         };
+        if movement.items.iter().any(|(key, _, to)| {
+            !can_edit_item(key)
+                || access.is_some_and(|(tree, surface, _)| {
+                    let Place::Matrix(cell) = *to else {
+                        return false;
+                    };
+                    self.node(&GridSlot::Empty(cell))
+                        .and_then(|node| self.slots.targets.get(&node))
+                        .and_then(|slot| self.slots.resident_occupant(tree, slot))
+                        .is_some_and(|occupant| {
+                            !tree.can_interact_for_seat(
+                                surface,
+                                seat,
+                                occupant.node,
+                                Interaction::Edit,
+                            )
+                        })
+                })
+        }) {
+            return Ok(false);
+        }
         let changed = self.apply_move(movement, None)?;
         if let Some(cell) = self.cell_of(&key) {
             self.set_cursor_for_seat(seat, key);

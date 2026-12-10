@@ -27,7 +27,7 @@ use fret_core::{
         CollectionTopology, Interaction, ItemEligibility, NavDelegate, selection::LinearNavDelegate,
     },
     input::{DropZone, KeyCode, NavDirection, PointerCapture},
-    layout::{EdgeInsets, Length, OverflowAnchor, Position},
+    layout::{Direction, EdgeInsets, Length, OverflowAnchor, Position},
     semantics::{
         Orientation, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
         SortDirection as SemanticSortDirection,
@@ -41,8 +41,8 @@ use fret_data::{
 
 use crate::{
     CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, RowKey, SelectionOp, SortDirection, Table,
-    TableRowKey, TableRowMove, TableWindow, VisibleColumn, VisibleRow, WindowRequest, finite,
-    row_geometry::leading_group_height, seed_anchor, selection_op,
+    TableRowKey, TableRowMove, TableWindow, VisibleColumn, VisibleRow, WindowRequest,
+    columns::center_x, finite, row_geometry::leading_group_height, seed_anchor, selection_op,
 };
 
 const ROW_HEIGHT_PROP: &str = "row-height";
@@ -116,8 +116,8 @@ impl Tables {
                 table.table.geometry_changed(true);
                 let divider = table
                     .rollback_resize()
-                    .filter(|resize| resize.captured(tree));
-                reset.extend(divider.map(|resize| resize.divider));
+                    .filter(|(resize, _)| resize.captured(tree));
+                reset.extend(divider.map(|(resize, _)| resize.divider));
                 reset.extend(table.rows.nodes().chain(table.cells.nodes()));
             }
         }
@@ -142,6 +142,7 @@ impl Tables {
                 .tables
                 .entry(id)
                 .or_insert_with(|| MountedTable::new(id));
+            state.sync_direction(tree);
             if refresh {
                 state.table.refresh_bindings();
             }
@@ -242,6 +243,7 @@ impl TableInteraction<'_> {
 struct Resize {
     device: InputDeviceId,
     pointer: PointerId,
+    seat: SeatStamp,
     divider: NodeId,
     column: ColumnKey,
     column_revision: TransactionId,
@@ -478,6 +480,7 @@ impl MountedTable {
         request: WindowRequest<'_>,
         explicit: bool,
     ) -> TableWindow {
+        self.sync_direction(tree);
         let size = request.viewport.map(|size| finite(size).max(0.0));
         self.table.update_measurement_width(size[0]);
         self.measure_resident_rows(tree);
@@ -498,6 +501,14 @@ impl MountedTable {
             window
         } else {
             self.table.window(request)
+        }
+    }
+
+    fn sync_direction(&mut self, tree: &UiTree) {
+        let direction = tree.resolved_layout_direction(self.root);
+        if self.table.direction != direction {
+            self.table.direction = direction;
+            self.table.geometry_changed(true);
         }
     }
 
@@ -563,6 +574,17 @@ impl MountedTable {
                 .edit_style(|style| style.overflow_anchor = OverflowAnchor::None)?;
             self.disabled_core_anchor = true;
         }
+        self.sync_direction(tree);
+        let direction = self.table.direction;
+        let columns = if window.direction == direction {
+            Cow::Borrowed(window.columns.as_slice())
+        } else {
+            let mut columns = window.columns.clone();
+            for column in &mut columns {
+                column.x = column_x(window, column, direction);
+            }
+            Cow::Owned(columns)
+        };
         self.resident_measurements = None;
         self.validate_focus_requests(tree);
         let existing_focus: Vec<_> = self
@@ -576,8 +598,8 @@ impl MountedTable {
             })
             .collect();
         self.park_recycled_focus(tree, window);
-        let pins = self.editing_pins(tree, window);
-        let slots = ResidentSlots::new(window, pins);
+        let pins = self.editing_pins(tree, window, &columns);
+        let slots = ResidentSlots::new(window, &columns, pins);
         let [width, height] = window.viewport;
         let sticky_row = slots.rows.iter().find(|row| row.sticky);
         let header = window.sticky_inset;
@@ -622,7 +644,13 @@ impl MountedTable {
             })
         });
         let revision = self.table.binding_revision;
-        self.snapshot_disabled_slots(tree);
+        if self.disabled_binding_revision == revision {
+            self.snapshot_disabled_slots(tree);
+        } else {
+            self.disabled_rows.clear();
+            self.disabled_cells.clear();
+            self.disabled_binding_revision = revision;
+        }
         let pending = &mut self.pending_cells;
         pending.clear();
         self.cells
@@ -702,8 +730,8 @@ impl MountedTable {
             return Err(error);
         }
         self.publish_collection_semantics(tree, Some(window));
-        let header_count = self.publish_header_semantics(tree, window)?;
-        self.refresh_gesture_window(tree, window);
+        let header_count = self.publish_header_semantics(tree, window, &columns)?;
+        self.refresh_gesture_window(tree, window, &columns);
         self.row_targets.clear();
         self.cell_targets.clear();
         for row in slots.rows.iter() {
@@ -788,17 +816,12 @@ impl MountedTable {
     }
 
     fn snapshot_disabled_slots(&mut self, tree: &UiTree) {
-        if self.disabled_binding_revision != self.table.binding_revision {
-            self.disabled_rows.clear();
-            self.disabled_cells.clear();
-            self.disabled_binding_revision = self.table.binding_revision;
-        }
         let root_disabled = tree
             .semantic_flags(self.root)
             .contains(SemanticsFlags::DISABLED);
         if !root_disabled {
             for (&node, (key, occupant)) in &self.row_targets {
-                if !occupant.is_live_in(tree) {
+                if !occupant.is_live_in(tree) || !within(tree, node, self.root) {
                     continue;
                 }
                 if tree.semantic_flags(node).contains(SemanticsFlags::DISABLED) {
@@ -808,7 +831,7 @@ impl MountedTable {
                 }
             }
             for (&node, (key, occupant)) in &self.cell_targets {
-                if !occupant.is_live_in(tree) {
+                if !occupant.is_live_in(tree) || !within(tree, node, self.root) {
                     continue;
                 }
                 let row_disabled = self
@@ -823,11 +846,12 @@ impl MountedTable {
                 }
             }
         }
-        self.disabled_rows
-            .retain(|key| self.table.order.index(key).is_some());
+        self.disabled_rows.retain(|key| match key {
+            TableRowKey::Data(key) => self.table.raw.get(key).is_some(),
+            TableRowKey::Group { column, .. } => self.table.group_by.as_ref() == Some(column),
+        });
         self.disabled_cells.retain(|key| {
-            self.table.order.positions.contains_key(&key.row)
-                && self.table.columns.rank(&key.column).is_some()
+            self.table.raw.get(&key.row).is_some() && self.table.columns.get(&key.column).is_some()
         });
     }
 
@@ -1072,13 +1096,14 @@ impl MountedTable {
                     .binary_search_by_key(&rank, |column| column.index)
                     .ok()?;
                 let column = &window.columns[slot];
+                let x = column_x(window, column, self.table.direction);
                 if !column.visible
                     || column.key != key.column
-                    || !band_fits_clip(column.x, column.width, window.column_clip(column.pin))
+                    || !band_fits_clip(x, column.width, window.column_clip(column.pin))
                 {
                     return None;
                 }
-                (column.x, column.width)
+                (x, column.width)
             }
         };
         Some([x, row.y, width, row.height])
@@ -1466,6 +1491,9 @@ impl MountedTable {
                 (direction, page, stroke.modifiers.shift)
             }
             InputEvent::Navigate { direction, .. } => (*direction, false, false),
+            InputEvent::Confirm { .. } => {
+                return self.select_cell_for_seat(access, &key, SelectionOp::Replace);
+            }
             _ => return false,
         };
         if extend {
@@ -1476,27 +1504,31 @@ impl MountedTable {
                 let Some(rank) = self.table.columns.rank(&key.column) else {
                     return false;
                 };
-                let candidates = self
-                    .table
-                    .columns
-                    .navigation_candidates(rank, direction == NavDirection::Right);
-                if let Some(column) = navigate_indexed(
+                let columns = &self.table.columns;
+                let candidates = columns.navigation_candidates(
+                    rank,
+                    direction == NavDirection::Right,
+                    tree.resolved_layout_direction(self.root),
+                );
+                let Some(column) = navigate_indexed(
                     candidates,
                     |column| {
-                        access.allows(
-                            &self.cells,
-                            &self.disabled_cells,
-                            &CellKey {
-                                row: key.row.clone(),
-                                column: column.clone(),
-                            },
-                            Interaction::Activate,
-                        )
+                        columns.can_reveal(column, window.viewport[0])
+                            && access.allows(
+                                &self.cells,
+                                &self.disabled_cells,
+                                &CellKey {
+                                    row: key.row.clone(),
+                                    column: column.clone(),
+                                },
+                                Interaction::Activate,
+                            )
                     },
                     direction,
-                ) {
-                    key.column = column;
-                }
+                ) else {
+                    return true;
+                };
+                key.column = column;
             }
             NavDirection::Up | NavDirection::Down => {
                 let Some(&(projected_index, data_index)) = self.table.order.positions.get(&key.row)
@@ -1563,12 +1595,17 @@ impl MountedTable {
             }
             _ => return false,
         }
-        if !access.allows(
-            &self.cells,
-            &self.disabled_cells,
-            &key,
-            Interaction::Activate,
-        ) {
+        if !self
+            .table
+            .columns
+            .can_reveal(&key.column, window.viewport[0])
+            || !access.allows(
+                &self.cells,
+                &self.disabled_cells,
+                &key,
+                Interaction::Activate,
+            )
+        {
             return true;
         }
         if extend {
@@ -1708,6 +1745,9 @@ impl MountedTable {
             let x = match &request.key.target {
                 FocusTarget::Row(_) => scroll[0],
                 FocusTarget::Cell(key) => {
+                    if !self.table.columns.can_reveal(&key.column, viewport[0]) {
+                        continue;
+                    }
                     self.table
                         .columns
                         .reveal(&key.column, scroll[0], viewport[0])
@@ -1917,6 +1957,7 @@ impl MountedTable {
         &mut self,
         tree: &mut UiTree,
         window: &TableWindow,
+        window_columns: &[VisibleColumn],
     ) -> Result<usize, TreeError> {
         let Some(root) = self.semantic_root else {
             return Ok(0);
@@ -1963,8 +2004,7 @@ impl MountedTable {
         sem.size_of_set = Some(column_count);
         tree.node_mut(header)?.set_semantics(Some(sem))?;
         let mut ranks = HashMap::new();
-        let visible: HashMap<_, _> = window
-            .columns
+        let visible: HashMap<_, _> = window_columns
             .iter()
             .filter(|column| column.visible)
             .map(|column| (column.key.as_str(), column))
@@ -1984,7 +2024,15 @@ impl MountedTable {
                 let geometry = key.as_ref().and_then(|key| visible.get(key.as_str()));
                 tree.set_control_hidden(clip, geometry.is_none());
                 if let Some(geometry) = geometry {
-                    position_header(tree, window, geometry, clip, column, divider)?;
+                    position_header(
+                        tree,
+                        window.column_clip(geometry.pin),
+                        geometry,
+                        clip,
+                        column,
+                        divider,
+                        resize_from_left(geometry.pin, self.table.direction),
+                    )?;
                     self.header_targets.insert(column, geometry.key.clone());
                     if self
                         .table
@@ -2056,6 +2104,7 @@ impl MountedTable {
         &self,
         tree: &UiTree,
         window: &TableWindow,
+        columns: &[VisibleColumn],
     ) -> Vec<(VisibleRow, VisibleColumn)> {
         let mut pins = Vec::new();
         for (seat, node) in tree.focused_seats() {
@@ -2082,10 +2131,7 @@ impl MountedTable {
             let Some(rank) = self.table.columns.rank(&key.column) else {
                 continue;
             };
-            let natural_column = window
-                .columns
-                .binary_search_by_key(&rank, |col| col.index)
-                .ok();
+            let natural_column = columns.binary_search_by_key(&rank, |col| col.index).ok();
             if natural_row.is_some() && natural_column.is_some() {
                 continue;
             }
@@ -2093,12 +2139,13 @@ impl MountedTable {
                 .map(|index| window.rows[index].clone())
                 .or_else(|| self.table.offscreen_row(index, window));
             let column = natural_column
-                .map(|index| window.columns[index].clone())
+                .map(|index| columns[index].clone())
                 .or_else(|| {
                     self.table.columns.offscreen_column(
                         &key.column,
-                        window.center_clip.start,
+                        &window.center_clip,
                         window.scroll[0],
+                        self.table.direction,
                     )
                 });
             if let (Some(row), Some(column)) = (row, column) {
@@ -2168,7 +2215,7 @@ impl MountedTable {
     /// Call after `UiTree::dispatch`. On primary down, supply the skin's divider node and
     /// its column key, or pass `None` to use the default skin's registered divider.
     /// Subsequent events use the captured divider, even outside its bounds.
-    /// Right-pinned columns resize from their left edge. Primary up commits the gesture.
+    /// Right-pinned and RTL center columns resize from their left edge. Primary up commits the gesture.
     /// Cancellation restores the starting width while its column specification remains current.
     pub fn handle_resize_input(
         &mut self,
@@ -2179,18 +2226,43 @@ impl MountedTable {
     ) -> bool {
         let device = response.pointer_device;
         if let Some(mut resize) = self.resize.take() {
-            let owns_pointer = resize.device == device && !response.suppressed;
+            let seat_live = tree.is_seat_stamp_live(resize.seat)
+                && tree.pointer_device_seat(resize.device) == resize.seat.seat;
+            let owns_pointer = seat_live
+                && resize.device == device
+                && resize.seat.seat == response.seat
+                && !response.suppressed;
+            let owns_cancel = seat_live
+                && response.seat == resize.seat.seat
+                && !response.suppressed
+                && (matches!(event, InputEvent::Cancel { .. })
+                    || matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape));
+            let owns_pointer_end = owns_pointer
+                && match *event {
+                    InputEvent::PointerCancel { id }
+                    | InputEvent::PointerUp {
+                        id,
+                        button: PointerButton::Primary,
+                        ..
+                    } => id == resize.pointer,
+                    _ => false,
+                };
             let live_column = self
                 .table
                 .column(&resize.column)
                 .is_some_and(|column| column.visible && column.pin == resize.pin);
-            if !live_column
+            if !seat_live
+                || !live_column
                 || !resize.column_is_current(&self.table)
                 || !resize.occupant.is_live_in(tree)
                 || !self.owns_divider(tree, resize.divider)
             {
                 self.resize = Some(resize);
-                self.cancel_resize(tree);
+                let rolled_back = self.cancel_resize(tree);
+                response.consumed |= rolled_back && (owns_cancel || owns_pointer_end);
+                if rolled_back {
+                    return true;
+                }
             } else if resize.captured(tree) {
                 let movement = owns_pointer
                     && matches!(*event, InputEvent::PointerMove { id, .. } if id == resize.pointer);
@@ -2224,14 +2296,15 @@ impl MountedTable {
                     }
                 } else {
                     self.resize = Some(resize);
-                    self.cancel_resize(tree);
+                    let rolled_back = self.cancel_resize(tree);
+                    let cancelled = owns_pointer
+                        && matches!(*event, InputEvent::PointerCancel { id } if id == pointer);
+                    response.consumed |=
+                        cancelled || rolled_back && (owns_cancel || owns_pointer_end);
+                    return cancelled || rolled_back;
                 }
-                let cancelled = owns_pointer
-                    && matches!(*event, InputEvent::PointerCancel { id } if id == pointer);
-                if commit || cancelled {
-                    response.consumed = true;
-                    return true;
-                }
+                response.consumed = true;
+                return true;
             }
         }
         let InputEvent::PointerDown {
@@ -2300,6 +2373,7 @@ impl MountedTable {
         let resize = Resize {
             device,
             pointer: id,
+            seat: tree.seat_stamp(response.seat),
             occupant,
             pin: col.pin,
             point,
@@ -2310,7 +2384,7 @@ impl MountedTable {
             column_revision,
             x,
             width: col.size,
-            direction: if col.pin == ColumnPin::Right {
+            direction: if resize_from_left(col.pin, tree.resolved_layout_direction(self.root)) {
                 -1.0
             } else {
                 1.0
@@ -2338,21 +2412,23 @@ impl MountedTable {
         }
     }
 
-    fn cancel_resize(&mut self, tree: &mut UiTree) {
+    fn cancel_resize(&mut self, tree: &mut UiTree) -> bool {
         self.last_resize_click = None;
         self.auto_fit = None;
-        if let Some(resize) = self.rollback_resize() {
+        if let Some((resize, changed)) = self.rollback_resize() {
             resize.release(tree);
+            return changed;
         }
+        false
     }
 
-    fn rollback_resize(&mut self) -> Option<Resize> {
+    fn rollback_resize(&mut self) -> Option<(Resize, bool)> {
         let resize = self.resize.take()?;
-        if resize.column_is_current(&self.table) {
-            self.table
+        let changed = resize.column_is_current(&self.table)
+            && self
+                .table
                 .resize_column(&resize.column, f64::from(resize.width));
-        }
-        Some(resize)
+        Some((resize, changed))
     }
 
     fn clear_nodes(
@@ -2393,14 +2469,20 @@ impl MountedTable {
 
 struct ResidentSlots<'a> {
     window: &'a TableWindow,
+    columns: &'a [VisibleColumn],
     rows: Cow<'a, [VisibleRow]>,
     extra_columns: HashMap<RowKey, Vec<VisibleColumn>>,
 }
 
 impl<'a> ResidentSlots<'a> {
-    fn new(window: &'a TableWindow, pins: Vec<(VisibleRow, VisibleColumn)>) -> Self {
+    fn new(
+        window: &'a TableWindow,
+        columns: &'a [VisibleColumn],
+        pins: Vec<(VisibleRow, VisibleColumn)>,
+    ) -> Self {
         let mut slots = Self {
             window,
+            columns,
             rows: Cow::Borrowed(&window.rows),
             extra_columns: HashMap::new(),
         };
@@ -2428,21 +2510,18 @@ impl<'a> ResidentSlots<'a> {
             TableRowKey::Group { .. } => None,
         };
         key.into_iter().flat_map(move |key| {
-            let columns =
-                self.extra_columns
-                    .get(key)
-                    .map_or(self.window.columns.as_slice(), |_| {
-                        if self
-                            .window
-                            .rows
-                            .binary_search_by_key(&row.index, |row| row.index)
-                            .is_ok()
-                        {
-                            self.window.columns.as_slice()
-                        } else {
-                            &[]
-                        }
-                    });
+            let columns = self.extra_columns.get(key).map_or(self.columns, |_| {
+                if self
+                    .window
+                    .rows
+                    .binary_search_by_key(&row.index, |row| row.index)
+                    .is_ok()
+                {
+                    self.columns
+                } else {
+                    &[]
+                }
+            });
             columns
                 .iter()
                 .chain(self.extra_columns.get(key).into_iter().flatten())
@@ -2583,18 +2662,30 @@ fn header_divider(tree: &UiTree, header: NodeId, column: NodeId) -> Option<(Node
         .map(|divider| (clip, divider))
 }
 
+fn column_x(window: &TableWindow, column: &VisibleColumn, direction: Direction) -> f64 {
+    if column.pin == ColumnPin::None && window.direction != direction {
+        center_x(&window.center_clip, Direction::Rtl, column.x, column.width)
+    } else {
+        column.x
+    }
+}
+
+fn resize_from_left(pin: ColumnPin, direction: Direction) -> bool {
+    pin == ColumnPin::Right || (pin == ColumnPin::None && direction.is_rtl())
+}
+
 fn position_header(
     tree: &mut UiTree,
-    window: &TableWindow,
+    region: Range<f64>,
     geometry: &VisibleColumn,
     clip: NodeId,
     column: NodeId,
     divider: NodeId,
+    from_left: bool,
 ) -> Result<(), TreeError> {
-    let region = window.column_clip(geometry.pin);
     let start = geometry.x.max(region.start);
     let end = (geometry.x + geometry.width).min(region.end);
-    let edge = if geometry.pin == ColumnPin::Right {
+    let edge = if from_left {
         geometry.x
     } else {
         geometry.x + geometry.width - 8.0_f64.min(geometry.width)

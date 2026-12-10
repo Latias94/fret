@@ -1,5 +1,3 @@
-#![deny(warnings)]
-
 use fret_bindgen::{Error, Options, generate};
 use fret_core::{ChangeSource, EventKind, UiTree, layout::Length};
 use fret_data::{
@@ -12,12 +10,12 @@ use fret_data::{
 use generated::{Action, Bindings, Locals, Report, Status};
 
 mod generated {
-    include!("fixtures/typed.rs");
+    include!("../fixtures/typed.rs");
 }
 
-mod support;
+use super::support;
 
-const SOURCE: &str = include_str!("fixtures/typed.fret");
+const SOURCE: &str = include_str!("../fixtures/typed.fret");
 
 fn engine_schema() -> EngineSchemaManifest {
     let compiled = parse_blueprint(SOURCE).unwrap().compile(&[]).unwrap();

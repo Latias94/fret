@@ -1,4 +1,4 @@
-#[path = "../../fret-test/tests/support/mod.rs"]
+#[path = "../../../fret-test/tests/support/mod.rs"]
 mod support;
 
 use std::time::Duration;

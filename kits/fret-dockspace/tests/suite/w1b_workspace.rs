@@ -187,6 +187,38 @@ fn workspace_manager_uses_native_zoom_and_switches_named_presets() {
 }
 
 #[test]
+fn unavailable_zoom_does_not_reveal_or_activate_a_hidden_tab() {
+    let layout = DockLayout::new([DockSurface::new(
+        SURFACE,
+        DockRoot::new(RootId::new(1), DockNode::tabs([INSPECTOR, OUTLINER])),
+    )])
+    .unwrap();
+    let mut dock = Dockspace::from_layout(
+        layout,
+        DockPolicy {
+            allow_zoom: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    dock.set_item_visibility(OUTLINER, false).unwrap();
+    let _ = dock.drain_effects();
+    assert!(!dock.item_location(OUTLINER).unwrap().visible);
+    let mut manager = WorkspaceManager::new();
+    assert!(
+        manager
+            .toggle_maximize(&mut dock, SURFACE, OUTLINER)
+            .is_err()
+    );
+    assert!(!dock.item_location(OUTLINER).unwrap().visible);
+    assert_eq!(dock.zoomed(SURFACE), None);
+    assert!(dock.drain_effects().is_empty());
+    let solved = solve(&dock, &mut DockChromeState::new());
+    assert!(solved.placement(INSPECTOR).is_some());
+    assert!(solved.placement(OUTLINER).is_none());
+}
+
+#[test]
 fn toggle_maximize_rejects_cross_surface_or_unknown_surface_without_affecting_existing_zoom() {
     let surface_a = SURFACE;
     let surface_b = SurfaceId::new(2);

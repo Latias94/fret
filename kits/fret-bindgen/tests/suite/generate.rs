@@ -15,15 +15,13 @@ use fret_data::{
 };
 use fret_render::{Color, TextureId};
 
-mod support;
-
-type Level = i64;
+use super::support;
 
 mod generated {
-    include!("fixtures/hud.rs");
+    include!("../fixtures/hud.rs");
 }
 
-const SOURCE: &str = include_str!("fixtures/hud.fret");
+const SOURCE: &str = include_str!("../fixtures/hud.fret");
 
 fn fixture_options() -> Options {
     let mut options = Options {

@@ -35,6 +35,14 @@ impl GraphValidator for Wires {
     }
 }
 
+struct NoWires;
+
+impl GraphValidator for NoWires {
+    fn can_connect(&self, _: &GraphSnapshot, _: EdgeDraft) -> Result<(), ConnectionRejectReason> {
+        Err(ConnectionRejectReason::SelfLoop)
+    }
+}
+
 #[derive(Default)]
 struct Host {
     phases: Vec<GraphTransaction>,
@@ -270,6 +278,125 @@ fn another_keyboard_cannot_release_or_cancel_a_nudge_owner() {
 }
 
 #[test]
+fn deleting_a_retained_selection_ignores_hidden_items_but_removes_incident_edges() {
+    let visible = wiring(true);
+    let mut graph = graph(
+        GraphSnapshot::new(
+            visible.snapshot().nodes().cloned().map(|mut node| {
+                if node.id != D && node.id != SPLICE {
+                    node.group = Some(GROUP);
+                }
+                node
+            }),
+            visible.snapshot().edges().cloned(),
+            [GraphGroup {
+                id: GROUP,
+                title: "Collapsible".into(),
+                rect: Rect::new(10.0, 30.0, 330.0, 170.0),
+                padding: 4.0,
+                collapsed: false,
+            }],
+        )
+        .unwrap(),
+        GraphConfig::default(),
+    );
+    let mut host = Host::default();
+    send(
+        &mut graph,
+        &mut host,
+        press([5.0, 5.0], SelectionTool::Marquee),
+    );
+    send(&mut graph, &mut host, release([340.0, 205.0]));
+    for item in [
+        GraphSelectId::Node(A),
+        GraphSelectId::Node(D),
+        GraphSelectId::Edge(EdgeId(1)),
+    ] {
+        assert!(graph.selection().contains(item));
+    }
+    let hidden = GraphSnapshot::new(
+        graph.snapshot().nodes().cloned(),
+        graph.snapshot().edges().cloned(),
+        [GraphGroup {
+            collapsed: true,
+            ..graph.snapshot().group(GROUP).unwrap().clone()
+        }],
+    )
+    .unwrap();
+    graph.replace_snapshot(hidden, &mut host).unwrap();
+    send(&mut graph, &mut host, key(KeyCode::Delete, false, true));
+    assert_phases(&host, &[EditPhase::Begin, EditPhase::Commit]);
+    assert_eq!(
+        host.phases[1].edit,
+        GraphEdit::RemoveSelection {
+            nodes: vec![D],
+            edges: vec![EdgeId(2)]
+        }
+    );
+}
+
+#[test]
+fn another_seat_can_navigate_without_stealing_graph_cursor_or_cancelling_drag() {
+    let mut graph = wiring(false);
+    let mut host = Host::default();
+    let seat = SeatId(2);
+    let device = InputDeviceId(7);
+    send(&mut graph, &mut host, key(KeyCode::Tab, false, true));
+    send(
+        &mut graph,
+        &mut host,
+        key(KeyCode::Character("]".into()), false, true),
+    );
+    for input in [
+        key(KeyCode::Tab, true, true),
+        key(KeyCode::Character("[".into()), false, true),
+    ] {
+        assert!(
+            graph
+                .handle_input_for_seat(device, seat, input, &Wires, &mut host)
+                .unwrap()
+        );
+    }
+    assert_eq!(graph.active_node_for_seat(SeatId::PRIMARY).unwrap().id, A);
+    assert_eq!(graph.active_node_for_seat(seat).unwrap().id, SPLICE);
+    assert_eq!(graph.focused_port(), Some(PortRef::new(A, OUT)));
+    assert_eq!(
+        graph.focused_port_for_seat(seat),
+        Some(PortRef::new(SPLICE, IN))
+    );
+
+    let start = world_to_screen(graph.view(), [44.0, 56.0]);
+    let end = [start[0] + 20.0, start[1]];
+    send(&mut graph, &mut host, press(start, SelectionTool::Marquee));
+    send(&mut graph, &mut host, movement(end));
+    assert!(
+        !graph
+            .handle_input_for_seat(
+                device,
+                seat,
+                key(KeyCode::Escape, false, true),
+                &Wires,
+                &mut host
+            )
+            .unwrap()
+    );
+    send(&mut graph, &mut host, release(end));
+    assert_phases(
+        &host,
+        &[EditPhase::Begin, EditPhase::Live, EditPhase::Commit],
+    );
+    assert_eq!(graph.snapshot().node(A).unwrap().position, [40.0, 40.0]);
+}
+
+fn release_key(graph: &mut GraphController, host: &mut Host, button: KeyCode) {
+    assert!(
+        !graph
+            .handle_input(key(button, false, false), &Wires, host)
+            .unwrap()
+    );
+}
+
+#[test]
 fn keyboard_wiring_uses_the_same_preview_validation_and_transaction() {
     let mut graph = wiring(false);
     let mut host = Host::default();
@@ -278,6 +405,13 @@ fn keyboard_wiring_uses_the_same_preview_validation_and_transaction() {
     send(&mut graph, &mut host, key(KeyCode::Tab, false, true));
     let target = graph.connection_preview().unwrap().target.as_ref().unwrap();
     assert_eq!(target.port(), PortRef::new(B, IN));
+    assert!(
+        !graph
+            .handle_input(key(KeyCode::Enter, false, true), &Wires, &mut host)
+            .unwrap()
+    );
+    assert_phases(&host, &[EditPhase::Begin, EditPhase::Live]);
+    release_key(&mut graph, &mut host, KeyCode::Enter);
     send(&mut graph, &mut host, key(KeyCode::Enter, false, true));
     assert_phases(
         &host,
@@ -290,6 +424,7 @@ fn keyboard_wiring_uses_the_same_preview_validation_and_transaction() {
     assert!(graph.connection_preview().is_none());
 
     host.phases.clear();
+    release_key(&mut graph, &mut host, KeyCode::Enter);
     send(&mut graph, &mut host, key(KeyCode::Enter, false, true));
     send(&mut graph, &mut host, key(KeyCode::Escape, false, true));
     assert_phases(&host, &[EditPhase::Begin, EditPhase::Cancel]);
@@ -308,6 +443,12 @@ fn keyboard_wiring_accepts_numpad_enter_to_start_and_commit() {
     send(&mut graph, &mut host, key(KeyCode::Tab, false, true));
     let target = graph.connection_preview().unwrap().target.as_ref().unwrap();
     assert_eq!(target.port(), PortRef::new(B, IN));
+    assert!(
+        !graph
+            .handle_input(key(KeyCode::NumpadEnter, false, true), &Wires, &mut host)
+            .unwrap()
+    );
+    release_key(&mut graph, &mut host, KeyCode::NumpadEnter);
     send(
         &mut graph,
         &mut host,
@@ -346,7 +487,12 @@ fn keyboard_wiring_can_connect_a_bidirectional_port_to_itself() {
     for button in [KeyCode::Tab, KeyCode::Enter, KeyCode::Tab, KeyCode::Enter] {
         assert!(
             graph
-                .handle_input(key(button, false, true), &SelfLoops, &mut host)
+                .handle_input(key(button.clone(), false, true), &SelfLoops, &mut host)
+                .unwrap()
+        );
+        assert!(
+            !graph
+                .handle_input(key(button, false, false), &SelfLoops, &mut host)
                 .unwrap()
         );
     }
@@ -359,6 +505,46 @@ fn keyboard_wiring_can_connect_a_bidirectional_port_to_itself() {
         &host.phases[2].edit,
         GraphEdit::Connect { candidate: Some(draft), .. } if draft.from == port && draft.to == port
     ));
+}
+
+#[test]
+fn wire_and_splice_commits_recheck_the_current_graph_validator() {
+    let mut graph = wiring(false);
+    let mut host = Host::default();
+    send(&mut graph, &mut host, key(KeyCode::Tab, false, true));
+    send(&mut graph, &mut host, key(KeyCode::Enter, false, true));
+    release_key(&mut graph, &mut host, KeyCode::Enter);
+    send(&mut graph, &mut host, key(KeyCode::Tab, false, true));
+    assert!(graph.connection_preview().unwrap().target.is_some());
+    assert!(
+        graph
+            .handle_input(key(KeyCode::Enter, false, true), &NoWires, &mut host)
+            .unwrap()
+    );
+    assert_phases(
+        &host,
+        &[EditPhase::Begin, EditPhase::Live, EditPhase::Cancel],
+    );
+
+    let mut graph = wiring(true);
+    host.phases.clear();
+    send(
+        &mut graph,
+        &mut host,
+        press([160.0, 247.0], SelectionTool::Marquee),
+    );
+    send(&mut graph, &mut host, movement([160.0, 52.0]));
+    assert_eq!(graph.splice_preview_edge(), Some(EdgeId(1)));
+    assert!(
+        graph
+            .handle_input(release([160.0, 52.0]), &NoWires, &mut host)
+            .unwrap()
+    );
+    assert_phases(
+        &host,
+        &[EditPhase::Begin, EditPhase::Live, EditPhase::Commit],
+    );
+    assert!(matches!(host.phases[2].edit, GraphEdit::MoveNodes { .. }));
 }
 
 #[test]

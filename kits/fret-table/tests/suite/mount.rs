@@ -1525,6 +1525,279 @@ fn horizontal_cell_navigation_skips_disabled_cells_in_both_directions() {
 }
 
 #[test]
+fn disabled_rows_and_cells_survive_a_filter_round_trip_offscreen() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    let mut start = Row::new("start");
+    start.cells.insert("flag".into(), true.into());
+    table
+        .table
+        .set_rows(vec![
+            start,
+            Row::new("disabled-row"),
+            Row::new("disabled-cell"),
+            Row::new("live"),
+        ])
+        .unwrap();
+    table
+        .table
+        .set_columns(vec![ColumnDef::new("flag", 40.0)])
+        .unwrap();
+    table.table.set_row_height(20.0);
+    table
+        .table
+        .set_selection_mode(SelectionMode::Multiple, SelectionMode::Multiple);
+    let show = |tree: &mut UiTree, table: &mut MountedTable, height| {
+        let window = table.table.window(WindowRequest {
+            viewport: [120.0, height],
+            ..Default::default()
+        });
+        table.reconcile_nodes(tree, &window, |_, _| {}).unwrap();
+        layout_and_settle(tree, table);
+        window
+    };
+    show(&mut ui.tree, table, 80.0);
+    ui.tree.set_pseudo_state(
+        table.row_node(&row("disabled-row")).unwrap(),
+        PseudoState::DISABLED,
+        true,
+    );
+    ui.tree.set_pseudo_state(
+        table.cell_node(&cell("disabled-cell", "flag")).unwrap(),
+        PseudoState::DISABLED,
+        true,
+    );
+    table.table.set_filters(vec![Filter::Equals {
+        column: "flag".into(),
+        value: true.into(),
+    }]);
+    show(&mut ui.tree, table, 20.0);
+    table.table.set_filters(Vec::new());
+    let window = show(&mut ui.tree, table, 20.0);
+    assert!(table.row_node(&row("disabled-row")).is_none());
+    assert!(table.cell_node(&cell("disabled-cell", "flag")).is_none());
+    assert!(
+        ui.tree
+            .set_focus_in(surface, table.row_node(&row("start")).unwrap())
+    );
+    let select_all = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Character("a".into()),
+            ui.tree.shortcut_platform().primary_modifiers(),
+        ),
+        repeat: false,
+    };
+    assert!(table.handle_row_key(&mut ui.tree, &window, &select_all));
+    assert_eq!(table.table.row_selection().len(), 3);
+    assert!(!table.table.row_selection().contains("disabled-row"));
+    assert!(
+        ui.tree
+            .set_focus_in(surface, table.cell_node(&cell("start", "flag")).unwrap())
+    );
+    assert!(table.handle_row_key(
+        &mut ui.tree,
+        &window,
+        &InputEvent::Navigate {
+            direction: NavDirection::Down,
+            seat: SeatId::PRIMARY,
+            device: ActiveInputDevice::Gamepad,
+        }
+    ));
+    let scroll = table.take_scroll_offsets_in(&ui.tree).unwrap();
+    assert_eq!(scroll[1], 60.0);
+
+    table.table.refresh_bindings();
+    let window = show(&mut ui.tree, table, 20.0);
+    assert!(
+        ui.tree
+            .set_focus_in(surface, table.row_node(&row("start")).unwrap())
+    );
+    assert!(table.handle_row_key(&mut ui.tree, &window, &select_all));
+    assert_eq!(table.table.row_selection().len(), 4);
+}
+
+#[test]
+fn rtl_columns_preserve_pins_and_navigate_by_physical_position() {
+    use fret_core::layout::Direction;
+
+    let (mut ui, mut tables, id) = Fixture::new().into_tester((120.0, 120.0));
+    let surface = ui.root();
+    let table = tables.get_mut(id).unwrap();
+    table.table.set_rows(vec![Row::new("entry")]).unwrap();
+    table
+        .table
+        .set_columns(
+            [
+                ("left", 20.0),
+                ("first", 30.0),
+                ("second", 40.0),
+                ("right", 30.0),
+            ]
+            .map(|(key, width)| ColumnDef::new(key, width))
+            .into(),
+        )
+        .unwrap();
+    table.table.set_column_pin("left", ColumnPin::Left);
+    table.table.set_column_pin("right", ColumnPin::Right);
+    let request = WindowRequest {
+        viewport: [120.0, 24.0],
+        ..Default::default()
+    };
+    let original = table.table.window(request);
+    ui.tree.set_root_language(Direction::Rtl, None);
+    table
+        .reconcile_nodes(&mut ui.tree, &original, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    let node = |table: &MountedTable, column| table.cell_node(&cell("entry", column)).unwrap();
+    let positions = [
+        ("left", 0.0),
+        ("first", 60.0),
+        ("second", 20.0),
+        ("right", 90.0),
+    ];
+    for (column, x) in positions {
+        let bounds = ui.tree.bounds(node(table, column)).unwrap();
+        assert_eq!(bounds.x - ui.tree.bounds(id).unwrap().x, x);
+    }
+    let rtl = table.window(&ui.tree, request);
+    for (column, (key, x)) in rtl.columns.iter().zip(positions) {
+        assert_eq!((column.key.as_str(), column.x), (key, f64::from(x)));
+    }
+    let seat = SeatId(6);
+    assert!(
+        ui.tree
+            .set_focus_for_seat(surface, seat, node(table, "right"))
+    );
+    for (direction, expected) in [
+        (NavDirection::Left, "first"),
+        (NavDirection::Left, "second"),
+        (NavDirection::Left, "left"),
+        (NavDirection::Right, "second"),
+    ] {
+        assert!(table.handle_row_key(
+            &mut ui.tree,
+            &rtl,
+            &InputEvent::Navigate {
+                direction,
+                seat,
+                device: ActiveInputDevice::Gamepad,
+            }
+        ));
+        table
+            .reconcile_nodes(&mut ui.tree, &rtl, |_, _| {})
+            .unwrap();
+        layout_and_settle(&mut ui.tree, table);
+        assert_eq!(ui.tree.focused_for_seat(seat), Some(node(table, expected)));
+    }
+    assert!(table.handle_row_key(
+        &mut ui.tree,
+        &rtl,
+        &InputEvent::Confirm {
+            seat,
+            device: ActiveInputDevice::Gamepad
+        }
+    ));
+    assert_eq!(
+        table.table.selected_cells().collect::<Vec<_>>(),
+        [("entry", "second")]
+    );
+
+    let clipped = table.window(
+        &ui.tree,
+        WindowRequest {
+            viewport: [50.0, 24.0],
+            ..request
+        },
+    );
+    table
+        .reconcile_nodes(&mut ui.tree, &clipped, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    assert!(
+        ui.tree
+            .set_focus_for_seat(surface, seat, node(table, "left"))
+    );
+    assert!(table.handle_row_key(
+        &mut ui.tree,
+        &clipped,
+        &InputEvent::Navigate {
+            direction: NavDirection::Right,
+            seat,
+            device: ActiveInputDevice::Gamepad,
+        }
+    ));
+    assert_eq!(
+        table.take_scroll_offsets_in(&ui.tree).unwrap()[0],
+        clipped.scroll[0]
+    );
+    table
+        .reconcile_nodes(&mut ui.tree, &clipped, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    assert_eq!(ui.tree.focused_for_seat(seat), Some(node(table, "right")));
+}
+
+#[test]
+fn marquee_preview_cancels_when_the_pointer_device_changes_seats() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_rows(["one", "two", "three"].map(Row::new).into())
+        .unwrap();
+    table.table.set_row_height(24.0);
+    table
+        .table
+        .set_selection_mode(SelectionMode::Multiple, SelectionMode::Single);
+    let window = table.table.window(WindowRequest {
+        viewport: [120.0, 120.0],
+        ..Default::default()
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    let device = InputDeviceId(11);
+    let send = |tree: &mut UiTree, table: &mut MountedTable, event: InputEvent| {
+        let mut response = tree.dispatch_with_pointer_options(
+            surface,
+            event.clone(),
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(device),
+                ..Default::default()
+            },
+        );
+        table.handle_input(tree, &event, &mut response);
+    };
+    let mouse = PointerId::Mouse;
+    send(
+        &mut ui.tree,
+        table,
+        PointerPhase::Down(PointerButton::Primary).at(mouse, [20.0, 6.0]),
+    );
+    send(
+        &mut ui.tree,
+        table,
+        PointerPhase::Move([0.0, 48.0]).at(mouse, [20.0, 54.0]),
+    );
+    assert!(table.marquee().is_some());
+    assert!(!table.table.row_selection().is_empty());
+    ui.tree.set_pointer_device_seat(device, SeatId(8));
+    send(
+        &mut ui.tree,
+        table,
+        PointerPhase::Up(PointerButton::Primary).at(mouse, [20.0, 54.0]),
+    );
+    assert!(table.marquee().is_none());
+    assert!(table.table.row_selection().is_empty());
+    assert!(ui.tree.pointer_capture_for_device(device, mouse).is_none());
+}
+
+#[test]
 fn virtual_cell_paging_reveals_the_same_column_and_extends_from_the_shift_anchor() {
     let mut ui = Fixture::new();
     let surface = ui.mounted.root();
@@ -2628,7 +2901,15 @@ fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
         },
         repeat: false,
     };
-    ui.resize_input(escape, false);
+    let mut response = ui
+        .tree
+        .dispatch(ui.mounted.root(), escape.clone(), Default::default());
+    assert!(ui.tables.get_mut(ui.id).unwrap().handle_resize_input(
+        &mut ui.tree,
+        None,
+        &escape,
+        &mut response,
+    ));
     assert_eq!(width(&ui), 65.5);
     assert!(ui.tree.pointer_capture(mouse).is_none());
 
@@ -2643,7 +2924,21 @@ fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
             .set_column_visible("name", visible)
     };
     assert!(set_visible(&mut ui, false));
-    ui.resize_input(movement(x - 100.0), false);
+    let other = InputEvent::Confirm {
+        seat: SeatId(3),
+        device: ActiveInputDevice::Gamepad,
+    };
+    let mut response = ui
+        .tree
+        .dispatch(ui.mounted.root(), other.clone(), Default::default());
+    assert!(!response.consumed);
+    assert!(ui.tables.get_mut(ui.id).unwrap().handle_resize_input(
+        &mut ui.tree,
+        None,
+        &other,
+        &mut response,
+    ));
+    assert!(!response.consumed);
     assert!(ui.tree.pointer_capture(mouse).is_none());
     assert!(set_visible(&mut ui, true));
     assert_eq!(width(&ui), 65.5);

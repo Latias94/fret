@@ -1,5 +1,3 @@
-#![deny(warnings)]
-
 use fret_bindgen::{
     BindingPayload, BindingPayloadField, Options, generate, generate_with_provider,
 };
@@ -19,12 +17,12 @@ use generated::{
 
 mod generated {
     #![deny(warnings)]
-    include!("fixtures/contracts.rs");
+    include!("../fixtures/contracts.rs");
 }
 
-mod support;
+use super::support;
 
-const SOURCE: &str = include_str!("fixtures/contracts.fret");
+const SOURCE: &str = include_str!("../fixtures/contracts.fret");
 
 fn contracts_blueprint() -> UiBlueprint {
     let mut roots = PackageRoots::new();
@@ -36,11 +34,11 @@ fn contracts_blueprint() -> UiBlueprint {
         (root, SOURCE),
         (
             "@example/app/contracts-local.fret",
-            include_str!("fixtures/contracts-local.fret"),
+            include_str!("../fixtures/contracts-local.fret"),
         ),
         (
             "@example/widgets/contracts-external.fret",
-            include_str!("fixtures/contracts-external.fret"),
+            include_str!("../fixtures/contracts-external.fret"),
         ),
     ] {
         provider

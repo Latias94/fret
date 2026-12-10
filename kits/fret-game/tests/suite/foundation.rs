@@ -33,6 +33,54 @@ fn unused_key() -> InputEvent {
     function_key(3)
 }
 
+#[test]
+fn gamepad_cancel_closes_only_the_unmanaged_popover_before_popping_the_menu() {
+    let mut tree = UiTree::new();
+    let bounds = Rect::new(0.0, 0.0, 120.0, 120.0);
+    let surface = node(&mut tree, None, bounds);
+    let hud = node(&mut tree, Some(surface), bounds);
+    let menu = node(&mut tree, Some(hud), bounds);
+    let popup = node(&mut tree, Some(menu), Rect::new(15.0, 10.0, 80.0, 50.0));
+    let mut stack = ActivatableStack::new(&mut tree, hud, InputRoutePolicy::GAME_AND_UI).unwrap();
+    stack
+        .push(&mut tree, menu, InputRoutePolicy::UI_ONLY)
+        .unwrap();
+    tree.open_layer(
+        surface,
+        Layer::new(popup, LayerKind::Popover).with(|layer| {
+            layer.dismiss_on_escape = true;
+            layer.anchor = Some(menu);
+        }),
+    )
+    .unwrap();
+    assert!(tree.layer_open_generation(popup).is_some());
+    assert!(tree.set_focus_in(surface, popup));
+    let press_b = |tree: &mut UiTree, stack: &mut ActivatableStack| {
+        let (response, outcome) = stack
+            .dispatch_cancel(
+                tree,
+                SeatId::PRIMARY,
+                ActiveInputDevice::Gamepad,
+                Default::default(),
+            )
+            .unwrap();
+        assert!(response.consumed);
+        assert_ne!(response.verdict, RoutingVerdict::PassToEngine);
+        outcome
+    };
+    assert_eq!(
+        press_b(&mut tree, &mut stack),
+        CancelOutcome::Dismissed { attempts: 0 }
+    );
+    assert!(tree.layer_open_generation(popup).is_none());
+    assert_eq!(stack.active_node(), menu);
+    assert_eq!(
+        press_b(&mut tree, &mut stack),
+        CancelOutcome::Popped(Some(menu))
+    );
+    assert_eq!(stack.active_node(), hud);
+}
+
 fn function_key(number: u8) -> InputEvent {
     InputEvent::KeyDown {
         stroke: KeyStroke::logical(KeyCode::Function(number), Default::default()),

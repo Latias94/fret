@@ -12,7 +12,7 @@ fn title_style_font_revision_and_scale_reshape_the_same_node() {
     let mut text = TextLayoutCache::new();
     assert!(
         text.register_font_bytes(include_bytes!(
-            "../../fret-test/tests/fixtures/FiraMono-subset.ttf"
+            "../../../fret-test/tests/fixtures/FiraMono-subset.ttf"
         )) > 0
     );
     text.track_reshapes(8);
