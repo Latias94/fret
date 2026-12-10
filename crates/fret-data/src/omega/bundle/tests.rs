@@ -159,13 +159,13 @@ fn recursive_types_cannot_make_their_own_secret_taint() -> Result<(), LoadError>
     bytes.extend_from_slice(&FIRST_NOMINAL_TYPE_ID.to_le_bytes());
     bytes.push(0);
 
-    let table = types::TypeTable::decode(Some((&bytes, 2)), BundleRole::App)?;
+    let table = types::TypeTable::decode(Some((&bytes, 2)), BundleRole::App, |_| None)?;
     assert_eq!(table.taint(FIRST_NOMINAL_TYPE_ID), Some(TAINT_PUBLIC));
     for taint_offset in [17, 29] {
         *bytes.get_mut(taint_offset).ok_or(INVALID)? = TAINT_CONTAINS_SECRET;
     }
     assert!(matches!(
-        types::TypeTable::decode(Some((&bytes, 2)), BundleRole::App),
+        types::TypeTable::decode(Some((&bytes, 2)), BundleRole::App, |_| None),
         Err(LoadError::InvalidHeaderOrDigest)
     ));
     Ok(())

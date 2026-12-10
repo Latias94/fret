@@ -23,13 +23,18 @@ macro_rules! rom_tags {
 }
 
 rom_tags! {
-    STATE: 103, COMPUTED: 104, LET: 105, PURE_ALIAS: 106,
-    SKIN: 111, SKIN_PARAM: 112, SKIN_BODY: 113, SKIN_SPREAD: 114,
+    EXTERN: 101, STATE: 103, COMPUTED: 104, LET: 105, PURE_ALIAS: 106,
+    SKIN: 111, SKIN_PARAM: 112, SKIN_BODY: 113, SKIN_SPREAD: 114, SKIN_LEAF_BODY: 115,
     PROPERTY: 117, MOD_PART_BODY: 121, WHEN: 122, KEYFRAMES: 123, FRAME: 124, TRACK: 132,
-    COMPONENT: 136, COMPONENT_PARAMS: 137, PARAM: 138, COMPONENT_BODY: 140,
-    OUT: 142, NODE: 143, ACTUALS: 145, ACTUAL: 146, ROOT_SPREAD: 147, BINDING: 148,
-    PART: 154, NODE_BODY: 155, FILL: 158, SLOT: 163, BODY: 166,
-    IF: 169, ELSE: 170, MATCH: 171, ARM: 172, FOR: 173, EMIT: 187,
+    CHOREO: 125, EDGE: 126, EDGE_STATES: 127, HANDOFF: 129, MOTION_CUE: 130, MOTION_TARGET: 131,
+    KEYMAP: 135, COMPONENT: 136, COMPONENT_PARAMS: 137, PARAM: 138, WRAPS: 139, COMPONENT_BODY: 140,
+    EVENT: 141, OUT: 142, NODE: 143, ACTUALS: 145, ACTUAL: 146, ROOT_SPREAD: 147, BINDING: 148,
+    PART: 154, NODE_BODY: 155, OVERRIDE_PART: 156, EXPORT_PART: 157, FILL: 158, FILL_ARG: 159,
+    COMMAND_CONTEXT: 160, CONTEXT_ENTRY: 161, CONTEXT_MASK: 162, SLOT: 163,
+    SLOT_ARGS: 164, SLOT_HEAD_ARG: 165, BODY: 166,
+    IF: 169, ELSE: 170, MATCH: 171, ARM: 172, FOR: 173, PROVIDE: 176, CONSUME: 177,
+    ON: 178, BIND_FIELD: 180, HANDLER: 181, IF_HANDLER: 182, ELSE_HANDLER: 183,
+    MATCH_HANDLER: 184, HANDLER_ARM: 185, SET: 186, EMIT: 187,
     DIRECTIVE: 194, DIRECTIVE_ATTACHMENT: 195, DIRECTIVE_PAYLOAD: 196,
 }
 
@@ -138,10 +143,11 @@ impl Owner {
         bindings: usize,
     ) -> Result<Self, LoadError> {
         let count = reader.record(4)?.count(0)?;
-        if count == 0 {
+        if count == 0 || count > reader.0.len() / 20 {
             return Err(INVALID);
         }
         let mut records = Vec::new();
+        records.try_reserve_exact(count).map_err(|_| QUOTA)?;
         let mut words = Vec::new();
         let mut ends = [0; 128];
         let mut depth = 0usize;
@@ -312,9 +318,18 @@ impl Owner {
     ) -> Result<(), LoadError> {
         let record = self.records.get(track.record).ok_or(INVALID)?;
         if track.flags & MOTION_CHOREOGRAPHY != 0 {
-            return (record.tag == TRACK && bundle.header().role == BundleRole::App)
-                .then_some(())
-                .ok_or(INVALID);
+            if record.tag != TRACK
+                || bundle.header().role != BundleRole::App
+                || track.key == 0
+                || track.transition() != (track.frames == u16::MAX)
+                || track.iterations != 1.0
+                || track.flags & MOTION_INFINITE != 0
+                || track.restart_dag != NO_REF
+                || self.motion.insert(track.record, track).is_some()
+            {
+                return Err(INVALID);
+            }
+            return Ok(());
         }
         let directive = if track.transition() {
             "transition"
@@ -367,16 +382,19 @@ impl Owner {
     }
 }
 
-fn track_name(bundle: &OmegaBundle, id: u32) -> Option<&str> {
+pub(super) fn literal(bundle: &OmegaBundle, id: u32) -> Option<crate::omega::bundle::Constant> {
     let dag = bundle.dag(id)?;
     let [[OP_CONST_SCALAR, _, lo, hi, ..]] = dag.ops.as_chunks::<8>().0 else {
         return None;
     };
-    let constant = bundle.constant(
+    bundle.constant(
         dag.const_base
             .checked_add(u32::from(u16::from_le_bytes([*lo, *hi])))?,
-    )?;
-    let ConstantValue::String(text) = constant.value else {
+    )
+}
+
+fn track_name(bundle: &OmegaBundle, id: u32) -> Option<&str> {
+    let ConstantValue::String(text) = literal(bundle, id)?.value else {
         return None;
     };
     let offset = text.byte_offset();
@@ -406,6 +424,10 @@ pub(super) struct MotionTrack {
 }
 
 impl MotionTrack {
+    pub(super) fn choreography(&self) -> bool {
+        self.flags & MOTION_CHOREOGRAPHY != 0
+    }
+
     pub(super) fn transition(&self) -> bool {
         self.flags & MOTION_TRANSITION != 0
     }
@@ -536,6 +558,15 @@ impl Templates {
                 rom.globals.push(owner.id);
                 rom.insert(owner)?;
             }
+            // The compiler emits dependencies before their use, even when a
+            // declaration appears later in source or in another module.
+            rom.globals.sort_unstable_by_key(|id| {
+                let owner = &rom.owners[id];
+                owner
+                    .refs(&owner.records[0])
+                    .next()
+                    .map(|binding| binding.dag)
+            });
             reader.done()?;
             for (&(owner, _, _), &slot) in &rom.survivors {
                 let owner = rom.owners.get(&owner).ok_or(INVALID)?;

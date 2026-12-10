@@ -15,7 +15,7 @@ use smol_str::SmolStr;
 
 use crate::{
     UiValue,
-    motion::{Effects, FINITE_EXIT_SECONDS},
+    motion::{Effects, FINITE_EXIT_SECONDS, FINITE_MOTION_SECONDS},
 };
 
 use super::{
@@ -66,6 +66,13 @@ pub(super) struct Projection {
     pub(super) effects: Effects,
     cache: SmallVec<[Cached; 4]>,
     mod_claims: SmallVec<[(bool, u64); 4]>,
+    pub(super) delay_faults: SmallVec<[DelayFault; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum DelayFault {
+    Range(f64),
+    ZeroDivisor,
 }
 
 #[derive(Debug)]
@@ -76,6 +83,7 @@ struct Cached {
     name: Option<SmolStr>,
     restart: Option<Option<UiValue>>,
     exiting: bool,
+    delay_fault: Option<DelayFault>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,7 +107,7 @@ struct CacheKey {
 #[derive(Debug, PartialEq)]
 struct Timing {
     duration: f32,
-    delay: f32,
+    delay_ms: f64,
     iterations: AnimationIterations,
     curve: Curve,
 }
@@ -117,9 +125,22 @@ impl Projection {
             return Ok(());
         };
         let (bundle, rom) = input.image();
-        let Some(timing) = timing(bundle, track, input, tree) else {
+        let prior = node.motion.as_ref().and_then(|old| {
+            old.cache.iter().find(|cached| match &track.name {
+                Some(name) => {
+                    cached.name.as_ref() == Some(name) && cached.exiting == track.exiting()
+                }
+                None => false,
+            })
+        });
+        let Some((timing, delay_fault)) = timing(bundle, track, input, tree, prior) else {
             return Ok(());
         };
+        if let Some(fault) = delay_fault
+            && prior.and_then(|cached| cached.delay_fault) != delay_fault
+        {
+            self.delay_faults.push(fault);
+        }
         if input.layer.is_some() {
             let claim = (track.transition(), track.key);
             if !self.mod_claims.contains(&claim) {
@@ -187,6 +208,7 @@ impl Projection {
             name: track.name.clone(),
             restart,
             exiting: track.exiting(),
+            delay_fault,
         });
         Ok(())
     }
@@ -257,35 +279,98 @@ fn transition_slot(track: &MotionTrack) -> Option<&'static Slot> {
     SLOTS.iter().find(|slot| blake3_64(slot.key) == track.key)
 }
 
+pub(super) fn choreography_animation(
+    track: &MotionTrack,
+    input: &Inputs<'_>,
+    tree: &mut UiTree,
+) -> Result<(Animation, &'static [MotionProperty]), OmegaLoadError> {
+    let (bundle, rom) = input.image();
+    let (timing, fault) = timing(bundle, track, input, tree, None).ok_or(rom::INVALID)?;
+    if fault.is_some() {
+        return Err(rom::INVALID.into());
+    }
+    if track.transition() {
+        let lanes = transition_slot(track).ok_or(rom::INVALID)?.lanes;
+        return Ok((
+            Animation {
+                duration: timing.duration,
+                delay: (timing.delay_ms / 1000.0) as f32,
+                curve: timing.curve,
+                ..Default::default()
+            },
+            lanes,
+        ));
+    }
+    let frames = rom
+        .owners
+        .get(&track.frames)
+        .filter(|owner| owner.records[0].tag == rom::KEYFRAMES)
+        .ok_or(rom::INVALID)?;
+    let (density, font) = input.motion_units();
+    let key = CacheKey {
+        bundle: bundle.header().presentation_hash,
+        owner: frames.id,
+        record: track.record,
+        generation: 0,
+        density,
+        font,
+        timing,
+    };
+    Ok((animation(bundle, frames, track, &key, input, tree)?, &[]))
+}
+
 fn timing(
     bundle: &OmegaBundle,
     track: &MotionTrack,
     input: &Inputs<'_>,
     tree: &mut UiTree,
-) -> Option<Timing> {
+    prior: Option<&Cached>,
+) -> Option<(Timing, Option<DelayFault>)> {
     let number = |dag, fallback, tree: &mut UiTree| {
         if dag == NO_REF || bundle.header().role == BundleRole::Mod {
-            return Some(fallback);
+            return Ok(f64::from(fallback));
         }
-        let result = vm::evaluate(bundle, dag, input, tree).ok()?;
-        style::number(result.value())
+        let result = vm::evaluate(bundle, dag, input, tree)?;
+        let value = result.value();
+        value
+            .as_f64()
+            .or_else(|| value.as_i64().map(|n| n as f64))
+            .ok_or(vm::VmFault::Type)
     };
-    let duration = number(track.duration_dag, track.duration_ms, tree)? / 1000.0;
-    let delay = number(track.delay_dag, track.delay_ms, tree)? / 1000.0;
+    let duration_ms = number(track.duration_dag, track.duration_ms, tree).ok()?;
     let count = if track.flags & rom::MOTION_INFINITE != 0 {
         1.0
     } else {
-        number(track.iterations_dag, track.iterations, tree)?
+        number(track.iterations_dag, track.iterations, tree).ok()?
     };
-    if duration < 0.0 || count.fract() != 0.0 || !(1.0..(u32::MAX as f32)).contains(&count) {
+    if duration_ms < 0.0 || count.fract() != 0.0 || !(1.0..f64::from(u32::MAX)).contains(&count) {
         return None;
     }
     let infinite = track.flags & rom::MOTION_INFINITE != 0;
-    if (infinite && (track.exiting() || duration == 0.0 || track.restart_dag != NO_REF))
-        || (track.exiting() && delay.max(0.0) + duration * count > FINITE_EXIT_SECONDS as f32)
-    {
+    if infinite && (track.exiting() || duration_ms == 0.0 || track.restart_dag != NO_REF) {
         return None;
     }
+    let limit = if track.exiting() {
+        FINITE_EXIT_SECONDS
+    } else {
+        FINITE_MOTION_SECONDS
+    } as f64
+        * 1000.0;
+    let max_delay = limit - if infinite { 0.0 } else { duration_ms * count };
+    if max_delay < 0.0 {
+        return None;
+    }
+    let fallback = || {
+        prior
+            .map_or(0.0, |previous| previous.key.timing.delay_ms)
+            .min(max_delay)
+    };
+    let (delay_ms, fault) = match number(track.delay_dag, track.delay_ms, tree) {
+        Ok(delay) if (0.0..=max_delay).contains(&delay) => (delay, None),
+        Ok(delay) => (fallback(), Some(DelayFault::Range(delay))),
+        Err(vm::VmFault::ZeroDivisor) => (fallback(), Some(DelayFault::ZeroDivisor)),
+        Err(_) => (fallback(), None),
+    };
     let curve = if track.curve_dag == NO_REF {
         EASE_OUT
     } else {
@@ -303,19 +388,25 @@ fn timing(
         .is_some_and(|env| env.reduced_motion == Some(true))
         && track.flags & rom::MOTION_KEEP == 0
     {
-        return Some(Timing {
-            duration: 0.0,
-            delay: 0.0,
-            curve,
-            iterations: AnimationIterations::Count(NonZeroU32::MIN),
-        });
+        return Some((
+            Timing {
+                duration: 0.0,
+                delay_ms: 0.0,
+                curve,
+                iterations: AnimationIterations::Count(NonZeroU32::MIN),
+            },
+            fault,
+        ));
     }
-    Some(Timing {
-        duration,
-        delay,
-        iterations,
-        curve,
-    })
+    Some((
+        Timing {
+            duration: (duration_ms / 1000.0) as f32,
+            delay_ms,
+            iterations,
+            curve,
+        },
+        fault,
+    ))
 }
 
 fn curve(value: vm::ValueRef<'_>, is_mod: bool) -> Option<Curve> {
@@ -433,13 +524,13 @@ fn animation(
     };
     let Timing {
         duration,
-        delay,
+        delay_ms,
         iterations,
         curve,
     } = key.timing;
     Ok(Animation {
         duration,
-        delay,
+        delay: (delay_ms / 1000.0) as f32,
         iterations,
         curve,
         fill,

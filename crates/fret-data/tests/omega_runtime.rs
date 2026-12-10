@@ -44,6 +44,94 @@ fn text(tree: &UiTree, node: NodeId) -> &str {
 }
 
 #[test]
+fn shared_module_imports_compile_to_deterministic_abi_v1_and_mount_from_bytes() {
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
+        "[package]\nname = 'portable_app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n",
+    );
+    fs.insert_text(
+        "src/main.fret",
+        r#"@fret(1)
+import "./left.fret" as left
+import { Right as Alternate } from "./right.fret"
+export component App() { col &content { left::Left(); Alternate() } }
+"#,
+    );
+    fs.insert_text(
+        "src/left.fret",
+        r#"@fret(1)
+import { Caption } from "./caption.fret"
+export component Left() { Caption(label: "left") }
+"#,
+    );
+    fs.insert_text(
+        "src/right.fret",
+        r#"@fret(1)
+import "./caption.fret" as ui
+export component Right() { ui::Caption(label: "right") }
+"#,
+    );
+    fs.insert_text(
+        "src/caption.fret",
+        r#"@fret(1)
+export component Caption(label: String) { Internal(label: label) }
+component Internal(label: String) { text(label) }
+"#,
+    );
+    let compile = || {
+        let output = compile_package(&fs, "", None, &CompileOptions::default());
+        output
+            .fretb
+            .unwrap_or_else(|| panic!("{:#?}", output.diagnostics))
+    };
+    let bytes = compile();
+    assert_eq!(bytes, compile());
+    assert!(bytes.starts_with(&fret_loader::FRETB_MAGIC));
+
+    let tight = MountProfile {
+        max_app_bundle_bytes: u32::try_from(bytes.len() - 1).unwrap(),
+        ..MountProfile::default()
+    };
+    assert!(OmegaBundle::from_fretb(&bytes, &tight).is_err());
+    let bundle = OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = bundle
+        .mount("App", &mut tree, &mut store, OmegaMountOptions::default())
+        .unwrap();
+    let content = mount.named_node("content").unwrap();
+    let labels: Vec<_> = tree
+        .children(content)
+        .iter()
+        .map(|&node| text(&tree, node))
+        .collect();
+    assert_eq!(labels, ["left", "right"]);
+    let error = bundle
+        .mount(
+            "Missing",
+            &mut tree,
+            &mut store,
+            OmegaMountOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.diagnostic_code(), "E408");
+    let error = bundle
+        .mount(
+            "App",
+            &mut tree,
+            &mut store,
+            OmegaMountOptions {
+                host_schema_hash: Some([0; 16]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.diagnostic_code(), "E609");
+    assert_eq!(tree.children(content).len(), 2);
+}
+
+#[test]
 fn public_write_binding_routes_a_core_edit_to_the_host_path() {
     let bundle = app(r#"@fret(1)
 extern title: String = "editor.title"
@@ -694,6 +782,75 @@ export component App() {
 }
 
 #[test]
+fn reload_reserves_theme_scopes_before_changing_the_live_tree() {
+    use fret_core::{NodeKind, omega::ThemeContextId};
+
+    let prelude =
+        "@fret(1)\ntokens Palette { ink: Color = #fff }\ntheme dark for Palette { ink = #000 }";
+    let old = app(&format!(
+        "{prelude}\nexport component App() {{ col &panel @theme(apply: dark) {{ text &caption(\"old\") }} }}"
+    ));
+    let replacement = app(&format!(
+        "{prelude}\nexport component App() {{ row &panel @theme(apply: dark) {{ text &caption(\"new\") }} }}"
+    ));
+    let oversized = app(&format!(
+        "{prelude}\naction changed() = \"reload.changed\"\nexport component App() {{\n\
+         row &panel @theme(apply: dark) {{ text &caption(\"oversized\") }}\n\
+         row &extra @theme(apply: dark) {{ on press => emit changed() }}\n}}"
+    ));
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = old
+        .mount("App", &mut tree, &mut store, Default::default())
+        .unwrap();
+    let root = mount.root();
+    let panel = mount.named_node("panel").unwrap();
+    let caption = mount.named_node("caption").unwrap();
+    let scope = tree.node_theme_scope(panel).unwrap();
+    let host_attachment = tree
+        .spawn_child(caption, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    for _ in 0..u16::MAX {
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.mount_theme_scope(node, ThemeContextId(0), [0; 4])
+            .unwrap();
+    }
+    let nodes = tree.len();
+    let actions = store.action_interner().checkpoint();
+    let error = mount
+        .reload(&oversized, "App", &mut tree, &mut store, Default::default())
+        .unwrap_err();
+    assert_eq!(error.diagnostic_code(), "W603");
+    assert_eq!(store.action_interner().checkpoint(), actions);
+    assert_eq!(tree.len(), nodes);
+    assert_eq!(tree.children(root), [panel]);
+    assert_eq!(tree.children(panel), [caption]);
+    assert_eq!(tree.children(caption), [host_attachment]);
+    assert_eq!(tree.node_theme_scope(caption), Some(scope));
+    assert_eq!(mount.named_node("panel"), Some(panel));
+    assert_eq!(text(&tree, caption), "old");
+
+    mount
+        .reload(
+            &replacement,
+            "App",
+            &mut tree,
+            &mut store,
+            Default::default(),
+        )
+        .unwrap();
+    let next = mount.named_node("panel").unwrap();
+    assert!(tree.kind(panel).is_none());
+    assert_eq!(mount.named_node("caption"), Some(caption));
+    assert_eq!(tree.children(root), [next]);
+    assert_eq!(tree.children(next), [caption]);
+    assert_eq!(tree.children(caption), [host_attachment]);
+    assert_eq!(tree.node_theme_scope(caption), Some(scope));
+    assert_eq!(text(&tree, caption), "new");
+    assert_eq!(tree.len(), nodes);
+}
+
+#[test]
 fn secret_envelopes_mask_text_and_allow_public_record_projection() {
     let bundle = app(r#"@fret(1)
 struct Pilot { callsign: String; passcode: Secret<String> }
@@ -776,9 +933,11 @@ mod mod_mount_tests {
 
     const BAD_FIXTURE: LoadError = LoadError::InvalidHeaderOrDigest;
     const MOD_HOST: &str = r##"@fret(1)
+export enum Tone { Calm, Urgent }
 export tokens ModPalette {
     accent: Color = #fff
     space: Length = 8dp
+    tone: Tone = .Urgent
 }
 export component ModHost() {
     col {
@@ -964,6 +1123,91 @@ export component ModHost() {
         mount.flush(&mut tree, &mut store)?;
         assert_eq!(tree.mod_runtime_state(prior), Some(ModRuntimeState::Active));
         assert_eq!(mod_opacity(&tree, &mount, "card")?, 0.75);
+        Ok(())
+    }
+
+    #[test]
+    fn mod_enum_token_requires_matching_nominal_discriminants() -> Result<(), OmegaLoadError> {
+        let profile = MountProfile::default();
+        let archive = mod_archive(
+            r#"import { ModPalette } from "omega_mod_host"
+@mod override ModHost { part card { opacity: $ModPalette.tone == .Urgent ? 0.5 : 0.25 } }
+"#,
+            &profile,
+        )?;
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = mod_mount_host(MOD_HOST, &mut tree, &mut store, profile)?;
+        let valid = mount.mount_mod(&archive, &mut tree, &mut store)?;
+        assert!(valid.id.is_some());
+        mount.flush(&mut tree, &mut store)?;
+        assert_eq!(mod_opacity(&tree, &mount, "card")?, 0.5);
+
+        for variants in ["Urgent, Calm", "Calm, Urgent, Critical"] {
+            let evolved = MOD_HOST.replace("Calm, Urgent", variants);
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            let mut mount = mod_mount_host(&evolved, &mut tree, &mut store, profile)?;
+            let watermark = mount.pool_watermark();
+            let error = mount
+                .mount_mod(&archive, &mut tree, &mut store)
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                OmegaLoadError::Load(LoadError::TokenAbiMismatch)
+            ));
+            assert_eq!(error.diagnostic_code(), "E612");
+            assert_eq!(mount.pool_watermark(), watermark);
+            assert_eq!(mod_opacity(&tree, &mount, "card")?, 0.875);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_mount_rechecks_wide_length_limits_and_signature_policy() -> Result<(), OmegaLoadError>
+    {
+        let bytes = mod_pack(MOD_PRIOR, None)?;
+        let raw = SafeBytes(&bytes);
+        let bundle_len = raw.u32_le(FRETPAK_HEADER_LEN + 24).ok_or(BAD_FIXTURE)?;
+        let wide = MountProfile {
+            max_mod_pak_bytes: (1u64 << 32) + bytes.len() as u64 - 1,
+            max_mod_bundle_bytes: bundle_len,
+            ..Default::default()
+        };
+        let archive = OmegaArchive::from_fretpak(&bytes, &wide)?;
+        for (profile, expected) in [
+            (wide, None),
+            (
+                MountProfile {
+                    max_mod_bundle_bytes: bundle_len - 1,
+                    ..wide
+                },
+                Some("E608"),
+            ),
+            (
+                MountProfile {
+                    max_mod_pak_bytes: bytes.len() as u64 - 1,
+                    ..wide
+                },
+                Some("E608"),
+            ),
+            (
+                MountProfile {
+                    require_ed25519_signature: true,
+                    ..wide
+                },
+                Some("E614"),
+            ),
+        ] {
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            let mut mount = mod_mount_host(MOD_HOST, &mut tree, &mut store, profile)?;
+            let result = mount.mount_mod(&archive, &mut tree, &mut store);
+            assert_eq!(
+                result.as_ref().err().map(OmegaLoadError::diagnostic_code),
+                expected
+            );
+        }
         Ok(())
     }
 

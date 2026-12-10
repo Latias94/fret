@@ -116,14 +116,14 @@ impl OmegaArchive {
     /// Resource admission against the host and existing Mods is a mount check.
     pub(crate) fn enforce_profile(&self, profile: &MountProfile) -> Result<(), OmegaLoadError> {
         let owned = &self.bundle.0;
-        let len = owned.bundle.len();
+        let len = owned.bundle.len() as u64;
         if owned.bytes.len() as u64 > profile.max_mod_pak_bytes
-            || len > profile.max_mod_bundle_bytes as usize
+            || len > u64::from(profile.max_mod_bundle_bytes)
         {
             return Err(INVALID.into());
         }
         let header = owned.verified.header;
-        let signed = len > header.total_byte_len as usize;
+        let signed = len > u64::from(header.total_byte_len);
         if !header.signature_verified
             && (profile.require_ed25519_signature || (profile.verify_optional_signature && signed))
         {

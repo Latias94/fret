@@ -1,183 +1,163 @@
 use fret_core::layout::{LayoutPass, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
-use fret_core::{DirtyFlags, NodeId, PseudoState, UiTree};
-use fret_data::{DataStore, blueprint::parse_blueprint, patch::mount_blueprint};
+use fret_core::{DirtyFlags, PseudoState, UiTree};
+use fret_data::{DataStore, parse_blueprint, patch::mount_blueprint};
 use fret_render::{BlendMode, Color, DrawCmd, DrawList, Isolation};
-use smol_str::SmolStr;
 
 #[test]
 fn compositing_properties_cascade_and_bind_into_the_draw_list() {
     let source = parse_blueprint(
-        r#"
-        @fret(1)
-
-        @tokens {
-            group-blend: "multiply"
+        r#"@fret(1)
+extern readonly additive: Bool = "additive"
+extern readonly isolated: Bool = "isolated"
+tokens Paint { group_opacity: Number = 0.5 }
+skin Mixed {
+    isolation: .isolate
+    blend_mode: .multiply
+    opacity: $Paint.group_opacity
+    when .hover { isolation: .auto; blend_mode: .normal }
+}
+export component Main() {
+    row {
+        frame &plain(size: 20px, bg: #ffffff)
+        frame &styled(size: 20px, bg: #000000, skin: Mixed)
+        frame &bound(size: 20px, bg: #ffffff, blend_mode: .screen) {
+            when additive { blend_mode: .additive }
+            when isolated { blend_mode: .normal; isolation: .isolate }
         }
-        style (.mixed) {
-            isolate-layer: true
-            blend-mode: $(group-blend)
-        }
-        style (.mixed:hover) {
-            isolate-layer: false
-            blend-mode: "src-over"
-        }
-        template Main {
-            box {
-                width: 20px
-                height: 20px
-                bg: #ffffff
-            }
-            box {
-                class: "mixed"
-                width: 20px
-                height: 20px
-                bg: #000000
-                opacity: 0.5
-            }
-            box {
-                width: 20px
-                height: 20px
-                bg: #ffffff
-                blend-mode: mode
-                isolate-layer: isolated
-            }
-        }
-    "#,
+    }
+}
+"#,
     )
     .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mode = store.key::<SmolStr>("mode");
-    let isolated = store.key::<bool>("isolated");
-    assert!(store.set_typed(mode, "screen".into()));
-    assert!(store.set_typed(isolated, false));
+    let additive = store.path("additive");
+    let isolated = store.path("isolated");
+    assert!(store.set(additive, false.into()));
+    assert!(store.set(isolated, false.into()));
     let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
     let root = mounted.root();
-    let [plain, styled, bound]: [NodeId; 3] = tree.children(root).try_into().unwrap();
+    let [plain, styled, bound] =
+        ["plain", "styled", "bound"].map(|name| mounted.named_node(name).unwrap());
     let style = tree.style(plain).unwrap();
     assert_eq!(
         (style.isolation, style.blend_mode),
         (Isolation::Auto, BlendMode::SrcOver)
+    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 60.0])));
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut list = DrawList::new();
+    let mut draw = |tree: &UiTree, list: &mut DrawList| {
+        extract_draw_list(tree, root, &mut text, &mut cache, 1.0, list);
+        assert!(list.is_balanced());
+    };
+    draw(&tree, &mut list);
+    assert!(
+        matches!(
+            list.commands(),
+            [
+                DrawCmd::SdfQuad {
+                    fill: Color::WHITE,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::PushLayer {
+                    blend_mode: BlendMode::Multiply,
+                    opacity: 0.5,
+                    ..
+                },
+                DrawCmd::SdfQuad {
+                    fill: Color::BLACK,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::PopLayer,
+                DrawCmd::PushLayer {
+                    blend_mode: BlendMode::Screen,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::SdfQuad {
+                    fill: Color::WHITE,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::PopLayer,
+            ]
+        ),
+        "{:?}",
+        list.commands()
     );
     let style = tree.style(styled).unwrap();
     assert_eq!(
         (style.isolation, style.blend_mode),
         (Isolation::Isolate, BlendMode::Multiply)
     );
-    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 60.0])));
-    let mut text = TextLayoutCache::new();
-    let mut list = DrawList::new();
-    extract_draw_list(
-        &tree,
-        root,
-        &mut text,
-        &mut PaintCache::new(),
-        1.0,
-        &mut list,
-    );
-    assert!(matches!(
-        list.commands(),
-        [
-            DrawCmd::SdfQuad {
-                fill: Color::WHITE,
-                opacity: 1.0,
-                ..
-            },
-            DrawCmd::PushLayer {
-                blend_mode: BlendMode::Multiply,
-                opacity: 0.5,
-                ..
-            },
-            DrawCmd::SdfQuad {
-                fill: Color::BLACK,
-                opacity: 1.0,
-                ..
-            },
-            DrawCmd::PopLayer,
-            DrawCmd::PushLayer {
-                blend_mode: BlendMode::Screen,
-                opacity: 1.0,
-                ..
-            },
-            DrawCmd::SdfQuad {
-                fill: Color::WHITE,
-                opacity: 1.0,
-                ..
-            },
-            DrawCmd::PopLayer,
-        ]
-    ));
 
     tree.set_pseudo_state(styled, PseudoState::HOVERED, true);
     mounted.flush(&mut tree, &mut store).unwrap();
     tree.clear_dirty();
-    assert!(store.set_typed(mode, "additive".into()));
-    store.flush(&mut tree);
+    assert!(store.set(additive, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.dirty_flags(bound), DirtyFlags::PAINT);
-    extract_draw_list(
-        &tree,
-        root,
-        &mut text,
-        &mut PaintCache::new(),
-        1.0,
-        &mut list,
+    draw(&tree, &mut list);
+    assert!(
+        matches!(
+            list.commands(),
+            [
+                DrawCmd::SdfQuad {
+                    fill: Color::WHITE,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::SdfQuad {
+                    fill: Color::BLACK,
+                    opacity: 0.5,
+                    ..
+                },
+                DrawCmd::PushLayer {
+                    blend_mode: BlendMode::Additive,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::SdfQuad {
+                    fill: Color::WHITE,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::PopLayer,
+            ]
+        ),
+        "{:?}",
+        list.commands()
     );
-    assert!(matches!(
-        list.commands(),
-        [
-            DrawCmd::SdfQuad {
-                fill: Color::WHITE,
-                opacity: 1.0,
-                ..
-            },
-            DrawCmd::SdfQuad {
-                fill: Color::BLACK,
-                opacity: 0.5,
-                ..
-            },
-            DrawCmd::PushLayer {
-                blend_mode: BlendMode::Additive,
-                opacity: 1.0,
-                ..
-            },
-            DrawCmd::SdfQuad {
-                fill: Color::WHITE,
-                opacity: 1.0,
-                ..
-            },
-            DrawCmd::PopLayer,
-        ]
-    ));
 
-    assert!(store.set_typed(mode, "src-over".into()));
-    assert!(store.set_typed(isolated, true));
-    store.flush(&mut tree);
-    extract_draw_list(
-        &tree,
-        root,
-        &mut text,
-        &mut PaintCache::new(),
-        1.0,
-        &mut list,
+    assert!(store.set(isolated, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    draw(&tree, &mut list);
+    assert!(
+        matches!(
+            list.commands(),
+            [
+                DrawCmd::SdfQuad { .. },
+                DrawCmd::SdfQuad { .. },
+                DrawCmd::PushLayer {
+                    blend_mode: BlendMode::SrcOver,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::SdfQuad {
+                    fill: Color::WHITE,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::PopLayer,
+            ]
+        ),
+        "{:?}",
+        list.commands()
     );
-    assert!(matches!(
-        list.commands(),
-        [
-            DrawCmd::SdfQuad { .. },
-            DrawCmd::SdfQuad { .. },
-            DrawCmd::PushLayer {
-                blend_mode: BlendMode::SrcOver,
-                opacity: 1.0,
-                ..
-            },
-            DrawCmd::SdfQuad {
-                fill: Color::WHITE,
-                opacity: 1.0,
-                ..
-            },
-            DrawCmd::PopLayer,
-        ]
-    ));
 }

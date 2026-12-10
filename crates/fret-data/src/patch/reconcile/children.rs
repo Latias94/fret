@@ -847,7 +847,7 @@ impl MountedBlueprint {
         }
         let _ = tree.remove_subtree(root);
         for (root, token) in lost_mounts {
-            Self::retire_removed_child(tree, store, root, token);
+            store.retire_removed_mount(tree, root, token);
         }
     }
 
@@ -858,7 +858,7 @@ impl MountedBlueprint {
             .mount_at_root(tree.id(), id)
             .filter(|&token| token != self.token)
         {
-            Self::retire_removed_child(tree, store, id, token);
+            store.retire_removed_mount(tree, id, token);
         }
     }
 

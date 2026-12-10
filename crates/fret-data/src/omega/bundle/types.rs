@@ -1,7 +1,7 @@
 use fret_loader::{
     BundleRole, FIRST_NOMINAL_TYPE_ID, LoadError, NULLABLE_TYPE_BIT, NominalTypeHeader,
     NominalTypeKind, SafeBytes, TAINT_CONTAINS_SECRET, TAINT_PUBLIC, TY_BOOL_ID, builtin_coarse_ty,
-    taint_of_type_id, verify_type_table,
+    discrete_enum_abi_hash, taint_of_type_id, verify_type_table,
 };
 
 use super::{CAPACITY, INVALID, take};
@@ -11,14 +11,16 @@ pub(super) struct TypeTable {
     headers: Vec<NominalTypeHeader>,
     children: Vec<u16>,
     units: Vec<u8>,
+    token_enums: Vec<(u16, u64)>,
     secrets: Vec<(u16, u16)>,
     schema_offset: usize,
 }
 
 impl TypeTable {
-    pub(super) fn decode(
+    pub(super) fn decode<'a>(
         section: Option<(&[u8], u32)>,
         role: BundleRole,
+        string: impl Fn(u32) -> Option<&'a str>,
     ) -> Result<Self, LoadError> {
         let Some((bytes, count)) = section else {
             return Ok(Self::default());
@@ -62,9 +64,6 @@ impl TypeTable {
             .map_err(|_| CAPACITY)?;
         for raw in raw_headers.as_chunks::<12>().0 {
             let r = SafeBytes(raw);
-            if r.u16_le(2) != Some(0) || r.u16_le(10) != Some(0) {
-                return Err(INVALID);
-            }
             table.headers.push(NominalTypeHeader {
                 kind: r
                     .u8_at(0)
@@ -82,7 +81,12 @@ impl TypeTable {
         verify_type_table(&table.headers, &table.children, role)?;
         table.verify_secret_reachability()?;
 
-        for (index, header) in table.headers.iter().enumerate() {
+        for (index, (header, raw)) in table
+            .headers
+            .iter()
+            .zip(raw_headers.as_chunks::<12>().0)
+            .enumerate()
+        {
             let id = FIRST_NOMINAL_TYPE_ID + u16::try_from(index).map_err(|_| CAPACITY)?;
             let first = header.child_offset as usize;
             for slot in 0..usize::from(header.child_count) {
@@ -93,6 +97,26 @@ impl TypeTable {
                 {
                     return Err(INVALID);
                 }
+            }
+            let raw = SafeBytes(raw);
+            let symbol = u32::from(raw.u16_le(2).ok_or(INVALID)?)
+                | (u32::from(raw.u16_le(10).ok_or(INVALID)?) << 16);
+            if let Some(symbol) = symbol.checked_sub(1) {
+                if role != BundleRole::Mod || header.kind != NominalTypeKind::Enum {
+                    return Err(INVALID);
+                }
+                let invalid = LoadError::TokenAbiMismatch;
+                if !(0..usize::from(header.child_count)).all(|slot| table.is_unit(first + slot)) {
+                    return Err(invalid);
+                }
+                let mut parts = string(symbol).ok_or(invalid)?.split('\0');
+                let name = parts.next().ok_or(invalid)?;
+                if parts.clone().count() != usize::from(header.child_count) {
+                    return Err(invalid);
+                }
+                let hash = discrete_enum_abi_hash(name, parts).ok_or(invalid)?;
+                table.token_enums.try_reserve(1).map_err(|_| CAPACITY)?;
+                table.token_enums.push((id, hash));
             }
             if header.kind == NominalTypeKind::SecretWrap {
                 table.secrets.try_reserve(1).map_err(|_| CAPACITY)?;
@@ -171,6 +195,14 @@ impl TypeTable {
 
     pub(super) fn schema_offset(&self) -> usize {
         self.schema_offset
+    }
+
+    pub(super) fn token_enum_hash(&self, ty: u16) -> Option<u64> {
+        let index = self
+            .token_enums
+            .binary_search_by_key(&ty, |&(id, _)| id)
+            .ok()?;
+        self.token_enums.get(index).map(|&(_, hash)| hash)
     }
 
     fn header(&self, ty: u16) -> Option<&NominalTypeHeader> {

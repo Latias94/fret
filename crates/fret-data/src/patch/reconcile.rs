@@ -1,6 +1,8 @@
 mod admit;
 mod children;
 mod controller;
+#[cfg(test)]
+mod gpu_tests;
 mod lifecycle;
 #[cfg(feature = "source")]
 mod omega;
@@ -33,7 +35,7 @@ use smol_str::{SmolStr, format_smolstr};
 
 use super::configuration::{
     DragConfig, FocusConfig, LayerRequest, drag_property, focus_property, layer_property,
-    patch_texture_resource_binding, sync_texture_resource,
+    sync_texture_resource,
 };
 use super::expand::{Expansion, Scope, StateDefaults};
 use super::instances::{InstanceId, Instances};
@@ -341,9 +343,6 @@ impl MountChanges {
         prop: &str,
         value: &UiValue,
     ) -> Option<bool> {
-        if let Some(changed) = patch_texture_resource_binding(tree, id, prop, value) {
-            return Some(changed);
-        }
         if prop == "value" && matches!(tree.kind(id), Some(NodeKind::RichText(_))) {
             return Some(super::rich_text::apply(tree, id, value));
         }
@@ -428,7 +427,7 @@ impl MountChanges {
             || layer_property(prop) && (prop == "layer" || has_layer)
     }
     accessors! {
-        fn remove(&mut self, id: NodeId, host_container: bool) -> () = {
+        pub(crate) fn remove(&mut self, id: NodeId, host_container: bool) -> () = {
             self.values.remove(&id);
             self.presence.remove(&id);
             self.material_layouts.remove(&id);
@@ -937,8 +936,14 @@ impl MountedBlueprint {
         pub fn namespace(&self) -> &MountId = &self.namespace;
         pub(crate) fn sandbox(&self) -> Option<&Sandbox> = self.program.sandbox.as_ref();
         /// Resolves the authored provenance of a mounted node.
-        pub fn source_span(&self, id: NodeId) -> Option<Span> =
-            Some(self.program.type_tables.authored_span(self.nodes.get(id)?.span));
+        pub fn source_span(&self, id: NodeId) -> Option<Span> = {
+            #[cfg(feature = "source")]
+            if let Some(omega) = &self.omega {
+                let key = omega.node_source_key(id)?;
+                return self.program.source.compilation.as_ref()?.node_sources.get(key);
+            }
+            Some(self.program.type_tables.authored_span(self.nodes.get(id)?.span))
+        };
         /// Returns the active decorator attachments resolved by the mount.
         pub fn decorator_attachments(&self) -> &[super::DecoratorAttachment] = &self.decorators;
         /// Provides or clears the host-registered domain hit named by a portal opener.
@@ -994,10 +999,18 @@ impl MountedBlueprint {
             self.nodes.get(id)?.style.part.as_deref()
         };
         /// Finds a declared host slot by its literal key. Repeated keys resolve in slot order.
-        pub fn host_slot(&self, key: &str) -> Option<NodeId> = self.nodes.iter().find_map(|(node, mounted)|
-            (mounted.tag == "host_slot" && mounted.identity.key == key).then_some(node));
+        pub fn host_slot(&self, key: &str) -> Option<NodeId> = {
+            #[cfg(feature = "source")]
+            if let Some(omega) = &self.omega { return omega.host_slot(key); }
+            self.nodes.iter().find_map(|(node, mounted)|
+                (mounted.tag == "host_slot" && mounted.identity.key == key).then_some(node))
+        };
         /// Reports whether a mounted node admits host-owned children.
-        pub fn is_host_container(&self, id: NodeId) -> bool = self.nodes.get(id).is_some_and(|node| node.host_container);
+        pub fn is_host_container(&self, id: NodeId) -> bool = {
+            #[cfg(feature = "source")]
+            if let Some(omega) = &self.omega { return self.is_live_node(id) && omega.is_host_container(id); }
+            self.nodes.get(id).is_some_and(|node| node.host_container)
+        };
         /// Reports undeclared Rust attachments in node and sibling order on demand.
         pub fn check_ownership(&self, tree: &UiTree) -> impl Iterator<Item = MountOwnership> = {
             let nodes = self.nodes.keys();
@@ -1021,7 +1034,9 @@ impl MountedBlueprint {
         };
         /// Returns the authored value after the latest binding flush.
         pub fn active_prop(&self, store: &DataStore, id: NodeId, prop: &str) -> Option<UiValue> = {
-            self.check_store(store).ok()?;
+            self.ensure_mounted(store).ok()?;
+            #[cfg(feature = "source")]
+            if let Some(omega) = &self.omega { return omega.active_property(id, prop).cloned(); }
             let prop = canonical_property(self.tag(id)?, prop);
             let changes = store.mount_changes(self.token)?;
             changes.prop(id, prop).or_else(|| match prop {
@@ -1081,7 +1096,7 @@ impl MountedBlueprint {
 }
 
 impl MountChanges {
-    fn take_delta(&mut self) -> MountDelta {
+    pub(crate) fn take_delta(&mut self) -> MountDelta {
         let mut delta = MountDelta::default();
         self.drain_delta(&mut delta);
         delta
@@ -1242,6 +1257,13 @@ impl MountedBlueprint {
 
     /// Returns the effective authored seat role for a live node in this mount.
     pub fn input_seat_role(&self, node: NodeId) -> Option<&str> {
+        #[cfg(feature = "source")]
+        if let Some(omega) = &self.omega {
+            return self
+                .is_live_node(node)
+                .then(|| omega.input_role(node))
+                .flatten();
+        }
         if node == self.root {
             self.program.template_input_role(&self.template)
         } else {

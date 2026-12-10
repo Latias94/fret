@@ -217,7 +217,7 @@ fn read_flag(node: &BlueprintNode, name: &str) -> Parsed<bool> {
         })
 }
 
-fn parse_stroke(text: &str) -> Option<ShortcutStroke> {
+pub(crate) fn parse_stroke(text: &str) -> Option<ShortcutStroke> {
     let mut parts = text.rsplit('+');
     let key = parts.next()?;
     let mut modifiers = Modifiers::default();

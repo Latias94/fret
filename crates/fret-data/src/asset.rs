@@ -15,7 +15,10 @@ pub use loader::{AssetLoader, AssetLoaderConfig};
 pub use package::{PackageRootError, PackageRoots};
 pub use provider::{CompositeAssetProvider, MemoryAssetProvider};
 pub use resource::{ResourceStatus, TextureResolution};
-pub(crate) use resource::{binding_path, binding_uri, texture_id, texture_resolution};
+pub(crate) use resource::{
+    binding_path, binding_uri, patch_texture_resource_binding, resource_color, texture_id,
+    texture_resolution,
+};
 pub use visibility::{ImportItem, SymbolKind, Visibility, VisibleBinding};
 pub(crate) use visibility::{ModuleNames, ModuleScope, TokenLinks, visibility};
 

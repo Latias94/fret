@@ -8,6 +8,148 @@ use super::{
 use crate::Blake3Hasher;
 
 impl Checker<'_> {
+    pub(super) fn check_output_cycles(&mut self) {
+        let mut errors = Vec::new();
+        for (owner, template) in self.checked.owners.iter().enumerate() {
+            let Ok(owner) = u16::try_from(owner) else {
+                break;
+            };
+            let reads = self
+                .checked
+                .output_reads
+                .range((owner, 0)..=(owner, u32::MAX));
+            if reads.clone().next().is_none() {
+                continue;
+            }
+            let bindings = self
+                .checked
+                .bindings
+                .iter()
+                .filter(|binding| binding.owner == owner)
+                .collect::<Vec<_>>();
+            let mut state = BTreeMap::new();
+            let nodes: BTreeMap<_, _> = template
+                .node
+                .descendants()
+                .filter_map(|node| {
+                    if matches!(node.kind(), K::Let | K::State | K::Computed | K::Out) {
+                        for binding in bindings
+                            .iter()
+                            .filter(|binding| binding.span == node.range().start)
+                        {
+                            if let Some(slot) = binding.slot {
+                                state.insert(slot, binding.dag);
+                            }
+                        }
+                    }
+                    (node.kind() == K::Node).then_some((node.range().start, node))
+                })
+                .collect();
+            let slots = reads
+                .clone()
+                .flat_map(|(_, ports)| ports.values().map(|port| port.slot))
+                .collect::<BTreeSet<_>>();
+            let mut dependencies = BTreeMap::new();
+            for (&(_, start), ports) in reads {
+                let Some(node) = nodes.get(&start) else {
+                    continue;
+                };
+                let mut pending = Vec::new();
+                if let Some(actuals) = ast::child::<ast::Actuals>(node) {
+                    let span = actuals.syntax().range();
+                    pending.extend(
+                        bindings
+                            .iter()
+                            .filter(|binding| (span.start..span.end).contains(&binding.span))
+                            .map(|binding| binding.dag),
+                    );
+                }
+                for parent in std::iter::successors(node.parent(), |node| node.parent()) {
+                    let test = match parent.kind() {
+                        K::IfNode => ast::child::<ast::IfCond>(parent)
+                            .map(|cond| cond.syntax().range().start),
+                        K::MatchNode | K::ForSource => Some(parent.range().start),
+                        K::ForNode => ast::child::<ast::ForSource>(parent)
+                            .map(|source| source.syntax().range().start),
+                        _ => None,
+                    };
+                    if let Some(start) = test {
+                        pending.extend(
+                            bindings
+                                .iter()
+                                .filter(|binding| binding.span == start)
+                                .map(|binding| binding.dag),
+                        );
+                    }
+                }
+                let mut seen = BTreeSet::new();
+                let mut inputs = BTreeSet::new();
+                while let Some(id) = pending.pop() {
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    let Some(dag) = self.checked.dags.get(id as usize) else {
+                        continue;
+                    };
+                    for expr in dag.root.preorder() {
+                        if let ExprKind::Load { opcode, a, .. } = expr.kind {
+                            if opcode == OP_LOAD_PARAM && slots.contains(&a) {
+                                inputs.insert(a);
+                            } else if opcode == OP_LOAD_STATE
+                                && let Some(&next) = state.get(&a)
+                            {
+                                pending.push(next);
+                            }
+                        }
+                    }
+                }
+                for port in ports.values() {
+                    dependencies.insert(port.slot, inputs.clone());
+                }
+            }
+            let mut reverse = BTreeMap::<u16, Vec<u16>>::new();
+            let mut ready = Vec::new();
+            let mut indegree = BTreeMap::new();
+            for (slot, reads) in &dependencies {
+                if reads.is_empty() {
+                    ready.push(*slot);
+                }
+                indegree.insert(*slot, reads.len());
+                for read in reads {
+                    reverse.entry(*read).or_default().push(*slot);
+                }
+            }
+            let mut visited = 0;
+            while let Some(slot) = ready.pop() {
+                visited += 1;
+                for next in reverse.get(&slot).into_iter().flatten() {
+                    if let Some(degree) = indegree.get_mut(next) {
+                        *degree -= 1;
+                        if *degree == 0 {
+                            ready.push(*next);
+                        }
+                    }
+                }
+            }
+            if visited != dependencies.len() {
+                errors.push((template.module, template.node.clone()));
+            }
+        }
+        for (module, node) in errors {
+            self.error(
+                Site {
+                    module,
+                    owner: 0,
+                    scope: Scope::Component,
+                    pseudo: false,
+                },
+                &node,
+                "E216",
+                "cyclic component output dependency",
+            );
+        }
+    }
+
     pub(super) fn check_all(&mut self) {
         self.collect_externs();
         for module in self.active_modules.clone() {
@@ -22,6 +164,14 @@ impl Checker<'_> {
             };
             for item in m.ast.items() {
                 let node = item.syntax();
+                if let Some(params) = ast::child::<ast::TypeParams>(node) {
+                    let mut seen = BTreeSet::new();
+                    for parameter in params.names() {
+                        if !seen.insert(parameter.text().to_owned()) {
+                            self.error(site, params.syntax(), "E207", "duplicate type parameter");
+                        }
+                    }
+                }
                 match node.kind() {
                     K::Struct | K::Enum | K::TypeAlias
                         if ast::child::<ast::TypeParams>(node).is_none() =>
@@ -82,6 +232,13 @@ impl Checker<'_> {
                         };
                         if let Some(owner) =
                             self.add_owner(site.in_scope(scope), node, decl_name(node))
+                        {
+                            self.body(owner, &mut Env::default(), node);
+                        }
+                    }
+                    K::Keymap => {
+                        if let Some(owner) =
+                            self.add_owner(site.in_scope(Scope::Const), node, decl_name(node))
                         {
                             self.body(owner, &mut Env::default(), node);
                         }
@@ -154,7 +311,7 @@ impl Checker<'_> {
             };
             let (byte_size, byte_align) = wire_layout(&self.checked.types, ty, 0).unwrap_or((0, 1));
             self.checked.bus.externs.insert(
-                key,
+                key.clone(),
                 ExternSlotDesc {
                     key_hash: 0,
                     type_layout_hash: self.checked.types.abi_hash(ty),
@@ -166,7 +323,12 @@ impl Checker<'_> {
                 },
             );
             let id_key = (module, item.syntax().range().start);
-            self.globals.insert(id_key, load(ty, OP_LOAD_EXTERN, id, 0));
+            let source = load(ty, OP_LOAD_EXTERN, id, 0);
+            self.globals.insert(id_key, source.clone());
+            // Keep the exact local type available even for an unused host slot.
+            if let Some(owner) = self.add_owner(site, item.syntax(), key) {
+                self.emit_value(owner, item.syntax(), "extern", source, Some(id));
+            }
         }
     }
 
@@ -254,6 +416,9 @@ impl Checker<'_> {
             payload_byte_size: byte_size,
             flags,
         };
+        if let Some(ty) = ty.filter(|_| flags == 0) {
+            self.checked.bus.action_types.insert(key.clone(), ty);
+        }
         if self
             .checked
             .bus
@@ -387,10 +552,8 @@ impl Checker<'_> {
             component.syntax().range().start,
             subst.values().copied().collect::<Vec<_>>(),
         );
-        if let Some(&owner) = self.components.get(&specialization) {
-            return Some(owner);
-        }
-        if self.component_depth >= 128 {
+        let declaration = (specialization.0, specialization.1);
+        if self.active_components.contains(&declaration) || self.active_components.len() >= 128 {
             self.error(
                 site,
                 component.syntax(),
@@ -399,15 +562,18 @@ impl Checker<'_> {
             );
             return None;
         }
+        if let Some(&owner) = self.components.get(&specialization) {
+            return Some(owner);
+        }
         let site = self.add_owner(
             site.in_scope(Scope::Component),
             component.syntax(),
             decl_name(component.syntax()),
         )?;
         self.components.insert(specialization, site.owner);
-        self.component_depth += 1;
+        self.active_components.insert(declaration);
         self.component_body(site, component, subst);
-        self.component_depth -= 1;
+        self.active_components.remove(&declaration);
         Some(site.owner)
     }
 
@@ -442,6 +608,9 @@ impl Checker<'_> {
                 let Some(id) = self.alloc_slot(site, p.syntax(), OP_LOAD_PARAM) else {
                     return;
                 };
+                self.checked
+                    .component_parameters
+                    .insert((site.owner, p.syntax().range().start), id);
                 let pname = decl_name(p.syntax());
                 if let Some(default) = p
                     .default_value()
@@ -523,7 +692,16 @@ impl Checker<'_> {
                 if let Some(event) = ast::Event::cast(node.clone()) {
                     let name = decl_name(node);
                     if let Some(args) = self.payload_arguments(site, &env, event.payload()) {
-                        self.events.insert((site.owner, name.clone()), args);
+                        self.checked
+                            .event_signatures
+                            .insert((site.owner, node.range().start), args.clone());
+                        if self
+                            .events
+                            .insert((site.owner, name.clone()), args)
+                            .is_some()
+                        {
+                            self.error(site, node, "E207", format!("duplicate event `{name}`"));
+                        }
                     }
                     if !root_names.is_empty() {
                         let ty = event.payload().and_then(|p| self.payload(site, &p, &env));
@@ -704,6 +882,36 @@ impl Checker<'_> {
                         self.directive(site, env, &directive);
                     }
                 }
+                K::ContextEntry => {
+                    if let Some(entry) = ast::ContextEntry::cast(item)
+                        && let Some(name) = entry.key()
+                        && let Some(value) = entry
+                            .value()
+                            .and_then(|expr| self.expr(site, env, expr, None))
+                        && self.public(site, entry.syntax(), &value, "command context", false)
+                    {
+                        self.emit_value(
+                            site,
+                            entry.syntax(),
+                            &format!("@command_context:{}", key(&name)),
+                            value,
+                            None,
+                        );
+                    }
+                }
+                K::ContextMask => {
+                    if let Some(entry) = ast::ContextMask::cast(item)
+                        && let Some(name) = entry.key()
+                    {
+                        self.emit_value(
+                            site,
+                            entry.syntax(),
+                            &format!("@command_mask:{}", key(&name)),
+                            constant(TY_BOOL_ID, 1),
+                            None,
+                        );
+                    }
+                }
                 K::Consume => {
                     if let Some(consume) = ast::Consume::cast(item) {
                         self.consume(site, env, &consume);
@@ -727,25 +935,12 @@ impl Checker<'_> {
                             .value()
                             .and_then(|e| self.expr(site, env, e, Some(place.ty)))
                     {
+                        self.emit_value(site, target.syntax(), "place", place, None);
                         self.emit_value(site, set.syntax(), "set", value, None);
                     }
                 }
                 K::Choreo => {
-                    if let Some(choreo) = ast::Choreo::cast(item) {
-                        if let Some(e) = choreo.condition()
-                            && let Some(value) = self.expr(site, env, e, None)
-                            && self.public(
-                                site,
-                                choreo.syntax(),
-                                &value,
-                                "a choreography scrutinee",
-                                false,
-                            )
-                        {
-                            self.emit_value(site, choreo.syntax(), "choreography", value, None);
-                        }
-                        self.body(site, &mut env.clone(), choreo.syntax());
-                    }
+                    self.choreography(site, env, item);
                 }
                 K::MotionCue => {
                     if let Some(cue) = ast::MotionCue::cast(item) {
@@ -762,6 +957,49 @@ impl Checker<'_> {
                             }) {
                                 self.emit_value(site, argument.syntax(), "cue", value, None);
                             }
+                        }
+                        if let Some(value) = cue.offset().and_then(|e| {
+                            self.property(site, env, "delay", e, Some(TY_DURATION_ID), true)
+                        }) {
+                            self.emit_value(site, cue.syntax(), "delay", value, None);
+                        }
+                    }
+                }
+                K::TrackOffset => {
+                    if let Some(value) = ast::TrackOffset::cast(item.clone()).and_then(|offset| {
+                        self.property(
+                            site,
+                            env,
+                            "delay",
+                            offset.value()?,
+                            Some(TY_DURATION_ID),
+                            true,
+                        )
+                    }) {
+                        self.emit_value(site, &item, "delay", value, None);
+                    }
+                }
+                K::Handoff => {
+                    if let Some(handoff) = ast::Handoff::cast(item.clone()).and_then(|h| h.value())
+                        && let Some(member) = handoff.member()
+                    {
+                        match member.text() {
+                            "immediate" | "wait_exit" if handoff.arguments().next().is_none() => (),
+                            "overlap" if handoff.arguments().count() == 1 => {
+                                if let Some(value) = handoff.arguments().next().and_then(|arg| {
+                                    self.property(
+                                        site,
+                                        env,
+                                        "delay",
+                                        arg.value()?,
+                                        Some(TY_DURATION_ID),
+                                        true,
+                                    )
+                                }) {
+                                    self.emit_value(site, &item, "overlap", value, None);
+                                }
+                            }
+                            _ => self.error(site, &item, "E205", "invalid choreography handoff"),
                         }
                     }
                 }
@@ -798,11 +1036,117 @@ impl Checker<'_> {
                 | K::Edge
                 | K::MotionTarget
                 | K::Track
-                | K::ContextEntry
                 | K::CommandContext => self.body(site, &mut env.clone(), &item),
                 _ => {}
             }
         }
+    }
+
+    fn choreography(&mut self, site: Site, env: &Env, node: SyntaxNode) {
+        let Some(choreo) = ast::Choreo::cast(node) else {
+            return;
+        };
+        let syntax = choreo.syntax();
+        let Some(value) = choreo
+            .condition()
+            .and_then(|e| self.expr(site, env, e, None))
+        else {
+            return;
+        };
+        if !self.public(site, syntax, &value, "a choreography scrutinee", false) {
+            return;
+        }
+        let ty = value.ty;
+        let nominal = self.checked.types.get(ty);
+        let count = if ty == TY_BOOL_ID {
+            2
+        } else if let Some(nominal) = nominal.filter(|nominal| {
+            !optional(ty)
+                && nominal.kind == NominalTypeKind::Enum
+                && nominal.units.len() == nominal.members.len()
+        }) {
+            nominal.members.len()
+        } else {
+            self.error(
+                site,
+                syntax,
+                "E205",
+                "choreography requires Bool or a non-null unit enum",
+            );
+            return;
+        };
+        let origin = nominal.and_then(|nominal| nominal.origin);
+        let mut edges = Vec::new();
+        for edge in choreo.edges() {
+            let mut sides = Vec::new();
+            for side in [edge.from(), edge.to()].into_iter().flatten() {
+                let slots = if side.is_wildcard() {
+                    None
+                } else {
+                    let mut slots = Vec::new();
+                    for state in side.states() {
+                        let spelling = state
+                            .name()
+                            .as_ref()
+                            .map(name)
+                            .or_else(|| state.value_token().map(|t| t.text().to_owned()));
+                        let ordinal = spelling.as_deref().and_then(|spelling| {
+                            if ty == TY_BOOL_ID {
+                                return match spelling {
+                                    "false" => Some(0),
+                                    "true" => Some(1),
+                                    _ => None,
+                                };
+                            }
+                            let member =
+                                if let Some((qualifier, member)) = spelling.rsplit_once("::") {
+                                    let symbol = self.program.resolve(site.module, qualifier)?;
+                                    if Some((symbol.module, symbol.node.range().start)) != origin {
+                                        return None;
+                                    }
+                                    member
+                                } else {
+                                    spelling
+                                };
+                            self.checked
+                                .types
+                                .variant(ty, member)
+                                .map(|(variant, _)| u32::from(variant))
+                        });
+                        let Some(ordinal) = ordinal else {
+                            self.error(site, state.syntax(), "E205", "unknown choreography state");
+                            return;
+                        };
+                        slots.push(ordinal);
+                    }
+                    slots.sort_unstable();
+                    self.checked
+                        .choreography_states
+                        .insert((site.owner, side.syntax().range().start), slots.clone());
+                    Some(slots)
+                };
+                sides.push(slots);
+            }
+            if let [from, to] = sides.as_mut_slice() {
+                edges.push((from.take(), to.take()));
+            }
+        }
+        if fret_loader::resolve_choreography(
+            count,
+            edges.iter().map(|(a, b)| (a.as_deref(), b.as_deref())),
+        )
+        .is_none()
+        {
+            self.error(
+                site,
+                syntax,
+                "E205",
+                "duplicate, empty or ambiguous choreography edge coverage",
+            );
+            return;
+        }
+        self.emit_value(site, syntax, "choreography", value, None);
+        self.body(site, &mut env.clone(), syntax);
     }
 
     fn local_state(&mut self, site: Site, env: &mut Env, node: &SyntaxNode) {
@@ -909,7 +1253,17 @@ impl Checker<'_> {
             .children()
             .filter(|n| matches!(n.kind(), K::NodeArm | K::HandlerArm))
             .collect::<Vec<_>>();
-        self.emit_value(site, node, "match", value.clone(), None);
+        let value = if node.kind() == K::MatchHandler {
+            let Some(slot) = self.alloc_slot(site, node, OP_LOAD_STATE) else {
+                return;
+            };
+            let ty = value.ty;
+            self.emit_value(site, node, "match", value, Some(slot));
+            load(ty, OP_LOAD_STATE, slot, 0)
+        } else {
+            self.emit_value(site, node, "match", value.clone(), None);
+            value
+        };
         let mut patterns = Vec::new();
         let count = arms.len();
         for arm in arms {
@@ -929,6 +1283,35 @@ impl Checker<'_> {
 
     fn for_node(&mut self, site: Site, env: &Env, for_node: &ast::ForNode) -> Option<()> {
         let source = for_node.source()?;
+        let mut bounds = for_node.directives().filter(|directive| {
+            directive.builtin() == Some(fret_syntax::BuiltinDirective::Bounded)
+        });
+        if let Some(bound) = bounds.next() {
+            let limit = bound.payload().and_then(|payload| {
+                let mut arguments = payload.arguments();
+                let arg = arguments.next()?;
+                (arguments.next().is_none() && arg.key().is_some_and(|name| key(&name) == "max"))
+                    .then_some(arg)
+            });
+            let limit = limit.and_then(|arg| {
+                let value = tokens::fold(self.expr(site, env, arg.value()?, Some(TY_INT_ID))?);
+                (value.ty == TY_INT_ID && scalar(&value).is_some_and(|bits| (bits as i64) > 0))
+                    .then_some((arg, value))
+            });
+            if let Some((arg, value)) = limit
+                && bounds.next().is_none()
+                && source.virtualization().is_none()
+            {
+                self.emit_value(site, arg.syntax(), "@bounded:max", value, None);
+            } else {
+                self.error(
+                    site,
+                    bound.syntax(),
+                    "E205",
+                    "@bounded requires one static positive Int maximum on an eager loop",
+                );
+            }
+        }
         let value = if let Some(virtualization) = source.virtualization() {
             self.directive(site, env, &virtualization);
             self.expr(
@@ -959,11 +1342,24 @@ impl Checker<'_> {
         };
         self.emit_value(site, source.syntax(), "for", value, None);
         let mut env = env.clone();
-        for (i, pat) in for_node.patterns().enumerate() {
-            let ty = if i == 0 { ty } else { TY_INT_ID };
+        let mut slots = [None; 2];
+        for ((slot, ty), pat) in slots
+            .iter_mut()
+            .zip([ty, TY_INT_ID])
+            .zip(for_node.patterns())
+        {
             let id = self.alloc_slot(site, pat.syntax(), OP_LOAD_PARAM)?;
             self.bind_pattern(site, &mut env, &pat, load(ty, OP_LOAD_PARAM, id, 0));
+            if !pat
+                .binder()
+                .is_some_and(|binder| binder.identifier().is_none())
+            {
+                *slot = Some(id);
+            }
         }
+        self.checked
+            .loop_slots
+            .insert((site.owner, for_node.syntax().range().start), slots);
         if let Some(e) = source.key_expression()
             && let Some(key) = self.expr(site, &env, e, None)
             && self.public(site, source.syntax(), &key, "a retained list key", true)
@@ -1023,6 +1419,13 @@ impl Checker<'_> {
                     .collect::<Vec<_>>()
             })
             .collect();
+        let has_root = callee.as_ref().is_some_and(|(_, component)| {
+            component.parameters().is_some_and(|parameters| {
+                parameters
+                    .parameters()
+                    .any(|param| param.mode() == ast::ParamMode::RootProps)
+            })
+        });
         let mut seen: BTreeMap<String, Expr> = BTreeMap::new();
         if let Some(actuals) = node.actuals() {
             for actual in actuals.arguments() {
@@ -1037,6 +1440,44 @@ impl Checker<'_> {
                     }
                     .to_owned()
                 });
+                if (callee.is_some() && !has_root && !params.contains_key(&k))
+                    || (n == "button" && (k == "arg" || k.starts_with("on_")))
+                {
+                    self.error(
+                        site,
+                        actual.syntax(),
+                        "E408",
+                        format!("unknown argument `{k}`"),
+                    );
+                    continue;
+                }
+                if seen.contains_key(&k) {
+                    let code = if params.contains_key(&k) {
+                        "E207"
+                    } else {
+                        "E_DUPLICATE_PROP"
+                    };
+                    self.error(
+                        site,
+                        actual.syntax(),
+                        code,
+                        format!("duplicate argument `{k}`"),
+                    );
+                    continue;
+                }
+                if matches!(
+                    n.as_str(),
+                    "row" | "col" | "flow" | "grid" | "stack" | "frame"
+                ) && k == "src"
+                {
+                    self.error(
+                        site,
+                        actual.syntax(),
+                        "E205",
+                        "use `bg_image` to paint an image on a layout container",
+                    );
+                    continue;
+                }
                 let expected_asset = (k == "icon").then_some(TY_ASSET_ICON_ID);
                 let secret_sink = match (n.as_str(), k.as_str()) {
                     ("text", "text" | "value" | "content") => Some(TY_STRING_ID),
@@ -1049,6 +1490,35 @@ impl Checker<'_> {
                 let ast_value = actual
                     .expression()
                     .or_else(|| actual.binding().and_then(|b| b.expression()));
+                if n == "render_slot" && k == "id" {
+                    if actual
+                        .binding()
+                        .is_some_and(|binding| binding.mode() != Some(ast::BindingMode::Read))
+                    {
+                        self.error(
+                            site,
+                            actual.syntax(),
+                            "E407",
+                            "render_slot id is a read-only property",
+                        );
+                        continue;
+                    }
+                    if let Some(value) =
+                        ast_value.and_then(|value| self.expr(site, env, value, Some(TY_INT_ID)))
+                    {
+                        if scalar(&value).is_some_and(|bits| u32::try_from(bits as i64).is_err()) {
+                            self.error(
+                                site,
+                                actual.syntax(),
+                                "E205",
+                                "render_slot id must fit in u32",
+                            );
+                        }
+                        self.emit_value(site, actual.syntax(), &k, value.clone(), None);
+                        seen.insert(k, value);
+                    }
+                    continue;
+                }
                 let value = if let Some(param) = params.get(&k)
                     && let Some(decl_ty) = param.type_expr()
                     && let Some((module, _)) = &callee
@@ -1109,6 +1579,33 @@ impl Checker<'_> {
                 }
                 self.emit_value(site, actual.syntax(), &k, value.clone(), None);
                 seen.insert(k, value);
+            }
+        }
+        if n == "host_slot"
+            && (seen
+                .get("key")
+                .and_then(super::expr::text)
+                .is_none_or(str::is_empty)
+                || seen.contains_key("id"))
+        {
+            self.error(
+                site,
+                node.syntax(),
+                "E205",
+                "host_slot requires a non-empty literal key",
+            );
+        }
+        for (name, param) in &params {
+            if param.mode() == ast::ParamMode::Input
+                && param.default_value().is_none()
+                && !seen.contains_key(name)
+            {
+                self.error(
+                    site,
+                    node.syntax(),
+                    "E408",
+                    format!("missing required parameter `{name}`"),
+                );
             }
         }
         let mut attached_component = None;
@@ -1179,6 +1676,19 @@ impl Checker<'_> {
             self.directive(site, env, &directive);
         }
         if let Some(body) = node.body() {
+            let mut events = BTreeSet::new();
+            for handler in body.syntax().children().filter_map(ast::On::cast) {
+                if let Some(event) = handler.event().and_then(|event| event.identifier())
+                    && !events.insert(event.text().to_owned())
+                {
+                    self.error(
+                        site,
+                        handler.syntax(),
+                        "E207",
+                        format!("duplicate event handler `{}`", event.text()),
+                    );
+                }
+            }
             let mut env = env.clone();
             env.attached_component = attached_component.map(|owner| (owner, env.parent_axes));
             env.parent_axes = if let Some((owner, parent)) = env.attached_component {
@@ -1473,7 +1983,7 @@ impl Checker<'_> {
 
     fn provide(&mut self, site: Site, env: &Env, provide: &ast::Provide) -> Option<()> {
         let n = provide.context().map(|n| name(&n))?;
-        let (ty, _) = self.context_type(site, &n, provide.syntax())?;
+        let (context, ty, ..) = self.context_type(site, &n, provide.syntax())?;
         let value = match provide.binding_mode() {
             Some(ast::BindingMode::Forward) => {
                 self.forward(site, env, provide.expression()?, Some(ty))?
@@ -1487,11 +1997,20 @@ impl Checker<'_> {
             }
             _ => self.expr(site, env, provide.expression()?, Some(ty))?,
         };
+        self.checked.context_records.insert(
+            (site.owner, provide.syntax().range().start),
+            (context, None),
+        );
         self.emit_value(site, provide.syntax(), &n, value, None);
         Some(())
     }
 
-    fn context_type(&mut self, site: Site, n: &str, node: &SyntaxNode) -> Option<(Ty, bool)> {
+    fn context_type(
+        &mut self,
+        site: Site,
+        n: &str,
+        node: &SyntaxNode,
+    ) -> Option<(u16, Ty, Site, ast::ContextDecl)> {
         let Some((module, decl)) = self
             .program
             .resolve(site.module, n)
@@ -1500,35 +2019,56 @@ impl Checker<'_> {
             self.error(site, node, "E202", format!("unknown context `{n}`"));
             return None;
         };
-        let ty = self.ty(Site { module, ..site }, &decl.type_expr()?, &Env::default())?;
-        Some((ty, decl.default_value().is_some()))
+        let origin = (module, decl.syntax().range().start);
+        let declaration = Site { module, ..site };
+        let ty = self.ty(declaration, &decl.type_expr()?, &Env::default())?;
+        let id = match self.contexts.get(&origin) {
+            Some(&id) => id,
+            None => {
+                let id = self.alloc_slot(site, node, OP_LOAD_CONTEXT)?;
+                self.contexts.insert(origin, id);
+                id
+            }
+        };
+        Some((id, ty, declaration, decl))
     }
 
     fn consume(&mut self, site: Site, env: &mut Env, consume: &ast::Consume) -> Option<()> {
         let n = consume.context().map(|n| name(&n))?;
-        let (ty, has_context_default) = self.context_type(site, &n, consume.syntax())?;
+        let (context, ty, declaration, decl) = self.context_type(site, &n, consume.syntax())?;
         if let Some(annotation) = consume.type_expr() {
             let annotated = self.ty(site, &annotation, env)?;
             if !self.exact_channel_type(site, annotation.syntax(), annotated, ty) {
                 return None;
             }
         }
-        let default = consume
-            .default_value()
-            .and_then(|e| self.expr(site, env, e, Some(ty)));
-        let id = self.alloc_slot(site, consume.syntax(), OP_LOAD_CONTEXT)?;
+        let default = if let Some(value) = consume.default_value() {
+            self.expr(site, env, value, Some(ty))
+        } else {
+            decl.default_value().and_then(|value| {
+                self.expr(
+                    declaration.in_scope(Scope::Const),
+                    &Env::default(),
+                    value,
+                    Some(ty),
+                )
+            })
+        };
+        let id = self.alloc_slot(site, consume.syntax(), OP_LOAD_PARAM)?;
         if let Some(value) = &default {
             self.emit_value(site, consume.syntax(), &n, value.clone(), Some(id));
         }
         let local_name = consume.local_name().map(|n| name(&n))?;
-        // Channels share a dedicated id space with component inout.
-        let channel = self.alloc_slot(site, consume.syntax(), OP_LOAD_PARAM)?;
+        self.checked.context_records.insert(
+            (site.owner, consume.syntax().range().start),
+            (context, Some(id)),
+        );
         env.locals.insert(
             local_name,
             Local {
                 value: load(ty, OP_LOAD_CONTEXT, id, 0),
-                channel: Some(channel),
-                unbacked: default.is_none() && !has_context_default,
+                channel: Some(id),
+                unbacked: default.is_none(),
                 writable: consume.is_inout(),
             },
         );
@@ -1538,12 +2078,16 @@ impl Checker<'_> {
     fn emit_action(&mut self, site: Site, env: &Env, emit: &ast::EmitOp) -> Option<()> {
         if let Some(target) = emit.channel_target() {
             let mut places = target.places();
-            let ty = self.place(site, env, &places.next()?)?.ty;
+            let first = places.next()?;
+            let value = self.place(site, env, &first)?;
+            let ty = value.ty;
+            self.emit_value(site, first.syntax(), "place", value, None);
             for place in places {
-                let actual = self.place(site, env, &place)?.ty;
-                if !self.exact_channel_type(site, place.syntax(), actual, ty) {
+                let actual = self.place(site, env, &place)?;
+                if !self.exact_channel_type(site, place.syntax(), actual.ty, ty) {
                     return None;
                 }
+                self.emit_value(site, place.syntax(), "place", actual, None);
             }
             if let Some(value) = emit
                 .write_value()
@@ -1559,6 +2103,13 @@ impl Checker<'_> {
             .resolve(site.module, &n)
             .and_then(|symbol| ast::Action::cast(symbol.node.clone()).map(|a| (symbol.module, a)));
         let fields = if let Some((module, decl)) = action {
+            let host = decl
+                .host_name()
+                .and_then(string)
+                .unwrap_or_else(|| decl_name(decl.syntax()));
+            self.checked
+                .emit_targets
+                .insert((site.owner, emit.syntax().range().start), host);
             self.payload_arguments(Site { module, ..site }, &Env::default(), decl.payload())?
         } else {
             let event = n.strip_prefix("self::").unwrap_or(&n);
@@ -1573,6 +2124,11 @@ impl Checker<'_> {
             };
             fields.clone()
         };
+        if fields.first().is_some_and(|(name, _)| name.is_some()) {
+            self.checked
+                .named_emits
+                .insert((site.owner, emit.syntax().range().start));
+        }
         let mut written = BTreeSet::new();
         for (i, arg) in emit.arguments().enumerate() {
             let Some((index, ty)) = port_argument(&fields, arg.key(), i) else {
@@ -1612,14 +2168,18 @@ impl Checker<'_> {
             let event = on.event()?.identifier()?.text().to_owned();
             self.events.get(&(component, event)).cloned()
         });
+        if env.attached_component.is_some() && parameters.is_none() {
+            self.error(site, on.syntax(), "E408", "unknown component event");
+            return;
+        }
         let mut env = env.clone();
         for (index, binding) in on
             .binding_fields()
             .take_while(|bind| !bind.is_rest())
             .enumerate()
         {
-            let ty = if let Some(parameters) = &parameters {
-                let Some((_, ty)) = port_argument(parameters, binding.key(), index) else {
+            let (field, ty) = if let Some(parameters) = &parameters {
+                let Some((field, ty)) = port_argument(parameters, binding.key(), index) else {
                     self.error(
                         site,
                         binding.syntax(),
@@ -1628,12 +2188,19 @@ impl Checker<'_> {
                     );
                     continue;
                 };
-                ty
+                (field, ty)
             } else {
                 // Native event fields such as press coordinates are public.
-                TY_INT_ID
+                (index, TY_INT_ID)
             };
-            self.bind_port_argument(site, &mut env, binding.syntax(), binding.binder(), ty);
+            if let Some(slot) =
+                self.bind_port_argument(site, &mut env, binding.syntax(), binding.binder(), ty)
+                && let Ok(field) = u16::try_from(field)
+            {
+                self.checked
+                    .event_bindings
+                    .insert((site.owner, binding.syntax().range().start), (field, slot));
+            }
         }
         self.body(site, &mut env, on.syntax());
     }
@@ -1695,11 +2262,18 @@ impl Checker<'_> {
                 .map(|slot| slot.fields.clone())
                 .unwrap_or_default();
             for (position, bind) in fill.arguments().filter(|a| !a.is_relay()).enumerate() {
-                let Some((_, ty)) = port_argument(&fields, bind.key(), position) else {
+                let Some((field, ty)) = port_argument(&fields, bind.key(), position) else {
                     self.error(site, bind.syntax(), "E410", "unknown slot payload field");
                     continue;
                 };
-                self.bind_port_argument(site, &mut env, bind.syntax(), bind.binder(), ty);
+                if let Some(slot) =
+                    self.bind_port_argument(site, &mut env, bind.syntax(), bind.binder(), ty)
+                    && let Ok(field) = u16::try_from(field)
+                {
+                    self.checked
+                        .fill_arguments
+                        .insert((site.owner, bind.syntax().range().start), (field, slot));
+                }
             }
         }
         self.body(site, &mut env, node);
@@ -1723,12 +2297,11 @@ impl Checker<'_> {
         node: &SyntaxNode,
         bind: Option<ast::LocalBind>,
         ty: Ty,
-    ) {
-        if let Some(name) = bind.and_then(|bind| bind.identifier())
-            && let Some(slot) = self.alloc_slot(site, node, OP_LOAD_PARAM)
-        {
-            env.bind(name.text().to_owned(), load(ty, OP_LOAD_PARAM, slot, 0));
-        }
+    ) -> Option<u16> {
+        let name = bind?.identifier()?;
+        let slot = self.alloc_slot(site, node, OP_LOAD_PARAM)?;
+        env.bind(name.text().to_owned(), load(ty, OP_LOAD_PARAM, slot, 0));
+        Some(slot)
     }
 
     fn skin_spread(&mut self, site: Site, env: &Env, spread: &ast::SkinSpread) {
@@ -1775,11 +2348,88 @@ impl Checker<'_> {
     ) -> Option<()> {
         let payload = directive.payload()?;
         let d = directive.key().map(|k| key(&k)).unwrap_or_default();
+        if d == "shortcut" {
+            return self.shortcut(site, env, directive, payload.arguments());
+        }
         let mut layout = Vec::new();
-        for a in payload.arguments() {
+        for (ordinal, a) in payload.arguments().enumerate() {
             let k = a.key().map(|k| key(&k)).unwrap_or_default();
             let ast = a.value()?;
-            if let Some(v) = self.property(site, env, &k, ast, None, true) {
+            let needs_handle = matches!(
+                (d.as_str(), k.as_str()),
+                ("portal", "to") | ("anchor_to" | "attach_to", "target")
+            ) || matches!(d.as_str(), "visual_from" | "anchor_to" | "attach_to")
+                && ordinal == 0;
+            let focus_link = d == "focus" && matches!(k.as_str(), "up" | "down" | "left" | "right");
+            if needs_handle && !matches!(&ast, ast::Expr::Handle(_))
+                || focus_link && !matches!(&ast, ast::Expr::Handle(_) | ast::Expr::DotEnum(_))
+            {
+                self.error(
+                    site,
+                    a.syntax(),
+                    "E205",
+                    "directive requires a lexical NodeRef",
+                );
+                continue;
+            }
+            let value = match (d.as_str(), k.as_str()) {
+                ("input_seat", "" | "seat") => match ast {
+                    ast::Expr::DotEnum(role) if role.arguments().next().is_none() => {
+                        Some(string_expr(role.member()?.text().to_owned()))
+                    }
+                    _ => {
+                        self.error(
+                            site,
+                            a.syntax(),
+                            "E205",
+                            "input_seat requires a named seat role",
+                        );
+                        None
+                    }
+                },
+                ("focus", "request") => self
+                    .expr(site, env, ast, Some(TY_INT_ID))
+                    .filter(|value| self.public(site, a.syntax(), value, "focus request", false)),
+                ("animation", "restart") => {
+                    let value = self.expr(site, env, ast, None)?;
+                    if !self.public(site, a.syntax(), &value, "animation restart", false) {
+                        return None;
+                    }
+                    let ty = base(value.ty);
+                    let discrete = matches!(ty, TY_BOOL_ID | TY_INT_ID | TY_U64_ID | TY_STRING_ID)
+                        || self
+                            .checked
+                            .types
+                            .get(ty)
+                            .is_some_and(|ty| ty.kind == NominalTypeKind::Enum);
+                    if !discrete {
+                        self.error(
+                            site,
+                            a.syntax(),
+                            "E205",
+                            "animation restart requires a discrete value",
+                        );
+                        None
+                    } else {
+                        Some(value)
+                    }
+                }
+                ("animation" | "transition", "curve")
+                    if matches!(&ast, ast::Expr::DotEnum(curve)
+                        if curve.arguments().next().is_none()
+                            && curve.member().is_some_and(|name| matches!(name.text(), "steps" | "spring" | "cubic_bezier"))) =>
+                {
+                    self.error(
+                        site,
+                        a.syntax(),
+                        "E205",
+                        "this timing curve requires arguments",
+                    );
+                    None
+                }
+                _ => self.property(site, env, &k, ast, None, true),
+            };
+            if let Some(v) = value {
                 if d == "material" {
                     if k == "params" {
                         layout.push(("params".to_owned(), v.ty));
@@ -1833,9 +2483,96 @@ impl Checker<'_> {
                     self.property(site, env, &k, e, property_type(&k), true)
                 };
                 if let Some(v) = v {
-                    self.emit_value(site, option.syntax(), &k, v, None);
+                    self.emit_value(site, option.syntax(), &format!("@{d}:{k}"), v, None);
                 }
             }
+        }
+        Some(())
+    }
+
+    fn shortcut(
+        &mut self,
+        site: Site,
+        env: &Env,
+        directive: &ast::DirectiveAttachment,
+        mut args: impl Iterator<Item = ast::Arg>,
+    ) -> Option<()> {
+        let chord = args.next()?;
+        let chord = self.expr(site, env, chord.value()?, Some(TY_STRING_ID))?;
+        let target = args.next()?;
+        let expr = target.value()?;
+        let (name, values) = match expr {
+            ast::Expr::Name(path) => (name(&path.name()?), Vec::new()),
+            ast::Expr::Call(call) => (name(&call.name()?), call.arguments().collect::<Vec<_>>()),
+            _ => {
+                self.error(site, target.syntax(), "E205", "shortcut requires an action");
+                return None;
+            }
+        };
+        let Some((module, action)) = self
+            .program
+            .resolve(site.module, &name)
+            .and_then(|symbol| Some((symbol.module, ast::Action::cast(symbol.node.clone())?)))
+        else {
+            self.error(
+                site,
+                target.syntax(),
+                "E202",
+                "shortcut action is undeclared",
+            );
+            return None;
+        };
+        let fields =
+            self.payload_arguments(Site { module, ..site }, &Env::default(), action.payload())?;
+        let host = action
+            .host_name()
+            .and_then(string)
+            .unwrap_or_else(|| decl_name(action.syntax()));
+        let syntax = directive.syntax();
+        self.emit_value(site, syntax, "chord", chord, None);
+        self.emit_value(site, syntax, "action", string_expr(host), None);
+        let mut written = BTreeSet::new();
+        for (ordinal, arg) in values.into_iter().enumerate() {
+            let Some((index, ty)) = port_argument(&fields, arg.key(), ordinal)
+                .filter(|(index, _)| written.insert(*index))
+            else {
+                self.error(
+                    site,
+                    arg.syntax(),
+                    "E205",
+                    "invalid shortcut action argument",
+                );
+                return None;
+            };
+            let name = fields.get(index)?.0.as_deref().map_or_else(
+                || "positional".to_owned(),
+                |name| format!("argument:{name}"),
+            );
+            let value = self.expr(site, env, arg.value()?, Some(ty))?;
+            if self.public(site, arg.syntax(), &value, "shortcut payload", false) {
+                self.emit_value(site, syntax, &name, value, None);
+            }
+        }
+        if written.len() != fields.len() {
+            self.error(
+                site,
+                target.syntax(),
+                "E205",
+                "missing shortcut action arguments",
+            );
+        }
+        for arg in args {
+            let name = key(&arg.key()?);
+            let ty = match name.as_str() {
+                "route" => TY_U64_ID,
+                "allow_in_text_input" => TY_BOOL_ID,
+                _ => {
+                    self.error(site, arg.syntax(), "E205", "unknown shortcut option");
+                    continue;
+                }
+            };
+            let value = self.expr(site, env, arg.value()?, Some(ty))?;
+            self.emit_value(site, syntax, &name, value, None);
         }
         Some(())
     }

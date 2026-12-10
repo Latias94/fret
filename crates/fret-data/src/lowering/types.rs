@@ -825,6 +825,104 @@ pub(crate) fn registered_types(tags: &[CustomTagSpec]) -> Parsed<Arc<TypeGraph>>
     Ok(Arc::new(linker.graph))
 }
 
+#[cfg(feature = "source")]
+pub(crate) fn omega_types(
+    tags: &[CustomTagSpec],
+    source: &crate::UiBlueprint,
+    host: &fret_compiler::HostTypes,
+) -> Parsed<Arc<TypeGraph>> {
+    use fret_loader::*;
+
+    let mut linker = Linker::default();
+    link_registered_types(&mut linker, tags)?;
+    verify_acyclic(&linker.graph, SourceSpan::default())?;
+
+    let scalars = [
+        (TY_BOOL_ID, "Bool", ValueKind::Bool),
+        (TY_INT_ID, "Int", ValueKind::I64),
+        (TY_U64_ID, "u64", ValueKind::U64),
+        (TY_NUMBER_ID, "Number", ValueKind::F64),
+        (TY_RATIO_ID, "Ratio", ValueKind::F64),
+        (TY_RATIO_SCALE_ID, "RatioScale", ValueKind::F64),
+        (TY_LENGTH_ID, "Length", ValueKind::Length),
+        (TY_ANGLE_ID, "Angle", ValueKind::F64),
+        (TY_DURATION_ID, "Duration", ValueKind::F64),
+        (TY_COLOR_ID, "Color", ValueKind::Color),
+        (TY_STRING_ID, "String", ValueKind::Str),
+    ];
+    let unsupported = linker.intern(Type::Union(Vec::new()));
+    let mut ids: BTreeMap<_, _> = scalars
+        .into_iter()
+        .map(|(id, name, kind)| (id, linker.intern(Type::Scalar(name.into(), kind))))
+        .collect();
+    ids.insert(TY_SIZE_SPEC_ID, linker.intern(Type::Size));
+    // Reserve every ID before connecting members. A List can close a recursive type.
+    for &id in host.nominal.keys() {
+        let local = TypeId(linker.graph.types.len());
+        linker.graph.types.push(Type::Union(Vec::new()));
+        ids.insert(id, local);
+    }
+    let resolve = |linker: &mut Linker, id: u16| {
+        let base = ids
+            .get(&(id & !NULLABLE_TYPE_BIT))
+            .copied()
+            .unwrap_or(unsupported);
+        if id & NULLABLE_TYPE_BIT == 0 {
+            base
+        } else {
+            linker.nullable(base)
+        }
+    };
+    for (&id, ty) in &host.nominal {
+        let members: Vec<_> = ty
+            .members
+            .iter()
+            .map(|(name, id)| (SmolStr::new(name), id.map(|id| resolve(&mut linker, id))))
+            .collect();
+        let shape = match ty.kind {
+            NominalTypeKind::Struct if ty.name.is_empty() => Type::PayloadFields(
+                members
+                    .into_iter()
+                    .map(|(name, id)| (name, id.unwrap_or(unsupported)))
+                    .collect(),
+            ),
+            NominalTypeKind::Struct | NominalTypeKind::Enum => {
+                let index = linker.graph.nominal.len();
+                let members = if ty.kind == NominalTypeKind::Enum {
+                    Members::Enum(members)
+                } else {
+                    Members::Struct(
+                        members
+                            .into_iter()
+                            .map(|(name, id)| (name, id.unwrap_or(unsupported), true))
+                            .collect(),
+                    )
+                };
+                linker
+                    .graph
+                    .nominal
+                    .push((ty.name.as_str().into(), members));
+                Type::Nominal(index)
+            }
+            NominalTypeKind::List => Type::List(
+                members
+                    .first()
+                    .and_then(|(_, id)| *id)
+                    .unwrap_or(unsupported),
+            ),
+            _ => continue,
+        };
+        linker.graph.types[ids[&id].0] = shape;
+    }
+    for declaration in source.declarations("action") {
+        if let Some(&id) = host.actions.get(declaration.name()?) {
+            let id = resolve(&mut linker, id);
+            linker.graph.declarations.insert(declaration.span, id);
+        }
+    }
+    Ok(Arc::new(linker.graph))
+}
+
 #[cfg(test)]
 pub(crate) fn fixture_types(
     tags: &[CustomTagSpec],

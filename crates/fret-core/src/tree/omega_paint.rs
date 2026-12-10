@@ -32,6 +32,7 @@ pub(super) struct OmegaPaint {
     gradients: FxHashMap<PaintTemplateId, Versioned<GradientRomTemplate>>,
     images: FxHashMap<PaintTemplateId, Versioned<BgImageRomTemplate>>,
     inks: FxHashMap<(Option<ThemeContextId>, PaintInkRef), Color>,
+    projected_foregrounds: FxHashMap<InkSlotId, NodeId>,
     base_revision: u64,
     theme_revisions: FxHashMap<ThemeContextId, u64>,
 }
@@ -53,6 +54,34 @@ pub(super) struct FrozenBackground {
 }
 
 impl UiTree {
+    pub(super) fn projected_foreground_ink(
+        &mut self,
+        node: NodeId,
+        current: InkSlotId,
+    ) -> Option<InkSlotId> {
+        let paint = &mut self.omega_paint;
+        if paint.projected_foregrounds.get(&current) == Some(&node) {
+            return Some(current);
+        }
+        let mut index = 0x3fff_ffffu32.checked_sub(u32::try_from(super::slot_index(node)).ok()?)?;
+        loop {
+            let ink = InkSlotId::from_dynamic_slot(index);
+            if !paint.projected_foregrounds.contains_key(&ink)
+                && !paint.inks.contains_key(&(None, PaintInkRef(ink.0)))
+            {
+                paint.projected_foregrounds.insert(ink, node);
+                return Some(ink);
+            }
+            index = index.checked_sub(1)?;
+        }
+    }
+
+    pub(super) fn release_projected_foreground(&mut self, node: NodeId, ink: InkSlotId) {
+        if self.omega_paint.projected_foregrounds.get(&ink) == Some(&node) {
+            self.omega_paint.projected_foregrounds.remove(&ink);
+        }
+    }
+
     /// Registers or hot-reloads a ROM gradient template within this tree.
     pub fn set_gradient_template(&mut self, id: PaintTemplateId, template: GradientRomTemplate) {
         if self
@@ -206,6 +235,9 @@ impl UiTree {
     pub(super) fn resolve_omega_ink(&self, id: NodeId, ink: InkSlotId) -> Option<Color> {
         if ink.is_gradient() {
             return None;
+        }
+        if let Some(&owner) = self.omega_paint.projected_foregrounds.get(&ink) {
+            return self.styles.visual.get(owner).map(|style| style.text_color);
         }
         let theme = ink
             .as_token()

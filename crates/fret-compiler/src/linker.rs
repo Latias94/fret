@@ -718,7 +718,16 @@ impl Linker<'_> {
                 Some(join_path("src", &normalized))
             });
             if let Some(relative) = normalized {
-                return self.load_module(module.package, &relative);
+                let loaded = self.load_module(module.package, &relative);
+                if loaded.is_none() {
+                    self.diagnostics.push(source_error(
+                        &self.program.modules[from],
+                        node,
+                        "E603",
+                        format!("cannot load relative import `{path}`"),
+                    ));
+                }
+                return loaded;
             }
             self.diagnostics.push(source_error(module, node, "E604", format!("relative import `{path}` escapes the package `src` directory or crosses an escaping symlink")));
             return None;

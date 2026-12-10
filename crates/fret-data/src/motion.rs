@@ -31,7 +31,7 @@ pub(crate) mod choreography;
 pub(crate) mod scrub;
 
 pub(crate) const FOCUS_REQUEST: &str = "@focus-request";
-const FINITE_MOTION_SECONDS: u64 = 60;
+pub(crate) const FINITE_MOTION_SECONDS: u64 = 60;
 pub(crate) const FINITE_EXIT_SECONDS: u64 = 10;
 
 pub(crate) struct Keyframes {
@@ -54,7 +54,7 @@ pub(crate) struct KeyframeDefinition {
 }
 
 #[derive(Debug)]
-struct AuthoredTrack {
+pub(crate) struct AuthoredTrack {
     property: MotionProperty,
     frames: Vec<AuthoredStop>,
 }

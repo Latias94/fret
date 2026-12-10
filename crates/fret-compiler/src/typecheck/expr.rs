@@ -188,6 +188,10 @@ impl Checker<'_> {
         match expr {
             ast::Expr::Literal(lit) => self.literal(site, &lit, hint),
             ast::Expr::DotEnum(dot) => self.dot(site, env, &dot, hint),
+            ast::Expr::Binary(binary) => self.binary_expr(site, env, &binary, hint),
+            ast::Expr::Group(group) => self.contextual_expr(site, env, group.expression()?, hint),
+            ast::Expr::Record(record) => self.record(site, env, &record, hint, false),
+            ast::Expr::List(list) => self.list(site, env, &list, hint),
             expr => self.expr(site, env, expr, None),
         }
     }
@@ -402,7 +406,15 @@ impl Checker<'_> {
             "rad" => constant(TY_ANGLE_ID, v.to_bits()),
             "deg" => constant(TY_ANGLE_ID, v.to_radians().to_bits()),
             "turn" => constant(TY_ANGLE_ID, (v * std::f64::consts::TAU).to_bits()),
-            _ => return None,
+            _ => {
+                self.error(
+                    site,
+                    node,
+                    "E104",
+                    format!("unknown numeric unit `{suffix}`"),
+                );
+                return None;
+            }
         };
         if self.role == PackageRole::Mod && matches!(suffix, "vw" | "vh" | "vmin" | "vmax") {
             self.error(site, node, "E613", "viewport units are forbidden in Mods");
@@ -463,6 +475,7 @@ impl Checker<'_> {
         }
         if let Some(symbol) = self.program.resolve(site.module, &n) {
             let (module, node) = (symbol.module, symbol.node.clone());
+            self.warn_deprecated(site, syntax, &node);
             match node.kind() {
                 K::Skin => {
                     let skin = ast::Skin::cast(node)?;
@@ -470,7 +483,7 @@ impl Checker<'_> {
                     let id = self.skin_id(site, syntax, module, skin.syntax())?;
                     return Some(constant(TY_U64_ID, u64::from(id)));
                 }
-                K::Tokens | K::Theme | K::Keyframes | K::Action => {
+                K::Tokens | K::Theme | K::Keyframes => {
                     return Some(constant(TY_U64_ID, blake3_64(decl_name(&node).as_bytes())));
                 }
                 K::ConstDecl | K::PureAlias => return self.global(site, module, &node),
@@ -506,6 +519,28 @@ impl Checker<'_> {
         }
         self.error(site, syntax, "E202", format!("unknown value `{n}`"));
         None
+    }
+
+    fn warn_deprecated(&mut self, site: Site, reference: &SyntaxNode, declaration: &SyntaxNode) {
+        for note in declaration
+            .children()
+            .filter_map(ast::DeclSuffix::cast)
+            .filter_map(|suffix| suffix.payload())
+            .flat_map(|payload| payload.deprecation_fields().collect::<Vec<_>>())
+            .filter(|field| field.key().is_some_and(|name| key(&name) == "note"))
+            .filter_map(|field| field.value().and_then(string))
+        {
+            let warning = CompilerDiagnostic {
+                code: "deprecated".to_owned(),
+                severity: Severity::Warning,
+                path: self.path(site.module).to_owned(),
+                span: span(reference),
+                message: note,
+            };
+            if !self.diagnostics.contains(&warning) {
+                self.diagnostics.push(warning);
+            }
+        }
     }
 
     pub(super) fn static_error(&self, site: Site) -> &'static str {
@@ -582,6 +617,9 @@ impl Checker<'_> {
     fn field_expr(&mut self, site: Site, env: &Env, field: &ast::PostfixField) -> Option<Expr> {
         let ast = field.receiver()?;
         let member = field.member()?;
+        if let ast::Expr::Handle(handle) = &ast {
+            return self.output_read(site, env, field, handle.name()?.text(), member.text());
+        }
         if matches!(&ast, ast::Expr::Name(n) if n.name().is_some_and(|n| name(&n) == "container")) {
             if !site.host_allowed() {
                 self.error(
@@ -610,6 +648,139 @@ impl Checker<'_> {
             is_optional &= self.is_any_nullable(value.ty);
         }
         Some(value)
+    }
+
+    fn output_read(
+        &mut self,
+        site: Site,
+        env: &Env,
+        field: &ast::PostfixField,
+        handle: &str,
+        member: &str,
+    ) -> Option<Expr> {
+        let owner = self.checked.owners.get(usize::from(site.owner))?;
+        let origin = field.syntax().range().start;
+        let mut scopes = std::iter::successors(field.syntax().parent(), |node| node.parent());
+        let candidates = owner
+            .node
+            .descendants()
+            .filter_map(ast::Node::cast)
+            .filter(|node| {
+                node.reference()
+                    .and_then(|r| r.name())
+                    .is_some_and(|n| n.text() == handle)
+            })
+            .collect::<Vec<_>>();
+        let Some(node) = scopes.find_map(|scope| {
+            let range = scope.range();
+            candidates
+                .iter()
+                .find(|node| {
+                    let mut parents =
+                        std::iter::successors(node.syntax().parent(), |node| node.parent());
+                    let visible = parents.all(|parent| {
+                        let area = parent.range();
+                        !matches!(parent.kind(), K::ForNode | K::FillSlot)
+                            || (area.start <= origin && origin < area.end)
+                    });
+                    let node_range = node.syntax().range();
+                    visible && range.start <= node_range.start && node_range.end <= range.end
+                })
+                .cloned()
+        }) else {
+            self.error(
+                site,
+                field.syntax(),
+                "E202",
+                format!("unknown output handle `&{handle}`"),
+            );
+            return None;
+        };
+        let path = node.name()?;
+        let target = self
+            .program
+            .resolve(site.module, &name(&path))
+            .and_then(|symbol| Some((symbol.module, ast::Component::cast(symbol.node.clone())?)));
+        let Some((module, callee, out)) = target.and_then(|(module, callee)| {
+            let out = callee
+                .items()
+                .filter_map(|item| ast::Out::cast(item.syntax().clone()))
+                .find(|out| out.name().is_some_and(|n| name(&n) == member))?;
+            Some((module, callee, out))
+        }) else {
+            self.error(
+                site,
+                field.syntax(),
+                "E202",
+                format!("unknown output `{member}` on `&{handle}`"),
+            );
+            return None;
+        };
+        let start = node.syntax().range().start;
+        let generics = callee
+            .type_params()
+            .map(|params| {
+                params
+                    .names()
+                    .map(|id| id.text().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let subst = self
+            .checked
+            .component_calls
+            .get(&(site.owner, start))
+            .and_then(|id| {
+                let (_, _, args) = self.components.iter().find(|(_, owner)| *owner == id)?.0;
+                Some(generics.iter().cloned().zip(args.iter().copied()).collect())
+            })
+            .map_or_else(
+                || self.explicit_type_arguments(site, env, &path, &generics),
+                Some,
+            )?;
+        let ty = self.ty(
+            Site { module, ..site },
+            &out.type_expr()?,
+            &Env {
+                subst,
+                ..Env::default()
+            },
+        )?;
+        if !optional(ty)
+            && std::iter::successors(node.syntax().parent(), |node| node.parent())
+                .filter(|node| matches!(node.kind(), K::Body | K::NodeArm | K::ElseNode))
+                .any(|node| {
+                    let range = node.range();
+                    origin < range.start || origin >= range.end
+                })
+        {
+            self.error(
+                site,
+                field.syntax(),
+                "E205",
+                "conditionally absent output must be nullable",
+            );
+            return None;
+        }
+        let key = (site.owner, start);
+        let previous = self
+            .checked
+            .output_reads
+            .get(&key)
+            .and_then(|ports| ports.get(member))
+            .copied();
+        let slot = if let Some(slot) = previous {
+            slot.slot
+        } else {
+            let slot = self.alloc_slot(site, field.syntax(), OP_LOAD_PARAM)?;
+            self.checked
+                .output_reads
+                .entry(key)
+                .or_default()
+                .insert(member.to_owned(), OutputRead { slot, ty });
+            slot
+        };
+        Some(load(ty, OP_LOAD_PARAM, slot, 0))
     }
 
     pub(super) fn project(
@@ -817,28 +988,27 @@ impl Checker<'_> {
                 branch(TY_BOOL_ID, left, constant(TY_BOOL_ID, 1), right)
             });
         }
-        let hint = want.filter(|&ty| dimensional(ty) && matches!(op, K::Plus | K::Minus));
+        let hint = want
+            .map(|ty| {
+                if ty == TY_SIZE_SPEC_ID {
+                    TY_LENGTH_ID
+                } else {
+                    ty
+                }
+            })
+            .filter(|&ty| dimensional(ty) && matches!(op, K::Plus | K::Minus));
         let left_hint = hint.or_else(|| {
             literal_percent(&ast_left)
                 .then_some(TY_LENGTH_ID)
                 .filter(|_| literal_length(&ast_right))
         });
-        let mut left = if let ast::Expr::Literal(lit) = &ast_left {
-            self.literal(site, lit, left_hint)?
-        } else {
-            self.expr(site, env, ast_left, None)?
-        };
+        let mut left = self.contextual_expr(site, env, ast_left, left_hint)?;
         let left_inner = base(self.checked.types.secret_inner(left.ty).unwrap_or(left.ty));
         let right_hint = (left.ty != TY_NULL_LITERAL
             && !matches!(op, K::Star | K::Slash | K::Percent))
-        .then_some(left_inner);
-        let mut right = if let ast::Expr::Literal(lit) = &ast_right {
-            self.literal(site, lit, right_hint)?
-        } else if matches!(ast_right, ast::Expr::DotEnum(_)) {
-            self.expr(site, env, ast_right, right_hint)?
-        } else {
-            self.expr(site, env, ast_right, None)?
-        };
+        .then_some(left_inner)
+        .or(if op == K::Coalesce { want } else { None });
+        let mut right = self.contextual_expr(site, env, ast_right, right_hint)?;
         if op == K::Coalesce {
             return self.coalesce(site, syntax, left, right);
         }
@@ -1432,7 +1602,12 @@ impl Checker<'_> {
         restrict: bool,
     ) -> Option<Expr> {
         let node = ast.syntax().clone();
-        let hint = hint.or_else(|| property_type(n));
+        let hint = if hint.is_none() && matches!(n, "cols" | "rows") {
+            let list = self.checked.types.list(TY_TRACK_SIZE_ID);
+            Some(self.type_result(list, site, &node)?)
+        } else {
+            hint.or_else(|| property_type(n))
+        };
         // Check the taint of the assembled value as well as its leaves. This
         // includes composite style sinks such as transform and background image.
         let value = match ast {
@@ -1460,6 +1635,37 @@ impl Checker<'_> {
                 &node,
                 "E205",
                 format!("{n} requires a positive number"),
+            );
+        }
+        let integer_range = match n {
+            "caret_blink_ms" => Some(0..=i64::from(u32::MAX)),
+            "max_length" => Some(0..=i64::MAX),
+            _ => None,
+        };
+        if let Some(range) = integer_range
+            && (value.ty & !NULLABLE_TYPE_BIT == TY_INT_ID)
+            && scalar(&value).is_some_and(|bits| !range.contains(&(bits as i64)))
+        {
+            self.error(
+                site,
+                &node,
+                "E205",
+                format!("{n} is outside its integer range"),
+            );
+        }
+        if n == "display"
+            && (value.ty != TY_U64_ID
+                || scalar(&value).is_some_and(|bits| {
+                    !["auto", "none", "contents"]
+                        .iter()
+                        .any(|name| bits == blake3_64(name.as_bytes()))
+                }))
+        {
+            self.error(
+                site,
+                &node,
+                "E205",
+                "display expects .auto, .none or .contents",
             );
         }
         if self.role == PackageRole::Mod {
@@ -1522,9 +1728,19 @@ impl Checker<'_> {
         }
         if n == "span" {
             let mut checked = Vec::new();
+            let mut keys = std::collections::BTreeSet::new();
             for (i, arg) in args.iter().enumerate() {
                 let ast = arg.value()?;
                 let k = arg.key().map(|key_node| key(&key_node)).unwrap_or_default();
+                if !k.is_empty() && !keys.insert(k.clone()) {
+                    self.error(
+                        site,
+                        arg.syntax(),
+                        "E_DUPLICATE_PROP",
+                        format!("duplicate span field `{k}`"),
+                    );
+                    return None;
+                }
                 checked.push(if i == 0 && (k.is_empty() || k == "text") {
                     self.expr(site, env, ast, None)?
                 } else {
@@ -1621,16 +1837,49 @@ impl Checker<'_> {
                 );
                 return None;
             }
-            let values = args
-                .iter()
-                .filter_map(ast::Arg::value)
-                .map(|e| {
-                    let node = e.syntax().clone();
-                    let value = self.expr(site, env, e, None)?;
-                    self.public(site, &node, &value, "an input prompt", true)
-                        .then_some(value)
-                })
-                .collect::<Option<Vec<_>>>()?;
+            let action = args.first().and_then(ast::Arg::value)?;
+            let key = if let ast::Expr::Name(reference) = action
+                && let Some(action) = reference.name()
+                && let Some(symbol) = self.program.resolve(site.module, &name(&action))
+                && let Some(decl) = ast::Action::cast(symbol.node.clone())
+            {
+                decl.host_name()
+                    .and_then(string)
+                    .unwrap_or_else(|| decl_name(decl.syntax()))
+            } else {
+                self.error(
+                    site,
+                    syntax,
+                    "E205",
+                    "input_prompt requires a declared action",
+                );
+                return None;
+            };
+            let mut values = vec![Expr {
+                ty: TY_STRING_ID,
+                kind: ExprKind::Constant(Constant::String(key)),
+            }];
+            if let Some(seat) = args.get(1).and_then(ast::Arg::value) {
+                let ast::Expr::DotEnum(role) = seat else {
+                    self.error(
+                        site,
+                        seat.syntax(),
+                        "E205",
+                        "input_prompt requires a named seat role",
+                    );
+                    return None;
+                };
+                if role.arguments().next().is_some() {
+                    self.error(
+                        site,
+                        role.syntax(),
+                        "E205",
+                        "input_prompt requires a named seat role",
+                    );
+                    return None;
+                }
+                values.push(string_expr(role.member()?.text().to_owned()));
+            }
             let request = self.composite(site, syntax, NominalTypeKind::Tuple, values)?;
             return Some(apply(
                 TY_RICH_TEXT_ID,
@@ -1994,6 +2243,15 @@ impl Checker<'_> {
             );
             return None;
         }
+        if n == "abs" && !inner_first.is_some_and(|ty| ordinary_numeric(ty) || dimensional(ty)) {
+            self.error(
+                site,
+                syntax,
+                "E205",
+                "abs requires a non-null numeric value",
+            );
+            return None;
+        }
         if matches!(
             opcode,
             OP_BUILD_GRADIENT | OP_CONSTRUCT_SIZE | OP_PURE_COLOR_OP
@@ -2021,8 +2279,7 @@ impl Checker<'_> {
         }
         if n == "clamp"
             && let [min, _, max] = values.as_slice()
-            && let (Some(min), Some(max)) = (unpack_number(min), unpack_number(max))
-            && min > max
+            && reversed_bounds(min, max)
         {
             self.error(
                 site,
@@ -2164,6 +2421,32 @@ impl Checker<'_> {
             self.expr(inner, &env, decl.expression()?, expected)
         }
     }
+}
+
+fn reversed_bounds(min: &Expr, max: &Expr) -> bool {
+    if let (Some(min), Some(max)) = (unpack_number(min), unpack_number(max)) {
+        return min > max;
+    }
+    if !matches!(min.ty, TY_LENGTH_ID | TY_SIZE_SPEC_ID) || min.ty != max.ty {
+        return false;
+    }
+    let (Some(min), Some(max)) = (scalar(min), scalar(max)) else {
+        return false;
+    };
+    let (min_unit, min_value) = length_parts(min);
+    let (max_unit, max_value) = length_parts(max);
+    matches!(
+        min_unit,
+        LEN_TAG_PX
+            | LEN_TAG_DP
+            | LEN_TAG_REM
+            | LENGTH_PERCENT
+            | LEN_TAG_VW
+            | LEN_TAG_VH
+            | LEN_TAG_VMIN
+            | LEN_TAG_VMAX
+    ) && min_unit == max_unit
+        && f32::from_bits(min_value) > f32::from_bits(max_value)
 }
 
 fn rounded_type(ty: Ty) -> Ty {
@@ -2323,10 +2606,11 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         | "pad_bottom" | "gap" | "gap_x" | "gap_y" | "width" | "height" | "radius" | "offset"
         | "offset_x" | "offset_y" | "spread" | "font_size" | "letter_spacing" | "extent"
         | "min" | "max" | "blur" | "border_width" | "backdrop_blur" | "margin" | "margin_x"
-        | "margin_y" => TY_LENGTH_ID,
+        | "margin_y" | "x" | "y" => TY_LENGTH_ID,
         "color" | "border_color" | "tint" => TY_COLOR_ID,
         "font_weight" | "max_lines" | "iterations_count" | "grid_col" | "grid_row" | "col_span"
-        | "row_span" => TY_INT_ID,
+        | "row_span" | "max_length" => TY_INT_ID,
+        "caret_blink_ms" => nullable(TY_INT_ID),
         "aspect_ratio" => nullable(TY_NUMBER_ID),
         "opacity" | "scale" | "scale_x" | "scale_y" => TY_NUMBER_ID,
         "ratio" => TY_RATIO_ID,
@@ -2336,7 +2620,19 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         "lang" => nullable(TY_STRING_ID),
         "duration" | "delay" => TY_DURATION_ID,
         "src" => TY_ASSET_IMAGE_ID,
-        "truncate" | "wrap" | "cross_stretch" | "selectable" | "remember" => TY_BOOL_ID,
+        "truncate"
+        | "wrap"
+        | "cross_stretch"
+        | "selectable"
+        | "remember"
+        | "select_all_on_focus"
+        | "deselect_on_focus_loss"
+        | "middle_mouse_paste"
+        | "primary_enter_submit"
+        | "clear_on_escape" => TY_BOOL_ID,
+        "ime_purpose" | "input_mode" | "enter_key_hint" | "a11y" | "role" | "cursor" => TY_U64_ID,
+        "a11y_label" | "aria_label" => nullable(TY_STRING_ID),
+        "aria_hidden" | "aria_invalid" => TY_BOOL_ID,
         _ => return None,
     })
 }

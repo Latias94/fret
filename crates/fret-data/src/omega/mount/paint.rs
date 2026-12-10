@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
-    text::{FontWeight, RichText, TextSpan},
+    text::{FontWeight, RichText, RichToken, TextSpan},
 };
 use fret_render::{Gradient, GradientColorSpace, UvRect};
 
@@ -17,6 +17,22 @@ pub(super) fn set_text(
     value: vm::ValueRef<'_>,
 ) -> Result<(), OmegaLoadError> {
     if let Some(text) = value.as_text() {
+        if tree.text_edit(node).is_some() {
+            if let Some(text) = text.resolve(tree, bundle.text_bytes())
+                && tree
+                    .text_content(node)
+                    .is_none_or(|current| current.as_str() != text)
+            {
+                let value = fret_core::UiValue::from(text);
+                // The editor owns its draft, including deferred commits and IME
+                // composition. Use the same binding update entry point as core edits.
+                let _ = tree
+                    .node_mut(node)
+                    .map_err(tree_error)?
+                    .apply_property("value", &value);
+            }
+            return Ok(());
+        }
         if let Some(NodeKind::RichText(_)) = tree.kind(node) {
             tree.node_mut(node)
                 .map_err(tree_error)?
@@ -46,8 +62,12 @@ pub(super) fn set_text(
     {
         return Ok(());
     }
+    let has_inline = spans().flatten().any(|span| span.inline_size.is_some());
     let mut text = String::new();
+    let mut alternate = has_inline.then(String::new);
     let mut styles = Vec::new();
+    let mut inline_boxes = Vec::new();
+    let mut last_prompt_end = None;
     for span in spans() {
         let Some(span) = span else {
             return Ok(());
@@ -55,19 +75,56 @@ pub(super) fn set_text(
         let Some(next) = span.text.resolve(tree, bundle.text_bytes()) else {
             return Ok(());
         };
+        if let Some(alt) = &mut alternate {
+            alt.push_str(next);
+        }
+        if let Some(size) = span.inline_size {
+            let Some(token) = RichToken::new(inline_boxes.len() as u64, size, next.into()) else {
+                return Ok(());
+            };
+            if let Some(end) = last_prompt_end {
+                let connector = &text[end..];
+                if connector.is_empty() || matches!(connector.trim_matches(' '), "+" | "＋") {
+                    let connector = smol_str::SmolStr::new(connector);
+                    text.truncate(end);
+                    for ch in connector.chars() {
+                        text.push(RichToken::JOINER);
+                        text.push(ch);
+                    }
+                    text.push(RichToken::JOINER);
+                }
+            }
+            inline_boxes.push(token.inline_box(text.len()));
+            text.push(RichToken::PLACEHOLDER);
+            last_prompt_end = Some(text.len());
+            continue;
+        }
         let start = text.len();
         text.push_str(next);
-        styles.push(span_style(span, start..text.len()));
+        let styled = span.style.iter().any(Option::is_some);
+        if styled {
+            last_prompt_end = None;
+        }
+        if styled || !has_inline {
+            styles.push(span_style(span, start..text.len()));
+        }
     }
+    let alternate = alternate.map(smol_str::SmolStr::new);
     let rich = RichText {
         text: text.into(),
         spans: styles,
-        inline_boxes: Vec::new(),
+        inline_boxes,
     };
-    tree.node_mut(node)
-        .map_err(tree_error)?
-        .set_kind(NodeKind::RichText(Arc::new(rich)))
-        .map_err(tree_error)
+    let different =
+        !matches!(tree.kind(node), Some(NodeKind::RichText(current)) if **current == rich);
+    let mut target = tree.node_mut(node).map_err(tree_error)?;
+    if different {
+        target
+            .set_kind(NodeKind::RichText(Arc::new(rich)))
+            .map_err(tree_error)?;
+    }
+    target.set_inline_text_alt(alternate).map_err(tree_error)?;
+    Ok(())
 }
 
 fn matches_rich<'a>(
@@ -85,7 +142,9 @@ fn matches_rich<'a>(
             return false;
         };
         let range = end..end + text.len();
-        if current.text.get(range.clone()) != Some(text) || *old != span_style(span, range.clone())
+        if span.inline_size.is_some()
+            || current.text.get(range.clone()) != Some(text)
+            || *old != span_style(span, range.clone())
         {
             return false;
         }

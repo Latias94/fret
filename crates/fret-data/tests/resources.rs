@@ -1,95 +1,100 @@
-use fret_core::layout::{LayoutPass, ViewportMetrics};
+use fret_compiler::{CompileOptions, MemoryPackageFs};
+use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
-use fret_core::{NodeId, NodeKind, PseudoState, UiTree};
+use fret_core::{NodeKind, NodeStyle, TextureResource, UiTree};
 use fret_data::asset::{
     AssetBytes, AssetProvider, AssetRef, AssetStatus, AssetUri, CompositeAssetProvider,
     LoadOutcome, MemoryAssetProvider, load_blueprint_with_policy, poll_asset,
 };
-use fret_data::patch::{mount_blueprint, patch_blueprint};
-use fret_data::{
-    BlueprintDraft, DataStore, MountId, NodeAddress, PatchOp, PropExpr, ResourceStatus,
-    SandboxPolicy, TextureResolution, UiValue, ValidationKind, parse_blueprint,
-};
-use fret_render::{Color, DrawCmd, DrawList, TextureId};
+use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+use fret_data::{DataStore, MountProfile, ResourceStatus, SandboxPolicy, TextureResolution};
+use fret_loader::blake3_128;
+use fret_render::{Color, DrawCmd, DrawList, TextureId, UvRect};
 
-#[test]
-fn texture_uri_literals_use_the_tag_schema() {
-    let document = parse_blueprint(
+const HERO_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x02";
+const NEXT_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02";
+
+fn image_package(source: &str) -> MemoryPackageFs {
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
         r#"
-        @fret(1)
-
-        style (.thumbnail) {
-            texture: "asset://sprites/hero.png"
-        }
-        style (box.thumbnail) {
-            texture: "asset://sprites/hero.png"
-        }
-        template Main {
-            sprite {
-                texture: "asset://sprites/hero.png"
-            }
-            nine_slice {
-                texture: "ninepatch://ui/panel.png"
-            }
-            viewport {
-                atlas: "rt://view"
-            }
-            box {
-                texture: "asset://sprites/hero.png"
-            }
-        }
-        "#,
-    )
-    .unwrap();
-    let [sprite, nine_slice, viewport, inert] = document.declarations[2].children.as_slice() else {
-        panic!("expected four elements");
-    };
-    for (element, property, expected) in [
-        (sprite, "texture", "asset://sprites/hero.png"),
-        (nine_slice, "texture", "ninepatch://ui/panel.png"),
-        (viewport, "atlas", "rt://view"),
-    ] {
-        assert!(matches!(
-            &element.prop(property).unwrap().value,
-            PropExpr::Asset(reference) if reference.as_str() == expected
-        ));
-    }
-    assert_eq!(
-        inert.prop("texture").unwrap().value,
-        PropExpr::Literal(UiValue::from("asset://sprites/hero.png"))
-    );
-    assert!(matches!(
-        document.declarations[0].children[0].arg(0).unwrap().value,
-        PropExpr::Asset(_)
-    ));
-    assert!(matches!(
-        document.declarations[1].children[0].arg(0).unwrap().value,
-        PropExpr::Asset(_)
-    ));
-}
-
-#[test]
-fn general_asset_properties_used_by_bindgen_still_enter_the_manifest() {
-    let document = parse_blueprint(
-        r#"
-@fret(1)
-
-template Main {
-    box {
-        font: "a"
-        font-src: "b"
-        image: "c"
-        src: "d"
-    }
-}
+[package]
+name = "images"
+version = "1.0.0"
+role = "app"
+entry = "src/main.fret"
+[assets]
+include = ["assets/hero.png"]
 "#,
-    )
-    .unwrap();
-    let assets = document.extract_manifest().unwrap().assets;
-    for name in ["a", "b", "c", "d"] {
-        assert!(assets.iter().any(|asset| asset.name == name), "{name}");
+    );
+    fs.insert_text("src/main.fret", source);
+    fs.insert_bytes("assets/hero.png", HERO_IMAGE.to_vec());
+    fs.insert_bytes("assets/next.png", NEXT_IMAGE.to_vec());
+    fs
+}
+
+#[test]
+fn texture_literals_use_the_image_schema() {
+    let source = r#"@fret(1)
+export component Main() {
+    image &hero("assets/hero.png", w: 20px, h: 20px)
+    text("assets/next.png")
+}
+"#;
+    let fs = image_package(source);
+    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    assert_eq!(bundle.asset_count(), 1);
+    let asset = bundle.asset(0).unwrap();
+    assert_eq!(asset.kind, 2);
+    assert_eq!(bundle.string(asset.path_id), Some("assets/hero.png"));
+    assert_eq!(asset.digest, blake3_128(HERO_IMAGE));
+
+    for wrong in [r#"row(src: "assets/hero.png")"#, "image(123)"] {
+        let fs = image_package(&format!("@fret(1)\nexport component Main() {{ {wrong} }}"));
+        let error =
+            OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap_err();
+        assert!(error.diagnostic_code().starts_with("E20"), "{error:?}");
     }
+}
+
+#[test]
+fn general_asset_properties_enter_the_bundle_resource_table() {
+    let fs = image_package(
+        r#"@fret(1)
+import { Card } from "./panels/card.fret"
+export component Main() { Card(); image("assets/hero.png") }
+"#,
+    );
+    let mut fs = fs;
+    fs.insert_text(
+        "src/panels/card.fret",
+        r#"@fret(1)
+export component Card() { row(bg_image: { src: "assets/next.png" }) }
+"#,
+    );
+    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let mut assets: Vec<_> = (0..bundle.asset_count())
+        .map(|id| {
+            let asset = bundle.asset(id).unwrap();
+            (
+                bundle.string(asset.path_id).unwrap(),
+                asset.kind,
+                asset.decoded_bytes,
+                asset.digest,
+            )
+        })
+        .collect();
+    assets.sort_unstable();
+    assert_eq!(
+        assets,
+        [
+            ("assets/hero.png", 2, 16, blake3_128(HERO_IMAGE)),
+            ("assets/next.png", 2, 24, blake3_128(NEXT_IMAGE)),
+        ]
+    );
+    assert_eq!(bundle.admission().texture_atlas_bytes, 40);
 }
 
 #[test]
@@ -220,172 +225,146 @@ fn unsupported_schemes_do_not_reach_provider_layers() {
 }
 
 #[test]
-fn sandbox_authorizes_each_canonical_source_and_texture_through_imports() {
-    let entry = AssetUri::new("ui/main.fret").unwrap();
-    let library = "asset://ui/views/library.fret";
-    let card = "asset://ui/views/card.fret";
-    let overlay = "plugin+media.v2-1://kit/card/overlay.fret";
-    let image = "asset://ui/sprites/hero.png";
-    let fallback = "rt://fallback";
+fn sandbox_authorizes_the_source_scheme_before_transitive_provider_fetches() {
     let mut provider = Probe {
         schemes: &["asset", "plugin+media.v2-1"],
         ..Probe::default()
     };
-    for (uri, bytes) in [
-        (
-            entry.as_str(),
-            &br#"@fret(1)
-import "asset://ui/views/./library.fret" as views
-template Main { views::Card() }"#[..],
-        ),
-        (library, &br#"@fret(1)
-import "card.fret" as cards
-export template Card { cards::Card() }"#[..]),
-        (
-            card,
-            &br#"@fret(1)
-import "plugin+media.v2-1://kit/card/./overlay.fret"
-export template Card { sprite { texture: "../sprites/hero.png"; fallback-texture: "rt://fallback" } }"#[..],
-        ),
-        (overlay, &br#"@fret(1)
-export style (sprite) { width: 20px }"#[..]),
-    ] {
-        provider
-            .assets
-            .insert(uri, AssetBytes::Static(bytes))
-            .unwrap();
+    let main = br#"@fret(1)
+import { Card } from "./views/./library.fret"
+export component Main() { Card() }
+"#;
+    let library = br#"@fret(1)
+export import { Card } from "./card.fret"
+"#;
+    let card = br#"@fret(1)
+export component Card() { row(w: 20px) }
+"#;
+    for scheme in ["asset", "plugin+media.v2-1"] {
+        let entry = AssetUri::new(&format!("{scheme}://ui/main.fret")).unwrap();
+        let library_uri = format!("{scheme}://ui/views/library.fret");
+        let card_uri = format!("{scheme}://ui/views/card.fret");
+        for (uri, bytes) in [
+            (entry.as_str(), main.as_slice()),
+            (&library_uri, library.as_slice()),
+            (&card_uri, card.as_slice()),
+        ] {
+            provider
+                .assets
+                .insert(uri, AssetBytes::Static(bytes))
+                .unwrap();
+        }
+        let mut policy = SandboxPolicy::default();
+        policy
+            .allow_asset(entry.as_str())
+            .allow_scheme(format!("{scheme}://"));
+        let error = load_blueprint_with_policy(&mut provider, &entry, &policy).unwrap_err();
+        assert!(error.message.contains(entry.as_str()));
+        assert!(provider.fetched.is_empty());
+
+        policy.allow_scheme(scheme);
+        let LoadOutcome::Ready(document) =
+            load_blueprint_with_policy(&mut provider, &entry, &policy).unwrap()
+        else {
+            panic!("expected the authorized source graph");
+        };
+        let uris = [entry.as_str(), library_uri.as_str(), card_uri.as_str()];
+        assert_eq!(std::mem::take(&mut provider.fetched), uris);
+        assert_eq!(
+            document
+                .dependencies
+                .iter()
+                .map(|dep| dep.uri.as_str())
+                .collect::<Vec<_>>(),
+            uris
+        );
     }
-    let mount_id = MountId("mod.resources".into());
-    let mut policy = SandboxPolicy::for_mount(mount_id.clone());
-    policy
-        .allow_asset(entry.as_str())
-        .allow_asset(library)
-        .allow_scheme("asset://");
-    let error = load_blueprint_with_policy(&mut provider, &entry, &policy).unwrap_err();
-    assert!(error.message.contains(library));
-    assert_eq!(provider.fetched, [entry.as_str()]);
-
-    policy.allow_scheme("asset");
-    provider.fetched.clear();
-    let error = load_blueprint_with_policy(&mut provider, &entry, &policy).unwrap_err();
-    assert!(error.message.contains(overlay));
-    assert_eq!(provider.fetched, [entry.as_str(), library, card]);
-
-    policy.allow_scheme("plugin+media.v2-1");
-    provider.fetched.clear();
-    let LoadOutcome::Ready(document) =
-        load_blueprint_with_policy(&mut provider, &entry, &policy).unwrap()
-    else {
-        panic!("expected the blueprint without fetching texture bytes");
-    };
-    assert_eq!(provider.fetched, [entry.as_str(), library, card, overlay]);
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let draft = BlueprintDraft::new(document);
-    let errors = draft
-        .mount(
-            &mut tree,
-            &mut store,
-            "Main",
-            Some(mount_id.clone()),
-            &policy,
-        )
-        .unwrap_err();
-    assert_eq!(errors[0].kind, ValidationKind::Asset, "{errors:?}");
-    assert!(errors[0].message.contains(fallback));
-    assert!(tree.is_empty());
-    policy.allow_scheme("rt");
-    let mounted = draft
-        .mount(&mut tree, &mut store, "Main", Some(mount_id), &policy)
-        .unwrap();
-    let id = tree.children(mounted.root())[0];
-    assert_eq!(mounted.asset_uri(&store, id, "texture"), Some(image));
-    assert_eq!(
-        mounted.asset_uri(&store, id, "fallback-texture"),
-        Some(fallback)
-    );
-    assert_eq!(tree.resource_status(id), Some(ResourceStatus::Loading));
 }
 
 #[test]
-fn a_sandboxed_patch_cannot_add_scheme_permissions() {
-    let mut draft = BlueprintDraft::new(
-        parse_blueprint(
-            r#"@fret(1)
-template Main { sprite { key: "icon"; texture: "asset://ui/icon.png" } }"#,
-        )
-        .unwrap(),
+fn a_tightened_source_policy_cannot_add_scheme_permissions() {
+    let mut provider = Probe {
+        schemes: &["asset", "rt"],
+        ..Probe::default()
+    };
+    const SOURCE: &[u8] = b"@fret(1)\nexport component Main() { row }";
+    let original = AssetUri::new("asset://ui/main.fret").unwrap();
+    let replacement = AssetUri::new("rt://preview/main.fret").unwrap();
+    for uri in [&original, &replacement] {
+        provider
+            .assets
+            .insert(uri.as_str(), AssetBytes::Static(SOURCE))
+            .unwrap();
+    }
+    let mut initial = SandboxPolicy::default();
+    initial.allow_scheme("asset");
+    let mut proposed = initial.clone();
+    proposed.allow_scheme("rt");
+    let tightened = MountProfile::sandboxed(initial)
+        .tightened(&MountProfile::sandboxed(proposed))
+        .to_sandbox_policy();
+    assert!(matches!(
+        load_blueprint_with_policy(&mut provider, &original, &tightened).unwrap(),
+        LoadOutcome::Ready(_)
+    ));
+    let rejected = load_blueprint_with_policy(&mut provider, &replacement, &tightened).unwrap_err();
+    assert!(
+        rejected
+            .message
+            .contains("asset scheme `rt` is not allowed"),
+        "{rejected}"
     );
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mount_id = MountId("mod.resources".into());
-    let mut policy = SandboxPolicy::for_mount(mount_id.clone());
-    policy.allow_scheme("asset");
-    let mut mounted = draft
-        .mount(&mut tree, &mut store, "Main", Some(mount_id), &policy)
-        .unwrap();
-    let id = tree.children(mounted.root())[0];
-    let replacement = parse_blueprint(
-        r#"@fret(1)
-template Main { sprite { texture: "rt://preview" } }"#,
-    )
-    .unwrap();
-    policy.allow_scheme("rt");
-    let errors = draft
-        .apply(
-            &mut tree,
-            &mut store,
-            &mut mounted,
-            &policy,
-            [PatchOp::UpdateProps {
-                target: NodeAddress::Key("icon".into()),
-                props: replacement.declarations[0].children[0].entries.to_vec(),
-            }],
-        )
-        .unwrap_err();
-    assert_eq!(errors[0].kind, ValidationKind::Asset);
-    assert_eq!(
-        mounted.asset_uri(&store, id, "texture"),
-        Some("asset://ui/icon.png")
-    );
+    assert_eq!(provider.fetched, [original.as_str()]);
 }
 
 #[test]
 fn sprite_and_viewport_paint_loading_ready_and_error_without_unresolved_handles() {
-    let document = parse_blueprint(
-        r#"
-        @fret(1)
-
-        style (.preview) {
-            fallback-texture: "asset://sprites/fallback.png"
-            fallback-color: placeholder
-        }
-        template Main {
-            sprite {
-                class: "preview"
-                width: 20px
-                height: 20px
-                texture: "asset://sprites/hero.png"
-            }
-            viewport {
-                class: "preview"
-                width: 20px
-                height: 20px
-                texture: "asset://sprites/hero.png"
-            }
-        }
-        "#,
-    )
-    .unwrap();
-    let image = AssetUri::new("asset://sprites/hero.png").unwrap();
-    let fallback = AssetUri::new("asset://sprites/fallback.png").unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut style = NodeStyle::default();
+    style.width = Length::Px(20.0);
+    style.height = Length::Px(20.0);
+    let sprite = tree
+        .spawn_child(
+            root,
+            NodeKind::Sprite {
+                texture: TextureId(0),
+                uv: UvRect::FULL,
+                nine_slice: None,
+            },
+            style.clone(),
+        )
+        .unwrap();
+    let viewport = tree
+        .spawn_child(root, NodeKind::viewport(None, UvRect::FULL, false), style)
+        .unwrap();
+    let children = [sprite, viewport];
+    let image = AssetUri::new("asset://sprites/hero.png").unwrap();
     let placeholder = store.key::<Color>("placeholder");
-    assert!(store.set_typed(placeholder, Color::WHITE));
-    let mut mounted = mount_blueprint(&mut tree, &mut store, document, "Main", None).unwrap();
-    let root = mounted.root();
-    let children: [NodeId; 2] = tree.children(root).try_into().unwrap();
+    let color = store.path("placeholder");
+    for id in children {
+        store.replace_bindings(&tree, id, [("fallback-color".into(), color, None)]);
+    }
+    let publish = |tree: &mut UiTree, resolution, fallback_texture| {
+        for id in children {
+            let fallback_color = tree
+                .texture_resource(id)
+                .and_then(|resource| resource.fallback_color);
+            tree.set_texture_asset_resource(
+                id,
+                Some(image.as_str()),
+                TextureResource {
+                    resolution: Some(resolution),
+                    fallback_texture,
+                    fallback_color,
+                },
+            )
+            .unwrap();
+            assert_eq!(tree.resource_status(id), Some(resolution.status()));
+        }
+    };
+    publish(&mut tree, TextureResolution::Loading, None);
     tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 80.0])));
     let mut text = TextLayoutCache::new();
     let mut paint = PaintCache::new();
@@ -396,213 +375,146 @@ fn sprite_and_viewport_paint_loading_ready_and_error_without_unresolved_handles(
     };
     let assert_color = |commands: &[DrawCmd], color| {
         assert!(
-            matches!(
-                commands,
-                [
-                    DrawCmd::SdfQuad {
-                        fill: first,
-                        ..
-                    },
-                    DrawCmd::SdfQuad {
-                        fill: second,
-                        ..
-                    },
-                ] if *first == color && *second == color
-            ),
+            matches!(commands,
+            [DrawCmd::SdfQuad { fill: first, .. }, DrawCmd::SdfQuad { fill: second, .. }]
+            if *first == color && *second == color),
+            "{commands:?}"
+        );
+    };
+    let assert_texture = |commands: &[DrawCmd], texture| {
+        assert!(
+            matches!(commands,
+            [DrawCmd::Sprite { texture: first, .. }, DrawCmd::ExternalTexture { texture: second, .. }]
+            if *first == texture && *second == texture),
             "{commands:?}"
         );
     };
 
-    for id in children {
-        assert_eq!(tree.resource_status(id), Some(ResourceStatus::Loading));
-    }
+    assert!(store.set_typed(placeholder, Color::WHITE));
+    store.flush(&mut tree);
     assert_color(&commands(&tree), Color::WHITE);
     assert!(store.set_typed(placeholder, Color::BLACK));
     store.flush(&mut tree);
     assert_color(&commands(&tree), Color::BLACK);
 
-    assert!(store.set_texture_resolution(&fallback, TextureResolution::Ready(TextureId(12))));
-    store.flush(&mut tree);
-    for id in children {
-        assert_eq!(tree.resource_status(id), Some(ResourceStatus::Loading));
+    let fallback = Some(TextureId(12));
+    publish(&mut tree, TextureResolution::Loading, fallback);
+    assert_texture(&commands(&tree), TextureId(12));
+    publish(&mut tree, TextureResolution::Ready(TextureId(27)), fallback);
+    assert_texture(&commands(&tree), TextureId(27));
+    publish(&mut tree, TextureResolution::Error, fallback);
+    assert_texture(&commands(&tree), TextureId(12));
+    for resolution in [TextureResolution::Error, TextureResolution::Loading] {
+        publish(&mut tree, resolution, None);
+        assert_color(&commands(&tree), Color::BLACK);
     }
-    assert!(matches!(
-        commands(&tree).as_slice(),
-        [
-            DrawCmd::Sprite {
-                texture: TextureId(12),
-                ..
-            },
-            DrawCmd::ExternalTexture {
-                texture: TextureId(12),
-                ..
-            },
-        ]
-    ));
-    assert!(store.set_texture_resolution(&image, TextureResolution::Ready(TextureId(27))));
     for id in children {
-        assert_eq!(
-            mounted.resource_status(&store, id),
-            Some(ResourceStatus::Ready)
-        );
+        store.replace_bindings(&tree, id, std::iter::empty::<(_, fret_data::PathId, _)>());
+        tree.set_texture_resource(id, TextureResource::default())
+            .unwrap();
+        assert_eq!(tree.resource_status(id), None);
     }
-    mounted.flush(&mut tree, &mut store).unwrap();
-    for id in children {
-        assert_eq!(tree.resource_status(id), Some(ResourceStatus::Ready));
-    }
-    assert!(matches!(
-        commands(&tree).as_slice(),
-        [
-            DrawCmd::Sprite {
-                texture: TextureId(27),
-                ..
-            },
-            DrawCmd::ExternalTexture {
-                texture: TextureId(27),
-                ..
-            },
-        ]
-    ));
-
-    assert!(store.set_texture_resolution(&image, TextureResolution::Error));
-    store.flush(&mut tree);
-    for id in children {
-        assert_eq!(tree.resource_status(id), Some(ResourceStatus::Error));
-    }
-    assert!(matches!(
-        commands(&tree).as_slice(),
-        [
-            DrawCmd::Sprite {
-                texture: TextureId(12),
-                ..
-            },
-            DrawCmd::ExternalTexture {
-                texture: TextureId(12),
-                ..
-            },
-        ]
-    ));
-    assert!(store.set_texture_resolution(&fallback, TextureResolution::Error));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_color(&commands(&tree), Color::BLACK);
-
-    assert!(store.set_texture_resolution(&image, TextureResolution::Loading));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    for id in children {
-        assert_eq!(tree.resource_status(id), Some(ResourceStatus::Loading));
-    }
-    assert_color(&commands(&tree), Color::BLACK);
-
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mounted,
-        parse_blueprint(
-            r#"
-            @fret(1)
-
-            template Main {
-                sprite {
-                    width: 20px
-                    height: 20px
-                    texture: "asset://sprites/hero.png"
-                }
-                viewport {
-                    width: 20px
-                    height: 20px
-                    texture: "asset://sprites/hero.png"
-                }
-            }
-            "#,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 80.0])));
     assert!(commands(&tree).is_empty());
-    assert!(store.set_texture_resolution(&image, TextureResolution::Error));
-    mounted.flush(&mut tree, &mut store).unwrap();
+    publish(&mut tree, TextureResolution::Error, None);
     assert!(commands(&tree).is_empty());
 }
 
 #[test]
-fn cascade_and_reload_distinguish_declared_resources_from_direct_bindings() {
-    let source = r#"
-        @fret(1)
-
-        style (sprite) {
-            texture: host.texture
-        }
-        style (sprite:hover) {
-            texture: "asset://hero"
-        }
-        template Main {
-            sprite { key: "thumbnail" }
-        }
-    "#;
+fn image_reload_uses_only_the_current_declared_digest_and_keeps_identity() {
+    const SOURCE: &str = r#"@fret(1)
+export component Main() { image &thumbnail("assets/hero.png", w: 20px, h: 20px) }
+"#;
+    let prior =
+        OmegaBundle::compile_package(&image_package(SOURCE), "", None, &CompileOptions::default())
+            .unwrap();
+    let next = OmegaBundle::compile_package(
+        &image_package(&SOURCE.replace("hero.png", "next.png")),
+        "",
+        None,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    let hero = [(blake3_128(HERO_IMAGE), TextureId(9))];
+    let replacement = [(blake3_128(NEXT_IMAGE), TextureId(14))];
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let handle = store.key::<TextureId>("host.texture");
-    let mut mounted = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
-    let id = tree.children(mounted.root())[0];
-    let hero = AssetUri::new("asset://hero").unwrap();
-    assert_eq!(tree.resource_status(id), None);
-    assert!(mounted.force_pseudo(&mut tree, &mut store, id, Some(PseudoState::HOVERED)));
-    assert_eq!(tree.resource_status(id), Some(ResourceStatus::Loading));
-    assert_eq!(
-        mounted.asset_uri(&store, id, "texture"),
-        Some(hero.as_str())
-    );
-    assert!(mounted.force_pseudo(&mut tree, &mut store, id, None));
-    assert_eq!(tree.resource_status(id), None);
-    assert!(tree.texture_resource(id).is_none());
-
-    assert!(store.set_texture_resolution(&hero, TextureResolution::Ready(TextureId(9))));
-    assert!(store.set_typed(handle, TextureId(11)));
-    store.flush(&mut tree);
-    assert_eq!(tree.resource_status(id), None);
+    let options = OmegaMountOptions {
+        textures: &hero,
+        ..Default::default()
+    };
+    let mut mounted = prior.mount("Main", &mut tree, &mut store, options).unwrap();
+    let root = mounted.root();
+    let id = mounted.named_node("thumbnail").unwrap();
     assert!(matches!(
         tree.kind(id),
         Some(NodeKind::Sprite {
-            texture: TextureId(11),
+            texture: TextureId(9),
             ..
         })
     ));
-
-    assert!(store.set_typed(handle, TextureId(14)));
-    mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.resource_status(id), None);
+
+    mounted
+        .reload(&next, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mounted.root(), root);
+    assert_eq!(mounted.named_node("thumbnail"), Some(id));
+    assert_eq!(tree.kind(id), Some(&NodeKind::Box));
+    tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 80.0])));
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+    assert!(list.commands().is_empty());
+
+    let options = OmegaMountOptions {
+        textures: &replacement,
+        ..Default::default()
+    };
+    mounted
+        .reload(&next, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mounted.named_node("thumbnail"), Some(id));
+    tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 80.0])));
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
     assert!(matches!(
-        tree.kind(id),
-        Some(NodeKind::Sprite {
+        list.commands(),
+        [DrawCmd::Sprite {
             texture: TextureId(14),
             ..
-        })
+        }]
     ));
-    assert!(mounted.force_pseudo(&mut tree, &mut store, id, Some(PseudoState::HOVERED)));
-    assert_eq!(tree.resource_status(id), Some(ResourceStatus::Ready));
+}
 
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mounted,
-        parse_blueprint(
-            r#"@fret(1)
-template Main { sprite { key: "thumbnail"; texture: "rt://next" } }"#,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tree.children(mounted.root()), [id]);
-    assert_eq!(tree.resource_status(id), Some(ResourceStatus::Loading));
-    assert!(store.set_texture_resolution(&hero, TextureResolution::Error));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.resource_status(id), Some(ResourceStatus::Loading));
+#[test]
+fn render_target_resolution_accepts_only_render_target_schemes() {
+    let mut store = DataStore::new();
+    for uri in ["rt://preview", "scene://world"] {
+        let uri = AssetUri::new(uri).unwrap();
+        assert_eq!(
+            store.set_render_target_resolution(&uri, TextureResolution::Loading),
+            Some(false)
+        );
+        for resolution in [
+            TextureResolution::Ready(TextureId(11)),
+            TextureResolution::Error,
+            TextureResolution::Loading,
+        ] {
+            assert_eq!(
+                store.set_render_target_resolution(&uri, resolution),
+                Some(true)
+            );
+            assert_eq!(
+                store.set_render_target_resolution(&uri, resolution),
+                Some(false)
+            );
+        }
+    }
+    let image = AssetUri::new("asset://sprites/hero.png").unwrap();
+    assert_eq!(
+        store.set_render_target_resolution(&image, TextureResolution::Ready(TextureId(11))),
+        None
+    );
+    assert!(store.set_texture_resolution(&image, TextureResolution::Ready(TextureId(11))));
+    assert!(!store.set_texture_resolution(&image, TextureResolution::Ready(TextureId(11))));
 }

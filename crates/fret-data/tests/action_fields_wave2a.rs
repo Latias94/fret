@@ -181,7 +181,7 @@ fn untyped_actions_preserve_the_named_wrapper() {
 fn named_actions_encode_plain_runtime_objects_and_reject_other_wire_shapes() {
     let module = parse_blueprint(
         "@fret(1)\naction update(value: Int, width: Size, col: RowKey?) = \"host.update\"\n\
-         action update_one(value: Int)\naction note(Int?)\naction pause()\ntemplate Main {}",
+         action update_one(value: Int)\naction note(Int?)\naction pause()\nexport component Main() {}",
     )
     .unwrap()
     .compile(&[])
@@ -262,7 +262,7 @@ fn named_actions_encode_plain_runtime_objects_and_reject_other_wire_shapes() {
 
 #[test]
 fn size_is_a_schema_directed_positional_payload() {
-    let module = parse_blueprint("@fret(1)\naction resize(Size?)\ntemplate Main {}")
+    let module = parse_blueprint("@fret(1)\naction resize(Size?)\nexport component Main() {}")
         .unwrap()
         .compile(&[])
         .unwrap();
@@ -309,34 +309,40 @@ fn size_is_a_schema_directed_positional_payload() {
 }
 
 #[test]
-fn named_payload_signatures_check_the_wire_domain_and_field_limit() {
-    let source = r#"@fret(1)
-struct Shade { color: Color }
-enum ShadeChange { Added(Shade), Removed }
-action tint(palette: Map<List<ShadeChange?>>)
-template Main {}
-"#;
-    let error = parse_blueprint(source).unwrap().compile(&[]).unwrap_err();
-    assert!(
-        error.to_string().contains("no wire representation"),
-        "{error}"
-    );
+fn named_wire_payloads_check_the_json_domain_and_field_limit() {
+    // Color is an ABI type, but an untyped JSON envelope cannot encode it.
+    let value = object([(
+        "color",
+        UiValue::Color(fret_render::Color::from_srgb8(255, 0, 0, 255)),
+    )]);
+    let UiValue::Object(fields) = object([("palette", UiValue::List([value].into()))]) else {
+        unreachable!();
+    };
+    let envelope = ActionWireEnvelope {
+        action: "tint".into(),
+        payload: ActionWirePayload::Fields(fields),
+    };
+    assert!(envelope.to_json().is_err());
 
     for count in [1024, 1025] {
         let fields = (0..count)
-            .map(|i| format!("f{i}: Int"))
+            .map(|i| format!(r#""f{i}":{i}"#))
             .collect::<Vec<_>>()
-            .join(", ");
-        let source = format!("@fret(1)\naction update({fields})\ntemplate Main {{}}");
-        let linked = parse_blueprint(&source).unwrap().compile(&[]);
+            .join(",");
+        let wire = format!(r#"{{"action":"update","payload":{{"fields":{{{fields}}}}}}}"#);
+        let envelope = ActionWireEnvelope::from_json(&wire);
         if count == 1024 {
-            assert!(linked.is_ok(), "{linked:?}");
-        } else {
-            let error = linked.unwrap_err();
-            assert!(
-                error.to_string().contains("named payload field limit"),
-                "{error}"
+            let envelope = envelope.unwrap();
+            let ActionWirePayload::Fields(fields) = &envelope.payload else {
+                panic!("expected named payload");
+            };
+            assert_eq!(fields.len(), count);
+            assert_eq!(
+                ActionWireEnvelope::from_json(&envelope.to_json().unwrap()).unwrap(),
+                envelope
             );
+        } else {
+            assert!(envelope.is_err());
         }
     }
 }
@@ -344,13 +350,13 @@ template Main {}
 #[test]
 fn named_enum_cases_use_their_own_shape_inside_typed_collections() {
     let module = parse_blueprint(
-        "@fret(1)\nexport enum Drag { Idle, Message(String), Drop(src: RowKey, dst: Map<u64?>, width: Length) }\n\
-         action drag(List<Drag>)\ntemplate Main {}",
+        "@fret(1)\nexport enum Drag { Idle, Message(String), Drop(src: RowKey, dst: List<u64?>, width: Length) }\n\
+         action drag(List<Drag>)\nexport component Main() {}",
     )
     .unwrap()
     .compile(&[])
     .unwrap();
-    let wire = r#"{"action":"drag","payload":{"value":["Idle",{"Message":"hello"},{"Drop":{"fields":{"dst":{"$u64":{"$u64":"2"},"missing":null},"src":{"$u64":"1"},"width":"180px"}}}]}}"#;
+    let wire = r#"{"action":"drag","payload":{"value":["Idle",{"Message":"hello"},{"Drop":{"fields":{"dst":[{"$u64":"2"},null],"src":{"$u64":"1"},"width":"180px"}}}]}}"#;
     let decoded = ActionWireEnvelope::from_json_with_schema(wire, &module).unwrap();
     assert_eq!(
         decoded.payload,
@@ -366,7 +372,7 @@ fn named_enum_cases_use_their_own_shape_inside_typed_collections() {
                             ("src", UiValue::U64(1)),
                             (
                                 "dst",
-                                object([("$u64", UiValue::U64(2)), ("missing", UiValue::Null)])
+                                UiValue::List([UiValue::U64(2), UiValue::Null].into())
                             ),
                             ("width", UiValue::Length(Length::Px(180.0))),
                         ]),
@@ -379,11 +385,11 @@ fn named_enum_cases_use_their_own_shape_inside_typed_collections() {
     assert_eq!(decoded.to_json_with_schema(&module).unwrap(), wire);
     for invalid in [
         r#""Drop""#,
-        r#"{"Idle":{"fields":{"src":"a"}}}"#,
+        r#"{"Idle":{"fields":{"src":{"$u64":"1"}}}}"#,
         r#"{"Message":{"fields":{"value":"hello"}}}"#,
-        r#"{"Drop":{"src":"a","dst":{},"width":"180px"}}"#,
-        r#"{"Drop":{"fields":{"src":"a","dst":{},"width":"180px"},"value":0}}"#,
-        r#"{"Drop":{"fields":{"src":"a","dst":{},"width":"180px","extra":0}}}"#,
+        r#"{"Drop":{"src":{"$u64":"1"},"dst":[],"width":"180px"}}"#,
+        r#"{"Drop":{"fields":{"src":{"$u64":"1"},"dst":[],"width":"180px"},"value":0}}"#,
+        r#"{"Drop":{"fields":{"src":{"$u64":"1"},"dst":[],"width":"180px","extra":0}}}"#,
     ] {
         let json = format!(r#"{{"action":"drag","payload":{{"value":[{invalid}]}}}}"#);
         assert!(
@@ -394,47 +400,36 @@ fn named_enum_cases_use_their_own_shape_inside_typed_collections() {
 }
 
 #[test]
-fn action_codec_requires_one_positional_payload() {
-    for declaration in [
-        r#"action resize() @codec("length-text")"#,
-        r#"action resize(width: Length) @codec("length-text")"#,
-    ] {
-        let source = format!("@fret(1)\n{declaration}\ntemplate Main {{}}");
-        assert!(
-            parse_blueprint(&source)
-                .and_then(|source| source.compile(&[]))
-                .is_err(),
-            "{declaration}"
-        );
-    }
+fn positional_length_action_round_trips_from_an_event() {
     let module = parse_blueprint(
         r#"@fret(1)
-action resize(Length) @codec("length-text")
-template Main {
-    button { key: "resize"; on click => emit resize(100% - 2px) }
+action resize(Length)
+export component Main() {
+    button &resize { on click => emit resize(180px + 20px) }
 }
 "#,
     )
     .unwrap()
     .compile(&[])
     .unwrap();
-    let wire = r#"{"action":"resize","payload":{"value":"180px"}}"#;
-    let envelope = ActionWireEnvelope::from_json_with_schema(wire, &module).unwrap();
-    assert_eq!(envelope.payload, ActionWirePayload::Payload("180px".into()));
-    assert_eq!(envelope.to_json_with_schema(&module).unwrap(), wire);
-
+    let wire = r#"{"action":"resize","payload":{"value":"200px"}}"#;
+    let expected = UiValue::Length(Length::Px(200.0));
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
-    let mount = module
+    let mut mount = module
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-    let button = tree.find_by_key(mount.root(), "resize").unwrap();
+    let button = mount.named_node("resize").unwrap();
     assert!(tree.trigger(
         button,
         &fret_core::EventKind::Click,
         fret_core::ChangeSource::Programmatic
     ));
-    let actions = store.drain_actions(&mut tree);
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect();
     let [
         UiAction::Trigger {
             action, payload, ..
@@ -443,7 +438,7 @@ template Main {
     else {
         panic!("expected one resize action, got {actions:?}");
     };
-    let calc = UiValue::from("calc(100% - 2px)");
+    assert_eq!(payload.as_ref(), Some(&expected));
     let envelope = ActionWireEnvelope::from_action_with_schema(
         store.action_interner(),
         *action,
@@ -451,25 +446,23 @@ template Main {
         &module,
     )
     .unwrap();
-    let wire = envelope.to_json_with_schema(&module).unwrap();
+    assert_eq!(envelope.to_json_with_schema(&module).unwrap(), wire);
     assert_eq!(
-        wire,
-        r#"{"action":"resize","payload":{"value":"calc(100% - 2px)"}}"#
+        ActionWireEnvelope::from_json_with_schema(wire, &module).unwrap(),
+        envelope
     );
-    let decoded = ActionWireEnvelope::from_json_with_schema(&wire, &module).unwrap();
-    assert_eq!(decoded.payload, ActionWirePayload::Payload(calc));
 }
 
 #[test]
 fn named_actions_route_directly_from_shortcuts() {
     let source = r#"@fret(1)
-action resize(col: RowKey, width: Size) = "table.resize"
+action resize(col: String, width: Size) = "table.resize"
 action positional(Int) = "table.positional"
 const desired: Size = 180px
-keymap MainKeys {
+keymap {
     @shortcut("F2", resize(width: desired, col: "name"))
 }
-template Main { box { key: "scope"; key-context: "MainKeys"; focusable: true } }
+export component Main() { button &scope }
 "#;
     let blueprint = parse_blueprint(source).unwrap();
     assert!(blueprint.extract_manifest().is_ok());
@@ -483,7 +476,8 @@ template Main { box { key: "scope"; key-context: "MainKeys"; focusable: true } }
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
     let root = mount.root();
-    let scope = tree.find_by_key(root, "scope").unwrap();
+    let scope = mount.named_node("scope").unwrap();
+    tree.set_control_focus_mode(scope, Some(fret_core::FocusMode::All));
     assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, scope));
     assert!(
         tree.dispatch(
@@ -496,10 +490,15 @@ template Main { box { key: "scope"; key-context: "MainKeys"; focusable: true } }
         )
         .consumed
     );
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect();
     assert!(matches!(
-        tree.drain_actions().next(),
-        Some(UiAction::Trigger { action, payload: Some(payload), .. })
-            if action == resize && payload == object([
+        actions.as_slice(),
+        [UiAction::Trigger { action, payload: Some(payload), .. }]
+            if *action == resize && *payload == object([
                 ("col", "name".into()),
                 ("width", UiValue::Length(Length::Px(180.0))),
             ])
@@ -523,27 +522,26 @@ template Main { box { key: "scope"; key-context: "MainKeys"; focusable: true } }
 }
 
 #[test]
-fn named_actions_cannot_be_assigned_to_first_class_action_parameters() {
+fn static_action_names_are_not_first_class_values() {
     for use_site in [
-        "template Main { Consumer(callback: resize) }",
-        "template Main { Consumer(callback: (resize)) }",
-        r#"template Main { Consumer(callback: true ? "table.resize" : "fallback") }"#,
-        r#"const callback: Action<Value> = "table.resize""#,
-        r#"fn callback() -> Action<Value> = "table.resize""#,
+        "export component Main() { Consumer(callback: resize) }",
+        "export component Main() { Consumer(callback: (resize)) }",
+        "const callback: String = resize",
+        "fn callback() -> String = resize",
+        "export component Main() { button { on click => emit (resize)(width: 180px) } }",
     ] {
         let source = format!(
             r#"@fret(1)
 action resize(width: Size) = "table.resize"
-template Consumer {{ param callback: Action<Value>; box }}
+component Consumer(callback: String) {{ text(callback) }}
 {use_site}
 "#,
         );
-        let error = parse_blueprint(&source).unwrap().compile(&[]).unwrap_err();
         assert!(
-            error
-                .message
-                .contains("named-field action cannot be used as a first-class Action value"),
-            "{use_site}: {error}"
+            parse_blueprint(&source)
+                .and_then(|source| source.compile(&[]))
+                .is_err(),
+            "{use_site}"
         );
     }
 }

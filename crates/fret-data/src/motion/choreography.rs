@@ -48,7 +48,7 @@ pub(crate) enum Phase {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-enum Handoff {
+pub(crate) enum Handoff {
     #[default]
     Immediate,
     WaitExit,
@@ -56,18 +56,19 @@ enum Handoff {
 }
 
 #[derive(Debug)]
-struct Track {
-    site: SmolStr,
-    phase: Phase,
-    at: Duration,
-    duration: Duration,
-    curve: Curve,
-    kind: TrackKind,
+pub(crate) struct Track {
+    pub(crate) site: SmolStr,
+    pub(crate) phase: Phase,
+    pub(crate) at: Duration,
+    pub(crate) duration: Duration,
+    pub(crate) curve: Curve,
+    pub(crate) kind: TrackKind,
 }
 
 #[derive(Debug)]
-enum TrackKind {
+pub(crate) enum TrackKind {
     Play(Arc<[AuthoredTrack]>),
+    Samples(Vec<(MotionProperty, Vec<(f32, Pose)>)>),
     Transition(MotionProperty),
 }
 
@@ -76,12 +77,36 @@ enum TrackKind {
 pub(crate) struct MarkerId(usize);
 
 #[derive(Debug)]
-struct Marker {
+pub(crate) struct Marker {
     id: MarkerId,
-    track: Option<usize>,
-    at: Duration,
-    event: AuthoredMarkerEvent,
-    terminal: bool,
+    pub(crate) track: Option<usize>,
+    pub(crate) at: Duration,
+    pub(crate) event: AuthoredMarkerEvent,
+    pub(crate) terminal: bool,
+}
+
+impl Marker {
+    pub(crate) fn new(
+        track: Option<usize>,
+        at: Duration,
+        event: AuthoredMarkerEvent,
+        terminal: bool,
+    ) -> Self {
+        Self {
+            id: MarkerId(0),
+            track,
+            at,
+            event,
+            terminal,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AbiEdge {
+    pub(crate) handoff: Handoff,
+    pub(crate) tracks: Vec<Track>,
+    pub(crate) markers: Vec<Marker>,
 }
 
 /// Handle index built from the complete template body, before any edge is linked.
@@ -150,6 +175,53 @@ pub(crate) struct Program {
 }
 
 impl Program {
+    pub(crate) fn from_verified_edges(
+        cases: usize,
+        matrix: Vec<Option<usize>>,
+        edges: Vec<AbiEdge>,
+    ) -> Self {
+        let mut program = Self {
+            cases: (0..cases)
+                .map(|index| (index.to_string().into(), index))
+                .collect(),
+            edges: matrix
+                .into_iter()
+                .enumerate()
+                .filter(|(slot, _)| slot / cases != slot % cases)
+                .map(|(_, edge)| edge.and_then(|id| NonZeroU32::new(id as u32 + 1)))
+                .collect(),
+            handoffs: Vec::with_capacity(edges.len()),
+            edge_tracks: Vec::with_capacity(edges.len()),
+            edge_markers: Vec::with_capacity(edges.len()),
+            tracks: Vec::new(),
+            markers: Vec::new(),
+            span: SourceSpan::default(),
+        };
+        for AbiEdge {
+            handoff,
+            tracks,
+            markers,
+        } in edges
+        {
+            let first_track = program.tracks.len();
+            let first_marker = program.markers.len();
+            program.tracks.extend(tracks);
+            program
+                .markers
+                .extend(markers.into_iter().enumerate().map(|(index, mut marker)| {
+                    marker.id = MarkerId(first_marker + index);
+                    marker.track = marker.track.map(|track| first_track + track);
+                    marker
+                }));
+            program.handoffs.push(handoff);
+            program.edge_tracks.push(first_track..program.tracks.len());
+            program
+                .edge_markers
+                .push(first_marker..program.markers.len());
+        }
+        program
+    }
+
     pub(crate) fn remaining(&self, limits: Limits) -> Limits {
         Limits {
             edge_slots: limits.edge_slots - self.edges.len() - 2 * self.cases.len(),
@@ -484,13 +556,15 @@ fn edge_slot(count: usize, from: usize, to: usize) -> Option<usize> {
 
 impl TrackKind {
     fn properties(&self) -> impl Iterator<Item = MotionProperty> + '_ {
-        let (transition, frames) = match self {
-            Self::Transition(property) => (Some(*property), &[][..]),
-            Self::Play(frames) => (None, frames.as_ref()),
+        let (transition, frames, sampled) = match self {
+            Self::Transition(property) => (Some(*property), &[][..], &[][..]),
+            Self::Play(frames) => (None, frames.as_ref(), &[][..]),
+            Self::Samples(sampled) => (None, &[][..], sampled.as_slice()),
         };
         transition
             .into_iter()
             .chain(frames.iter().map(|track| track.property))
+            .chain(sampled.iter().map(|(property, _)| *property))
     }
 }
 

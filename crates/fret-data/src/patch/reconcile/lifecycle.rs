@@ -11,7 +11,13 @@ impl MountedBlueprint {
         self.check_owner(tree, store)?;
         if store.mount_changes(self.token).is_none() {
             self.retire_if_lost(tree, store);
-            return Ok(FlushStats::default());
+            return if report_missing_root {
+                self.ensure_mounted(store)
+                    .map(|()| FlushStats::default())
+                    .map_err(Into::into)
+            } else {
+                Ok(FlushStats::default())
+            };
         }
         if let Err(error) = self.ensure_root(tree) {
             self.retire_if_lost(tree, store);
@@ -113,24 +119,6 @@ impl MountedBlueprint {
         self.exiting.clear();
         self.exit_paint.clear();
         self.deferred_presence.clear();
-    }
-
-    pub(super) fn retire_removed_child(
-        tree: &UiTree,
-        store: &mut DataStore,
-        root: NodeId,
-        token: MountToken,
-    ) {
-        debug_assert!(tree.kind(root).is_none());
-        let nodes = store.take_tracked_mount_nodes(token);
-        let changes = store.mount_changes_mut(token);
-        for (node, host_container) in nodes {
-            changes.remove(node, host_container);
-        }
-        store.preserve_unmount_edits(tree, token);
-        let mut changes = store.remove_mount(token).expect("registered mount root");
-        store.record_retired_delta(token, changes.take_delta());
-        store.remove_surface_environment(tree.id(), root);
     }
 
     pub(super) fn refresh_retired_layers(&mut self, tree: &UiTree, store: &mut DataStore) {

@@ -26,6 +26,31 @@ use crate::typecheck::{
 
 const NO_DAG: u32 = u32::MAX;
 
+pub(super) fn node_sources(
+    program: &LinkedProgram,
+    checked: &Checked,
+) -> Result<Vec<crate::NodeSource>, LoadError> {
+    let mut sources = Vec::new();
+    for (id, owner) in checked.owners.iter().enumerate().filter(|(_, owner)| {
+        owner.kind == DagOwnerKind::AppComponent && owner.node.kind() == K::Component
+    }) {
+        let id = u16::try_from(id).map_err(|_| CAPACITY)?;
+        let module = program.modules.get(owner.module).ok_or(INVALID)?;
+        for (record, node) in tree_nodes(&owner.node).enumerate() {
+            if node.kind() == K::Node {
+                let range = node.range();
+                sources.push(crate::NodeSource {
+                    owner: id,
+                    record: count(record)?,
+                    path: module.path.clone(),
+                    span: (range.start, range.end),
+                });
+            }
+        }
+    }
+    Ok(sources)
+}
+
 pub(super) fn templates(
     checked: &Checked,
     types: &EncodedTypes,
@@ -350,7 +375,8 @@ pub(super) fn overrides(
         for track in tracks {
             write_track(&mut bytes, id, track);
         }
-        Tree::new(checked, id, &part.body, &bindings)?.write(&mut bytes, strings, &part.body)?;
+        Tree::new(checked, types, id, &part.body, &bindings)?
+            .write(&mut bytes, strings, &part.body)?;
         rom.write_bindings(&mut bytes, strings, &bindings)?;
     }
     Ok(Section {
@@ -429,7 +455,11 @@ impl Rom<'_> {
         bytes.extend_from_slice(&[owner.kind as u8, 0]);
         bytes.extend_from_slice(&strings.id(&owner.name)?.to_le_bytes());
         bytes.extend_from_slice(&count(bindings.len())?.to_le_bytes());
-        Tree::new(self.checked, id, &owner.node, &bindings)?.write(bytes, strings, &owner.node)?;
+        Tree::new(self.checked, self.types, id, &owner.node, &bindings)?.write(
+            bytes,
+            strings,
+            &owner.node,
+        )?;
         self.write_bindings(bytes, strings, &bindings)
     }
 
@@ -498,6 +528,7 @@ fn node_site(node: &SyntaxNode) -> NodeSite {
 
 struct Tree<'a> {
     checked: &'a Checked,
+    types: &'a EncodedTypes,
     owner: u16,
     bindings: &'a [&'a ValueBinding],
     bindings_by_span: BTreeMap<u32, Vec<u32>>,
@@ -507,6 +538,7 @@ struct Tree<'a> {
 impl<'a> Tree<'a> {
     fn new(
         checked: &'a Checked,
+        types: &'a EncodedTypes,
         owner: u16,
         root: &SyntaxNode,
         bindings: &'a [&'a ValueBinding],
@@ -524,6 +556,7 @@ impl<'a> Tree<'a> {
             .collect::<Result<_, LoadError>>()?;
         Ok(Self {
             checked,
+            types,
             owner,
             bindings,
             bindings_by_span,
@@ -558,14 +591,20 @@ impl<'a> Tree<'a> {
         if !is_rom_node(node) {
             return Ok(0);
         }
-        let symbol = node_symbol(node);
+        let symbol = self
+            .checked
+            .emit_targets
+            .get(&(self.owner, node.range().start))
+            .filter(|_| node.kind() == K::EmitOp)
+            .cloned()
+            .or_else(|| node_symbol(node));
         let handle = ast::child::<ast::Ref>(node).and_then(|r| r.name());
         let refs = self
             .bindings_by_span
             .get(&node.range().start)
             .map_or(&[][..], Vec::as_slice);
         let mut payload = Vec::new();
-        let flags = self.node_payload(node, &mut payload)?;
+        let flags = self.node_payload(node, strings, &mut payload)?;
 
         // Preorder record: kind, binding count, subtree record count, name and handle
         // string IDs, flags, payload word count, local binding indices, then payload.
@@ -624,7 +663,12 @@ impl<'a> Tree<'a> {
             .map_or(NO_RECORD, |child| self.record(&child))
     }
 
-    fn node_payload(&self, node: &SyntaxNode, payload: &mut Vec<u32>) -> Result<u16, LoadError> {
+    fn node_payload(
+        &self,
+        node: &SyntaxNode,
+        strings: &mut Strings,
+        payload: &mut Vec<u32>,
+    ) -> Result<u16, LoadError> {
         let flags = match node.kind() {
             K::IfNode | K::IfHandler => {
                 let cond = ast::child::<ast::IfCond>(node).ok_or(INVALID)?;
@@ -657,16 +701,104 @@ impl<'a> Tree<'a> {
             }
             K::ForNode => {
                 let source = ast::child::<ast::ForSource>(node).ok_or(INVALID)?;
+                let mut identity = Blake3Hasher::new();
+                hash_syntax(source.syntax(), &mut identity);
+                let identity = identity.finalize();
+                let &[item, index] = self
+                    .checked
+                    .loop_slots
+                    .get(&(self.owner, node.range().start))
+                    .ok_or(INVALID)?;
                 payload.extend([
                     self.dag(source.syntax(), "for"),
                     self.dag(source.syntax(), "key"),
                     self.child_record(node, &[K::Body]),
+                    item.map_or(NO_RECORD, u32::from),
+                    index.map_or(NO_RECORD, u32::from),
+                    u32::from_le_bytes(identity[..4].try_into().map_err(|_| INVALID)?),
+                    u32::from_le_bytes(identity[4..8].try_into().map_err(|_| INVALID)?),
                 ]);
                 u16::from(source.virtualization().is_some())
             }
             K::WhenBlock => {
                 payload.push(self.dag(node, "when"));
                 0
+            }
+            K::FillArg => {
+                if let Some(&(field, slot)) = self
+                    .checked
+                    .fill_arguments
+                    .get(&(self.owner, node.range().start))
+                {
+                    payload.extend([u32::from(field), u32::from(slot)]);
+                }
+                0
+            }
+            K::BindField => {
+                if let Some(&(field, slot)) = self
+                    .checked
+                    .event_bindings
+                    .get(&(self.owner, node.range().start))
+                {
+                    payload.extend([u32::from(field), u32::from(slot)]);
+                }
+                0
+            }
+            K::Event => {
+                let fields = self
+                    .checked
+                    .event_signatures
+                    .get(&(self.owner, node.range().start))
+                    .ok_or(INVALID)?;
+                for (name, ty) in fields {
+                    payload.push(
+                        name.as_deref()
+                            .map_or(Ok(NO_RECORD), |name| strings.id(name))?,
+                    );
+                    payload.push(u32::from(self.types.id(*ty).ok_or(INVALID)?));
+                }
+                0
+            }
+            K::SetOp => {
+                let target = ast::SetOp::cast(node.clone())
+                    .and_then(|set| set.target())
+                    .ok_or(INVALID)?;
+                payload.extend([self.dag(node, "set"), self.dag(target.syntax(), "place")]);
+                0
+            }
+            K::EmitOp => {
+                let emit = ast::EmitOp::cast(node.clone()).ok_or(INVALID)?;
+                if let Some(target) = emit.channel_target() {
+                    payload.push(self.dag(node, "write_intent"));
+                    payload.extend(
+                        target
+                            .places()
+                            .map(|place| self.dag(place.syntax(), "place")),
+                    );
+                    1
+                } else {
+                    for argument in emit.arguments() {
+                        let span = argument.syntax().range().start;
+                        let binding = self
+                            .bindings_by_span
+                            .get(&span)
+                            .and_then(|refs| refs.first())
+                            .and_then(|&id| self.bindings.get(id as usize))
+                            .ok_or(INVALID)?;
+                        payload.extend([
+                            binding.dag,
+                            u32::from(binding.slot.ok_or(INVALID)?),
+                            argument.key().map_or(Ok(NO_RECORD), |key| {
+                                strings.id(key.identifier().ok_or(INVALID)?.text())
+                            })?,
+                        ]);
+                    }
+                    u16::from(
+                        self.checked
+                            .named_emits
+                            .contains(&(self.owner, node.range().start)),
+                    ) << 1
+                }
             }
             K::SkinSpread => {
                 let key = (self.owner, node.range().start);
@@ -675,6 +807,47 @@ impl<'a> Tree<'a> {
             }
             K::Choreo => {
                 payload.push(self.dag(node, "choreography"));
+                let condition = ast::Choreo::cast(node.clone())
+                    .and_then(|choreo| choreo.condition())
+                    .ok_or(INVALID)?;
+                let mut hash = Blake3Hasher::new();
+                hash_syntax(condition.syntax(), &mut hash);
+                let digest = hash.finalize();
+                for bytes in digest.as_chunks::<4>().0.iter().take(2) {
+                    payload.push(u32::from_le_bytes(*bytes));
+                }
+                0
+            }
+            K::EdgeStates => {
+                if let Some(states) = self
+                    .checked
+                    .choreography_states
+                    .get(&(self.owner, node.range().start))
+                {
+                    payload.extend(states);
+                    0
+                } else {
+                    1
+                }
+            }
+            K::Handoff => {
+                let value = ast::Handoff::cast(node.clone())
+                    .and_then(|h| h.value())
+                    .ok_or(INVALID)?;
+                match value.member().ok_or(INVALID)?.text() {
+                    "immediate" => 0,
+                    "wait_exit" => 1,
+                    "overlap" => {
+                        payload.push(self.dag(node, "overlap"));
+                        2
+                    }
+                    _ => return Err(INVALID),
+                }
+            }
+            K::MotionCue => {
+                let cue = ast::MotionCue::cast(node.clone()).ok_or(INVALID)?;
+                let arg = cue.arguments().next().ok_or(INVALID)?;
+                payload.extend([self.dag(arg.syntax(), "cue"), self.dag(node, "delay")]);
                 0
             }
             K::Property
@@ -701,17 +874,67 @@ impl<'a> Tree<'a> {
                 }
                 0
             }
-            K::Node => self.render_payload(&ast::Node::cast(node.clone()).ok_or(INVALID)?, payload),
-            K::Param => ast::Param::cast(node.clone()).map_or(0, param_flags),
+            K::Node => {
+                let flags =
+                    self.render_payload(&ast::Node::cast(node.clone()).ok_or(INVALID)?, payload);
+                if let Some(ports) = self
+                    .checked
+                    .output_reads
+                    .get(&(self.owner, node.range().start))
+                {
+                    for (name, port) in ports {
+                        payload.extend([
+                            strings.id(name)?,
+                            u32::from(port.slot),
+                            u32::from(self.types.id(port.ty).ok_or(INVALID)?),
+                        ]);
+                    }
+                }
+                flags
+            }
+            K::Param => {
+                if let Some(&slot) = self
+                    .checked
+                    .component_parameters
+                    .get(&(self.owner, node.range().start))
+                {
+                    payload.push(u32::from(slot));
+                }
+                ast::Param::cast(node.clone()).map_or(0, param_flags)
+            }
             K::Binding => ast::Binding::cast(node.clone())
                 .map_or(0, |binding| binding_flags(binding.mode(), binding.policy())),
-            K::Provide => ast::Provide::cast(node.clone())
-                .map_or(0, |provide| binding_flags(provide.binding_mode(), None)),
-            K::Consume => u16::from(
-                ast::Consume::cast(node.clone()).is_some_and(|consume| consume.is_inout()),
-            ),
+            K::Provide | K::Consume => {
+                let &(context, slot) = self
+                    .checked
+                    .context_records
+                    .get(&(self.owner, node.range().start))
+                    .ok_or(INVALID)?;
+                payload.push(u32::from(context));
+                payload.extend(slot.map(u32::from));
+                if let Some(provide) = ast::Provide::cast(node.clone()) {
+                    binding_flags(provide.binding_mode(), None)
+                } else {
+                    u16::from(
+                        ast::Consume::cast(node.clone()).is_some_and(|consume| consume.is_inout()),
+                    )
+                }
+            }
             K::PartSpec => {
-                u16::from(ast::PartSpec::cast(node.clone()).is_some_and(|part| part.is_exported()))
+                let part = ast::PartSpec::cast(node.clone()).ok_or(INVALID)?;
+                if let Some(inner) = part.inner_part().and_then(|part| part.identifier()) {
+                    payload.push(strings.id(inner.text())?);
+                }
+                u16::from(part.is_exported())
+            }
+            K::ExportPart => {
+                let part = ast::ExportPart::cast(node.clone()).ok_or(INVALID)?;
+                let inner = part
+                    .inner_part()
+                    .and_then(|part| part.identifier())
+                    .ok_or(INVALID)?;
+                payload.push(strings.id(inner.text())?);
+                1
             }
             _ => 0,
         };
@@ -816,6 +1039,20 @@ impl<'a> Tree<'a> {
     }
 }
 
+fn hash_syntax(node: &SyntaxNode, hash: &mut Blake3Hasher) {
+    for child in node.children_with_tokens() {
+        match child {
+            fret_syntax::SyntaxElement::Node(node) => hash_syntax(&node, hash),
+            fret_syntax::SyntaxElement::Token(token) if !token.kind().is_trivia() => {
+                hash.update(&(token.kind() as u16).to_le_bytes());
+                hash.update(&(token.text().len() as u32).to_le_bytes());
+                hash.update(token.text().as_bytes());
+            }
+            _ => (),
+        }
+    }
+}
+
 const RENDER_COMPONENT: u16 = 1 << 0;
 const RENDER_TEXT: u16 = 1 << 1;
 const RENDER_SECRET: u16 = 1 << 2;
@@ -874,6 +1111,14 @@ fn binding_flags(mode: Option<ast::BindingMode>, policy: Option<ast::Policy>) ->
 fn node_symbol(node: &SyntaxNode) -> Option<String> {
     if node.kind() == K::SkinSpread {
         return None;
+    }
+    if let Some(on) = ast::On::cast(node.clone()) {
+        return on.event()?.identifier().map(|name| name.text().to_owned());
+    }
+    if let Some(arg) = ast::SlotHeadArg::cast(node.clone())
+        && let Some(part) = arg.part().and_then(|key| key.identifier())
+    {
+        return Some(part.text().to_owned());
     }
     ast::child::<ast::Name>(node)
         .map(|value| name(&value))
@@ -1018,7 +1263,7 @@ fn motion(
                 track.key = blake3_64(frame.name.as_bytes());
             } else if let Some(property) = t.property().and_then(|key| key.identifier()) {
                 track.flags |= MOTION_TRANSITION;
-                track.key = blake3_64(property.text().as_bytes());
+                track.key = blake3_64(format!(".{}", property.text()).as_bytes());
             }
             for field in t.fields() {
                 if let (Some(k), Some(value)) = (field.key(), field.value()) {

@@ -183,7 +183,11 @@ impl Checker<'_> {
             let abi = ExportedTokenAbi {
                 slot_type_tag: tag,
                 type_abi_hash: if tag == SLOT_TYPE_TAG_DISCRETE_ENUM {
-                    self.checked.types.abi_hash(ty)
+                    let nominal = self.checked.types.get(ty)?;
+                    discrete_enum_abi_hash(
+                        &nominal.name,
+                        nominal.members.iter().map(|(name, _)| name.as_str()),
+                    )?
                 } else {
                     0
                 },

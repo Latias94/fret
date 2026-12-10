@@ -1,77 +1,61 @@
 @fret(1)
-import "button.fret"
-import "overlay_motion.fret"
-import "@fret-ui/icons/index.fret" as icons
 
-layer components {
-    style (.app-tooltip) { align-items: "start"; pointer-filter: "ignore-self"; }
-    style (.app-tooltip.custom-trigger) { align-self: "start"; }
-    style (.app-tooltip-panel) { padding: $(space.sm); gap: 0px; pointer-filter: "ignore-tree"; }
-    style (.app-hover-card) { min-width: 0px; align-items: "start"; }
-    style (.app-hover-card-panel) { gap: $(space.sm); padding: $(space.md); }
+tokens TooltipTokens as tip {
+    surface: Color = #583734
+    ink: Color = #f4e2cf
+    muted: Color = #bfaba1
 }
 
-export template Tooltip {
-    param trigger_label: String = "Help"
-    param message: String = ""
-    forward root: Props<Layout, Paint, A11y>
-    if (message != "") {
-        tooltip &tooltip @part(root) @class(custom-trigger, has_slot("trigger")) ...root { key: "tooltip";
-            class: "app-tooltip"; trigger-wrapper: has_slot("trigger");
-            if (has_slot("trigger")) {
-                slot trigger(anchor: true, part: trigger, handle: tooltip_anchor, tooltip_text: message)
-            } else {
-                TooltipTrigger(label: trigger_label)
-            }
-            text &tooltip_panel @part(content) { key: "tooltip_panel";
-                class: "app-overlay-surface app-overlay-description app-tooltip-panel"
-                max-width: min(272px, $(env.vw) - 2 * $(space.lg))
-                value: message
-            }
-        }
-    } else {
-        box &tooltip @part(root) @class(custom-trigger, has_slot("trigger")) ...root { key: "tooltip";
-            class: "app-tooltip";
+skin OverlayPanel {
+    w: clamp(0dp, .fit, 272dp)
+    pad: 8dp
+    gap: 4dp
+    bg: $tip.surface
+    radius: 6dp
+}
+
+export component Tooltip(message: String = "", trigger_label: String = "Help", open: Bool = false)
+wraps headless::Tooltip {
+    stack &tooltip(w: 320dp, h: 160dp) @portal_host(space: .local, clip: .panel, modal: .local) {
+        row &tooltip_trigger(w: 88dp, h: 44dp, align_y: .center, hit: .opaque, a11y_label: trigger_label) as part trigger {
             slot trigger(tooltip_text: message) {
-                TooltipTrigger(label: trigger_label)
+                text(trigger_label, color: $tip.ink)
+            }
+        }
+        if open && message != "" {
+            col &tooltip_panel(skin: OverlayPanel, hit: .none)
+                @portal(to: &tooltip)
+                @anchor_to(&tooltip_trigger, placement: .bottom_start, collision: .flip_shift) as part content {
+                text &tooltip_message(message, color: $tip.ink)
             }
         }
     }
 }
 
-template TooltipTrigger {
-    param label: String
-    box &tooltip_trigger @part(trigger) { key: "tooltip_trigger";
-        class: "app-button app-button-text"; focusable: true; labelled-by: &tooltip_label;
-        icons::Icon(path: $(icons::icon.info), size: 14px) { root {
-            color: $(text.muted); pointer-filter: "ignore-tree";
-        } }
-        text &tooltip_label @part(label) { key: "tooltip_label";
-            class: "app-button-text"; value: label; pointer-filter: "ignore-tree";
-        }
-    }
-}
+export component HoverCard(
+    title: String = "Details",
+    description: String = "",
+    delay: Duration = 400ms,
+    open: Bool = false,
+) wraps headless::HoverCard {
+    out open_delay: Duration = delay
 
-export template HoverCard {
-    param trigger_label: String = "Preview"
-    param title: String = "Details"
-    param description: String = ""
-    param delay: Duration = 400ms
-    forward root: Props<Layout, Paint, A11y>
-    hover_card &hover_card ...root { key: "hover_card";
-        class: "app-hover-card"; delay: delay;
-        slot trigger {
-            Button(part: "trigger", variant: "outline", size: "sm", label: trigger_label)
-        }
-        box &hover_card_panel @part(content) { key: "hover_card_panel";
-            class: "app-overlay-surface app-overlay-motion app-overlay-motion-anchored app-hover-card-panel"
-            width: min(272px, $(env.vw) - 2 * $(space.lg))
-            labelled-by: &hover_card_title; described-by: &hover_card_description;
-            text &hover_card_title @part(title) { key: "hover_card_title";  class: "app-overlay-title"; value: title; }
-            if (description != "") {
-                text &hover_card_description @part(description) { key: "hover_card_description";  class: "app-overlay-description"; value: description; }
+    stack &hover_card(w: 320dp, h: 160dp) @portal_host(space: .local, clip: .panel, modal: .local) {
+        row &hover_card_trigger(w: 100dp, h: 44dp, align_y: .center, hit: .opaque, a11y_label: "Preview") as part trigger {
+            slot trigger {
+                text("Preview", color: $tip.ink)
             }
-            slot default
+        }
+        if open {
+            col &hover_card_panel(skin: OverlayPanel)
+                @portal(to: &hover_card)
+                @anchor_to(&hover_card_trigger, placement: .bottom_start, collision: .flip_shift) as part content {
+                text &hover_card_title(title, color: $tip.ink)
+                if description != "" {
+                    text &hover_card_description(description, color: $tip.muted)
+                }
+                slot
+            }
         }
     }
 }

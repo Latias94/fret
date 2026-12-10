@@ -168,10 +168,11 @@ impl UiTree {
     }
 
     pub(crate) fn has_anchored_omega_portal(&self, root: NodeId) -> bool {
-        self.layout
-            .overlays
-            .get(root)
-            .is_some_and(|overlay| overlay.anchor.is_some())
+        self.omega_anchor_target(root).is_some()
+    }
+
+    pub(crate) fn omega_anchor_target(&self, root: NodeId) -> Option<NodeId> {
+        Some(self.layout.overlays.get(root)?.anchor?.target)
     }
 
     pub(crate) fn omega_anchor_is_live(&self, root: NodeId) -> bool {

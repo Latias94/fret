@@ -1,469 +1,234 @@
-use fret_core::{ChangeSource, EditMode, EditPhase, NodeKind, UiTree};
-use fret_data::{
-    DataStore, SandboxPolicy, UiValue, ValueKey, parse_blueprint,
-    patch::{
-        CompiledIr, CompiledModule, CustomTagSpec, MountOptions, VirtualAdapterSnapshot,
-        VirtualAdapters, VirtualRowSize,
-    },
-    schema::{
-        AdapterDescriptor, AdapterTopology, ControlPortSpec, EngineRegistryPins, PartRole,
-        PartSpec, PortDomainSpec, PortKind, PropSpec, PropType, PropertyCoercion,
-        PropertyCoercionSpec, ResetSpec, VirtualSourcePolicy,
-    },
+use fret_compiler::{CompileOptions, CompileOutput, MemoryPackageFs, Severity, compile_package};
+use fret_core::{
+    ChangeSource, CommitPolicy, EditMode, EditPhase, FocusMode, NodeKind, UiAction, UiTree,
+    ValueEdit,
+    layout::{DisplayMode, Overflow},
+    semantics::{SemanticsNode, SemanticsRole},
 };
+use fret_data::{
+    DataStore, UiValue,
+    omega::{OmegaBundle, OmegaMountOptions},
+    patch::CustomTagSpec,
+    schema::PartSpec,
+};
+use fret_loader::{MountProfile, blake3_64};
 
-const NUMBER: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
-const ROW_KEY: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
-const TAGS: &[CustomTagSpec] = &[
-    CustomTagSpec::new("third_party_scrubber", &[])
-        .with_properties(&[
-            NUMBER.value_properties()[0],
-            NUMBER.value_properties()[1],
-            PropSpec::new("whole", PropType::Bool),
-            PropSpec::new("can-clear", PropType::Bool),
-        ])
-        .with_control_metadata(&[NUMBER], &[])
-        .with_port_domains(&[PortDomainSpec::new("value")
-            .with_integer_prop("whole")
-            .with_nullable_prop("can-clear")])
-        .with_projected_contract("third-party", 1),
-    CustomTagSpec::new("third_party_tooltip", &[])
-        .with_parts(&[PartSpec::required("opener")
-            .with_max_count(1)
-            .with_role(PartRole::Decorator)
-            .with_routes(&["context"])])
-        .with_root_part(PartRole::Primary, &["context"])
-        .with_properties(&[PropSpec::new("inset-px", PropType::Scalar)])
-        .with_property_coercions(&[PropertyCoercionSpec::new(
-            "tip-inset",
-            "inset-px",
-            PropertyCoercion::LengthPxToF64,
-        )])
-        .with_projected_contract("third-party", 1),
-    CustomTagSpec::new("third_party_tree", &[])
-        .with_properties(&[
-            ROW_KEY.value_properties()[0],
-            ROW_KEY.value_properties()[1],
-            PropSpec::new("item-view", PropType::Text),
-        ])
-        .with_control_metadata(&[ROW_KEY], &[])
-        .with_port_domains(&[PortDomainSpec::new("value").with_row_key()])
-        .with_template_ref_props(&["item-view"])
-        .with_projected_contract("third-party", 1),
-    CustomTagSpec::new("third_party_table", &[])
-        .with_properties(&[
-            PropSpec::new("placement-inset", PropType::Length),
-            PropSpec::new("backdrop-blur", PropType::Length),
-        ])
-        .with_virtual_source_policy(VirtualSourcePolicy::SlotThenRows {
-            slot: "tile",
-            rows: "items",
-        })
-        .with_adapters(table_adapters)
-        .with_projected_contract("third-party", 1),
-    CustomTagSpec::new("third_party_hold", &[])
-        .with_properties(&[PropSpec::new("wait-ms", PropType::Scalar)])
-        .with_property_coercions(&[PropertyCoercionSpec::new(
-            "wait",
-            "wait-ms",
-            PropertyCoercion::DurationToMs,
-        )])
-        .with_reset_contract(ResetSpec {
-            id: "third-party.reset",
-            revoke: &["input"],
-            restore: &["local"],
-        })
-        .with_projected_contract("third-party", 1),
-];
-
-fn table_adapters() -> Vec<AdapterDescriptor> {
-    vec![AdapterDescriptor {
-        id: "third-party.rows".into(),
-        viewport: "root".into(),
-        topology: AdapterTopology::Bounded,
-        dimensions: 1,
-        capacity: 2,
-        row_type: Some("String".into()),
-        cell_type: None,
-        writable_fields: Default::default(),
-        reset: "third-party.reset".into(),
-        lease: "third-party.lease".into(),
-    }]
-}
+const TAG: CustomTagSpec = CustomTagSpec::new("acme_scrubber", &[])
+    .with_parts(&[PartSpec::required("track").with_max_count(1)])
+    .with_default_kind(|| NodeKind::Text(Default::default()))
+    .with_default_focusable(true)
+    .with_default_overflow(Overflow::Clip, Overflow::Visible)
+    .with_default_semantics(|| {
+        let mut semantics = SemanticsNode::default();
+        semantics.role = SemanticsRole::Slider;
+        semantics.label = Some("Acme scrubber".into());
+        semantics
+    })
+    .with_projected_contract("acme", 1);
 
 const SOURCE: &str = r#"@fret(1)
-extern readonly caption: String = "host.caption"
-extern readonly hold_time: Duration = "host.hold"
-state amount: Int = 2
-state optional: Number? = 3.0
-state selected: RowKey = 1
+extern value: Number = "editor.value"
+extern readonly caption: String = "editor.caption"
 
-template ItemView { text { value: caption; } }
-template Main {
-    button &button { key: "button"; }
-    text_input &editor { key: "editor"; }
-    box &surface { key: "surface"; }
-    third_party_tooltip &tip @attach-to(&button, route: context) { key: "tip"; tip-inset: 3px; }
-    third_party_tooltip @attach-to(&tip, route: context) { key: "cascade"; }
-    third_party_tooltip @attach-to(&editor) {}
-    third_party_tooltip @attach-to(&surface) {}
-    third_party_scrubber { key: "count"; whole: true; value <=> amount; }
-    third_party_scrubber { key: "optional"; can-clear: true; value <=> optional; }
-    third_party_tree { key: "picker"; item-view: "ItemView"; value <=> selected; }
-    third_party_table @virtual(adapter: "third-party.rows") {
-        key: "rows"
-        placement-inset: 7px
-        backdrop-blur: 2px
-        for row @virtual(adapter: "third-party.rows", capacity: 2) {
-            third_party_hold { wait: hold_time; text { value: row; } }
+component Scrubber(inout! amount: Number, title: String = "Level") wraps acme::Scrubber {
+    acme_scrubber(value <=> amount using .enter) {
+        row as part track {
+            slot label { text("Track") }
         }
     }
+}
+
+export component Main() {
+    Scrubber &control(amount <=> value) {
+        fill label { text &label("Caller track") }
+    }
+    text &mirror(caption)
 }
 "#;
 
-fn pins() -> EngineRegistryPins {
-    let digest = "0".repeat(64);
-    EngineRegistryPins {
-        intrinsics: digest.clone(),
-        codecs: digest.clone(),
-        directives: digest.clone(),
-        capabilities: digest.clone(),
-        reflection: digest,
-    }
+fn compile(source: &str) -> CompileOutput {
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
+        "[package]\nname = 'custom_controls'\nversion = '1.0.0'\nrole = 'app'\nentry = 'main.fret'\n",
+    );
+    fs.insert_text("main.fret", source);
+    compile_package(&fs, "", None, &CompileOptions::default())
 }
 
-fn round_trip(program: &CompiledModule) -> std::sync::Arc<CompiledModule> {
-    let manifest = program.engine_schema_manifest(1, pins()).unwrap();
-    let (ir, _) = program.compiled_ir().unwrap();
-    let bytes = ir.to_fretb(&manifest, program.custom_tags()).unwrap();
-    CompiledIr::load_fretb(
-        &bytes,
-        &manifest,
-        program.custom_tags(),
-        &SandboxPolicy::trusted(),
-        None,
-    )
-    .unwrap()
+fn bundle(source: &str) -> OmegaBundle {
+    let output = compile(source);
+    let bytes = output
+        .fretb
+        .unwrap_or_else(|| panic!("{:#?}", output.diagnostics));
+    OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap()
 }
 
-fn adapters() -> VirtualAdapters {
-    let mut adapters = VirtualAdapters::default();
-    adapters
-        .insert(
-            "third-party.rows",
-            VirtualAdapterSnapshot::new(
-                1,
-                1,
-                vec![(ValueKey::U64(1), "adapter row".into())],
-                0..1,
-                VirtualRowSize::Fixed(20.0),
-            )
-            .unwrap(),
+#[test]
+fn third_party_registration_projects_its_defaults_parts_and_write_channel() {
+    let bundle = bundle(SOURCE);
+    let bus = bundle.host_bus().unwrap();
+    assert_eq!(bus.header.control_wrap_count, 1);
+    let wrap = bus.control_wrap(0).unwrap();
+    assert_eq!(wrap.controller_tag_hash, blake3_64(b"acme::Scrubber"));
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let value = store.path("editor.value");
+    let caption = store.path("editor.caption");
+    let unrelated = store.path("editor.unrelated");
+    assert!(store.set(value, 2.0.into()));
+    assert!(store.set(caption, "Timeline".into()));
+    assert!(store.set(unrelated, 91.0.into()));
+    let paths = [value, caption];
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            OmegaMountOptions {
+                extern_paths: &paths,
+                tags: &[TAG],
+                ..Default::default()
+            },
         )
         .unwrap();
-    adapters
+    assert_eq!(mount.controller_wraps(), &[wrap]);
+    let control = mount.named_node("control").unwrap();
+    assert_eq!(mount.tag(control), Some("acme_scrubber"));
+    assert!(matches!(tree.kind(control), Some(NodeKind::Text(_))));
+    let style = tree.style(control).unwrap();
+    assert_eq!(style.focus_mode, FocusMode::All);
+    assert_eq!(style.overflow_x, Overflow::Clip);
+    let semantics = tree.semantic_node(control).unwrap();
+    assert_eq!(semantics.role, SemanticsRole::Slider);
+    assert_eq!(semantics.label.as_deref(), Some("Acme scrubber"));
+    let [track] = tree.children(control) else {
+        panic!("expected one retained track");
+    };
+    assert_eq!(mount.part(*track), Some("track"));
+    let [label] = tree.children(*track) else {
+        panic!("expected one projected label");
+    };
+    let label = *label;
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Caller track");
+
+    let binding = mount.node_write_binding(control, "value").unwrap();
+    assert_eq!((binding.path, binding.commit), (value, CommitPolicy::Enter));
+    let mirror = mount.named_node("mirror").unwrap();
+    assert!(mount.node_write_binding(mirror, "value").is_none());
+    let edit = |trigger| ValueEdit {
+        mode: EditMode::Absolute(UiValue::F64(9.0)),
+        phase: EditPhase::Commit,
+        trigger,
+        source_kind: ChangeSource::Programmatic,
+    };
+    assert!(!tree.edit_bound_value(control, "value", edit(CommitPolicy::Change)));
+    assert!(!tree.edit_bound_value(mirror, "value", edit(CommitPolicy::Enter)));
+    assert!(tree.pending_actions().is_empty());
+    assert!(tree.edit_bound_value(control, "value", edit(CommitPolicy::Enter)));
+    let [
+        UiAction::SetPath {
+            source, path, mode, ..
+        },
+    ] = tree.pending_actions()
+    else {
+        panic!("expected one host edit");
+    };
+    assert_eq!((*source, *path), (control, value));
+    assert_eq!(mode, &EditMode::Absolute(UiValue::F64(9.0)));
+    assert_eq!(store.get(value), Some(&2.0.into()));
+    assert_eq!(store.get(unrelated), Some(&91.0.into()));
+
+    assert!(store.set(caption, "Playback".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Caller track");
+    mount.unmount(&mut tree, &mut store).unwrap();
+    assert!(tree.is_empty());
 }
 
 #[test]
-fn renamed_controls_use_their_declared_contracts_in_source_and_fretb() {
-    let source = parse_blueprint(SOURCE).unwrap().compile(TAGS).unwrap();
-    let portable = round_trip(&source);
-    for program in [source, portable] {
-        let manifest = program.manifest("Main").unwrap();
-        assert!(
-            manifest
-                .templates
-                .iter()
-                .any(|entry| entry.name == "ItemView")
-        );
-        assert!(
-            manifest
-                .read_paths
-                .iter()
-                .any(|entry| entry.name == "host.caption")
-        );
-        let mut tree = UiTree::new();
-        let mut store = DataStore::new();
-        let duration = store.path("host.hold");
-        assert!(store.set(duration, UiValue::F64(250.0)));
-        let mut mounted = program
-            .mount_with_virtual_adapters(
-                &mut tree,
-                &mut store,
-                "Main",
-                MountOptions::default(),
-                adapters(),
-            )
-            .unwrap();
-        let find = |key| tree.find_by_key(mounted.root(), key).unwrap();
-        let [
-            tip,
-            cascade,
-            button,
-            editor,
-            surface,
-            rows,
-            count,
-            optional,
-            picker,
-        ] = [
-            "tip", "cascade", "button", "editor", "surface", "rows", "count", "optional", "picker",
-        ]
-        .map(find);
-        let attachments = mounted.decorator_attachments();
-        assert_eq!(attachments.len(), 4);
-        for (decorator, primary) in [(tip, button), (cascade, tip)] {
-            assert!(
-                attachments
-                    .iter()
-                    .any(|attachment| attachment.decorator == decorator
-                        && attachment.primary == primary
-                        && attachment.route.as_deref() == Some("context"))
-            );
-        }
-        for primary in [editor, surface] {
-            assert!(
-                attachments
-                    .iter()
-                    .any(|attachment| attachment.primary == primary && attachment.route.is_none())
-            );
-        }
-        assert_eq!(
-            mounted.active_prop(&store, tip, "inset-px"),
-            Some(UiValue::F64(3.0))
-        );
-        assert_eq!(
-            mounted.resolve_entry_template(picker, "ItemView"),
-            Some("ItemView")
-        );
-        let hold = tree.children(rows)[0];
-        let label = tree.children(hold)[0];
-        assert_eq!(
-            tree.kind(label),
-            Some(&NodeKind::Text("adapter row".into()))
-        );
-        assert_eq!(
-            mounted.active_prop(&store, hold, "wait-ms"),
-            Some(UiValue::F64(250.0))
-        );
-        assert!(store.set(duration, UiValue::F64(500.0)));
-        for (node, value) in [
-            (count, UiValue::I64(9)),
-            (optional, UiValue::Null),
-            (picker, UiValue::U64(u64::MAX)),
-        ] {
-            let path = mounted.write_binding(node, "value").unwrap().path;
-            tree.emit_path_edit(
-                node,
-                path,
-                EditMode::Absolute(value),
-                EditPhase::Commit,
-                ChangeSource::Programmatic,
-            );
-        }
-        assert!(
-            store
-                .publish_frame(&mut tree, [])
-                .unwrap()
-                .actions
-                .is_empty()
-        );
-        mounted.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(
-            mounted.active_prop(&store, count, "value"),
-            Some(UiValue::I64(9))
-        );
-        assert!(
-            mounted
-                .active_prop(&store, optional, "value")
-                .is_none_or(|value| value == UiValue::Null)
-        );
-        assert_eq!(
-            mounted.active_prop(&store, picker, "value"),
-            Some(UiValue::U64(u64::MAX))
-        );
-        assert_eq!(
-            mounted.active_prop(&store, hold, "wait-ms"),
-            Some(UiValue::F64(500.0))
-        );
-    }
+fn wrapper_protocol_tracks_port_types_and_modes_across_bundles() {
+    let protocol = |source: &str| bundle(source).host_bus().unwrap().control_wrap(0).unwrap();
+    let original = protocol(SOURCE);
+    let restyled = protocol(&SOURCE.replace("row as part track", "row(w: 40dp) as part track"));
+    assert_eq!(original, restyled);
+
+    let retyped = SOURCE.replace(": Number", ": Int");
+    assert_ne!(protocol(&retyped).protocol_hash, original.protocol_hash);
+    let read_only = SOURCE
+        .replace("inout! amount", "amount")
+        .replace("value <=> amount using .enter", "value: amount")
+        .replace("amount <=> value", "amount: value");
+    assert_ne!(protocol(&read_only).protocol_hash, original.protocol_hash);
 }
 
 #[test]
-fn registration_metadata_constrains_write_domains_routes_and_conversion() {
-    for (before, after, diagnostic) in [
-        ("whole: true;", "whole: false;", "two-way write domain"),
-        (
-            "state optional: Number?",
-            "state optional: Number",
-            "two-way write domain",
-        ),
-        (
-            "state selected: RowKey",
-            "state selected: Number",
-            "property requires a RowKey",
-        ),
-        ("tip-inset: 3px", "tip-inset: 3%", "unit conversion"),
-        (
-            "&button, route: context",
-            "&button, route: other",
-            "attachment route",
-        ),
-        (
-            "&button, route: context",
-            "&cascade, route: context",
-            "unknown lexical attachment target",
-        ),
+fn wrapper_calls_cannot_invent_write_channels_or_slot_routes() {
+    for (before, after, code) in [
+        ("amount <=> value", "amount: value", "E407"),
+        ("amount <=> value", "amount <=>? value", "E407"),
+        ("amount <=> value", "amount <=> caption", "E407"),
+        ("amount <=> value", "amount: true", "E407"),
+        ("fill label {", "fill other {", "E410"),
+        ("fill label {", "fill label(unknown: _) {", "E410"),
     ] {
-        let error = parse_blueprint(&SOURCE.replace(before, after))
-            .unwrap()
-            .compile(TAGS)
-            .unwrap_err();
-        assert!(error.message.contains(diagnostic), "{error}");
+        let output = compile(&SOURCE.replace(before, after));
+        assert!(output.fretb.is_none(), "{after}: {:#?}", output.diagnostics);
+        assert!(
+            output.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == code
+                    && diagnostic.severity == Severity::Error
+                    && diagnostic.path == "main.fret"
+                    && diagnostic.span.is_some()
+            }),
+            "{after}: {:#?}",
+            output.diagnostics
+        );
     }
-    let mut tags = TAGS.to_vec();
-    tags[1] = CustomTagSpec::new("third_party_tooltip", &[]);
-    assert!(
-        parse_blueprint(SOURCE)
-            .unwrap()
-            .compile(&tags)
-            .unwrap_err()
-            .message
-            .contains("attachment owner")
-    );
-    let mut tags = TAGS.to_vec();
-    tags[4] = tags[4].with_property_coercions(&[]);
-    let source = parse_blueprint(SOURCE).unwrap().compile(TAGS).unwrap();
-    let manifest = source.engine_schema_manifest(1, pins()).unwrap();
-    let bytes = source
-        .compiled_ir()
-        .unwrap()
-        .0
-        .to_fretb(&manifest, TAGS)
-        .unwrap();
-    assert!(matches!(
-        CompiledIr::load_fretb(&bytes, &manifest, &tags, &SandboxPolicy::trusted(), None),
-        Err(fret_data::patch::FretbError::Manifest)
-    ));
 }
 
 #[test]
-fn arbitrary_slot_and_rows_names_override_the_adapter_in_priority_order() {
+fn projected_slot_contract_distinguishes_fallback_fill_and_exclusive_owners() {
     let source = r#"@fret(1)
-    struct Item { id: RowKey; label: String }
-    template Table {
-        param items: List<Item>? = null
-        third_party_table @virtual(adapter: "third-party.rows") {
-            key: "viewport"
-            slot tile {
-                if (items != null) {
-                    for item in (items) key (item.id) { text { value: item.label; } }
-                }
-            }
-            for row @virtual(adapter: "third-party.rows", capacity: 2) { text { value: row; } }
-        }
-    }
-    template Main { @call }
-    "#;
-    let rows = r#"Table(items: [{ id: 1, label: "authored row" }])"#;
-    for (call, expected) in [
-        (
-            format!(r#"{rows} {{ slot tile {{ text("slot row"); }} }}"#),
-            Some("slot row"),
-        ),
-        (format!("{rows} {{ slot tile {{}} }}"), None),
-        (rows.to_owned(), Some("authored row")),
-        ("Table()".to_owned(), Some("adapter row")),
-    ] {
-        let program = parse_blueprint(&source.replace("@call", &call))
-            .unwrap()
-            .compile(TAGS)
-            .unwrap();
-        let mut tree = UiTree::new();
-        let mut store = DataStore::new();
-        let mounted = program
-            .mount_with_virtual_adapters(
-                &mut tree,
-                &mut store,
-                "Main",
-                MountOptions::default(),
-                adapters(),
-            )
-            .unwrap();
-        let viewport = tree.find_by_key(mounted.root(), "viewport").unwrap();
-        let label = tree
-            .children(viewport)
-            .first()
-            .and_then(|&id| tree.kind(id));
-        assert_eq!(
-            label,
-            expected.map(|text| NodeKind::Text(text.into())).as_ref()
-        );
-        assert_eq!(
-            mounted.virtual_viewport_snapshot(viewport).is_some(),
-            expected == Some("adapter row")
-        );
+component Decoration(use_row: Bool) {
+    if use_row {
+        row { slot body(anchor: true) { text("Row fallback") } }
+    } else {
+        col { slot body(anchor: true) { text("Column fallback") } }
     }
 }
-
-#[test]
-fn mutually_exclusive_if_else_and_match_attachment_owners_are_unambiguous() {
-    let valid = r#"@fret(1)
-    template BranchButton {
-        param native: Bool = false
-        if (native) {
-            button { text("Native"); }
-        } else {
-            third_party_tooltip {
-                box @part(opener) { text("Custom"); }
-            }
-        }
+export component Main() {
+    col &panel {
+        Decoration(use_row: false)
+        Decoration(use_row: true) { fill body { text("Caller fill") } }
     }
-    template MatchButton {
-        param kind: String = "a"
-        match (kind) {
-            "a" => { button { text("A"); } }
-            _ => {
-                third_party_tooltip {
-                    box @part(opener) { text("B"); }
-                }
-            }
-        }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = bundle(source)
+        .mount("Main", &mut tree, &mut store, Default::default())
+        .unwrap();
+    let panel = mount.named_node("panel").unwrap();
+    let captions: Vec<_> = tree
+        .children(panel)
+        .iter()
+        .filter(|&&node| tree.style(node).unwrap().display_mode != DisplayMode::None)
+        .map(|&node| {
+            let [child] = tree.children(node) else {
+                panic!("expected one projected slot root");
+            };
+            tree.text_content(*child).unwrap().as_str()
+        })
+        .collect();
+    assert_eq!(captions, ["Column fallback", "Caller fill"]);
+    for invalid in [
+        source.replace("text(\"Caller fill\")", "text(\"First\"); text(\"Second\")"),
+        source.replace("} else {", "}\n    if use_row {"),
+    ] {
+        let output = compile(&invalid);
+        assert!(output.fretb.is_none());
+        assert!(output.diagnostics.iter().any(|error| error.code == "E410"));
     }
-    template Main {
-        BranchButton &b1(native: false)
-        third_party_tooltip @attach-to(&b1, route: context) {
-            box @part(opener) {}
-        }
-        MatchButton &b2(kind: "a")
-        third_party_tooltip @attach-to(&b2, route: context) {
-            box @part(opener) {}
-        }
-    }
-    "#;
-    parse_blueprint(valid).unwrap().compile(TAGS).unwrap();
-
-    let ambiguous = r#"@fret(1)
-    template TwoIfs {
-        param a: Bool = true
-        param b: Bool = true
-        if (a) { button { text("A"); } }
-        if (b) { button { text("B"); } }
-    }
-    template Main {
-        TwoIfs &ambig()
-        third_party_tooltip @attach-to(&ambig, route: context) {
-            box @part(opener) {}
-        }
-    }
-    "#;
-    let err = parse_blueprint(ambiguous)
-        .unwrap()
-        .compile(TAGS)
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("attachment requires one unambiguous owner"),
-        "unexpected error: {err}"
-    );
 }

@@ -276,12 +276,12 @@ fn stable_key(key: &ValueKey) -> bool {
 
 /// A mount's host-injected virtual input. Increment the revision when either the data or window
 /// changes. A different provider or an attachment after removal uses a new generation.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct VirtualAdapters {
     entries: FxHashMap<SmolStr, AdapterEntry>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct AdapterEntry {
     revision: VirtualRevision,
     snapshot: Option<VirtualAdapterSnapshot>,

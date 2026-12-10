@@ -1,9 +1,9 @@
-use fret_core::behaviors::DismissReason;
+use fret_core::behaviors::{DismissReason, Layer, LayerKind, Placement, PlacementTarget};
 use fret_core::input::PointerPhase;
 use fret_core::layout::{LayoutPass, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
-use fret_core::text::TextLayoutCache;
-use fret_core::{InputEvent, PointerButton, PointerId, UiTree};
+use fret_core::text::{TextEditConfig, TextLayoutCache};
+use fret_core::{FocusMode, InputEvent, PointerButton, PointerId, UiTree};
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::mount_blueprint};
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 
@@ -11,52 +11,44 @@ use fret_render::{Color, DrawCmd, DrawList, Rect};
 fn changing_an_open_layers_scrim_and_placement_retains_the_session_and_dismissal() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let open = store.path("settings_open");
     let name = store.path("project_name");
-    let color = store.path("scrim");
-    let top = store.path("modal_top");
     let initial = Color::from_srgb8(0, 0, 0, 96);
     let edited = Color::from_srgb8(0, 20, 30, 160);
-    assert!(store.set(open, UiValue::Bool(false)));
     assert!(store.set(name, UiValue::Str("Saved".into())));
-    assert!(store.set(color, UiValue::Color(initial)));
-    assert!(store.set(top, UiValue::I64(40)));
     let source = parse_blueprint(
-        r#"
-        @fret(1)
-
-        template Main {
-            button &trigger {
-                value: "Open"
-                width: 70px
-                height: 24px
-            }
-            box &settings {
-                layer: "modal"
-                placement: "viewport-top"
-                placement-inset: modal_top
-                scrim-color: scrim
-                open <=> settings_open
-                width: 120px
-                height: 70px
-                text_input &project {
-                    value <=> project_name using enter
-                    width: 90px
-                    height: 24px
-                    autofocus: true
-                }
-            }
+        r#"@fret(1)
+extern project_name: String = "project_name"
+export component Main() {
+    col {
+        frame &trigger(w: 70px, h: 24px, hit: .opaque) { text("Open") }
+        col &settings(w: 120px, h: 70px) {
+            text &project(value <=> project_name using .enter, w: 90px, h: 24px, hit: .opaque)
         }
-    "#,
+    }
+}
+"#,
     )
     .unwrap();
     let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
     let root = mount.root();
-    let [trigger, modal]: [_; 2] = tree.children(root).try_into().unwrap();
-    let editor = tree.children(modal)[0];
+    let trigger = mount.named_node("trigger").unwrap();
+    let modal = mount.named_node("settings").unwrap();
+    let editor = mount.named_node("project").unwrap();
+    for node in [trigger, editor] {
+        tree.set_control_focus_mode(node, Some(FocusMode::All));
+    }
+    tree.set_text_input(editor, Some(TextEditConfig::default()));
+    assert_eq!(mount.write_binding(editor, "value").unwrap().path, name);
+    let mut layer = Layer::new(modal, LayerKind::Modal).with(|layer| {
+        layer.placement = Some(Placement::default());
+        layer.placement_target = Some(PlacementTarget::ViewportTop(40.0));
+        layer.scrim_color = initial;
+        layer.initial_focus = Some(editor);
+        layer.dismiss_on_backdrop = true;
+        layer.managed_dismissal = true;
+    });
     assert!(tree.set_focus_in(root, trigger));
-    assert!(store.set(open, UiValue::Bool(true)));
-    mount.flush(&mut tree, &mut store).unwrap();
+    tree.open_layer(root, layer).unwrap();
     let layout =
         |tree: &mut UiTree| tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 180.0])));
     layout(&mut tree);
@@ -98,8 +90,9 @@ fn changing_an_open_layers_scrim_and_placement_retains_the_session_and_dismissal
         (modal, DismissReason::Backdrop)
     );
 
-    assert!(store.set(color, UiValue::Color(edited)));
-    assert!(store.set(top, UiValue::I64(66)));
+    layer.scrim_color = edited;
+    layer.placement_target = Some(PlacementTarget::ViewportTop(66.0));
+    assert!(tree.update_open_layer(root, layer).unwrap());
     mount.flush(&mut tree, &mut store).unwrap();
     layout(&mut tree);
     assert_eq!(tree.focused(), Some(editor));
@@ -121,11 +114,10 @@ fn changing_an_open_layers_scrim_and_placement_retains_the_session_and_dismissal
         1.0,
         &mut draw,
     );
-    assert!(
-        draw.commands()
-            .iter()
-            .any(|op| matches!(op, DrawCmd::SdfQuad { fill, .. } if *fill == edited))
-    );
+    assert!(draw.commands().iter().any(|op| matches!(op,
+        DrawCmd::SdfQuad { bounds, fill, .. }
+        if *fill == edited && *bounds == Rect::new(0.0, 0.0, 240.0, 180.0)
+    )));
     assert!(tree.resolve_dismiss_attempt(attempt, true));
     assert_eq!(tree.focused(), Some(trigger));
     assert!(!tree.layers().contains(modal));

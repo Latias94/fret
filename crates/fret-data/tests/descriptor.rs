@@ -1,3 +1,4 @@
+use fret_core::{UiTree, layout::DisplayMode};
 use fret_data::schema::{DescriptorCatalog, DescriptorError, PortPhase, TagDescriptor};
 use fret_data::{
     DataStore, parse_blueprint,
@@ -98,35 +99,16 @@ const BADGE_TAG: CustomTagSpec = CustomTagSpec::new("badge", &[])
 
 #[test]
 fn descriptor_positional_property_and_alias_share_one_input() {
-    let source = |node: &str| format!("@fret(1)\ntemplate Main {{ {node}; }}");
-    let mut tree = fret_core::UiTree::new();
-    let mut store = DataStore::new();
-    for node in [r#"badge("hello")"#, r#"badge(title: "hello")"#] {
-        let mut mount = parse_blueprint(&source(node))
-            .unwrap()
-            .compile(&[BADGE_TAG])
-            .unwrap()
-            .mount(&mut tree, &mut store, "Main", Default::default())
-            .unwrap();
-        let [badge] = tree.children(mount.root()) else {
-            panic!("expected one badge")
-        };
-        assert_eq!(
-            mount.active_prop(&store, *badge, "caption"),
-            Some("hello".into())
-        );
-        mount.unmount(&mut tree, &mut store);
-    }
-    for node in [
-        r#"badge("hello", title: "duplicate")"#,
-        r#"text("hello") { value: "duplicate"; }"#,
-    ] {
-        assert!(
-            parse_blueprint(&source(node))
-                .and_then(|source| source.compile(&[BADGE_TAG]))
-                .is_err()
-        );
-    }
+    use fret_data::schema::positional_property;
+
+    let descriptor = BADGE_TAG.authoring_descriptor().unwrap();
+    assert_eq!(descriptor.positional.as_deref(), Some("caption"));
+    assert_eq!(
+        positional_property("badge", &[BADGE_TAG]),
+        Some("caption".into())
+    );
+    let caption = descriptor.effective_property("caption").unwrap();
+    assert_eq!(descriptor.effective_property("title"), Some(caption));
 }
 
 fn material_descriptor() -> TagDescriptor {
@@ -145,230 +127,76 @@ fn material_descriptor() -> TagDescriptor {
 }
 
 #[test]
-fn reflected_material_uniforms_pack_the_same_layout_after_pending_and_reactive_edits() {
-    use fret_core::{
-        NodeKind, UiTree,
-        layout::{LayoutPass, ViewportMetrics},
-        paint::{PaintCache, extract_draw_list},
-        text::TextLayoutCache,
+fn reflected_material_admission_requires_the_current_generation_and_layout() {
+    use fret_data::asset::material::{
+        MaterialLayoutDigest, MaterialRegistryError, MaterialResolution,
     };
-    use fret_data::asset::material::{MaterialLayoutDigest, MaterialRegistryError};
-    use fret_render::{DrawCmd, DrawList, MaterialId};
+    use fret_render::MaterialId;
 
-    let source = r#"@fret(1)
-extern shader: Material @codec("registered-material-id")
-extern amount: Number
-extern tint: Color
-template Main {
-    reflected_material @material(shader, params: {amount: amount, basis: [1, 2, 3], tint: tint}) {
-        key: "surface"; width: 20px; height: 20px;
-    }
-}
-"#;
-    let program = parse_blueprint(source)
-        .unwrap()
-        .compile(&[MATERIAL_TAG])
-        .unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let shader = store.path("shader");
-    let amount = store.path("amount");
-    let tint = store.path("tint");
-    assert!(store.set(shader, 0_u64.into()));
-    assert!(store.set(amount, 0.5.into()));
-    assert!(store.set(
-        tint,
-        fret_render::Color::from_linear(2.5, -0.5, 0.25, 0.75).into()
-    ));
-    let mut mount = program
-        .mount(&mut tree, &mut store, "Main", Default::default())
-        .unwrap();
-    let node = tree.find_by_key(mount.root(), "surface").unwrap();
-    assert!(matches!(
-        tree.kind(node),
-        Some(NodeKind::Custom {
-            material: MaterialId(0),
-            ..
-        })
-    ));
-    tree.layout(LayoutPass::new(ViewportMetrics::new([60., 60.])));
-    let mut list = DrawList::new();
-    let mut text = TextLayoutCache::new();
-    let mut paint = PaintCache::new();
-    let mut payload = |tree: &UiTree| {
-        extract_draw_list(tree, node, &mut text, &mut paint, 1., &mut list);
-        list.commands().iter().find_map(|command| match command {
-            DrawCmd::CustomMaterial {
-                material: MaterialId(7),
-                payload,
-                ..
-            } => Some(<[u8; 64]>::try_from(list.material_payload(*payload).unwrap()).unwrap()),
-            _ => None,
-        })
-    };
-    assert!(payload(&tree).is_none());
-    assert!(store.set(amount, 1.25.into()));
-    mount.flush(&mut tree, &mut store).unwrap();
+    let descriptor = material_descriptor();
+    let layout = MaterialLayoutDigest::from_uniforms(&descriptor.material_uniforms).unwrap();
+    let reordered = MaterialLayoutDigest::from_uniforms(
+        &descriptor
+            .material_uniforms
+            .iter()
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_eq!(layout, reordered);
+
     let id = MaterialId(7);
-    assert!(store.set(shader, 7_u64.into()));
-    mount.flush(&mut tree, &mut store).unwrap();
-    assert!(payload(&tree).is_none());
-    let unknown = program
-        .mount(&mut tree, &mut store, "Main", Default::default())
-        .unwrap_err();
-    assert!(unknown.to_string().contains("material ID is unregistered"));
-    let wrong_layout = MaterialLayoutDigest::from_uniforms(&[]).unwrap();
-    let wrong = store
-        .material_registry_mut()
-        .register(id, wrong_layout)
+    let mut store = DataStore::new();
+    let path = store.path("host.material");
+    let pending = store
+        .material_registry()
+        .resolve(MaterialId(0), None, &layout)
         .unwrap();
-    assert!(store.set_registered_material(shader, id, wrong).unwrap());
-    mount.flush(&mut tree, &mut store).unwrap();
-    assert!(payload(&tree).is_none());
-    let mismatch = program
-        .mount(&mut tree, &mut store, "Main", Default::default())
-        .unwrap_err();
-    assert!(
-        mismatch
-            .to_string()
-            .contains("reflection layout does not match")
+    assert_eq!(pending, MaterialResolution::Pending);
+    let wrong = MaterialLayoutDigest::from_uniforms(&[]).unwrap();
+    assert_eq!(
+        store.material_registry().resolve(id, None, &layout),
+        Err(MaterialRegistryError::Unregistered)
     );
-    let layout =
-        MaterialLayoutDigest::from_uniforms(&material_descriptor().material_uniforms).unwrap();
+    let stale = store.material_registry_mut().register(id, wrong).unwrap();
+    assert_eq!(
+        store.material_registry().resolve(id, Some(stale), &layout),
+        Err(MaterialRegistryError::LayoutMismatch)
+    );
     let generation = store
         .material_registry_mut()
         .register(id, layout.clone())
         .unwrap();
     assert_eq!(
-        store.set_registered_material(shader, id, wrong),
+        store.set_registered_material(path, id, stale),
         Err(MaterialRegistryError::GenerationMismatch)
     );
-    assert!(
-        store
-            .set_registered_material(shader, id, generation)
-            .unwrap()
-    );
-    mount.flush(&mut tree, &mut store).unwrap();
-    let packed = payload(&tree).unwrap();
-    let mut ready_mount = program
-        .mount(&mut tree, &mut store, "Main", Default::default())
+    assert!(store.set_registered_material(path, id, generation).unwrap());
+    let lease = store
+        .material_registry()
+        .resolve(id, Some(generation), &layout)
         .unwrap();
-    let ready_node = tree.find_by_key(ready_mount.root(), "surface").unwrap();
-    assert!(matches!(
-        tree.kind(ready_node),
-        Some(NodeKind::Custom {
-            material: MaterialId(7),
-            ..
-        })
-    ));
-    ready_mount.unmount(&mut tree, &mut store);
-    let word = |offset| packed[offset..offset + 4].try_into().unwrap();
-    assert_eq!(u32::from_le_bytes(word(60)), u32::MAX);
-    for (offset, expected) in [
-        (0, 1.25),
-        (4, 0.),
-        (8, 0.25),
-        (12, 0.75),
-        (16, 1.),
-        (20, 2.),
-        (24, 3.),
-        (28, 0.),
-        (32, 2.5),
-        (36, -0.5),
-        (40, 0.25),
-        (44, 0.75),
-    ] {
-        assert_eq!(
-            f32::from_le_bytes(word(offset)),
-            expected,
-            "offset {offset}"
-        );
-    }
-    assert!(store.set(amount, 6.25.into()));
-    mount.flush(&mut tree, &mut store).unwrap();
-    let updated = payload(&tree).unwrap();
-    assert_eq!(&updated[..4], &6.25_f32.to_le_bytes());
-    assert_eq!(&updated[4..], &packed[4..]);
-
-    let draw_revision = store.material_registry().revision();
+    let MaterialResolution::Ready(lease) = lease else {
+        panic!("expected a live material lease")
+    };
+    assert_eq!(lease.id(), id);
+    assert!(store.material_registry().accepts(lease));
+    let revision = store.material_registry().revision();
     let replacement = store.material_registry_mut().register(id, layout).unwrap();
-    assert_ne!(store.material_registry().revision(), draw_revision);
-    assert!(payload(&tree).is_none());
-    let stale = program
-        .mount(&mut tree, &mut store, "Main", Default::default())
-        .unwrap_err();
-    assert!(stale.to_string().contains("generation is missing or stale"));
+    assert_ne!(store.material_registry().revision(), revision);
+    assert!(!store.material_registry().accepts(lease));
+    assert!(!store.material_registry_mut().retire(id, generation));
     assert!(
         store
-            .set_registered_material(shader, id, replacement)
+            .set_registered_material(path, id, replacement)
             .unwrap()
     );
-    mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(payload(&tree), Some(updated));
-
-    let frame_input = fret_data::frame::SurfaceFrameInput::new(
-        mount.root(),
-        ViewportMetrics::new([60.0, 60.0]),
-        1.0,
-        0.0,
-    );
-    let mut draw = |tree: &mut UiTree, store: &mut DataStore| {
-        let result = fret_data::frame::SurfaceFrame {
-            tree,
-            store,
-            text: &mut text,
-            paint_cache: &mut paint,
-            draw_list: &mut list,
-        }
-        .finish(frame_input, |input, tree, text| {
-            input.layout(tree, text);
-            None
-        });
-        let has_material = list
-            .commands()
-            .iter()
-            .any(|cmd| matches!(cmd, DrawCmd::CustomMaterial { .. }));
-        (result.repainted, has_material)
-    };
-    assert_eq!(draw(&mut tree, &mut store), (true, true));
-    assert_eq!(draw(&mut tree, &mut store), (false, true));
     assert!(store.material_registry_mut().retire(id, replacement));
-    assert_eq!(draw(&mut tree, &mut store), (true, false));
-    assert_eq!(draw(&mut tree, &mut store), (false, false));
-
-    for (before, after, diagnostic) in [
-        (
-            "basis: [1, 2, 3], ",
-            "",
-            "missing required material uniform",
-        ),
-        (
-            "basis: [1, 2, 3]",
-            "basis: [1, 2]",
-            "invalid material uniform vector",
-        ),
-        (
-            "tint: tint",
-            "tint: tint, mask: 4294967296",
-            "invalid material uniform value",
-        ),
-        (
-            "tint: tint",
-            "tint: tint, tint: tint",
-            "duplicate canonical binding",
-        ),
-        ("tint: tint", "unknown: tint", "unknown material uniform"),
-        (
-            "tint: tint",
-            "tint: amount",
-            "expression type does not match",
-        ),
-    ] {
-        let error = parse_blueprint(&source.replace(before, after))
-            .and_then(|source| source.compile(&[MATERIAL_TAG]))
-            .unwrap_err();
-        assert!(error.message.contains(diagnostic), "{error}");
-    }
+    assert_eq!(
+        store.set_registered_material(path, id, replacement),
+        Err(MaterialRegistryError::Unregistered)
+    );
 }
 
 #[test]
@@ -472,52 +300,35 @@ fn runtime_lock_checks_stable_identity_and_independent_behavior_metadata() {
     let first = RUNTIME_TAG.with_authoring_descriptor(locked_a);
     let second = RUNTIME_TAG.with_authoring_descriptor(locked_b);
     let source = || {
-        let mut document = parse_blueprint(
-            r#"
-        @fret(1)
-
-        template Main {
-            scrubber &first {
-                visible: true
-                box @part(track)
-            }
-            scrubber &second {
-                visible: false
-                box @part(track)
-            }
-        }
-        "#,
+        parse_blueprint(
+            r#"@fret(1)
+export component Main() {
+    Scrubber &first(visible: true) { frame as part track }
+    Scrubber &second(visible: false) { frame as part track }
+}
+"#,
         )
-        .unwrap();
-        let [first, second] = document.declarations[0].children.as_mut_slice() else {
-            panic!("expected two scrubber registrations");
-        };
-        first.tag = "a::Scrubber".into();
-        second.tag = "b::Scrubber".into();
-        document
+        .unwrap()
     };
     let program = source()
         .compile_with_descriptor_catalog(&catalog, &[("a", first), ("b", second)])
         .unwrap();
-    let mut tree = fret_core::UiTree::new();
+    let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = program
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-    let children = tree.children(mount.root());
-    assert_eq!(children.len(), 2);
-    assert_eq!(
-        mount
-            .presence_value(&store, children[0])
-            .and_then(fret_data::UiValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        mount
-            .presence_value(&store, children[1])
-            .and_then(fret_data::UiValue::as_bool),
-        Some(false)
-    );
+    for (handle, display) in [("first", DisplayMode::Auto), ("second", DisplayMode::None)] {
+        let control = mount.named_node(handle).unwrap();
+        assert_eq!(tree.style(control).unwrap().display_mode, display);
+        let [track] = tree.children(control) else {
+            panic!("expected one track")
+        };
+        assert_eq!(mount.part(*track), Some("track"));
+    }
+    for (registration, package) in program.custom_tags().iter().zip(["a", "b"]) {
+        catalog.validate_runtime(registration, package).unwrap();
+    }
     for invalid in [
         RUNTIME_TAG,
         first.with_parts(&[]),

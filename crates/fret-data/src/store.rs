@@ -271,6 +271,7 @@ data_records! {
         pub kind: ValueKind, pub read_only: bool, pub secret: bool,
         pub codec: Option<crate::action_wire::WireCodec>, pub nullable: bool,
         pub linked: Option<crate::lowering::types::LinkedType>,
+        pub omega: Option<crate::omega::ExternType>,
     }
     /// Work performed during one call to [`DataStore::flush`].
     [Default, Clone, Copy, PartialEq, Eq] pub struct FlushStats {
@@ -373,6 +374,10 @@ struct RowProjection {
 pub(crate) struct StagedWrites(FxHashMap<PathId, UiValue>);
 
 impl StagedWrites {
+    pub(crate) fn get(&self, path: PathId) -> Option<&UiValue> {
+        self.0.get(&path)
+    }
+
     pub(crate) fn capture(&mut self, path: PathId, value: UiValue) {
         self.0.insert(path, value);
     }
@@ -653,6 +658,44 @@ impl InputProfilePaths {
 }
 
 type LocalAddress = (PathId, Option<VectorChannel>);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ValueField {
+    pub(crate) ordinal: usize,
+    pub(crate) name: Option<SmolStr>,
+}
+
+impl ValueField {
+    fn get<'a>(&self, value: &'a UiValue) -> Option<&'a UiValue> {
+        match value {
+            UiValue::List(values) => values.get(self.ordinal),
+            UiValue::Object(values) => values.get(self.name.as_deref()?),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn replace(
+        fields: &[Self],
+        mut value: UiValue,
+        replacement: UiValue,
+    ) -> Option<UiValue> {
+        let mut destination = &mut value;
+        for field in fields {
+            destination = match destination {
+                UiValue::List(values) => Arc::make_mut(values).get_mut(field.ordinal)?,
+                UiValue::Object(values) => Arc::make_mut(values).get_mut(field.name.as_deref()?)?,
+                _ => return None,
+            };
+        }
+        *destination = replacement;
+        Some(value)
+    }
+}
+
+struct ValueLens {
+    base: PathId,
+    fields: SmallVec<[ValueField; 2]>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LocalEditOwner {
@@ -1055,6 +1098,7 @@ pub struct DataStore {
     surface_env: BTreeMap<(TreeId, NodeId), PublishedSurfaceEnvironment>,
     surface_removals: FxHashMap<TreeId, SurfaceRemovals>,
     local_edits: FxHashMap<LocalAddress, LocalEdit>,
+    value_lenses: FxHashMap<PathId, ValueLens>,
     pub(crate) published_begins: FxHashMap<(TreeId, TransactionId), SmallVec<[PublishedAction; 2]>>,
     pub(crate) confirmation_decisions: Vec<(ConfirmationRequest, bool)>,
     pub(crate) deferred_frame_actions: FxHashMap<TreeId, crate::patch::events::StagedActions>,
@@ -1078,6 +1122,7 @@ pub struct DataStore {
     row_watches: FxHashMap<PathId, FxHashSet<MountToken>>,
     dropped_mounts: Arc<DroppedMounts>,
     pub(crate) choreography: crate::patch::choreography::Store,
+    pub(crate) omega_choreography: crate::omega::mount::choreography::Store,
 }
 impl Default for DataStore {
     accessors! {
@@ -1085,12 +1130,13 @@ impl Default for DataStore {
             id: StoreId(next_id()), value_revision: 0, privacy_generation: 0, evaluation_faults: EvaluationFaultCounts::default(), trees: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
             formatted: String::new(), parked_readers: ParkedReaders::default(), projection_work: SmallVec::new(), ingress: None, attributions: None,
             journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), mount_roots: FxHashMap::default(), watches: FxHashMap::default(),
-            row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
+            row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(), value_lenses: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
             published_begins: FxHashMap::default(), confirmation_decisions: Vec::new(),
             deferred_frame_actions: FxHashMap::default(),
             local_receipts: FxHashMap::default(),
             choreography: Default::default(),
+            omega_choreography: Default::default(),
             materials: Default::default(), material_sources: FxHashMap::default(), material_paint_revisions: FxHashMap::default(),
             gpu_device_limits: None, gpu_surface_limits: FxHashMap::default(),
             state: StoreState {
@@ -1385,6 +1431,8 @@ impl DataStore {
         }
         // A drained cue queue can accept pending markers at the existing time sample.
         self.advance_choreography(tree);
+        self.omega_choreography
+            .advance(tree, &self.state.actions, self.privacy_generation);
     }
 
     fn advance_choreography(&mut self, tree: &mut UiTree) {
@@ -1556,6 +1604,26 @@ impl DataStore {
     pub(crate) fn record_animation_delay_faults(&mut self, count: u64) {
         let faults = &mut self.evaluation_faults.animation_delay_out_of_range;
         *faults = faults.saturating_add(count);
+    }
+
+    pub(crate) fn queue_focus_request(
+        &mut self,
+        tree: &UiTree,
+        node: NodeId,
+        request: crate::patch::FocusRequest,
+    ) {
+        self.trees
+            .entry(tree.id())
+            .or_insert_with(|| TreeSubscriptions::new(tree))
+            .subs
+            .focus_requests
+            .insert(node, request);
+    }
+
+    pub(crate) fn cancel_focus_request(&mut self, tree: TreeId, node: NodeId) {
+        if let Some(bindings) = self.trees.get_mut(&tree) {
+            bindings.subs.focus_requests.remove(&node);
+        }
     }
 
     pub(crate) fn settle_focus_requests(
@@ -1781,6 +1849,17 @@ impl DataStore {
         Some(self.mount_input_role(token, name)?.binding.seat())
     }
 
+    #[cfg(feature = "source")]
+    pub(crate) fn mount_input_roles(&self, token: MountToken) -> Vec<(SmolStr, SeatId)> {
+        self.mounts
+            .get(&token)
+            .and_then(|mount| mount.input.as_ref())
+            .into_iter()
+            .flat_map(|input| &input.roles)
+            .map(|role| (role.name.clone(), role.binding.seat()))
+            .collect()
+    }
+
     pub(crate) fn live_mount_input_role_seat(
         &self,
         tree: &UiTree,
@@ -1812,6 +1891,29 @@ impl DataStore {
             .get(&token)
             .and_then(|mount| mount.input.as_ref())
             .map_or(SeatId::PRIMARY, |input| input.seat)
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn mount_presentation_surface(&self, token: MountToken) -> Option<NodeId> {
+        Some(self.mounts.get(&token)?.input.as_ref()?.surface)
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn omega_input_route(
+        &self,
+        token: MountToken,
+        role: Option<&str>,
+    ) -> Option<AuthoredInputRoute> {
+        let input = self.mounts.get(&token)?.input.as_ref()?;
+        Some(AuthoredInputRoute {
+            surface_generation: input.surface_generation.clone(),
+            origin_seat: true,
+            roles: role
+                .and_then(|name| self.mount_input_role(token, name))
+                .map(|role| role.binding.clone())
+                .into_iter()
+                .collect(),
+        })
     }
 
     pub(crate) fn effect_seat(
@@ -2075,13 +2177,6 @@ impl DataStore {
         }
     }
 
-    #[cfg(feature = "source")]
-    pub(crate) fn omega_host_paths(&self) -> impl Iterator<Item = (PathId, &str)> {
-        self.state.interner.entries().filter_map(|(_, path, name)| {
-            (self.origin(path) == Some(PathOrigin::Host)).then_some((path, name))
-        })
-    }
-
     /// Returns the environment path for this tree and presenting surface.
     pub fn surface_environment_path(
         &self,
@@ -2330,11 +2425,15 @@ impl DataStore {
         pub fn is_host_source(&self, path: PathId) -> bool = self.origin(path) == Some(Host) && self.is_writable(path);
         /// Reads the value through the trusted host API.
         pub fn get(&self, path: PathId) -> Option<&UiValue> = {
+            if let Some(lens) = self.value_lenses.get(&path) {
+                return lens.fields.iter().try_fold(self.public_value(lens.base)?, |value, field| field.get(value));
+            }
             let index = self.state.interner.index(path)?;
             Some(self.state.paths[index].secret.as_ref().unwrap_or_else(|| &self.state.values[index]))
         };
         /// Reads a path through the same privacy boundary as a declarative binding.
         pub fn public_value(&self, path: PathId) -> Option<&UiValue> = {
+            if self.value_lenses.contains_key(&path) { return self.get(path); }
             let index = self.state.interner.index(path)?;
             self.state.paths[index].secret.is_none().then(|| &self.state.values[index])
         };
@@ -2343,7 +2442,7 @@ impl DataStore {
             Some(_) => PathPrivacy::Secret, None => PathPrivacy::Public,
         });
         /// Returns the revision of the value at a live path.
-        pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(path)?.revision);
+        pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(self.value_lenses.get(&path).map_or(path, |lens| lens.base))?.revision);
         fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(self.state.interner.index(path)?);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
         pub(crate) fn is_local_state(&self, path: PathId) -> bool =
@@ -2358,6 +2457,9 @@ impl DataStore {
                     path = row.list;
                 } else if let Some((base, _)) = self.vector_projection(path) {
                     path = base;
+                } else if let Some(lens) = self.value_lenses.get(&path) {
+                    if self.get(path).is_none() { return false; }
+                    path = lens.base;
                 } else {
                     return true;
                 }
@@ -2449,8 +2551,14 @@ impl DataStore {
         };
         pub(crate) fn local_type(&self, path: PathId) -> Option<&crate::lowering::types::LinkedType> =
             self.slot(path)?.local_type.as_ref();
-        pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
-            self.prepare_write_value(path, Cow::Borrowed(value)).is_ok();
+        pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool = {
+            if let Some(lens) = self.value_lenses.get(&path) {
+                return self.public_value(lens.base)
+                    .and_then(|base| ValueField::replace(&lens.fields, base.clone(), value.clone()))
+                    .is_some_and(|value| self.can_set_value(lens.base, &value));
+            }
+            self.prepare_write_value(path, Cow::Borrowed(value)).is_ok()
+        };
         pub(crate) fn path_kind(&self, path: PathId) -> Option<ValueKind> = {
             let index = self.state.interner.index(path)?;
             let slot = &self.state.paths[index];
@@ -2497,7 +2605,7 @@ impl DataStore {
             if let Some((_, refs)) = external { *refs -= 1; if *refs == 0 { *external = None; } }
         };
         fn accepts(&self, path: PathId, kind: ValueKind) -> bool = self.slot(path).is_some_and(|slot|
-            slot.extern_refs.as_ref().is_none_or(|(contract, _)| contract.linked.as_ref().map_or_else(|| contract.kind == kind || contract.nullable && kind == ValueKind::Null, |linked| linked.accepts_kind(kind)))
+            slot.extern_refs.as_ref().is_none_or(|(contract, _)| contract.accepts_kind(kind))
                 && slot.local_type.as_ref().map_or_else(|| slot.local_kind.is_none_or(|local| local.accepts(kind)), |ty| ty.accepts_kind(kind)));
         fn extern_codec(&self, path: PathId) -> Option<crate::action_wire::WireCodec> =
             self.slot(path)?.extern_refs.as_ref()?.0.codec;
@@ -2519,6 +2627,50 @@ impl DataStore {
             self.init_path_slot(id, index, PathState { origin, ..PathState::default() }, Null);
             id
         };
+    }
+
+    pub(crate) fn can_bind_omega_extern(
+        &self,
+        path: PathId,
+        contract: &Extern,
+        replacing: bool,
+    ) -> bool {
+        self.slot(path).is_some_and(|slot| {
+            slot.origin == Host
+                && slot.computed.is_none()
+                && slot
+                    .extern_refs
+                    .as_ref()
+                    .is_none_or(|(active, count)| *active == *contract || replacing && *count == 1)
+                && self
+                    .get(path)
+                    .is_some_and(|value| !slot.initialized || contract.accepts_value(value))
+        })
+    }
+
+    pub(crate) fn retain_omega_extern(
+        &mut self,
+        token: MountToken,
+        path: PathId,
+        contract: Extern,
+    ) {
+        self.touch(path);
+        let index = self
+            .state
+            .interner
+            .index(path)
+            .expect("admitted extern path");
+        self.state.paths[index]
+            .extern_refs
+            .get_or_insert((contract, 0))
+            .1 += 1;
+        self.mounts
+            .get_mut(&token)
+            .expect("active mount")
+            .sources
+            .definitions
+            .externs
+            .push(path);
     }
 
     fn prepare_write_value<'a>(
@@ -2795,6 +2947,15 @@ impl DataStore {
         loop {
             if !self.writable_slot(path) {
                 return Err(ReadOnly);
+            }
+            if let Some(lens) = self.value_lenses.get(&path) {
+                let current = self
+                    .staged_value(staged, lens.base)
+                    .ok_or(InvalidProjection)?;
+                value =
+                    ValueField::replace(&lens.fields, current, value).ok_or(InvalidProjection)?;
+                path = lens.base;
+                continue;
             }
             value = self
                 .prepare_write_value(path, Cow::Owned(value))?
@@ -3128,6 +3289,7 @@ impl DataStore {
     }
 
     fn remove_path_slot(&mut self, path: PathId) {
+        self.value_lenses.remove(&path);
         self.state.topology.remove(&path);
         let index = self.state.interner.remove(path, true);
         self.state.paths[index] = PathState::default();
@@ -3209,6 +3371,15 @@ impl DataStore {
     pub fn set(&mut self, path: PathId, value: UiValue) -> bool = self.set_from(path, value, None);
     fn set_from(&mut self, mut path: PathId, mut value: UiValue, source: Option<(WriteSource, Option<TransactionId>)>) -> bool = {
         self.reap_dropped_mounts();
+        if let Some(lens) = self.value_lenses.get(&path) {
+            if !self.is_writable(path) { return false; }
+            let Some(merged) = self.public_value(lens.base)
+                .and_then(|base| ValueField::replace(&lens.fields, base.clone(), value)) else {
+                return false;
+            };
+            path = lens.base;
+            value = merged;
+        }
         while let Some((base, channel)) = self.vector_projection(path) {
             if !self.writable_slot(path) { return false; }
             let Some(merged) = self.get(base).and_then(|current| channel.merge(current, &value)) else {
@@ -4300,7 +4471,10 @@ impl DataStore {
             let closing = self.batch.as_ref().map_or(&[][..], |batch| &batch.closing_layers);
             let Some(bindings) = self.trees.get_mut(&tree.id()) else { return (stats, false) };
             bindings.prune(tree);
-            if bindings.nodes.is_empty() { self.trees.remove(&tree.id()); return (stats, false); }
+            if bindings.nodes.is_empty() {
+                if bindings.subs.focus_requests.is_empty() { self.trees.remove(&tree.id()); }
+                return (stats, false);
+            }
             let TreeSubscriptions { nodes, subs, .. } = bindings;
             subs.settle_selection(self.state.value_slots());
             subs.poll_layout(tree, nodes, owner);
@@ -4424,8 +4598,8 @@ impl DataStore {
                     }
                     let was_hidden = matches!(binding.prop.as_str(), "display" | "aria-hidden")
                         && !tree.eligibility(binding.node).is_painted();
-                    let patch = |tree: &mut UiTree| mount.as_deref()
-                        .and_then(|mount| mount.changes.patch_style_binding(tree, binding.node, &binding.prop, &value))
+                    let patch = |tree: &mut UiTree| crate::asset::patch_texture_resource_binding(tree, binding.node, &binding.prop, &value)
+                        .or_else(|| mount.as_deref().and_then(|mount| mount.changes.patch_style_binding(tree, binding.node, &binding.prop, &value)))
                         .unwrap_or_else(|| tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value)));
                     let patched = if layout_feedback { tree.with_layout_feedback(patch) } else { patch(tree) };
                     stats.bindings_patched += usize::from(patched);
@@ -4636,6 +4810,27 @@ impl DataStore {
             _ => {}
         }
         if host {
+            let (base, mode) = if let Some(lens) = self.value_lenses.get(&path) {
+                let proposal = self
+                    .public_value(path)
+                    .and_then(|current| mode.apply_to(current))
+                    .and_then(|value| {
+                        ValueField::replace(
+                            &lens.fields,
+                            self.public_value(lens.base)?.clone(),
+                            value,
+                        )
+                    })
+                    .filter(|value| self.can_set_value(lens.base, value));
+                let mode = match proposal {
+                    Some(value) => EditMode::Absolute(value),
+                    None if phase == EditPhase::Cancel => mode,
+                    None => return (None, (phase == EditPhase::Commit).then_some(Rejected)),
+                };
+                (lens.base, mode)
+            } else {
+                (base, mode)
+            };
             return (
                 Some(UiAction::SetPath {
                     source,
@@ -4851,6 +5046,7 @@ impl DataStore {
     /// Releases a retired tree's mounts, subscriptions, and pending binding work.
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
+        self.omega_choreography.remove_tree(tree);
         self.material_paint_revisions.remove(&tree);
         self.choreography_wakes
             .retain(|(owner, _), _| *owner != tree);
@@ -4941,6 +5137,12 @@ impl DataStore {
         self.mount_roots.insert((mount.tree, root), token);
     }
 
+    pub(crate) fn retain_published_mount(&mut self, token: MountToken) {
+        if let Some(batch) = &mut self.batch {
+            batch.new_mounts.remove(&token);
+        }
+    }
+
     pub(crate) fn mount_at_root(&self, tree: TreeId, root: NodeId) -> Option<MountToken> {
         self.mount_roots.get(&(tree, root)).copied()
     }
@@ -4958,12 +5160,55 @@ impl DataStore {
             .insert(node, host_container);
     }
 
-    pub(crate) fn untrack_mount_node(&mut self, token: MountToken, node: NodeId) {
+    pub(crate) fn allocate_omega_state(&mut self, token: MountToken, value: UiValue) -> PathId {
+        let (path, index) = self.state.interner.insert_anonymous();
+        self.init_path_slot(
+            path,
+            index,
+            PathState {
+                origin: Local,
+                initialized: true,
+                ..Default::default()
+            },
+            value,
+        );
+        self.mounts
+            .get_mut(&token)
+            .expect("active event scope")
+            .owned_paths
+            .insert(path);
+        path
+    }
+
+    pub(crate) fn allocate_value_lens(
+        &mut self,
+        token: MountToken,
+        base: PathId,
+        fields: SmallVec<[ValueField; 2]>,
+    ) -> Option<PathId> {
+        let origin = self.origin(base)?;
+        let (path, index) = self.state.interner.insert_anonymous();
+        self.init_path_slot(
+            path,
+            index,
+            PathState {
+                origin,
+                ..Default::default()
+            },
+            Null,
+        );
+        self.value_lenses.insert(path, ValueLens { base, fields });
+        self.mounts.get_mut(&token)?.owned_paths.insert(path);
+        Some(path)
+    }
+
+    pub(crate) fn untrack_mount_node(&mut self, token: MountToken, node: NodeId) -> bool {
         self.mounts
             .get_mut(&token)
             .expect("active mount")
             .tracked_nodes
-            .remove(node);
+            .remove(node)
+            .unwrap_or(false)
     }
 
     pub(crate) fn take_tracked_mount_nodes(
@@ -5046,6 +5291,19 @@ impl DataStore {
         if delta != crate::patch::MountDelta::default() {
             self.retired_deltas.insert(token, delta);
         }
+    }
+
+    pub(crate) fn retire_removed_mount(&mut self, tree: &UiTree, root: NodeId, token: MountToken) {
+        debug_assert!(tree.kind(root).is_none());
+        let nodes = self.take_tracked_mount_nodes(token);
+        let changes = self.mount_changes_mut(token);
+        for (node, host_container) in nodes {
+            changes.remove(node, host_container);
+        }
+        self.preserve_unmount_edits(tree, token);
+        let mut changes = self.remove_mount(token).expect("registered mount root");
+        self.record_retired_delta(token, changes.take_delta());
+        self.remove_surface_environment(tree.id(), root);
     }
 
     pub(crate) fn take_retired_delta(
@@ -5856,7 +6114,20 @@ fn collect_row_fields(
 }
 
 impl Extern {
+    fn accepts_kind(&self, kind: ValueKind) -> bool {
+        if let Some(omega) = &self.omega {
+            return omega.accepts_kind(kind);
+        }
+        self.linked.as_ref().map_or_else(
+            || self.kind == kind || self.nullable && kind == ValueKind::Null,
+            |linked| linked.accepts_kind(kind),
+        )
+    }
+
     pub(crate) fn accepts_value(&self, value: &UiValue) -> bool {
+        if let Some(omega) = &self.omega {
+            return omega.accepts_value(value);
+        }
         self.linked.as_ref().map_or_else(
             || self.kind == crate::expr::value_kind(value) || self.nullable && *value == Null,
             |linked| linked.accepts(value),

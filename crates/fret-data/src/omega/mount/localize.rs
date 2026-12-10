@@ -13,17 +13,31 @@ use super::{
 pub(super) fn format(
     bundle: &OmegaBundle,
     store: &DataStore,
+    input_roles: &[(smol_str::SmolStr, fret_core::SeatId)],
+    presentation_seat: fret_core::SeatId,
     request: LocaleRequest<'_>,
     writer: &mut TextScratch<'_>,
 ) -> Option<Localized> {
     let locale = store.catalog_locale();
     if request.key == u16::MAX {
-        let action = request.args?.field(0)?.as_text()?;
+        let args = request.args?;
+        let action = args.field(0)?.as_text()?;
+        let seat = if let Some(seat) = args.field(1) {
+            let role = writer.resolve(seat.as_text()?)?;
+            input_roles
+                .iter()
+                .find_map(|(name, seat)| (name == role).then_some(*seat))?
+        } else {
+            presentation_seat
+        };
+        let (family, engaged) = writer.prompt_profile(seat);
         let prompt = store
             .localizer()?
-            .input_prompt(writer.resolve(action)?, "", false)?;
-        writer.write_str(&prompt.alt).ok()?;
-        return Some(Localized::Rich);
+            .input_prompt(writer.resolve(action)?, family, engaged)?;
+        let size = [prompt.width, prompt.height];
+        let token = fret_core::text::RichToken::new(0, size, prompt.alt)?;
+        writer.write_str(token.alt()).ok()?;
+        return Some(Localized::Prompt(size));
     }
     let group = group(bundle, request.key, locale)?;
     pattern(bundle, group, request, writer, 0)?;

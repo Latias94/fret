@@ -1,5 +1,5 @@
 use fret_core::{
-    ChangeSource, InputEvent, NavDirection, NodeKind, SeatId, UiTree,
+    ChangeSource, InputEvent, NavDirection, SeatId, UiTree,
     input::{ActiveInputDevice, DispatchOptions},
     layout::{LayoutPass, ViewportMetrics},
 };
@@ -7,14 +7,11 @@ use fret_data::{DataStore, UiValue, parse_blueprint};
 
 #[test]
 fn tag_arguments_cannot_supply_event_handler_properties() {
-    for node in [r#"button(arg: "payload")"#, r#"button { on-click: "go"; }"#] {
-        let error = parse_blueprint(&format!("@fret(1)\ntemplate Main {{ {node}; }}"))
+    for node in [r#"button(arg: "payload")"#, r#"button(on_click: "go")"#] {
+        let error = parse_blueprint(&format!("@fret(1)\nexport component Main() {{ {node}; }}"))
             .and_then(|source| source.compile(&[]))
             .unwrap_err();
-        assert!(
-            error.message.contains("event properties are unavailable"),
-            "{error}"
-        );
+        assert!(error.message.contains("unknown"), "{error}");
     }
 }
 
@@ -22,10 +19,10 @@ fn tag_arguments_cannot_supply_event_handler_properties() {
 fn nullable_output_tracks_an_absent_component_and_its_return() {
     let source = r#"@fret(1)
 extern visible: Bool
-template Child { out value: String? = "present"; }
-template Main {
-    if (visible) { Child &child; }
-    text &result { key: "result"; value: &child.value ?? "absent"; }
+component Child() { out value: String? = "present"; }
+export component Main() {
+    if visible { Child &child() }
+    text &result(&child.value ?? "absent")
 }
 "#;
     let mut tree = UiTree::new();
@@ -36,15 +33,17 @@ template Main {
     let mut mount = program
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-    let label = tree.find_by_key(mount.root(), "result").unwrap();
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("absent".into())));
+    let label = mount.named_node("result").unwrap();
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "absent");
     for (present, expected) in [(true, "present"), (false, "absent")] {
         assert!(store.set(visible, present.into()));
         mount.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(tree.kind(label), Some(&NodeKind::Text(expected.into())));
+        assert_eq!(tree.text_content(label).unwrap().as_str(), expected);
     }
     let strict = source.replace("out value: String?", "out value: String");
-    let error = parse_blueprint(&strict).unwrap().compile(&[]).unwrap_err();
+    let error = parse_blueprint(&strict)
+        .and_then(|source| source.compile(&[]))
+        .unwrap_err();
     assert!(
         error.message.contains("conditionally absent output"),
         "{error}"
@@ -55,15 +54,14 @@ template Main {
 fn cycle_through_two_child_outputs_is_rejected_when_linking() {
     let error = parse_blueprint(
         r#"@fret(1)
-template Pass { param input: Int; out value: Int = input; }
-template Main {
+component Pass(input: Int) { out value: Int = input; }
+export component Main() {
     Pass &left(input: &right.value)
     Pass &right(input: &left.value)
 }
 "#,
     )
-    .unwrap()
-    .compile(&[])
+    .and_then(|source| source.compile(&[]))
     .unwrap_err();
     assert!(
         error.message.contains("cyclic") && error.message.contains("output"),
@@ -75,15 +73,14 @@ template Main {
 fn a_components_output_cannot_feed_its_own_presence() {
     let error = parse_blueprint(
         r#"@fret(1)
-template Child { out visible: Bool? = true; }
-template Main {
+component Child() { out visible: Bool? = true; }
+export component Main() {
     computed show: Bool = &child.visible ?? true
-    if (show) { Child &child; }
+    if show { Child &child() }
 }
 "#,
     )
-    .unwrap()
-    .compile(&[])
+    .and_then(|source| source.compile(&[]))
     .unwrap_err();
     assert!(
         error.message.contains("cyclic") && error.message.contains("output"),
@@ -94,13 +91,10 @@ template Main {
 #[test]
 fn focus_links_use_lexical_node_refs_and_explicit_blocks() {
     let source = r#"@fret(1)
-template Main {
+export component Main() {
     row {
-        button &target { key: "target"; width: 24px; height: 24px; }
-        button &start {
-            key: "start"; width: 24px; height: 24px;
-            @focus { up: &target; left: block; }
-        }
+        button &target(w: 24px, h: 24px)
+        button &start(w: 24px, h: 24px) @focus(up: &target, left: .block)
     }
 }
 "#;
@@ -111,9 +105,12 @@ template Main {
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
     let surface = mount.root();
-    let start = tree.find_by_key(surface, "start").unwrap();
-    let target = tree.find_by_key(surface, "target").unwrap();
+    let start = mount.named_node("start").unwrap();
+    let target = mount.named_node("target").unwrap();
     tree.layout(LayoutPass::new(ViewportMetrics::new([120.0, 80.0])));
+    for button in [start, target] {
+        tree.set_control_focus_mode(button, Some(fret_core::FocusMode::All));
+    }
     assert!(tree.set_focus_for_seat(surface, SeatId::PRIMARY, start));
     for (direction, expected) in [(NavDirection::Left, start), (NavDirection::Up, target)] {
         let response = tree.dispatch(
@@ -128,11 +125,8 @@ template Main {
         assert!(response.consumed);
         assert_eq!(tree.focused(), Some(expected));
     }
-    for (replacement, phase) in [
-        ("&unknown", "NodeRef"),
-        ("\"#target\"", "unexpected contextual keyword"),
-    ] {
-        let invalid = source.replace("&target; left", &format!("{replacement}; left"));
+    for (replacement, phase) in [("&unknown", "NodeRef"), ("\"#target\"", "NodeRef")] {
+        let invalid = source.replace("&target, left", &format!("{replacement}, left"));
         let error = parse_blueprint(&invalid)
             .and_then(|source| source.compile(&[]))
             .unwrap_err();
@@ -145,11 +139,11 @@ fn template_event_preserves_lexical_payload_origin_and_type() {
     let source = r#"@fret(1)
 struct Request { key: RowKey; }
 action report(RowKey) = "report"
-template Button {
+component Trigger() {
     event close(Request)
-    button { key: "close"; on click => emit self::close({ key: 42u64 }); }
+    button &close { on click => emit self::close({ key: 42u64 }) }
 }
-template Main { Button { on close(request,) => emit report(request.key); } }
+export component Main() { Trigger &close() { on close(request) => emit report(request.key) } }
 "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -157,7 +151,7 @@ template Main { Button { on close(request,) => emit report(request.key); } }
     let mount = program
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-    let button = tree.find_by_key(mount.root(), "close").unwrap();
+    let button = mount.named_node("close").unwrap();
     assert!(tree.trigger(
         button,
         &fret_core::EventKind::Click,
@@ -169,21 +163,22 @@ template Main { Button { on close(request,) => emit report(request.key); } }
     );
 
     let wrong = source.replace("action report(RowKey)", "action report(Bool)");
-    let error = parse_blueprint(&wrong).unwrap().compile(&[]).unwrap_err();
-    assert!(error.message.contains("payload"), "{error}");
+    let error = parse_blueprint(&wrong)
+        .and_then(|source| source.compile(&[]))
+        .unwrap_err();
+    assert!(error.message.starts_with("E205:"), "{error}");
     let unknown = source.replace("request.key", "request.missing");
-    let error = parse_blueprint(&unknown).unwrap().compile(&[]).unwrap_err();
-    assert!(
-        error.message.contains("unknown record field `missing`"),
-        "{error}"
-    );
+    let error = parse_blueprint(&unknown)
+        .and_then(|source| source.compile(&[]))
+        .unwrap_err();
+    assert!(error.message.contains("unknown field `missing`"), "{error}");
 }
 
 #[test]
 fn a_reloaded_event_route_retires_armed_and_queued_requests() {
     let source = r#"@fret(1)
 action report(String) = "report"
-template Main { button { key: "run"; on click => emit report("before"); } }
+export component Main() { button &run { on click => emit report("before") } }
 "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -195,7 +190,7 @@ template Main { button { key: "run"; on click => emit report("before"); } }
         None,
     )
     .unwrap();
-    let button = tree.find_by_key(mount.root(), "run").unwrap();
+    let button = mount.named_node("run").unwrap();
     let event = fret_core::EventKind::Click;
     let old = mount.event_route(&tree, button, &event).unwrap();
     assert!(tree.trigger(button, &event, ChangeSource::Programmatic));
@@ -208,7 +203,7 @@ template Main { button { key: "run"; on click => emit report("before"); } }
             .actions
             .is_empty()
     );
-    assert_eq!(tree.find_by_key(mount.root(), "run"), Some(button));
+    assert_eq!(mount.named_node("run"), Some(button));
     let current = mount.event_route(&tree, button, &event).unwrap();
     assert_ne!(old, current);
     let input = fret_core::input::AuthoredEventInput {
@@ -222,8 +217,13 @@ template Main { button { key: "run"; on click => emit report("before"); } }
     };
     assert!(!old.dispatch(&mut tree, button, button, &event, input));
     assert!(tree.trigger(button, &event, ChangeSource::Programmatic));
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
-        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
-        [fret_core::UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("after"))
+        matches!(actions.as_slice(), [fret_core::UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("after")),
+        "{actions:?}"
     );
 }

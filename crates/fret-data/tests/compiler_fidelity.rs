@@ -1,32 +1,21 @@
-use fret_core::{
-    ContextTag, EventKind, PointerButton, PointerId, SeatId, UiTree, UiValue, input::PointerCapture,
-};
+use fret_compiler::{CompileOptions, MemoryPackageFs, Severity, compile_package};
+use fret_core::{PointerButton, PointerId, UiTree, input::PointerCapture, layout::AxisSizing};
 use fret_data::{
-    BlueprintError, DataStore, ValueKind,
-    asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
-    parse_blueprint,
-    patch::{
-        CustomPropSpec, CustomTagSpec, MountOptions, mount_blueprint_with_tags, patch_blueprint,
-    },
-    schema::{
-        BUILTIN_TAGS, ControlMetadata, PartId, PartPlacement, PartSpec, PropSpec, PropType,
-        property_kind,
-    },
+    DataStore, UiValue,
+    omega::{OmegaBundle, OmegaMountOptions},
+    parse_blueprint, parse_blueprint_with_file_id,
+    patch::CustomTagSpec,
+    schema::{ControlMetadata, PartId, PartSpec, PropSpec, PropType, property_kind},
 };
+use fret_render::Color;
 
-const TEST_TAGS: &[CustomTagSpec] = &[
-    CustomTagSpec::new("slider", &[])
-        .with_properties(&[PropSpec::new("value", PropType::Scalar)])
-        .with_parts(&[
-            PartSpec::required("track").with_placement(PartPlacement::DirectChild),
-            PartSpec::required("thumb")
-                .with_placement(PartPlacement::DirectChildOrChildOf("track")),
-        ]),
-    CustomTagSpec::new("split_pane", &[]).with_parts(&[
-        PartSpec::at_least("pane", 2).with_placement(PartPlacement::DirectChild),
-        PartSpec::required("divider").with_placement(PartPlacement::DirectChild),
-    ]),
-];
+fn assert_error(source: &str, code: &str, at: &str) {
+    let error = parse_blueprint_with_file_id(source, 19).unwrap_err();
+    assert!(error.message.starts_with(code), "{error}");
+    assert_eq!(error.span.file_id, 19);
+    let location = &source[error.span.start..error.span.start + error.span.len];
+    assert!(location.contains(at), "{location:?}: {error}");
+}
 
 #[test]
 fn control_descriptor_references_must_name_declared_parts() {
@@ -42,13 +31,15 @@ fn control_descriptor_references_must_name_declared_parts() {
         visual_outputs: &["data-count"],
         parked_input_keepalive: true,
     };
-    let blueprint = parse_blueprint(
-        r#"@fret(1)
-template Main { picker { box @part(input) } }"#,
-    )
-    .unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::default();
+    let source = r#"@fret(1)
+export component Main() {
+    picker &picker {
+        frame as part input
+        frame as part row
+    }
+}
+"#;
+    let blueprint = parse_blueprint(source).unwrap();
     for (metadata, field) in [
         (
             ControlMetadata {
@@ -72,867 +63,304 @@ template Main { picker { box @part(input) } }"#,
             "keyed_parts",
         ),
     ] {
-        let tags = [TAG.with_control_behavior(metadata)];
-        let error = blueprint.clone().compile(&tags).unwrap_err();
+        let error = blueprint
+            .clone()
+            .compile(&[TAG.with_control_behavior(metadata)])
+            .unwrap_err();
         assert!(error.message.contains(field), "{error}");
         assert!(
             error.message.contains("undeclared part `missing`"),
             "{error}"
         );
-        let mount_error = mount_blueprint_with_tags(
-            &mut tree,
-            &mut store,
-            blueprint.clone(),
-            "Main",
-            None,
-            &tags,
-        )
-        .unwrap_err();
-        assert_eq!(mount_error.message, error.message);
     }
-
-    let tags = [TAG.with_control_behavior(METADATA)];
-    let mut mount =
-        mount_blueprint_with_tags(&mut tree, &mut store, blueprint, "Main", None, &tags).unwrap();
-    let replacement = parse_blueprint(
-        r#"
-@fret(1)
-
-template Main {
-    picker {
-        box @part(input)
-        box @part(row) {
-            item-key: "first"
-        }
-    }
-}
-"#,
-    )
-    .unwrap();
-    patch_blueprint(&mut tree, &mut store, &mut mount, replacement).unwrap();
-    assert_eq!(mount.module().custom_tags()[0].control_metadata(), METADATA);
-}
-
-fn compile_error(source: &str, message: &str, at: &str) -> BlueprintError {
-    let error = parse_blueprint(source)
-        .unwrap()
-        .compile(TEST_TAGS)
-        .unwrap_err();
-    assert!(
-        error.message.contains(message)
-            || (message.contains(" requires `")
-                && matches!(
-                    error.message.as_str(),
-                    "value does not match its declared type"
-                        | "expression type does not match its declaration"
-                )),
-        "{error}"
-    );
-    let location = &source[error.span.start..error.span.start + error.span.len];
-    assert!(location.contains(at), "{location:?}: {error}");
-    error
+    let program = blueprint
+        .compile(&[TAG.with_control_behavior(METADATA)])
+        .unwrap();
+    assert_eq!(program.custom_tags()[0].control_metadata(), METADATA);
+    let mut tree = UiTree::new();
+    let mount = program
+        .mount(&mut tree, &mut DataStore::new(), "Main", Default::default())
+        .unwrap();
+    let picker = mount.named_node("picker").unwrap();
+    let parts: Vec<_> = tree
+        .children(picker)
+        .iter()
+        .map(|&node| mount.part(node))
+        .collect();
+    assert_eq!(parts, [Some("input"), Some("row")]);
 }
 
 #[test]
-fn validates_arguments_in_hidden_branches_and_named_slots() {
-    let source = r#"
-        @fret(1)
-
-        template Label {
-            param label: String = "Save"
-            forward root: Props<Layout>
-            text ...root {
-                value: label
-            }
-        }
-        template Panel {
-            if (has_slot("footer")) {
-                slot footer
-            }
-        }
-        template Main {
-            if (false) {
-                Panel() {
-                    slot footer {
-                        Label(lable: "Typo")
-                    }
-                }
-            }
-        }
-    "#;
-    compile_error(source, "unknown argument `lable`", "Typo");
-    compile_error(
-        &source.replace("Label(lable: \"Typo\")", "Label(width: 42px)"),
-        "unknown argument `width`",
-        "42px",
+fn checks_argument_types_inside_hidden_fills() {
+    let source = r#"@fret(1)
+component Label(caption: String = "Save", ...root: Props<Layout>) {
+    text(caption, ...root)
+}
+component Panel() { col { slot footer } }
+export component Main() {
+    if false {
+        Panel() { fill footer { Label(caption: true, w: 42px) } }
+    }
+}
+"#;
+    assert_error(source, "E205", "true");
+    assert_error(
+        &source.replace("caption: true, w:", "caption: \"Save\", bg:"),
+        "E412",
+        "bg",
     );
-    compile_error(
-        &source.replace("Label(lable: \"Typo\")", "Label { text(\"Content\") }"),
-        "template does not declare a default slot",
-        "Content",
+    assert_error(
+        &source.replace("fill footer", "fill missing"),
+        "E410",
+        "missing",
     );
-    parse_blueprint(&source.replace(
-        "Label(lable: \"Typo\")",
-        "Label(label: \"Save\") { root { width: 42px } }",
-    ))
-    .unwrap()
-    .compile(TEST_TAGS)
-    .unwrap();
+    parse_blueprint(&source.replace("caption: true", "caption: \"Save\"")).unwrap();
 }
 
 #[test]
-fn validates_static_declaration_defaults_arguments_and_set_writes() {
-    for (source, message, at) in [
+fn checks_defaults_arguments_and_local_writes_at_the_value_span() {
+    for (source, at) in [
+        ("export component Main(active: Bool = 1) { row }", "1"),
         (
-            r#"@fret(1)
-template Main { param active: Bool = 1 }"#,
-            "default of `active` requires `bool`",
-            "1",
-        ),
-        (
-            r#"@fret(1)
-state count: Int = 1 / 2; template Main { }"#,
-            "default of `count` requires `int`",
+            "state count: Int = 1 / 2\nexport component Main() { row }",
             "1 / 2",
         ),
         (
-            r#"@fret(1)
-template Main { state count: Int = false }"#,
-            "default of `count` requires `int`",
+            "export component Main() { state count: Int = false; row }",
             "false",
         ),
         (
-            r#"
-            @fret(1)
-
-            extern host_caption: String = "host.caption"
-            template Target {
-                param active: Bool = false
-            }
-            template Main {
-                if (false) {
-                    Target(active: host_caption)
-                }
-            }
-            "#,
-            "argument `active` requires `bool`",
-            "host_caption",
+            "component Counter(count: Int) { row }\nexport component Main() { Counter(count: 3 / 2) }",
+            "3 / 2",
         ),
         (
-            r#"
-            @fret(1)
-
-            extern host_count: Int = "host.count"
-            template Target {
-                param count: Int = 0
-            }
-            template Main {
-                Target(count: host_count / 2)
-            }
-            "#,
-            "argument `count` requires `int`, got `float`",
-            "host_count / 2",
-        ),
-        (
-            r#"
-            @fret(1)
-
-            extern host_active: Bool = "host.active"
-            template Target {
-                param active: Bool = false
-            }
-            template Main {
-                Target(active: host_active ? "on" : "off")
-            }
-            "#,
-            "argument `active` requires `bool`, got `string`",
-            "host_active ?",
-        ),
-        (
-            r#"
-            @fret(1)
-
-            template Main {
-                state count: Int = 0
-                button {
-                    value: "Increment"
-                    on click => {
-                        set count = count == 0
-                    }
-                }
-            }
-            "#,
-            "write to `count` requires `int`",
+            "export component Main() { state count: Int = 0; row { on press => set count = count == 0 } }",
             "count == 0",
         ),
         (
-            r#"
-            @fret(1)
-
-            state active: Bool = true
-            template Main {
-                button {
-                    value: "Clear"
-                    on click => {
-                        set active = "off"
-                    }
-                }
-            }
-            "#,
-            "write to `active` requires `bool`",
+            "state active: Bool = true\nexport component Main() { row { on press => set active = \"off\" } }",
             "off",
         ),
-        (
-            r#"
-            @fret(1)
-
-            extern position: Vec3 = "position"
-            template Main {
-                button {
-                    value: "Move"
-                    on click => {
-                        set position.y = true
-                    }
-                }
-            }
-            "#,
-            "set requires a UI-local route",
-            "set position.y",
-        ),
-        (
-            r#"@fret(1)
-template Main { param enabled: Bool = "yes" }"#,
-            "default of `enabled` requires `bool`",
-            "yes",
-        ),
     ] {
-        compile_error(source, message, at);
+        assert_error(&format!("@fret(1)\n{source}"), "E205", at);
     }
 }
 
 #[test]
-fn checks_the_signature_of_an_imported_template() {
-    let mut provider = MemoryAssetProvider::default();
-    provider
-        .insert(
-            "controls.fret",
-            AssetBytes::Static(b"@fret(1)\nexport template Toggle { param checked: Bool = false }"),
-        )
-        .unwrap();
-    let main = r#"
-@fret(1)
-
-import "controls.fret" as ui
-template Toggle {
-    param checked: String = "text"
-}
-template Main {
-    ui::Toggle(checked: "yes")
-}
-    "#;
-    provider
-        .insert("main.fret", AssetBytes::Static(main.as_bytes()))
-        .unwrap();
-    let uri = AssetUri::new("main.fret").unwrap();
-    let LoadOutcome::Ready(source) = load_blueprint(&mut provider, &uri).unwrap() else {
-        panic!("expected imported source");
-    };
-    let error = source.compile(TEST_TAGS).unwrap_err();
-    assert!(
-        error.message.contains("argument `checked` requires `bool`")
-            || error.message == "value does not match its declared type",
-        "{error}"
+fn imported_component_diagnostics_point_to_the_callers_argument() {
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
+        "[package]\nname = 'fidelity'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n",
     );
-    assert!(main[error.span.start..error.span.start + error.span.len].contains("yes"));
-}
-
-#[test]
-fn selectors_do_not_admit_unknown_template_arguments() {
-    for (style, local) in [
-        ("style (box[lable]) { width: 80px }", ""),
-        ("export style (text[lable]) { width: 80px }", ""),
-        ("export style (box[lable]) { width: 80px }", ""),
-        ("", "style (box[lable]) { width: 80px }"),
-    ] {
-        let mut provider = MemoryAssetProvider::default();
-        let skin = format!("@fret(1)\n@style-facts {{ lable: String }}\n{style}");
-        provider
-            .insert("styles.fret", AssetBytes::Shared(skin.into_bytes().into()))
-            .unwrap();
-        let controls = format!(
-            r#"
-            @fret(1)
-            import "styles.fret"
-            @style-facts {{ lable: String }}
-            {local}
-            export template Card {{ param label: String = ""; box @fact(lable, label); }}
-            "#,
-        );
-        provider
-            .insert(
-                "controls.fret",
-                AssetBytes::Shared(controls.into_bytes().into()),
-            )
-            .unwrap();
-        let main = r#"@fret(1)
-import "controls.fret" as ui
-template Main { ui::Card(lable: "Title") }
+    fs.insert_text(
+        "src/controls.fret",
+        "@fret(1)\nexport component Toggle(checked: Bool) { text(checked ? \"On\" : \"Off\") }\n",
+    );
+    let source = r#"@fret(1)
+import "./controls.fret" as ui
+export component Main() { ui::Toggle(checked: "yes") }
 "#;
-        provider
-            .insert("main.fret", AssetBytes::Static(main.as_bytes()))
-            .unwrap();
-        let LoadOutcome::Ready(source) =
-            load_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
-        else {
-            panic!("expected imported source");
-        };
-        let error = source.compile(TEST_TAGS).unwrap_err();
-        assert!(
-            error.message.contains("unknown argument `lable`"),
-            "{error}"
-        );
-        assert!(main[error.span.start..error.span.start + error.span.len].contains("Title"));
+    fs.insert_text("src/main.fret", source);
+    let output = compile_package(&fs, "", None, &CompileOptions::default());
+    assert!(output.fretb.is_none());
+    let error = output
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == Severity::Error)
+        .unwrap();
+    assert_eq!(
+        (error.code.as_str(), error.path.as_str()),
+        ("E205", "src/main.fret"),
+        "{error:?}"
+    );
+    let (start, end) = error.span.unwrap();
+    assert!(
+        source[start as usize..end as usize].contains("\"yes\""),
+        "{error:?}"
+    );
+
+    fs.insert_text("src/main.fret", source.replace("\"yes\"", "true"));
+    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let mut tree = UiTree::new();
+    let mount = bundle
+        .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
+        .unwrap();
+    let [toggle] = tree.children(mount.root()) else {
+        panic!("expected one label")
+    };
+    assert_eq!(tree.text_content(*toggle).unwrap().as_str(), "On");
+}
+
+#[test]
+fn slot_fallback_and_fill_use_their_lexical_owners() {
+    let source = r#"@fret(1)
+component Caption(label: String) { text(label) }
+component Panel(label: String = "Fallback") {
+    frame {
+        slot body(anchor: true) { Caption(label: label) }
     }
 }
-
-#[test]
-fn forwards_key_context_to_a_component_root() {
-    let source = r#"
-        @fret(1)
-
-        template Outliner {
-            param label: String = "Scene"
-            param context: String
-            box {
-                key-context: context
-                button &row {
-                    key: "row"
-                    value: "Object"
-                }
-            }
-        }
-        template Main {
-            Outliner(context: "Outliner")
-        }
-    "#;
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted = parse_blueprint(source)
-        .unwrap()
-        .compile(TEST_TAGS)
-        .unwrap()
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let row = tree.find_by_key(mounted.root(), "row").unwrap();
-    let context = tree
-        .capture_command_context(mounted.root(), SeatId::PRIMARY, Some(row))
-        .unwrap();
-    assert_eq!(context.tags(), &[ContextTag("Outliner".into())]);
+export component Main(label: String = "Caller") {
+    Panel &plain()
+    Panel &filled() {
+        fill body { Caption(label: label) }
+    }
 }
-
-#[test]
-fn resolves_declared_arguments_and_slot_exports_in_caller_scope() {
-    let source = r#"
-        @fret(1)
-
-        action save() = "save"
-        template Label {
-            param caption: String
-            text {
-                value: caption
-            }
-        }
-        template UseAction {
-            param name: Action<Value>? = null
-            param ink: Color = #123456
-            button {
-                value: "Save"
-                on click => emit (name)()
-                color: ink
-            }
-        }
-        template Frame {
-            param name: Bool = false
-            box {
-                slot default(name: save)
-            }
-        }
-        template Main {
-            param name: Bool = false
-            Label(caption: "Still here")
-            Frame() {
-                slot default(name: callback) {
-                    UseAction(name: callback)
-                }
-            }
-        }
-    "#;
+"#;
+    let bundle = OmegaBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted = parse_blueprint(source)
-        .unwrap()
-        .compile(TEST_TAGS)
-        .unwrap()
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+    let mount = bundle
+        .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
         .unwrap();
-    let [label, frame]: [_; 2] = tree.children(mounted.root()).try_into().unwrap();
-    assert_eq!(
-        tree.kind(label),
-        Some(&fret_core::NodeKind::Text("Still here".into()))
-    );
-    let button = tree.children(frame)[0];
-    assert!(tree.trigger(
-        button,
-        &EventKind::Click,
-        fret_core::ChangeSource::Programmatic
-    ));
-    let actions = store
-        .publish_frame(&mut tree, [])
-        .unwrap()
-        .into_actions()
-        .collect::<Vec<_>>();
-    let [fret_core::UiAction::Trigger { action, .. }] = actions.as_slice() else {
-        panic!("expected one Save action, got {actions:?}");
-    };
-    assert_eq!(store.action_interner().resolve(*action), Some("save"));
-
-    assert_eq!(
-        tree.style(button).unwrap().text_color,
-        fret_render::Color::from_srgb8(0x12, 0x34, 0x56, 0xff)
-    );
-}
-
-#[test]
-fn checks_default_slot_content_in_the_projected_scope() {
-    let source = r#"
-        @fret(1)
-
-        template Caption {
-            param label: String = ""
-            text {
-                value: label
-            }
-        }
-        template Frame {
-            param label: Bool = false
-            slot default(label: "Ready") {
-                Caption(label: label)
-            }
-        }
-        template Main {
-            Frame()
-        }
-    "#;
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted = parse_blueprint(source)
-        .unwrap()
-        .compile(TEST_TAGS)
-        .unwrap()
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let caption = tree.children(mounted.root())[0];
-    assert_eq!(
-        tree.kind(caption),
-        Some(&fret_core::NodeKind::Text("Ready".into()))
-    );
-    compile_error(
-        &source.replace("label: \"Ready\"", "label: true"),
-        "argument `label` requires `string`, got `bool`",
+    for (handle, caption) in [("plain", "Fallback"), ("filled", "Caller")] {
+        let panel = mount.named_node(handle).unwrap();
+        let [label] = tree.children(panel) else {
+            panic!("expected one slot root")
+        };
+        assert_eq!(tree.text_content(*label).unwrap().as_str(), caption);
+    }
+    assert_error(
+        &source.replace("label: String = \"Fallback\"", "label: Bool = false"),
+        "E205",
         "label",
     );
 }
 
 #[test]
-fn checks_types_of_slot_exports_in_the_callers_content() {
-    let source = r#"
-        @fret(1)
-
-        template Target {
-            param amount: Int = 0
-        }
-        template Frame {
-            param offset: Int = 2
-            param count: Int = 1
-            box {
-                slot footer(amount: count + offset)
-            }
-        }
-        template Main {
-            param amount: Bool = false
-            Frame() {
-                slot footer(amount: supplied) {
-                    Target(amount: supplied)
-                }
-            }
-        }
-    "#;
-    parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
-    compile_error(
-        &source.replace("param offset: Int = 2", "param offset: Number = 2.5"),
-        "argument `amount` requires `int`, got `float`",
-        "supplied",
-    );
-    compile_error(
-        &source.replace("Frame() {", "Frame(offset: 2.5) {"),
-        "argument `offset` requires `int`, got `float`",
-        "2.5",
+fn root_spread_projects_caller_properties_at_its_authored_position() {
+    let bundle = OmegaBundle::compile_single_module(
+        r##"@fret(1)
+component Panel(...root: Props<Layout, Paint>) { frame(w: 32px, ...root, h: 15px) }
+export component Main() {
+    Panel &plain()
+    Panel &styled(w: 75px, h: 30px, bg: #204060)
+}
+"##,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mount = bundle
+        .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
+        .unwrap();
+    let px = |value| Some(AxisSizing::Fixed(fret_core::layout::Length::Px(value)));
+    let plain = tree.style(mount.named_node("plain").unwrap()).unwrap();
+    assert_eq!((plain.w, plain.h), (px(32.0), px(15.0)));
+    let styled = tree.style(mount.named_node("styled").unwrap()).unwrap();
+    assert_eq!(
+        (styled.w, styled.h, styled.background),
+        (px(75.0), px(15.0), Color::from_srgb8(32, 64, 96, 255))
     );
 }
 
 #[test]
-fn checks_types_of_reprojected_slot_exports() {
-    let source = r#"
-        @fret(1)
-
-        extern host_offset: Number = "host.offset"
-        template Target {
-            param amount: Int = 0
-        }
-        template Inner {
-            box {
-                slot content(offset: host_offset)
-            }
-        }
-        template Outer {
-            Inner() {
-                slot content(offset: exported) {
-                    let amount = exported + 1
-                    slot footer(amount: amount)
-                }
-            }
-        }
-        template Main {
-            Outer() {
-                slot footer(amount: supplied) {
-                    Target(amount: supplied)
-                }
-            }
-        }
-    "#;
-    compile_error(
-        source,
-        "argument `amount` requires `int`, got `float`",
+fn projected_slot_arguments_keep_the_callee_type() {
+    let source = r#"@fret(1)
+component Format(amount: Int) { text(f"{amount}") }
+component Panel(offset: Int = 2) { col { slot footer(amount: offset + 1) } }
+export component Main() {
+    Panel() { fill footer(amount: supplied) { Format(amount: supplied) } }
+}
+"#;
+    parse_blueprint(source).unwrap();
+    assert_error(
+        &source.replace("offset: Int = 2", "offset: Number = 2.5"),
+        "E205",
         "supplied",
     );
-    parse_blueprint(&source.replace("host_offset: Number", "host_offset: Int"))
-        .unwrap()
-        .compile(TEST_TAGS)
-        .unwrap();
-    compile_error(
-        &source.replace(
-            "slot content(offset: exported)",
-            "slot content(typo: exported)",
-        ),
-        "unknown export `typo` on slot `content`",
+    assert_error(
+        &source.replace("Panel() { fill", "Panel(offset: 2.5) { fill"),
+        "E205",
+        "2.5",
+    );
+    assert_error(
+        &source.replace("amount: supplied) {", "typo: supplied) {"),
+        "E410",
         "typo",
     );
 }
 
 #[test]
-fn reports_unknown_properties_during_style_compilation() {
-    compile_error(
-        r#"
-@fret(1)
-
-theme dark {
-    style (.assets) {
-        bogus-property: "start"
+fn forwarded_parts_keep_their_capability_and_retained_subtree() {
+    let source = r##"@fret(1)
+component Handle() { frame(w: 12px, h: 20px) as export part thumb: Skin<Paint> }
+component Volume() {
+    row {
+        Handle &grip() { export part handle = thumb }
     }
 }
-template Main {
-}
-"#,
-        "unknown style property `bogus-property`",
-        "bogus-property:",
+export component Main() { Volume &volume() }
+"##;
+    let mut tree = UiTree::new();
+    let mount = OmegaBundle::compile_single_module(source)
+        .unwrap()
+        .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
+        .unwrap();
+    let volume = mount.named_node("volume").unwrap();
+    let [grip] = tree.children(volume) else {
+        panic!("expected one grip")
+    };
+    assert_eq!(mount.part(*grip), Some("thumb"));
+    assert_error(
+        &source.replace("handle = thumb", "handle = thumb: Skin<Paint, Layout>"),
+        "E412",
+        "handle",
+    );
+    assert_error(
+        &source.replace("handle = thumb", "handle = missing"),
+        "E412",
+        "missing",
     );
 }
 
 #[test]
-fn descriptors_cover_builtin_and_registered_properties() {
-    let tags = [CustomTagSpec::new(
-        "meter",
-        &[CustomPropSpec {
-            name: "level",
-            kind: ValueKind::I64,
-            required: false,
-        }],
-    )
-    .with_properties(&[PropSpec {
-        name: "needle-color",
-        kind: PropType::Color,
-        required: true,
-    }])];
-    assert!(BUILTIN_TAGS.iter().any(|spec| spec.tag == "box"));
+fn descriptor_properties_are_available_only_on_the_registered_tag() {
+    const PROPERTIES: &[PropSpec] = &[
+        PropSpec::new("level", PropType::Scalar),
+        PropSpec::new("needle-color", PropType::Color),
+    ];
+    let tags = [CustomTagSpec::new("meter", &[]).with_properties(PROPERTIES)];
     assert_eq!(property_kind("box", "bg", &tags), Some(PropType::Color));
     assert_eq!(
         property_kind("meter", "level", &tags),
-        Some(PropType::Value(ValueKind::I64))
+        Some(PropType::Scalar)
+    );
+    assert_eq!(
+        property_kind("meter", "needle-color", &tags),
+        Some(PropType::Color)
     );
     assert_eq!(property_kind("box", "level", &tags), None);
-    let slider = TEST_TAGS.iter().find(|spec| spec.tag == "slider").unwrap();
-    assert!(
-        slider
-            .parts()
-            .iter()
-            .any(|part| part.name == "thumb" && part.min_count == 1)
-    );
-    let missing = parse_blueprint(
-        r#"@fret(1)
-template Main { meter }"#,
-    )
-    .unwrap()
-    .compile(&tags)
-    .unwrap_err();
-    assert!(missing.message.contains("requires `needle-color`"));
-
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted = parse_blueprint(
-        r##"
-@fret(1)
-
-style (.level) {
-    level: 4
 }
-template Main {
-    meter {
-        class: "level"
-        needle-color: "#123456"
+
+#[test]
+fn rejected_reload_preserves_capture_and_retained_part() {
+    let source = r#"@fret(1)
+extern readonly title: String = "host.title"
+export component Main() {
+    row &volume(w: 100px, h: 24px) {
+        text &grip(title, w: 60px, h: 24px) as part thumb
     }
 }
-"##,
+"#;
+    let original = OmegaBundle::compile_single_module(source).unwrap();
+    let replacement = OmegaBundle::compile_single_module(
+        &source.replace("readonly title: String", "readonly title: Secret<String>"),
     )
-    .unwrap()
-    .compile(&tags)
-    .unwrap()
-    .mount(&mut tree, &mut store, "Main", MountOptions::default())
     .unwrap();
-    let meter = tree.children(mounted.root())[0];
-    assert_eq!(mounted.active_prop(&store, meter, "level"), Some(4.into()));
-    assert_eq!(
-        mounted.active_prop(&store, meter, "needle-color"),
-        Some(UiValue::Color(fret_render::Color::from_srgb8(
-            0x12, 0x34, 0x56, 0xff,
-        )))
-    );
-}
-
-#[test]
-fn static_widget_parts_respect_nested_controllers() {
-    let source = r#"
-        @fret(1)
-
-        template Inner {
-            slider {
-                box @part(track)
-                box @part(thumb)
-            }
-        }
-        template Main {
-            slider &outer {
-                box @part(track)
-                Inner()
-            }
-        }
-    "#;
-    compile_error(source, "requires part `thumb`", "slider &outer");
-    compile_error(
-        r#"
-        @fret(1)
-
-        template Main {
-            split_pane {
-                box @part(divider)
-                if (host.alternate) {
-                    box &first @part(pane)
-                }
-                else {
-                    box &second @part(pane)
-                }
-            }
-        }
-        "#,
-        "requires at least 2 `pane` parts",
-        "split_pane",
-    );
-}
-
-#[test]
-fn static_widget_parts_substitute_slot_content_and_fallback() {
-    let source = r#"
-        @fret(1)
-
-        template SliderFrame {
-            slider {
-                box @part(track) {
-                    slot default {
-                        box @part(thumb)
-                    }
-                }
-            }
-        }
-        template Main {
-            SliderFrame()
-        }
-    "#;
-    for source in [
-        source.to_owned(),
-        source.replace("SliderFrame()", "SliderFrame() { box @part(thumb) }"),
-    ] {
-        parse_blueprint(&source)
-            .unwrap()
-            .compile(TEST_TAGS)
-            .unwrap();
-    }
-    for source in [
-        source.replace("SliderFrame()", "SliderFrame() { box @part(handle) }"),
-        source.replace("SliderFrame()", "SliderFrame() { slot default {} }"),
-        source.replace(
-            "slot default {\n                        box @part(thumb)\n                    }",
-            "slot default",
-        ),
-    ] {
-        compile_error(&source, "requires part `thumb`", "slider");
-    }
-}
-
-#[test]
-fn static_widget_parts_follow_a_projected_template_through_a_wrapper() {
-    let source = r#"
-        @fret(1)
-
-        template Thumb {
-            box @part(thumb)
-        }
-        template SliderFrame {
-            slider {
-                box @part(track) {
-                    slot default {
-                        box @part(thumb)
-                    }
-                }
-            }
-        }
-        template Main {
-            SliderFrame() {
-                Thumb()
-            }
-        }
-    "#;
-    parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
-    let invalid = source.replace(
-        "template Thumb {\n            box @part(thumb)\n",
-        "template Thumb {\n            box @part(fill)\n",
-    );
-    compile_error(&invalid, "requires part `thumb`", "slider");
-}
-
-#[test]
-fn static_widget_parts_follow_reprojected_slots_and_resolved_slot_guards() {
-    let source = r#"
-        @fret(1)
-
-        template Track {
-            box @part(track) {
-                if (has_slot("handle")) {
-                    slot handle
-                }
-                else {
-                    box @part(thumb)
-                }
-            }
-        }
-        template SliderFrame {
-            slider {
-                Track() {
-                    slot handle {
-                        slot thumb {
-                            box @part(thumb)
-                        }
-                    }
-                }
-            }
-        }
-        template Main {
-            SliderFrame() {
-                slot thumb {
-                    box &grip @part(thumb)
-                }
-            }
-        }
-    "#;
-    parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
-    compile_error(
-        &source.replace("&grip @part(thumb)", "&grip @part(handle)"),
-        "requires part `thumb`",
-        "slider",
-    );
-}
-
-#[test]
-fn a_failed_dynamic_part_reload_preserves_the_active_capture() {
-    let source = r#"
-        @fret(1)
-
-        template Track {
-            box @part(track) {
-                width: 100px
-                height: 24px
-                slot thumb
-            }
-        }
-        template Main {
-            slider &volume {
-                key: "volume"
-                width: 100px
-                height: 24px
-                value <=> volume
-                Track() {
-                    slot thumb {
-                        box &grip @part(name: thumb_part) {
-                            key: "grip"
-                            width: 12px
-                            height: 24px
-                        }
-                    }
-                }
-                slider &nested {
-                    display: "none"
-                    box @part(track)
-                    box @part(thumb)
-                }
-            }
-        }
-    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let value = store.path("volume");
-    let valid_part = store.path("thumb_part");
-    let invalid_part = store.path("replacement_part");
-    let invalid_parent = store.path("replacement_parent");
-    assert!(store.set(value, UiValue::F64(0.25)));
-    assert!(store.set(valid_part, "thumb".into()));
-    assert!(store.set(invalid_part, "handle".into()));
-    assert!(store.set(invalid_parent, "decoration".into()));
-    let mut mounted = parse_blueprint(source)
-        .unwrap()
-        .compile(TEST_TAGS)
-        .unwrap()
-        .mount(
-            &mut tree,
-            &mut store,
-            "Main",
-            MountOptions {
-                track_changes: true,
-                ..Default::default()
-            },
-        )
+    let title = store.path("host.title");
+    assert!(store.set(title, UiValue::from("Volume")));
+    let options = OmegaMountOptions {
+        extern_paths: &[title],
+        ..Default::default()
+    };
+    let mut mount = original
+        .mount("Main", &mut tree, &mut store, options)
         .unwrap();
-    let root = mounted.root();
-    let slider = tree.find_by_key(root, "volume").unwrap();
-    let grip = tree.find_by_key(slider, "grip").unwrap();
-    let _ = mounted.take_delta(&mut store);
+    let root = mount.root();
+    let grip = mount.named_node("grip").unwrap();
+    let volume = mount.named_node("volume").unwrap();
     assert!(tree.capture_pointer(PointerCapture {
         id: PointerId::Mouse,
         button: PointerButton::Primary,
@@ -940,35 +368,32 @@ fn a_failed_dynamic_part_reload_preserves_the_active_capture() {
         cancel_on_escape: true,
         pointer_lock: false,
     }));
-    for (candidate, message) in [
-        (
-            source.replace("name: thumb_part", "name: replacement_part"),
-            "requires part `thumb`",
-        ),
-        (
-            source.replace(
-                "                slot thumb\n            }",
-                "            }\n            box @part(name: replacement_parent) { slot thumb }",
-            ),
-            "part `thumb` must be a direct child of `slider` or its `track` part",
-        ),
-    ] {
-        let source = parse_blueprint(&candidate.replacen(
-            "@fret(1)",
-            "@fret(1)\nstate discarded: Int = 1",
-            1,
-        ))
+    let revision = store.value_revision();
+    let error = mount
+        .reload(&replacement, "Main", &mut tree, &mut store, options)
+        .unwrap_err();
+    assert_eq!(error.diagnostic_code(), "E501");
+    assert_eq!(mount.root(), root);
+    assert_eq!(mount.named_node("grip"), Some(grip));
+    assert_eq!(tree.children(volume), [grip]);
+    assert_eq!(mount.part(grip), Some("thumb"));
+    assert_eq!(
+        tree.pointer_capture(PointerId::Mouse)
+            .map(|capture| capture.target),
+        Some(grip)
+    );
+    assert_eq!(store.value_revision(), revision);
+    assert_eq!(tree.text_content(grip).unwrap().as_str(), "Volume");
+
+    let widened = OmegaBundle::compile_single_module(&source.replace("100px", "120px")).unwrap();
+    mount
+        .reload(&widened, "Main", &mut tree, &mut store, options)
         .unwrap();
-        let error = patch_blueprint(&mut tree, &mut store, &mut mounted, source).unwrap_err();
-        assert!(error.message.contains(message), "{error}");
-        assert_eq!(tree.find_by_key(slider, "grip"), Some(grip));
-        assert_eq!(mounted.part(grip), Some("thumb"));
-        assert_eq!(tree.pointer_capture(PointerId::Mouse).unwrap().target, grip);
-        assert!(
-            store
-                .find_path(&mounted.namespace().qualify("discarded"))
-                .is_none()
-        );
-        assert!(mounted.take_delta(&mut store).sessions_reset.is_empty());
-    }
+    assert_eq!(mount.named_node("grip"), Some(grip));
+    assert_eq!(
+        tree.pointer_capture(PointerId::Mouse)
+            .map(|capture| capture.target),
+        Some(grip)
+    );
+    assert_eq!(tree.children(root), [volume]);
 }

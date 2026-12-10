@@ -231,6 +231,16 @@ pub(crate) struct Checked {
     pub(crate) owners: Vec<Owner>,
     pub(crate) bindings: Vec<ValueBinding>,
     pub(crate) component_calls: BTreeMap<(u16, u32), u16>,
+    pub(crate) output_reads: BTreeMap<(u16, u32), BTreeMap<String, OutputRead>>,
+    pub(crate) component_parameters: BTreeMap<(u16, u32), u16>,
+    pub(crate) loop_slots: BTreeMap<(u16, u32), [Option<u16>; 2]>,
+    pub(crate) fill_arguments: BTreeMap<(u16, u32), (u16, u16)>,
+    pub(crate) context_records: BTreeMap<(u16, u32), (u16, Option<u16>)>,
+    pub(crate) choreography_states: BTreeMap<(u16, u32), Vec<u32>>,
+    pub(crate) emit_targets: BTreeMap<(u16, u32), String>,
+    pub(crate) event_bindings: BTreeMap<(u16, u32), (u16, u16)>,
+    pub(crate) event_signatures: BTreeMap<(u16, u32), PortArguments>,
+    pub(crate) named_emits: BTreeSet<(u16, u32)>,
     pub(crate) skin_ids: BTreeMap<(usize, u32), u32>,
     pub(crate) skin_luts: BTreeMap<u16, skin::SkinLut>,
     pub(crate) skin_spreads: BTreeMap<(u16, u32), u32>,
@@ -240,6 +250,12 @@ pub(crate) struct Checked {
     pub(crate) bus: HostBus,
     pub(crate) admission: StaticAdmissionSummary,
     pub(crate) structure: Structure,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputRead {
+    pub(crate) slot: u16,
+    pub(crate) ty: Ty,
 }
 
 pub(crate) struct CheckOutput {
@@ -263,7 +279,8 @@ struct Checker<'a> {
     secret_layout_requirements: BTreeMap<u16, (bool, bool)>,
     events: BTreeMap<(u16, String), PortArguments>,
     slots: BTreeMap<(u16, String), SlotSignature>,
-    component_depth: usize,
+    contexts: BTreeMap<(usize, u32), u16>,
+    active_components: BTreeSet<(usize, u32)>,
     token_eval: Option<tokens::TokenEval>,
     token_active: BTreeSet<(usize, u32, String)>,
     next_param: u16,
@@ -318,6 +335,16 @@ pub(crate) fn check(
             owners: Vec::new(),
             bindings: Vec::new(),
             component_calls: BTreeMap::new(),
+            output_reads: BTreeMap::new(),
+            component_parameters: BTreeMap::new(),
+            loop_slots: BTreeMap::new(),
+            fill_arguments: BTreeMap::new(),
+            context_records: BTreeMap::new(),
+            choreography_states: BTreeMap::new(),
+            emit_targets: BTreeMap::new(),
+            event_bindings: BTreeMap::new(),
+            event_signatures: BTreeMap::new(),
+            named_emits: BTreeSet::new(),
             skin_ids,
             skin_luts: BTreeMap::new(),
             skin_spreads: BTreeMap::new(),
@@ -334,7 +361,8 @@ pub(crate) fn check(
         secret_layout_requirements: BTreeMap::new(),
         events: BTreeMap::new(),
         slots: BTreeMap::new(),
-        component_depth: 0,
+        contexts: BTreeMap::new(),
+        active_components: BTreeSet::new(),
         token_eval: None,
         token_active: BTreeSet::new(),
         next_param: 0,
@@ -344,6 +372,7 @@ pub(crate) fn check(
     checker.load_resources();
     checker.collect_tokens();
     checker.check_all();
+    checker.check_output_cycles();
     checker.finish_resources();
     CheckOutput {
         checked: checker.checked,

@@ -193,6 +193,15 @@ impl LoadProvenance {
         });
         let mut outcome = load(provider, uri, sources, policies, limits)?;
         if let LoadOutcome::Ready(blueprint) = &mut outcome {
+            for component in blueprint.declarations("component") {
+                let name = component.name()?;
+                if self.config.custom_tags.iter().any(|tag| tag.tag == name) {
+                    return Err(blueprint.attach_error_source(invalid(
+                        component.span,
+                        format!("component `{name}` collides with a registered tag"),
+                    )));
+                }
+            }
             self.config.apply_localization(blueprint);
             blueprint.load_config = Arc::new(self.clone());
         }
@@ -247,7 +256,11 @@ fn load(
     let uri = roots
         .canonicalize(uri)
         .map_err(|error| invalid(SourceSpan::default(), format!("{uri}: {error}")))?;
-    let relative = uri.scheme_path().unwrap_or_else(|| uri.rel_path());
+    let relative = uri
+        .scheme_path()
+        .and_then(|path| path.split_once('/').map(|(_, relative)| relative))
+        .or_else(|| uri.scheme_path())
+        .unwrap_or_else(|| uri.rel_path());
     let prefix = &uri.as_str()[..uri.as_str().len() - relative.len()];
     let entry = format!("src/{relative}");
     sources.prune();
@@ -273,7 +286,19 @@ fn load(
         error,
         ..
     } = fs.state.into_inner();
-    if let Some(error) = error {
+    let compilation = finish_compilation(output, |path| {
+        let file = ready.get((*files.get(path)?)?)?;
+        Some((file.dependency.file_id, &file.snapshot))
+    });
+    if let Some(mut error) = error {
+        if error.diagnostics.is_empty()
+            && let Err(compiler_error) = compilation
+            && let Some(mut import) = compiler_error.diagnostics.into_iter().next()
+        {
+            error.span = import.span;
+            import.message.clone_from(&error.message);
+            error.diagnostics.push(import);
+        }
         return Err(error);
     }
     if !pending.is_empty() {
@@ -282,10 +307,7 @@ fn load(
             dependencies: ready.into_iter().map(|file| file.dependency).collect(),
         });
     }
-    let mut compilation = finish_compilation(output, |path| {
-        let file = ready.get((*files.get(path)?)?)?;
-        Some((file.dependency.file_id, &file.snapshot))
-    })?;
+    let mut compilation = compilation?;
     let mut blueprint = UiBlueprint {
         package_roots: roots,
         ..UiBlueprint::default()

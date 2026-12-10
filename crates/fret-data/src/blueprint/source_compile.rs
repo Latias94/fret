@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use fret_compiler::{CompileOptions, CompilerDiagnostic, MemoryPackageFs, PackageFs, Severity};
 use fret_syntax::ast::{self, AstNode};
@@ -14,6 +14,8 @@ pub(crate) struct SourceCompilation {
     pub(crate) warnings: Vec<Diagnostic>,
     pub(crate) standalone_file: Option<u32>,
     pub(crate) declarations: Arc<[BlueprintNode]>,
+    pub(crate) host_types: fret_compiler::HostTypes,
+    pub(crate) node_sources: NodeSources,
 }
 
 impl std::fmt::Debug for SourceCompilation {
@@ -23,6 +25,114 @@ impl std::fmt::Debug for SourceCompilation {
             .field("warnings", &self.warnings)
             .finish()
     }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct NodeSources(BTreeMap<u16, SourceLocations>);
+
+#[derive(Clone, PartialEq)]
+struct SourceLocations {
+    file_id: u32,
+    checkpoints: Vec<SourceCheckpoint>,
+    deltas: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SourceCheckpoint {
+    record: u32,
+    start: u32,
+    offset: usize,
+}
+
+impl NodeSources {
+    fn new<'a>(
+        sources: &[fret_compiler::NodeSource],
+        snapshot: impl Fn(&str) -> Option<(u32, &'a Arc<SourceSnapshot>)>,
+    ) -> Self {
+        // Within one owner, ROM records and source starts share preorder. Delta
+        // encoding keeps the optional debug map small, with bounded lookup work.
+        Self(
+            sources
+                .chunk_by(|a, b| a.owner == b.owner)
+                .filter_map(|nodes| {
+                    let first = nodes.first()?;
+                    let (file_id, _) = snapshot(&first.path)?;
+                    let mut checkpoints = Vec::with_capacity(nodes.len().div_ceil(64));
+                    let mut deltas = Vec::new();
+                    for chunk in nodes.chunks(64) {
+                        let first = chunk.first()?;
+                        let (mut record, (mut start, _)) = (first.record, first.span);
+                        checkpoints.push(SourceCheckpoint {
+                            record,
+                            start,
+                            offset: deltas.len(),
+                        });
+                        for node in chunk {
+                            let (lo, hi) = node.span;
+                            write_delta(&mut deltas, node.record.checked_sub(record)?);
+                            write_delta(&mut deltas, lo.checked_sub(start)?);
+                            write_delta(&mut deltas, hi.checked_sub(lo)?);
+                            (record, start) = (node.record, lo);
+                        }
+                    }
+                    deltas.shrink_to_fit();
+                    Some((
+                        first.owner,
+                        SourceLocations {
+                            file_id,
+                            checkpoints,
+                            deltas,
+                        },
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn get(&self, (owner, target): (u16, u32)) -> Option<SourceSpan> {
+        let locations = self.0.get(&owner)?;
+        let checkpoints = &locations.checkpoints;
+        let next = checkpoints.partition_point(|checkpoint| checkpoint.record <= target);
+        let SourceCheckpoint {
+            mut record,
+            mut start,
+            offset,
+        } = *checkpoints.get(next.checked_sub(1)?)?;
+        let end = checkpoints
+            .get(next)
+            .map_or(locations.deltas.len(), |row| row.offset);
+        let mut deltas = locations.deltas.get(offset..end)?.iter().copied();
+        for _ in 0..64 {
+            record = record.checked_add(read_delta(&mut deltas)?)?;
+            start = start.checked_add(read_delta(&mut deltas)?)?;
+            let len = read_delta(&mut deltas)?;
+            if record >= target {
+                return (record == target)
+                    .then(|| source_span(locations.file_id, start as usize, len as usize));
+            }
+        }
+        None
+    }
+}
+
+fn write_delta(bytes: &mut Vec<u8>, mut value: u32) {
+    while value >= 128 {
+        bytes.push((value as u8) | 128);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
+}
+
+fn read_delta(bytes: &mut impl Iterator<Item = u8>) -> Option<u32> {
+    let mut value = 0;
+    for shift in (0..32).step_by(7) {
+        let byte = bytes.next()?;
+        value |= u32::from(byte & 127) << shift;
+        if byte < 128 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// Compiles a self-contained `@fret(1)` document using the Route Ω compiler.
@@ -122,6 +232,8 @@ pub(crate) fn finish_compilation<'a>(
         warnings,
         standalone_file: None,
         declarations: Arc::default(),
+        host_types: output.host_types,
+        node_sources: NodeSources::new(&output.node_sources, snapshot),
     })
 }
 

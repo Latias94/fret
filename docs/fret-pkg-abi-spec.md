@@ -1167,6 +1167,12 @@ pub fn relocate_type_id(
     Ok(global_base | nullable)
 }
 
+/// A Mod's 12-byte unit-enum type row carries its 0x02 symbol index plus one in the
+/// little-endian u16 lanes at offsets 2 (low) and 10 (high). A zero index denotes an
+/// absent symbol. Imported enum types require the symbol, which contains the nominal
+/// name and discriminant-ordered variant names separated by NUL. Recompute the ABI
+/// hash from those names after checking the row's kind and unit-variant count.
+///
 /// 0x04 ImportedSchemas sparse imported slot (24 B aligned):
 /// Non-enum slots require type_abi_hash == 0 and a valid built-in base local_type_id (0 for TextStyle/Bool);
 /// DiscreteEnum slots require type_abi_hash to match both host and local TypeTable[local_type_id] discriminant hash (E612 on mismatch).

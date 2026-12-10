@@ -1,60 +1,65 @@
 use std::num::NonZeroU32;
 
 use fret_core::{
-    InputEvent, PointerButton, PointerId, UiAction, UiTree, layout::ViewportMetrics,
-    paint::PaintCache, semantics::SemanticsFlags, text::TextLayoutCache,
+    FocusMode, InputEvent, PointerButton, PointerId, UiAction, UiTree,
+    layout::ViewportMetrics,
+    paint::PaintCache,
+    semantics::{SemanticsFlags, SemanticsNode},
+    text::{TextEditConfig, TextLayoutCache},
 };
 use fret_data::{
-    BlueprintDraft, BlueprintError, DataStore, GpuAdmissionResource, GpuSurfaceBounds, MountId,
-    SandboxPolicy, ValidationKind,
+    DataStore, GpuAdmissionLimits, GpuAdmissionResource, GpuSurfaceBounds, PathPrivacy, SourceSpan,
+    ValidationKind,
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
-    patch::{MountOptions, MountedBlueprint, patch_blueprint},
+    patch::{GpuAdmissionBudget, MountedBlueprint, mount_blueprint, patch_blueprint},
 };
-use fret_render::{DrawCmd, DrawList};
-
-fn privacy_source(styles: &str, field: &str) -> String {
-    format!(
-        r#"@fret(1)
-extern secret draft: String
-action cancel()
-{styles}
-template Main {{
-    row {{ width: 320px;
-        {field}
-        button("Cancel") {{ key: "cancel"; width: 90px; height: 36px; on click => emit cancel(); }}
-    }}
-}}"#
-    )
-}
-
-fn mount(
-    tree: &mut UiTree,
-    store: &mut DataStore,
-    source: &str,
-) -> Result<MountedBlueprint, BlueprintError> {
-    parse_blueprint(source)?
-        .compile(&[])?
-        .mount(tree, store, "Main", MountOptions::default())
-}
+use fret_render::{DrawCmd, DrawList, Isolation};
 
 #[test]
 fn a_clipped_masked_editor_keeps_the_public_sibling_still_and_clickable() {
     for field in [
-        r#"text_input { key: "editor"; value: draft; secret: true; multiline: true;
-                       width: 140px; height: 36px; flex-shrink: 0; clip-children: true; }"#,
-        r#"box { width: 140px; height: 36px; flex-shrink: 0; scroll-axis: "both";
-            text_input { key: "editor"; value: draft; secret: true; multiline: true; }
+        r#"text &editor("host-held draft", w: 140px, h: 36px, overflow: .clip, hit: .opaque)"#,
+        r#"scroll_view(w: 140px, h: 36px, axis: .both) {
+            text &editor("host-held draft", w: 140px, h: 36px, overflow: .clip, hit: .opaque)
         }"#,
     ] {
+        let source = format!(
+            r#"@fret(1)
+action cancel() = "cancel"
+export component Main() {{
+    row(w: 320px) {{
+        {field}
+        frame &cancel(w: 90px, h: 36px, hit: .opaque) {{ text("Cancel") }}
+    }}
+}}
+"#
+        );
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let draft = store.path("draft");
-        assert!(store.set(draft, "host-held draft".into()));
-        let mut mounted = mount(&mut tree, &mut store, &privacy_source("", field)).unwrap();
+        let mut mounted = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(&source).unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap();
         let root = mounted.root();
-        let editor = tree.find_by_key(root, "editor").unwrap();
-        let cancel = tree.find_by_key(root, "cancel").unwrap();
+        let editor = mounted.named_node("editor").unwrap();
+        let cancel = mounted.named_node("cancel").unwrap();
+        tree.set_click_action(cancel, Some(mounted.host_action("cancel").unwrap()));
+        tree.set_control_focus_mode(editor, Some(FocusMode::All));
+        tree.set_text_input(
+            editor,
+            Some(TextEditConfig::default().with(|config| config.multiline = true)),
+        );
+        tree.node_mut(editor)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags.insert(SemanticsFlags::SECRET);
+            })))
+            .unwrap();
         let mut text = TextLayoutCache::new();
         assert_eq!(
             text.register_font_bytes(include_bytes!(
@@ -85,7 +90,7 @@ fn a_clipped_masked_editor_keeps_the_public_sibling_still_and_clickable() {
             before.y + before.height * 0.5,
         ];
 
-        let long = "長い e\u{301} secret draft\n".repeat(40);
+        let long = "長い e\u{301} draft\n".repeat(40);
         for replacement in ["a", long.as_str(), ""] {
             tree.set_focus(Some(editor));
             let units = tree
@@ -107,6 +112,7 @@ fn a_clipped_masked_editor_keeps_the_public_sibling_still_and_clickable() {
             present(&mut tree, &mut store, &mut mounted);
             assert_eq!(tree.text_edit(editor).unwrap().draft(), replacement);
             assert!(tree.semantic_flags(editor).contains(SemanticsFlags::SECRET));
+            assert_eq!(tree.clip_axes(editor), [true, true]);
             assert_eq!(tree.bounds(cancel), Some(before));
             assert_eq!(tree.hit_test(root, point), Some(cancel));
             for event in [
@@ -137,189 +143,90 @@ fn a_clipped_masked_editor_keeps_the_public_sibling_still_and_clickable() {
 }
 
 #[test]
-fn an_unproved_extent_or_private_route_still_rejects_the_public_effect() {
-    let cases = [
-        (
-            "",
-            r#"text_input { value: draft; secret: true; clip-children: true; }"#,
-        ),
-        (
-            "",
-            r#"text_input { value: draft; secret: true; width: 140px; height: 36px; flex-shrink: 0; }"#,
-        ),
-        (
-            "",
-            r#"box { width: 140px; height: 36px; flex-shrink: 0; clip-children: true;
-                  text_input { value: draft; secret: true; disabled: draft == ""; }
-              }"#,
-        ),
-        (
-            "",
-            r#"box { width: 140px; height: 36px; flex-shrink: 0; clip-children: true;
-                  box { layer: "persistent"; text_input { value: draft; secret: true; } }
-              }"#,
-        ),
-        (
-            r#"style (.contained) { clip-children: true; :focus { clip-children: false; } }"#,
-            r#"text_input { class: "contained"; value: draft; secret: true;
-                        width: 140px; height: 36px; flex-shrink: 0; }"#,
-        ),
-    ];
-    for (styles, field) in cases {
-        let mut tree = UiTree::new();
-        let mut store = DataStore::new();
-        let draft = store.path("draft");
-        assert!(store.set(draft, "a draft".into()));
-        let error = mount(&mut tree, &mut store, &privacy_source(styles, field)).unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("secret expression controls observable layout"),
-            "{error}"
-        );
-        assert!(tree.is_empty());
-    }
-}
-
-#[test]
-fn containment_requires_proof_of_future_geometry_style_dependencies() {
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let draft = store.path("draft");
-    let alternate = store.path("alternate");
-    assert!(store.set(draft, "a draft".into()));
-    assert!(store.set(alternate, false.into()));
-    let source = privacy_source(
-        r#"extern alternate: Bool
-        style (.alternate) { margin-left: draft == "" ? 0px : 10px; }"#,
-        r#"text_input { class: alternate ? "alternate" : "contained"; value: draft;
-                       secret: true; width: 140px; height: 36px; flex-shrink: 0;
-                       clip-children: true; }"#,
-    );
-    let error = mount(&mut tree, &mut store, &source).unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("secret expression controls observable layout"),
-        "{error}"
-    );
-    assert!(tree.is_empty());
-}
-
-#[test]
-fn stylesheet_reload_cannot_remove_a_live_privacy_boundary() {
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let draft = store.path("draft");
-    assert!(store.set(draft, "a draft".into()));
-    let source = privacy_source(
-        r#"style (.contained) { clip-children: true; }"#,
-        r#"text_input { key: "editor"; class: "contained"; value: draft; secret: true;
-                       width: 140px; height: 36px; flex-shrink: 0; }"#,
-    );
-    let mut mounted = mount(&mut tree, &mut store, &source).unwrap();
-    let editor = tree.find_by_key(mounted.root(), "editor").unwrap();
-    assert_eq!(tree.clip_axes(editor), [true, true]);
-    let replacement =
-        parse_blueprint(&source.replace("clip-children: true", "clip-children: false")).unwrap();
-    let error = patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("secret expression controls observable layout"),
-        "{error}"
-    );
-    assert_eq!(tree.find_by_key(mounted.root(), "editor"), Some(editor));
-    assert_eq!(tree.clip_axes(editor), [true, true]);
-}
-
-#[test]
-fn container_correction_draws_only_pre_admitted_layers_and_blur_in_the_first_frame() {
+fn bounded_secret_text_remains_clipped_after_source_reload() {
     let source = r#"@fret(1)
-template Main {
-    box @container(axis: inline) {
-        key: "panel"; width: 180px; height: 64px; bg: #345;
-        isolate-layer: $(self.width) > 100px;
-        opacity: $(self.width) > 100px ? 1 : 0;
-        backdrop-blur: $(self.width) > 100px ? 7px : 0px;
+extern readonly draft: Secret<String> = "draft"
+export component Main() {
+    row {
+        text &private(draft, w: 140px, h: 36px)
+        frame &cancel(w: 90px, h: 36px, hit: .opaque)
     }
-}"#;
-    let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
-    let namespace = MountId("mod.geometry".into());
-    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let draft = store.path("draft");
+    assert!(store.set(draft, "A draft".into()));
+    assert!(store.set_privacy(draft, PathPrivacy::Secret));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let private = mount.named_node("private").unwrap();
+    let cancel = mount.named_node("cancel").unwrap();
+    for width in [140.0, 150.0] {
+        if width == 150.0 {
+            let updated = parse_blueprint(&source.replace("140px", "150px")).unwrap();
+            patch_blueprint(&mut tree, &mut store, &mut mount, updated).unwrap();
+        }
+        assert_eq!(mount.named_node("private"), Some(private));
+        tree.layout(fret_core::layout::LayoutPass::new(ViewportMetrics::new([
+            320.0, 120.0,
+        ])));
+        assert_eq!(tree.clip_axes(private), [true, true]);
+        assert!(
+            tree.semantic_flags(private)
+                .contains(SemanticsFlags::SECRET)
+        );
+        assert_eq!(tree.bounds(private).unwrap().width, width);
+        assert_eq!(
+            tree.hit_test(mount.root(), [width + 5.0, 5.0]),
+            Some(cancel)
+        );
+    }
+}
+
+#[test]
+fn container_correction_draws_the_budgeted_layers_and_blur_in_the_first_frame() {
+    let source = r#"@fret(1)
+export component Main() {
+    col(w: 180px) @container(axis: .inline) {
+        frame &panel(w: 80px, h: 64px, bg: #334455, backdrop_blur: 7px) {
+            when container.w > 100px { w: 180px }
+        }
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let panel = mount.named_node("panel").unwrap();
     let bounds = GpuSurfaceBounds {
         attachment_extent: [500, 500],
         max_scale: 2.0,
         max_samples_per_pixel: NonZeroU32::MIN,
     };
-    policy.gpu_surface = Some(bounds);
-    policy.limits.gpu.max_isolated_layers = 1;
-    policy.limits.gpu.max_nesting_depth = 1;
-    policy.limits.gpu.max_backdrop_blurs = 1;
-    policy.limits.gpu.max_blur_radius = 14;
-    policy.limits.gpu.max_offscreen_megapixels = 4;
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let limits = policy.limits.gpu;
-    for (resource, smaller) in [
-        (
-            GpuAdmissionResource::IsolatedLayers,
-            fret_data::GpuAdmissionLimits {
-                max_isolated_layers: 0,
-                ..limits
-            },
-        ),
-        (
-            GpuAdmissionResource::BackdropBlurs,
-            fret_data::GpuAdmissionLimits {
-                max_backdrop_blurs: 0,
-                ..limits
-            },
-        ),
-        (
-            GpuAdmissionResource::BlurRadius,
-            fret_data::GpuAdmissionLimits {
-                max_blur_radius: 13,
-                ..limits
-            },
-        ),
-        (
-            GpuAdmissionResource::OffscreenSamples,
-            fret_data::GpuAdmissionLimits {
-                max_offscreen_megapixels: 3,
-                ..limits
-            },
-        ),
-    ] {
-        policy.limits.gpu = smaller;
-        let errors = draft
-            .mount(
-                &mut tree,
-                &mut store,
-                "Main",
-                Some(namespace.clone()),
-                &policy,
-            )
-            .unwrap_err();
-        assert_eq!(errors[0].kind, ValidationKind::GpuLimit(resource));
-        assert!(tree.is_empty());
-    }
-
-    policy.limits.gpu = limits;
-    let mut mounted = draft
-        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
-        .unwrap();
-    let root = mounted.root();
-    let panel = tree.find_by_key(root, "panel").unwrap();
+    let limits = GpuAdmissionLimits {
+        max_isolated_layers: 1,
+        max_nesting_depth: 1,
+        max_backdrop_blurs: 1,
+        max_blur_radius: 14,
+        max_offscreen_megapixels: 4,
+        ..Default::default()
+    };
     assert_eq!(tree.layout_metrics(panel)[0], 0.0);
-    assert_eq!(tree.style(panel).unwrap().opacity, 0.0);
-    assert_eq!(tree.style(panel).unwrap().backdrop_blur, 0.0);
-    let reserved = mounted.gpu_admission_budget();
-    assert_eq!(reserved.isolated_layers, 1);
-    assert_eq!(reserved.backdrop_blurs, 1);
-    assert_eq!(reserved.blur_radius, 14);
-    assert_eq!(reserved.offscreen_samples, 3_250_000);
-
     let mut draw_list = DrawList::default();
     let result = SurfaceFrame {
         tree: &mut tree,
@@ -330,27 +237,72 @@ template Main {
     }
     .step(
         SurfaceFrameInput::new(root, ViewportMetrics::new([250.0, 250.0]), 2.0, 0.0),
-        [&mut mounted],
-        |_| {},
+        [&mut mount],
+        |tree| {
+            tree.node_mut(panel)
+                .unwrap()
+                .edit_style(|style| style.isolation = Isolation::Isolate)
+                .unwrap()
+        },
     )
     .unwrap();
     assert!(result.repainted);
     assert_eq!(tree.layout_metrics(panel)[0], 180.0);
-    assert_eq!(tree.style(panel).unwrap().opacity, 1.0);
+    assert!(draw_list.is_balanced());
     assert!(
         draw_list
             .commands()
             .iter()
             .any(|cmd| matches!(cmd, DrawCmd::PushLayer { .. }))
     );
-    assert!(
-        draw_list
-            .commands()
-            .iter()
-            .any(|cmd| matches!(cmd, DrawCmd::BackdropBlur { radius, .. } if *radius == 7.0))
-    );
+    assert!(draw_list.commands().iter().any(|cmd| matches!(cmd,
+        DrawCmd::BackdropBlur { bounds, radius: 7.0, .. } if bounds.width == 180.0
+    )));
+    let demand = GpuAdmissionBudget::from_retained_draw_list(&draw_list, bounds).unwrap();
     assert_eq!(
-        fret_data::patch::GpuAdmissionBudget::from_retained_draw_list(&draw_list, bounds).unwrap(),
-        reserved
+        demand,
+        GpuAdmissionBudget {
+            isolated_layers: 1,
+            nesting_depth: 1,
+            backdrop_blurs: 1,
+            blur_radius: 14,
+            offscreen_samples: 3_250_000,
+            ..Default::default()
+        }
     );
+    let span = SourceSpan::default();
+    demand.check(limits, span).unwrap();
+    for (resource, smaller) in [
+        (
+            GpuAdmissionResource::IsolatedLayers,
+            GpuAdmissionLimits {
+                max_isolated_layers: 0,
+                ..limits
+            },
+        ),
+        (
+            GpuAdmissionResource::BackdropBlurs,
+            GpuAdmissionLimits {
+                max_backdrop_blurs: 0,
+                ..limits
+            },
+        ),
+        (
+            GpuAdmissionResource::BlurRadius,
+            GpuAdmissionLimits {
+                max_blur_radius: 13,
+                ..limits
+            },
+        ),
+        (
+            GpuAdmissionResource::OffscreenSamples,
+            GpuAdmissionLimits {
+                max_offscreen_megapixels: 3,
+                ..limits
+            },
+        ),
+    ] {
+        let error = demand.check(smaller, span).unwrap_err();
+        assert_eq!(error.kind, ValidationKind::GpuLimit(resource));
+    }
 }

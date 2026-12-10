@@ -1,5 +1,6 @@
+use fret_core::{NodeId, NodeKind, UiTree};
 pub use fret_core::{ResourceStatus, TextureResolution};
-use fret_render::TextureId;
+use fret_render::{Color, TextureId};
 use smol_str::{SmolStr, format_smolstr};
 
 use super::AssetUri;
@@ -27,6 +28,44 @@ pub(crate) fn texture_resolution(value: Option<&UiValue>) -> TextureResolution {
         None | Some(UiValue::Null) => TextureResolution::Loading,
         Some(value) => texture_id(value).map_or(TextureResolution::Error, TextureResolution::Ready),
     }
+}
+
+pub(crate) fn resource_color(value: &UiValue) -> Option<Color> {
+    match *value {
+        UiValue::Color(color) => Some(color),
+        _ => None,
+    }
+}
+
+pub(crate) fn patch_texture_resource_binding(
+    tree: &mut UiTree,
+    id: NodeId,
+    name: &str,
+    value: &UiValue,
+) -> Option<bool> {
+    if !matches!(name, "texture" | "fallback-texture" | "fallback-color")
+        || !matches!(
+            tree.kind(id),
+            Some(NodeKind::Sprite { .. } | NodeKind::Viewport { .. })
+        )
+    {
+        return None;
+    }
+    let mut resource = tree.texture_resource(id).copied().unwrap_or_default();
+    match name {
+        "texture" if resource.resolution.is_some() => {
+            resource.resolution = Some(texture_resolution(Some(value)));
+        }
+        "fallback-texture" => resource.fallback_texture = texture_id(value),
+        "fallback-color" => resource.fallback_color = resource_color(value),
+        _ => return None,
+    }
+    let kind_changed = name == "texture"
+        && tree
+            .node_mut(id)
+            .is_ok_and(|mut node| node.apply_property(name, value));
+    let resource_changed = tree.set_texture_resource(id, resource).unwrap_or(false);
+    Some(kind_changed || resource_changed)
 }
 
 impl DataStore {

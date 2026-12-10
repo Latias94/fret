@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use fret_core::{
     InputEvent, NodeId, UiTree,
     input::InputResponse,
@@ -8,132 +6,51 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, UiValue, parse_blueprint,
-    patch::{MountOptions, MountedBlueprint, TagSpec},
-    schema::{BUILTIN_TAGS, GENERAL_PROPS, PATTERNED_PROPS, property_kind},
+    DataStore, UiValue,
+    omega::{MountedOmegaBundle, OmegaBundle, OmegaMountOptions},
 };
 use fret_render::DrawList;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Property {
-    General(&'static str),
-    Tag(&'static str, &'static str),
-    Pattern(&'static str),
-}
-
-#[derive(Default)]
-struct Coverage(BTreeSet<Property>);
-
-impl Coverage {
-    #[track_caller]
-    fn record(&mut self, property: Property) {
-        assert!(self.0.insert(property), "duplicate probe for {property:?}");
-    }
-
-    fn general(&mut self, names: &[&'static str]) {
-        for name in names {
-            self.record(Property::General(name));
-        }
-    }
-
-    fn pattern(&mut self, family: &'static str, tag: &str, example: &str) {
-        let prefix = family.strip_suffix('*').expect("patterned property");
-        assert!(
-            example
-                .strip_prefix(prefix)
-                .is_some_and(|suffix| !suffix.is_empty())
-        );
-        let spec = PATTERNED_PROPS
-            .iter()
-            .find(|spec| spec.name == family)
-            .unwrap();
-        assert_eq!(
-            property_kind(tag, example, &[]),
-            Some(spec.kind),
-            "{example}"
-        );
-        self.record(Property::Pattern(family));
-    }
-
-    fn assert_complete(self) {
-        let expected: BTreeSet<_> = GENERAL_PROPS
-            .iter()
-            .map(|prop| Property::General(prop.name))
-            .chain(BUILTIN_TAGS.iter().flat_map(|tag| {
-                tag.properties()
-                    .map(|prop| Property::Tag(tag.tag, prop.name))
-            }))
-            .chain(
-                PATTERNED_PROPS
-                    .iter()
-                    .map(|prop| Property::Pattern(prop.name)),
-            )
-            .collect();
-        let missing: Vec<_> = expected.difference(&self.0).collect();
-        let obsolete: Vec<_> = self.0.difference(&expected).collect();
-        assert!(
-            missing.is_empty() && obsolete.is_empty(),
-            "schema entries without a probe: {missing:?}\nprobes without a schema entry: {obsolete:?}"
-        );
-    }
-}
 
 struct Fixture {
     tree: UiTree,
     store: DataStore,
-    mount: MountedBlueprint,
+    mount: MountedOmegaBundle,
 }
 
 impl Fixture {
+    #[track_caller]
     fn new(source: &str) -> Self {
-        Self::mount(source, DataStore::new(), &[], MountOptions::default())
+        Self::mount(
+            &OmegaBundle::compile_single_module(source)
+                .unwrap_or_else(|error| panic!("{error}\n{source}")),
+            DataStore::new(),
+            OmegaMountOptions::default(),
+        )
     }
 
-    fn mount(source: &str, mut store: DataStore, tags: &[TagSpec], options: MountOptions) -> Self {
+    #[track_caller]
+    fn mount(bundle: &OmegaBundle, mut store: DataStore, options: OmegaMountOptions<'_>) -> Self {
         let mut tree = UiTree::new();
-        let module = parse_blueprint(source)
-            .and_then(|document| document.compile(tags))
-            .unwrap_or_else(|error| panic!("{error}\n{source}"));
-        let mount = module
-            .mount(&mut tree, &mut store, "Main", options)
-            .unwrap_or_else(|error| panic!("{error}\n{source}"));
+        let mount = bundle
+            .mount("Main", &mut tree, &mut store, options)
+            .unwrap();
         Self { tree, store, mount }
-    }
-
-    fn styled(tag: &str, attrs: &str, name: &str, value: &str) -> Self {
-        Self::new(&format!(
-            r#"
-@fret(1)
-
-style ({tag}.probe) {{
-    {name}: {value}
-}}
-template Main {{
-    {tag} {{
-        class: "probe"
-        {attrs}
-    }}
-}}
-"#
-        ))
     }
 
     fn root(&self) -> NodeId {
         self.mount.root()
     }
 
-    fn node(&self) -> NodeId {
-        self.tree.children(self.root())[0]
+    #[track_caller]
+    fn node(&self, handle: &str) -> NodeId {
+        self.mount
+            .named_node(handle)
+            .unwrap_or_else(|| panic!("missing handle &{handle}"))
     }
 
-    fn find(&self, key: &str) -> NodeId {
-        self.tree
-            .find_by_key(self.root(), key)
-            .unwrap_or_else(|| panic!("missing node {key}"))
-    }
-
+    #[track_caller]
     fn set(&mut self, name: &str, value: impl Into<UiValue>) {
-        let path = self.store.path(name);
+        let path = self.store.find_path(name).unwrap();
         assert!(
             self.store.set(path, value.into()),
             "failed to update {name}"
@@ -164,148 +81,101 @@ template Main {{
     }
 }
 
-macro_rules! observe_fields {
-    ($fixture:expr, $observe:expr; $( $name:literal: $value:expr => $field:ident $([$index:literal])? = $expected:expr; )+) => {{
-        let mut fixture = $fixture;
-        $(
-            let sample = fixture($name, $value);
-            let observe = $observe;
-            assert_eq!(observe(&sample).$field$([$index])?, $expected, "{}", $name);
-        )+
-    }};
-}
-
 mod schema_effectiveness {
-    pub(super) mod behavior;
-    pub(super) mod interaction;
-    pub(super) mod presentation;
-    pub(super) mod primitives;
+    mod behavior;
+    mod interaction;
+    mod presentation;
+    mod primitives;
 }
 
 #[test]
-fn every_schema_property_reaches_its_consumer() {
-    let mut coverage = Coverage::default();
-    schema_effectiveness::presentation::check(&mut coverage);
-    schema_effectiveness::primitives::check(&mut coverage);
-    schema_effectiveness::behavior::check(&mut coverage);
-    schema_effectiveness::interaction::check(&mut coverage);
-    coverage.assert_complete();
-}
-
-#[test]
-fn contextual_property_grammar_reports_invalid_forms() {
-    for (source, diagnostic) in [
-        (
-            r#"@fret(1)
-template Main { text { value: "Label"; selectable: enabled } }"#,
-            "`selectable` requires a literal boolean",
-        ),
-        (
-            r#"@fret(1)
-template Main { custom @material(7, params: {invalid: 1}) }"#,
-            "invalid material field alias",
-        ),
-        (
-            r#"@fret(1)
-template Main { box { animation: "fade" } }"#,
-            "motion declarations belong in style blocks",
-        ),
-        (
-            "@fret(1)\nstyle (box) { @transition(opacity, 100) } template Main { box }",
-            "invalid numeric spelling",
-        ),
-    ] {
-        let error = match parse_blueprint(source).and_then(|document| document.compile(&[])) {
-            Ok(_) => panic!("accepted invalid authoring: {source}"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains(diagnostic), "{source}\n{error}");
-    }
-}
-
-#[test]
-fn enum_keywords_are_validated_at_the_authoring_boundary() {
-    let scene = Fixture::new(
-        r#"
-@fret(1)
-
-style (box) {
-    flex-wrap: "wrap"
-}
-template Main {
-    box {
-        flex-wrap: "nowrap"
-    }
-}
-"#,
-    );
-    assert_eq!(
-        scene.tree.style(scene.node()).unwrap().flex_wrap,
-        fret_core::layout::FlexWrap::NoWrap,
-    );
-
-    for (name, value) in [
-        ("flex-wrap", "no-wrap"),
-        ("align-items", "bottom-left"),
-        ("cursor", "not-a-cursor"),
-        ("role", "tree-item"),
-    ] {
-        for source in [
-            format!("@fret(1)\ntemplate Main {{ box {{ {name}: {value:?} }} }}"),
-            format!("@fret(1)\nstyle (box) {{ {name}: {value:?} }} template Main {{ box; }}"),
-        ] {
-            let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
-            let error = module
-                .mount(
-                    &mut UiTree::new(),
-                    &mut DataStore::new(),
-                    "Main",
-                    MountOptions::default(),
-                )
-                .unwrap_err();
-            assert!(error.message.contains(name), "{source}\n{error}");
-        }
-    }
-}
-
-#[test]
-fn builtin_scroll_view_defaults_to_vertical_scroll_without_custom_tags() {
-    use fret_core::layout::Overflow;
-    let compiled = parse_blueprint(
-        r#"
-@fret(1)
-
-template Main {
-    scroll_view
-    scroll_view
-    scroll_view {
-        scroll-axis: "horizontal"
-    }
-}
+fn frame_rejects_multiple_flow_children() {
+    let error = OmegaBundle::compile_single_module(
+        r#"@fret(1)
+export component Main() { frame { text("a"); text("b") } }
 "#,
     )
-    .unwrap()
-    .compile(&[])
-    .unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mount = compiled
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let axes: Vec<_> = tree
-        .children(mount.root())
-        .iter()
-        .map(|&node| {
-            let style = tree.style(node).unwrap();
-            [style.overflow_x, style.overflow_y]
-        })
-        .collect();
-    assert_eq!(
-        axes,
-        [
-            [Overflow::Visible, Overflow::Scroll],
-            [Overflow::Visible, Overflow::Scroll],
-            [Overflow::Scroll, Overflow::Visible],
-        ]
+    .expect_err("frame must reject two flow children");
+    assert_eq!(error.diagnostic_code(), "E301", "{error}");
+}
+
+#[test]
+fn invalid_sizes_and_directives_are_rejected_before_mount() {
+    for (body, code) in [
+        ("row(w: clamp(40px, .fit, 20px))", "E215"),
+        ("row(aspect_ratio: 0.0)", "E205"),
+        ("row(display: .grid)", "E205"),
+        ("row @unregistered()", "E108"),
+    ] {
+        let source = format!("@fret(1)\nexport component Main() {{ {body} }}");
+        let error = OmegaBundle::compile_single_module(&source)
+            .expect_err(&format!("accepted invalid source {body}"));
+        assert_eq!(error.diagnostic_code(), code, "{source}\n{error}");
+    }
+}
+
+#[test]
+fn scroll_axis_projects_into_layout_and_content_really_scrolls() {
+    use fret_core::layout::{ContainerTopology, Overflow, OverscrollBehavior};
+
+    let mut scene = Fixture::new(
+        r#"@fret(1)
+export component Main() {
+    col(w: 160px) {
+        scroll_view &vertical(w: 70px, h: 40px) { frame &tall(w: 60px, h: 140px) }
+        scroll_view &horizontal(axis: .x, overscroll: .propagate, w: 70px, h: 30px) {
+            frame &wide(w: 180px, h: 20px)
+        }
+        scroll_view &both(axis: .both, w: 70px, h: 40px) { frame(w: 180px, h: 100px) }
+    }
+}
+"#,
     );
+    scene.layout();
+    for (name, topology, x, y, overscroll) in [
+        (
+            "vertical",
+            ContainerTopology::Col,
+            Overflow::Visible,
+            Overflow::Scroll,
+            OverscrollBehavior::Contain,
+        ),
+        (
+            "horizontal",
+            ContainerTopology::Row,
+            Overflow::Scroll,
+            Overflow::Visible,
+            OverscrollBehavior::Auto,
+        ),
+        (
+            "both",
+            ContainerTopology::Grid,
+            Overflow::Scroll,
+            Overflow::Scroll,
+            OverscrollBehavior::Contain,
+        ),
+    ] {
+        let style = scene.tree.style(scene.node(name)).unwrap();
+        assert_eq!(
+            (
+                style.topology,
+                style.overflow_x,
+                style.overflow_y,
+                style.overscroll_behavior
+            ),
+            (Some(topology), x, y, overscroll),
+            "{name}"
+        );
+    }
+    for (viewport, content, delta) in [
+        ("vertical", "tall", [0.0, 35.0]),
+        ("horizontal", "wide", [45.0, 0.0]),
+    ] {
+        let viewport = scene.node(viewport);
+        let content = scene.node(content);
+        let before = scene.tree.visual_bounds(content).unwrap();
+        assert!(scene.tree.set_scroll_offset(viewport, delta));
+        let after = scene.tree.visual_bounds(content).unwrap();
+        assert_eq!([before.x - after.x, before.y - after.y], delta);
+    }
 }

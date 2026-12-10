@@ -1,185 +1,238 @@
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PseudoState, UiTree,
+    ActiveInputDevice, EventKind, FocusMode, InputEvent, NavDirection, NodeId, PseudoState, SeatId,
+    UiAction, UiTree,
+    behaviors::{FocusScope, Layer, LayerKind, NavTarget, NavTrap},
+    layout::{LayoutPass, Length, ViewportMetrics},
+    observe::SnapshotMode,
     semantics::{
-        AriaCurrent, LiveRegion, SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole,
+        AriaCurrent, ControlSemantics, LiveRegion, SemanticsActions, SemanticsFlags, SemanticsNode,
+        SemanticsRole,
     },
+    text::TextEditConfig,
 };
 use fret_data::{
-    DataStore, PathPrivacy, UiValue,
-    blueprint::{parse_blueprint, parse_blueprint_with_file_id},
-    patch::{CustomTagSpec, MountOptions, MountedBlueprint, mount_blueprint, patch_blueprint},
+    DataStore, PathPrivacy, UiValue, parse_blueprint,
+    patch::{MountedBlueprint, mount_blueprint, patch_blueprint},
 };
-use fret_render::MaterialId;
-use smol_str::SmolStr;
 
 fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
     mount_blueprint(tree, store, parse_blueprint(source).unwrap(), "Main", None).unwrap()
+}
+
+fn reload(tree: &mut UiTree, store: &mut DataStore, mount: &mut MountedBlueprint, source: &str) {
+    patch_blueprint(tree, store, mount, parse_blueprint(source).unwrap()).unwrap();
 }
 
 fn children<const N: usize>(tree: &UiTree, parent: NodeId) -> [NodeId; N] {
     tree.children(parent).try_into().unwrap()
 }
 
+fn editor(tree: &mut UiTree, node: NodeId) {
+    tree.set_control_focus_mode(node, Some(FocusMode::All));
+    tree.set_text_input(node, Some(TextEditConfig::default()));
+}
+
+fn semantics(tree: &mut UiTree, node: NodeId, semantics: SemanticsNode) {
+    tree.node_mut(node)
+        .unwrap()
+        .set_semantics(Some(semantics))
+        .unwrap();
+}
+
+fn observed(tree: &UiTree, node: NodeId) -> SemanticsNode {
+    tree.snapshot(SnapshotMode::Public)
+        .nodes
+        .into_iter()
+        .find(|entry| entry.id == node)
+        .unwrap()
+        .semantics
+}
+
 #[test]
-fn aria_hidden_clears_focus_and_reveals_the_same_subtree_on_false_or_removal() {
+fn decorative_group_clears_focus_and_reveals_the_same_subtree_on_reload() {
+    let source = r#"@fret(1)
+extern readonly hidden: Bool = "hidden"
+extern readonly count: Int = "count"
+export component Main() {
+    col &group {
+        when hidden { a11y: .decorative }
+        text &child(f"Count {count}", w: 100px, h: 24px, hit: .opaque)
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let hidden = store.key::<bool>("hidden");
-    let label = store.key::<i64>("count");
-    assert!(store.set_typed(hidden, false));
-    assert!(store.set_typed(label, 1));
-    let source = r#"
-        @fret(1)
-
-        template Main {
-            box &group {
-                aria-hidden: hidden
-                button &child {
-                    aria-label: f"Count {count}"
-                }
-            }
-        }
-    "#;
+    let hidden = store.path("hidden");
+    let count = store.path("count");
+    assert!(store.set(hidden, false.into()));
+    assert!(store.set(count, 1.into()));
     let mut mounted = mount(source, &mut tree, &mut store);
     let root = mounted.root();
-    let [group] = children(&tree, root);
-    let [button] = children(&tree, group);
+    let [group, child] = ["group", "child"].map(|name| mounted.named_node(name).unwrap());
+    tree.set_control_focus_mode(child, Some(FocusMode::All));
     for next in [true, false, true] {
         if next {
-            assert!(tree.set_focus_in(root, button));
+            assert!(tree.set_focus_in(root, child));
         } else {
-            assert!(store.set_typed(label, 2));
+            assert!(store.set(count, 2.into()));
         }
-        assert!(store.set_typed(hidden, next));
+        assert!(store.set(hidden, next.into()));
         mounted.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(
-            tree.semantic_flags(group).contains(SemanticsFlags::HIDDEN),
-            next
-        );
-        assert_eq!(
-            tree.semantic_flags(button).contains(SemanticsFlags::HIDDEN),
-            next
-        );
-        assert_eq!(tree.set_focus_in(root, button), !next);
+        for node in [group, child] {
+            assert_eq!(
+                tree.semantic_flags(node).contains(SemanticsFlags::HIDDEN),
+                next
+            );
+        }
+        assert_eq!(tree.set_focus_in(root, child), !next);
+        let label = tree.semantic_node(child).unwrap();
         if next {
             assert_eq!(tree.focused(), None);
-            assert!(tree.semantic_node(button).unwrap().actions.is_empty());
+            assert!(label.actions.is_empty());
         } else {
-            let semantics = tree.semantic_node(button).unwrap();
-            assert!(semantics.actions.contains(SemanticsActions::FOCUS));
-            assert_eq!(semantics.label.as_deref(), Some("Count 2"));
+            assert!(label.actions.contains(SemanticsActions::FOCUS));
+            assert_eq!(label.label.as_deref(), Some("Count 2"));
         }
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+        assert_eq!(tree.bounds(child).unwrap().width, 100.0);
+        assert!(tree.is_painted(child));
     }
-
-    patch_blueprint(
+    reload(
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint(&source.replace("aria-hidden: hidden", "")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tree.children(group), [button]);
-    assert!(!tree.semantic_flags(button).contains(SemanticsFlags::HIDDEN));
-    assert!(tree.set_focus_in(root, button));
+        &source.replace("when hidden { a11y: .decorative }", ""),
+    );
+    assert_eq!(tree.children(group), [child]);
+    assert!(!tree.semantic_flags(child).contains(SemanticsFlags::HIDDEN));
+    assert!(tree.set_focus_in(root, child));
 }
 
 #[test]
-fn aria_hidden_and_host_semantics_hide_independently() {
-    for reveal in ["aria-hidden: false", ""] {
-        let mut tree = UiTree::new();
-        let mut store = DataStore::new();
-        let source =
-            |property| format!("@fret(1)\ntemplate Main {{ button &target {{ {property} }} }}");
-        let hidden = source("aria-hidden: true");
-        let mut mounted = mount(&hidden, &mut tree, &mut store);
-        let root = mounted.root();
-        let [button] = children(&tree, root);
-        let set_host = |tree: &mut UiTree, hidden| {
-            let semantics = SemanticsNode::new(SemanticsRole::Button).with(|node| {
-                node.label = Some("Host label".into());
-                node.flags.set(SemanticsFlags::HIDDEN, hidden);
-            });
-            tree.node_mut(button)
-                .unwrap()
-                .set_semantics(Some(semantics))
-                .unwrap();
-        };
-        let assert_hidden = |tree: &mut UiTree, hidden: bool| {
-            assert_eq!(
-                tree.semantic_flags(button).contains(SemanticsFlags::HIDDEN),
-                hidden
-            );
-            assert_eq!(tree.eligibility(button).is_a11y_projected(), !hidden);
-            assert_eq!(tree.set_focus_in(root, button), !hidden);
-        };
-        let reload = |tree: &mut UiTree,
-                      store: &mut DataStore,
-                      mounted: &mut MountedBlueprint,
-                      source: &str| {
-            patch_blueprint(tree, store, mounted, parse_blueprint(source).unwrap()).unwrap();
-            assert_eq!(tree.children(root), [button]);
-        };
-        let revealed = source(reveal);
-
-        set_host(&mut tree, false);
-        assert_hidden(&mut tree, true);
-        reload(&mut tree, &mut store, &mut mounted, &revealed);
-        assert_hidden(&mut tree, false);
-
-        reload(&mut tree, &mut store, &mut mounted, &hidden);
-        assert_eq!(tree.focused(), None);
-        set_host(&mut tree, true);
-        reload(&mut tree, &mut store, &mut mounted, &revealed);
-        assert!(
-            tree.authored_semantics(button)
-                .unwrap()
-                .flags
-                .contains(SemanticsFlags::HIDDEN)
-        );
-        assert_hidden(&mut tree, true);
-        set_host(&mut tree, false);
-        assert_hidden(&mut tree, false);
-    }
-}
-
-#[test]
-fn aria_hidden_selector_recovers_when_disabled_binding_clears() {
+fn declarative_and_host_semantics_hide_independently() {
+    let hidden =
+        "@fret(1)\nexport component Main() { frame &target(size: 24px, a11y: .decorative) }";
+    let shown = hidden.replace(", a11y: .decorative", "");
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let disabled = store.key::<bool>("disabled");
-    assert!(store.set_typed(disabled, false));
-    let mut mounted = mount(
-        r#"
-        @fret(1)
+    let mut mounted = mount(hidden, &mut tree, &mut store);
+    let root = mounted.root();
+    let target = mounted.named_node("target").unwrap();
+    tree.set_control_focus_mode(target, Some(FocusMode::All));
+    let host = |tree: &mut UiTree, hidden| {
+        semantics(
+            tree,
+            target,
+            SemanticsNode::new(SemanticsRole::Button).with(|sem| {
+                sem.label = Some("Host label".into());
+                sem.flags.set(SemanticsFlags::HIDDEN, hidden);
+            }),
+        )
+    };
+    let check = |tree: &mut UiTree, hidden: bool| {
+        assert_eq!(
+            tree.semantic_flags(target).contains(SemanticsFlags::HIDDEN),
+            hidden
+        );
+        assert_eq!(tree.eligibility(target).is_a11y_projected(), !hidden);
+        assert_eq!(tree.set_focus_in(root, target), !hidden);
+    };
+    host(&mut tree, false);
+    check(&mut tree, true);
+    reload(&mut tree, &mut store, &mut mounted, &shown);
+    assert_eq!(mounted.named_node("target"), Some(target));
+    check(&mut tree, false);
+    reload(&mut tree, &mut store, &mut mounted, hidden);
+    assert_eq!(tree.focused(), None);
+    host(&mut tree, true);
+    reload(&mut tree, &mut store, &mut mounted, &shown);
+    assert_eq!(mounted.named_node("target"), Some(target));
+    assert_eq!(
+        tree.semantic_node(target).unwrap().label.as_deref(),
+        Some("Host label")
+    );
+    check(&mut tree, true);
+    host(&mut tree, false);
+    check(&mut tree, false);
+}
 
-        @style-facts { mode: String }
-        style (button:disabled) {
-            aria-hidden: true
-        }
-        style (button[mode="closed"]) {
-            aria-hidden: true
-        }
-        template Main {
-            button {
-                disabled: disabled
-            }
-            button @fact(mode, disabled ? "closed" : "open")
-        }
-        "#,
+#[test]
+fn retained_a11y_visibility_clears_focus_until_both_sources_reveal_the_node() {
+    let mut tree = UiTree::new();
+    let mounted = mount(
+        "@fret(1)\nexport component Main() { frame &group { text &entry(\"Entry\") } }",
+        &mut tree,
+        &mut DataStore::new(),
+    );
+    let root = mounted.root();
+    let [group, entry] = ["group", "entry"].map(|name| mounted.named_node(name).unwrap());
+    let exposed = |tree: &UiTree| {
+        tree.snapshot(SnapshotMode::Public)
+            .nodes
+            .iter()
+            .any(|node| node.id == entry)
+    };
+    editor(&mut tree, entry);
+    assert!(tree.set_focus_in(root, entry));
+    assert!(exposed(&tree));
+    assert!(tree.set_aria_hidden(group, true));
+    assert_eq!(tree.focused(), None);
+    assert!(!exposed(&tree));
+    assert!(tree.semantic_node(entry).unwrap().actions.is_empty());
+
+    semantics(
+        &mut tree,
+        entry,
+        SemanticsNode::new(SemanticsRole::TextInput).with(|sem| {
+            sem.label = Some("Host label".into());
+            sem.flags.insert(SemanticsFlags::HIDDEN);
+        }),
+    );
+    assert!(tree.set_aria_hidden(group, false));
+    assert!(!exposed(&tree));
+    assert!(!tree.set_focus_in(root, entry));
+    tree.node_mut(entry).unwrap().set_semantics(None).unwrap();
+    assert_eq!(tree.children(group), [entry]);
+    assert!(exposed(&tree));
+    assert!(tree.set_focus_in(root, entry));
+    assert!(
+        observed(&tree, entry)
+            .actions
+            .contains(SemanticsActions::FOCUS)
+    );
+}
+
+#[test]
+fn decorative_when_recovers_when_disabled_and_data_conditions_clear() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let locked = store.path("locked");
+    assert!(store.set(locked, false.into()));
+    let mut mounted = mount(
+        r#"@fret(1)
+extern readonly locked: Bool = "locked"
+skin HideDisabled { when .disabled { a11y: .decorative } }
+export component Main() {
+    row {
+        frame &button(size: 20px, skin: HideDisabled)
+        frame &peer(size: 20px) { when locked { a11y: .decorative } }
+    }
+}
+"#,
         &mut tree,
         &mut store,
     );
+    let [button, peer] = ["button", "peer"].map(|name| mounted.named_node(name).unwrap());
     let root = mounted.root();
-    let [button, matching_attr] = children(&tree, root);
+    for node in [button, peer] {
+        tree.set_control_focus_mode(node, Some(FocusMode::All));
+    }
     assert!(tree.set_focus_in(root, button));
     for hidden in [true, false] {
-        assert!(store.set_typed(disabled, hidden));
+        tree.set_pseudo_state(button, PseudoState::DISABLED, hidden);
+        assert!(store.set(locked, hidden.into()));
         mounted.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(
-            tree.pseudo_state(button).contains(PseudoState::DISABLED),
-            hidden
-        );
-        for node in [button, matching_attr] {
+        for node in [button, peer] {
             assert_eq!(
                 tree.semantic_flags(node).contains(SemanticsFlags::HIDDEN),
                 hidden
@@ -190,201 +243,164 @@ fn aria_hidden_selector_recovers_when_disabled_binding_clears() {
 }
 
 #[test]
-fn enum_validation_agrees_between_static_analysis_and_mount() {
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    for (property, inline) in [
-        ("role", true),
-        ("cursor", true),
-        ("role", false),
-        ("cursor", false),
-    ] {
-        let source = if inline {
-            format!("@fret(1)\ntemplate Main {{ button {{ {property}: true }} }}")
-        } else {
-            format!("@fret(1)\nstyle (button) {{ {property}: true }} template Main {{ button; }}")
-        };
-        let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
-        let errors = module.analyze().errors;
-        assert_eq!(errors.len(), 1, "{source}");
-        let error = module
-            .mount(&mut tree, &mut store, "Main", MountOptions::default())
-            .unwrap_err();
-        assert_eq!(error.span, errors[0].span, "{source}");
-    }
-
-    let source = r#"
-        @fret(1)
-
-        template Main {
-            box
-            box {
-                role: null
-                cursor: null
-                aria-current: null
-            }
-            box {
-                aria-current: true
-            }
-            box {
-                aria-current: false
+fn non_enum_role_and_cursor_are_rejected_by_the_canonical_compiler() {
+    let mut accepted = Vec::new();
+    for property in ["role", "cursor"] {
+        for source in [
+            format!("@fret(1)\nexport component Main() {{ frame({property}: true) }}"),
+            format!(
+                "@fret(1)\nskin Target {{ {property}: true }}\nexport component Main() {{ frame(skin: Target) }}"
+            ),
+        ] {
+            match parse_blueprint(&source) {
+                Ok(_) => accepted.push(source),
+                Err(error) => assert!(
+                    error.message.starts_with("E205:") && error.span.len > 0,
+                    "{source}\n{error}"
+                ),
             }
         }
-    "#;
-    let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
-    assert!(module.analyze().errors.is_empty());
-    let mounted = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let [plain, reset, current, previous] = children(&tree, mounted.root());
-    let current_state = |id| {
-        tree.semantic_node(id)
-            .and_then(|node| node.properties?.current)
-    };
-    assert_eq!(
-        tree.semantic_node(reset).unwrap().role,
-        tree.semantic_node(plain).unwrap().role
-    );
-    assert_eq!(
-        tree.style(reset).unwrap().cursor,
-        tree.style(plain).unwrap().cursor
-    );
-    assert_eq!(current_state(reset), None);
-    assert_eq!(current_state(current), Some(AriaCurrent::True));
-    assert_eq!(current_state(previous), Some(AriaCurrent::False));
+    }
+    assert!(accepted.is_empty(), "accepted {accepted:#?}");
 }
 
 #[test]
-fn authored_focus_modes_and_scope_links_survive_mount_and_patch() {
-    use fret_core::{
-        FocusMode,
-        layout::{LayoutPass, ViewportMetrics},
-    };
+fn retained_current_metadata_distinguishes_false_from_absence() {
+    let mut tree = UiTree::new();
+    let mounted = mount(
+        "@fret(1)\nexport component Main() { frame &page }",
+        &mut tree,
+        &mut DataStore::new(),
+    );
+    let node = mounted.named_node("page").unwrap();
+    for current in [Some(AriaCurrent::True), Some(AriaCurrent::False), None] {
+        semantics(
+            &mut tree,
+            node,
+            SemanticsNode::default().with(|sem| sem.properties_mut().current = current),
+        );
+        assert_eq!(
+            observed(&tree, node)
+                .properties
+                .and_then(|props| props.current),
+            current
+        );
+    }
+}
 
+#[test]
+fn retained_focus_modes_and_pointer_scope_survive_source_patch() {
+    let source = r#"@fret(1)
+export component Main() {
+    col {
+        frame &opener(size: 30px, hit: .opaque) { text("Open") }
+        row &scope {
+            frame &disabled(size: 20px, hit: .opaque)
+            frame &pointer(size: 20px, hit: .opaque)
+            frame &spoken(size: 20px)
+            frame &keyboard(size: 20px)
+        }
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let doc = |mode| {
-        format!(
-            r##"
-@fret(1)
-
-template Main {{
-    button &opener {{
-        focusable: true
-        width: 30px
-        height: 30px
-    }}
-    box &scope {{
-        focus-scope: true
-        trap-pointer: true
-        return-focus: "#opener"
-        button &disabled_focus {{
-            focusable: false
-        }}
-        box &pointer_target {{
-            focus-mode: {mode:?}
-        }}
-        box &spoken_target {{
-            focus-mode: "accessibility"
-        }}
-        button &no_focus {{
-            focus-mode: "none"
-        }}
-        box &keyboard_target {{
-            focus-mode: "all"
-        }}
-    }}
-}}
-    "##
-        )
-    };
-    let mut mounted = mount(&doc("click"), &mut tree, &mut store);
-    let [opener, scope] = children(&tree, mounted.root());
-    let nodes = children::<5>(&tree, scope);
-    assert_eq!(tree.focus_mode(opener), FocusMode::All);
-    assert_eq!(
-        nodes.map(|id| tree.focus_mode(id)),
-        [
-            FocusMode::None,
-            FocusMode::Click,
-            FocusMode::Accessibility,
-            FocusMode::None,
-            FocusMode::All
-        ]
-    );
+    let mut mounted = mount(source, &mut tree, &mut store);
     let root = mounted.root();
+    let [opener, scope, disabled, pointer, spoken, keyboard] = [
+        "opener", "scope", "disabled", "pointer", "spoken", "keyboard",
+    ]
+    .map(|name| mounted.named_node(name).unwrap());
+    let modes = [
+        FocusMode::None,
+        FocusMode::Click,
+        FocusMode::Accessibility,
+        FocusMode::All,
+    ];
+    let nodes = [disabled, pointer, spoken, keyboard];
+    for (node, mode) in nodes.into_iter().zip(modes) {
+        tree.set_control_focus_mode(node, Some(mode));
+    }
+    tree.set_control_focus_mode(opener, Some(FocusMode::All));
+    tree.set_focus_scope(
+        scope,
+        Some(FocusScope {
+            trap: true,
+            trap_pointer: true,
+            return_focus: Some(opener),
+            ..Default::default()
+        }),
+    );
     tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
     assert_eq!(tree.hit_test(root, [5.0, 5.0]), Some(opener));
-    assert!(tree.set_focus_in(root, nodes[1]));
+    assert!(tree.set_focus_in(root, pointer));
     assert!(tree.hit_test(root, [5.0, 5.0]).is_none());
-    tree.set_focus_scope(scope, None);
-    assert_eq!(tree.focused(), Some(opener));
-    patch_blueprint(
+    reload(
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint(&doc("all")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tree.focus_mode(nodes[1]), FocusMode::All);
+        &source.replace("Open", "Reopen"),
+    );
+    assert_eq!(mounted.named_node("pointer"), Some(pointer));
+    assert_eq!(nodes.map(|id| tree.focus_mode(id)), modes);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+    assert_eq!(tree.focused(), Some(pointer));
+    assert!(tree.hit_test(root, [5.0, 5.0]).is_none());
+    tree.set_focus_scope(scope, None);
+    assert_eq!(tree.focused(), Some(opener));
 }
 
 #[test]
-fn authored_focus_links_resolve_per_instance_and_trap_only_the_named_axis() {
-    use fret_core::{
-        ActiveInputDevice, NavDirection, SeatId, UiAction,
-        layout::{LayoutPass, ViewportMetrics},
-    };
-
+fn focus_links_route_per_component_instance_and_trap_only_one_axis() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mounted = mount(
-        r##"
-        @fret(1)
-
-        template Group {
-            param action: Value
-            box &scope {
-                focus-scope: true
-                forward-focus: "#entry"
-                nav-trap: "horizontal"
-                flex-direction: "column"
-                button &entry {
-                    label: "Entry"
-                    width: 60px
-                    height: 22px
-                    nav-right: "#destination"
-                }
-                button &destination {
-                    label: "Destination"
-                    width: 60px
-                    height: 22px
-                    nav-left: "block"
-                    on click => emit (action)()
-                }
-            }
-        }
-        template Main {
-            Group &first(action: "first.confirm")
-            Group &second(action: "second.confirm")
-            button &next_row {
-                label: "Next row"
-                position: "absolute"
-                inset-top: 120px
-                width: 60px
-                height: 20px
-            }
-        }
-    "##,
+    let mut mounted = mount(
+        r#"@fret(1)
+action confirm(String) = "confirm"
+component Group() {
+    row @focus(scope: .roving) {
+        frame &entry(w: 30px, h: 22px) @focus(right: &destination)
+        frame(w: 30px, h: 22px)
+        frame &destination(w: 30px, h: 22px) @focus(left: .block)
+    }
+}
+export component Main() {
+    col {
+        row &groups(gap: 20px) { Group(); Group() }
+        frame &below(w: 160px, h: 22px)
+    }
+}
+"#,
         &mut tree,
         &mut store,
     );
     let root = mounted.root();
-    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 160.0])));
-    let [first, second, below] = children(&tree, root);
-    let [first_entry, first_destination] = children(&tree, first);
-    let [second_entry, second_destination] = children(&tree, second);
+    let [first, second] = children(&tree, mounted.named_node("groups").unwrap());
+    let [first_entry, first_neighbor, first_destination] = children(&tree, first);
+    let [second_entry, second_neighbor, second_destination] = children(&tree, second);
+    let below = mounted.named_node("below").unwrap();
     let [one, two] = [SeatId(1), SeatId(2)];
+    for node in [
+        first_entry,
+        first_neighbor,
+        first_destination,
+        second_entry,
+        second_neighbor,
+        second_destination,
+        below,
+    ] {
+        tree.set_control_focus_mode(node, Some(FocusMode::All));
+    }
+    tree.set_nav_trap(first, NavTrap::HORIZONTAL);
+    tree.set_nav_trap(second, NavTrap::HORIZONTAL);
+    tree.set_forward_focus(first, Some(NavTarget::Node(first_entry)));
+    tree.set_forward_focus(second, Some(NavTarget::Node(second_entry)));
+    let confirm = mounted.host_action("confirm").unwrap();
+    for (destination, value) in [(first_destination, "first"), (second_destination, "second")] {
+        tree.set_click_action(destination, Some(confirm));
+        tree.set_event_argument(destination, Some(value.into()));
+    }
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 160.0])));
     let device = ActiveInputDevice::Gamepad;
     let navigate = |tree: &mut UiTree, seat, direction| {
         tree.dispatch(
@@ -398,20 +414,18 @@ fn authored_focus_links_resolve_per_instance_and_trap_only_the_named_axis() {
         )
         .consumed
     };
-
-    assert!(tree.set_focus_for_seat(root, one, first));
-    assert_eq!(tree.focused_for_seat(one), Some(first_entry));
-    assert!(tree.set_focus_for_seat(root, two, second));
-    assert_eq!(tree.focused_for_seat(two), Some(second_entry));
-    assert!(navigate(&mut tree, one, NavDirection::Right));
-    assert!(navigate(&mut tree, two, NavDirection::Right));
-    assert_eq!(tree.focused_for_seat(one), Some(first_destination));
-    assert_eq!(tree.focused_for_seat(two), Some(second_destination));
-    assert!(navigate(&mut tree, two, NavDirection::Left));
-    assert_eq!(tree.focused_for_seat(two), Some(second_destination));
-    assert!(navigate(&mut tree, one, NavDirection::Right));
-    assert_eq!(tree.focused_for_seat(one), Some(first_destination));
-    for seat in [one, two] {
+    for (seat, scope, entry, destination) in [
+        (one, first, first_entry, first_destination),
+        (two, second, second_entry, second_destination),
+    ] {
+        assert!(tree.set_focus_for_seat(root, seat, scope));
+        assert_eq!(tree.focused_for_seat(seat), Some(entry));
+        assert!(navigate(&mut tree, seat, NavDirection::Right));
+        assert_eq!(tree.focused_for_seat(seat), Some(destination));
+        for direction in [NavDirection::Left, NavDirection::Right] {
+            assert!(navigate(&mut tree, seat, direction));
+            assert_eq!(tree.focused_for_seat(seat), Some(destination));
+        }
         assert!(
             tree.dispatch(
                 root,
@@ -420,66 +434,48 @@ fn authored_focus_links_resolve_per_instance_and_trap_only_the_named_axis() {
             )
             .consumed
         );
+        assert_eq!(tree.input_activation(), Some(destination));
     }
     let actions = store
-        .publish_frame(&mut tree, [])
+        .publish_frame(&mut tree, [&mut mounted])
         .unwrap()
         .into_actions()
         .collect::<Vec<_>>();
-    let delivered: Vec<_> = actions
-        .into_iter()
-        .map(|action| match action {
-            UiAction::Trigger {
-                seat,
-                source,
-                action,
-                surface,
-                tx,
-                ..
-            } => (
-                seat,
-                source,
-                store.action_interner().resolve(action).unwrap(),
-                surface,
-                tx,
-            ),
-            other => panic!("unexpected action {other:?}"),
-        })
-        .collect();
-    let [first, second] = delivered[..] else {
-        panic!("expected two actions");
-    };
-    assert_eq!(
-        (first.0, first.1, first.2, first.3),
-        (
-            one,
-            first_destination,
-            "first.confirm",
-            tree.surface_origin(root)
-        )
-    );
-    assert_eq!(
-        (second.0, second.1, second.2, second.3),
-        (
-            two,
-            second_destination,
-            "second.confirm",
-            tree.surface_origin(root)
-        )
-    );
-    assert_ne!(first.4, second.4);
+    let mut transactions = Vec::new();
+    assert_eq!(actions.len(), 2);
+    for (action, expected) in actions.iter().zip([
+        (one, first_destination, "first"),
+        (two, second_destination, "second"),
+    ]) {
+        let UiAction::Trigger {
+            seat,
+            source,
+            action,
+            surface,
+            tx,
+            payload: Some(payload),
+            ..
+        } = action
+        else {
+            panic!("unexpected action {action:?}");
+        };
+        assert_eq!((*seat, *source, payload.as_str().unwrap()), expected);
+        assert_eq!(*surface, tree.surface_origin(root));
+        assert_eq!(store.action_interner().resolve(*action), Some("confirm"));
+        transactions.push(*tx);
+    }
+    assert_ne!(transactions[0], transactions[1]);
     assert!(navigate(&mut tree, one, NavDirection::Down));
     assert_eq!(tree.focused_for_seat(one), Some(below));
     assert_eq!(tree.focused_for_seat(two), Some(second_destination));
 }
 
 #[test]
-fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_sized() {
+fn context_menu_uses_trigger_point_and_modal_scrim_covers_the_surface() {
     use fret_core::{
         PointerButton, PointerId,
-        behaviors::PlacementTarget,
+        behaviors::{Placement, PlacementTarget},
         input::PointerPhase,
-        layout::{LayoutPass, ViewportMetrics},
         paint::{PaintCache, extract_draw_list},
         text::TextLayoutCache,
     };
@@ -487,64 +483,55 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let show = store.key::<bool>("show_menu");
-    let _ = store.set_typed(show, false);
-    let mounted = mount(
-        r#"
-        @fret(1)
-
-        action menu_open() = "menu.open"
-        template Main {
-            button &opener {
-                label: "Context"
-                width: 80px
-                height: 24px
-                on context_menu => emit menu_open()
-            }
-            box &menu @anchor-to(&opener) {
-                key: "menu"
-                layer: "menu"
-                placement: "context-menu"
-                open: show_menu
-                width: 80px
-                height: 32px
-            }
-            box &dialog {
-                key: "dialog"
-                layer: "modal"
-                placement: "viewport-center"
-                open: false
-                width: 100px
-                height: 60px
-                scrim-color: #00000080
-                backdrop-blur: 6
-            }
-        }
-    "#,
+    let mut mounted = mount(
+        r#"@fret(1)
+action open_menu() = "open_menu"
+export component Main() {
+    col {
+        frame &opener(w: 80px, h: 24px, hit: .opaque) { text("Context") }
+        frame &menu(w: 80px, h: 32px)
+        frame &dialog(w: 100px, h: 60px)
+    }
+}
+"#,
         &mut tree,
         &mut store,
     );
     let root = mounted.root();
-    let open_point = [37.0, 12.0];
+    let [opener, menu, dialog] =
+        ["opener", "menu", "dialog"].map(|name| mounted.named_node(name).unwrap());
+    let action = mounted.host_action("open_menu").unwrap();
+    tree.set_event_actions(opener, &[(EventKind::ContextMenu, action)]);
     let layout =
         |tree: &mut UiTree| tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 180.0])));
     layout(&mut tree);
-    let menu = tree.find_by_key(root, "menu").unwrap();
-    let dialog = tree.find_by_key(root, "dialog").unwrap();
-    let mouse = PointerId::Mouse;
-    let secondary = PointerButton::Secondary;
+    let open_point = [37.0, 12.0];
     assert!(
         tree.dispatch(
             root,
-            PointerPhase::Down(secondary).at(mouse, open_point),
+            PointerPhase::Down(PointerButton::Secondary).at(PointerId::Mouse, open_point),
             Default::default()
         )
         .consumed
     );
-    assert_eq!(store.publish_frame(&mut tree, []).unwrap().actions.len(), 1);
-    assert!(store.set_typed(show, true));
-    let mut mounted = mounted;
-    mounted.flush(&mut tree, &mut store).unwrap();
+    let published = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    let actions: Vec<_> = published.into_actions().collect();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { action, source, point: Some(point), .. }]
+        if *source == opener && *point == open_point
+            && store.action_interner().resolve(*action) == Some("open_menu")),
+        "{actions:?}"
+    );
+    let point = tree.context_menu_point(root, opener).unwrap();
+    assert_eq!(point, open_point);
+    tree.open_layer(
+        root,
+        Layer::new(menu, LayerKind::Menu).with(|layer| {
+            layer.placement = Some(Placement::default());
+            layer.placement_target = Some(PlacementTarget::Point(point));
+        }),
+    )
+    .unwrap();
     layout(&mut tree);
     assert_eq!(
         tree.layer_placement(menu).unwrap().target,
@@ -554,42 +541,16 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
         tree.visual_bounds(menu),
         Some(Rect::new(37.0, 12.0, 80.0, 32.0))
     );
-    let source = r#"
-        @fret(1)
-
-        action menu_open() = "menu.open"
-        template Main {
-            button &opener {
-                label: "Context"
-                width: 80px
-                height: 24px
-                on context_menu => emit menu_open()
-            }
-            box &menu @anchor-to(&opener) {
-                key: "menu"
-                layer: "menu"
-                placement: "context-menu"
-                open: false
-                width: 80px
-                height: 32px
-            }
-            box &dialog {
-                key: "dialog"
-                layer: "modal"
-                placement: "viewport-center"
-                open: true
-                width: 100px
-                height: 60px
-                scrim-color: #00000080
-                backdrop-blur: 6
-            }
-        }
-    "#;
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mounted,
-        parse_blueprint(source).unwrap(),
+    assert!(tree.close_layer(menu));
+    let tint = Color::from_srgb8(0, 0, 0, 128);
+    tree.open_layer(
+        root,
+        Layer::new(dialog, LayerKind::Modal).with(|layer| {
+            layer.placement = Some(Placement::default());
+            layer.placement_target = Some(PlacementTarget::ViewportCenter);
+            layer.scrim_color = tint;
+            layer.backdrop_blur = 6.0;
+        }),
     )
     .unwrap();
     layout(&mut tree);
@@ -607,62 +568,54 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
         &mut draw,
     );
     let viewport = Rect::new(0.0, 0.0, 240.0, 180.0);
-    assert_eq!(
-        draw.commands()
-            .iter()
-            .filter(|op| matches!(op, DrawCmd::BackdropBlur { .. }))
-            .count(),
-        1
+    let blurs = draw
+        .commands()
+        .iter()
+        .filter(|op| matches!(op, DrawCmd::BackdropBlur { .. }))
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(blurs.as_slice(), [DrawCmd::BackdropBlur { bounds, radius: 6.0, .. }] if *bounds == viewport)
     );
-    assert!(draw.commands().iter().any(
-        |op| matches!(op, DrawCmd::BackdropBlur { bounds, radius: 6.0, .. } if *bounds == viewport)
-    ));
-    let tint = Color::from_srgb8(0, 0, 0, 128);
     assert!(draw.commands().iter().any(|op| matches!(op, DrawCmd::SdfQuad { bounds, fill, .. } if (*bounds, *fill) == (viewport, tint))));
 }
 
 #[test]
 fn change_bound_editor_keeps_preedit_on_flush_and_retires_it_on_external_update() {
-    let source = r#"
-        @fret(1)
-        template Main {
-            text_input &editor { value <=> value using change }
-        }
-    "#;
+    let source = r#"@fret(1)
+extern draft: String = "draft"
+export component Main() { text &editor(value <=> draft using .change, w: 140px, h: 24px) }
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let value = store.key::<SmolStr>("value");
-    assert!(store.set_typed(value, "old".into()));
+    let draft = store.path("draft");
+    assert!(store.set(draft, "old".into()));
     let mut mounted = mount(source, &mut tree, &mut store);
     let root = mounted.root();
-    let [editor] = children(&tree, root);
-    tree.set_focus(Some(editor));
-    assert!(tree.set_text_selection_utf16(editor, [0, 3]));
+    let entry = mounted.named_node("editor").unwrap();
+    assert_eq!(mounted.write_binding(entry, "value").unwrap().path, draft);
+    editor(&mut tree, entry);
+    assert!(tree.set_focus_in(root, entry));
+    assert!(tree.set_text_selection_utf16(entry, [0, 3]));
     assert!(
         tree.dispatch(
             root,
             InputEvent::ImePreedit {
                 text: "界".into(),
-                selection_utf16: None,
+                selection_utf16: None
             },
             Default::default()
         )
         .consumed
     );
     mounted.flush(&mut tree, &mut store).unwrap();
-    assert!(
-        !tree
-            .node_mut(editor)
-            .unwrap()
-            .apply_property("value", &UiValue::from("old"))
-    );
-    assert!(tree.marked_range_utf16(editor).is_some());
-    assert_eq!(tree.text_edit(editor).unwrap().draft(), "界");
+    assert!(tree.marked_range_utf16(entry).is_some());
+    assert_eq!(tree.text_edit(entry).unwrap().draft(), "界");
+    assert_eq!(store.get(draft).and_then(UiValue::as_str), Some("old"));
 
-    assert!(store.set_typed(value, "new from host".into()));
+    assert!(store.set(draft, "new from host".into()));
     mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.text_edit(editor).unwrap().draft(), "new from host");
-    assert_eq!(tree.marked_range_utf16(editor), None);
+    assert_eq!(tree.text_edit(entry).unwrap().draft(), "new from host");
+    assert_eq!(tree.marked_range_utf16(entry), None);
     assert!(
         !tree
             .dispatch(
@@ -675,48 +628,67 @@ fn change_bound_editor_keeps_preedit_on_flush_and_retires_it_on_external_update(
 }
 
 #[test]
-fn authored_editor_hints_disclosure_and_live_regions_update_and_reset() {
-    let source = r#"
-        @fret(1)
-
-        style (text_input) {
-            placeholder: hint
-        }
-        template Main {
-            text_input &editor {
-                value <=> value using change
-                secret: secret
-                test-id: test_id
-            }
-            button &disclosure {
-                aria-expanded: expanded
-                test-id: "details"
-            }
-            text &status {
-                aria-live: live
-                value: "Saved"
-            }
-        }
-    "#;
+fn retained_editor_hints_disclosure_and_live_regions_update_and_reset() {
+    let source = r#"@fret(1)
+extern initial: String = "initial"
+export component Main() {
+    col {
+        text &entry(value <=> initial using .change, w: 120px, h: 24px, overflow: .clip)
+        frame &disclosure(size: 20px)
+        text &status("Saved")
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let hint = store.key::<SmolStr>("hint");
-    let secret = store.key::<bool>("secret");
-    let test_id = store.key::<SmolStr>("test_id");
-    let expanded = store.key::<bool>("expanded");
-    let live = store.key::<SmolStr>("live");
-    let value = store.key::<SmolStr>("value");
-    assert!(store.set_typed(hint, "Type a value".into()));
-    assert!(store.set_typed(secret, false));
-    assert!(store.set_typed(test_id, "field".into()));
-    assert!(store.set_typed(expanded, false));
-    assert!(store.set_typed(live, "polite".into()));
-    assert!(store.set_typed(value, "initial".into()));
+    let value = store.path("initial");
+    assert!(store.set(value, "initial".into()));
     let mut mounted = mount(source, &mut tree, &mut store);
-    let [editor, disclosure, status] = children(&tree, mounted.root());
-    let entry = tree.semantic_node(editor).unwrap();
-    assert_eq!(entry.placeholder.as_deref(), Some("Type a value"));
-    assert_eq!(entry.test_id.as_deref(), Some("field"));
+    let root = mounted.root();
+    let [entry, disclosure, status] =
+        ["entry", "disclosure", "status"].map(|name| mounted.named_node(name).unwrap());
+    editor(&mut tree, entry);
+    let update = |tree: &mut UiTree, masked, hint: &str, test_id: &str, live| {
+        semantics(
+            tree,
+            entry,
+            SemanticsNode::new(SemanticsRole::TextInput).with(|sem| {
+                sem.placeholder = Some(hint.into());
+                sem.test_id = Some(test_id.into());
+                sem.flags.set(SemanticsFlags::SECRET, masked);
+            }),
+        );
+        tree.set_control_semantics(
+            disclosure,
+            Some(ControlSemantics {
+                role: SemanticsRole::Button,
+                owned: PseudoState::OPEN,
+                state: if masked {
+                    PseudoState::OPEN
+                } else {
+                    PseudoState::empty()
+                },
+                ..Default::default()
+            }),
+        );
+        semantics(
+            tree,
+            status,
+            SemanticsNode::new(SemanticsRole::Status).with(|sem| sem.live = live),
+        );
+    };
+    update(
+        &mut tree,
+        false,
+        "Type a value",
+        "field",
+        Some(LiveRegion::Polite),
+    );
+    let public = tree.semantic_node(entry).unwrap();
+    assert_eq!(
+        (public.placeholder.as_deref(), public.test_id.as_deref()),
+        (Some("Type a value"), Some("field"))
+    );
     assert!(
         tree.semantic_flags(disclosure)
             .contains(SemanticsFlags::COLLAPSED)
@@ -726,29 +698,32 @@ fn authored_editor_hints_disclosure_and_live_regions_update_and_reset() {
         Some(LiveRegion::Polite)
     );
 
-    assert!(store.set_typed(hint, "Type again".into()));
-    assert!(store.set_typed(secret, true));
-    assert!(store.set_typed(test_id, "new-field".into()));
-    assert!(store.set_typed(expanded, true));
-    assert!(store.set_typed(live, "assertive".into()));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    let masked = tree.semantic_node(editor).unwrap();
+    update(
+        &mut tree,
+        true,
+        "Type again",
+        "new-field",
+        Some(LiveRegion::Assertive),
+    );
+    let masked = tree.semantic_node(entry).unwrap();
     assert!(masked.flags.contains(SemanticsFlags::SECRET));
     assert_eq!(
         (masked.placeholder, masked.value, masked.test_id),
         (None, None, None)
     );
-    let root = mounted.root();
-    tree.set_focus(Some(editor));
-    let _ = tree.dispatch(
-        root,
-        InputEvent::TextCommit("private".into()),
-        Default::default(),
+    assert!(tree.set_focus_in(root, entry));
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::TextCommit("private".into()),
+            Default::default()
+        )
+        .consumed
     );
-    assert!(tree.text_edit(editor).unwrap().draft().contains("private"));
+    assert!(tree.text_edit(entry).unwrap().draft().contains("private"));
     assert!(tree.pending_actions().is_empty());
-    assert_eq!(store.privacy(value.id()), Some(PathPrivacy::Public));
-    assert_eq!(store.get(value.id()), Some(&UiValue::Str("initial".into())));
+    assert_eq!(store.privacy(value), Some(PathPrivacy::Public));
+    assert_eq!(store.get(value).and_then(UiValue::as_str), Some("initial"));
     assert!(
         tree.semantic_flags(disclosure)
             .contains(SemanticsFlags::EXPANDED)
@@ -757,269 +732,115 @@ fn authored_editor_hints_disclosure_and_live_regions_update_and_reset() {
         tree.semantic_node(status).unwrap().live,
         Some(LiveRegion::Assertive)
     );
-    assert!(store.set_typed(live, "off".into()));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.semantic_node(status).unwrap().live, None);
 
-    patch_blueprint(
+    for node in [entry, status] {
+        tree.node_mut(node).unwrap().set_semantics(None).unwrap();
+    }
+    tree.set_control_semantics(disclosure, None);
+    reload(
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint(
-            r#"
-@fret(1)
-
-template Main {
-    text_input &editor {
-        value: "initial"
-    }
-    button &disclosure
-    text &status {
-        value: "Saved"
-    }
-}
-"#,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        children::<3>(&tree, mounted.root()),
-        [editor, disclosure, status]
+        &source.replace("value <=> initial using .change", "\"initial\""),
     );
-    let entry = tree.semantic_node(editor).unwrap();
-    assert!(!entry.flags.contains(SemanticsFlags::SECRET));
-    assert_eq!((entry.placeholder, entry.test_id), (None, None));
+    assert_eq!(mounted.named_node("entry"), Some(entry));
+    let public = tree.semantic_node(entry).unwrap();
+    assert!(!public.flags.contains(SemanticsFlags::SECRET));
+    assert_eq!((public.placeholder, public.test_id), (None, None));
     assert!(
         !tree
             .semantic_flags(disclosure)
             .intersects(SemanticsFlags::EXPANDED | SemanticsFlags::COLLAPSED)
     );
+    assert_eq!(tree.semantic_node(status).unwrap().live, None);
+    assert!(mounted.write_binding(entry, "value").is_none());
 }
-
-fn meter_kind() -> NodeKind {
-    NodeKind::Custom {
-        material: MaterialId(11),
-        vertex_count: 8,
-    }
-}
-
-fn meter_semantics() -> SemanticsNode {
-    SemanticsNode::new(SemanticsRole::Slider).with(|node| {
-        node.label = Some("Default meter".into());
-        node.flags = SemanticsFlags::INVALID;
-        node.actions = SemanticsActions::SET_VALUE;
-    })
-}
-
-const METER: CustomTagSpec = CustomTagSpec::new("meter", &[])
-    .with_default_kind(meter_kind)
-    .with_default_focusable(true)
-    .with_default_semantics(meter_semantics);
 
 #[test]
-fn custom_tag_defaults_compose_with_authored_properties_and_reactive_semantics() {
+fn controller_semantics_override_base_labels_and_restore_on_removal() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mounted = parse_blueprint_with_file_id(
-        r#"
-        @fret(1)
-
-        state label: String? = "Authored meter"
-        style (meter:hover) {
-            vertex-count: 14
-        }
-        template Main {
-            meter &defaults
-            meter &overrides {
-                role: "status"
-                aria-label: label
-                aria-invalid: false
-                focusable: false
-                @material(17)
-                vertex-count: 6
-            }
-        }
-    "#,
-        42,
-    )
-    .unwrap()
-    .compile(&[METER])
-    .unwrap()
-    .mount(&mut tree, &mut store, "Main", MountOptions::default())
-    .unwrap();
-    let root = mounted.root();
-    let [defaults, overrides] = children(&tree, root);
-    let sem = tree.semantic_node(defaults).unwrap();
-    assert_eq!(tree.kind(defaults), Some(&meter_kind()));
-    assert_eq!(sem.role, SemanticsRole::Slider);
-    assert_eq!(sem.label.as_deref(), Some("Default meter"));
-    assert!(
-        sem.actions
-            .contains(SemanticsActions::SET_VALUE | SemanticsActions::FOCUS)
+    let mounted = mount(
+        r#"@fret(1)
+export component Main() { frame &meter(w: 80px, h: 20px) }
+"#,
+        &mut tree,
+        &mut store,
     );
-    assert!(sem.flags.contains(SemanticsFlags::INVALID));
-    assert_eq!(sem.source_span, mounted.source_span(defaults));
-    assert_eq!(sem.source_span.unwrap().file_id, 42);
-
-    for _ in 0..2 {
-        let _ = tree.dispatch(
-            root,
-            InputEvent::KeyDown {
-                stroke: KeyStroke {
-                    key: KeyCode::Tab,
-                    physical_key: None,
-                    modifiers: Default::default(),
-                },
-                repeat: false,
-            },
-            Default::default(),
+    let meter = mounted.named_node("meter").unwrap();
+    tree.set_control_focus_mode(meter, Some(FocusMode::All));
+    semantics(
+        &mut tree,
+        meter,
+        SemanticsNode::new(SemanticsRole::Status).with(|sem| {
+            sem.label = Some("Default meter".into());
+            sem.description = Some("Range 0 to 10".into());
+        }),
+    );
+    for label in [Some("Authored meter"), Some("Updated meter"), None] {
+        tree.set_control_semantics(
+            meter,
+            Some(ControlSemantics {
+                role: SemanticsRole::Slider,
+                label: label.map(Into::into),
+                owned: PseudoState::INVALID,
+                state: PseudoState::INVALID,
+                actions: SemanticsActions::SET_VALUE,
+                ..Default::default()
+            }),
         );
-        assert_eq!(tree.focused(), Some(defaults));
+        let sem = tree.semantic_node(meter).unwrap();
+        assert_eq!(sem.role, SemanticsRole::Slider);
+        assert_eq!(sem.label.as_deref(), label.or(Some("Default meter")));
+        assert_eq!(sem.description.as_deref(), Some("Range 0 to 10"));
+        assert!(
+            sem.actions
+                .contains(SemanticsActions::SET_VALUE | SemanticsActions::FOCUS)
+        );
+        assert!(sem.flags.contains(SemanticsFlags::INVALID));
     }
-    assert!(tree.style(overrides).unwrap().focus_mode == fret_core::FocusMode::None);
-    assert!(matches!(
-        tree.kind(overrides),
-        Some(NodeKind::Custom {
-            material: MaterialId(17),
-            vertex_count: 6
-        })
-    ));
-    let sem = tree.semantic_node(overrides).unwrap();
+    tree.set_control_semantics(meter, None);
+    let sem = observed(&tree, meter);
     assert_eq!(sem.role, SemanticsRole::Status);
-    assert_eq!(sem.label.as_deref(), Some("Authored meter"));
-    assert!(!sem.flags.contains(SemanticsFlags::INVALID));
-    let label = store
-        .find_path(&mounted.namespace().qualify("label"))
-        .unwrap();
-    assert!(store.set(label, UiValue::Str("Updated meter".into())));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(
-        tree.semantic_node(overrides).unwrap().label.as_deref(),
-        Some("Updated meter")
-    );
-    assert!(store.set(label, UiValue::Null));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(
-        tree.semantic_node(overrides).unwrap().label.as_deref(),
-        Some("Default meter")
-    );
-
-    assert!(mounted.force_pseudo(&mut tree, &mut store, defaults, Some(PseudoState::HOVERED)));
-    assert!(matches!(
-        tree.kind(defaults),
-        Some(NodeKind::Custom {
-            material: MaterialId(11),
-            vertex_count: 14
-        })
-    ));
-    assert!(mounted.force_pseudo(&mut tree, &mut store, defaults, None));
-    assert_eq!(tree.kind(defaults), Some(&meter_kind()));
-}
-
-#[test]
-fn custom_tag_defaults_restore_on_reload_and_retire_on_retag() {
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mount = parse_blueprint(
-        r#"
-        @fret(1)
-
-        template Main {
-            meter &gauge {
-                role: "status"
-                aria-label: "Authored"
-                focusable: false
-                @material(17)
-            }
-        }
-    "#,
-    )
-    .unwrap()
-    .compile(&[METER])
-    .unwrap();
-    let mut mounted = mount
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let root = mounted.root();
-    let [gauge] = children(&tree, root);
-    let mut controller = tree.authored_semantics(gauge).unwrap().clone();
-    controller.description = Some("Controller state".into());
-    tree.node_mut(gauge)
-        .unwrap()
-        .set_semantics(Some(controller))
-        .unwrap();
-
-    let mut patch = |tree: &mut UiTree, source: &str| {
-        patch_blueprint(
-            tree,
-            &mut store,
-            &mut mounted,
-            parse_blueprint(source).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(tree.children(root), [gauge]);
-    };
-    patch(
-        &mut tree,
-        r#"@fret(1)
-template Main { meter &gauge }"#,
-    );
-    assert_eq!(tree.kind(gauge), Some(&meter_kind()));
-    assert_eq!(
-        tree.style(gauge).unwrap().focus_mode,
-        fret_core::FocusMode::All
-    );
-    let sem = tree.semantic_node(gauge).unwrap();
-    assert_eq!(sem.role, SemanticsRole::Slider);
     assert_eq!(sem.label.as_deref(), Some("Default meter"));
-    assert_eq!(sem.description.as_deref(), Some("Controller state"));
-
-    patch(
-        &mut tree,
-        r#"@fret(1)
-template Main { box &gauge { aria-label: "Plain box" } }"#,
-    );
-    assert_eq!(tree.kind(gauge), Some(&NodeKind::Box));
-    assert!(tree.style(gauge).unwrap().focus_mode == fret_core::FocusMode::None);
-    let sem = tree.semantic_node(gauge).unwrap();
-    assert_eq!(sem.role, SemanticsRole::Box);
-    assert_eq!(sem.label.as_deref(), Some("Plain box"));
+    assert!(!sem.flags.contains(SemanticsFlags::INVALID));
     assert!(!sem.actions.contains(SemanticsActions::SET_VALUE));
 }
 
 #[test]
-fn authored_modal_autofocus_skips_disabled_targets_and_accepts_explicit_override() {
-    use fret_core::behaviors::{Layer, LayerKind};
-    use fret_core::{NodeKind, NodeStyle};
-
+fn modal_autofocus_skips_disabled_targets_and_accepts_explicit_override() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let modal = mount(
-        r#"
-        @fret(1)
-
-        template Main {
-            button {
-                value: "Cancel"
-            }
-            button {
-                value: "Disabled"
-                disabled: true
-                autofocus: true
-            }
-            text_input {
-                value: "Title"
-                autofocus: true
-            }
+    let mounted = mount(
+        r#"@fret(1)
+export component Main() {
+    col {
+        frame &opener(size: 20px)
+        col &dialog {
+            frame &cancel(size: 20px)
+            frame &disabled(size: 20px)
+            text &title("Title", w: 90px, h: 20px)
         }
-        "#,
+    }
+}
+"#,
         &mut tree,
         &mut store,
     );
-    let dialog = modal.root();
-    let [cancel, _, title] = children(&tree, dialog);
+    let surface = mounted.root();
+    let [dialog, cancel, disabled, title] =
+        ["dialog", "cancel", "disabled", "title"].map(|name| mounted.named_node(name).unwrap());
+    for node in [cancel, disabled, title] {
+        tree.set_control_focus_mode(node, Some(FocusMode::All));
+    }
+    editor(&mut tree, title);
+    tree.set_pseudo_state(disabled, PseudoState::DISABLED, true);
+    for target in [disabled, title] {
+        tree.node_mut(target)
+            .unwrap()
+            .edit_style(|style| style.autofocus = true)
+            .unwrap();
+    }
     tree.open_layer(surface, Layer::new(dialog, LayerKind::Modal))
         .unwrap();
     assert_eq!(tree.focused(), Some(title));
@@ -1034,506 +855,448 @@ fn authored_modal_autofocus_skips_disabled_targets_and_accepts_explicit_override
 }
 
 #[test]
-fn links_stay_within_each_mount_template_instance_and_keyed_row() {
+fn retained_relations_follow_component_instances_and_keyed_rows() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let rows = store.path("rows");
     let list = |keys: [i64; 2]| UiValue::List(keys.into_iter().map(UiValue::I64).collect());
     assert!(store.set(rows, list([1, 2])));
     let mut mounted = mount(
-        r##"
-        @fret(1)
-
-        template Nested {
-            button &nested {
-                labelled-by: "#caption"
-            }
-        }
-        template Field {
-            param show: Bool
-            box &field {
-                box {
-                    text_input &entry {
-                        labelled-by: "#caption"
-                        described-by: "#hint"
-                    }
-                }
-                if (show) {
-                    text &caption {
-                        value: "Caption"
-                    }
-                }
-                text &hint {
-                    value: "Hint"
-                }
-                Nested()
-                slot default
-            }
-        }
-        template Main {
-            text &caption {
-                value: "Outer caption"
-            }
-            button &outside {
-                labelled-by: "#hint"
-            }
-            Field &left(show: true) {
-                button &projected {
-                    labelled-by: "#caption"
-                }
-            }
-            Field &right(show: false)
-            for row in (rows) key (row.self) @key("rows") {
-                box &row {
-                    text_input &entry {
-                        labelled-by: "#row_caption"
-                    }
-                    if (row == 1) {
-                        text &row_caption {
-                            value: "Row caption"
-                        }
-                    }
-                }
-            }
-        }
-        "##,
+        r#"@fret(1)
+extern readonly rows: List<Int> = "rows"
+component Field(label: String) {
+    row {
+        text("Entry")
+        text(label)
+        text("Hint")
+        slot
+    }
+}
+export component Main() {
+    col &fields {
+        text &outer("Outer caption")
+        Field(label: "Left") { fill { text &projected("Projected") } }
+        Field(label: "Right")
+        for item in rows key item { Field(label: f"Row {item}") }
+    }
+}
+"#,
         &mut tree,
         &mut store,
     );
-    let [outer_caption, outside, left, right, first, second] = children(&tree, mounted.root());
-    let [left_box, caption, left_hint, left_nested, projected] = children(&tree, left);
-    let [right_box, right_hint, right_nested] = children(&tree, right);
-    let [left_entry] = children(&tree, left_box);
-    let [right_entry] = children(&tree, right_box);
-    let [first_entry, first_caption] = children(&tree, first);
-    let [second_entry] = children(&tree, second);
+    let fields = mounted.named_node("fields").unwrap();
+    let [outer, left, right, first, second] = children(&tree, fields);
+    let mut linked = Vec::new();
+    for field in [left, right, first, second] {
+        let [entry, label, hint] = tree.children(field)[..3].try_into().unwrap();
+        editor(&mut tree, entry);
+        tree.set_control_semantics(
+            entry,
+            Some(ControlSemantics {
+                role: SemanticsRole::TextInput,
+                labelled_by: Some(label),
+                described_by: Some(hint),
+                ..Default::default()
+            }),
+        );
+        linked.push((entry, label, hint));
+    }
+    let projected = tree.children(left)[3];
+    tree.set_control_semantics(
+        projected,
+        Some(ControlSemantics {
+            labelled_by: Some(outer),
+            ..Default::default()
+        }),
+    );
     let other = mount(
-        r##"@fret(1)
-template Main { button { labelled-by: "#caption" } }"##,
+        "@fret(1)\nexport component Main() { text &other(\"Other\") }",
         &mut tree,
         &mut store,
     );
-    let [other_entry] = children(&tree, other.root());
-
-    let assert_links = |tree: &UiTree| {
-        for (id, label, description) in [
-            (outside, None, None),
-            (left_entry, Some(caption), Some(left_hint)),
-            (right_entry, None, Some(right_hint)),
-            (left_nested, None, None),
-            (right_nested, None, None),
-            (projected, Some(outer_caption), None),
-            (first_entry, Some(first_caption), None),
-            (second_entry, None, None),
-            (other_entry, None, None),
-        ] {
-            let semantics = tree.semantic_node(id).unwrap();
+    let other = other.named_node("other").unwrap();
+    let check = |tree: &UiTree| {
+        for &(entry, label, hint) in &linked {
+            let sem = observed(tree, entry);
             assert_eq!(
-                (semantics.labelled_by, semantics.described_by),
-                (label, description)
+                (sem.labelled_by, sem.described_by),
+                (Some(label), Some(hint))
             );
         }
+        assert_eq!(observed(tree, projected).labelled_by, Some(outer));
+        assert_eq!(observed(tree, other).labelled_by, None);
     };
-    assert_links(&tree);
+    check(&tree);
     assert!(store.set(rows, list([2, 1])));
     mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(&tree.children(mounted.root())[4..], &[second, first]);
-    assert_links(&tree);
+    assert_eq!(&tree.children(fields)[3..], [second, first]);
+    check(&tree);
 }
 
 #[test]
-fn relation_lists_resolve_in_order_and_promote_the_next_live_target() {
+fn relation_lists_promote_the_next_target_when_a_branch_hides() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let show = store.key::<bool>("show_hint");
-    assert!(store.set_typed(show, true));
+    let show = store.path("show");
+    assert!(store.set(show, true.into()));
     let mut mounted = mount(
-        r##"
-        @fret(1)
-
-        template Main {
-            text_input &entry {
-                labelled-by: "#primary #heading #primary"
-                described-by: "#hint #missing #error #hint"
-            }
-            text_input &malformed {
-                labelled-by: "#primary #"
-                described-by: "#hint error"
-            }
-            text &primary { value: "Name" }
-            text &heading { value: "Contact" }
-            if (show_hint == true) @key("hint-branch") {
-                text &hint { value: "Use your legal name" }
-            }
-            text &error { value: "Name is required" }
-        }
-        "##,
+        r#"@fret(1)
+extern readonly show: Bool = "show"
+export component Main() {
+    col {
+        text &entry("Entry")
+        text &primary("Name")
+        text &heading("Contact")
+        if show { text &hint("Use your legal name") }
+        text &error("Name is required")
+    }
+}
+"#,
         &mut tree,
         &mut store,
     );
-    let [entry, malformed, primary, heading, hint, error] = children(&tree, mounted.root());
-    let semantic = tree.semantic_node(entry).unwrap();
-    assert_eq!(semantic.labelled_by, Some(primary));
-    assert_eq!(semantic.described_by, Some(hint));
+    let [entry, primary, heading, hint, error] = ["entry", "primary", "heading", "hint", "error"]
+        .map(|name| mounted.named_node(name).unwrap());
+    semantics(
+        &mut tree,
+        entry,
+        SemanticsNode::default().with(|sem| {
+            assert!(sem.set_labelled_by_targets([primary, heading, primary]));
+            assert!(sem.set_described_by_targets([hint, error, hint]));
+        }),
+    );
+    let semantic = observed(&tree, entry);
     assert!(semantic.labelled_by_targets().eq([primary, heading]));
     assert!(semantic.described_by_targets().eq([hint, error]));
-    let malformed = tree.semantic_node(malformed).unwrap();
-    assert_eq!(malformed.labelled_by, None);
-    assert_eq!(malformed.described_by, None);
-
-    assert!(store.set_typed(show, false));
+    assert!(store.set(show, false.into()));
     mounted.flush(&mut tree, &mut store).unwrap();
-    let semantic = tree.semantic_node(entry).unwrap();
+    let semantic = observed(&tree, entry);
     assert_eq!(semantic.described_by, Some(error));
     assert!(semantic.described_by_targets().eq([error]));
 }
 
 #[test]
-fn links_follow_bindings_target_lifetimes_and_source_reload() {
+fn retained_links_follow_target_lifetimes_and_source_reload() {
+    let source = r#"@fret(1)
+export component Main() {
+    col {
+        text &entry("Entry")
+        text &first("First")
+        text &second("Second")
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let label = store.key::<SmolStr>("label_ref");
-    let show = store.key::<bool>("show_hint");
-    assert!(store.set_typed(label, "#first".into()));
-    let mut mounted = mount(
-        r##"
-        @fret(1)
-
-        template Main {
-            text_input &entry {
-                labelled-by: label_ref
-                described-by: "#hint"
-            }
-            box &wrap {
-                text &first {
-                    value: "First"
-                }
-            }
-            text &second {
-                value: "Second"
-            }
-            if (show_hint == true) @key("hint-branch") {
-                text &hint {
-                    value: "Hint"
-                }
-            }
-        }
-        "##,
-        &mut tree,
-        &mut store,
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let [entry, first, second] =
+        ["entry", "first", "second"].map(|name| mounted.named_node(name).unwrap());
+    for target in [first, second] {
+        tree.set_control_semantics(
+            entry,
+            Some(ControlSemantics {
+                role: SemanticsRole::TextInput,
+                labelled_by: Some(target),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(observed(&tree, entry).labelled_by, Some(target));
+    }
+    let replacement = source.replace("text &second(\"Second\")", "");
+    reload(&mut tree, &mut store, &mut mounted, &replacement);
+    assert_eq!(mounted.named_node("entry"), Some(entry));
+    assert_eq!(observed(&tree, entry).labelled_by, None);
+    assert!(tree.kind(second).is_none());
+    tree.set_control_semantics(
+        entry,
+        Some(ControlSemantics {
+            role: SemanticsRole::TextInput,
+            described_by: Some(first),
+            ..Default::default()
+        }),
     );
-    let [entry, wrap, second] = children(&tree, mounted.root());
-    let [first] = children(&tree, wrap);
-    let links = |tree: &UiTree| {
-        let semantics = tree.semantic_node(entry).unwrap();
-        (semantics.labelled_by, semantics.described_by)
-    };
-    assert_eq!(links(&tree), (Some(first), None));
-
-    assert!(store.set_typed(label, "#second".into()));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(links(&tree), (Some(second), None));
-    assert!(store.set_typed(show, true));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    let [_, _, _, hint] = children(&tree, mounted.root());
-    assert_eq!(links(&tree), (Some(second), Some(hint)));
-    assert!(store.set_typed(show, false));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(links(&tree), (Some(second), None));
-    assert!(tree.remove_subtree(second));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(links(&tree), (None, None));
-
-    let replacement = parse_blueprint(
-        r##"
-        @fret(1)
-
-        template Main {
-            text_input &entry {
-                described-by: "#hint"
-            }
-            text &hint {
-                value: "New hint"
-            }
-            box &wrap {
-                text &hint {
-                    value: "Ambiguous hint"
-                }
-            }
-        }
-        "##,
-    )
-    .unwrap();
-    patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).unwrap();
-    let [retained, new_hint, duplicate] = children(&tree, mounted.root());
-    assert_eq!(retained, entry);
-    assert_ne!(new_hint, hint);
-    assert_eq!(links(&tree), (None, None));
-    assert!(tree.remove_subtree(duplicate));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(links(&tree), (None, Some(new_hint)));
-
-    let replacement = parse_blueprint(
-        r#"@fret(1)
-template Main { text_input &entry; text &hint { value: "New hint" } }"#,
-    )
-    .unwrap();
-    patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).unwrap();
-    assert_eq!(tree.children(mounted.root()), &[entry, new_hint]);
-    assert_eq!(links(&tree), (None, None));
+    assert_eq!(observed(&tree, entry).described_by, Some(first));
+    assert!(tree.remove_subtree(first));
+    assert_eq!(observed(&tree, entry).described_by, None);
 }
 
 #[test]
-fn reactive_role_name_and_invalid_state_update_semantics_and_cascade() {
+fn reactive_role_label_and_invalid_state_update_semantics_and_cascade() {
+    let source = r#"@fret(1)
+extern readonly name: String = "name"
+extern readonly invalid: Bool = "invalid"
+skin Entry {
+    when .invalid { border_width: 2px }
+    when .invalid && .focused && .selected { border_width: 4px }
+}
+export component Main() {
+    text &entry("Value", w: 130px, h: 24px, skin: Entry, aria_label: name, aria_invalid: invalid, role: invalid ? .spinbutton : .textbox)
+        @visual_from(&entry, .invalid, .selected)
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let name = store.key::<SmolStr>("name");
-    let role = store.key::<SmolStr>("sem_role");
-    let invalid = store.key::<bool>("invalid");
-    assert!(store.set_typed(name, "Decrease roughness".into()));
-    assert!(store.set_typed(role, "spinbutton".into()));
-    assert!(store.set_typed(invalid, true));
-    let mut mounted = mount(
-        r#"
-        @fret(1)
-
-        style (text_input:invalid) {
-            border-width: 2
-        }
-        style (text_input:invalid:focus:selected) {
-            border-width: 4
-        }
-        template Main {
-            text_input &entry {
-                role: sem_role
-                aria-label: name
-                aria-invalid: invalid
-            }
-        }
-        "#,
-        &mut tree,
-        &mut store,
-    );
-    let [entry] = children(&tree, mounted.root());
-    let semantics = tree.semantic_node(entry).unwrap();
-    assert_eq!(semantics.role, SemanticsRole::SpinButton);
-    assert_eq!(semantics.label.as_deref(), Some("Decrease roughness"));
-    assert!(semantics.flags.contains(SemanticsFlags::INVALID));
+    let name = store.path("name");
+    let invalid = store.path("invalid");
+    assert!(store.set(name, "Decrease roughness".into()));
+    assert!(store.set(invalid, true.into()));
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let entry = mounted.named_node("entry").unwrap();
+    editor(&mut tree, entry);
+    tree.set_pseudo_state(entry, PseudoState::INVALID, true);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let sem = tree.semantic_node(entry).unwrap();
+    assert_eq!(sem.role, SemanticsRole::SpinButton);
+    assert_eq!(sem.label.as_deref(), Some("Decrease roughness"));
+    assert!(sem.flags.contains(SemanticsFlags::INVALID));
     assert_eq!(tree.style(entry).unwrap().border_width, 2.0);
-
     assert!(tree.set_focus_in(mounted.root(), entry));
     tree.set_pseudo_state(entry, PseudoState::SELECTED, true);
     mounted.flush(&mut tree, &mut store).unwrap();
-    let selected_and_focused = PseudoState::SELECTED | PseudoState::FOCUSED;
-    assert!(
-        tree.pseudo_state(entry)
-            .contains(selected_and_focused | PseudoState::INVALID)
-    );
     assert_eq!(tree.style(entry).unwrap().border_width, 4.0);
 
-    assert!(store.set_typed(name, "Adjust roughness".into()));
-    assert!(store.set_typed(role, "textbox".into()));
-    assert!(store.set_typed(invalid, false));
-    let stats = mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!((stats.bindings_evaluated, stats.bindings_patched), (3, 3));
-    let semantics = tree.semantic_node(entry).unwrap();
-    assert_eq!(semantics.role, SemanticsRole::TextInput);
-    assert_eq!(semantics.label.as_deref(), Some("Adjust roughness"));
-    assert!(!semantics.flags.contains(SemanticsFlags::INVALID));
-    assert!(tree.pseudo_state(entry).contains(selected_and_focused));
-    assert!(!tree.pseudo_state(entry).contains(PseudoState::INVALID));
+    assert!(store.set(name, "Adjust roughness".into()));
+    assert!(store.set(invalid, false.into()));
+    tree.set_pseudo_state(entry, PseudoState::INVALID, false);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let sem = tree.semantic_node(entry).unwrap();
+    assert_eq!(sem.role, SemanticsRole::TextInput);
+    assert_eq!(sem.label.as_deref(), Some("Adjust roughness"));
+    assert!(!sem.flags.contains(SemanticsFlags::INVALID));
+    assert!(
+        tree.pseudo_state(entry)
+            .contains(PseudoState::SELECTED | PseudoState::FOCUSED)
+    );
     assert_eq!(tree.style(entry).unwrap().border_width, 0.0);
-
-    let mut runtime = tree.authored_semantics(entry).unwrap().clone();
-    runtime.test_id = Some("roughness".into());
-    tree.node_mut(entry)
-        .and_then(|mut node| node.set_semantics(Some(runtime)))
-        .unwrap();
-    tree.set_pseudo_state(entry, PseudoState::INVALID, true);
-    let replacement = parse_blueprint(
-        r#"@fret(1)
-template Main { text_input &entry }"#,
-    )
-    .unwrap();
-    patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).unwrap();
-    let semantics = tree.authored_semantics(entry).unwrap();
-    assert_eq!(semantics.role, SemanticsRole::Auto);
-    assert_eq!(semantics.label, None);
-    assert_eq!(semantics.test_id.as_deref(), Some("roughness"));
-    assert!(tree.pseudo_state(entry).contains(PseudoState::INVALID));
 }
 
 #[test]
-fn new_pseudo_selectors_match_focus_ancestry_and_independent_bits() {
+fn visual_when_reads_focus_source_and_independent_controller_bits() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let disabled = store.key::<bool>("locked");
     let mut mounted = mount(
-        r#"
-        @fret(1)
-
-        style (box:focus-within) {
-            width: 120px
+        r#"@fret(1)
+export component Main() {
+    col &form @visual_from(&entry, .focused) {
+        when .focused { w: 120px }
+        text &entry("Value", w: 60px, h: 20px) @visual_from(&signal, .indeterminate, .open) {
+            when .disabled { opacity: 0.25 }
+            when .readonly && .indeterminate && .open { border_width: 5px }
         }
-        style (text_input:disabled) {
-            opacity: 0.25
-        }
-        style (text_input:read-only:indeterminate:open:exiting) {
-            border-width: 5
-        }
-        template Main {
-            box &form {
-                disabled: locked
-                text_input &entry
-            }
-        }
-        "#,
+        frame &signal(size: 10px)
+    }
+}
+"#,
         &mut tree,
         &mut store,
     );
-    let [form] = children(&tree, mounted.root());
-    let [entry] = children(&tree, form);
+    let [form, entry, signal] =
+        ["form", "entry", "signal"].map(|name| mounted.named_node(name).unwrap());
+    editor(&mut tree, entry);
     assert!(tree.set_focus_in(mounted.root(), entry));
     mounted.flush(&mut tree, &mut store).unwrap();
+    let width = |tree: &UiTree| tree.style(form).unwrap().w;
     assert_eq!(
-        tree.style(form).unwrap().width,
-        fret_core::layout::Length::Px(120.0)
+        width(&tree),
+        Some(fret_core::layout::AxisSizing::Fixed(Length::Px(120.0)))
     );
-
-    assert!(store.set_typed(disabled, true));
+    tree.set_pseudo_state(form, PseudoState::DISABLED, true);
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(entry).unwrap().opacity, 0.25);
-    assert_eq!(
-        tree.style(form).unwrap().width,
-        fret_core::layout::Length::Auto
-    );
-    assert!(store.set_typed(disabled, false));
+    assert_eq!(width(&tree), None);
+    tree.set_pseudo_state(form, PseudoState::DISABLED, false);
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(entry).unwrap().opacity, 1.0);
 
-    let bits = [
-        PseudoState::READ_ONLY,
-        PseudoState::INDETERMINATE,
-        PseudoState::OPEN,
-        PseudoState::EXITING,
+    let states = [
+        (entry, PseudoState::READ_ONLY),
+        (signal, PseudoState::INDETERMINATE),
+        (signal, PseudoState::OPEN),
     ];
-    let all = bits
-        .into_iter()
-        .fold(PseudoState::empty(), |set, bit| set | bit);
-    assert!(mounted.force_pseudo(&mut tree, &mut store, entry, Some(all)));
+    for (node, bit) in states {
+        tree.set_pseudo_state(node, bit, true);
+    }
+    mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(entry).unwrap().border_width, 5.0);
-    for bit in bits {
-        assert!(mounted.force_pseudo(&mut tree, &mut store, entry, Some(all - bit)));
+    for (node, bit) in states {
+        tree.set_pseudo_state(node, bit, false);
+        mounted.flush(&mut tree, &mut store).unwrap();
         assert_eq!(tree.style(entry).unwrap().border_width, 0.0);
+        tree.set_pseudo_state(node, bit, true);
     }
 }
 
 #[test]
-fn a11y_style_rules_preserve_text_and_resolve_scoped_ids_and_local_state() {
+fn skin_semantics_compose_with_host_relations_and_local_cursor_state() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = mount(
-        r##"
-        @fret(1)
-
-        state help: String = "#error"
-        style (text_input) {
-            labelled-by: "#facade"
-            aria-label: "50%"
-            role: "textbox"
-        }
-        style (text_input:invalid) {
-            described-by: help
-            cursor: "not-allowed"
-        }
-        template Main {
-            text &facade {
-                value: "Caption"
-            }
-            text &error {
-                value: "Bad value"
-            }
-            text_input &entry
-        }
-        "##,
+    let mut mounted = mount(
+        r#"@fret(1)
+skin Gauge {
+    role: .meter
+    aria_label: "50%"
+    when .hover { cursor: .not_allowed }
+}
+export component Main() {
+    col {
+        text &label("Caption")
+        text &hint("Value is invalid")
+        frame &gauge(w: 40px, h: 20px, skin: Gauge)
+    }
+}
+"#,
         &mut tree,
         &mut store,
     );
-    let [label, error, input] = children(&tree, mount.root());
-    let semantics = tree.semantic_node(input).unwrap();
-    assert_eq!(semantics.labelled_by, Some(label));
-    assert_eq!(semantics.label.as_deref(), Some("50%"));
-    assert_eq!(semantics.described_by, None);
-    assert_eq!(semantics.role, SemanticsRole::TextInput);
-    tree.set_pseudo_state(input, PseudoState::INVALID, true);
-    mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.semantic_node(input).unwrap().described_by, Some(error));
+    let [label, hint, gauge] =
+        ["label", "hint", "gauge"].map(|name| mounted.named_node(name).unwrap());
+    let host = |tree: &mut UiTree, description| {
+        let mut authored = tree.authored_semantics(gauge).cloned().unwrap();
+        authored.labelled_by = Some(label);
+        authored.described_by = description;
+        semantics(tree, gauge, authored);
+    };
+    host(&mut tree, None);
+    let sem = observed(&tree, gauge);
+    assert_eq!(sem.labelled_by, Some(label));
+    assert_eq!(sem.label.as_deref(), Some("50%"));
+    assert_eq!(sem.described_by, None);
+    assert_eq!(sem.role, SemanticsRole::Meter);
+    host(&mut tree, Some(hint));
+    tree.set_pseudo_state(gauge, PseudoState::HOVERED, true);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(observed(&tree, gauge).described_by, Some(hint));
     assert_eq!(
-        tree.style(input).unwrap().cursor,
+        tree.style(gauge).unwrap().cursor,
         Some(fret_core::CursorIcon::NotAllowed)
     );
 }
 
 #[test]
-fn authored_value_text_and_error_message_update_and_clear_with_bindings_and_patches() {
+fn retained_value_text_and_error_message_follow_liveness_and_clear_on_retirement() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let description = store.key::<SmolStr>("value_description");
-    let show = store.key::<bool>("show_error");
-    assert!(store.set_typed(description, "Low".into()));
-    assert!(store.set_typed(show, false));
+    let show = store.path("show");
+    assert!(store.set(show, false.into()));
     let mut mounted = mount(
-        r##"
-        @fret(1)
-
-        template Main {
-            box &meter {
-                key: "meter"
-                role: "meter"
-                aria-valuetext: value_description
-            }
-            text_input &field {
-                key: "field"
-                aria-errormessage: "#hint"
-                aria-required: true
-            }
-            if (show_error) {
-                text &hint {
-                    value: "A value is required"
-                }
-            }
-        }
-        "##,
+        r#"@fret(1)
+extern readonly show: Bool = "show"
+export component Main() {
+    col {
+        frame &meter(size: 20px)
+        text &field("Value")
+        if show { text &error("A value is required") }
+    }
+}
+"#,
         &mut tree,
         &mut store,
     );
-    let [meter, field] = children(&tree, mounted.root());
-    let properties = |tree: &UiTree, node| tree.semantic_node(node).unwrap().properties.unwrap();
-    assert_eq!(properties(&tree, meter).valuetext.as_deref(), Some("Low"));
-    assert!(properties(&tree, field).error_message.is_none());
-
-    assert!(store.set_typed(description, "High".into()));
-    assert!(store.set_typed(show, true));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    let [_, _, error] = children(&tree, mounted.root());
-    assert_eq!(properties(&tree, meter).valuetext.as_deref(), Some("High"));
-    assert_eq!(properties(&tree, field).error_message, Some(error));
-
-    assert!(tree.remove_subtree(error));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert!(properties(&tree, field).error_message.is_none());
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mounted,
-        parse_blueprint(
-            r#"@fret(1)
-template Main { box { key: "meter"; role: "meter" } text_input { key: "field" } }"#,
+    let [meter, field, error] =
+        ["meter", "field", "error"].map(|name| mounted.named_node(name).unwrap());
+    editor(&mut tree, field);
+    let set_value = |tree: &mut UiTree, value: &str| {
+        semantics(
+            tree,
+            meter,
+            SemanticsNode::new(SemanticsRole::Meter).with(|sem| {
+                sem.properties_mut().valuetext = Some(value.into());
+            }),
         )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tree.children(mounted.root()), &[meter, field]);
-    assert!(tree.semantic_node(meter).unwrap().properties.is_none());
-    assert!(tree.semantic_node(field).unwrap().properties.is_none());
+    };
+    semantics(
+        &mut tree,
+        field,
+        SemanticsNode::default().with(|sem| {
+            let props = sem.properties_mut();
+            props.required = Some(true);
+            props.error_message = Some(error);
+        }),
+    );
+    set_value(&mut tree, "Low");
+    assert_eq!(
+        observed(&tree, meter)
+            .properties
+            .unwrap()
+            .valuetext
+            .as_deref(),
+        Some("Low")
+    );
+    assert_eq!(
+        observed(&tree, field).properties.unwrap().error_message,
+        None
+    );
+    assert!(store.set(show, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    set_value(&mut tree, "High");
+    assert_eq!(
+        observed(&tree, meter)
+            .properties
+            .unwrap()
+            .valuetext
+            .as_deref(),
+        Some("High")
+    );
+    assert_eq!(
+        observed(&tree, field).properties.unwrap().error_message,
+        Some(error)
+    );
+    assert!(tree.remove_subtree(error));
+    assert_eq!(
+        observed(&tree, field).properties.unwrap().error_message,
+        None
+    );
+    for node in [meter, field] {
+        tree.node_mut(node).unwrap().set_semantics(None).unwrap();
+        assert!(observed(&tree, node).properties.is_none());
+    }
+}
+
+#[test]
+fn reload_preserves_controller_semantics_until_the_control_is_removed() {
+    let source = r#"@fret(1)
+export component Main() {
+    col {
+        frame &gauge(w: 80px, h: 20px)
+        text &caption("Before")
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let gauge = mounted.named_node("gauge").unwrap();
+    tree.set_control_focus_mode(gauge, Some(FocusMode::All));
+    tree.set_control_semantics(
+        gauge,
+        Some(ControlSemantics {
+            role: SemanticsRole::Slider,
+            label: Some("Default meter".into()),
+            description: Some("Controller state".into()),
+            actions: SemanticsActions::SET_VALUE,
+            ..Default::default()
+        }),
+    );
+    let edited = source.replace("Before", "After");
+    reload(&mut tree, &mut store, &mut mounted, &edited);
+    assert_eq!(mounted.named_node("gauge"), Some(gauge));
+    assert_eq!(tree.focus_mode(gauge), FocusMode::All);
+    let sem = observed(&tree, gauge);
+    assert_eq!(sem.role, SemanticsRole::Slider);
+    assert_eq!(sem.label.as_deref(), Some("Default meter"));
+    assert_eq!(sem.description.as_deref(), Some("Controller state"));
+    assert!(sem.actions.contains(SemanticsActions::SET_VALUE));
+
+    let replacement = edited.replace(
+        "frame &gauge(w: 80px, h: 20px)",
+        "text &replacement(\"Plain text\")",
+    );
+    reload(&mut tree, &mut store, &mut mounted, &replacement);
+    assert!(tree.kind(gauge).is_none());
+    let replacement = mounted.named_node("replacement").unwrap();
+    assert_eq!(tree.focus_mode(replacement), FocusMode::None);
+    let sem = observed(&tree, replacement);
+    assert_eq!(sem.role, SemanticsRole::Text);
+    assert_eq!(sem.label.as_deref(), Some("Plain text"));
+    assert!(!sem.actions.contains(SemanticsActions::SET_VALUE));
 }

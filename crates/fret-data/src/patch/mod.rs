@@ -5,14 +5,14 @@ mod analysis;
 mod attachments;
 #[path = "../motion/choreography/mount.rs"]
 pub(crate) mod choreography;
-mod configuration;
+pub(crate) mod configuration;
 pub use attachments::DecoratorAttachment;
 pub(crate) use configuration::{FocusRequest, settle_focus};
 pub(crate) mod events;
 pub use events::EventRoute;
 mod expand;
 mod instances;
-mod keymap;
+pub(crate) mod keymap;
 mod manifest;
 mod parts;
 mod portal;
@@ -54,6 +54,7 @@ pub use virtual_adapter::{
     VirtualRowSize,
 };
 
+pub(crate) use virtual_adapter::window::{AdmittedWindow, VirtualAdmission, WindowBudget};
 pub use virtual_adapter::window::{
     VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualCell, VirtualItemKey, VirtualKeyOracle,
     VirtualReadingAnchor, VirtualRegion, VirtualRevision, VirtualWindowItem, VirtualWindowSnapshot,

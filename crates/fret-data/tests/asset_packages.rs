@@ -136,23 +136,30 @@ fn ready(outcome: LoadOutcome) -> UiBlueprint {
 }
 
 #[test]
-fn canonical_scope_survives_transitive_loading_and_asset_manifest_resolution() {
+fn canonical_scope_survives_transitive_loading_and_manifest_resolution() {
     let mut probe = Probe::with_roots(roots(&["@org/pkg", "@org/other"]));
     let entry = "@org/pkg/pages/main.fret";
+    let bridge = "@org/pkg/pages/bridge.fret";
+    let library = "@org/pkg/shared/lib.fret";
     probe.insert(
         entry,
         br#"@fret(1)
-import "../shared/./lib.fret"
-import "@org/pkg/shared/lib.fret" as lib
-template Main { box; }"#,
+import { Bridge } from "./bridge.fret"
+import { Card } from "../shared/./lib.fret"
+export component Main() { col { Bridge(); Card() } }"#,
     );
     probe.insert(
-        "@org/pkg/shared/lib.fret",
+        bridge,
         br#"@fret(1)
-export style (text) { @cue(hover, "../sounds/hover.ogg"); }"#,
+import { Card } from "../shared/lib.fret"
+export component Bridge() { Card() }"#,
+    );
+    probe.insert(
+        library,
+        b"@fret(1)\nexport component Card() { text(\"card\") }",
     );
     let blueprint = ready(load_blueprint(&mut probe, &AssetUri::new(entry).unwrap()).unwrap());
-    assert_eq!(probe.fetches, [entry, "@org/pkg/shared/lib.fret"]);
+    assert_eq!(probe.fetches, [entry, bridge, library]);
     assert!(
         blueprint
             .dependencies
@@ -160,31 +167,44 @@ export style (text) { @cue(hover, "../sounds/hover.ogg"); }"#,
             .all(|dep| dep.uri.package_id() == Some("@org/pkg"))
     );
     let manifest = blueprint.extract_manifest().unwrap();
-    assert!(
-        manifest
-            .assets
-            .iter()
-            .any(|entry| entry.name == "@org/pkg/sounds/hover.ogg")
+    let card = manifest
+        .templates
+        .iter()
+        .find(|item| item.name == "Card")
+        .unwrap();
+    assert_eq!(
+        blueprint
+            .source_snapshot(card.span.file_id)
+            .unwrap()
+            .uri()
+            .unwrap()
+            .as_str(),
+        library
     );
 }
 
 #[test]
-fn policy_checks_transitive_theme_import_before_provider_fetch() {
+fn policy_checks_transitive_import_before_provider_fetch() {
     let mut probe = Probe::with_roots(roots(&["@org/public", "@org/private"]));
     let page = "@org/public/pages/main.fret";
     let shared = "@org/public/lib.fret";
-    let private = "@org/private/colors.fret";
+    let private = "@org/public/private/colors.fret";
     probe.insert(
         page,
         br#"@fret(1)
-import ".././lib.fret""#,
+import { Card } from ".././lib.fret"
+export component Main() { Card() }"#,
     );
     probe.insert(
         shared,
         br#"@fret(1)
-theme dark { import "@org/private/colors.fret"; }"#,
+import { Panel } from "./private/./colors.fret"
+export component Card() { Panel() }"#,
     );
-    probe.insert(private, b"@fret(1)\n@tokens { width: 50px; }");
+    probe.insert(
+        private,
+        b"@fret(1)\nexport component Panel() { row(w: 50dp) }",
+    );
     let mut policy = SandboxPolicy::default();
     let uri = AssetUri::new(page).unwrap();
 
@@ -195,8 +215,8 @@ theme dark { import "@org/private/colors.fret"; }"#,
     policy.allow_asset(page).allow_asset(shared);
     let error = load_blueprint_with_policy(&mut probe, &uri, &policy).unwrap_err();
     assert!(error.message.contains(private));
-    assert_eq!(error.diagnostics[0].uri.as_deref(), Some(shared));
     assert_eq!(probe.fetches, [page, shared]);
+    let denied = error;
 
     policy.allow_asset(private);
     probe.fetches.clear();
@@ -210,8 +230,16 @@ import "../../private/colors.fret""#,
     );
     probe.fetches.clear();
     let error = load_blueprint_with_policy(&mut probe, &uri, &policy).unwrap_err();
-    assert!(error.message.contains("within its root"));
+    assert!(error.message.starts_with("E604:"), "{error}");
     assert_eq!(probe.fetches, [page]);
+    assert_eq!(
+        denied
+            .diagnostics
+            .first()
+            .and_then(|item| item.uri.as_deref()),
+        Some(shared),
+        "{denied:?}",
+    );
 }
 
 #[test]
@@ -249,10 +277,12 @@ fn memory_assets_keep_immutable_revisions_across_replace_and_release() {
 
 #[test]
 fn composite_keeps_the_pinned_owner_and_source_on_pending_or_error() {
+    const ORIGINAL: &[u8] = b"@fret(1)\nexport component Main() { row &original }";
+    const REPLACEMENT: &[u8] = b"@fret(1)\nexport component Main() { row &replacement }";
     let name = "main.fret";
     let uri = AssetUri::new(name).unwrap();
     let mut fallback = Probe::default();
-    let child_rev = fallback.insert(name, b"@fret(1)\ntemplate Main { box &original; }");
+    let child_rev = fallback.insert(name, ORIGINAL);
     let mut assets = CompositeAssetProvider::new(Probe::default(), fallback).unwrap();
     let mut sources = SourceStore::default();
     let original = ready(load_blueprint_with_sources(&mut assets, &uri, &mut sources).unwrap());
@@ -262,12 +292,7 @@ fn composite_keeps_the_pinned_owner_and_source_on_pending_or_error() {
     assets.primary_mut().fetches.clear();
     assets.primary_mut().releases.clear();
     // Both children use the same source revision for different bytes.
-    assert_eq!(
-        assets
-            .primary_mut()
-            .insert(name, b"@fret(1)\ntemplate Main { box &new; }"),
-        child_rev
-    );
+    assert_eq!(assets.primary_mut().insert(name, REPLACEMENT), child_rev);
 
     assets.fallback_mut().fault = Some(AssetStatus::Pending);
     assert!(matches!(
@@ -296,10 +321,7 @@ fn composite_keeps_the_pinned_owner_and_source_on_pending_or_error() {
     assert_eq!(assets.fallback_mut().releases, std::slice::from_ref(&uri));
     let replacement = ready(load_blueprint_with_sources(&mut assets, &uri, &mut sources).unwrap());
     assert_ne!(replacement.dependencies[0].rev, rev);
-    assert_eq!(
-        replacement.source_snapshots[0].bytes(),
-        b"@fret(1)\ntemplate Main { box &new; }"
-    );
+    assert_eq!(replacement.source_snapshots[0].bytes(), REPLACEMENT);
 }
 
 #[test]

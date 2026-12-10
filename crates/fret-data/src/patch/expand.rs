@@ -323,11 +323,13 @@ impl CompiledModule {
                 &fret_loader::MountProfile::default(),
             )
             .map_err(|error| invalid(Span::default(), error.to_string()))?;
+            let type_tables =
+                crate::lowering::types::omega_types(custom_tags, &source, &compilation.host_types)?;
             return Ok(Self {
                 source,
                 custom_tags: custom_tags.to_vec(),
                 omega: Some(omega),
-                type_tables: crate::lowering::types::registered_types(custom_tags)?,
+                type_tables,
                 ..Self::default()
             });
         }
@@ -462,6 +464,7 @@ impl CompiledModule {
                             .and_then(crate::action_wire::WireCodec::named),
                         nullable: node.prop("@nullable").is_some(),
                         linked: program.type_tables.get(node.span),
+                        omega: None,
                     };
                     let previous = program.externs.get(node.name()?);
                     node.span.ensure(

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use fret_core::{
     NodeId, UiTree,
-    behaviors::{Layer, LayerKind, PortalClip, PortalModal},
+    behaviors::{FocusScope, Layer, LayerKind, NavNeighbors, NavTarget, PortalClip, PortalModal},
     layout::{
         AnchorPlacement, AnchorPlacementSpec, ContainerBreakpoint, ContainerComparison,
         ContainerPredicate, ContainerQueryLayout, ContainerQueryRule, ContainerQueryScope,
@@ -23,15 +23,73 @@ use super::{
 use crate::omega::bundle::ConstantValue;
 
 impl MountedOmegaBundle {
+    pub(super) fn observe_focus_requests(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        for (index, node) in self.nodes.iter().enumerate() {
+            let Some(prop) = self.directive_property(node, "@focus:request") else {
+                continue;
+            };
+            if self.environment.is_none()
+                && self.bundle.dag(prop.binding.dag).is_some_and(|dag| {
+                    dag.sources()
+                        .any(|source| source.opcode == OP_LOAD_TOKEN && source.a < 2)
+                })
+            {
+                continue;
+            }
+            let next = self.evaluate_directive(prop, index, tree, store, |value| {
+                value.as_i64().map(crate::UiValue::I64)
+            });
+            let Some(next) = next else {
+                store.cancel_focus_request(tree.id(), node.node);
+                continue;
+            };
+            let previous = self.focus_observations.insert(node.node, next.clone());
+            let seat = node
+                .input_role
+                .as_ref()
+                .and_then(|role| {
+                    self.input_roles
+                        .iter()
+                        .find_map(|(name, seat)| (name == role).then_some(*seat))
+                })
+                .unwrap_or(self.presentation_seat);
+            if crate::motion::impulse_fired(previous.as_ref(), Some(&next))
+                && self.seat_generations.get(&seat) == Some(&tree.input_seat_generation(seat))
+                && let Some(request) = crate::patch::FocusRequest::capture(tree, node.node, seat)
+            {
+                store.queue_focus_request(tree, node.node, request);
+            }
+        }
+    }
+
     pub(super) fn install_layout_scopes(
         &self,
         tree: &mut UiTree,
         store: &DataStore,
     ) -> Result<(), OmegaLoadError> {
-        for (index, node) in self.nodes.iter().enumerate() {
-            let Some(to) = self.directive(node, index, "@portal:to", tree, store) else {
+        self.install_focus_scopes(tree, store);
+        self.refresh_portals(tree, store, true)?;
+        self.install_queries(tree, store)
+    }
+
+    pub(super) fn refresh_portals(
+        &self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        validate_hidden: bool,
+    ) -> Result<(), OmegaLoadError> {
+        for &index in &self.portal_sites {
+            let node = &self.nodes[index];
+            let open = tree.layer_surface(node.node).is_some();
+            if !node.visible && open && !node.exiting {
+                let _ = tree.close_layer(node.node);
+            }
+            if !validate_hidden && (!node.visible || open) {
                 continue;
-            };
+            }
+            let to = self
+                .directive(node, index, "@portal:to", tree, store)
+                .ok_or_else(portal_error)?;
             let (host_index, host) = self.find_handle(to).ok_or_else(portal_error)?;
             if !host.portal_host {
                 return Err(portal_error());
@@ -79,12 +137,116 @@ impl MountedOmegaBundle {
                     })
                 })
                 .transpose()?;
-            let mut layer = Layer::new(node.node, LayerKind::Persistent);
-            layer.anchor = anchor.map(|a| a.target);
+            if !node.visible {
+                tree.park_layer(node.node).map_err(tree_error)?;
+                continue;
+            }
+            let instance = &self.instances[node.instance];
+            let owner = &self.rom.owners[&instance.owner];
+            let is_modal = node.part_name.as_deref() == Some("content")
+                && owner.children(0).any(|(_, record)| {
+                    record.tag == rom::WRAPS
+                        && matches!(
+                            self.bundle.string(record.symbol),
+                            Some("headless::AlertDialog" | "headless::Dialog")
+                        )
+                });
+            let layer = if is_modal {
+                Layer::new(node.node, LayerKind::Modal).with(|layer| {
+                    layer.dismiss_on_escape = true;
+                    layer.initial_focus = self.nodes.iter().find_map(|part| {
+                        (part.instance == node.instance
+                            && part.visible
+                            && part.part_name.as_deref() == Some("safe_action")
+                            && std::iter::successors(tree.parent(part.node), |&id| tree.parent(id))
+                                .any(|id| id == node.node))
+                        .then_some(part.node)
+                    });
+                })
+            } else {
+                Layer::new(node.node, LayerKind::Persistent)
+            };
+            if let Some(anchor) = anchor
+                && let Some(context) = tree.context_menu_command_context(surface, anchor.target)
+            {
+                tree.set_next_layer_command_context(node.node, context);
+            }
             tree.open_omega_portal(portal, layer, anchor)
                 .map_err(tree_error)?;
         }
-        self.install_queries(tree, store)
+        Ok(())
+    }
+
+    fn install_focus_scopes(&self, tree: &mut UiTree, store: &DataStore) {
+        for (index, node) in self.nodes.iter().enumerate().rev() {
+            let scope = self.directive(node, index, "@focus:scope", tree, store);
+            let remember = self
+                .directive_property(node, "@focus:remember")
+                .and_then(|prop| {
+                    self.evaluate_directive(prop, index, tree, store, |value| value.as_bool())
+                })
+                == Some(true);
+            if scope.is_some() || remember {
+                let hash = scope.map(|(_, hash)| hash);
+                let roving = hash == Some(blake3_64(b"roving"));
+                let mut tab_order = Vec::new();
+                if roving {
+                    let mut children: Vec<_> =
+                        tree.children(node.node).iter().rev().copied().collect();
+                    while let Some(child) = children.pop() {
+                        if tree.navigation_scope(child) == child {
+                            continue;
+                        }
+                        if tree.focus_mode(child) == fret_core::FocusMode::All {
+                            tab_order.push(child);
+                        }
+                        children.extend(tree.children(child).iter().rev().copied());
+                    }
+                }
+                tree.set_focus_scope(
+                    node.node,
+                    Some(FocusScope {
+                        trap: hash == Some(blake3_64(b"trap")),
+                        roving,
+                        remember_last: remember,
+                        tab_order,
+                        ..FocusScope::default()
+                    }),
+                );
+            }
+        }
+        for (index, node) in self.nodes.iter().enumerate() {
+            let block = self
+                .directive(node, index, "@focus:unavailable", tree, store)
+                .is_some_and(|(_, hash)| hash == blake3_64(b"block"));
+            let mut link = |name| {
+                let Some(target) = self.directive(node, index, name, tree, store) else {
+                    return NavTarget::Auto;
+                };
+                if target.1 == blake3_64(b"auto") {
+                    return NavTarget::Auto;
+                }
+                if target.1 == blake3_64(b"block") {
+                    return NavTarget::Block;
+                }
+                match (self.find_handle(target), block) {
+                    (Some((_, target)), false) => NavTarget::Node(target.node),
+                    (Some((_, target)), true) => NavTarget::NodeOrBlock(target.node),
+                    (None, true) => NavTarget::Block,
+                    (None, false) => NavTarget::Auto,
+                }
+            };
+            let links = NavNeighbors {
+                up: link("@focus:up"),
+                down: link("@focus:down"),
+                left: link("@focus:left"),
+                right: link("@focus:right"),
+                ..NavNeighbors::default()
+            };
+            if links != NavNeighbors::default() {
+                tree.set_nav_neighbors(node.node, Some(links));
+            }
+        }
     }
 
     fn directive(
@@ -95,14 +257,33 @@ impl MountedOmegaBundle {
         tree: &mut UiTree,
         store: &DataStore,
     ) -> Option<(usize, u64)> {
-        let prop = node
-            .props
+        let prop = self.directive_property(node, name)?;
+        let result = self.evaluate_directive(prop, index, tree, store, |value| value.as_u64())?;
+        Some((prop.instance, result))
+    }
+
+    fn directive_property<'a>(
+        &self,
+        node: &'a Retained,
+        name: &str,
+    ) -> Option<&'a super::Property> {
+        node.props
             .iter()
             .rev()
-            .find(|prop| self.bundle.string(prop.binding.name) == Some(name))?;
+            .find(|prop| self.bundle.string(prop.binding.name) == Some(name))
+    }
+
+    fn evaluate_directive<T>(
+        &self,
+        prop: &super::Property,
+        index: usize,
+        tree: &mut UiTree,
+        store: &DataStore,
+        project: impl FnOnce(vm::ValueRef<'_>) -> Option<T>,
+    ) -> Option<T> {
         let input = style::Inputs::app(self, store, Some(prop.instance), Some(index), Some(tree));
         let result = vm::evaluate(&self.bundle, prop.binding.dag, &input, tree).ok()?;
-        Some((prop.instance, result.value().as_u64()?))
+        project(result.value())
     }
 
     fn find_handle(&self, (instance, hash): (usize, u64)) -> Option<(usize, &Retained)> {
@@ -171,7 +352,7 @@ impl MountedOmegaBundle {
                 let Ok(output) = vm::evaluate(&self.bundle, prop.binding.dag, &input, tree) else {
                     continue;
                 };
-                let mut style = node.base.clone();
+                let mut style = node.defaults.style.clone();
                 style::project_layout_and_paint(&mut style, name, output.value(), density, font);
                 let mut layout = ContainerQueryLayout::default();
                 match name {

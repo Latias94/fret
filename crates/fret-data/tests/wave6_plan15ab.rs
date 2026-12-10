@@ -1,11 +1,11 @@
 use fret_core::layout::{LayoutPass, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
-use fret_core::{NodeId, UiTree};
+use fret_core::{NodeId, NodeKind, TextureResource, UiTree};
 use fret_data::asset::AssetUri;
 use fret_data::patch::mount_blueprint;
 use fret_data::{DataStore, ResourceStatus, TextureResolution, parse_blueprint};
-use fret_render::{Color, DrawCmd, DrawList, TextureId};
+use fret_render::{Color, DrawCmd, DrawList, TextureId, UvRect};
 
 fn draw(tree: &UiTree, root: NodeId) -> DrawList {
     let mut list = DrawList::new();
@@ -24,21 +24,46 @@ fn draw(tree: &UiTree, root: NodeId) -> DrawList {
 fn render_target_producers_replace_async_placeholders_without_layout() {
     let document = parse_blueprint(
         r#"@fret(1)
-        template Main {
-            viewport { width: 40px; height: 20px; texture: "rt://preview"; fallback-color: loading }
-            viewport { width: 60px; height: 30px; texture: "scene://studio"; fallback-color: loading }
-        }"#,
+export component Main() {
+    frame &preview(w: 40px, h: 20px)
+    frame &studio(w: 60px, h: 30px)
+}"#,
     )
     .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let loading = store.key::<Color>("loading");
     assert!(store.set_typed(loading, Color::WHITE));
-    let mut mounted = mount_blueprint(&mut tree, &mut store, document, "Main", None).unwrap();
+    let mounted = mount_blueprint(&mut tree, &mut store, document, "Main", None).unwrap();
     let root = mounted.root();
-    let nodes: [NodeId; 2] = tree.children(root).try_into().unwrap();
-    let uris = nodes
-        .map(|node| AssetUri::new(mounted.asset_uri(&store, node, "texture").unwrap()).unwrap());
+    let nodes = ["preview", "studio"].map(|name| mounted.named_node(name).unwrap());
+    let uris = ["rt://preview", "scene://studio"].map(|uri| AssetUri::new(uri).unwrap());
+    let placeholder = store.path("loading");
+    for (node, uri) in nodes.into_iter().zip(&uris) {
+        tree.node_mut(node)
+            .unwrap()
+            .set_kind(NodeKind::viewport(None, UvRect::FULL, false))
+            .unwrap();
+        tree.set_texture_asset_resource(
+            node,
+            Some(uri.as_str()),
+            TextureResource {
+                resolution: Some(TextureResolution::Loading),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let target = store.path(&format!("$asset::{uri}"));
+        store.replace_bindings(
+            &tree,
+            node,
+            [
+                ("texture".into(), target, None),
+                ("fallback-color".into(), placeholder, None),
+            ],
+        );
+    }
+    store.flush(&mut tree);
 
     let metrics = ViewportMetrics::new([220.0, 100.0]);
     tree.layout(LayoutPass::new(metrics));
@@ -62,7 +87,7 @@ fn render_target_producers_replace_async_placeholders_without_layout() {
             );
         }
     });
-    mounted.flush(&mut tree, &mut store).unwrap();
+    store.flush(&mut tree);
     assert!(!tree.needs_layout(&LayoutPass::new(metrics)));
     assert_eq!(tree.settled_layout_revision(), revision);
     assert_eq!(nodes.map(|node| tree.bounds(node).unwrap()), rects);
@@ -87,7 +112,7 @@ fn render_target_producers_replace_async_placeholders_without_layout() {
         store.set_render_target_resolution(&AssetUri::new("asset://studio").unwrap(), ready),
         None
     );
-    mounted.flush(&mut tree, &mut store).unwrap();
+    store.flush(&mut tree);
     assert!(!tree.needs_layout(&LayoutPass::new(metrics)));
     assert_eq!(tree.settled_layout_revision(), revision);
     assert!(matches!(draw(&tree, root).commands(), [
@@ -162,19 +187,55 @@ mod atlas {
         }
         assert!(atlas.nine_patch_texture(&uris[2], "badge").is_err());
 
-        let document = parse_blueprint(r#"@fret(1)
-            template Main {
-                sprite { width: 20px; height: 20px; texture: "asset://ui/badge"; fallback-color: placeholder }
-                sprite { width: 30px; height: 20px; texture: "asset://ui/prompt" }
-                nine_slice { width: 60px; height: 30px; texture: "ninepatch://ui/panel" }
-            }"#).unwrap();
+        let document = parse_blueprint(
+            r#"@fret(1)
+export component Main() {
+    frame &badge(w: 20px, h: 20px)
+    frame &prompt(w: 30px, h: 20px)
+    frame &panel(w: 60px, h: 30px)
+}
+"#,
+        )
+        .unwrap();
         let mut store = DataStore::new();
         let placeholder = store.key::<Color>("placeholder");
         assert!(store.set_typed(placeholder, Color::WHITE));
         let mut tree = UiTree::new();
-        let mut mounted = mount_blueprint(&mut tree, &mut store, document, "Main", None).unwrap();
+        let mounted = mount_blueprint(&mut tree, &mut store, document, "Main", None).unwrap();
         let root = mounted.root();
         let nodes: [NodeId; 3] = tree.children(root).try_into().unwrap();
+        for (node, uri) in nodes.into_iter().zip(&uris) {
+            tree.node_mut(node)
+                .unwrap()
+                .set_kind(NodeKind::Sprite {
+                    texture: TextureId(0),
+                    uv: UvRect::FULL,
+                    nine_slice: None,
+                })
+                .unwrap();
+            tree.set_texture_asset_resource(
+                node,
+                Some(uri.as_str()),
+                TextureResource {
+                    resolution: Some(TextureResolution::Loading),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let target = store.path(&format!("$asset::{uri}"));
+            store.replace_bindings(&tree, node, [("texture".into(), target, None)]);
+        }
+        let badge = nodes[0];
+        let target = store.path(&format!("$asset::{}", uris[0]));
+        store.replace_bindings(
+            &tree,
+            badge,
+            [
+                ("texture".into(), target, None),
+                ("fallback-color".into(), placeholder.id(), None),
+            ],
+        );
+        store.flush(&mut tree);
         let occupants = nodes.map(|node| tree.occupant_id(node).unwrap());
         let metrics = ViewportMetrics::new([140.0, 100.0]);
         tree.layout(LayoutPass::new(metrics));
@@ -202,7 +263,7 @@ mod atlas {
             let ready = TextureResolution::Ready(page);
             assert!(store.set_texture_resolution(descriptor.uri(), ready));
         }
-        mounted.flush(&mut tree, &mut store).unwrap();
+        store.flush(&mut tree);
         assert!(!tree.needs_layout(&LayoutPass::new(metrics)));
         assert_eq!(tree.settled_layout_revision(), revision);
         let list = draw(&tree, root);
@@ -236,7 +297,7 @@ mod atlas {
 
         let next_page = TextureResolution::Ready(TextureId(9));
         assert!(store.set_texture_resolution(bc7.uri(), next_page));
-        mounted.flush(&mut tree, &mut store).unwrap();
+        store.flush(&mut tree);
         let old_page = TextureResolution::Ready(TextureId(5));
         assert!(!bc7.bind_region(&mut tree, occupants[0], old_page).unwrap());
         assert!(bc7.bind_region(&mut tree, occupants[0], next_page).unwrap());
@@ -291,14 +352,14 @@ mod atlas {
         const REMOVED: &str = "asset://live/atlas/old.bc7";
         const ADDED: &str = "asset://live/atlas/hud.bc7";
         let initial: &[(&str, &[u8])] = &[
-            (UI, b"@fret(1)\ntemplate Main { text { key: \"heading\"; value: \"Before\" } }"),
+            (UI, b"@fret(1)\nexport component Main() { text &heading(\"Before\") }"),
             (MESSAGES, b"title = Before"),
             (ATLAS, br#"{"frames":{"hero":{"frame":{"x":0,"y":0,"w":8,"h":8}}},"meta":{"size":{"w":16,"h":8},"image":"old.bc7"}}"#),
             (STABLE, b"hint = Unchanged"),
             (REMOVED, &[0x40; 128]),
         ];
         let desired: &[(&str, &[u8])] = &[
-            (UI, b"@fret(1)\ntemplate Main { text { key: \"heading\"; value: \"After\" } }"),
+            (UI, b"@fret(1)\nexport component Main() { text &heading(\"After\") }"),
             (ATLAS, br#"{"frames":{"hero":{"frame":{"x":8,"y":0,"w":8,"h":8}}},"meta":{"size":{"w":16,"h":8},"image":"hud.bc7"}}"#),
             (ADDED, &[0x80; 128]),
             (STABLE, b"hint = Unchanged"),
@@ -324,7 +385,7 @@ mod atlas {
         let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
         let root = mount.root();
         let heading = tree.children(root)[0];
-        assert_eq!(tree.kind(heading), Some(&NodeKind::Text("Before".into())));
+        assert_eq!(tree.text_content(heading).unwrap().as_str(), "Before");
 
         let plan = base.diff(&target);
         let changed = [ADDED, ATLAS, MESSAGES, UI];
@@ -397,7 +458,7 @@ mod atlas {
             ReloadOutcome::Applied
         );
         assert_eq!(tree.children(root)[0], heading);
-        assert_eq!(tree.kind(heading), Some(&NodeKind::Text("After".into())));
+        assert_eq!(tree.text_content(heading).unwrap().as_str(), "After");
 
         source.reads.clear();
         assert_eq!(

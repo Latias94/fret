@@ -22,9 +22,9 @@ use std::{fmt, ops::Range, sync::Arc};
 use fret_core::omega::StrRef;
 use fret_loader::{
     BundleRole, DOMAIN_HOSTABI, FretbHeader, LoadError, MAX_SECTIONS, MountProfile,
-    NominalTypeKind, SectionEntry, SectionKind, StaticAdmissionSummary, VerifiedHostBusBindings,
-    blake3_128_domain, check_mod_admission_and_semver, verify_fretb_envelope,
-    verify_host_bus_bindings, verify_static_rgba_slot,
+    NominalTypeKind, SafeBytes, SectionEntry, SectionKind, StaticAdmissionSummary,
+    VerifiedHostBusBindings, blake3_128_domain, check_mod_admission_and_semver,
+    verify_fretb_envelope, verify_host_bus_bindings, verify_static_rgba_slot,
 };
 
 pub use archive::OmegaArchive;
@@ -64,6 +64,17 @@ pub enum OmegaLoadError {
         /// Description of the failed check.
         message: &'static str,
     },
+    /// A registered host property is missing or its ABI type disagrees with the contract.
+    ControlProperty {
+        /// Registered control name.
+        tag: &'static str,
+        /// Property named by the registration.
+        property: &'static str,
+        /// Whether the declaration omitted the property.
+        missing: bool,
+        /// Template owner and preorder node record for source diagnostics.
+        site: (u16, u32),
+    },
     /// The runtime could not resolve or apply a bundle record.
     Runtime {
         /// Diagnostic code for the failed operation.
@@ -84,6 +95,7 @@ impl OmegaLoadError {
                 .find(|diag| diag.severity == fret_compiler::Severity::Error)
                 .map_or("E507", |diag| diag.code.as_str()),
             Self::Mount { code, .. } | Self::Runtime { code, .. } => code,
+            Self::ControlProperty { .. } => "E205",
         }
     }
 }
@@ -112,6 +124,25 @@ impl fmt::Display for OmegaLoadError {
             },
             Self::Mount { code, message } | Self::Runtime { code, message } => {
                 write!(f, "{code}: {message}")
+            }
+            Self::ControlProperty {
+                tag,
+                property,
+                missing: true,
+                ..
+            } => {
+                write!(f, "E205: `{tag}` requires `{property}`")
+            }
+            Self::ControlProperty {
+                tag,
+                property,
+                missing: false,
+                ..
+            } => {
+                write!(
+                    f,
+                    "E205: `{tag}` property `{property}` has an incompatible type"
+                )
             }
         }
     }
@@ -266,6 +297,10 @@ impl OmegaBundle {
         self.0.verified.types.kind(ty)
     }
 
+    pub(super) fn token_enum_hash(&self, ty: u16) -> Option<u64> {
+        self.0.verified.types.token_enum_hash(ty)
+    }
+
     /// Returns the number of declared children, including unit variants on enums.
     /// Lists declare one element type.
     pub fn child_count(&self, ty: u16) -> Option<u16> {
@@ -298,6 +333,25 @@ impl OmegaBundle {
     /// Returns the number of bundle-local font families.
     pub fn font_count(&self) -> u32 {
         self.0.verified.assets.font_count
+    }
+
+    pub(super) fn font_family(&self, id: u32) -> Option<&str> {
+        let assets = self.0.verified.assets;
+        if id >= assets.font_count {
+            return None;
+        }
+        let mut bytes = self.section(SectionKind::AssetAndFontTable)?;
+        take(&mut bytes, 1 + assets.font_count as usize, 16)?;
+        take(&mut bytes, assets.asset_count as usize, 32)?;
+        for index in 0..=id {
+            let header = SafeBytes(take(&mut bytes, 1, 12)?);
+            if index == id {
+                return self.string(header.u32_le(0)?);
+            }
+            take(&mut bytes, header.u32_le(4)? as usize, 4)?;
+            take(&mut bytes, header.u32_le(8)? as usize, 4)?;
+        }
+        None
     }
 
     /// Returns `(has_percent, has_viewport_unit)` for a verified static calculation.
@@ -352,8 +406,11 @@ impl VerifiedBundle {
         let (assets, minimum) =
             pools::AssetPool::decode(section(SectionKind::AssetAndFontTable), strings)?;
         check_admission(&minimum)?;
-        let types =
-            types::TypeTable::decode(section(SectionKind::TypeAndSchemaTable), header.role)?;
+        let types = types::TypeTable::decode(
+            section(SectionKind::TypeAndSchemaTable),
+            header.role,
+            strings,
+        )?;
         let calcs = pools::CalcPool::decode(section(SectionKind::SizingAndCalcPool), header.role)?;
         let hdr_ink = pools::verify_ink(
             section(SectionKind::InkAndGradient),

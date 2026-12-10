@@ -14,7 +14,8 @@ macro_rules! cursor_names {
             /// Cursor names accepted by the authored UI grammar. `auto` clears the override.
             pub const AUTHORED_NAMES: &'static [&'static str] = &["auto", $($name),+];
 
-            pub(crate) fn from_css_name(name: &str) -> Option<Self> {
+            /// Resolves an authored cursor name.
+            pub fn from_name(name: &str) -> Option<Self> {
                 Some(match name {
                     $($name => Self::$icon,)+
                     _ => return None,

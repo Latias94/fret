@@ -279,6 +279,27 @@ fn text_length(length: Length, viewport: ViewportMetrics) -> Option<f32> {
 }
 
 impl UiTree {
+    /// Reserves room for new lexical scopes, including slots released by retiring nodes.
+    /// A scope borrowed by a survivor remains charged until its last holder leaves.
+    pub fn reserve_theme_scope_replacement(
+        &mut self,
+        count: usize,
+        retires: impl Fn(NodeId) -> bool,
+    ) -> bool {
+        let theme = &mut self.omega_theme;
+        let mut released_refs = FxHashMap::<ThemeScopeId, u32>::default();
+        for (node, &scope) in &theme.anchors {
+            if theme.hosts.get(&scope) != Some(&node) && retires(node) {
+                *released_refs.entry(scope).or_default() += 1;
+            }
+        }
+        theme.scopes.reserve_replacement(
+            count,
+            |scope| theme.hosts.get(&scope).is_some_and(|&node| retires(node)),
+            |scope| released_refs.get(&scope).copied().unwrap_or_default(),
+        )
+    }
+
     /// Installs a theme boundary under the nearest enclosing lexical scope.
     /// The host supplies the already composed token table and its exact override mask.
     pub fn mount_theme_scope(
@@ -309,6 +330,23 @@ impl UiTree {
         self.reserve_theme_anchor_walk();
         self.refresh_omega_theme_subtree(root);
         Some(id)
+    }
+
+    /// Removes a lexical theme boundary while preserving its node and typography.
+    pub fn unmount_theme_scope(&mut self, root: NodeId) -> bool {
+        let theme = &mut self.omega_theme;
+        let Some(scope) = theme.anchors.get(root).copied() else {
+            return false;
+        };
+        if theme.hosts.get(&scope) != Some(&root) || self.is_exiting_snapshot(root) {
+            return false;
+        }
+        let theme = &mut self.omega_theme;
+        theme.anchors.remove(root);
+        theme.hosts.remove(&scope);
+        theme.release_scope(scope);
+        self.refresh_omega_theme_subtree(root);
+        true
     }
 
     /// Applies a component or repeated body's ROM theme index at a lexical subtree entry.
@@ -424,7 +462,36 @@ impl UiTree {
             .or_insert_with(|| locale.into());
     }
 
+    /// Returns a tree-local font family ID, reusing registrations for the same name.
+    pub fn intern_theme_font_family(&mut self, name: &str) -> Option<u32> {
+        let families = &mut self.omega_theme.fonts;
+        if let Some((&id, _)) = families
+            .iter()
+            .find(|(_, existing)| existing.as_str() == name)
+        {
+            return Some(id);
+        }
+        let id = families.keys().copied().max().unwrap_or(0).checked_add(1)?;
+        families.insert(id, name.into());
+        Some(id)
+    }
+
+    /// Returns a tree-local locale ID, reusing registrations for the same language.
+    pub fn intern_theme_locale(&mut self, name: &str) -> Option<u16> {
+        let locales = &mut self.omega_theme.locales;
+        if let Some((&id, _)) = locales
+            .iter()
+            .find(|(_, existing)| existing.as_str() == name)
+        {
+            return Some(id);
+        }
+        let id = locales.keys().copied().max().unwrap_or(0).checked_add(1)?;
+        locales.insert(id, name.into());
+        Some(id)
+    }
+
     /// Sets the eleven inheritable fields selected by `overrides` at a lexical node.
+    /// The foreground slot can refer to a static, token, or dynamic ink.
     pub fn set_node_typography(
         &mut self,
         id: NodeId,
@@ -466,12 +533,53 @@ impl UiTree {
         if entry.own == next {
             return false;
         }
+        let previous = entry.own.color_ink;
         entry.own = next;
         if overrides.is_empty() && !entry.reset {
             self.omega_theme.typography.remove(id);
         }
+        if previous != color_ink {
+            self.release_projected_foreground(id, previous);
+        }
         self.refresh_theme_subtree(id);
         true
+    }
+
+    /// Projects evaluated typography. An authored foreground follows the node's
+    /// current visual color, including motion samples, through a retained dynamic ink.
+    pub fn project_node_typography(
+        &mut self,
+        id: NodeId,
+        metrics: TextMetrics,
+        overrides: Flags,
+    ) -> bool {
+        if !self.links.contains_key(id) || self.is_exiting_snapshot(id) {
+            return false;
+        }
+        let previous = self
+            .omega_theme
+            .typography
+            .get(id)
+            .map_or(InkSlotId::default(), |entry| entry.own.color_ink);
+        let ink = if overrides.contains(Flags::OVERRIDE_COLOR) {
+            let Some(ink) = self.projected_foreground_ink(id, previous) else {
+                return false;
+            };
+            ink
+        } else {
+            InkSlotId::default()
+        };
+        let changed = self.set_node_typography(id, metrics, ink, overrides);
+        if !changed
+            && self
+                .omega_theme
+                .typography
+                .get(id)
+                .is_none_or(|entry| entry.own.color_ink != ink)
+        {
+            self.release_projected_foreground(id, ink);
+        }
+        changed
     }
 
     /// Resets inheritance to the active theme host's typography, before applying this node's overrides.
@@ -507,7 +615,8 @@ impl UiTree {
             .then_some(slots.color_ink)
     }
 
-    pub(crate) fn node_foreground(&self, id: NodeId) -> Color {
+    /// Resolves the inherited foreground ink and its presentation fallback.
+    pub fn node_foreground(&self, id: NodeId) -> Color {
         let fallback = self.styles.visual[id].text_color;
         if let Some(frozen) = self.omega_theme.frozen.get(id) {
             return frozen.foreground.unwrap_or(fallback);
@@ -821,6 +930,9 @@ impl UiTree {
     }
 
     pub(super) fn remove_omega_theme_node(&mut self, id: NodeId) {
+        if let Some(entry) = self.omega_theme.typography.get(id) {
+            self.release_projected_foreground(id, entry.own.color_ink);
+        }
         let theme = &mut self.omega_theme;
         theme.typography.remove(id);
         theme.layout.remove(id);

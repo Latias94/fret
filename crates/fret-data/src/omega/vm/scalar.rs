@@ -697,6 +697,14 @@ fn binary<'a>(
         )
     };
     let relation = matches!(mode, LT..=GE);
+    if matches!(mode, DIV | REM)
+        && matches!(
+            b.get()?,
+            Payload::Int(0) | Payload::Uint(0) | Payload::Float(0.0)
+        )
+    {
+        return Err(VmFault::ZeroDivisor);
+    }
     match (a.get()?, b.get()?) {
         (Payload::Int(a), Payload::Int(b)) if relation => ordered(a.cmp(&b)),
         (Payload::Uint(a), Payload::Uint(b)) if relation => ordered(a.cmp(&b)),

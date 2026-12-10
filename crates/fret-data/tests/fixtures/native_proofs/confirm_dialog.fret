@@ -1,68 +1,52 @@
 @fret(1)
-import "button.fret"
-import "dialog.fret"
 
-export template ConfirmDialog {
-    param inout open: Bool? = null
-    param title: String = "Confirm action"
-    param description: String = ""
-    param trigger_label: String = "Open confirmation"
-    param cancel_label: String = "Cancel"
-    param confirm_label: String = "Confirm"
-    param destructive: Bool = false
-    param on_open: Action? = null
-    param on_cancel: Action? = null
-    param on_confirm: Action? = null
-    param dismiss_on_backdrop: Bool = false
-    forward root: Props<Layout, Paint, A11y>
+tokens DialogTokens as dialog {
+    surface: Color = #583734
+    ink: Color = #f4e2cf
+    danger: Color = #a22922
+    gap: Length = 12dp
+}
 
-    alert_dialog &confirm_dialog @part(root) ...root { key: "confirm_dialog";  open <=>? open;
-        class: "app-dialog"; delegate-open: on_open != null; delegate-close: provided(open) || on_cancel != null;
-        trigger-wrapper: has_slot("trigger"); allow-alert-backdrop: dismiss_on_backdrop;
-        scrim-color: $(scrim.modal)
-        scrim-blur: $(env.reduced-transparency) || $(env.high-contrast) ? 0px : $(overlay.blur)
+skin DialogPanel {
+    w: clamp(0dp, 90%, 416dp)
+    pad: 16dp
+    gap: $dialog.gap
+    bg: $dialog.surface
+    radius: 9dp
+}
 
-        if (has_slot("trigger")) {
-            slot trigger(anchor: true, part: trigger, handle: confirm_dialog_anchor)
-        } else {
-            button &confirm_dialog_open @part(trigger) { key: "confirm_dialog_open";
-                class: "app-button app-button-text"; label: trigger_label;
-                on click => emit on_open();
+export component ConfirmDialog(
+    inout open: Bool = false,
+    title: String = "Confirm action",
+    description: String = "",
+    trigger_label: String = "Open confirmation",
+    cancel_label: String = "Cancel",
+    confirm_label: String = "Confirm",
+) wraps headless::AlertDialog {
+    event confirm()
+    out opened: Bool = open
+
+    stack &confirm_dialog(w: 480dp, h: 300dp) @portal_host(space: .local, clip: .panel, modal: .local) {
+        slot trigger(anchor: true, part: trigger, handle: &confirm_dialog_open) {
+            row(h: 44dp, hit: .opaque, a11y_label: trigger_label) {
+                on press => emit write_intent(open, true)
+                text(trigger_label, color: $dialog.ink)
             }
         }
-        box &dialog_panel @part(content) { key: "dialog_panel";
-            class: "app-overlay-surface app-overlay-motion app-dialog-panel"
-            width: min(416px, $(env.vw) - 2 * $(space.lg))
-            labelled-by: &dialog_title; described-by: &dialog_description;
-            on dismiss => emit on_cancel();
-            box @part(panel) {
-                flex-direction: "column"; gap: $(space.md);
-                text &dialog_title @part(title) { key: "dialog_title";  class: "app-overlay-title"; value: title; }
-                text &dialog_description @part(description) { key: "dialog_description";  class: "app-overlay-description"; value: description == "" ? title : description; }
+        if open {
+            col &dialog_panel(skin: DialogPanel, anchor: .center, a11y_label: title) @portal(to: &confirm_dialog) as part content {
+                text &dialog_title(title, color: $dialog.ink) as export part title: Skin<Paint, Typography>
+                text &dialog_description(description == "" ? title : description, color: $dialog.ink) as part description
                 slot body
-                box &dialog_footer @part(footer) { key: "dialog_footer";
-                    class: "app-dialog-footer"
+                row &dialog_footer(gap: $dialog.gap, align_x: .end) as part footer {
+                    row &confirm_dialog_cancel(h: 44dp, hit: .opaque, a11y_label: cancel_label) as part safe_action {
+                        on press => emit write_intent(open, false)
+                        text(cancel_label, color: $dialog.ink)
+                    }
                     slot footer {
-                        if (on_cancel == null) {
-                            button &confirm_dialog_cancel @part(safe-action) { key: "confirm_dialog_cancel";
-                                class: "app-button app-button-text"; label: cancel_label;
-                                on click => {
-                                    if (provided(open) && local_route(open)) {
-                                        set open = false
-                                    } else if (connected(open)) {
-                                        emit write_intent(open, false)
-                                    }
-                                }
-                            }
-                        } else {
-                            button &confirm_dialog_cancel @part(safe-action) { key: "confirm_dialog_cancel";
-                                class: "app-button app-button-text"; label: cancel_label;
-                                on click => emit on_cancel();
-                            }
-                        }
-                        button &confirm_dialog_confirm { key: "confirm_dialog_confirm";
-                            class: destructive ? "app-button app-button-text destructive" : "app-button app-button-text"; label: confirm_label;
-                            on click => emit on_confirm();
+                        row &confirm_dialog_confirm(h: 44dp, pad_x: 12dp, bg: $dialog.danger, a11y_label: confirm_label) as part confirm {
+                            on press => emit self::confirm()
+                            text(confirm_label, color: $dialog.ink)
                         }
                     }
                 }
@@ -71,45 +55,34 @@ export template ConfirmDialog {
     }
 }
 
-export template AlertDialog {
-    param inout open: Bool
-    param title: String = "Confirm action"
-    param description: String = ""
-    param trigger_label: String = "Open confirmation"
-    param cancel_label: String = "Cancel"
-    param confirm_label: String = "Confirm"
-    param destructive: Bool = false
-    param on_open_change: Action? = null
-    param on_confirm: Action? = null
-    forward root: Props<Layout, Paint, A11y>
+export component AlertDialog(
+    open: Bool = false,
+    title: String = "Confirm action",
+    description: String = "",
+) wraps headless::AlertDialog {
+    event cancel()
+    event confirm()
 
-    alert_dialog &alert_dialog ...root { key: "alert_dialog";  open <=>? open;
-        on open_change(change) => emit on_open_change(change.value)
-        trigger-wrapper: has_slot("trigger")
-        scrim-color: $(scrim.modal)
-        scrim-blur: $(env.reduced-transparency) || $(env.high-contrast) ? 0px : $(overlay.blur)
-
-        if (has_slot("trigger")) {
-            slot trigger(anchor: true, part: trigger, handle: alert_dialog_anchor)
-        } else {
-            button &alert_dialog_open @part(trigger) { key: "alert_dialog_open";  class: "app-button app-button-text"; label: trigger_label; }
+    stack &alert_dialog(w: 480dp, h: 300dp) @portal_host(space: .local, clip: .panel, modal: .local) {
+        slot trigger(anchor: true, part: trigger, handle: &alert_dialog_open) {
+            row(h: 44dp, hit: .opaque, a11y_label: title) {
+                text(title, color: $dialog.ink)
+            }
         }
-        box &alert_dialog_panel @part(content) { key: "alert_dialog_panel";
-            class: "app-overlay-surface app-overlay-motion app-dialog-panel"
-            width: min(416px, $(env.vw) - 2 * $(space.lg))
-            labelled-by: &alert_dialog_title; described-by: &alert_dialog_description;
-            box @part(panel) {
-                flex-direction: "column"; gap: $(space.md);
-                text &alert_dialog_title @part(title) { key: "alert_dialog_title";  class: "app-overlay-title"; value: title; }
-                text &alert_dialog_description @part(description) { key: "alert_dialog_description";  class: "app-overlay-description"; value: description == "" ? title : description; }
+        if open {
+            col &alert_dialog_panel(skin: DialogPanel, anchor: .center, a11y_label: title) @portal(to: &alert_dialog) as part content {
+                text &alert_dialog_title(title, color: $dialog.ink)
+                text &alert_dialog_description(description == "" ? title : description, color: $dialog.ink)
                 slot body
-                box &alert_dialog_footer { key: "alert_dialog_footer";
-                    class: "app-dialog-footer"
-                    button &alert_dialog_cancel @part(safe-action) { key: "alert_dialog_cancel";  class: "app-button app-button-text"; label: cancel_label; }
+                row &alert_dialog_footer(gap: $dialog.gap, align_x: .end) as part footer {
+                    row &alert_dialog_cancel(h: 44dp, hit: .opaque, a11y_label: "Cancel") as part safe_action {
+                        on press => emit self::cancel()
+                        text("Cancel", color: $dialog.ink)
+                    }
                     slot actions {
-                        button &alert_dialog_confirm { key: "alert_dialog_confirm";
-                            class: destructive ? "app-button app-button-text destructive" : "app-button app-button-text"; label: confirm_label;
-                            on click => emit on_confirm();
+                        row &alert_dialog_confirm(h: 44dp, pad_x: 12dp, bg: $dialog.danger, a11y_label: "Confirm") as part confirm {
+                            on press => emit self::confirm()
+                            text("Confirm", color: $dialog.ink)
                         }
                     }
                 }

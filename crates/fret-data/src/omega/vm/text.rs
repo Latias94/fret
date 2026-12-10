@@ -40,10 +40,11 @@ pub(in crate::omega) struct LocaleRequest<'a> {
 }
 
 /// Selects the result assembled by the scratch writer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::omega) enum Localized {
     Text,
     Rich,
+    Prompt([f32; 2]),
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +99,16 @@ impl<'a> TextScratch<'a> {
 
     pub(in crate::omega) fn resolve<'s>(&'s self, text: Text<'s>) -> Option<&'s str> {
         text.resolve(self.tree, self.rom)
+    }
+
+    pub(in crate::omega) fn prompt_profile(&self, seat: fret_core::SeatId) -> (&'static str, bool) {
+        let family = self.tree.controller_glyph_family_for_seat(seat).as_str();
+        let engaged = self.tree.focused_for_seat(seat).is_some_and(|node| {
+            self.tree
+                .pseudo_state(node)
+                .contains(fret_core::PseudoState::ENGAGED)
+        });
+        (family, engaged)
     }
 
     pub(in crate::omega) fn push_text(&mut self, text: Text<'_>) -> fmt::Result {
@@ -375,6 +386,10 @@ pub(super) fn localize<'a>(
     let output = output.ok_or(VmFault::Localization)?;
     match (request.source.ty, output) {
         (TY_STRING_ID, Localized::Text) => Ok(Payload::Text(Text::Ref(writer.finish_text()?))),
+        (TY_RICH_TEXT_ID, Localized::Prompt(size)) => Ok(Payload::Rich(Rich::Prompt {
+            alt: Text::Ref(writer.finish_text()?),
+            size,
+        })),
         (TY_RICH_TEXT_ID, Localized::Rich) => {
             writer.flush_text().map_err(|_| VmFault::Scratch)?;
             let start = u16::try_from(*used).map_err(|_| VmFault::Scratch)?;
@@ -425,6 +440,7 @@ pub(super) enum SpanStyle<'a> {
 pub(super) struct Span<'a> {
     pub(super) text: Text<'a>,
     pub(super) style: [SpanStyle<'a>; 2],
+    pub(super) inline_size: Option<[f32; 2]>,
 }
 
 impl<'a> Span<'a> {
@@ -432,6 +448,7 @@ impl<'a> Span<'a> {
         Self {
             text,
             style: [SpanStyle::None; 2],
+            inline_size: None,
         }
     }
 }
@@ -439,6 +456,10 @@ impl<'a> Span<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Rich<'a> {
     List(Register),
+    Prompt {
+        alt: Text<'a>,
+        size: [f32; 2],
+    },
     Chained {
         previous: Option<Register>,
         next: [Option<Register>; 2],
@@ -551,6 +572,7 @@ impl<'a> Read<'_, 'a> {
     pub(super) fn rich_len(self, slot: ValSlot<'a>) -> VmResult<usize> {
         match slot.get()? {
             Payload::Rich(Rich::Chained { len, .. } | Rich::Localized { len, .. }) => Ok(len),
+            Payload::Rich(Rich::Prompt { .. }) => Ok(1),
             Payload::Rich(Rich::List(reg)) => self.collection_len(self.reg(reg)?),
             Payload::Rich(Rich::Stored(spans)) => Ok(spans.len()),
             _ => Err(VmFault::Type),
@@ -567,6 +589,12 @@ impl<'a> Read<'_, 'a> {
                 return Err(VmFault::Type);
             };
             let elem = match rich {
+                Rich::Prompt { alt, size } => {
+                    return Ok(Span {
+                        inline_size: Some(size),
+                        ..Span::plain(alt)
+                    });
+                }
                 Rich::List(reg) => self.field(self.reg(reg)?, ordinal)?,
                 Rich::Chained { previous, next, .. } => {
                     if let Some(previous) = previous {

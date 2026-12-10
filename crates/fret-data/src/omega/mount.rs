@@ -1,16 +1,24 @@
 //! Retained App mounting and frame-boundary Mod publication.
 
 mod build;
+pub(crate) mod choreography;
+pub(crate) mod events;
+mod keyboard;
 mod localize;
 mod motion;
 mod overlay;
 mod paint;
 mod pools;
+mod ports;
 mod reload;
 mod rom;
 mod style;
+mod typography;
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use fret_core::{
     ActionId, ModFrameUsage, ModRuntimeId, NodeId, NodeKind, NodeStyle, TreeId, UiTree,
@@ -28,9 +36,8 @@ use fret_loader::{
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::{
-    DataStore, PathId, PathOrigin, PathPrivacy, SurfaceEnvironment, UiValue, store::StoreId,
-};
+use crate::patch::{VirtualAdapterSnapshot, VirtualAdapters, VirtualRevision};
+use crate::{DataStore, PathId, PathPrivacy, SurfaceEnvironment, UiValue, store::StoreId};
 
 use super::{OmegaArchive, OmegaBundle, OmegaLoadError, vm};
 use pools::Pools;
@@ -60,10 +67,18 @@ pub struct OmegaMountOptions<'a> {
     pub host_schema_hash: Option<[u8; 16]>,
     /// Surface inputs for `$view` and `$env`, supplied explicitly by the host.
     pub environment: Option<SurfaceEnvironment>,
+    /// Seat roles the host makes available to authored scopes.
+    pub input_roles: &'a [(SmolStr, fret_core::SeatId)],
+    /// Seat whose input prompts and deferred focus requests this entry presents.
+    pub presentation_seat: fret_core::SeatId,
     /// Host-resolved textures, keyed by verified asset digest.
     pub textures: &'a [([u8; 16], fret_render::TextureId)],
+    /// Host snapshots for declared `@virtual` adapters, indexed by extern name.
+    pub virtual_adapters: Option<&'a VirtualAdapters>,
     /// Host resource and signature policy for Mods attached to this App.
     pub profile: MountProfile,
+    /// Retains published public property values for host inspection and change tracking.
+    pub capture_properties: bool,
 }
 
 /// Result of attempting to add a Mod to a mounted App.
@@ -86,6 +101,87 @@ impl OmegaModMount {
 struct External {
     path: PathId,
     descriptor: ExternSlotDesc,
+    contract: crate::store::Extern,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExternType {
+    bundle: OmegaBundle,
+    record_fields: Arc<BTreeMap<u16, Vec<SmolStr>>>,
+    ty: u16,
+    hash: u64,
+}
+
+impl PartialEq for ExternType {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+    }
+}
+
+impl Eq for ExternType {}
+
+impl ExternType {
+    fn secret_inner(&self) -> Option<u16> {
+        (self.bundle.nominal_kind(self.ty) == Some(fret_loader::NominalTypeKind::SecretWrap))
+            .then(|| self.bundle.child_type(self.ty, 0))
+            .flatten()
+    }
+
+    fn underlying_type(&self) -> u16 {
+        self.secret_inner().unwrap_or(self.ty) & !fret_loader::NULLABLE_TYPE_BIT
+    }
+
+    pub(crate) fn accepts_kind(&self, kind: crate::ValueKind) -> bool {
+        use crate::ValueKind;
+        use fret_loader::*;
+        let ty = self.underlying_type();
+        match kind {
+            ValueKind::Null => {
+                (self.ty | self.secret_inner().unwrap_or_default()) & NULLABLE_TYPE_BIT != 0
+            }
+            ValueKind::Bool => ty == TY_BOOL_ID,
+            ValueKind::I64 => ty == TY_INT_ID,
+            ValueKind::U64 => {
+                ty == TY_U64_ID
+                    || matches!(
+                        ty,
+                        TY_ASSET_ICON_ID
+                            | TY_ASSET_IMAGE_ID
+                            | TY_ASSET_CUE_ID
+                            | TY_ASSET_FONT_ID
+                            | TY_ASSET_CURSOR_ID
+                    )
+                    || self.bundle.nominal_kind(ty) == Some(NominalTypeKind::Enum)
+            }
+            ValueKind::F64 => matches!(
+                ty,
+                TY_NUMBER_ID | TY_RATIO_ID | TY_RATIO_SCALE_ID | TY_ANGLE_ID | TY_DURATION_ID
+            ),
+            ValueKind::Str => ty == TY_STRING_ID,
+            ValueKind::Color => ty == TY_COLOR_ID,
+            ValueKind::Length => matches!(ty, TY_LENGTH_ID | TY_SIZE_SPEC_ID),
+            ValueKind::List => matches!(
+                self.bundle.nominal_kind(ty),
+                Some(
+                    NominalTypeKind::List
+                        | NominalTypeKind::Struct
+                        | NominalTypeKind::Tuple
+                        | NominalTypeKind::Enum
+                )
+            ),
+            ValueKind::Object => self.bundle.nominal_kind(ty) == Some(NominalTypeKind::Struct),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn accepts_value(&self, value: &UiValue) -> bool {
+        vm::accepts_ui(
+            &self.bundle,
+            &events::RecordFields(&self.record_fields),
+            self.ty,
+            value,
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -101,26 +197,48 @@ struct HostBus {
 
 impl HostBus {
     fn bind(
-        bundle: &OmegaBundle,
+        image: (&OmegaBundle, &rom::Templates),
         entry: &str,
         owner: &rom::Owner,
         store: &mut DataStore,
         opts: OmegaMountOptions<'_>,
+        record_fields: &Arc<BTreeMap<u16, Vec<SmolStr>>>,
+        previous: Option<&Self>,
     ) -> Result<Self, OmegaLoadError> {
+        let (bundle, rom) = image;
         let bus = bundle.host_bus().ok_or(INVALID)?;
         let entry_hash = blake3_64(entry.as_bytes());
         let mut bound = Self::default();
+        let mut extern_types = BTreeMap::new();
+        for id in &rom.globals {
+            let owner = &rom.owners[id];
+            let decl = &owner.records[0];
+            if decl.tag != rom::EXTERN {
+                continue;
+            }
+            let mut bindings = owner.refs(decl);
+            let binding = bindings.next().ok_or(INVALID)?;
+            let dag = bundle.dag(binding.dag).ok_or(INVALID)?;
+            let slot = binding.slot.ok_or(INVALID)?;
+            let mut sources = dag.sources();
+            let source = sources.next().ok_or(INVALID)?;
+            if bindings.next().is_some()
+                || sources.next().is_some()
+                || source.opcode != fret_loader::OP_LOAD_EXTERN
+                || source.a != slot
+                || source.ty != dag.result_ty
+                || extern_types.insert(slot, source.ty).is_some()
+            {
+                return Err(INVALID.into());
+            }
+        }
         for index in 0..bus.header.extern_count as usize {
             let descriptor = bus.extern_slot(index).ok_or(INVALID)?;
-            let matching = |(path, name): (PathId, &str)| {
-                store.origin(path) == Some(PathOrigin::Host)
-                    && blake3_64(name.as_bytes()) == descriptor.key_hash
-            };
             let explicitly_bound = opts
                 .extern_paths
                 .iter()
                 .filter_map(|&path| Some((path, store.resolve_path(path)?)))
-                .find(|&candidate| matching(candidate));
+                .find(|(_, name)| blake3_64(name.as_bytes()) == descriptor.key_hash);
             if let Some((path, _)) = explicitly_bound {
                 let is_secret = descriptor.flags
                     & (EXTERN_FLAG_IS_OUTER_SECRET | EXTERN_FLAG_CONTAINS_SECRET)
@@ -131,14 +249,38 @@ impl HostBus {
                         "extern privacy does not match the host binding",
                     ));
                 }
-                if descriptor.flags & EXTERN_FLAG_READONLY == 0 && !store.is_host_source(path) {
+                let slot = u16::try_from(descriptor.slot_id).map_err(|_| QUOTA)?;
+                let ty = extern_types.remove(&slot).ok_or(INVALID)?;
+                let contract = crate::store::Extern {
+                    kind: crate::ValueKind::Null,
+                    read_only: descriptor.flags & EXTERN_FLAG_READONLY != 0,
+                    secret: is_secret,
+                    codec: None,
+                    nullable: ty & fret_loader::NULLABLE_TYPE_BIT != 0,
+                    linked: None,
+                    omega: Some(ExternType {
+                        bundle: bundle.clone(),
+                        record_fields: Arc::clone(record_fields),
+                        ty,
+                        hash: descriptor.type_layout_hash,
+                    }),
+                };
+                let replacing = previous
+                    .is_some_and(|bus| bus.externs.values().any(|extern_| extern_.path == path));
+                if !store.can_bind_omega_extern(path, &contract, replacing) {
                     return Err(mount_error(
                         "E410",
-                        "writable extern requires a writable host source",
+                        "extern conflicts with the host value or an active contract",
                     ));
                 }
-                let index = u16::try_from(descriptor.slot_id).map_err(|_| QUOTA)?;
-                bound.externs.insert(index, External { path, descriptor });
+                bound.externs.insert(
+                    slot,
+                    External {
+                        path,
+                        descriptor,
+                        contract,
+                    },
+                );
             }
         }
         for name in opts.actions {
@@ -211,14 +353,22 @@ struct Property {
 struct Retained {
     node: NodeId,
     identity: u64,
+    #[cfg(feature = "source")]
+    record: u32,
     tag: SmolStr,
     part_name: Option<SmolStr>,
-    semantics: Option<SemanticsNode>,
+    input_role: Option<SmolStr>,
+    host_slot: Option<SmolStr>,
+    host_container: bool,
+    positional: bool,
+    keyed_row: bool,
+    defaults: std::sync::Arc<NodeDefaults>,
     writebacks: NodeWritebacks,
     instance: usize,
     parent: Option<usize>,
-    base: NodeStyle,
+    theme_parent: Option<usize>,
     props: Vec<Property>,
+    visual_sources: Vec<style::VisualSource>,
     gates: SmallVec<[Guard; 2]>,
     theme_scope: Option<ThemeScopeId>,
     themes: SmallVec<[u64; 4]>,
@@ -233,19 +383,53 @@ struct Retained {
     motion: Option<Box<motion::Projection>>,
 }
 
-type NodeWritebacks = SmallVec<[(SmolStr, WriteBinding); 2]>;
+#[derive(Debug)]
+struct NodeDefaults {
+    kind: NodeKind,
+    style: NodeStyle,
+    semantics: Option<SemanticsNode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WriteTarget {
+    Extern(PathId),
+    State { instance: usize, slot: u16 },
+    Backing { instance: usize, slot: u16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WriteChannel {
+    target: WriteTarget,
+    commit: fret_core::CommitPolicy,
+    fields: SmallVec<[crate::store::ValueField; 2]>,
+}
+
+type NodeWritebacks = SmallVec<[(SmolStr, WriteChannel); 2]>;
+
+#[derive(Clone, Copy)]
+enum LiveBinding {
+    Value(Binding),
+    Context {
+        slot: u16,
+        source: usize,
+        binding: Binding,
+    },
+}
 
 #[derive(Default)]
 struct Instance {
     owner: u16,
     identity: u64,
+    caller: Option<(usize, usize)>,
+    theme_parent: Option<usize>,
     values: BTreeMap<u16, UiValue>,
+    contexts: BTreeMap<u16, UiValue>,
     parameters: BTreeMap<u16, UiValue>,
     handles: BTreeMap<SmolStr, NodeId>,
     provided: SmallVec<[u16; 4]>,
     host_parameters: SmallVec<[u16; 4]>,
-    channels: BTreeMap<u16, WriteBinding>,
-    live_bindings: Vec<Binding>,
+    channels: BTreeMap<u16, WriteChannel>,
+    live_bindings: Vec<LiveBinding>,
     actuals: Vec<(usize, u16, Binding)>,
 }
 
@@ -267,26 +451,58 @@ struct ModLayer {
     active: bool,
 }
 
+struct EntryInputs {
+    name: SmolStr,
+    parameters: Vec<(SmolStr, UiValue)>,
+    schema_names: Vec<SmolStr>,
+    package_name: Option<SmolStr>,
+}
+
 /// A verified App instantiated in one tree and one data store.
 pub struct MountedOmegaBundle {
     bundle: OmegaBundle,
-    rom: Templates,
+    rom: Arc<Templates>,
     pools: Pools,
     root: NodeId,
     tree: TreeId,
     store: StoreId,
+    lifetime: Arc<()>,
     bus: HostBus,
     nodes: Vec<Retained>,
+    drag: BTreeMap<NodeId, crate::patch::configuration::DragConfig>,
+    row_exits: Vec<reload::RowExit>,
+    capture_properties: bool,
+    properties: BTreeMap<NodeId, Vec<(SmolStr, UiValue)>>,
+    #[cfg(feature = "source")]
+    pub(crate) changed_properties: BTreeSet<NodeId>,
+    #[cfg(feature = "source")]
+    pub(crate) reset_sessions: BTreeSet<NodeId>,
     instances: Vec<Instance>,
+    port_schedule: ports::Schedule,
+    event_sites: Vec<events::Site>,
+    event_scope: Option<events::Scope>,
+    structural_paths: BTreeSet<PathId>,
+    loop_revisions: BTreeMap<PathId, Option<u64>>,
+    virtual_adapters: VirtualAdapters,
+    virtual_revisions: BTreeMap<SmolStr, VirtualRevision>,
+    structure_generation: u64,
+    entry: EntryInputs,
     globals: BTreeMap<u16, UiValue>,
-    record_fields: BTreeMap<u16, Vec<SmolStr>>,
+    record_fields: Arc<BTreeMap<u16, Vec<SmolStr>>>,
     tags: Vec<crate::patch::TagSpec>,
     profile: MountProfile,
     environment: Option<SurfaceEnvironment>,
+    input_roles: Vec<(SmolStr, fret_core::SeatId)>,
+    presentation_seat: fret_core::SeatId,
+    seat_generations: BTreeMap<fret_core::SeatId, u64>,
+    focus_observations: BTreeMap<NodeId, UiValue>,
+    portal_sites: Vec<usize>,
     textures: BTreeMap<[u8; 16], fret_render::TextureId>,
     package: Option<[u8; 16]>,
     mods: Vec<ModLayer>,
     motion_generation: u64,
+    choreography: Vec<choreography::Declaration>,
+    caller_styles: BTreeMap<usize, Vec<build::CallerStyle>>,
     mod_frame_usage: Vec<ModFrameUsage>,
     end: PoolRelocationBase,
     usage: StaticAdmissionSummary,
@@ -312,6 +528,28 @@ impl OmegaBundle {
         tree: &mut UiTree,
         store: &mut DataStore,
         options: OmegaMountOptions<'_>,
+    ) -> Result<MountedOmegaBundle, OmegaLoadError> {
+        store.reap_dropped_mounts();
+        let mut mount = self.mount_candidate(entry, tree, store, options, None)?;
+        if let Err(error) = mount
+            .update_choreography(tree, store, false)
+            .and_then(|()| mount.activate_events(tree, store))
+        {
+            mount.forget_choreography(store);
+            let _ = tree.remove_subtree(mount.root);
+            return Err(error);
+        }
+        mount.publish_motion_faults(store);
+        Ok(mount)
+    }
+
+    fn mount_candidate(
+        &self,
+        entry: &str,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        options: OmegaMountOptions<'_>,
+        previous: Option<&HostBus>,
     ) -> Result<MountedOmegaBundle, OmegaLoadError> {
         if self.header().role != BundleRole::App
             || options
@@ -344,7 +582,22 @@ impl OmegaBundle {
         let schema_count = pools.schema_count;
         let owner = rom.owners.get(&id).ok_or(INVALID)?;
         let checkpoint = store.action_interner().checkpoint();
-        let bus = match HostBus::bind(self, entry, owner, store, options) {
+        let record_fields = Arc::new(
+            options
+                .record_fields
+                .iter()
+                .map(|&(ty, names)| (ty, names.iter().map(|name| SmolStr::new(*name)).collect()))
+                .collect(),
+        );
+        let bus = match HostBus::bind(
+            (self, &rom),
+            entry,
+            owner,
+            store,
+            options,
+            &record_fields,
+            previous,
+        ) {
             Ok(bus) => bus,
             Err(error) => {
                 store.action_interner_mut().rollback(checkpoint);
@@ -360,29 +613,62 @@ impl OmegaBundle {
         );
         let mut mounted = MountedOmegaBundle {
             bundle: self.clone(),
-            rom,
+            rom: Arc::new(rom),
             pools,
             root,
             tree: tree.id(),
             store: store.id(),
+            lifetime: Arc::new(()),
             bus,
             nodes: Vec::new(),
+            drag: BTreeMap::new(),
+            row_exits: Vec::new(),
+            capture_properties: options.capture_properties,
+            properties: BTreeMap::new(),
+            #[cfg(feature = "source")]
+            changed_properties: BTreeSet::new(),
+            #[cfg(feature = "source")]
+            reset_sessions: BTreeSet::new(),
             instances: Vec::new(),
+            port_schedule: ports::Schedule::default(),
+            event_sites: Vec::new(),
+            event_scope: None,
+            structural_paths: BTreeSet::new(),
+            loop_revisions: BTreeMap::new(),
+            virtual_adapters: options.virtual_adapters.cloned().unwrap_or_default(),
+            virtual_revisions: BTreeMap::new(),
+            structure_generation: 0,
+            entry: EntryInputs {
+                name: SmolStr::new(entry),
+                parameters: options
+                    .parameters
+                    .iter()
+                    .map(|(name, value)| (SmolStr::new(name), value.clone()))
+                    .collect(),
+                schema_names: options.schema_names.iter().map(SmolStr::new).collect(),
+                package_name: options.package.map(SmolStr::new),
+            },
             globals: BTreeMap::new(),
-            record_fields: options
-                .record_fields
-                .iter()
-                .map(|&(ty, names)| (ty, names.iter().map(|name| SmolStr::new(*name)).collect()))
-                .collect(),
+            record_fields,
             tags: options.tags.to_vec(),
             profile: options.profile,
             environment: options.environment,
+            input_roles: options.input_roles.to_vec(),
+            presentation_seat: options.presentation_seat,
+            seat_generations: std::iter::once(options.presentation_seat)
+                .chain(options.input_roles.iter().map(|(_, seat)| *seat))
+                .map(|seat| (seat, tree.input_seat_generation(seat)))
+                .collect(),
+            focus_observations: BTreeMap::new(),
+            portal_sites: Vec::new(),
             package: options
                 .package
                 .map(|name| blake3_128_domain(DOMAIN_PKGID, name.as_bytes(), &[])),
             textures: options.textures.iter().copied().collect(),
             mods: Vec::new(),
             motion_generation: 0,
+            choreography: Vec::new(),
+            caller_styles: BTreeMap::new(),
             mod_frame_usage: Vec::new(),
             end,
             usage: StaticAdmissionSummary::default(),
@@ -392,9 +678,13 @@ impl OmegaBundle {
             if let Some(parent) = options.parent {
                 tree.append_child(parent, root).map_err(tree_error)?;
             }
-            mounted.instantiate(tree, store, id, options.parameters)?;
+            mounted.instantiate(tree, store, id, options.parameters, options.input_roles)?;
+            mounted.install_shortcuts(tree, store)?;
             mounted.refresh(tree, store)?;
-            mounted.install_layout_scopes(tree, store)
+            mounted.link_choreography(tree, store)?;
+            mounted.install_layout_scopes(tree, store)?;
+            mounted.observe_focus_requests(tree, store);
+            Ok::<_, OmegaLoadError>(())
         })();
         if let Err(error) = result {
             let _ = tree.remove_subtree(root);
@@ -406,6 +696,44 @@ impl OmegaBundle {
 }
 
 impl MountedOmegaBundle {
+    #[cfg(feature = "source")]
+    pub(crate) fn update_virtual_adapters(&mut self, adapters: &VirtualAdapters) {
+        self.virtual_adapters = adapters.clone();
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn structural_paths(&self) -> impl Iterator<Item = PathId> + '_ {
+        self.structural_paths.iter().copied()
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn structure_generation(&self) -> u64 {
+        self.structure_generation
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn tracked_nodes(&self) -> impl Iterator<Item = (NodeId, bool)> + '_ {
+        self.nodes
+            .iter()
+            .map(|node| (node.node, node.host_container))
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn is_host_container(&self, id: NodeId) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.node == id && node.host_container)
+    }
+
+    /// Returns the last published public value for a property on a tracked node or host control.
+    pub fn active_property(&self, id: NodeId, name: &str) -> Option<&UiValue> {
+        let name = style::property_key(self.tag(id)?, name);
+        self.properties
+            .get(&id)?
+            .iter()
+            .find_map(|(key, value)| (key == &name).then_some(value))
+    }
+
     /// Returns the retained root of the component instance.
     pub fn root(&self) -> NodeId {
         self.root
@@ -414,6 +742,22 @@ impl MountedOmegaBundle {
     /// Looks up a handle declared in the root component instance.
     pub fn named_node(&self, handle: &str) -> Option<NodeId> {
         self.instances.first()?.handles.get(handle).copied()
+    }
+
+    /// Returns the authored seat role inherited by a retained node.
+    pub fn input_role(&self, id: NodeId) -> Option<&str> {
+        self.nodes
+            .iter()
+            .find(|node| node.node == id)?
+            .input_role
+            .as_deref()
+    }
+
+    /// Looks up a visible host slot by its public key.
+    pub fn host_slot(&self, key: &str) -> Option<NodeId> {
+        self.nodes.iter().find_map(|node| {
+            (node.visible && node.host_slot.as_deref() == Some(key)).then_some(node.node)
+        })
     }
 
     /// Returns the host data path bound to this ABI extern slot.
@@ -455,6 +799,15 @@ impl MountedOmegaBundle {
             .map(|retained| retained.tag.as_str())
     }
 
+    #[cfg(feature = "source")]
+    pub(crate) fn node_source_key(&self, node: NodeId) -> Option<(u16, u32)> {
+        let retained = self.nodes.iter().find(|entry| entry.node == node)?;
+        Some((
+            self.instances.get(retained.instance)?.owner,
+            retained.record,
+        ))
+    }
+
     /// Returns the authored part name of a mounted node.
     pub fn part(&self, node: NodeId) -> Option<&str> {
         self.nodes
@@ -470,7 +823,8 @@ impl MountedOmegaBundle {
         let property = crate::schema::canonical_property(&node.tag, property);
         node.writebacks
             .iter()
-            .find_map(|(name, binding)| (name == property).then_some(*binding))
+            .find(|(name, _)| name == property)
+            .and_then(|(_, channel)| self.resolve_channel(channel))
     }
 
     /// Borrows the latest value of a public `out` port after mount or frame evaluation.
@@ -499,6 +853,25 @@ impl MountedOmegaBundle {
         self.environment = Some(environment);
     }
 
+    #[cfg(feature = "source")]
+    pub(crate) fn update_input_seats(
+        &mut self,
+        tree: &UiTree,
+        presentation: fret_core::SeatId,
+        roles: Vec<(SmolStr, fret_core::SeatId)>,
+    ) {
+        if self.presentation_seat == presentation && self.input_roles == roles {
+            return;
+        }
+        self.presentation_seat = presentation;
+        self.input_roles = roles;
+        self.seat_generations = std::iter::once(presentation)
+            .chain(self.input_roles.iter().map(|(_, seat)| *seat))
+            .map(|seat| (seat, tree.input_seat_generation(seat)))
+            .collect();
+        self.focus_observations.clear();
+    }
+
     /// Samples externally recorded Mod quotas and updates the retained bindings.
     pub fn flush(
         &mut self,
@@ -518,7 +891,33 @@ impl MountedOmegaBundle {
         if rolled_back != 0 {
             self.compact_mods(rolled_back)?;
         }
-        self.refresh(tree, store)
+        if self.refresh_structure(tree, store)? {
+            return Ok(());
+        }
+        self.refresh_values(tree, store)?;
+        self.update_choreography(tree, store, false)?;
+        self.publish_nodes(tree, store)?;
+        self.refresh_portals(tree, store, false)?;
+        self.observe_focus_requests(tree, store);
+        self.publish_motion_faults(store);
+        Ok(())
+    }
+
+    fn publish_motion_faults(&mut self, store: &mut DataStore) {
+        for projection in self
+            .nodes
+            .iter_mut()
+            .filter_map(|node| node.motion.as_mut())
+        {
+            for fault in projection.delay_faults.drain(..) {
+                match fault {
+                    motion::DelayFault::Range(_) => store.record_animation_delay_faults(1),
+                    motion::DelayFault::ZeroDivisor => {
+                        store.record_presentation_fault(crate::expr::EvalFault::ZeroDivisor)
+                    }
+                }
+            }
+        }
     }
 
     /// Admits a verified archive, preserving the App and earlier layers on failure.
@@ -546,7 +945,7 @@ impl MountedOmegaBundle {
         )?;
         let rom = Templates::read(bundle)?;
         let pools = Pools::read(bundle, &rom, &[], self.profile.allow_mod_hdr_headroom)?;
-        let imports = pools.relocate_imports(&self.pools)?;
+        let imports = pools.relocate_imports(&self.pools, bundle)?;
         let mut overrides = rom::overrides(bundle)?;
         let mut stale_parts = 0;
         for entry in &overrides {
@@ -651,8 +1050,22 @@ impl MountedOmegaBundle {
     }
 
     /// Removes the mounted subtree and its Mod ledger registrations.
-    pub fn unmount(self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), OmegaLoadError> {
+    pub fn unmount(
+        mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<(), OmegaLoadError> {
         self.check_owner(tree, store)?;
+        self.forget_choreography(store);
+        self.deactivate_events(tree, store);
+        for (node, config) in self.drag {
+            crate::patch::configuration::DragConfig::default().apply(
+                tree,
+                node,
+                &config,
+                Arc::downgrade(&self.lifetime),
+            );
+        }
         for layer in self.mods {
             tree.rollback_mod_runtime(layer.id);
         }
@@ -700,6 +1113,13 @@ impl MountedOmegaBundle {
             )?;
         }
         Ok(())
+    }
+}
+
+fn adapter_revision(snapshot: &VirtualAdapterSnapshot) -> VirtualRevision {
+    VirtualRevision {
+        generation: snapshot.generation(),
+        revision: snapshot.revision(),
     }
 }
 

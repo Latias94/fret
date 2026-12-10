@@ -27,7 +27,9 @@ fn dag_id(bundle: &OmegaBundle, opcode: u8, filter: impl Fn(Dag<'_>) -> bool) ->
                 filter(dag)
                     && dag
                         .ops
-                        .chunks_exact(OP_BYTES)
+                        .as_chunks::<OP_BYTES>()
+                        .0
+                        .iter()
                         .any(|op| op.first() == Some(&opcode))
             })
         })
@@ -362,7 +364,9 @@ export component App(flag: Bool, selected: String, unavailable: String) {
     let program = bundle.dag(id).expect("branch program");
     let branch = program
         .ops
-        .chunks_exact(OP_BYTES)
+        .as_chunks::<OP_BYTES>()
+        .0
+        .iter()
         .position(|op| op.first() == Some(&OP_BRANCH_FALSE))
         .expect("branch");
     let left = Op::at(program.ops, branch + 1)
@@ -442,7 +446,7 @@ fn select_preserves_the_exact_nullable_join() {
 }
 
 #[test]
-fn grid_projects_compiler_inferred_fractional_sizes_as_tracks() {
+fn grid_projects_fractional_track_sizes() {
     let bundle = OmegaBundle::compile_single_module(
         "@fret(1)\nexport component App() { grid(cols: [1fr, 2fr]) { row } }\n",
     )
@@ -457,7 +461,7 @@ fn grid_projects_compiler_inferred_fractional_sizes_as_tracks() {
     assert_eq!(tracks.len(), Some(2));
     for (index, weight) in [1.0, 2.0].into_iter().enumerate() {
         let value = tracks.field(index).expect("grid literal");
-        assert_eq!(value.ty(), TY_SIZE_SPEC_ID);
+        assert_eq!(value.ty(), TY_TRACK_SIZE_ID);
         let track = value.as_track().expect("grid fractional track");
         assert_eq!(
             track.min,
@@ -521,7 +525,9 @@ export component App(value: Number, gain: Ratio, counter: u64) {
     let bundle = OmegaBundle::from_fretb(&bytes, &MountProfile::default()).expect("verified app");
     let format = dag_id(&bundle, OP_FORMAT, |dag| {
         dag.ops
-            .chunks_exact(OP_BYTES)
+            .as_chunks::<OP_BYTES>()
+            .0
+            .iter()
             .last()
             .is_some_and(|op| op.first() == Some(&OP_FORMAT))
     });

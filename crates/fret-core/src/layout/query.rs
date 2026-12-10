@@ -324,6 +324,9 @@ impl UiTree {
             None
         };
         let previous = self.layout.queries.clear_scope(host);
+        if previous.is_none() && scope.is_none() {
+            return Ok(());
+        }
         if let Some(previous) = previous {
             for rule in previous.rules {
                 if self.kind(rule.target).is_some()

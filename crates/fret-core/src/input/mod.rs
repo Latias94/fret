@@ -905,6 +905,8 @@ impl ActionInterner {
         })
     }
     accessors! {
+        /// Returns the ID of a name already admitted to this interner.
+        pub fn lookup(&self, name: &str) -> Option<ActionId> = self.ids.get(name).copied();
         /// Looks up an ID in this interner, returning `None` for an unassigned index.
         pub fn resolve(&self, id: ActionId) -> Option<&str> = self.names.get(id.0 as usize).map(SmolStr::as_str);
         /// Records the current interner length for a prospective batch of additions.

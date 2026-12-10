@@ -322,29 +322,21 @@ struct ActionWireSchema<'a> {
 
 impl<'a> ActionWireSchema<'a> {
     fn for_action(module: &'a CompiledModule, action: &str) -> Result<Self, ActionWireError> {
-        #[cfg(feature = "source")]
-        if module.omega_bundle().is_some() {
-            let descriptor = module
-                .action_descriptor(action)
-                .ok_or(ActionWireError::UnknownAction)?;
-            if descriptor.payload_layout_hash != 0 {
-                return Err(ActionWireError::InvalidValue);
-            }
-            return Ok(Self {
-                payload: None,
-                codec: None,
-            });
-        }
         let declaration = module
             .documents()
             .declarations("action")
             .find(|node| node.name().ok() == Some(action))
             .ok_or(ActionWireError::UnknownAction)?;
         let graph = module.type_graph();
+        let payload = graph.declaration_type(declaration.span);
+        #[cfg(feature = "source")]
+        if let Some(descriptor) = module.action_descriptor(action)
+            && (descriptor.flags != 0 || (descriptor.payload_layout_hash != 0 && payload.is_none()))
+        {
+            return Err(ActionWireError::InvalidValue);
+        }
         Ok(Self {
-            payload: graph
-                .declaration_type(declaration.span)
-                .map(|id| ValueSchema::new(graph, id)),
+            payload: payload.map(|id| ValueSchema::new(graph, id)),
             codec: declaration.text("@codec").and_then(WireCodec::named),
         })
     }

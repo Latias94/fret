@@ -38,6 +38,8 @@ pub(super) enum VmFault {
     Bounds,
     #[error("expression arithmetic exceeds its domain")]
     Arithmetic,
+    #[error("division or remainder by zero")]
+    ZeroDivisor,
     #[error("expression scratch capacity is exhausted")]
     Scratch,
     #[error("expression localization failed")]
@@ -95,6 +97,85 @@ pub(super) trait VmInputs {
     }
 }
 
+pub(super) fn accepts_ui<'a>(
+    bundle: &'a OmegaBundle,
+    inputs: &'a dyn VmInputs,
+    ty: u16,
+    value: &'a UiValue,
+) -> bool {
+    fn check<'a>(
+        scope: Scope<'a>,
+        ty: Type,
+        value: &'a UiValue,
+        budget: &mut usize,
+        depth: usize,
+    ) -> Option<()> {
+        *budget = budget.checked_sub(1)?;
+        if depth >= 96 {
+            return None;
+        }
+        match scope.ui(ty, value).ok()? {
+            Payload::Collection(Collection::Ui(UiValue::List(fields))) => {
+                if scope.is_kind(ty.inner, NominalTypeKind::List) {
+                    let item = scope.child(ty.inner, 0).ok()?;
+                    for field in fields.iter() {
+                        check(scope, item, field, budget, depth + 1)?;
+                    }
+                } else {
+                    for (ordinal, field) in fields.iter().enumerate() {
+                        let ty = scope.child(ty.inner, u16::try_from(ordinal).ok()?).ok()?;
+                        check(scope, ty, field, budget, depth + 1)?;
+                    }
+                }
+            }
+            Payload::Collection(Collection::Ui(UiValue::Object(fields))) => {
+                if fields.len() != scope.count(ty.inner).ok()? {
+                    return None;
+                }
+                for ordinal in 0..fields.len() {
+                    let child = scope.child(ty.inner, u16::try_from(ordinal).ok()?).ok()?;
+                    let field = inputs_field(scope, ty.inner, value, ordinal)?;
+                    check(scope, child, field, budget, depth + 1)?;
+                }
+            }
+            Payload::Enum {
+                variant,
+                payload: value::EnumPayload::Ui(payload),
+            } => {
+                check(
+                    scope,
+                    scope.variant(ty.inner, variant).ok()??,
+                    payload,
+                    budget,
+                    depth + 1,
+                )?;
+            }
+            _ => (),
+        }
+        Some(())
+    }
+
+    fn inputs_field<'a>(
+        scope: Scope<'a>,
+        ty: u16,
+        value: &'a UiValue,
+        ordinal: usize,
+    ) -> Option<&'a UiValue> {
+        scope.inputs.record_field(ty, value, ordinal)
+    }
+
+    let scope = Scope {
+        bundle,
+        inputs,
+        is_mod: false,
+        mod_hdr: false,
+    };
+    scope
+        .ty(ty)
+        .ok()
+        .is_some_and(|ty| check(scope, ty, value, &mut 1_000_000, 0).is_some())
+}
+
 /// Owns the register storage so projected collections can borrow their elements.
 /// Scratch text references are valid during the frame in which this was evaluated.
 pub(super) struct Evaluation<'a> {
@@ -107,6 +188,12 @@ pub(super) struct Evaluation<'a> {
 impl<'a> Evaluation<'a> {
     pub(super) fn value(&self) -> ValueRef<'_> {
         ValueRef::new(self.read(), self.root)
+    }
+
+    pub(super) fn register_value(&self, register: u16) -> Option<ValueRef<'_>> {
+        let register = Register::try_from(register).ok()?;
+        let slot = self.read().reg(register).ok()?;
+        (slot.ty.taint == TAINT_PUBLIC).then(|| ValueRef::new(self.read(), slot))
     }
 
     fn read(&self) -> Read<'_, 'a> {

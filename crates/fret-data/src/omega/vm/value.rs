@@ -698,6 +698,7 @@ impl<'a> ValueRef<'a> {
         Some(RichSpan {
             text: span.text,
             style: [public(a)?, public(b)?],
+            inline_size: span.inline_size,
         })
     }
 
@@ -716,6 +717,7 @@ impl<'a> ValueRef<'a> {
 pub(in crate::omega) struct RichSpan<'a> {
     pub(in crate::omega) text: Text<'a>,
     pub(in crate::omega) style: [Option<ValueRef<'a>>; 2],
+    pub(in crate::omega) inline_size: Option<[f32; 2]>,
 }
 
 pub(super) fn straight([r, g, b, a]: [f32; 4]) -> Color {
@@ -830,7 +832,7 @@ pub(super) fn equal<'a>(
                 (len != 0).then_some((Fields::Collection, len))
             }
             (Payload::Span(x), Payload::Span(y)) => {
-                if !equal_text(read, tree, x.text, y.text)? {
+                if x.inline_size != y.inline_size || !equal_text(read, tree, x.text, y.text)? {
                     return Ok(false);
                 }
                 Some((Fields::Span, 2))

@@ -413,8 +413,12 @@ impl<'a> TypeTable<'a> {
             .iter()
             .map(|record| {
                 let record = SafeBytes(record);
-                assert_eq!(record.u16_le(2), Some(0));
-                assert_eq!(record.u16_le(10), Some(0));
+                if bundle.header.role == BundleRole::App
+                    || record.u8_at(0) != Some(NominalTypeKind::Enum as u8)
+                {
+                    assert_eq!(record.u16_le(2), Some(0));
+                    assert_eq!(record.u16_le(10), Some(0));
+                }
                 NominalTypeHeader {
                     kind: NominalTypeKind::from_u8(record.u8_at(0).unwrap()).expect("type kind"),
                     declared_taint: record.u8_at(1).unwrap(),

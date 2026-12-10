@@ -5,19 +5,21 @@ use fret_core::{
     layout::{
         ContainerTopology, Direction, DisplayMode, EdgeInsets, LayoutDirection, Length, Overflow,
     },
+    semantics::{SemanticsFlags, SemanticsRole},
+    text::{EnterKeyHint, ImePurpose, InputMode, TextEditConfig},
 };
 use fret_loader::{
-    EXTERN_FLAG_CONTAINS_SECRET, EXTERN_FLAG_IS_OUTER_SECRET, MountProfile, OP_IS_PROVIDED,
-    OP_LOAD_CONTAINER, OP_LOAD_CONTEXT, OP_LOAD_EXTERN, OP_LOAD_I18N, OP_LOAD_PARAM,
-    OP_LOAD_PSEUDO_STATE, OP_LOAD_STATE, OP_LOAD_TOKEN, TAINT_CONTAINS_SECRET, TAINT_OUTER_SECRET,
-    TAINT_PUBLIC, blake3_64,
+    EXTERN_FLAG_CONTAINS_SECRET, EXTERN_FLAG_IS_OUTER_SECRET, MountProfile, OP_CONST_SCALAR,
+    OP_IS_PROVIDED, OP_LOAD_CONTAINER, OP_LOAD_CONTEXT, OP_LOAD_EXTERN, OP_LOAD_I18N,
+    OP_LOAD_PARAM, OP_LOAD_PSEUDO_STATE, OP_LOAD_STATE, OP_LOAD_TOKEN, TAINT_CONTAINS_SECRET,
+    TAINT_OUTER_SECRET, TAINT_PUBLIC, blake3_64,
 };
 
-use crate::{PathPrivacy, UiValue, motion::Effects};
+use crate::{PathPrivacy, UiValue, motion::Effects, patch::configuration::DragConfig};
 
 use super::{
-    Binding, DataStore, ModLayer, MountedOmegaBundle, OmegaBundle, OmegaLoadError, QUOTA, Retained,
-    motion, mount_error, paint, pools, rom, tree_error, vm,
+    Binding, DataStore, LiveBinding, ModLayer, MountedOmegaBundle, OmegaBundle, OmegaLoadError,
+    QUOTA, Retained, motion, mount_error, paint, pools, rom, tree_error, typography, vm,
 };
 
 #[derive(Clone, Copy)]
@@ -42,11 +44,26 @@ impl<'a> Inputs<'a> {
         node: Option<usize>,
         tree: Option<&UiTree>,
     ) -> Self {
-        let id = node
-            .and_then(|index| mount.nodes.get(index))
-            .map(|node| node.node);
+        let retained = node.and_then(|index| mount.nodes.get(index));
         let rtl = tree.is_some_and(|tree| tree.root_direction() == Direction::Rtl);
-        let pseudo = tree.zip(id).map_or(0, |(tree, id)| pseudo_bits(tree, id));
+        let pseudo = tree.zip(retained).map_or(0, |(tree, retained)| {
+            let mut pseudo = if tree.kind(retained.node).is_some() {
+                pseudo_bits(tree, retained.node)
+            } else {
+                0
+            };
+            for source in &retained.visual_sources {
+                if let Some(target) = mount.instances.get(source.instance).and_then(|instance| {
+                    instance.handles.iter().find_map(|(name, &id)| {
+                        (blake3_64(name.as_bytes()) == source.target && tree.kind(id).is_some())
+                            .then_some(id)
+                    })
+                }) {
+                    pseudo = (pseudo & !source.mask) | (pseudo_bits(tree, target) & source.mask);
+                }
+            }
+            pseudo
+        });
         let reduced_motion = mount
             .environment
             .and_then(|env| env.reduced_motion)
@@ -77,6 +94,16 @@ impl<'a> Inputs<'a> {
             })
     }
 
+    fn handle(&self, value: vm::ValueRef<'_>) -> Option<NodeId> {
+        let hash = value.as_u64()?;
+        self.mount
+            .instances
+            .get(self.instance?)?
+            .handles
+            .iter()
+            .find_map(|(name, &id)| (blake3_64(name.as_bytes()) == hash).then_some(id))
+    }
+
     pub(super) fn motion_units(&self) -> (f32, f32) {
         let positive = |value: f32, default| {
             if value.is_finite() && value > 0.0 {
@@ -93,10 +120,18 @@ impl<'a> Inputs<'a> {
         })
     }
 
-    fn token(&self, schema: u16, slot: u16) -> Option<(pools::Token, &'a OmegaBundle)> {
+    pub(super) fn token(
+        &self,
+        schema: u16,
+        slot: u16,
+    ) -> Option<(pools::Token, &'a OmegaBundle, &'a pools::Pools)> {
         let (schema, slot) = if let Some(layer) = self.layer {
             if schema != 2 {
-                return Some((layer.pools.value(schema, slot, None)?, &layer.bundle));
+                return Some((
+                    layer.pools.value(schema, slot, None)?,
+                    &layer.bundle,
+                    &layer.pools,
+                ));
             }
             *layer.imports.get(&slot)?
         } else {
@@ -112,7 +147,7 @@ impl<'a> Inputs<'a> {
                                 .then_some(*token)
                         })
                     {
-                        return Some((value, &layer.bundle));
+                        return Some((value, &layer.bundle, &layer.pools));
                     }
                 }
                 if let Some(value) = self
@@ -123,14 +158,15 @@ impl<'a> Inputs<'a> {
                     .filter(|theme| theme.schema == schema)
                     .and_then(|theme| theme.values.get(&slot))
                 {
-                    return Some((*value, &self.mount.bundle));
+                    return Some((*value, &self.mount.bundle, &self.mount.pools));
                 }
             }
-            index = node.parent;
+            index = node.theme_parent;
         }
         Some((
             self.mount.pools.value(schema, slot, None)?,
             &self.mount.bundle,
+            &self.mount.pools,
         ))
     }
 
@@ -200,7 +236,10 @@ impl vm::VmInputs for Inputs<'_> {
                     vm::Input::Stored(value)
                 } else {
                     let instance = instance?;
-                    let value = instance.parameters.get(&a)?;
+                    let value = self
+                        .instance
+                        .and_then(|index| self.mount.backing_value(self.store, index, a))
+                        .or_else(|| instance.parameters.get(&a))?;
                     if instance.host_parameters.contains(&a) {
                         vm::Input::Ui(value)
                     } else {
@@ -208,17 +247,22 @@ impl vm::VmInputs for Inputs<'_> {
                     }
                 }
             }
-            OP_LOAD_STATE | OP_LOAD_CONTEXT => vm::Input::Stored(
-                instance
-                    .and_then(|instance| instance.values.get(&a))
-                    .or_else(|| self.mount.globals.get(&a))?,
+            OP_LOAD_STATE => vm::Input::Stored(
+                self.instance
+                    .and_then(|index| self.mount.event_state(self.store, index, a))
+                    .or_else(|| {
+                        instance
+                            .and_then(|instance| instance.values.get(&a))
+                            .or_else(|| self.mount.global_value(self.store, a))
+                    })?,
             ),
+            OP_LOAD_CONTEXT => vm::Input::Stored(instance?.contexts.get(&a)?),
             OP_IS_PROVIDED => vm::Input::Bits(u64::from(
                 instance.is_some_and(|instance| instance.provided.contains(&a)),
             )),
             OP_LOAD_TOKEN if a < 2 => self.builtin(a, b)?,
             OP_LOAD_TOKEN => {
-                let (token, bundle) = self.token(a, b)?;
+                let (token, bundle, _) = self.token(a, b)?;
                 match token.tag {
                     0 => vm::Input::PremultipliedColor(token.words.map(f32::from_bits)),
                     9 => vm::Input::Text(bundle.string(token.words[0])?),
@@ -253,7 +297,14 @@ impl vm::VmInputs for Inputs<'_> {
         request: vm::LocaleRequest<'_>,
         writer: &mut vm::TextScratch<'_>,
     ) -> Option<vm::Localized> {
-        super::localize::format(&self.mount.bundle, self.store, request, writer)
+        super::localize::format(
+            &self.mount.bundle,
+            self.store,
+            &self.mount.input_roles,
+            self.mount.presentation_seat,
+            request,
+            writer,
+        )
     }
 
     fn density(&self) -> f32 {
@@ -296,6 +347,72 @@ fn pseudo_bits(tree: &UiTree, id: NodeId) -> u16 {
         }
     }
     mask
+}
+
+#[derive(Debug)]
+pub(super) struct VisualSource {
+    instance: usize,
+    target: u64,
+    mask: u16,
+}
+
+pub(super) fn visual_sources(bundle: &OmegaBundle, props: &[super::Property]) -> Vec<VisualSource> {
+    const STATES: [&str; 15] = [
+        "hover",
+        "pressed",
+        "focused",
+        "focus_visible",
+        "disabled",
+        "readonly",
+        "rtl",
+        "selected",
+        "checked",
+        "indeterminate",
+        "open",
+        "active",
+        "dragging",
+        "drop_target",
+        "invalid",
+    ];
+    let mut sources: Vec<VisualSource> = Vec::new();
+    let constant = |id| {
+        let dag = bundle.dag(id)?;
+        let &[OP_CONST_SCALAR, _, lo, hi, ..] = dag.ops else {
+            return None;
+        };
+        if dag.ops.len() != 8 {
+            return None;
+        }
+        let slot = u32::from(u16::from_le_bytes([lo, hi]));
+        match bundle.constant(dag.const_base.checked_add(slot)?)?.value {
+            super::super::bundle::ConstantValue::Bits(bits) => Some(bits),
+            _ => None,
+        }
+    };
+    let mut directive = None;
+    for prop in props {
+        if bundle.string(prop.binding.name) != Some("@visual_from:") {
+            continue;
+        }
+        let Some(value) = constant(prop.binding.dag) else {
+            continue;
+        };
+        if prop.directive != directive || sources.is_empty() {
+            sources.push(VisualSource {
+                instance: prop.instance,
+                target: value,
+                mask: 0,
+            });
+            directive = prop.directive;
+        } else if let Some(index) = STATES
+            .iter()
+            .position(|state| blake3_64(state.as_bytes()) == value)
+            && let Some(source) = sources.last_mut()
+        {
+            source.mask |= 1 << index;
+        }
+    }
+    sources
 }
 
 pub(super) fn owned(
@@ -346,7 +463,20 @@ pub(super) fn primitive(symbol: &str, flags: u16) -> (NodeKind, NodeStyle) {
         style.h = style.w;
         style.pointer_filter = fret_core::PointerFilter::IgnoreSelf;
     }
-    let kind = if flags & rom::NODE_TEXT != 0 || matches!(symbol, "text" | "rich" | "rich_text") {
+    let editor = text_editor_config(symbol);
+    if editor.is_some() || symbol == "button" {
+        style.focus_mode = fret_core::FocusMode::All;
+    }
+    if symbol == "render_slot" {
+        style.pointer_filter = fret_core::PointerFilter::IgnoreSelf;
+    }
+    if symbol == "host_slot" {
+        style.pointer_filter = fret_core::PointerFilter::Stop;
+    }
+    let kind = if flags & rom::NODE_TEXT != 0
+        || editor.is_some()
+        || matches!(symbol, "text" | "rich" | "rich_text")
+    {
         NodeKind::Text(Default::default())
     } else if matches!(symbol, "canvas" | "render_slot") {
         NodeKind::RenderSlot { id: 0 }
@@ -354,6 +484,66 @@ pub(super) fn primitive(symbol: &str, flags: u16) -> (NodeKind, NodeStyle) {
         NodeKind::Box
     };
     (kind, style)
+}
+
+pub(super) fn text_editor_config(symbol: &str) -> Option<TextEditConfig> {
+    let multiline = match symbol {
+        "text_input" | "TextInput" => false,
+        "text_area" | "TextArea" => true,
+        _ => return None,
+    };
+    Some(TextEditConfig::default().with(|config| config.multiline = multiline))
+}
+
+fn project_editor_config(config: &mut TextEditConfig, name: &str, value: vm::ValueRef<'_>) {
+    match name {
+        "multiline" => config.multiline = value.as_bool().unwrap_or(config.multiline),
+        "select_all_on_focus" => config.select_all_on_focus = value.as_bool().unwrap_or_default(),
+        "deselect_on_focus_loss" => {
+            config.deselect_on_focus_loss =
+                value.as_bool().unwrap_or(config.deselect_on_focus_loss);
+        }
+        "middle_mouse_paste" => config.middle_mouse_paste = value.as_bool().unwrap_or_default(),
+        "primary_enter_submit" => {
+            config.submit_on_primary_enter = value.as_bool().unwrap_or_default()
+        }
+        "clear_on_escape" => config.clear_on_escape = value.as_bool().unwrap_or_default(),
+        "max_length" => config.max_length = value.as_i64().and_then(|n| usize::try_from(n).ok()),
+        "caret_blink_ms" => {
+            config.caret_blink_interval_ms = value.as_i64().and_then(|n| u32::try_from(n).ok());
+        }
+        "ime_purpose" => {
+            config.ime_purpose = enum_value(
+                value,
+                &[
+                    ("normal", ImePurpose::Normal),
+                    ("password", ImePurpose::Password),
+                    ("number", ImePurpose::Number),
+                    ("decimal", ImePurpose::Decimal),
+                    ("email", ImePurpose::Email),
+                    ("url", ImePurpose::Url),
+                    ("phone", ImePurpose::Phone),
+                    ("search", ImePurpose::Search),
+                ],
+            )
+            .unwrap_or(config.ime_purpose);
+        }
+        "input_mode" => {
+            config.input_mode = InputMode::AUTHORED_NAMES
+                .iter()
+                .copied()
+                .find(|name| variant(value, name))
+                .and_then(InputMode::named);
+        }
+        "enter_key_hint" => {
+            config.enter_key_hint = EnterKeyHint::AUTHORED_NAMES
+                .iter()
+                .copied()
+                .find(|name| variant(value, name))
+                .and_then(EnterKeyHint::named);
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn container_condition(bundle: &OmegaBundle, dag: u32) -> bool {
@@ -366,7 +556,7 @@ pub(super) fn container_condition(bundle: &OmegaBundle, dag: u32) -> bool {
     })
 }
 
-fn gates_pass(
+pub(super) fn gates_pass(
     mount: &MountedOmegaBundle,
     gates: &[super::Guard],
     store: &DataStore,
@@ -388,17 +578,57 @@ fn gates_pass(
 }
 
 impl MountedOmegaBundle {
+    pub(super) fn refresh_globals(&mut self, tree: &mut UiTree, store: &DataStore, initial: bool) {
+        for &id in &self.rom.globals {
+            let owner = &self.rom.owners[&id];
+            let declaration = &owner.records[0];
+            if declaration.tag == rom::EXTERN || !initial && declaration.tag == rom::STATE {
+                continue;
+            }
+            for binding in owner.refs(declaration) {
+                if let Some(slot) = binding.slot {
+                    let inputs = Inputs::app(self, store, None, None, None);
+                    let value = owned(&self.bundle, binding, &inputs, tree).unwrap_or_default();
+                    self.globals.insert(slot, value);
+                }
+            }
+        }
+    }
+
     pub(super) fn refresh(
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
     ) -> Result<(), OmegaLoadError> {
-        for index in 0..self.instances.len() {
-            self.refresh_instance(index, store, tree)?;
+        self.refresh_values(tree, store)?;
+        self.publish_nodes(tree, store)
+    }
+
+    pub(super) fn refresh_values(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Result<(), OmegaLoadError> {
+        self.refresh_globals(tree, store, false);
+        if self.port_schedule.is_empty() {
+            for index in 0..self.instances.len() {
+                self.refresh_instance(index, store, tree)?;
+            }
+        } else {
+            self.refresh_linked_outputs(tree, store);
         }
+        Ok(())
+    }
+
+    pub(super) fn publish_nodes(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Result<(), OmegaLoadError> {
         let mut usage = std::mem::take(&mut self.mod_frame_usage);
         let result = self.refresh_nodes(tree, store, &mut usage);
         self.mod_frame_usage = usage;
+        self.refresh_event_inputs();
         result
     }
 
@@ -420,11 +650,20 @@ impl MountedOmegaBundle {
             {
                 continue;
             }
+            if self.nodes[index]
+                .parent
+                .is_some_and(|parent| !self.nodes[parent].visible)
+            {
+                self.nodes[index].visible = false;
+                continue;
+            }
             let present = gates_pass(self, &self.nodes[index].gates, store, tree, index);
+            self.refresh_command_context(index, tree, store, present);
             let retained = &mut self.nodes[index];
             if retained.exiting {
                 if present {
                     tree.cancel_exit(node);
+                    retained.visible = true;
                 } else if tree.animation_running(node) {
                     continue;
                 } else {
@@ -453,7 +692,33 @@ impl MountedOmegaBundle {
                 transform,
                 gradient,
                 motion,
+                drag,
+                properties,
             } = self.refresh_node(index, store, tree, usage, present)?;
+            if !properties.is_empty() || self.properties.contains_key(&node) {
+                let previous = self.properties.remove(&node).unwrap_or_default();
+                #[cfg(feature = "source")]
+                if self.capture_properties && previous != properties {
+                    self.changed_properties.insert(node);
+                }
+                #[cfg(not(feature = "source"))]
+                drop(previous);
+                if !properties.is_empty() {
+                    self.properties.insert(node, properties);
+                }
+            }
+            if drag != DragConfig::default() || self.drag.contains_key(&node) {
+                let previous = self.drag.remove(&node).unwrap_or_default();
+                drag.apply(
+                    tree,
+                    node,
+                    &previous,
+                    std::sync::Arc::downgrade(&self.lifetime),
+                );
+                if drag != DragConfig::default() {
+                    self.drag.insert(node, drag);
+                }
+            }
             let node = &mut self.nodes[index];
             node.visible = visible;
             node.transform = transform;
@@ -485,7 +750,8 @@ impl MountedOmegaBundle {
                 .get(index)
                 .and_then(|i| i.actuals.get(ordinal))
                 .ok_or(rom::INVALID)?;
-            let inputs = Inputs::app(self, store, Some(caller), None, Some(tree));
+            let scope = self.instances[caller].theme_parent;
+            let inputs = Inputs::app(self, store, Some(caller), scope, Some(tree));
             let value = owned(&self.bundle, binding, &inputs, tree).unwrap_or_default();
             self.instances
                 .get_mut(index)
@@ -495,26 +761,44 @@ impl MountedOmegaBundle {
         }
         let instance = self.instances.get(index).ok_or(rom::INVALID)?;
         for ordinal in 0..instance.live_bindings.len() {
-            let binding = *self
+            let live = *self
                 .instances
                 .get(index)
                 .and_then(|i| i.live_bindings.get(ordinal))
                 .ok_or(rom::INVALID)?;
-            let Some(slot) = binding.slot else {
-                continue;
-            };
-            let inputs = Inputs::app(self, store, Some(index), None, Some(tree));
-            let value = owned(&self.bundle, binding, &inputs, tree).unwrap_or_default();
-            self.instances
-                .get_mut(index)
-                .ok_or(rom::INVALID)?
-                .values
-                .insert(slot, value);
+            self.evaluate_live(index, live, store, tree);
         }
         Ok(())
     }
 
-    fn refresh_theme(
+    pub(super) fn evaluate_live(
+        &mut self,
+        target: usize,
+        live: LiveBinding,
+        store: &DataStore,
+        tree: &mut UiTree,
+    ) {
+        let (source, binding, slot, context) = match live {
+            LiveBinding::Value(binding) => (target, binding, binding.slot, false),
+            LiveBinding::Context {
+                slot,
+                source,
+                binding,
+            } => (source, binding, Some(slot), true),
+        };
+        let Some(slot) = slot else { return };
+        let scope = self.instances[source].theme_parent;
+        let inputs = Inputs::app(self, store, Some(source), scope, Some(tree));
+        let value = owned(&self.bundle, binding, &inputs, tree).unwrap_or_default();
+        let instance = &mut self.instances[target];
+        if context {
+            instance.contexts.insert(slot, value);
+        } else {
+            instance.values.insert(slot, value);
+        }
+    }
+
+    pub(super) fn refresh_theme(
         &mut self,
         index: usize,
         store: &DataStore,
@@ -531,7 +815,13 @@ impl MountedOmegaBundle {
             {
                 continue;
             }
-            let input = Inputs::app(self, store, Some(prop.instance), node.parent, Some(tree));
+            let input = Inputs::app(
+                self,
+                store,
+                Some(prop.instance),
+                node.theme_parent,
+                Some(tree),
+            );
             if let Ok(result) = vm::evaluate(&self.bundle, prop.binding.dag, &input, tree) {
                 let value = result.value();
                 themes.clear();
@@ -582,7 +872,46 @@ impl MountedOmegaBundle {
         present: bool,
     ) -> Result<Published, OmegaLoadError> {
         let node = self.nodes.get(index).ok_or(rom::INVALID)?;
-        let mut projection = Projection::new(node, self);
+        if let Some(property) = node.props.iter().rev().find(|prop| {
+            prop.guards.is_empty() && self.bundle.string(prop.binding.name) == Some("disabled")
+        }) {
+            let input = Inputs::app(
+                self,
+                store,
+                Some(property.instance),
+                Some(index),
+                Some(tree),
+            );
+            let disabled = owned(&self.bundle, property.binding, &input, tree)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            tree.set_pseudo_state(node.node, PseudoState::DISABLED, disabled);
+        }
+        if let Some(property) = node.props.iter().rev().find(|prop| {
+            prop.guards.is_empty() && self.bundle.string(prop.binding.name) == Some("aria_invalid")
+        }) {
+            let input = Inputs::app(
+                self,
+                store,
+                Some(property.instance),
+                Some(index),
+                Some(tree),
+            );
+            if let Some(invalid) = owned(&self.bundle, property.binding, &input, tree)
+                .and_then(|value| value.as_bool())
+            {
+                let mut semantics = tree
+                    .authored_semantics(node.node)
+                    .cloned()
+                    .unwrap_or_default();
+                semantics.flags.set(SemanticsFlags::INVALID, invalid);
+                tree.node_mut(node.node)
+                    .map_err(tree_error)?
+                    .set_semantics(Some(semantics))
+                    .map_err(tree_error)?;
+            }
+        }
+        let mut projection = Projection::new(node, self, tree);
         for prop in node
             .props
             .iter()
@@ -622,6 +951,18 @@ impl MountedOmegaBundle {
             }
         }
         let visible = present && projection.style.display_mode != DisplayMode::None;
+        for caller in self.caller_styles.get(&index).into_iter().flatten() {
+            let owner = &self.rom.owners[&self.instances[caller.instance].owner];
+            let mut input = Inputs::app(
+                self,
+                store,
+                Some(caller.instance),
+                caller.theme_parent,
+                Some(tree),
+            );
+            input.pseudo = pseudo_bits(tree, node.node);
+            projection.apply_body(owner, caller.record, &input, node, tree, 0)?;
+        }
         if let Some(part) = node.part.filter(|_| visible) {
             for (layer, sample) in self.mods.iter().zip(usage) {
                 let inputs = Inputs::app(self, store, Some(node.instance), Some(index), Some(tree))
@@ -672,14 +1013,29 @@ fn charge(target: &mut ModFrameUsage, sample: ModFrameUsage) {
 
 struct Projection {
     style: NodeStyle,
+    typography: typography::Typography,
+    typography_reset: bool,
     density: f32,
     root_font: f32,
     split: Option<fret_core::omega::SplitScopeConfig>,
+    editor: Option<TextEditConfig>,
     max_lines: Option<std::num::NonZeroU16>,
     truncate: bool,
+    selectable: bool,
+    sprite_fit: fret_render::TextureFit,
     transform: Option<Transform2d>,
+    semantic_role: Option<SemanticsRole>,
+    semantic_label: Option<Option<smol_str::SmolStr>>,
+    labelled_by: Option<Option<NodeId>>,
+    described_by: Option<Option<NodeId>>,
+    semantic_hidden: bool,
+    semantic_invalid: Option<bool>,
+    drag_properties: smallvec::SmallVec<[(smol_str::SmolStr, UiValue); 4]>,
+    drag_preview: Option<NodeId>,
+    properties: Option<Vec<(smol_str::SmolStr, UiValue)>>,
     motion: motion::Projection,
     mod_usage: ModFrameUsage,
+    origin: (fret_core::ChangeSource, fret_core::SeatId),
 }
 
 struct Published {
@@ -687,22 +1043,98 @@ struct Published {
     transform: bool,
     gradient: bool,
     motion: motion::Projection,
+    drag: DragConfig,
+    properties: Vec<(smol_str::SmolStr, UiValue)>,
+}
+
+pub(super) fn property_key(tag: &str, name: &str) -> smol_str::SmolStr {
+    let normalized = name.replace('_', "-");
+    crate::schema::canonical_property(tag, &normalized).into()
 }
 
 impl Projection {
-    fn new(node: &Retained, mount: &MountedOmegaBundle) -> Self {
+    fn new(node: &Retained, mount: &MountedOmegaBundle, tree: &UiTree) -> Self {
+        use fret_core::{ChangeSource, SeatId, behaviors::FocusCause};
+        let mut origin = tree.motion_origin();
+        if origin == (ChangeSource::Programmatic, SeatId::PRIMARY) {
+            let focused = tree
+                .focused_seats()
+                .filter(|(_, target)| {
+                    *target == node.node
+                        || node.visual_sources.iter().any(|source| {
+                            mount
+                                .instances
+                                .get(source.instance)
+                                .is_some_and(|instance| {
+                                    instance.handles.iter().any(|(name, id)| {
+                                        *id == *target
+                                            && blake3_64(name.as_bytes()) == source.target
+                                    })
+                                })
+                        })
+                })
+                .max_by_key(|(seat, _)| tree.focus_revision_for_seat(*seat));
+            if let Some((seat, _)) = focused {
+                let source = match tree.focus_cause_for_seat(seat) {
+                    Some(FocusCause::Navigated | FocusCause::Pointer) => {
+                        tree.active_input_device_for_seat(seat).source()
+                    }
+                    _ => ChangeSource::Programmatic,
+                };
+                origin = (source, seat);
+            } else {
+                origin.1 = node
+                    .input_role
+                    .as_ref()
+                    .and_then(|role| {
+                        mount
+                            .input_roles
+                            .iter()
+                            .find_map(|(name, seat)| (name == role).then_some(*seat))
+                    })
+                    .unwrap_or(mount.presentation_seat);
+            }
+        }
+        let mut style = node.defaults.style.clone();
+        if node.tag == "spacer" {
+            let horizontal = spacer_horizontal(node.node, tree);
+            let zero = Some(fret_core::layout::AxisSizing::Fixed(Length::Px(0.0)));
+            let fill = Some(fret_core::layout::AxisSizing::Fr(1.0));
+            (style.w, style.h) = if horizontal {
+                (fill, zero)
+            } else {
+                (zero, fill)
+            };
+        }
         Self {
-            style: node.base.clone(),
+            style,
+            typography: Default::default(),
+            typography_reset: tree.portal_host(node.node).is_some(),
             density: mount.environment.map_or(1.0, |env| env.scale),
             root_font: mount
                 .environment
                 .map_or(16.0, |env| env.viewport.root_font_size),
             split: None,
+            editor: text_editor_config(&node.tag),
             max_lines: None,
             truncate: false,
+            selectable: false,
+            sprite_fit: fret_render::TextureFit::Fill,
             transform: None,
+            semantic_role: None,
+            semantic_label: None,
+            labelled_by: None,
+            described_by: None,
+            semantic_hidden: false,
+            semantic_invalid: None,
+            drag_properties: Default::default(),
+            drag_preview: None,
+            properties: (mount.capture_properties
+                || node.host_container && node.host_slot.is_none())
+            .then(Vec::new),
             motion: motion::Projection::default(),
             mod_usage: ModFrameUsage::default(),
+            origin,
         }
     }
 
@@ -717,6 +1149,9 @@ impl Projection {
         let name = bundle.string(binding.name).ok_or(rom::INVALID)?;
         if binding.taint != TAINT_PUBLIC || (name.starts_with('@') && name != "@split_scope:apply")
         {
+            return Ok(());
+        }
+        if self.typography.pooled(bundle, binding, input, tree) && self.properties.is_none() {
             return Ok(());
         }
         let text_binding = matches!(name, "text" | "rich" | "rich_text" | "content" | "value")
@@ -736,6 +1171,20 @@ impl Projection {
             return Ok(());
         };
         let value = result.value();
+        if let Some(properties) = &mut self.properties
+            && !node.secret
+            && input.layer.is_none()
+            && !name.starts_with('@')
+            && let Some(value) =
+                super::events::host_value(value, &input.mount.record_fields, tree, 0)
+        {
+            let key = property_key(&node.tag, name);
+            if let Some((_, current)) = properties.iter_mut().find(|(name, _)| name == &key) {
+                *current = value;
+            } else {
+                properties.push((key, value));
+            }
+        }
         if let Some(layer) = input.layer {
             if let Some(&resources) = layer.dynamic.get(&binding.dag) {
                 charge(
@@ -761,7 +1210,116 @@ impl Projection {
             return paint::set_text(tree, node.node, bundle, value);
         }
         match name {
+            "drag_preview" => self.drag_preview = input.handle(value),
+            "draggable"
+            | "drag_kind"
+            | "drag_handle"
+            | "drag_effect"
+            | "drop_kinds"
+            | "drop_zones"
+            | "drop_allow_ui_descendant" => {
+                let (key, value) = match name {
+                    "drag_effect" => (
+                        "drag-effect",
+                        authored_name(value, &["move", "copy", "link"]).map(UiValue::from),
+                    ),
+                    "drop_zones" => (
+                        "drop-zones",
+                        authored_name(
+                            value,
+                            &[
+                                "inside",
+                                "horizontal",
+                                "vertical",
+                                "vertical_split",
+                                "vertical_inset",
+                            ],
+                        )
+                        .map(|name| UiValue::from(name.replace('_', "-"))),
+                    ),
+                    key => {
+                        let key = match key {
+                            "drag_kind" => "drag-kind",
+                            "drag_handle" => "drag-handle",
+                            "drop_kinds" => "drop-kinds",
+                            "drop_allow_ui_descendant" => "drop-allow-ui-descendant",
+                            _ => "draggable",
+                        };
+                        (
+                            key,
+                            super::events::host_value(value, &input.mount.record_fields, tree, 0),
+                        )
+                    }
+                };
+                self.drag_properties.retain(|(name, _)| name != key);
+                if let Some(value) = value {
+                    self.drag_properties.push((key.into(), value));
+                }
+            }
+            "len" if node.tag == "spacer" => {
+                let next = axis(&mut self.style, value, self.density);
+                if spacer_horizontal(node.node, tree) {
+                    self.style.w = next;
+                } else {
+                    self.style.h = next;
+                }
+            }
             "split_scope" | "@split_scope:apply" => self.split = self.split_config(value),
+            "role" => {
+                self.semantic_role = authored_name(value, SemanticsRole::AUTHORED_NAMES)
+                    .and_then(SemanticsRole::from_name);
+            }
+            "a11y_label" | "aria_label" => {
+                self.semantic_label = Some(
+                    value
+                        .as_text()
+                        .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                        .map(smol_str::SmolStr::new),
+                );
+            }
+            "a11y" => self.semantic_hidden = variant(value, "decorative"),
+            "labelled_by" | "aria_labelled_by" => self.labelled_by = Some(input.handle(value)),
+            "described_by" | "aria_described_by" => self.described_by = Some(input.handle(value)),
+            "aria_hidden" => self.semantic_hidden = value.as_bool().unwrap_or(false),
+            "aria_invalid" => self.semantic_invalid = value.as_bool(),
+            "color" => {
+                if let Some(color) = value.as_color() {
+                    self.style.text_color = color;
+                    self.typography
+                        .overrides
+                        .insert(fret_core::omega::OmegaNodeFlags::OVERRIDE_COLOR);
+                }
+            }
+            "typography_boundary" => self.typography_reset = variant(value, "reset"),
+            "text_outline" => {
+                // Verified record members are in lexical key order.
+                self.typography.stroke = (|| {
+                    let mut width = self.pixels(value.field(1)?)?.max(0.0);
+                    if input.layer.is_some() {
+                        width = width.min(4.0 * self.density);
+                    }
+                    Some(fret_core::text::TextStroke {
+                        width,
+                        color: value.field(0)?.as_color()?,
+                    })
+                })();
+            }
+            "text_shadow" => {
+                self.typography.shadow = (|| {
+                    let mut offset = [self.pixels(value.field(2)?)?, self.pixels(value.field(3)?)?];
+                    if input.layer.is_some() {
+                        offset = offset.map(|n| n.clamp(-8.0 * self.density, 8.0 * self.density));
+                    }
+                    Some(fret_core::text::TextShadow {
+                        offset,
+                        color: value.field(1)?.as_color()?,
+                    })
+                })();
+            }
+            "cursor" => {
+                self.style.cursor = authored_name(value, fret_core::CursorIcon::AUTHORED_NAMES)
+                    .and_then(fret_core::CursorIcon::from_name);
+            }
             "max_lines" => {
                 self.max_lines = value
                     .as_i64()
@@ -770,6 +1328,9 @@ impl Projection {
             }
             "truncate" => {
                 self.truncate = value.as_bool().unwrap_or(false) || variant(value, "ellipsis")
+            }
+            "selectable" => {
+                self.selectable = value.as_bool().unwrap_or(false);
             }
             "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" => {
                 motion::project_transform(
@@ -780,11 +1341,12 @@ impl Projection {
                     input.layer.is_some(),
                 );
             }
-            "src" | "image" => {
+            "src" | "image" | "icon" => {
+                let kind = if name == "icon" { 1 } else { 2 };
                 let asset = value
                     .as_asset()
                     .and_then(|id| bundle.asset(id))
-                    .filter(|asset| asset.kind == 2);
+                    .filter(|asset| asset.kind == kind);
                 let kind = asset
                     .and_then(|asset| input.mount.textures.get(&asset.digest).copied())
                     .map_or(NodeKind::Box, paint::sprite);
@@ -795,8 +1357,37 @@ impl Projection {
                         .map_err(tree_error)?;
                 }
             }
+            "fit" => {
+                use fret_render::TextureFit as Fit;
+                self.sprite_fit =
+                    enum_value(value, &[("contain", Fit::Contain), ("cover", Fit::Cover)])
+                        .unwrap_or_default();
+            }
+            "id" if node.tag == "render_slot" => {
+                if let Some(id) = value.as_i64().and_then(|id| u32::try_from(id).ok()) {
+                    let kind = NodeKind::RenderSlot { id };
+                    if tree.kind(node.node) != Some(&kind) {
+                        tree.node_mut(node.node)
+                            .map_err(tree_error)?
+                            .set_kind(kind)
+                            .map_err(tree_error)?;
+                    }
+                }
+            }
             _ => {
-                project_layout_and_paint(&mut self.style, name, value, self.density, self.root_font)
+                if binding.pool != 5 {
+                    self.typography.evaluated(name, value, bundle, input, tree);
+                }
+                project_layout_and_paint(
+                    &mut self.style,
+                    name,
+                    value,
+                    self.density,
+                    self.root_font,
+                );
+                if let Some(config) = &mut self.editor {
+                    project_editor_config(config, name, value);
+                }
             }
         }
         Ok(())
@@ -934,7 +1525,9 @@ impl Projection {
                         }
                     }
                 }
-                rom::SKIN_BODY => self.apply_body(owner, index, input, node, tree, depth + 1)?,
+                rom::SKIN_BODY | rom::SKIN_LEAF_BODY => {
+                    self.apply_body(owner, index, input, node, tree, depth + 1)?
+                }
                 rom::WHEN => {
                     let Some(&dag) = owner.payload(record).first() else {
                         continue;
@@ -1020,6 +1613,14 @@ impl Projection {
     ) -> Result<Published, OmegaLoadError> {
         use fret_core::behaviors::{Curve, MotionProperty, TransitionSpec};
 
+        if self.selectable {
+            if self.style.pointer_filter == fret_core::PointerFilter::IgnoreSelf {
+                self.style.pointer_filter = fret_core::PointerFilter::Pass;
+            }
+            if self.style.focus_mode == fret_core::FocusMode::None {
+                self.style.focus_mode = fret_core::FocusMode::Click;
+            }
+        }
         self.motion
             .complete(&self.style, self.transform.unwrap_or_default())?;
         let node = retained.node;
@@ -1044,7 +1645,7 @@ impl Projection {
             );
         }
         motion.finish();
-        let origin = tree.motion_origin();
+        let origin = self.origin;
         motion.remove_replaced_animations(tree, node, old, origin);
         if retained.visible {
             motion.set_transitions(tree, node, old);
@@ -1061,6 +1662,44 @@ impl Projection {
         }
         tree.set_split_scope(node, self.split).map_err(tree_error)?;
         tree.set_split_lead(node, split_lead).map_err(tree_error)?;
+        tree.project_node_typography(node, self.typography.metrics, self.typography.overrides);
+        tree.set_node_typography_reset(node, self.typography_reset);
+        tree.set_node_text_paints(node, self.typography.stroke, self.typography.shadow);
+        let _ = tree.set_sprite_fit(node, self.sprite_fit);
+        if let Some(config) = self.editor {
+            tree.set_text_input(node, Some(config));
+        }
+        if tree.text_content(node).is_some() {
+            tree.set_text_selectable(node, self.selectable);
+        }
+        tree.set_aria_hidden(node, self.semantic_hidden);
+        if self.semantic_role.is_some()
+            || self.semantic_label.is_some()
+            || self.semantic_invalid.is_some()
+            || self.labelled_by.is_some()
+            || self.described_by.is_some()
+        {
+            let mut semantics = tree.authored_semantics(node).cloned().unwrap_or_default();
+            if let Some(role) = self.semantic_role {
+                semantics.role = role;
+            }
+            if let Some(label) = self.semantic_label {
+                semantics.label = label;
+            }
+            if let Some(invalid) = self.semantic_invalid {
+                semantics.flags.set(SemanticsFlags::INVALID, invalid);
+            }
+            if let Some(label) = self.labelled_by {
+                semantics.labelled_by = label;
+            }
+            if let Some(description) = self.described_by {
+                semantics.described_by = description;
+            }
+            tree.node_mut(node)
+                .map_err(tree_error)?
+                .set_semantics(Some(semantics))
+                .map_err(tree_error)?;
+        }
         if self.max_lines.is_some() || self.truncate || tree.node_text_leaf_payload(node).is_some()
         {
             let text = fret_core::omega::TextLeafPayload {
@@ -1088,8 +1727,29 @@ impl Projection {
             transform: self.transform.is_some(),
             gradient,
             motion: self.motion,
+            drag: if visible {
+                DragConfig::from_properties(&self.drag_properties, |_| self.drag_preview)
+            } else {
+                DragConfig::default()
+            },
+            properties: if visible {
+                self.properties.unwrap_or_default()
+            } else {
+                Vec::new()
+            },
         })
     }
+}
+
+fn spacer_horizontal(node: NodeId, tree: &UiTree) -> bool {
+    use fret_core::layout::{ContainerTopology, LayoutAxis};
+    tree.parent(node)
+        .and_then(|parent| tree.style(parent))
+        .is_some_and(|style| match style.topology {
+            Some(ContainerTopology::Col) => false,
+            Some(ContainerTopology::Flow) => style.flow_axis == LayoutAxis::X,
+            _ => true,
+        })
 }
 
 pub(super) fn validate_override(
@@ -1133,6 +1793,21 @@ pub(super) fn validate_override(
 
 pub(super) fn variant(value: vm::ValueRef<'_>, name: &str) -> bool {
     value.as_u64() == Some(blake3_64(name.as_bytes()))
+}
+
+fn authored_name(value: vm::ValueRef<'_>, names: &'static [&'static str]) -> Option<&'static str> {
+    let discriminator = value.as_u64()?;
+    names.iter().copied().find(|name| {
+        let mut hash = fret_loader::Blake3Hasher::new();
+        for (index, segment) in name.split('-').enumerate() {
+            if index != 0 {
+                hash.update(b"_");
+            }
+            hash.update(segment.as_bytes());
+        }
+        let [a, b, c, d, e, f, g, h, ..] = hash.finalize();
+        discriminator == u64::from_le_bytes([a, b, c, d, e, f, g, h])
+    })
 }
 
 pub(super) fn number(value: vm::ValueRef<'_>) -> Option<f32> {
@@ -1220,8 +1895,16 @@ pub(super) fn project_layout_and_paint(
         }
         "row_gap" | "gap_y" => style.row_gap = length(value),
         "column_gap" | "gap_x" => style.column_gap = length(value),
-        "offset_x" => style.offset_x = length(value),
-        "offset_y" => style.offset_y = length(value),
+        "offset_x" | "offset_y" => {
+            let value = value
+                .as_length()
+                .and_then(|length| computed_length(style, length, density));
+            if name == "offset_x" {
+                style.offset_x = value;
+            } else {
+                style.offset_y = value;
+            }
+        }
         "padding" | "pad" | "margin" | "inset" => {
             let edges = if let Some(extent) = length(value) {
                 EdgeInsets::all(extent)
@@ -1379,12 +2062,14 @@ pub(super) fn project_layout_and_paint(
                 value,
                 &[
                     ("opaque", P::Stop),
+                    ("force", P::Stop),
                     ("passthrough", P::IgnoreSelf),
                     ("none", P::IgnoreTree),
                 ],
             )
             .unwrap_or(style.pointer_filter);
         }
+        "stop_propagation" => style.stop_propagation = value.as_bool().unwrap_or_default(),
         "bg" => paint::background(style, value),
         "color" => {
             if let Some(color) = value.as_color() {
@@ -1406,6 +2091,23 @@ pub(super) fn project_layout_and_paint(
                 style.border_width = n.max(0.0);
             }
         }
+        "border_left_width" | "border_right_width" | "border_top_width" | "border_bottom_width" => {
+            let index = match name {
+                "border_left_width" => 0,
+                "border_right_width" => 1,
+                "border_top_width" => 2,
+                _ => 3,
+            };
+            if let Some(Length::Px(n)) = length(value) {
+                style.border_width_overrides[index] = Some(n.max(0.0));
+            }
+        }
+        "border_start_width" | "border_end_width" => {
+            if let Some(Length::Px(n)) = length(value) {
+                style.border_inline_widths[usize::from(name == "border_end_width")] =
+                    Some(n.max(0.0));
+            }
+        }
         "opacity" => {
             if let Some(n) = number(value) {
                 style.opacity = n.clamp(0.0, 1.0);
@@ -1415,6 +2117,40 @@ pub(super) fn project_layout_and_paint(
             if let Some(Length::Px(n)) = length(value) {
                 style.corners = fret_render::Corners::all(n.max(0.0));
             }
+        }
+        "radius_top_start" | "radius_top_end" | "radius_bottom_end" | "radius_bottom_start" => {
+            let index = match name {
+                "radius_top_start" => 0,
+                "radius_top_end" => 1,
+                "radius_bottom_end" => 2,
+                _ => 3,
+            };
+            if let Some(Length::Px(n)) = length(value) {
+                style.logical_corners[index] = Some(n.max(0.0));
+            }
+        }
+        "blend_mode" => {
+            use fret_render::BlendMode as Blend;
+            style.blend_mode = enum_value(
+                value,
+                &[
+                    ("multiply", Blend::Multiply),
+                    ("screen", Blend::Screen),
+                    ("additive", Blend::Additive),
+                    ("darken", Blend::Darken),
+                    ("lighten", Blend::Lighten),
+                    ("subtract", Blend::Subtract),
+                    ("dst_in", Blend::DstIn),
+                ],
+            )
+            .unwrap_or_default();
+        }
+        "isolation" => {
+            style.isolation = if variant(value, "isolate") {
+                fret_render::Isolation::Isolate
+            } else {
+                fret_render::Isolation::Auto
+            };
         }
         "backdrop_blur" => {
             if let Some(Length::Px(n)) = length(value) {

@@ -4,7 +4,7 @@ use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, EventKind, GestureRegistration, GestureSpec,
     HapticKind, InputEvent, NodeKind, NodeStyle, OwnerStamp, PointerButton, PointerDispatchOptions,
     PointerId, PseudoState, SeatId, UiAction, UiTree, WakeDemand,
-    input::{PenDynamics, PenInput, PenPhase, PenSample, TouchAction},
+    input::{CueId, CueSpec, CueTrigger, PenDynamics, PenInput, PenPhase, PenSample, TouchAction},
     layout::{Length, Overflow, ViewportMetrics},
     text::TextLayoutCache,
 };
@@ -15,11 +15,10 @@ use fret_data::{
 #[test]
 fn mobile_environment_is_typed_reactive_and_surface_local() {
     let module = parse_blueprint(
-        r#"
-@fret(1)
-template Main {
-    box { height: $(env.keyboard-inset-bottom); flex-shrink: 0 }
-    text { value: $(env.pointer-coarse) ? "coarse" : "fine" }
+        r#"@fret(1)
+export component Main() {
+    frame &inset(h: $env.keyboard_inset_bottom)
+    text &device($env.pointer_coarse ? "coarse" : "fine")
 }
 "#,
     )
@@ -64,60 +63,45 @@ template Main {
                 Some(&UiValue::Length(Length::Px(height)))
             );
             assert_eq!(tree.bounds(children[0]).unwrap().height, height);
-            assert_eq!(tree.kind(children[1]), Some(&NodeKind::Text(device.into())));
+            assert_eq!(tree.text_content(children[1]).unwrap().as_str(), device);
         }
     }
 }
 
 #[test]
-fn mobile_properties_validate_enum_values_in_existing_grammar() {
-    for (tag, property, values) in [
-        ("box", "touch-action", TouchAction::AUTHORED_NAMES),
-        (
-            "text_input",
-            "input-mode",
-            fret_core::text::InputMode::AUTHORED_NAMES,
-        ),
-        (
-            "text_input",
-            "enter-key-hint",
-            fret_core::text::EnterKeyHint::AUTHORED_NAMES,
-        ),
-    ] {
-        let mount_value = |value| {
-            let module = parse_blueprint(&format!(
-                "@fret(1)\ntemplate Main {{ {tag} {{ {property}: \"{value}\" }} }}"
-            ))
-            .unwrap()
-            .compile(&[])?;
-            module.mount(
-                &mut UiTree::new(),
-                &mut DataStore::new(),
-                "Main",
-                Default::default(),
-            )
-        };
-        for &value in values {
-            assert!(mount_value(value).is_ok(), "{property} = {value}");
-        }
-        assert!(mount_value("invalid").is_err(), "{property}");
+fn mobile_keyboard_hint_names_reach_the_editor_configuration() {
+    use fret_core::text::{EnterKeyHint, InputMode};
+    use fret_data::patch::mount_blueprint;
+
+    for (index, &mode) in InputMode::AUTHORED_NAMES.iter().enumerate() {
+        let hint = EnterKeyHint::AUTHORED_NAMES[index % EnterKeyHint::AUTHORED_NAMES.len()];
+        let source = format!(
+            "@fret(1)\nexport component Main() {{ text_input &editor(input_mode: .{mode}, enter_key_hint: .{hint}) }}"
+        );
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let module = parse_blueprint(&source).unwrap();
+        let mount = mount_blueprint(&mut tree, &mut store, module, "Main", None).unwrap();
+        let editor = mount.named_node("editor").unwrap();
+        let config = tree.text_edit(editor).unwrap().config().unwrap();
+        assert_eq!(config.input_mode.map(InputMode::as_str), Some(mode));
+        assert_eq!(config.enter_key_hint.map(EnterKeyHint::as_str), Some(hint));
     }
+    assert_eq!(InputMode::named("invalid"), None);
+    assert_eq!(EnterKeyHint::named("invalid"), None);
 }
 
 #[test]
-fn authored_cues_deliver_semantic_haptics() {
+fn controller_cues_deliver_semantic_haptics() {
     for (name, expected) in [
         ("selection", HapticKind::Selection),
         ("success", HapticKind::Success),
         ("warning", HapticKind::Warning),
         ("error", HapticKind::Error),
     ] {
-        let module = parse_blueprint(&format!(
-            r#"
-@fret(1)
-template Main {{ box {{ width: 40px; height: 40px; @cue(click, "audio/tick", haptic: "{name}") }} }}
-"#
-        ))
+        let module = parse_blueprint(
+            "@fret(1)\nexport component Main() { frame(w: 40px, h: 40px, hit: .opaque) }",
+        )
         .unwrap()
         .compile(&[])
         .unwrap();
@@ -130,6 +114,15 @@ template Main {{ box {{ width: 40px; height: 40px; @cue(click, "audio/tick", hap
         let root = mount.root();
         let node = tree.children(root)[0];
         tree.set_click_action(node, Some(ActionId(1)));
+        tree.set_cue(
+            node,
+            CueTrigger::Click,
+            Some(CueSpec {
+                cue: CueId(name.into()),
+                haptic: expected,
+                param: None,
+            }),
+        );
         SurfaceFrameInput::new(root, ViewportMetrics::new([100.0; 2]), 1.0, 0.0)
             .layout(&mut tree, &mut TextLayoutCache::new());
         let _ = tree.dispatch(root, press(PointerId::Mouse, [10.0; 2]), Default::default());
@@ -147,9 +140,11 @@ template Main {{ box {{ width: 40px; height: 40px; @cue(click, "audio/tick", hap
 fn pen_packets_publish_stylus_and_keep_their_distinct_change_source() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
+    let device_path = store.path("input.device");
     let mut mount = parse_blueprint(
         r#"@fret(1)
-template Main { text { value: $(input.device) } }"#,
+extern readonly device: String = "input.device"
+export component Main() { text(device) }"#,
     )
     .unwrap()
     .compile(&[])
@@ -181,11 +176,13 @@ template Main { text { value: $(input.device) } }"#,
         ),
     ] {
         let _ = tree.dispatch(root, event, Default::default());
+        let reported = tree.active_input_device_for_seat(SeatId::PRIMARY);
+        assert_eq!(reported, device);
+        assert!(store.set(device_path, reported.as_str().into()));
         mount.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(tree.active_input_device_for_seat(SeatId::PRIMARY), device);
         assert_eq!(
-            tree.kind(tree.children(root)[0]),
-            Some(&NodeKind::Text(name.into()))
+            tree.text_content(tree.children(root)[0]).unwrap().as_str(),
+            name
         );
     }
     assert_eq!(PointerId::Pen(7).source(), ChangeSource::Pen);

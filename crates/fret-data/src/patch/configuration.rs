@@ -16,7 +16,7 @@ use super::reconcile::ActiveProps;
 use super::semantics::LinkIndex;
 use super::style::find_prop;
 use super::{CompiledModule, MountedNode};
-use crate::asset::{binding_uri, texture_id, texture_resolution};
+use crate::asset::{binding_uri, resource_color, texture_id, texture_resolution};
 use crate::blueprint::{SourceSpan, SpanCheck, invalid};
 use crate::sandbox::Checked;
 use crate::store::MountToken;
@@ -47,44 +47,6 @@ pub(super) fn sync_texture_resource(
         fallback_color: changes.prop(id, "fallback-color").and_then(resource_color),
     };
     let _ = tree.set_texture_asset_resource(id, uri, resource);
-}
-
-pub(super) fn patch_texture_resource_binding(
-    tree: &mut UiTree,
-    id: NodeId,
-    name: &str,
-    value: &UiValue,
-) -> Option<bool> {
-    if !matches!(name, "texture" | "fallback-texture" | "fallback-color")
-        || !matches!(
-            tree.kind(id),
-            Some(NodeKind::Sprite { .. } | NodeKind::Viewport { .. })
-        )
-    {
-        return None;
-    }
-    let mut resource = tree.texture_resource(id).copied().unwrap_or_default();
-    match name {
-        "texture" if resource.resolution.is_some() => {
-            resource.resolution = Some(texture_resolution(Some(value)));
-        }
-        "fallback-texture" => resource.fallback_texture = texture_id(value),
-        "fallback-color" => resource.fallback_color = resource_color(value),
-        _ => return None,
-    }
-    let kind_changed = name == "texture"
-        && tree
-            .node_mut(id)
-            .is_ok_and(|mut node| node.apply_property(name, value));
-    let resource_changed = tree.set_texture_resource(id, resource).unwrap_or(false);
-    Some(kind_changed || resource_changed)
-}
-
-fn resource_color(value: &UiValue) -> Option<Color> {
-    match *value {
-        UiValue::Color(color) => Some(color),
-        _ => None,
-    }
 }
 
 impl CompiledModule {
@@ -118,7 +80,7 @@ impl CompiledModule {
     }
 }
 
-pub(super) fn drag_property(name: &str) -> bool {
+pub(crate) fn drag_property(name: &str) -> bool {
     matches!(
         name,
         "draggable"
@@ -137,7 +99,7 @@ pub(super) fn configuration_link(name: &str) -> bool {
 }
 
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct DragConfig {
+pub(crate) struct DragConfig {
     source: Option<DragPayload>,
     target: Option<DropTarget>,
     preview: Option<NodeId>,
@@ -149,6 +111,19 @@ impl DragConfig {
         id: NodeId,
         values: &[(SmolStr, UiValue)],
         links: Option<&LinkIndex>,
+    ) -> Self {
+        Self::from_properties(values, |reference| {
+            if reference.and_then(UiValue::as_str) == Some("self") {
+                Some(id)
+            } else {
+                links?.resolve(tree, id, reference)
+            }
+        })
+    }
+
+    pub(crate) fn from_properties(
+        values: &[(SmolStr, UiValue)],
+        resolve_preview: impl FnOnce(Option<&UiValue>) -> Option<NodeId>,
     ) -> Self {
         let value = |name| find_prop(values, name);
         let source = (value("draggable").and_then(UiValue::as_bool) == Some(true))
@@ -208,14 +183,9 @@ impl DragConfig {
                 allow_ui_descendant,
             })
         });
-        let preview = source.as_ref().and_then(|_| {
-            let reference = value("drag-preview");
-            if reference.and_then(UiValue::as_str) == Some("self") {
-                Some(id)
-            } else {
-                links?.resolve(tree, id, reference)
-            }
-        });
+        let preview = source
+            .as_ref()
+            .and_then(|_| resolve_preview(value("drag-preview")));
         Self {
             source,
             target,
@@ -223,14 +193,14 @@ impl DragConfig {
         }
     }
 
-    pub(super) fn renew_source(&self, tree: &mut UiTree, id: NodeId, owner: Weak<()>) {
+    pub(crate) fn renew_source(&self, tree: &mut UiTree, id: NodeId, owner: Weak<()>) {
         if self.source.is_some() {
             tree.set_owned_drag_source(id, self.source.clone(), owner);
             let _ = tree.set_drag_preview(id, self.preview.map(DragPreview::subtree));
         }
     }
 
-    pub(super) fn apply(&self, tree: &mut UiTree, id: NodeId, previous: &Self, owner: Weak<()>) {
+    pub(crate) fn apply(&self, tree: &mut UiTree, id: NodeId, previous: &Self, owner: Weak<()>) {
         if self.source != previous.source {
             tree.set_owned_drag_source(id, self.source.clone(), owner.clone());
         }
@@ -244,6 +214,9 @@ impl DragConfig {
 }
 
 fn unsigned(value: &UiValue) -> Option<u64> {
+    if let UiValue::U64(value) = value {
+        return Some(*value);
+    }
     value
         .as_i64()
         .and_then(|number| number.try_into().ok())

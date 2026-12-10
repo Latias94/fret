@@ -45,6 +45,7 @@ pub(super) struct Pools {
     pub(super) imports: BTreeMap<u16, ImportedTokenSlotDesc>,
     pub(super) schema_count: u16,
     pub(super) counts: PoolRelocationBase,
+    pub(super) text_styles: Vec<fret_loader::TextStyleTokenSlots>,
 }
 
 impl Pools {
@@ -95,7 +96,7 @@ impl Pools {
                 return Err(TOKEN_ABI);
             }
             for _ in 0..schema.count(4)? {
-                let (slot, token) = read_token(&mut r, bundle, allow_hdr)?;
+                let (slot, token) = read_token(&mut r, bundle, allow_hdr, &mut pools.text_styles)?;
                 if pools.tokens.insert((id, slot), token).is_some() {
                     return Err(TOKEN_ABI);
                 }
@@ -111,7 +112,7 @@ impl Pools {
             let mut values = BTreeMap::new();
             let mut diff = 0;
             for _ in 0..theme.count(8)? {
-                let (id, token) = read_token(&mut r, bundle, allow_hdr)?;
+                let (id, token) = read_token(&mut r, bundle, allow_hdr, &mut pools.text_styles)?;
                 let tag = if bundle.header().role == BundleRole::Mod && schema == IMPORT_SCHEMA {
                     pools.imports.get(&id).map(|imp| imp.expected_type_tag)
                 } else {
@@ -204,15 +205,16 @@ impl Pools {
     pub(super) fn relocate_imports(
         &self,
         host: &Self,
+        bundle: &OmegaBundle,
     ) -> Result<BTreeMap<u16, Address>, LoadError> {
         self.imports
             .iter()
             .map(|(&id, desc)| {
                 let &(address, tag, abi) =
                     host.exported.get(&desc.slot_path_hash).ok_or(TOKEN_ABI)?;
-                // The ROM type table contains slot shapes, but no nominal ABI spelling.
-                // An imported enum must have an independently verifiable type identity.
-                fret_loader::verify_imported_token_slot(*desc, tag, abi, |_| None)?;
+                fret_loader::verify_imported_token_slot(*desc, tag, abi, |ty| {
+                    bundle.token_enum_hash(ty)
+                })?;
                 Ok((id, address))
             })
             .collect()
@@ -273,6 +275,7 @@ fn read_token(
     r: &mut Reader<'_>,
     bundle: &OmegaBundle,
     allow_hdr: bool,
+    text_styles: &mut Vec<fret_loader::TextStyleTokenSlots>,
 ) -> Result<(u16, Token), LoadError> {
     let header = r.record(4)?;
     let tag = header.byte(2)?;
@@ -280,13 +283,32 @@ fn read_token(
         return Err(TOKEN_ABI);
     }
     let raw = r.record(16)?;
-    let words = [raw.word(0)?, raw.word(4)?, raw.word(8)?, raw.word(12)?];
+    let mut words = [raw.word(0)?, raw.word(4)?, raw.word(8)?, raw.word(12)?];
     if tag == 0 {
         verify_static_rgba_slot(words.map(f32::from_bits), bundle.header().role, allow_hdr)?;
     }
     if tag == 12 {
-        // The validated typography pool owns the expanded TextStyle values.
-        r.take(3, 16)?;
+        let mut slots = [words, [0; 4], [0; 4], [0; 4]];
+        for slot in &mut slots[1..] {
+            let row = r.record(16)?;
+            *slot = [row.word(0)?, row.word(4)?, row.word(8)?, row.word(12)?];
+        }
+        let style = fret_loader::TextStyleTokenSlots::decode_verify_and_relocate(
+            slots,
+            bundle.font_count(),
+            u32::MAX,
+            &PoolRelocationBase::default(),
+            bundle.header().role,
+            |id| bundle.locale(id).map(|_| id),
+            |id| bundle.calc_flags(id),
+        )?;
+        words = [
+            u32::try_from(text_styles.len()).map_err(|_| QUOTA)?,
+            0,
+            0,
+            0,
+        ];
+        text_styles.push(style);
     }
     if tag == 9 && bundle.string(words[0]).is_none() {
         return Err(TOKEN_ABI);

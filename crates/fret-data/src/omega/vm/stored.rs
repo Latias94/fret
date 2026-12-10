@@ -135,7 +135,8 @@ impl<'a> Encoder<'_, 'a> {
         };
         let [a, b] = span.style;
         let (a, b) = (style(a)?, style(b)?);
-        Ok(list([self.text(span.text)?, a, b]))
+        let size = span.inline_size.map_or(UiValue::Null, UiValue::Vec2);
+        Ok(list([self.text(span.text)?, a, b, size]))
     }
 
     fn value(&mut self, slot: ValSlot<'a>, depth: usize) -> VmResult<UiValue> {
@@ -358,12 +359,18 @@ pub(super) fn decode_gradient(value: &UiValue, scope: Scope<'_>) -> VmResult<Gra
 }
 
 pub(super) fn decode_span(value: &UiValue) -> VmResult<Span<'_>> {
-    let [UiValue::Str(text), a, b] = values(value)? else {
+    let [UiValue::Str(text), a, b, size] = values(value)? else {
         return Err(VmFault::Type);
+    };
+    let inline_size = match size {
+        UiValue::Null => None,
+        UiValue::Vec2(size) if size.iter().all(|n| n.is_finite() && *n > 0.0) => Some(*size),
+        _ => return Err(VmFault::Type),
     };
     Ok(Span {
         text: Text::Borrowed(text),
         style: [SpanStyle::Stored(a), SpanStyle::Stored(b)],
+        inline_size,
     })
 }
 
