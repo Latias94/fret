@@ -18,6 +18,10 @@ export struct GraphViewState {
     lod: String = "full"
     zoom: Number = 1
     selection_count: u64 = 0u64
+    active_descendant: u64? = null
+    active_descendant_name: String? = null
+    active_port: GraphPortRef? = null
+    active_port_name: String? = null
     hovered_port: GraphPortRef? = null
     preview: GraphConnectionPreview? = null
 }

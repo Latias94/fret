@@ -344,16 +344,38 @@ fn select_keeps_a_disabled_selection_and_its_checkmark_while_navigation_skips_it
     let cedar = option(&ui, "Cedar");
     active(&ui, trigger, Some(birch));
     let contents = ui.tree.children(birch).to_vec();
+    let aster_contents = ui.tree.children(aster).to_vec();
     assert_eq!(
         contents.len(),
         2,
-        "selected option renders its label and icon"
+        "selected option renders its label and checkmark container"
     );
-    assert_eq!(ui.tree.children(aster).len(), 1);
+    assert_eq!(
+        aster_contents.len(),
+        2,
+        "unselected option keeps stable label + checkmark structure without DOM churn"
+    );
+    let birch_check = contents[1];
+    let aster_check = aster_contents[1];
+    assert_eq!(
+        ui.tree.state_attr(birch_check, "data-visual-selected"),
+        Some("true")
+    );
+    assert_eq!(ui.tree.style(birch_check).unwrap().opacity, 1.0);
+    assert_eq!(
+        ui.tree.state_attr(aster_check, "data-visual-selected"),
+        None
+    );
+    assert_eq!(ui.tree.style(aster_check).unwrap().opacity, 0.0);
 
     set(&mut ui, "locked", true);
     assert_eq!(option(&ui, "Birch"), birch);
     assert_eq!(ui.tree.children(birch), contents);
+    assert_eq!(
+        ui.tree.state_attr(birch_check, "data-visual-selected"),
+        Some("true")
+    );
+    assert_eq!(ui.tree.style(birch_check).unwrap().opacity, 1.0);
     let native = Projection::new(&ui);
     assert_eq!(native.node(birch).is_selected(), Some(true));
     assert!(native.node(birch).is_disabled());
