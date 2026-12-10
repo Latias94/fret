@@ -6,8 +6,7 @@ use fret_base::{
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, InputRoutePolicy, KeyCode, KeyStroke,
-    NavDirection, NodeId, NodeKind, PointerButton, PointerId, PseudoState, SeatId, UiAction,
-    UiTree,
+    NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
     input::{GestureSpec, InputRoutingVerdict, PointerPhase},
     layout::{LayoutPass, ViewportMetrics},
     semantics::{
@@ -19,273 +18,119 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const RACK: &str = r#"
 @fret(1)
-
-action strike(Value) = "strike"
+action strike(String) = "strike"
+extern powered: Bool
+extern initial_filters: List<String>
+extern route: String
 action seal() = "seal"
 action wrench() = "wrench"
 action route_change() = "route_change"
-template SignalRack {
-    box {
-        flex-direction: "column"
+export component SignalRack() {
+    col {
         base_button {
             on press => emit strike("signal")
-            box {
-                height: 32px
-                box &lever @part(trigger) {
-                    key: "lever"
-                    class: "handle"
-                    width: 88px
-                    height: 32px
-                }
+            row(h: 32px) {
+                row &lever(key: "lever", w: 88px, h: 32px) as export part trigger
             }
         }
-        hold_button {
+        hold_button(hold_duration: 400ms, cancel_threshold: 6px) {
             on press => emit seal()
-            hold-duration: 400ms
-            cancel-threshold: 6
-            box @part(trigger) {
-                id: "seal-pad"
-                test-id: "seal-pad"
-                height: 34px
-                width: 100px
-                aria-label: "Seal"
+            row(
+                key: "seal-pad",
+                h: 34px,
+                w: 100px,
+                a11y_label: "Seal",
+            ) as export part trigger
+        }
+        switch &circuit(value <=> powered) {
+            row &wire(key: "wire", h: 30px, a11y_label: "Power") as export part trigger
+        }
+        checkbox &latch(default_value: null) {
+            text &lock("Latch", key: "lock", h: 30px) as export part trigger
+        }
+        checkbox_group &filters(key: "filters", default_value: initial_filters) {
+            text("All", key: "all-filters", h: 27px) as export part trigger
+            row(h: 28px) {
+                text("Lime", key: "lime-chip", item_key: "lime", w: 80px) as export part item
+                text("Ash", key: "ash-chip", item_key: "ash", w: 80px) as export part item
+                text(
+                    "Clay",
+                    key: "clay-chip",
+                    item_key: "clay",
+                    w: 80px,
+                    disabled: true,
+                ) as export part item
             }
         }
-        switch &circuit {
-            value <=> powered
-            box &wire @part(trigger) {
-                key: "wire"
-                height: 30px
-                aria-label: "Power"
-            }
-        }
-        checkbox &latch {
-            default-value: null
-            text &lock @part(trigger) {
-                key: "lock"
-                value: "Latch"
-                height: 30px
-            }
-        }
-        checkbox_group &filters {
-            key: "filters"
-            default-value: initial_filters
-            text @part(trigger) {
-                id: "all-filters"
-                value: "All"
-                height: 27px
-            }
-            box {
-                flex-direction: "row"
-                height: 28px
-                text @part(item) {
-                    id: "lime-chip"
-                    value: "Lime"
-                    item-key: "lime"
-                    width: 80px
-                }
-                text @part(item) {
-                    id: "ash-chip"
-                    value: "Ash"
-                    item-key: "ash"
-                    width: 80px
-                }
-                text @part(item) {
-                    id: "clay-chip"
-                    value: "Clay"
-                    item-key: "clay"
-                    width: 80px
-                    disabled: true
-                }
-            }
-        }
-        radio_group &routes {
-            key: "routes"
-            orientation: "horizontal"
-            direction: "rtl"
-            value: route
+        radio_group &routes(key: "routes", orientation: "horizontal", direction: .rtl, value: route) {
             on change => emit route_change()
-            box {
-                flex-direction: "row"
-                height: 34px
-                text @part(item) {
-                    id: "canal-pad"
-                    value: "Canal"
-                    item-key: "canal"
-                    width: 80px
-                }
-                text @part(item) {
-                    id: "hill-pad"
-                    value: "Hill"
-                    item-key: "hill"
-                    width: 80px
-                    disabled: true
-                }
-                text @part(item) {
-                    id: "harbor-pad"
-                    value: "Harbor"
-                    item-key: "harbor"
-                    width: 80px
-                }
-                text @part(item) {
-                    id: "forest-pad"
-                    value: "Forest"
-                    item-key: "forest"
-                    width: 80px
-                }
+            row(h: 34px) {
+                text("Canal", key: "canal-pad", item_key: "canal", w: 80px) as export part item
+                text("Hill", key: "hill-pad", item_key: "hill", w: 80px, disabled: true) as export part item
+                text("Harbor", key: "harbor-pad", item_key: "harbor", w: 80px) as export part item
+                text("Forest", key: "forest-pad", item_key: "forest", w: 80px) as export part item
             }
         }
-        toggle_group &marks {
-            key: "marks"
-            multiple: true
-            allow-empty: false
-            box {
-                flex-direction: "row"
-                height: 34px
-                text @part(item) {
-                    id: "pin-pad"
-                    value: "Pin"
-                    item-key: "pin"
-                    width: 80px
-                }
-                text @part(item) {
-                    id: "flag-pad"
-                    value: "Flag"
-                    item-key: "flag"
-                    width: 80px
-                }
+        toggle_group &marks(key: "marks", multiple: true, allow_empty: false) {
+            row(h: 34px) {
+                text("Pin", key: "pin-pad", item_key: "pin", w: 80px) as export part item
+                text("Flag", key: "flag-pad", item_key: "flag", w: 80px) as export part item
             }
         }
-        toggle_group &marker {
-            key: "marker"
-            text @part(item) {
-                id: "dot-pad"
-                value: "Dot"
-                item-key: "dot"
-                height: 27px
-            }
+        toggle_group &marker(key: "marker") {
+            text("Dot", key: "dot-pad", item_key: "dot", h: 27px) as export part item
         }
-        toolbar &bench {
-            key: "bench"
-            orientation: "vertical"
-            box {
-                flex-direction: "column"
-                button @part(item) {
-                    id: "wrench-pad"
-                    value: "Wrench"
-                    height: 30px
+        toolbar &bench(key: "bench", orientation: "vertical") {
+            col {
+                button(key: "wrench-pad", value: "Wrench", h: 30px) as export part item {
                     on click => emit wrench()
                 }
-                button @part(item) {
-                    id: "clamp-pad"
-                    value: "Clamp"
-                    height: 30px
-                }
-                toggle &lathe @part(item) {
-                    key: "lathe"
-                    text @part(trigger) {
-                        id: "lathe-pad"
-                        value: "Lathe"
-                        height: 30px
-                    }
+                button(key: "clamp-pad", value: "Clamp", h: 30px) as export part item
+                toggle &lathe(key: "lathe") as export part item {
+                    text("Lathe", key: "lathe-pad", h: 30px) as export part trigger
                 }
             }
         }
-        button {
-            id: "exit-pad"
-            value: "Exit"
-            height: 30px
-        }
+        button(key: "exit-pad", value: "Exit", h: 30px)
     }
 }
 "#;
 
 const LEDGER: &str = r#"
 @fret(1)
-
 action archive() = "archive"
-template LedgerPage {
-    box {
-        flex-direction: "column"
-        form &ledger {
-            key: "ledger"
+extern frozen: Bool
+extern host_error: String?
+extern weight: Number
+export component LedgerPage() {
+    col {
+        form &ledger(key: "ledger") {
             on submit => emit archive()
-            box {
-                flex-direction: "column"
-                fieldset &details {
-                    disabled: frozen
-                    flex-direction: "column"
-                    text &heading @part(label) {
-                        value: "Record"
-                    }
-                    field &origin {
-                        key: "origin"
-                        required: true
-                        required-message: "Name the origin"
-                        box {
-                            flex-direction: "column"
-                            text @part(label) {
-                                id: "origin-label"
-                                value: "Origin"
-                            }
-                            text_input @part(input) {
-                                id: "origin-editor"
-                                height: 34px
-                                width: 240px
-                            }
-                            text @part(error) {
-                                id: "origin-error"
-                                value: ""
-                                height: 24px
-                            }
+            col {
+                fieldset &details(disabled: frozen) {
+                    text &heading("Record") as export part label
+                    field &origin(key: "origin", required: true, required_message: "Name the origin") {
+                        col {
+                            text("Origin", key: "origin-label") as export part label
+                            text_input(key: "origin-editor", h: 34px, w: 240px) as export part input
+                            text("", key: "origin-error", h: 24px) as export part error
                         }
                     }
-                    field &destination {
-                        required: true
-                        text_input @part(input) {
-                            id: "destination-editor"
-                            height: 34px
-                            width: 240px
-                        }
-                        text @part(error) {
-                            id: "destination-error"
-                            value: ""
-                            height: 24px
-                        }
+                    field &destination(required: true) {
+                        text_input(key: "destination-editor", h: 34px, w: 240px) as export part input
+                        text("", key: "destination-error", h: 24px) as export part error
                     }
-                    field &amount {
-                        key: "amount"
-                        error: host_error
-                        box @part(input) {
-                            drag_number &weight {
-                                key: "weight"
-                                value <=> weight
-                                min: 0
-                                max: 100
-                                text_input @part(input) {
-                                    id: "weight-editor"
-                                    height: 34px
-                                    width: 240px
-                                }
+                    field &amount(key: "amount", error: host_error) {
+                        row as export part input {
+                            drag_number &weight(key: "weight", value <=> weight, minimum: 0, maximum: 100) {
+                                text_input(key: "weight-editor", h: 34px, w: 240px) as export part input
                             }
                         }
-                        text @part(error) {
-                            id: "weight-error"
-                            value: ""
-                            height: 24px
-                        }
+                        text("", key: "weight-error", h: 24px) as export part error
                     }
                 }
-                box @part(trigger) {
-                    id: "archive-pad"
-                    class: "stamp"
-                    height: 32px
-                    aria-label: "Archive"
-                }
-                box &divider {
-                    key: "divider"
-                    height: 16px
-                }
+                row(key: "archive-pad", h: 32px, a11y_label: "Archive") as export part trigger
+                row &divider(key: "divider", h: 16px)
             }
         }
     }
@@ -310,6 +155,8 @@ impl Harness {
             ("weight", UiValue::F64(25.0)),
             ("host_error", UiValue::Null),
             ("frozen", UiValue::Bool(false)),
+            ("pending", UiValue::Bool(true)),
+            ("subject", UiValue::from("")),
         ] {
             let path = store.path(path);
             let _ = store.set(path, value);
@@ -336,7 +183,7 @@ impl Harness {
         self.mount
             .live_nodes()
             .find(|&node| {
-                self.tree.key(node) == Some(key)
+                crate::fixture::matches_key(&self.tree, &self.store, &self.mount, node, key)
                     || self
                         .tree
                         .semantic_node(node)
@@ -505,10 +352,7 @@ fn trigger_uses_core_press_and_keyboard_activation_once() {
     assert_eq!(ui.action_count("strike"), 1);
     assert_eq!(ui.semantics("lever").role, SemanticsRole::Button);
     let mut disabled = Harness::new(
-        &RACK.replace(
-            "on press => emit strike(\"signal\")",
-            "on press => emit strike(\"signal\"); disabled: true",
-        ),
+        &RACK.replace("base_button {", "base_button(disabled: true) {"),
         "SignalRack",
     );
     disabled.pointer("lever", true);
@@ -528,12 +372,9 @@ fn loading_button_keeps_focus_and_blocks_pointer_keyboard_and_semantic_activatio
     let mut ui = Harness::new(
         r#"@fret(1)
 action save() = "save"
-template SaveButton {
-    base_button {
-        test-id: "save"
-        loading: pending
-        width: 100px
-        height: 32px
+extern pending: Bool
+export component SaveButton() {
+    base_button(key: "save", loading: pending, w: 100px, h: 32px) {
         on press => emit save()
     }
 }"#,
@@ -799,26 +640,11 @@ fn secondary_press_retires_the_hold_before_context_input() {
 #[test]
 fn touch_switch_yields_vertical_pan_and_uses_inherited_direction() {
     let source = r#"@fret(1)
-template SwitchPage {
-    scroll_view &viewport {
-        key: "viewport"
-        direction: "@DIRECTION@"
-        scroll-axis: "vertical"
-        width: 180px
-        height: 150px
-        col {
-            width: 180px
-            height: 400px
-            flex-shrink: 0
-            padding-top: 35px
-            switch &switch {
-                key: "switch"
-                default-value: false
-                box @part(trigger) {
-                    test-id: "switch-trigger"
-                    width: 180px
-                    height: 40px
-                }
+export component SwitchPage() {
+    scroll_view &viewport(key: "viewport", direction: .@DIRECTION@, axis: .y, w: 180px, h: 150px) {
+        col(w: 180px, h: 400px, pad_top: 35px) {
+            switch &switch(key: "switch", default_value: false) {
+                row(key: "switch-trigger", w: 180px, h: 40px) as export part trigger
             }
         }
     }
@@ -1013,15 +839,21 @@ fn roving_groups_skip_disabled_items_and_toolbar_remembers_focus() {
 fn toggle_group_publishes_typed_keys_in_authored_order() {
     let source = RACK
         .replace(
-            "action wrench()",
-            "action mark(Value) = \"mark\"\naction wrench()",
+            "export component SignalRack()",
+            r#"action mark(List<RowKey>) = "mark"
+extern selected_marks: List<RowKey>
+component MarkGroup(selected: List<RowKey>) wraps headless::ToggleGroup {
+    event change(List<RowKey>)
+    toggle_group(key: "marks", multiple: true, allow_empty: false, value: selected) { slot }
+}
+export component SignalRack()"#,
         )
         .replace(
-            "key: \"marks\"\n            multiple: true",
-            "key: \"marks\"\n            value: selected_marks\n            on change(value) => emit mark(value)\n            multiple: true",
+            r#"toggle_group &marks(key: "marks", multiple: true, allow_empty: false) {"#,
+            "MarkGroup(selected: selected_marks) { on change(value) => emit mark(value)",
         )
-        .replace("item-key: \"pin\"", "item-key: 1u64")
-        .replace("item-key: \"flag\"", "item-key: \"1\"");
+        .replace("item_key: \"pin\"", "item_key: 1u64")
+        .replace("item_key: \"flag\"", "item_key: \"1\"");
     let mut ui = Harness::new(&source, "SignalRack");
     let initial = list(&["1"]);
     ui.set("selected_marks", initial.clone());
@@ -1072,7 +904,7 @@ fn disabling_or_removing_a_selected_item_recovers_within_its_roving_group() {
 
 #[test]
 fn read_only_select_all_reflects_selection_and_keeps_activation_disabled() {
-    let source = RACK.replace("default-value: initial_filters", "value: initial_filters");
+    let source = RACK.replace("default_value: initial_filters", "value: initial_filters");
     let mut ui = Harness::new(&source, "SignalRack");
     assert!(
         ui.semantics("all-filters")
@@ -1105,7 +937,7 @@ fn radio_and_segmented_items_project_set_positions_in_authored_order() {
 
 #[test]
 fn choice_space_arms_on_down_and_cancels_even_when_focus_returns_before_up() {
-    let source = RACK.replace("value <=> powered", "default-value: powered");
+    let source = RACK.replace("value <=> powered", "default_value: powered");
     let mut ui = Harness::new(&source, "SignalRack");
     for (target, other) in [
         ("wire", "lock"),
@@ -1239,20 +1071,10 @@ fn disabled_fieldset_preserves_host_errors_and_excludes_disabled_fields_from_sub
 fn standalone_field_shows_required_error_after_user_clears_text() {
     let source = r#"
 @fret(1)
-
-template Ticket {
-    field &subject {
-        key: "subject"
-        required: true
-        text_input @part(input) {
-            id: "subject-input"
-            width: 180px
-            height: 34px
-        }
-        text @part(error) {
-            id: "subject-error"
-            value: ""
-        }
+export component Ticket() {
+    field &subject(key: "subject", required: true) {
+        text_input(key: "subject-input", w: 180px, h: 34px) as export part input
+        text("", key: "subject-error") as export part error
     }
 }
 "#;
@@ -1275,34 +1097,30 @@ template Ticket {
 
 const TEXT_FIELD: &str = r#"
 @fret(1)
-
 action rename(String) = "rename"
-template Ticket {
-    field &subject {
-        key: "subject"
-        @PORT@
-        required: true
-        text_input @part(input) {
-            id: "subject-input"
-            width: 180px
-            height: 34px
-            select-all-on-focus: true
-        }
-        text @part(error) {
-            id: "subject-error"
-            value: ""
-        }
+extern subject: String
+component SubjectField() wraps headless::Field {
+    event change(String)
+    field &subject(key: "subject", @PORT@, required: true) {
+        text_input(key: "subject-input", w: 180px, h: 34px, select_all_on_focus: true) as export part input
+        text(key: "subject-error") as export part error
     }
+}
+export component Ticket() {
+    SubjectField { @HANDLER@ }
 }
 "#;
 
 #[test]
 fn local_and_host_text_fields_use_the_same_draft_and_commit_path() {
     for (port, local) in [
-        (r#"default-value: "Initial""#, true),
-        (r#"value <=> subject using enter"#, false),
+        (r#"default_value: "Initial""#, true),
+        (r#"value <=> subject using .enter"#, false),
     ] {
-        let mut ui = Harness::new(&TEXT_FIELD.replace("@PORT@", port), "Ticket");
+        let mut ui = Harness::new(
+            &TEXT_FIELD.replace("@PORT@", port).replace("@HANDLER@", ""),
+            "Ticket",
+        );
         if !local {
             ui.set("subject", "Initial".into());
         }
@@ -1347,7 +1165,7 @@ fn local_and_host_text_fields_use_the_same_draft_and_commit_path() {
                 },
             ));
             assert!(
-                matches!(ui.tree.kind(ui.node("subject-input")), Some(NodeKind::Text(text)) if text == "Canonical")
+                matches!(ui.tree.text_content(ui.node("subject-input")), Some(fret_core::text::TextContent::Plain(text)) if text == "Canonical")
             );
             ui.set("subject", "Canonical".into());
             assert_eq!(
@@ -1361,10 +1179,9 @@ fn local_and_host_text_fields_use_the_same_draft_and_commit_path() {
 
 #[test]
 fn controlled_text_rejection_restores_the_submitted_draft_and_reason() {
-    let source = TEXT_FIELD.replace(
-        "@PORT@",
-        r#"value: subject; on change(v) => emit rename(v)"#,
-    );
+    let source = TEXT_FIELD
+        .replace("@PORT@", "value: subject")
+        .replace("@HANDLER@", "on change(v) => emit rename(v)");
     let mut ui = Harness::new(&source, "Ticket");
     ui.set("subject", "Initial".into());
     ui.focus("subject-input");
@@ -1495,7 +1312,7 @@ fn nested_write_rejection_displays_inline_without_retiring_draft_or_focus() {
         Some("This record is locked")
     );
     assert!(
-        matches!(ui.tree.kind(ui.node("weight-error")), Some(NodeKind::Text(text)) if text == "This record is locked")
+        matches!(ui.tree.text_content(ui.node("weight-error")), Some(fret_core::text::TextContent::Plain(text)) if text == "This record is locked")
     );
 }
 
@@ -1556,7 +1373,7 @@ fn enter_confirms_the_field_before_the_form_can_submit() {
     ui.key(KeyCode::Enter);
     assert_eq!(ui.action_count("archive"), 1);
 
-    let source = source.replace("value <=> weight", "default-value: 25");
+    let source = source.replace("value <=> weight", "default_value: 25");
     let mut ui = Harness::new(&source, "LedgerPage");
     ui.focus("weight-editor");
     let editor = ui.node("weight-editor");
@@ -1610,8 +1427,8 @@ fn invalid_part_cardinality_rejects_the_replacement_skin_without_detaching_live_
     ui.focus("origin-editor");
     let editor = ui.node("origin-editor");
     let source = LEDGER.replace(
-        "text_input @part(input) {\n                                id: \"origin-editor\"",
-        "text_input @part(decoration) {\n                                id: \"origin-editor\"",
+        r#"text_input(key: "origin-editor", h: 34px, w: 240px) as export part input"#,
+        r#"text_input(key: "origin-editor", h: 34px, w: 240px) as export part decoration"#,
     );
     let error = ui
         .runtime
@@ -1636,8 +1453,9 @@ fn invalid_part_cardinality_rejects_the_replacement_skin_without_detaching_live_
     assert_eq!(ui.node("origin-editor"), editor);
 
     let source = LEDGER.replace(
-        "text @part(label) {\n                                id: \"origin-label\"",
-        "text(\"Duplicate\") @part(label)\n                            text @part(label) {\n                                id: \"origin-label\"",
+        r#"text("Origin", key: "origin-label") as export part label"#,
+        r#"text("Duplicate") as export part label
+                            text("Origin", key: "origin-label") as export part label"#,
     );
     let error = ui
         .runtime

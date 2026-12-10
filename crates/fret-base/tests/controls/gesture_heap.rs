@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use std::sync::{Arc, Mutex};
 
 use allocation_counter::measure;
@@ -47,11 +49,13 @@ fn measure_dispatch(unrelated: usize) -> [usize; 4] {
             parse_blueprint(
                 r#"
 @fret(1)
-template Main {
-    drag_number {
-        value <=> amount
-        box @part(handle) { key: "handle"; width: 120px; height: 30px; }
-        text_input @part(input) { width: 48px; height: 30px; }
+extern amount: Number
+export component Main() {
+    drag_number(value <=> amount) {
+        row {
+            row(key: "handle", w: 120px, h: 30px) as export part handle
+            text_input(w: 48px, h: 30px) as export part input
+        }
     }
 }
 "#,
@@ -63,7 +67,7 @@ template Main {
         .unwrap();
     let root = mount.root();
     tree.layout(LayoutPass::new(ViewportMetrics::new([320.0, 120.0])));
-    let handle = tree.find_by_key(root, "handle").unwrap();
+    let handle = find_by_key(&tree, &store, &mount, root, "handle").unwrap();
     register_unrelated_taps(&mut tree, root, unrelated);
     assert!(tree.routing_trace().is_none() && tree.diagnostic_sink().is_none());
 

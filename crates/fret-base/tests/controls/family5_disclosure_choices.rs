@@ -1,3 +1,5 @@
+use crate::fixture::{find_by_key, seed_externs};
+
 use std::time::Duration;
 
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, WriteOutcome};
@@ -5,76 +7,49 @@ use fret_core::{
     ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
     PointerId, PseudoState, SeatId, UiAction, UiTree,
     input::PointerCapture,
-    layout::{LayoutPass, Length, ViewportMetrics},
+    layout::{AxisSizing, LayoutPass, Length, ViewportMetrics},
     text::TextLayoutCache,
 };
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const TABS: &str = r#"
 @fret(1)
-
-state first: String = "a"
-state middle: Bool = true
-state disabled: Bool = false
-state active: String = "b"
-action close(RowKey) = "close"
-action select(Value?) = "select"
-template Main {
-    box {
-        flex-direction: "column"
-        button &before { key: "before";
-            value: "Before"
-            width: 100px
-            height: 30px
+extern first: String
+extern middle: Bool
+extern disabled: Bool
+extern active: String
+action close(String) = "close"
+action select(String?) = "select"
+component SelectableTabs() wraps headless::Tabs {
+    event close(key: String)
+    event change(String?)
+    tabs &tabs(key: "tabs", activation: "manual", value: active) {
+        col {
+            row(h: 30px) as export part strip {
+                row &a(key: "a", item_key: first, closable: true, hit: .opaque, w: 80px, h: 30px) as export part tab
+                if middle {
+                    row &b(key: "b", item_key: "b", w: 80px, h: 30px, disabled: disabled) as export part tab {
+                        row(key: "close-b", item_key: "b", w: 24px, h: 24px) as export part close
+                    }
+                }
+                row &c(key: "c", item_key: "c", w: 80px, h: 30px) as export part tab
+            }
+            if middle {
+                row &panel(key: "panel", item_key: "b") as export part panel {
+                    button &inside(key: "inside", value: "Inside", w: 100px, h: 30px)
+                }
+            }
         }
-        tabs &tabs { key: "tabs";
-            activation: "manual"
-            value: active
+    }
+}
+export component Main() {
+    col {
+        button &before(key: "before", value: "Before", w: 100px, h: 30px)
+        SelectableTabs &tabs {
             on change(value) => emit select(value)
-            on close(request) => emit close(request.key)
-            box @part(strip) {
-                height: 30px
-                box &a @part(tab) { key: "a";
-                    item-key: first
-                    width: 80px
-                    height: 30px
-                }
-                if (middle) {
-                    box &b @part(tab) { key: "b";
-                        item-key: "b"
-                        width: 80px
-                        height: 30px
-                        disabled: disabled
-                        box @part(close) {
-                            id: "close-b"
-                            item-key: "b"
-                            width: 24px
-                            height: 24px
-                        }
-                    }
-                }
-                box &c @part(tab) { key: "c";
-                    item-key: "c"
-                    width: 80px
-                    height: 30px
-                }
-            }
-            if (middle) {
-                box &panel @part(panel) { key: "panel";
-                    item-key: "b"
-                    button &inside { key: "inside";
-                        value: "Inside"
-                        width: 100px
-                        height: 30px
-                    }
-                }
-            }
+            on close(key: closed) => emit close(closed)
         }
-        button &after { key: "after";
-            value: "After"
-            width: 100px
-            height: 30px
-        }
+        button &after(key: "after", value: "After", w: 100px, h: 30px)
     }
 }
 "#;
@@ -92,6 +67,31 @@ impl Ui {
         let blueprint = parse_blueprint(source).unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
+        seed_externs(
+            &mut store,
+            source,
+            &[
+                ("first", "a".into()),
+                ("middle", true.into()),
+                ("disabled", false.into()),
+                ("active", "b".into()),
+                ("removed", false.into()),
+                ("blocked", false.into()),
+                ("alive", true.into()),
+                ("axis", "horizontal".into()),
+                ("multiple", true.into()),
+                ("radio_value", "first".into()),
+                ("switch_value", true.into()),
+                ("locked", false.into()),
+                ("open", true.into()),
+                ("extra", false.into()),
+                ("delay", UiValue::F64(60.0)),
+            ],
+        );
+        if source == CHOICES {
+            let locked = store.find_path("locked").unwrap();
+            assert!(store.set(locked, true.into()));
+        }
         let mut runtime = BaseRuntime::default();
         let mount = runtime
             .mount(&mut tree, &mut store, blueprint, "Main", Default::default())
@@ -115,14 +115,11 @@ impl Ui {
     }
 
     fn node(&self, key: &str) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), key).unwrap()
+        find_by_key(&self.tree, &self.store, &self.mount, self.mount.root(), key).unwrap()
     }
 
     fn set(&mut self, name: &str, value: UiValue) {
-        let path = self
-            .store
-            .find_path(&self.mount.namespace().qualify(name))
-            .unwrap();
+        let path = self.store.find_path(name).unwrap();
         let _ = self.store.set(path, value);
         self.runtime
             .flush(&mut self.tree, &mut self.store, &mut self.mount)
@@ -215,17 +212,15 @@ impl Ui {
 
 #[test]
 fn tab_removal_skips_an_unavailable_successor_and_supersedes_its_receipt() {
-    let source = TABS.replace("@fret(1)", "@fret(1)\nstate removed: Bool = false\nstate blocked: Bool = false").replace(
-        "box &c @part(tab) { key: \"c\";\n                    item-key: \"c\"\n                    width: 80px\n                    height: 30px\n                }",
-        r#"box &c @part(tab) { key: "c";
-                    item-key: "c"
-                    when: !removed
-                    disabled: blocked
-                    width: 80px
-                    height: 30px
-                }
-                box &d @part(tab) { key: "d"; item-key: "d"; width: 80px; height: 30px }"#,
-    );
+    let source = TABS
+        .replace("@fret(1)", "@fret(1)\nextern removed: Bool\nextern blocked: Bool")
+        .replace(
+            r#"row &c(key: "c", item_key: "c", w: 80px, h: 30px) as export part tab"#,
+            r#"if !removed {
+                row &c(key: "c", item_key: "c", disabled: blocked, w: 80px, h: 30px) as export part tab
+            }
+            row &d(key: "d", item_key: "d", w: 80px, h: 30px) as export part tab"#,
+        );
     for unavailable in ["removed", "blocked"] {
         for sequential in [false, true] {
             for focused in ["b", "close-b", "inside"] {
@@ -244,10 +239,7 @@ fn tab_removal_skips_an_unavailable_successor_and_supersedes_its_receipt() {
                     );
                     Some(ui.runtime.edit_key_for_action(&actions[0]).unwrap())
                 } else {
-                    let middle = ui
-                        .store
-                        .find_path(&ui.mount.namespace().qualify("middle"))
-                        .unwrap();
+                    let middle = ui.store.find_path("middle").unwrap();
                     assert!(ui.store.set(middle, false.into()));
                     None
                 };
@@ -302,21 +294,15 @@ fn tab_removal_skips_an_unavailable_successor_and_supersedes_its_receipt() {
 #[test]
 fn tab_removal_does_not_request_fallback_when_selection_changes_or_tabs_retire() {
     let source = TABS
-        .replace("@fret(1)", "@fret(1)\nstate alive: Bool = true")
+        .replace("@fret(1)", "@fret(1)\nextern alive: Bool")
         .replace(
-            "tabs &tabs { key: \"tabs\";",
-            "if (alive) { tabs &tabs { key: \"tabs\";",
+            "SelectableTabs &tabs {",
+            "if alive {\n        SelectableTabs &tabs {",
         )
-        .replace(
-            "button &after { key: \"after\";",
-            "}\n        button &after { key: \"after\";",
-        );
+        .replace("button &after(", "}\n        button &after(");
     for (path, value) in [("active", "a".into()), ("alive", false.into())] {
         let mut ui = Ui::new(&source);
-        let middle = ui
-            .store
-            .find_path(&ui.mount.namespace().qualify("middle"))
-            .unwrap();
+        let middle = ui.store.find_path("middle").unwrap();
         assert!(ui.store.set(middle, false.into()));
         ui.set(path, value);
         assert!(
@@ -329,18 +315,14 @@ fn tab_removal_does_not_request_fallback_when_selection_changes_or_tabs_retire()
         if path == "active" {
             assert_eq!(ui.value("tabs").as_str(), Some("a"));
         } else {
-            assert!(ui.tree.find_by_key(ui.mount.root(), "tabs").is_none());
+            assert!(find_by_key(&ui.tree, &ui.store, &ui.mount, ui.mount.root(), "tabs").is_none());
         }
     }
 }
 
 #[test]
 fn middle_click_uses_hit_targets_even_under_a_primary_capture() {
-    let source = TABS.replace(
-        "box &a @part(tab) { key: \"a\";",
-        "box &a @part(tab) { key: \"a\"; closable: true;",
-    );
-    let mut ui = Ui::new(&source);
+    let mut ui = Ui::new(TABS);
     let first = ui.node("a");
     ui.pointer("a", PointerButton::Primary, false);
     assert_eq!(
@@ -354,11 +336,7 @@ fn middle_click_uses_hit_targets_even_under_a_primary_capture() {
 
 #[test]
 fn middle_click_cannot_close_a_tab_during_explicit_primary_capture() {
-    let source = TABS.replace(
-        "box &a @part(tab) { key: \"a\";",
-        "box &a @part(tab) { key: \"a\"; closable: true;",
-    );
-    let mut ui = Ui::new(&source);
+    let mut ui = Ui::new(TABS);
     let first = ui.node("a");
     ui.pointer("a", PointerButton::Primary, false);
     let capture = PointerCapture {
@@ -384,26 +362,18 @@ fn read_only_and_lost_focus_revoke_armed_button_gestures() {
     let mut ui = Ui::new(
         r#"
 @fret(1)
-
-state locked: Bool = false
+extern locked: Bool
 action press() = "press"
-template Main {
-    box {
+export component Main() {
+    row {
         base_button {
-            box &button @part(trigger) { key: "button";
+            row &button(key: "button", read_only: locked, w: 100px, h: 40px) as export part trigger {
                 on press => emit press()
-                read-only: locked
-                width: 100px
-                height: 40px
             }
         }
-        hold_button {
-            hold-duration: 100ms
-            box &hold @part(trigger) { key: "hold";
+        hold_button(hold_duration: 100ms) {
+            row &hold(key: "hold", read_only: locked, w: 100px, h: 40px) as export part trigger {
                 on press => emit press()
-                read-only: locked
-                width: 100px
-                height: 40px
             }
         }
     }
@@ -460,34 +430,20 @@ fn indicator_preserves_authored_thickness_and_insets_in_both_orientations() {
     let mut ui = Ui::new(
         r#"
 @fret(1)
-
-state axis: String = "horizontal"
-template Main {
-    tabs &tabs { key: "tabs";
-        orientation: axis
-        default-value: "b"
-        box @part(strip) {
-            flex-direction: axis == "horizontal" ? "row" : "column"
-            width: 180px
-            height: 96px
-            padding: 5px
-            box @part(tab) {
-                item-key: "a"
-                width: 52px
-                height: 28px
-            }
-            box @part(tab) {
-                item-key: "b"
-                width: 52px
-                height: 28px
-            }
-            box &marker @part(indicator) { key: "marker";
-                position: "absolute"
-                width: axis == "vertical" ? 2 : 0
-                height: axis == "horizontal" ? 2 : 0
-                inset-left: axis == "vertical" ? 3 : 0
-                inset-top: axis == "horizontal" ? 4 : 0
-            }
+extern axis: String
+export component Main() {
+    tabs &tabs(key: "tabs", orientation: axis, default_value: "b") {
+        flow(dir: axis == "vertical" ? .col : .row, w: 180px, h: 96px, pad: 5px) as export part strip {
+            row(item_key: "a", w: 52px, h: 28px) as export part tab
+            row(item_key: "b", w: 52px, h: 28px) as export part tab
+            row &marker(
+                key: "marker",
+                w: axis == "vertical" ? 2px : 0px,
+                h: axis == "horizontal" ? 2px : 0px,
+                anchor: .top_start,
+                offset_x: axis == "vertical" ? 3px : 0px,
+                offset_y: axis == "horizontal" ? 4px : 0px,
+            ) as export part indicator
         }
     }
 }
@@ -498,14 +454,14 @@ template Main {
         ui.set("axis", axis.into());
         let style = ui.tree.style(marker).unwrap();
         if axis == "horizontal" {
-            assert_eq!(style.width, Length::Px(52.0));
-            assert_eq!(style.height, Length::Px(2.0));
-            assert_eq!(style.inset.top, Length::Px(4.0));
+            assert_eq!(style.w, Some(AxisSizing::Fixed(Length::Px(52.0))));
+            assert_eq!(style.h, Some(AxisSizing::Fixed(Length::Px(2.0))));
+            assert_eq!(style.offset_y, Some(Length::Px(4.0)));
             assert!(matches!(style.inset.left, Some(Length::Px(px)) if px > 0.0));
         } else {
-            assert_eq!(style.width, Length::Px(2.0));
-            assert_eq!(style.height, Length::Px(28.0));
-            assert_eq!(style.inset.left, Some(Length::Px(3.0)));
+            assert_eq!(style.w, Some(AxisSizing::Fixed(Length::Px(2.0))));
+            assert_eq!(style.h, Some(AxisSizing::Fixed(Length::Px(28.0))));
+            assert_eq!(style.offset_x, Some(Length::Px(3.0)));
             assert!(matches!(style.inset.top, Length::Px(px) if px > 0.0));
         }
     }
@@ -558,113 +514,75 @@ fn roving_headers_are_accessible_and_close_is_out_of_tab_order() {
 
 const CHOICES: &str = r#"
 @fret(1)
-
-state multiple: Bool = true
-state switch_value: Bool = true
-state radio_value: String = "first"
-state locked: Bool = true
+extern multiple: Bool
+extern switch_value: Bool?
+extern radio_value: String
+extern locked: Bool
 action press(String) = "press"
-template Main {
-    box {
-        flex-direction: "column"
-        width: 440px
-        base_button &button { key: "button";
+export component Main() {
+    col(w: 440px) {
+        base_button &button(key: "button") {
             on press => emit press("button")
-            box &button_hit @part(trigger) { key: "button_hit";
-                width: 120px
-                height: 24px
-            }
+            row &button_hit(key: "button_hit", w: 120px, h: 24px) as export part trigger
         }
-        hold_button &hold { key: "hold";
+        hold_button &hold(key: "hold", hold_duration: 60ms) {
             on press => emit press("hold")
-            hold-duration: 60ms
-            box &hold_hit @part(trigger) { key: "hold_hit";
-                width: 120px
-                height: 24px
-                box &hold_icon { key: "hold_icon";
-                    width: 18px
-                    height: 18px
-                }
+            row &hold_hit(key: "hold_hit", w: 120px, h: 24px) as export part trigger {
+                row &hold_icon(key: "hold_icon", w: 18px, h: 18px)
             }
         }
-        accordion &fold { key: "fold";
-            multiple: multiple
-            collapsible: false
-            reveal-duration: 0
-            box &first_fold @part(trigger) { key: "first_fold";
-                item-key: "first"
-                width: 120px
-                height: 22px
-            }
-            box &first_contents @part(content) { key: "first_contents";
-                item-key: "first"
-                width: 120px
-                height: 22px
-            }
-            box &second_fold @part(trigger) { key: "second_fold";
-                item-key: "second"
-                width: 120px
-                height: 22px
-            }
-            box &second_contents @part(content) { key: "second_contents";
-                item-key: "second"
-                width: 120px
-                height: 22px
-            }
+        accordion &fold(key: "fold", multiple: multiple, collapsible: false, reveal_duration: 0) {
+            row &first_fold(key: "first_fold", item_key: "first", w: 120px, h: 22px) as export part trigger
+            row &first_contents(
+                key: "first_contents",
+                item_key: "first",
+                w: 120px,
+                h: 22px,
+            ) as export part content
+            row &second_fold(
+                key: "second_fold",
+                item_key: "second",
+                w: 120px,
+                h: 22px,
+            ) as export part trigger
+            row &second_contents(
+                key: "second_contents",
+                item_key: "second",
+                w: 120px,
+                h: 22px,
+            ) as export part content
         }
-        switch &switch { key: "switch";
-            value: switch_value
-            box &switch_hit @part(trigger) { key: "switch_hit";
-                width: 120px
-                height: 24px
-            }
+        switch &switch(key: "switch", value: switch_value) {
+            row &switch_hit(key: "switch_hit", w: 120px, h: 24px) as export part trigger
         }
-        checkbox_group &checks { key: "checks";
-            box &checks_hit @part(trigger) { key: "checks_hit";
-                width: 120px
-                height: 24px
-            }
-            box &check_first @part(item) { key: "check_first";
-                item-key: "first"
-                width: 120px
-                height: 24px
-            }
-            box &check_second @part(item) { key: "check_second";
-                item-key: "second"
-                width: 120px
-                height: 24px
-            }
-            box &check_third @part(item) { key: "check_third";
-                item-key: "third"
-                read-only: locked
-                width: 120px
-                height: 24px
-            }
+        checkbox_group &checks(key: "checks") {
+            row &checks_hit(key: "checks_hit", w: 120px, h: 24px) as export part trigger
+            row &check_first(key: "check_first", item_key: "first", w: 120px, h: 24px) as export part item
+            row &check_second(
+                key: "check_second",
+                item_key: "second",
+                w: 120px,
+                h: 24px,
+            ) as export part item
+            row &check_third(
+                key: "check_third",
+                item_key: "third",
+                read_only: locked,
+                w: 120px,
+                h: 24px,
+            ) as export part item
         }
-        button &before_radio { key: "before_radio";
-            value: "Before radio"
-            width: 120px
-            height: 24px
+        button &before_radio(key: "before_radio", value: "Before radio", w: 120px, h: 24px)
+        radio_group &radios(key: "radios", value: radio_value, activation: "manual") {
+            row &radio_first(key: "radio_first", item_key: "first", w: 120px, h: 24px) as export part item
+            row &radio_second(
+                key: "radio_second",
+                item_key: "second",
+                w: 120px,
+                h: 24px,
+            ) as export part item
         }
-        radio_group &radios { key: "radios";
-            value: radio_value
-            activation: "manual"
-            box &radio_first @part(item) { key: "radio_first";
-                item-key: "first"
-                width: 120px
-                height: 24px
-            }
-            box &radio_second @part(item) { key: "radio_second";
-                item-key: "second"
-                width: 120px
-                height: 24px
-            }
-        }
-        button &after_radio { key: "after_radio";
-            value: "After radio"
-            width: 120px
-            height: 24px
-        }
+        button &after_radio(key: "after_radio", value: "After radio", w: 120px, h: 24px)
     }
 }
 "#;
@@ -699,50 +617,60 @@ fn button_space_releases_once_and_hold_owns_a_press_on_a_child() {
 fn rebound_press_actions_cancel_armed_space_and_hold_gestures() {
     let source = r#"
 @fret(1)
-state button_action: Action<String> = button_press
-state hold_action: Action<String> = hold_press
-state delay: Duration = 60ms
+extern delay: Duration
 action button_press(String)
 action hold_press(String)
 action replacement(String)
-template Main {
-    box {
-        flex-direction: "column"
-        width: 440px
-        base_button &button { key: "button";
-            box &button_hit @part(trigger) { key: "button_hit"; width: 120px; height: 24px }
+export component Main() {
+    col(w: 440px) {
+        base_button &button(key: "button") {
+            BUTTON_ROOT_EVENT
+            row &button_hit(key: "button_hit", w: 120px, h: 24px) as export part trigger {
+                BUTTON_TRIGGER_EVENT
+            }
         }
-        hold_button &hold { key: "hold";
-            hold-duration: delay
-            box &hold_hit @part(trigger) { key: "hold_hit";
-                width: 120px
-                height: 24px
-                box &hold_icon { key: "hold_icon"; width: 18px; height: 18px }
+        hold_button &hold(key: "hold", hold_duration: delay) {
+            HOLD_ROOT_EVENT
+            row &hold_hit(key: "hold_hit", w: 120px, h: 24px) as export part trigger {
+                HOLD_TRIGGER_EVENT
+                row &hold_icon(key: "hold_icon", w: 18px, h: 18px)
             }
         }
     }
 }
 "#;
     for on_trigger in [false, true] {
-        let (button_owner, hold_owner) = if on_trigger {
-            ("key: \"button_hit\";", "key: \"hold_hit\";")
-        } else {
-            ("key: \"button\";", "key: \"hold\";")
+        let mut source = source.to_owned();
+        for (site, port, action) in [
+            ("BUTTON", "button", "button_press"),
+            ("HOLD", "hold", "hold_press"),
+        ] {
+            for (placeholder, trigger) in [("ROOT", false), ("TRIGGER", true)] {
+                let handler = if trigger == on_trigger {
+                    format!("on press => emit {action}(\"{port}\")")
+                } else {
+                    String::new()
+                };
+                source = source.replace(&format!("{site}_{placeholder}_EVENT"), &handler);
+            }
+        }
+        let reload = |ui: &mut Ui, source: &str| {
+            ui.runtime
+                .reload(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    &mut ui.mount,
+                    parse_blueprint(source).unwrap(),
+                )
+                .unwrap();
+            ui.layout();
         };
-        let source = source
-            .replace(
-                button_owner,
-                &format!("{button_owner} on press => emit (button_action)(\"button\");"),
-            )
-            .replace(
-                hold_owner,
-                &format!("{hold_owner} on press => emit (hold_action)(\"hold\");"),
-            );
         let mut ui = Ui::new(&source);
         let button = ui.node("button_hit");
         ui.focus("button_hit");
         ui.key(KeyCode::Space, false);
-        ui.set("button_action", "replacement".into());
+        let source = source.replace("emit button_press", "emit replacement");
+        reload(&mut ui, &source);
         assert_eq!(ui.node("button_hit"), button);
         ui.key(KeyCode::Space, true);
         assert!(ui.payloads().is_empty());
@@ -766,13 +694,17 @@ template Main {
             );
         };
         assert_replacement(&mut ui, "button");
-        for (path, value) in [
-            ("hold_action", "replacement".into()),
-            ("delay", 100.0.into()),
-        ] {
+        for rebind_action in [true, false] {
             ui.pointer("hold_icon", PointerButton::Primary, false);
             ui.tick(30);
-            ui.set(path, value);
+            if rebind_action {
+                reload(
+                    &mut ui,
+                    &source.replace("emit hold_press", "emit replacement"),
+                );
+            } else {
+                ui.set("delay", 100.0.into());
+            }
             assert_eq!(
                 ui.tree.state_attr(ui.node("hold_hit"), "data-progress"),
                 Some("0")
@@ -792,40 +724,23 @@ fn invalid_group_values_are_rejected_before_writes_or_receipts() {
     let mut ui = Ui::new(
         r#"
 @fret(1)
-
 state picks: String = "a"
-state opened: Value = null
-action change(Value) = "change"
-template Main {
-    box {
-        toggle_group &group { key: "group";
-            value <=> picks
-            allow-empty: false
-            box &choice @part(item) { key: "choice";
-                item-key: "a"
-                width: 100px
-                height: 30px
-            }
-            box @part(item) {
-                item-key: "b"
-                width: 100px
-                height: 30px
-            }
+action change(List<String>) = "change"
+component SelectionAccordion() wraps headless::Accordion {
+    event change(List<String>)
+    accordion(key: "fold", value: null, multiple: true) {
+        row &reveal(key: "reveal", item_key: "a", w: 100px, h: 30px) as export part trigger
+        row(item_key: "a", w: 100px, h: 30px) as export part content
+    }
+}
+export component Main() {
+    row {
+        toggle_group &group(key: "group", value <=> picks, allow_empty: false) {
+            row &choice(key: "choice", item_key: "a", w: 100px, h: 30px) as export part item
+            row(item_key: "b", w: 100px, h: 30px) as export part item
         }
-        accordion &fold { key: "fold";
-            value: opened
+        SelectionAccordion {
             on change(value) => emit change(value)
-            multiple: true
-            box &reveal @part(trigger) { key: "reveal";
-                item-key: "a"
-                width: 100px
-                height: 30px
-            }
-            box @part(content) {
-                item-key: "a"
-                width: 100px
-                height: 30px
-            }
         }
     }
 }
@@ -880,13 +795,17 @@ fn radio_group_rejects_null_at_the_row_key_request_boundary() {
     let mut ui = Ui::new(
         r#"
 @fret(1)
-action select(RowKey)
-template Main {
-    radio_group &group { key: "group"
-        value: "a"
+action select(String)
+component RadioChoice() wraps headless::RadioGroup {
+    event change(String)
+    radio_group(key: "group", value: "a") {
+        row(key: "a") as export part item
+        row(key: "b") as export part item
+    }
+}
+export component Main() {
+    RadioChoice {
         on change(value) => emit select(value)
-        box @part(item) { key: "a" }
-        box @part(item) { key: "b" }
     }
 }
 "#,
@@ -915,23 +834,23 @@ template Main {
 fn accordion_pairs_and_toggles_numeric_and_string_keys_independently() {
     let source = r#"
 @fret(1)
-state opened: Value = 7
-action change(Value?) = "change"
-template Main {
-    accordion &fold {
-        key: "fold"
-        value: opened
+state opened: RowKey = 7u64
+action change(RowKey?) = "change"
+component Fold(checked: RowKey?) wraps headless::Accordion {
+    event change(RowKey?)
+    accordion(key: "fold", value: checked, multiple: false, reveal_duration: 0) { slot }
+}
+export component Main() {
+    Fold(checked: opened) {
         on change(value) => emit change(value)
-        multiple: false
-        reveal-duration: 0
-        box @part(trigger) { key: "numeric-trigger"; item-key: 7 }
-        box @part(trigger) { key: "string-trigger"; item-key: "7" }
-        box @part(content) { key: "numeric-content"; item-key: 7 }
-        box @part(content) { key: "string-content"; item-key: "7" }
+        row(key: "numeric-trigger", item_key: 7u64) as export part trigger
+        row(key: "string-trigger", item_key: "7") as export part trigger
+        row(key: "numeric-content", item_key: 7u64) as export part content
+        row(key: "string-content", item_key: "7") as export part content
     }
 }
 "#;
-    let numeric = UiValue::I64(7);
+    let numeric = UiValue::U64(7);
     let string = UiValue::from("7");
     for (source, last_trigger, changes) in [
         (
@@ -940,7 +859,10 @@ template Main {
             [string.clone(), numeric.clone(), UiValue::Null],
         ),
         (
-            source.replace("multiple: false", "multiple: true"),
+            source
+                .replace("opened: RowKey = 7u64", "opened: List<RowKey> = [7u64]")
+                .replace("RowKey?", "List<RowKey>")
+                .replace("multiple: false", "multiple: true"),
             "string-trigger",
             [
                 vec![numeric.clone(), string.clone()].into(),
@@ -1028,37 +950,24 @@ fn disclosure_normalizes_mode_and_keeps_its_only_trigger_focusable() {
 fn a_content_shrink_does_not_change_the_first_closing_frame() {
     let mut ui = Ui::new(
         r#"
-        @fret(1)
-
-        state open: Bool = true
-        state extra: Bool = false
-        template Main {
-            collapsible {
-                open: open
-                reveal-duration: 100
-                flex-direction: "column"
-                box @part(trigger) {
-                    width: 120px
-                    height: 24px
-                }
-                box &panel @part(content) { key: "panel";
-                    width: 120px
-                    flex-direction: "column"
-                    box {
-                        height: 20px
-                    }
-                    if (open) {
-                        box {
-                            height: 80px
-                        }
-                        if (extra) {
-                            box { height: 80px }
-                        }
-                    }
+@fret(1)
+extern open: Bool
+extern extra: Bool
+export component Main() {
+    collapsible(open: open, reveal_duration: 100) {
+        row(w: 120px, h: 24px) as export part trigger
+        col &panel(key: "panel", w: 120px) as export part content {
+            row(h: 20px)
+            if open {
+                row(h: 80px)
+                if extra {
+                    row(h: 80px)
                 }
             }
         }
-        "#,
+    }
+}
+"#,
     );
     let panel = ui.node("panel");
     let height = |ui: &Ui| ui.tree.bounds(panel).unwrap().height;

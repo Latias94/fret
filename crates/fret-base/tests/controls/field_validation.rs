@@ -4,8 +4,7 @@ use fret_base::{
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId,
-    NodeKind, PointerButton, PointerId, PseudoState, SeatId, TransactionId, UiAction, UiTree,
-    Utf16Range,
+    PointerButton, PointerId, PseudoState, SeatId, TransactionId, UiAction, UiTree, Utf16Range,
     input::ShortcutPlatform,
     layout::{LayoutPass, ViewportMetrics},
     paint::PaintCache,
@@ -21,33 +20,29 @@ use fret_data::{
 
 const FORM: &str = r#"
 @fret(1)
-
 action save() = "save"
-template Editor {
-    form &form { key: "form";
+extern title: String
+extern alternate: String
+extern amount: Number
+extern other_amount: Number
+export component Editor() {
+    form &form(key: "form", w: 320px) {
         on submit => emit save()
-        width: 320px
-        flex-direction: "column"
-        field &title { key: "title";
-            value <=> title using enter
-            valid: true
-            flex-direction: "column"
-            text_input &editor @part(input) { key: "editor";
-                height: 32px
+        col(w: 100%) {
+            field &title(key: "title", value <=> title using .enter, valid: true) {
+                col {
+                    text_input &editor(key: "editor", h: 32px) as export part input
+                    text &feedback("", key: "feedback", role: .alert, h: 24px) as export part error
+                }
             }
-            text &feedback @part(error) { key: "feedback";
-                value: ""
-                role: "alert"
-                height: 24px
-            }
-        }
-        box &save @part(trigger) { key: "save";
-            height: 32px
-            aria-label: "Save"
+            row &save(key: "save", w: 100%, h: 32px, a11y_label: "Save") as export part trigger
         }
     }
 }
 "#;
+
+const FIELD_VALUE: &str = "value <=> title using .enter, ";
+const EDITOR: &str = r#"text_input &editor(key: "editor", h: 32px) as export part input"#;
 
 struct Harness {
     runtime: BaseRuntime,
@@ -95,7 +90,9 @@ impl Harness {
     fn node(&self, key: &str) -> NodeId {
         self.mount
             .live_nodes()
-            .find(|&node| self.tree.key(node) == Some(key))
+            .find(|&node| {
+                crate::fixture::matches_key(&self.tree, &self.store, &self.mount, node, key)
+            })
             .unwrap()
     }
 
@@ -156,8 +153,8 @@ fn duplicate() -> WriteRejection {
 #[test]
 fn direct_text_edits_update_dirty_validation_and_field_owned_commit() {
     let source = FORM.replace(
-        "key: \"editor\";",
-        "key: \"editor\"; middle-mouse-paste: true;",
+        "key: \"editor\",",
+        "key: \"editor\", middle_mouse_paste: true,",
     );
     for source_kind in [ChangeSource::Programmatic, ChangeSource::Mouse] {
         let mut ui = Harness::with_source(&source);
@@ -253,8 +250,8 @@ fn primary_enter_submits_multiline_field_after_its_controlled_receipt() {
     let source = FORM
         .replace("text_input &editor", "text_area &editor")
         .replace(
-            "key: \"editor\";",
-            "key: \"editor\"; primary-enter-submit: true;",
+            "key: \"editor\",",
+            "key: \"editor\", primary_enter_submit: true,",
         );
     for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
         let mut ui = Harness::with_source(&source);
@@ -294,8 +291,8 @@ fn primary_enter_submits_multiline_field_after_its_controlled_receipt() {
 #[test]
 fn pasted_field_text_survives_entering_read_only_while_its_commit_is_pending() {
     let source = FORM.replace(
-        "key: \"editor\";",
-        "key: \"editor\"; middle-mouse-paste: true;",
+        "key: \"editor\",",
+        "key: \"editor\", middle_mouse_paste: true,",
     );
     let mut ui = Harness::with_source(&source);
     ui.layout();
@@ -335,20 +332,21 @@ fn pasted_field_text_survives_entering_read_only_while_its_commit_is_pending() {
 }
 
 fn native_text_area_form() -> String {
-    FORM.replace("value <=> title using enter", "").replace(
-        "text_input &editor @part(input) { key: \"editor\";",
-        "text_area &editor @part(input) { key: \"editor\"; primary-enter-submit: true;\n                value <=> title using blur",
+    FORM.replace(FIELD_VALUE, "").replace(
+        EDITOR,
+        r#"text_area &editor(key: "editor", primary_enter_submit: true, value <=> title using .blur, h: 32px) as export part input"#,
     )
 }
 
 fn local_text_area_form() -> String {
     native_text_area_form()
+        .replace("action save()", "action save(String)")
         .replace(
-            "action save()",
-            "state notes: String = \"Draft\"\naction save(String)",
+            "export component Editor() {",
+            "export component Editor() {\n    state notes: String = \"Draft\"",
         )
         .replace("emit save()", "emit save(notes)")
-        .replace("title using blur", "notes using blur")
+        .replace("title using .blur", "notes using .blur")
 }
 
 fn commit_native_text_area(ui: &mut Harness) {
@@ -467,13 +465,10 @@ fn native_text_area_local_commit_and_submit_publish_in_the_same_batch() {
 fn retiring_the_local_editor_with_its_commit_cancels_the_dependent_submit() {
     let source = local_text_area_form()
         .replace(
-            "text_area &editor @part(input)",
-            "box @part(input) { if (notes == \"Draft\") { text_area &editor",
+            "text_area &editor(",
+            "row as export part input { if notes == \"Draft\" { text_area &editor(",
         )
-        .replace(
-            "text &feedback @part(error)",
-            "} } text &feedback @part(error)",
-        );
+        .replace("h: 32px) as export part input", "h: 32px) } }");
     let mut ui = Harness::with_source(&source);
     commit_native_text_area(&mut ui);
     let editor = ui.tree.occupant_id(ui.node("editor")).unwrap();
@@ -524,7 +519,7 @@ fn native_receipt_for_a_rebound_editor_cannot_submit_the_form() {
             &mut ui.tree,
             &mut ui.store,
             &mut ui.mount,
-            parse_blueprint(&source.replace("title using blur", "alternate using blur")).unwrap(),
+            parse_blueprint(&source.replace("title using .blur", "alternate using .blur")).unwrap(),
         )
         .unwrap();
     assert!(!ui.runtime.settle_native_text_commit(
@@ -538,47 +533,50 @@ fn native_receipt_for_a_rebound_editor_cannot_submit_the_form() {
 
 #[test]
 fn generic_feedback_projects_to_native_editors_and_control_focus_parts() {
-    let source = FORM.replace("value <=> title using enter", "required: true\n                described-by: \"#outer_hint\"")
-        .replace("text_input &editor @part(input) { key: \"editor\";\n                height: 32px\n            }", r##"
-            text &outer_hint { key: "outer_hint"; value: "Outer hint" }
-            text &inner_hint { key: "inner_hint"; value: "Inner hint" }
-            box @part(input) { @EDITOR@ }
-        "##);
-    let editor = r##"key: "editor"; described-by: "#inner_hint"; width: 100px; height: 32px"##;
+    let source = FORM
+        .replace(FIELD_VALUE, "required: true, described_by: &outer_hint, ")
+        .replace(
+            EDITOR,
+            r#"
+text &outer_hint("Outer hint", key: "outer_hint")
+text &inner_hint("Inner hint", key: "inner_hint")
+row as export part input { @EDITOR@ }
+"#,
+        );
+    let editor = r#"key: "editor", described_by: &inner_hint, w: 100px, h: 32px"#;
     for (content, role) in [
+        (format!("text_input({editor})"), SemanticsRole::TextInput),
         (
-            format!("text_input {{ {editor} }}"),
-            SemanticsRole::TextInput,
-        ),
-        (
-            format!("text_area {{ {editor} }}"),
+            format!("text_area({editor})"),
             SemanticsRole::MultilineTextInput,
         ),
         (
             format!(
-                r#"scroll_area {{ scroll_view @part(viewport) {{ focusable: true; text_area {{ {editor} }} }} }}"#
+                "scroll_area {{ scroll_view(focusable: true) as export part viewport {{ text_area({editor}) }} }}"
             ),
             SemanticsRole::MultilineTextInput,
         ),
         (
-            format!("switch {{ box @part(trigger) {{ {editor} }} }}"),
+            format!("switch {{ row({editor}) as export part trigger }}"),
             SemanticsRole::Switch,
         ),
         (
-            format!("checkbox {{ box @part(trigger) {{ {editor} }} }}"),
+            format!("checkbox {{ row({editor}) as export part trigger }}"),
             SemanticsRole::CheckBox,
         ),
         (
-            format!("toggle {{ box @part(trigger) {{ {editor} }} }}"),
+            format!("toggle {{ row({editor}) as export part trigger }}"),
             SemanticsRole::Button,
         ),
         (
-            format!("drag_number {{ default-value: 24; text @part(input) {{ {editor} }} }}"),
+            format!(
+                "drag_number(default_value: 24) {{ text(\"\", {editor}) as export part input }}"
+            ),
             SemanticsRole::SpinButton,
         ),
         (
             format!(
-                "slider {{ default-value: 24; box @part(track) {{ box @part(thumb) {{ {editor} }} }} }}"
+                "slider(default_value: 24) {{ row as export part track {{ row({editor}) as export part thumb }} }}"
             ),
             SemanticsRole::Slider,
         ),
@@ -618,13 +616,12 @@ fn generic_feedback_projects_to_native_editors_and_control_focus_parts() {
 
 #[test]
 fn invalid_roving_field_focuses_checked_or_first_enabled_item() {
-    let source = FORM.replace("value <=> title using enter", "required: true").replace(
-        "text_input &editor @part(input) { key: \"editor\";\n                height: 32px\n            }",
-        r#"box @part(input) { @GROUP@ {
-            default-value: @VALUE@
-            box @part(item) { key: "disabled"; item-key: "disabled"; disabled: true; height: 32px }
-            box @part(item) { key: "first"; item-key: "first"; height: 32px }
-            box @part(item) { key: "checked"; item-key: "checked"; height: 32px }
+    let source = FORM.replace(FIELD_VALUE, "required: true, ").replace(
+        EDITOR,
+        r#"row as export part input { @GROUP@(default_value: @VALUE@) {
+            row(key: "disabled", item_key: "disabled", disabled: true, h: 32px) as export part item
+            row(key: "first", item_key: "first", h: 32px) as export part item
+            row(key: "checked", item_key: "checked", h: 32px) as export part item
         } }"#,
     );
     for (group, value, owner) in [
@@ -671,29 +668,28 @@ fn invalid_roving_field_focuses_checked_or_first_enabled_item() {
 fn nested_select_fields_combine_feedback_without_losing_the_inner_field() {
     let mut ui = Harness::with_source(
         r##"
-        @fret(1)
-        template Editor {
-            field &outer { key: "title"; required: true; described-by: "#outer_hint"
-                box @part(input) {
-                    field &inner { key: "inner"; described-by: "#inner_hint"
-                        box @part(input) {
-                            select {
-                                default-value: "selected"
-                                box @part(trigger) { key: "editor"; described-by: "#local_hint" }
-                                box @part(content) {
-                                    text @part(option) { item-key: "selected"; value: "Selected" }
-                                }
-                            }
+@fret(1)
+export component Editor() {
+    field &outer(key: "title", required: true, described_by: &outer_hint) {
+        row as export part input {
+            field &inner(key: "inner", described_by: &inner_hint) {
+                row as export part input {
+                    select(default_value: "selected") {
+                        row(key: "editor", described_by: &local_hint) as export part trigger
+                        row as export part content {
+                            text("Selected", item_key: "selected") as export part option
                         }
-                        text &local_hint { key: "local_hint"; value: "Local hint" }
-                        text &inner_hint { key: "inner_hint"; value: "Inner hint" }
                     }
                 }
-                text &outer_hint { key: "outer_hint"; value: "Outer hint" }
-                text @part(error) { key: "feedback"; value: "" }
+                text &local_hint("Local hint", key: "local_hint")
+                text &inner_hint("Inner hint", key: "inner_hint")
             }
         }
-    "##,
+        text &outer_hint("Outer hint", key: "outer_hint")
+        text("", key: "feedback") as export part error
+    }
+}
+"##,
     );
     let field = ui.field();
     let editor = ui.node("editor");
@@ -727,37 +723,36 @@ fn nested_select_fields_combine_feedback_without_losing_the_inner_field() {
 #[test]
 fn collection_validation_and_form_focus_follow_the_accessible_owner() {
     const SOURCE: &str = r##"
-    @fret(1)
-    action save() = "save"
-    template Editor {
-        form &form { key: "form";
-            on submit => emit save()
-            flex-direction: "column"
-            field &title { key: "title";
-                required: true
-                described-by: "#field_hint"
-                flex-direction: "column"
-                text &field_hint { key: "field_hint"; value: "Choose a destination" }
-                box @part(input) {
-                    @COLLECTION@ &collection { key: "collection";
-                        default-value: "home"
-                        @OWNER@
-                        box &popup @part(content) { key: "popup";
-                            @SEARCH@
-                            text @part(option) { item-key: "home"; value: "Home"; height: 24px }
-                        }
+@fret(1)
+action save() = "save"
+extern title: String
+extern alternate: String
+extern amount: Number
+extern other_amount: Number
+export component Editor() {
+    form &form(key: "form") {
+        on submit => emit save()
+        field &title(key: "title", required: true, described_by: &field_hint) {
+            text &field_hint("Choose a destination", key: "field_hint")
+            row as export part input {
+                @COLLECTION@ &collection(key: "collection", default_value: "home") {
+                    @OWNER@
+                    row &popup(key: "popup") as export part content {
+                        @SEARCH@
+                        text("Home", item_key: "home", h: 24px) as export part option
                     }
                 }
-                text &local_hint { key: "local_hint"; value: "Use your main address" }
-                text &feedback @part(error) { key: "feedback"; value: ""; height: 24px }
             }
-            box &save @part(trigger) { key: "save"; aria-label: "Save"; width: 100px; height: 32px }
+            text &local_hint("Use your main address", key: "local_hint")
+            text &feedback("", key: "feedback", h: 24px) as export part error
         }
+        row &save(key: "save", a11y_label: "Save", w: 100px, h: 32px) as export part trigger
     }
-    "##;
-    let selector = r##"box &owner @part(trigger) { key: "owner"; aria-label: "Destination"; described-by: "#local_hint"; width: 160px; height: 32px }"##;
-    let inline_editor = r##"text_input &owner @part(input) { key: "owner"; aria-label: "Destination"; described-by: "#local_hint"; width: 160px; height: 32px }"##;
-    let search = r#"text_input &search @part(input) { key: "search"; width: 160px; height: 32px }"#;
+}
+"##;
+    let selector = r##"row &owner(key: "owner", a11y_label: "Destination", described_by: &local_hint, w: 160px, h: 32px) as export part trigger"##;
+    let inline_editor = r##"text_input &owner(key: "owner", a11y_label: "Destination", described_by: &local_hint, w: 160px, h: 32px) as export part input"##;
+    let search = r#"text_input &search(key: "search", w: 160px, h: 32px) as export part input"#;
     for (tag, owner, search) in [
         ("select", selector, ""),
         ("combobox", selector, search),
@@ -851,12 +846,12 @@ fn collection_validation_and_form_focus_follow_the_accessible_owner() {
 
 #[test]
 fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline() {
-    let mut ui = Harness::with_source(&FORM.replace("value <=> title using enter", "").replace(
-        "key: \"editor\";",
-        "key: \"editor\"; secret: true; value: \"abc\";",
+    let mut ui = Harness::with_source(&FORM.replace(FIELD_VALUE, "").replace(
+        "key: \"editor\",",
+        "key: \"editor\", value: secret(\"abc\"), w: 200px,",
     ));
     ui.layout();
-    let editor = ui.node("editor");
+    let editor = ui.mount.named_node("editor").unwrap();
     let root = ui.node("title");
     let field = ui.field();
     assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
@@ -978,9 +973,9 @@ fn same_value_commit_preserves_pending_validation_and_blocks_form_submit() {
 
 #[test]
 fn nested_editor_rebind_rejects_pending_validation_for_identical_values() {
-    let source = FORM.replace("value <=> title using enter", "").replace(
-        "text_input &editor @part(input) { key: \"editor\";\n                height: 32px\n            }",
-        "box @part(input) { drag_number &amount { key: \"amount\"; value <=> amount; text_input &editor @part(input) { key: \"editor\"; height: 32px } } }",
+    let source = FORM.replace(FIELD_VALUE, "").replace(
+        EDITOR,
+        &format!(r#"row as export part input {{ drag_number &amount(key: "amount", value <=> amount) {{ {EDITOR} }} }}"#),
     );
     let mut ui = Harness::with_source(&source);
     let field = ui.field();
@@ -1165,18 +1160,17 @@ fn cancelling_a_text_draft_invalidates_its_pending_validation() {
 fn field_error_appends_to_authored_description_and_preserves_tooltip_edge() {
     let mut ui = Harness::with_source(
         r##"
-        @fret(1)
-        template Editor {
-            field &title { key: "title";
-                value <=> title
-                valid: true
-                text &hint { key: "hint"; value: "Use an existing name" }
-                text_input &editor @part(input) { key: "editor"; described-by: "#hint" }
-                text &feedback @part(error) { key: "feedback"; value: "" }
-                text &tooltip { key: "tooltip"; value: "Extra context" }
-            }
-        }
-        "##,
+@fret(1)
+extern title: String
+export component Editor() {
+    field &title(key: "title", value <=> title, valid: true) {
+        text &hint("Use an existing name", key: "hint")
+        text_input &editor(key: "editor", described_by: &hint) as export part input
+        text &feedback("", key: "feedback") as export part error
+        text &tooltip("Extra context", key: "tooltip")
+    }
+}
+"##,
     );
     let field = ui.field();
     let editor = ui.node("editor");
@@ -1305,7 +1299,9 @@ fn feedback_keeps_submit_in_place_while_pressed() {
     );
     ui.layout();
     assert_eq!(ui.tree.visual_bounds(submit).unwrap().y, bounds.y);
-    assert!(matches!(ui.tree.kind(feedback), Some(NodeKind::Text(text)) if text.is_empty()));
+    assert!(
+        matches!(ui.tree.text_content(feedback), Some(fret_core::text::TextContent::Plain(text)) if text.is_empty())
+    );
     assert!(
         ui.tree
             .semantic_flags(feedback)

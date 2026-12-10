@@ -146,6 +146,23 @@ mod descriptor_tests {
         assert_eq!(catalog.iter().count(), super::CONTROL_TAGS.len());
         for tag in super::CONTROL_TAGS {
             catalog.validate_runtime(tag, "fret-base").unwrap();
+            for part in tag.parts() {
+                assert!(
+                    part.name.split('_').all(|word| {
+                        !word.is_empty()
+                            && word
+                                .bytes()
+                                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                    }) && part
+                        .name
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_lowercase),
+                    "{} has a part outside the v1 identifier grammar: {}",
+                    tag.tag,
+                    part.name
+                );
+            }
         }
         use fret_data::schema::{BindingMode, PayloadDescriptor, Placement};
         let palette = catalog.get("fret-base", "command_palette").unwrap();
@@ -177,7 +194,7 @@ mod descriptor_tests {
         let safe = dialog
             .parts
             .iter()
-            .find(|part| part.id == "safe-action")
+            .find(|part| part.id == "safe_action")
             .unwrap();
         assert_eq!(safe.placement, Placement::DescendantOf);
         assert_eq!(safe.parent.as_deref(), Some("content"));

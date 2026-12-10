@@ -13,34 +13,18 @@ fn retained_heap_and_warmed_flush_for_mounted_rows_with_controllers() {
     const ROWS: usize = 24;
     let module = parse_blueprint(
         r#"
-        @fret(1)
-
-        template Row {
-            state title: String = ""
-            state enabled: Bool = false
-            box {
-                role: "row"
-                height: 24px
-                gap: 8px
-                flex-shrink: 0
-                flex-direction: "row"
-                align-items: "center"
-                text {
-                    value: title
-                    flex-grow: 1
-                }
-                toggle {
-                    width: 24px
-                    height: 16px
-                    value <=> enabled
-                    box @part(trigger) {
-                        width: 24px
-                        height: 16px
-                    }
-                }
-            }
+@fret(1)
+export component Row() {
+    state title: String = ""
+    state enabled: Bool = false
+    row(role: .row, h: 24px, gap: 8px, align_y: .center) {
+        text(title, w: 1fr)
+        toggle(w: 24px, h: 16px, value <=> enabled) {
+            row(w: 24px, h: 16px) as export part trigger
         }
-    "#,
+    }
+}
+"#,
     )
     .unwrap()
     .compile(CONTROL_TAGS)

@@ -145,17 +145,22 @@ impl ValuePort {
 
     fn resolve(
         mount: &MountedBlueprint,
-        root: fret_core::NodeId,
+        store: &DataStore,
+        root: NodeId,
         control: ControlId,
         spec: ControlPortSpec,
     ) -> Self {
+        let write = mount.write_binding(root, spec.name);
         let read = mount
             .read_binding(root, spec.name)
             .cloned()
+            .or_else(|| write.map(|binding| BindingExpr::Direct(binding.path)))
             .map_or(ReadPort::Literal, ReadPort::Binding);
-        if let Some(write) = mount.write_binding(root, spec.name) {
+        if let Some(write) = write {
             Self::TwoWay { read, write }
-        } else if mount.property_source(root, spec.name).is_some() {
+        } else if mount.property_source(root, spec.name).is_some()
+            || mount.active_prop(store, root, spec.name).is_some()
+        {
             Self::Controlled { read }
         } else {
             Self::Local(LocalSlotId(control))
@@ -170,7 +175,7 @@ impl ValuePort {
         control: ControlId,
         spec: ControlPortSpec,
     ) -> Self {
-        let port = Self::resolve(mount, root, control, spec);
+        let port = Self::resolve(mount, store, root, control, spec);
         if let Self::Controlled { read, .. } = &port
             && let Some(request) = spec.request_action
             && let Some(EventRoute::Authored(generation)) =

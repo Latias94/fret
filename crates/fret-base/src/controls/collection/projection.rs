@@ -1,5 +1,6 @@
 use fret_core::{
     FocusMode, behaviors::LogicalFocusRow, input::FocusOnPointer, semantics::HasPopup,
+    text::TextContent,
 };
 
 use crate::{
@@ -234,7 +235,7 @@ impl Collection {
             .input
             .filter(|&input| Some(input) != frozen_input)
         {
-            if !matches!(tree.kind(input), Some(NodeKind::Text(_))) {
+            if !matches!(tree.text_content(input), Some(TextContent::Plain(_))) {
                 set_text(tree, input, "");
             }
             let config = tree
@@ -421,10 +422,9 @@ impl Collection {
         if let Some(shortcut) = &result.shortcut {
             projection.attr("data-shortcut", shortcut.clone());
         }
-        if let Some(node) = row
-            .label
-            .or_else(|| matches!(tree.kind(row.node), Some(NodeKind::Text(_))).then_some(row.node))
-        {
+        if let Some(node) = row.label.or_else(|| {
+            matches!(tree.text_content(row.node), Some(TextContent::Plain(_))).then_some(row.node)
+        }) {
             set_text(tree, node, &result.label);
         }
         if let Some(node) = row.shortcut {
@@ -483,7 +483,7 @@ fn match_ranges(ranges: &[Range<usize>]) -> String {
 }
 
 fn set_text(tree: &mut UiTree, node: NodeId, text: &str) {
-    if !matches!(tree.kind(node), Some(NodeKind::Text(current)) if current == text) {
+    if !matches!(tree.text_content(node), Some(TextContent::Plain(current)) if current == text) {
         let _ = tree.node_mut(node).and_then(|mut node| node.set_text(text));
     }
 }

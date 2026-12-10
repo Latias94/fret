@@ -1,6 +1,8 @@
 //! Exercises IME ownership and Unicode editing through mounted Base controls.
 #![forbid(unsafe_code)]
 
+use crate::fixture::find_by_key;
+
 use std::ops::Range;
 
 use fret_base::{
@@ -22,94 +24,103 @@ const GRAPHEMES: &str = "👨\u{200d}👩\u{200d}👧\u{200d}👦👩🏽\u{200d
 const MIXED: &str = "Hello שלום مرحبا 123";
 
 const COMBO: &str = r#"@fret(1)
-template Main {
-    col {
-        gap: 96px
-        combobox { key: "combo"; multiple: true; width: 500px;
-            text_input @part(input) { key: "query"; width: 500px; height: 32px; }
-            col @part(content) { key: "options"; width: 500px;
-                text("🦀한글") @part(option) { key: "hangul"; item-key: "ko"; height: 24px; }
-                text("🦀かな") @part(option) { key: "kana"; item-key: "ja"; height: 24px; }
+export component Main() {
+    col(gap: 96px) {
+        combobox(key: "combo", multiple: true, w: 500px) {
+            text_input(key: "query", w: 500px, h: 32px) as export part input
+            col(key: "options", w: 500px) as export part content {
+                text("🦀한글", hit: .opaque, selectable: false, key: "hangul", item_key: "ko", h: 24px) as export part option
+                text("🦀かな", hit: .opaque, selectable: false, key: "kana", item_key: "ja", h: 24px) as export part option
             }
         }
-        button { key: "next"; width: 100px; height: 32px; }
+        button(key: "next", w: 100px, h: 32px)
     }
 }
 "#;
 
 const PIN: &str = r#"@fret(1)
 action completed(String) = "pin.complete"
-template Main {
-    col {
-        pin_input { key: "pin";
-            @PROPS@
-            on complete(code) => emit completed(code)
-            text_input @part(input) { key: "pin-editor"; width: 500px; height: 32px; }
-            row {
-                text("") @part(slot) {}
-                text("") @part(slot) {}
-                text("") @part(slot) {}
-                text("") @part(slot) {}
-                text("") @part(slot) {}
-                text("") @part(slot) {}
-                text("") @part(slot) {}
-                text("") @part(slot) {}
-                text("") @part(slot) {}
-                text("") @part(slot) {}
-            }
+component CompletingPin() wraps headless::PinInput {
+    event complete(String)
+    pin_input(key: "pin", @PROPS@) {
+        text_input(key: "pin-editor", w: 500px, h: 32px) as export part input
+        row {
+            text("") as export part slot
+            text("") as export part slot
+            text("") as export part slot
+            text("") as export part slot
+            text("") as export part slot
+            text("") as export part slot
+            text("") as export part slot
+            text("") as export part slot
+            text("") as export part slot
+            text("") as export part slot
         }
-        button { key: "next"; width: 100px; height: 32px; }
+    }
+}
+export component Main() {
+    col {
+        CompletingPin {
+            on complete(code) => emit completed(code)
+        }
+        button(key: "next", w: 100px, h: 32px)
     }
 }
 "#;
 
 const NUMBER: &str = r#"@fret(1)
-template Main {
-    drag_number { key: "number"; default-value: 12.0;
-        text_input @part(input) { key: "number-editor"; width: 140px; height: 32px; }
-        box @part(handle) { key: "handle"; width: 40px; height: 24px; }
+export component Main() {
+    drag_number(key: "number", default_value: 12.0) {
+        text_input(key: "number-editor", w: 140px, h: 32px) as export part input
+        row(key: "handle", w: 40px, h: 24px) as export part handle
     }
 }
 "#;
 
 const TREE: &str = r#"@fret(1)
-action renamed(Object) = "tree.rename"
-template Main {
-    col {
-        gap: 16px
-        tree_view { key: "tree"; row-height: 32; width: 500px; height: 96px;
-            on rename(request) => emit renamed(request)
-            scroll_view { width: 500px; height: 96px; scroll-axis: "vertical";
-                host_slot @part(content) { key: "rows"; }
-            }
+action renamed(key: RowKey, label: String) = "tree.rename"
+component RenameTree() wraps headless::TreeView {
+    event rename(key: RowKey, label: String)
+    tree_view(key: "tree", row_height: 32, w: 500px, h: 96px) {
+        scroll_view(w: 500px, h: 96px, axis: .y) {
+            host_slot(key: "rows") as export part content
         }
-        text_input { key: "next"; value: "Other"; width: 160px; height: 32px; }
+    }
+}
+export component Main() {
+    col(gap: 16px) {
+        RenameTree {
+            on rename(key: row, label: label) => emit renamed(key: row, label: label)
+        }
+        text_input(key: "next", value: "Other", w: 160px, h: 32px)
     }
 }
 "#;
 
 const TREE_ROW: &str = r#"@fret(1)
-template RenameRow {
+export component RenameRow() {
     state row_key: String = ""
     state label: String = ""
-    box @part(item) { width: 500px; height: 32px;
-        box @part(trigger) { width: 16px; height: 32px; }
-        text { value: label; width: 100px; }
-        text_input @part(input) { width: 480px; height: 32px; }
+    row(w: 500px, h: 32px) as export part item {
+        row(w: 16px, h: 32px) as export part trigger
+        text(label, w: 100px)
+        text_input(w: 480px, h: 32px) as export part input
     }
 }
 "#;
 
 const FORM: &str = r#"@fret(1)
 action saved() = "form.save"
-template Main {
-    form { key: "form"; width: 520px; flex-direction: "column";
+export component Main() {
+    form(key: "form", w: 520px) {
         on submit => emit saved()
-        field { key: "field"; required: true; flex-direction: "column";
-            text_input @part(input) { key: "field-editor"; value: "Original"; height: 32px; }
-            text("") @part(error) { key: "error"; height: 24px; }
+        col {
+            field(key: "field", required: true) {
+                text_input(key: "field-editor", value: "Original", h: 32px) as export part input
+                text("", key: "error", h: 24px) as export part error
+            }
+            row(key: "save", a11y_label: "Save", w: 100px, h: 32px) as export part trigger
         }
-        box @part(trigger) { key: "save"; aria-label: "Save"; height: 32px; }
     }
 }
 "#;
@@ -161,8 +172,7 @@ impl Ui {
     }
 
     fn node(&self, key: &str) -> NodeId {
-        self.tree
-            .find_by_key(self.mount.root(), key)
+        find_by_key(&self.tree, &self.store, &self.mount, self.mount.root(), key)
             .unwrap_or_else(|| panic!("missing {key}"))
     }
 
@@ -485,10 +495,10 @@ fn external_combobox_selection_preserves_the_independent_query_preedit() {
     assert!(store.set(selected, UiValue::List(Vec::new().into())));
     let source = COMBO
         .replace(
-            "template Main",
-            "extern selected: List<RowKey>\ntemplate Main",
+            "export component Main()",
+            "extern selected: List<String>\nexport component Main()",
         )
-        .replace("multiple: true;", "multiple: true; value <=> selected;");
+        .replace("multiple: true,", "multiple: true, value <=> selected,");
     let mut ui = Ui::mount(&source, store);
     let editor = ui.open_combo();
     assert!(ui.commit("🦀").consumed);
@@ -686,7 +696,7 @@ fn combobox_bidi_arrow_moves_visually_and_delete_uses_the_logical_successor() {
 fn pin_tab_is_ime_owned_until_kana_commits() {
     let mut ui = Ui::new(&PIN.replace(
         "@PROPS@",
-        r#"length: 3; pattern: "any"; default-value: "🦀";"#,
+        r#"length: 3, pattern: "any", default_value: "🦀""#,
     ));
     let editor = ui.focus("pin-editor");
     let pin = ui.control("pin");
@@ -731,7 +741,7 @@ fn pin_tab_is_ime_owned_until_kana_commits() {
 
 #[test]
 fn pin_any_paste_distributes_and_truncates_by_scalar() {
-    let mut ui = Ui::new(&PIN.replace("@PROPS@", r#"length: 10; pattern: "any";"#));
+    let mut ui = Ui::new(&PIN.replace("@PROPS@", r#"length: 10, pattern: "any""#));
     let editor = ui.focus("pin-editor");
     let pin = ui.control("pin");
     ui.paste(editor, GRAPHEMES);
@@ -772,7 +782,7 @@ fn pin_any_paste_distributes_and_truncates_by_scalar() {
 
 #[test]
 fn pin_numeric_paste_applies_ascii_filter_before_slot_limit() {
-    let mut ui = Ui::new(&PIN.replace("@PROPS@", r#"length: 4; pattern: "numeric";"#));
+    let mut ui = Ui::new(&PIN.replace("@PROPS@", r#"length: 4, pattern: "numeric""#));
     let editor = ui.focus("pin-editor");
     ui.paste(editor, &format!("{GRAPHEMES} A אבג سلام 1٢2٣3４45"));
     assert_eq!(ui.draft(editor), "1234");
@@ -794,10 +804,13 @@ fn external_pin_value_adopts_matching_preedit_and_invalidates_its_commit() {
     let code = store.path("code");
     assert!(store.set(code, UiValue::from("🦀")));
     let source = PIN
-        .replace("template Main", "extern code: String\ntemplate Main")
+        .replace(
+            "export component Main()",
+            "extern code: String\nexport component Main()",
+        )
         .replace(
             "@PROPS@",
-            r#"length: 4; pattern: "any"; value <=> code using change;"#,
+            r#"length: 4, pattern: "any", value <=> code using .change"#,
         );
     let mut ui = Ui::mount(&source, store);
     let editor = ui.focus("pin-editor");
@@ -874,8 +887,11 @@ fn external_drag_number_value_is_shown_after_cancelling_preedit() {
     let amount = store.path("amount");
     assert!(store.set(amount, UiValue::F64(12.0)));
     let source = NUMBER
-        .replace("template Main", "extern amount: Number\ntemplate Main")
-        .replace("default-value: 12.0;", "value <=> amount;");
+        .replace(
+            "export component Main()",
+            "extern amount: Number\nexport component Main()",
+        )
+        .replace("default_value: 12.0", "value <=> amount");
     let mut ui = Ui::mount(&source, store);
     let editor = ui.focus("number-editor");
     ui.tree.set_text_editing(editor, true);
@@ -1052,11 +1068,12 @@ fn external_field_write_retires_preedit_and_its_validation_receipt() {
     let title = store.path("title");
     assert!(store.set(title, UiValue::from("🦀Old")));
     let source = FORM
+        .replace("action saved()", "extern title: String\naction saved()")
         .replace(
-            "required: true;",
-            "required: true; value <=> title using enter;",
+            "required: true",
+            "required: true, value <=> title using .enter",
         )
-        .replace(r#" value: "Original";"#, "");
+        .replace(r#", value: "Original""#, "");
     let mut ui = Ui::mount(&source, store);
     let editor = ui.focus("field-editor");
     let field = ui.control("field");
@@ -1128,7 +1145,7 @@ fn pasted_unicode_invalidates_the_old_field_receipt_and_validation_gates_form_su
         Some(&FieldValidationState::Invalid(issue))
     );
     assert!(
-        matches!(ui.tree.kind(ui.node("error")), Some(NodeKind::Text(text)) if text == "Name already exists")
+        matches!(ui.tree.text_content(ui.node("error")), Some(fret_core::text::TextContent::Plain(text)) if text == "Name already exists")
     );
     ui.click(save);
     assert!(ui.actions().is_empty());

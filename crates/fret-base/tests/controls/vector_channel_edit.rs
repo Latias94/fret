@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use fret_base::{BaseRuntime, CONTROL_TAGS, PartId};
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, PointerButton, PointerId,
@@ -17,21 +19,38 @@ fn mounted_local_aliases_lease_one_channel_and_settle_independent_channels() {
     let mut controls = BaseRuntime::default();
     let initial = store.path("initial_point");
     assert!(store.set(initial, UiValue::Vec2([1.0, 2.0])));
-    let mut mount = controls.mount(&mut tree, &mut store, parse_blueprint(r#"
-        @fret(1)
-        state point: Vec2 = initial_point
-        template Main {
-            drag_number { key: "x"; value <=> point.x; text_input @part(input) { key: "first" } }
-            drag_number { key: "alias"; value <=> point.x; text_input @part(input) { key: "second" } }
-            drag_number { key: "y"; value <=> point.y; text_input @part(input) { key: "third" } }
-        }
-    "#).unwrap(), "Main", Default::default()).unwrap();
+    let mut mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"
+@fret(1)
+struct Vec2 { x: Number; y: Number }
+extern initial_point: Vec2
+state point: Vec2 = initial_point
+export component Main() {
+    drag_number(key: "x", value <=> point.x) { text_input(key: "first") as export part input }
+    drag_number(key: "alias", value <=> point.x) { text_input(key: "second") as export part input }
+    drag_number(key: "y", value <=> point.y) { text_input(key: "third") as export part input }
+}
+"#,
+            )
+            .unwrap(),
+            "Main",
+            Default::default(),
+        )
+        .unwrap();
     let root = mount.root();
     let point = mount
-        .module_local_path(&store, tree.find_by_key(root, "x").unwrap(), "point")
+        .module_local_path(
+            &store,
+            find_by_key(&tree, &store, &mount, root, "x").unwrap(),
+            "point",
+        )
         .unwrap();
-    let [first, second, third] =
-        ["first", "second", "third"].map(|key| tree.find_by_key(root, key).unwrap());
+    let [first, second, third] = ["first", "second", "third"]
+        .map(|key| find_by_key(&tree, &store, &mount, root, key).unwrap());
     let input =
         |controls: &mut BaseRuntime, tree: &mut UiTree, store: &mut DataStore, target, event| {
             controls
@@ -102,28 +121,17 @@ fn mounted_local_aliases_lease_one_channel_and_settle_independent_channels() {
 #[test]
 fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
     let source = r#"
-        @fret(1)
-
-        extern model_position: Vec3 = "model.position"
-        template Main {
-            slider &y { key: "y";
-                value <=> model_position.y
-                min: 0
-                max: 100
-                step: 1
-                width: 116px
-                height: 24px
-                box @part(track) {
-                    width: 116px
-                    height: 24px
-                    box @part(thumb) {
-                        width: 16px
-                        height: 20px
-                    }
-                }
-            }
+@fret(1)
+struct Vec3 { x: Number; y: Number; z: Number }
+extern model_position: Vec3 = "model.position"
+export component Main() {
+    slider &y(key: "y", value <=> model_position.y, minimum: 0, maximum: 100, step: 1, w: 116px, h: 24px) {
+        row(w: 116px, h: 24px) as export part track {
+            row(w: 16px, h: 20px) as export part thumb
         }
-    "#;
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let position = store.path("model.position");
@@ -144,7 +152,7 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
         )
         .unwrap();
     let root = mount.root();
-    let slider = tree.find_by_key(root, "y").unwrap();
+    let slider = find_by_key(&tree, &store, &mount, root, "y").unwrap();
     let mut controls = BaseRuntime::default();
     controls.attach(&mut tree, &mut store, &mount).unwrap();
     let _ = mount.take_delta(&mut store);
@@ -288,30 +296,20 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
 #[test]
 fn removing_a_dragging_slider_delivers_one_cancel_for_the_original_channel() {
     let source = r#"
-        @fret(1)
-
-        extern model_position: Vec3 = "model.position"
-        template Main {
-            if (visible) {
-                slider &y { key: "y";
-                    value <=> model_position.y
-                    min: 0
-                    max: 100
-                    step: 1
-                    width: 116px
-                    height: 24px
-                    box @part(track) {
-                        width: 116px
-                        height: 24px
-                        box @part(thumb) {
-                            width: 16px
-                            height: 20px
-                        }
-                    }
-                }
+@fret(1)
+struct Vec3 { x: Number; y: Number; z: Number }
+extern model_position: Vec3 = "model.position"
+extern visible: Bool
+export component Main() {
+    if visible {
+        slider &y(key: "y", value <=> model_position.y, minimum: 0, maximum: 100, step: 1, w: 116px, h: 24px) {
+            row(w: 116px, h: 24px) as export part track {
+                row(w: 16px, h: 20px) as export part thumb
             }
         }
-    "#;
+    }
+}
+"#;
     let module = parse_blueprint(source)
         .unwrap()
         .compile(CONTROL_TAGS)
@@ -335,7 +333,7 @@ fn removing_a_dragging_slider_delivers_one_cancel_for_the_original_channel() {
             )
             .unwrap();
         let root = mount.root();
-        let slider = tree.find_by_key(root, "y").unwrap();
+        let slider = find_by_key(&tree, &store, &mount, root, "y").unwrap();
         let projected = mount.write_binding(slider, "value").unwrap().path;
         let mut controls = BaseRuntime::default();
         controls.attach(&mut tree, &mut store, &mount).unwrap();

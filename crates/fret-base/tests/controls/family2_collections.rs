@@ -1,11 +1,13 @@
+use crate::fixture::find_by_key;
+
 use fret_base::{
     BaseRuntime, Collection, CollectionItem, ControlId, RowKey, WriteOutcome, WriteRejection,
     fuzzy_match,
 };
 use fret_core::{
     ActionId, ChangeSource, CommandAvailability, CommandDescriptor, InputEvent, KeyCode, KeyStroke,
-    Modifiers, NavDirection, NodeId, NodeKind, PointerButton, PointerId, PseudoState, SeatId,
-    UiAction, UiTree,
+    Modifiers, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction,
+    UiTree,
     behaviors::{Interaction, PlacementTarget},
     input::ActiveInputDevice,
     layout::{LayoutPass, ViewportMetrics},
@@ -26,7 +28,7 @@ struct Fixture {
 impl Fixture {
     fn new(body: &str) -> Self {
         let source = format!(
-            "@fret(1)\naction select(String) = \"select\"\ntemplate Main {{ box {{ flex-direction: \"column\"; {body} }} }}"
+            "@fret(1)\naction select(String) = \"select\"\nstruct OptionRow {{ label: String }}\nextern items: List<OptionRow>\nextern selection: List<String>\nextern shown: Bool\nextern query: String\nexport component Main() {{\n    col {{ {body} }}\n}}"
         );
         Self::from_source(&source)
     }
@@ -34,6 +36,9 @@ impl Fixture {
     fn from_source(source: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
+        for name in ["shown", "query", "items", "selection"] {
+            store.path(name);
+        }
         let mut runtime = BaseRuntime::default();
         let mount = runtime
             .mount(
@@ -71,7 +76,7 @@ impl Fixture {
         self.mount
             .live_nodes()
             .find(|&node| {
-                self.tree.key(node) == Some(name)
+                crate::fixture::matches_key(&self.tree, &self.store, &self.mount, node, name)
                     || self
                         .tree
                         .semantic_node(node)
@@ -124,17 +129,15 @@ impl Fixture {
 }
 
 const CONTROLLED_SELECT: &str = r#"
-        select {
-            key: "collection"
-            open <=> shown
-            box @part(trigger) { key: "trigger"; width: 100px; height: 24px }
-            box @part(content) {
-                text @part(option) { item-key: "a"; value: "Aster" }
-                text @part(option) { item-key: "b"; value: "Birch" }
-                text @part(option) { item-key: "c"; value: "Cedar" }
-            }
-        }
-    "#;
+select(key: "collection", open <=> shown) {
+    row(key: "trigger", w: 100px, h: 24px) as export part trigger
+    row as export part content {
+        text("Aster", item_key: "a") as export part option
+        text("Birch", item_key: "b") as export part option
+        text("Cedar", item_key: "c") as export part option
+    }
+}
+"#;
 
 #[test]
 fn locally_bound_select_applies_first_key_during_publication() {
@@ -144,7 +147,7 @@ fn locally_bound_select_applies_first_key_during_publication() {
         (KeyCode::Arrow(NavDirection::Up), true, "a"),
     ] {
         let mut fixture = Fixture::from_source(&format!(
-            "@fret(1)\ntemplate Main {{\nstate shown: Bool = false\nbox {{ {CONTROLLED_SELECT} button {{ key: \"other\" }} }}\n}}"
+            "@fret(1)\nexport component Main() {{\n    state shown: Bool = false\n    row {{ {CONTROLLED_SELECT} button(key: \"other\") }}\n}}"
         ));
         fixture.focus("trigger");
         fixture.key(stroke);
@@ -309,22 +312,26 @@ fn replacing_a_select_open_request_discards_its_first_key() {
 
 #[test]
 fn replacing_an_authored_option_key_retires_its_occupant() {
-    let mut fixture = Fixture::new(
-        r#"
-        listbox {
-            key: "collection"
-            text @part(option) { key: "option"; item-key: choice; value: "Row" }
-        }
-    "#,
-    );
-    let choice = fixture.store.path("choice");
-    assert!(fixture.store.set(choice, UiValue::I64(7)));
-    fixture.flush();
+    let source = r#"@fret(1)
+export component Main() {
+    listbox(key: "collection") {
+        text &option("Row", key: "option", item_key: 7) as export part option
+    }
+}
+"#;
+    let mut fixture = Fixture::from_source(source);
     let option = fixture.node("option");
     let before = fixture.tree.occupant_id(option).unwrap();
     let semantic = fixture.tree.semantics_id(option);
-    assert!(fixture.store.set(choice, UiValue::from("7")));
-    fixture.flush();
+    fixture
+        .runtime
+        .reload(
+            &mut fixture.tree,
+            &mut fixture.store,
+            &mut fixture.mount,
+            parse_blueprint(&source.replace("item_key: 7", r#"item_key: "7""#)).unwrap(),
+        )
+        .unwrap();
     assert_eq!(fixture.node("option"), option);
     assert!(!before.is_live_in(&fixture.tree));
     assert_ne!(fixture.tree.semantics_id(option), semantic);
@@ -338,7 +345,7 @@ fn replacing_an_authored_option_key_retires_its_occupant() {
 
 #[test]
 fn typed_virtual_listbox_keeps_independent_single_selection_cursors_and_refreshes_fields() {
-    let mut fixture = Fixture::new("listbox { key: \"collection\"; box @part(content) }");
+    let mut fixture = Fixture::new("listbox(key: \"collection\") { col as export part content }");
     let id = fixture.id();
     let surface = fixture.mount.root();
     let string = RowKey::from("7");
@@ -353,12 +360,12 @@ fn typed_virtual_listbox_keeps_independent_single_selection_cursors_and_refreshe
     ));
     let module = parse_blueprint(
         r#"@fret(1)
-        template Row {
-            state label: String = ""
-            state note: String = ""
-            text &title { key: "title"; text: label }
-        }
-    "#,
+export component Row() {
+    state label: String = ""
+    state note: String = ""
+    text &title(label, key: "title")
+}
+"#,
     )
     .unwrap()
     .compile(&[])
@@ -388,9 +395,9 @@ fn typed_virtual_listbox_keeps_independent_single_selection_cursors_and_refreshe
     assert!(mount.set_local(&mut fixture.store, instance, "note", UiValue::from("Draft")));
     realize(&mut fixture, &mut pool, "Updated number");
     let mount = pool.row_mount(&number).unwrap();
-    let title = fixture.tree.find_by_key(mount.root(), "title").unwrap();
+    let title = find_by_key(&fixture.tree, &fixture.store, mount, mount.root(), "title").unwrap();
     assert!(
-        matches!(fixture.tree.kind(title), Some(NodeKind::Text(value)) if value == "Updated number")
+        matches!(fixture.tree.text_content(title), Some(fret_core::text::TextContent::Plain(value)) if value == "Updated number")
     );
     assert_eq!(
         mount
@@ -429,9 +436,9 @@ fn typed_virtual_listbox_keeps_independent_single_selection_cursors_and_refreshe
 #[test]
 fn successive_shift_reveals_keep_the_original_unselected_range_anchor() {
     let mut fixture =
-        Fixture::new("listbox { key: \"collection\"; multiple: true; box @part(content) }");
+        Fixture::new("listbox(key: \"collection\", multiple: true) { col as export part content }");
     let id = fixture.id();
-    let module = parse_blueprint("@fret(1)\ntemplate Row { text { value: \"Row\" } }")
+    let module = parse_blueprint("@fret(1)\nexport component Row() {\n    text(\"Row\")\n}")
         .unwrap()
         .compile(&[])
         .unwrap();
@@ -476,31 +483,18 @@ fn successive_shift_reveals_keep_the_original_unselected_range_anchor() {
 fn authored_palette_keeps_its_opening_context_live_for_the_host_callback() {
     let mut fixture = Fixture::new(
         r#"
-            button &editor {
-                key: "editor"
-                value: "Editor"
-                height: 24px
+button &editor(key: "editor", value: "Editor", h: 24px)
+command_palette &collection(key: "collection", authored_results: true) {
+    row &popup(key: "popup") as export part content {
+        text_input &search(h: 24px, w: 160px) as export part input
+        row as export part results {
+            button(value: "Run", item_key: "run", h: 24px) as export part option {
+                on click => emit select("run")
             }
-            command_palette &collection {
-                key: "collection"
-                authored-results: true
-                box &popup @part(content) {
-                    key: "popup"
-                    text_input &search @part(input) {
-                        height: 24px
-                        width: 160px
-                    }
-                    box @part(results) {
-                        button @part(option) {
-                            value: "Run"
-                            item-key: "run"
-                            on click => emit select("run")
-                            height: 24px
-                        }
-                    }
-                }
-            }
-        "#,
+        }
+    }
+}
+"#,
     );
     let content = fixture.node("popup");
     let editor = fixture.node("editor");
@@ -562,21 +556,20 @@ fn modal_palette_requires_a_deliverable_exit_after_template_forwarding() {
     for (handler, presented) in [("", false), ("on close => emit dismissed()", true)] {
         let source = format!(
             r#"@fret(1)
-            action dismissed()
-            template Palette {{
-                event close()
-                command_palette {{
-                    key: "collection"
-                    open: true
-                    box @part(content) {{
-                        key: "popup"
-                        on dismiss => emit self::close()
-                        text_input @part(input) {{ height: 24px; width: 160px }}
-                    }}
-                }}
-            }}
-            template Main {{ box {{ Palette {{ {handler} }} }} }}
-        "#
+action dismissed()
+export component Palette() {{
+    event close()
+    command_palette(key: "collection", open: true) {{
+        row(key: "popup") as export part content {{
+            on dismiss => emit self::close()
+            text_input(h: 24px, w: 160px) as export part input
+        }}
+    }}
+}}
+export component Main() {{
+    row {{ Palette {{ {handler} }} }}
+}}
+"#
         );
         let mut fixture = Fixture::from_source(&source);
         let popup = fixture.node("popup");
@@ -612,18 +605,16 @@ fn modal_palette_requires_a_deliverable_exit_after_template_forwarding() {
 fn palette_clamps_its_slots_when_only_a_disabled_result_remains() {
     let mut fixture = Fixture::new(
         r#"
-        command_palette {
-            key: "collection"
-            box @part(content) {
-                text_input @part(input) { height: 24px; width: 160px }
-                box @part(results) {
-                    width: 160px
-                    text @part(option) { key: "first"; height: 24px }
-                    text @part(option) { key: "second"; height: 24px }
-                }
-            }
+command_palette(key: "collection") {
+    row as export part content {
+        text_input(h: 24px, w: 160px) as export part input
+        row(w: 160px) as export part results {
+            text(key: "first", h: 24px) as export part option
+            text(key: "second", h: 24px) as export part option
         }
-    "#,
+    }
+}
+"#,
     );
     let locked = ActionId(10);
     fixture.tree.commands_mut().register(
@@ -668,22 +659,15 @@ fn palette_clamps_its_slots_when_only_a_disabled_result_remains() {
 #[test]
 fn select_handles_press_drag_and_guards_against_an_early_placement_flip() {
     const SELECT: &str = r#"
-        select {
-            key: "collection"
-            box @part(trigger) { key: "trigger"; width: 100px; height: 30px; }
-            box @part(content) {
-                key: "popup"
-                box @part(option) {
-                    key: "option"
-                    item-key: "first"
-                    width: 100px
-                    height: 30px
-                    aria-label: "First"
-                    on click => emit select("first")
-                }
-            }
+select(key: "collection") {
+    row(key: "trigger", w: 100px, h: 30px) as export part trigger
+    row(key: "popup") as export part content {
+        row(key: "option", item_key: "first", w: 100px, h: 30px, a11y_label: "First") as export part option {
+            on click => emit select("first")
         }
-    "#;
+    }
+}
+"#;
     for (offset, elapsed_ms, flip, selected) in [
         (4.0, 179, true, false),
         (4.0, 180, true, false),
@@ -776,18 +760,14 @@ fn select_handles_press_drag_and_guards_against_an_early_placement_flip() {
 fn clipped_select_dismisses_on_layout_and_cancels_the_opening_press() {
     let mut fixture = Fixture::new(
         r#"
-        box { height: 130px; flex-shrink: 0; }
-        select {
-            key: "collection"
-            height: 30px
-            flex-shrink: 0
-            box @part(trigger) { key: "trigger"; width: 100px; height: 30px; }
-            box @part(content) {
-                key: "popup"
-                box @part(option) { key: "option"; width: 100px; height: 30px; }
-            }
-        }
-        "#,
+row(h: 130px)
+select(key: "collection", h: 30px) {
+    row(key: "trigger", w: 100px, h: 30px) as export part trigger
+    row(key: "popup") as export part content {
+        row(key: "option", w: 100px, h: 30px) as export part option
+    }
+}
+"#,
     );
     let surface = fixture.mount.root();
     let trigger = fixture.node("trigger");
@@ -840,22 +820,19 @@ fn clipped_select_dismisses_on_layout_and_cancels_the_opening_press() {
 fn virtual_select_reopen_remaps_the_retained_slot_by_key_after_deferred_reorder() {
     let mut fixture = Fixture::new(
         r#"
-            select &collection {
-                key: "collection"
-                box &trigger @part(trigger) {
-                    key: "trigger"
-                    width: 100px
-                    height: 24px
-                }
-                box &popup @part(content) { key: "popup" }
-            }
-        "#,
+select &collection(key: "collection") {
+    row &trigger(key: "trigger", w: 100px, h: 24px) as export part trigger
+    row &popup(key: "popup") as export part content
+}
+"#,
     );
     let id = fixture.id();
     let content = fixture.node("popup");
     let model = parse_blueprint(
         r#"@fret(1)
-template Row { text { value: "A"; height: 24px } }"#,
+export component Row() {
+    text("A", h: 24px)
+}"#,
     )
     .unwrap()
     .compile(&[])
@@ -912,22 +889,18 @@ template Row { text { value: "A"; height: 24px } }"#,
 fn virtual_select_extends_from_the_accepted_anchor_across_windows() {
     let mut fixture = Fixture::new(
         r#"
-            select &collection {
-                key: "collection"
-                multiple: true
-                box &trigger @part(trigger) {
-                    key: "trigger"
-                    width: 100px
-                    height: 24px
-                }
-                box @part(content)
-            }
-        "#,
+select &collection(key: "collection", multiple: true) {
+    row &trigger(key: "trigger", w: 100px, h: 24px) as export part trigger
+    row as export part content
+}
+"#,
     );
     let id = fixture.id();
     let model = parse_blueprint(
         r#"@fret(1)
-template Row { text { value: "Row"; height: 24px } }"#,
+export component Row() {
+    text("Row", h: 24px)
+}"#,
     )
     .unwrap()
     .compile(&[])
@@ -987,12 +960,14 @@ template Row { text { value: "Row"; height: 24px } }"#,
 #[test]
 fn another_seat_cannot_clear_a_pending_virtual_reveal_or_unblock_confirm() {
     let mut fixture =
-        Fixture::new("listbox &collection { key: \"collection\"; box @part(content) }");
+        Fixture::new("listbox &collection(key: \"collection\") { col as export part content }");
     let id = fixture.id();
     let surface = fixture.mount.root();
     let model = parse_blueprint(
         r#"@fret(1)
-template Row { text { value: "Row"; height: 24px } }"#,
+export component Row() {
+    text("Row", h: 24px)
+}"#,
     )
     .unwrap()
     .compile(&[])
@@ -1050,10 +1025,14 @@ template Row { text { value: "Row"; height: 24px } }"#,
 fn stable_highlight_has_constant_semantic_dirtiness() {
     for count in [4, 512] {
         let rows: String = (0..count)
-            .map(|index| format!("text @part(option) {{ id: \"row-{index}\"; value: \"Entry {index}\"; height: 20px }}\n"))
+            .map(|index| {
+                format!(
+                    "text(\"Entry {index}\", key: \"row-{index}\", h: 20px) as export part option\n"
+                )
+            })
             .collect();
         let mut fixture = Fixture::new(&format!(
-            "listbox &collection {{ key: \"collection\"; {rows} }}"
+            "listbox &collection(key: \"collection\") {{ {rows} }}"
         ));
         fixture.focus("collection");
         fixture.key(KeyCode::Home);
@@ -1083,24 +1062,18 @@ fn stable_highlight_has_constant_semantic_dirtiness() {
 fn virtual_select_blocks_commit_until_the_logical_key_is_realized() {
     let mut fixture = Fixture::new(
         r#"
-            select &collection {
-                key: "collection"
-                default-value: "last"
-                box &trigger @part(trigger) {
-                    key: "trigger"
-                    width: 100px
-                    height: 24px
-                }
-                box @part(content) {
-                    flex-direction: "column"
-                }
-            }
-        "#,
+select &collection(key: "collection", default_value: "last") {
+    row &trigger(key: "trigger", w: 100px, h: 24px) as export part trigger
+    col as export part content
+}
+"#,
     );
     let id = fixture.id();
     let model = parse_blueprint(
         r#"@fret(1)
-template Row { text { value: "Row"; height: 24px } }"#,
+export component Row() {
+    text("Row", h: 24px)
+}"#,
     )
     .unwrap()
     .compile(&[])
@@ -1150,23 +1123,21 @@ template Row { text { value: "Row"; height: 24px } }"#,
 #[test]
 fn combobox_enter_submits_the_form_if_the_active_option_cannot_write() {
     let source = r#"
-        form &form {
-            on submit => emit select("form")
-            field &field {
-                box @part(input) {
-                    combobox &collection {
-                        key: "collection"
-                        @VALUE@
-                        text_input @part(input) { key: "editor"; width: 160px; height: 24px }
-                        box @part(content) {
-                            text @part(option) { item-key: "cypress"; value: "Cypress"; height: 24px }
-                        }
-                    }
+form &form {
+    on submit => emit select("form")
+    field &field {
+        row as export part input {
+            combobox &collection(key: "collection", @VALUE@) {
+                text_input(key: "editor", w: 160px, h: 24px) as export part input
+                row as export part content {
+                    text("Cypress", item_key: "cypress", h: 24px) as export part option
                 }
             }
         }
-    "#;
-    for (port, writable) in [("value: null", false), ("default-value: null", true)] {
+    }
+}
+"#;
+    for (port, writable) in [("value: null", false), ("default_value: null", true)] {
         let mut fixture = Fixture::new(&source.replace("@VALUE@", port));
         fixture.focus("editor");
         fixture.event(InputEvent::TextCommit("Cyp".into()));
@@ -1201,16 +1172,14 @@ fn combobox_enter_submits_the_form_if_the_active_option_cannot_write() {
 fn autocomplete_opens_on_the_initial_numeric_selection() {
     let mut fixture = Fixture::new(
         r#"
-            autocomplete &collection {
-                key: "collection"
-                default-value: 42
-                text_input @part(input) { key: "editor"; width: 160px; height: 24px }
-                box @part(content) {
-                    text @part(option) { item-key: 1; value: "Alder"; height: 24px }
-                    text @part(option) { item-key: 42; value: "Cypress"; height: 24px }
-                }
-            }
-        "#,
+autocomplete &collection(key: "collection", default_value: 42) {
+    text_input(key: "editor", w: 160px, h: 24px) as export part input
+    row as export part content {
+        text("Alder", item_key: 1, h: 24px) as export part option
+        text("Cypress", item_key: 42, h: 24px) as export part option
+    }
+}
+"#,
     );
     assert_eq!(fixture.collection().inline_input_value(), "Cypress");
     fixture.focus("editor");
@@ -1225,14 +1194,13 @@ fn autocomplete_opens_on_the_initial_numeric_selection() {
 fn autocomplete_replaces_the_query_with_the_selected_numeric_option_label() {
     let mut fixture = Fixture::new(
         r#"
-            autocomplete &collection {
-                key: "collection"
-                text_input @part(input) { key: "editor"; width: 160px; height: 24px }
-                box @part(content) {
-                    text @part(option) { item-key: 42; value: "Cypress"; height: 24px }
-                }
-            }
-        "#,
+autocomplete &collection(key: "collection") {
+    text_input(key: "editor", w: 160px, h: 24px) as export part input
+    row as export part content {
+        text("Cypress", item_key: 42, h: 24px) as export part option
+    }
+}
+"#,
     );
     fixture.focus("editor");
     fixture.event(InputEvent::TextCommit("Cyp".into()));
@@ -1254,7 +1222,9 @@ fn autocomplete_replaces_the_query_with_the_selected_numeric_option_label() {
     assert!(!fixture.collection().open_state(&fixture.tree).presented);
     assert_eq!(fixture.collection().inline_input_value(), "Cypress");
     let editor = fixture.node("editor");
-    assert!(matches!(fixture.tree.kind(editor), Some(NodeKind::Text(text)) if text == "Cypress"));
+    assert!(
+        matches!(fixture.tree.text_content(editor), Some(fret_core::text::TextContent::Plain(text)) if text == "Cypress")
+    );
 }
 
 #[test]
@@ -1271,23 +1241,13 @@ fn free_text_equal_to_an_option_key_is_preserved_by_both_confirm_devices() {
     ] {
         let mut fixture = Fixture::new(
             r#"
-                autocomplete &collection {
-                    key: "collection"
-                    text_input &editor @part(input) {
-                        key: "editor"
-                        height: 24px
-                        width: 160px
-                    }
-                    box @part(content) {
-                        text &option @part(option) {
-                            key: "option"
-                            value: "Different label"
-                            item-key: "typed"
-                            height: 24px
-                        }
-                    }
-                }
-            "#,
+autocomplete &collection(key: "collection") {
+    text_input &editor(key: "editor", h: 24px, w: 160px) as export part input
+    row as export part content {
+        text &option("Different label", key: "option", item_key: "typed", h: 24px) as export part option
+    }
+}
+"#,
         );
         fixture.focus("editor");
         fixture.event(InputEvent::TextCommit("typed".into()));
@@ -1345,34 +1305,18 @@ fn long_fuzzy_match_returns_exact_grapheme_spans_with_bounded_work() {
 fn controlled_palette_readback_reranks_results_and_aliases_without_false_label_spans() {
     let mut fixture = Fixture::new(
         r#"
-            button &editor {
-                key: "editor"
-                value: "Editor"
-                height: 24px
-            }
-            command_palette &collection {
-                key: "collection"
-                query: query
-                box @part(content) {
-                    text_input &search @part(input) {
-                        value <=> query
-                        height: 24px
-                        width: 160px
-                    }
-                    box @part(results) {
-                        text @part(option) {
-                            height: 24px
-                        }
-                        text @part(option) {
-                            height: 24px
-                        }
-                        text @part(option) {
-                            height: 24px
-                        }
-                    }
-                }
-            }
-        "#,
+button &editor(key: "editor", value: "Editor", h: 24px)
+command_palette &collection(key: "collection", query: query) {
+    row as export part content {
+        text_input &search(value <=> query, h: 24px, w: 160px) as export part input
+        row as export part results {
+            text(h: 24px) as export part option
+            text(h: 24px) as export part option
+            text(h: 24px) as export part option
+        }
+    }
+}
+"#,
     );
     let id = fixture.id();
     let query = fixture.store.path("query");
@@ -1433,23 +1377,13 @@ fn controlled_palette_readback_reranks_results_and_aliases_without_false_label_s
 fn autocomplete_keeps_the_first_character_typed_during_exit() {
     let mut fixture = Fixture::new(
         r#"
-            autocomplete &collection {
-                key: "collection"
-                text_input &editor @part(input) {
-                    key: "editor"
-                    height: 24px
-                    width: 160px
-                }
-                box &popup @part(content) {
-                    key: "popup"
-                    text @part(option) {
-                        value: "Abacus"
-                        item-key: "abacus"
-                        height: 24px
-                    }
-                }
-            }
-        "#,
+autocomplete &collection(key: "collection") {
+    text_input &editor(key: "editor", h: 24px, w: 160px) as export part input
+    row &popup(key: "popup") as export part content {
+        text("Abacus", item_key: "abacus", h: 24px) as export part option
+    }
+}
+"#,
     );
     let popup = fixture.node("popup");
     fixture.tree.set_exit_transition(popup, true);
@@ -1477,34 +1411,28 @@ fn autocomplete_keeps_the_first_character_typed_during_exit() {
 
 #[test]
 fn programmatic_blur_retires_the_popup_before_options_are_cleared() {
-    let mut fixture = Fixture::new(
-        r#"
-            autocomplete &collection {
-                key: "collection"
-                text_input &editor @part(input) {
-                    key: "editor"
-                    height: 24px
-                    width: 160px
-                }
-                box &popup @part(content) {
-                    key: "popup"
-                    flex-direction: "column"
-                    for row in (items) key (row.label) {
-                        text &option @part(option) {
-                            key: "option"
-                            value: row.label
-                            item-key: row.label
-                            height: 24px
-                        }
-                    }
-                }
-            }
-            button &after {
-                key: "after"
-                value: "After"
-                height: 24px
-            }
-        "#,
+    let mut fixture = Fixture::from_source(
+        r#"@fret(1)
+struct OptionRow { label: String }
+extern items: List<OptionRow>
+keyframes popup_exit { from { opacity: 1 } to { opacity: 0 } }
+skin PopupExit {
+    @animation(frames: popup_exit, track: "exit", duration: 100ms, phase: .exit)
+}
+export component Main() {
+col {
+autocomplete &collection(key: "collection") {
+    text_input &editor(key: "editor", h: 24px, w: 160px) as export part input
+    col &popup(key: "popup", skin: PopupExit) as export part content {
+        for row in items key row.label {
+            text &option(row.label, key: "option", item_key: row.label, h: 24px) as export part option
+        }
+    }
+}
+button &after(key: "after", value: "After", h: 24px)
+}
+}
+"#,
     );
     let items = fixture.store.path("items");
     assert!(
@@ -1530,7 +1458,13 @@ fn programmatic_blur_retires_the_popup_before_options_are_cleared() {
     let option = fixture
         .mount
         .live_nodes()
-        .find(|&node| fixture.tree.state_attr(node, "data-label") == Some("Cedar"))
+        .find(|&node| {
+            fixture.mount.part(node) == Some("option")
+                && fixture
+                    .tree
+                    .text_content(node)
+                    .is_some_and(|text| text.as_str() == "Cedar")
+        })
         .unwrap();
     assert_eq!(fixture.tree.state_attr(popup, "data-count"), Some("1"));
     fixture.tree.set_exit_transition(popup, true);
@@ -1549,8 +1483,8 @@ fn programmatic_blur_retires_the_popup_before_options_are_cleared() {
     assert_eq!(fixture.tree.state_attr(popup, "data-count"), Some("1"));
     assert_eq!(fixture.tree.state_attr(option, "data-active"), Some("true"));
     assert_eq!(
-        fixture.tree.kind(option),
-        Some(&fret_core::NodeKind::Text("Cedar".into()))
+        fixture.tree.text_content(option).map(|text| text.as_str()),
+        Some("Cedar")
     );
     assert!(!fixture.tree.can_interact_for_seat(
         fixture.mount.root(),
@@ -1585,14 +1519,13 @@ fn programmatic_blur_retires_the_popup_before_options_are_cleared() {
 fn keyboard_highlight_survives_stationary_pointer_and_mouse_jitter() {
     let mut fixture = Fixture::new(
         r#"
-            listbox &collection {
-                test-id: "collection"
-                width: 100px
-                flex-direction: "column"
-                text &aster @part(option) { test-id: "aster"; value: "Aster"; item-key: "aster"; height: 24px }
-                text @part(option) { value: "Cedar"; item-key: "cedar"; height: 24px }
-            }
-        "#,
+listbox &collection(key: "collection", w: 100px) {
+    col {
+        text &aster("Aster", hit: .opaque, selectable: false, key: "aster", item_key: "aster", w: 100px, h: 24px) as export part option
+        text("Cedar", hit: .opaque, selectable: false, item_key: "cedar", w: 100px, h: 24px) as export part option
+    }
+}
+"#,
     );
     let bounds = fixture.tree.visual_bounds(fixture.node("aster")).unwrap();
     let [x, y] = [bounds.x + 12.0, bounds.y + 12.0];
@@ -1626,29 +1559,13 @@ fn keyboard_highlight_survives_stationary_pointer_and_mouse_jitter() {
 fn rejected_multiselect_write_preserves_the_accepted_range_anchor() {
     let mut fixture = Fixture::new(
         r#"
-            listbox &collection {
-                key: "collection"
-                multiple: true
-                value <=> selection
-                text @part(option) {
-                    value: "Aster"
-                    item-key: "aster"
-                }
-                text @part(option) {
-                    value: "Birch"
-                    item-key: "birch"
-                    disabled: true
-                }
-                text @part(option) {
-                    value: "Cedar"
-                    item-key: "cedar"
-                }
-                text @part(option) {
-                    value: "Dogwood"
-                    item-key: "dogwood"
-                }
-            }
-        "#,
+listbox &collection(key: "collection", multiple: true, value <=> selection) {
+    text("Aster", hit: .opaque, item_key: "aster", h: 24px) as export part option
+    text("Birch", hit: .opaque, item_key: "birch", disabled: true, h: 24px) as export part option
+    text("Cedar", hit: .opaque, item_key: "cedar", h: 24px) as export part option
+    text("Dogwood", hit: .opaque, item_key: "dogwood", h: 24px) as export part option
+}
+"#,
     );
     let selection = fixture.store.path("selection");
     assert!(fixture.store.set(selection, UiValue::List([].into())));
@@ -1658,6 +1575,7 @@ fn rejected_multiselect_write_preserves_the_accepted_range_anchor() {
         .unwrap();
     let id = fixture.id();
     fixture.focus("collection");
+    fixture.key(KeyCode::Home);
     fixture.key(KeyCode::Space);
     let first = fixture.runtime.state(id).unwrap().edit_key().unwrap();
     assert!(fixture.runtime.acknowledge_write(

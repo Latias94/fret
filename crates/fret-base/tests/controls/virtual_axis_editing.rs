@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use fret_base::{
     BandInsert, BaseRuntime, CONTROL_TAGS, CollectionItem, ControlEvent, ControlInput, ScrollAlign,
     ScrollAnchor, SegmentTree, SizeModel, VirtualAxis, VirtualAxisError,
@@ -154,21 +156,16 @@ fn sticky_headers_use_one_valid_item_per_band_even_at_the_partial_tail() {
 fn templated_slots_reject_invalid_rebinds_and_keep_fixed_state_paths() {
     let module = parse_blueprint(
         r#"
-        @fret(1)
-
-        template Row {
-            state title: String = "empty"
-            state checked: Bool = false
-            box {
-                text {
-                    value: title
-                }
-                text_input {
-                    value <=> title
-                }
-            }
-        }
-    "#,
+@fret(1)
+export component Row() {
+    state title: String = "empty"
+    state checked: Bool = false
+    row {
+        text(title)
+        text_input(value <=> title)
+    }
+}
+"#,
     )
     .unwrap()
     .compile(&[])
@@ -238,7 +235,10 @@ fn templated_slots_reject_invalid_rebinds_and_keep_fixed_state_paths() {
     assert!(pool.validate_action(&tree, deferred).is_none());
     assert_eq!(store.get(checked), Some(&UiValue::Bool(false)));
     let label = tree.children(tree.children(old_root)[0])[0];
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("Row 3".into())));
+    assert_eq!(
+        tree.text_content(label).map(|text| text.as_str()),
+        Some("Row 3")
+    );
 
     let parked_token = pool.slot_token(&3).unwrap();
     assert!(parked_token.generation > old_token.generation);
@@ -284,7 +284,9 @@ fn pooled_list_focus_resolves_only_the_requested_key_and_pins_its_editor() {
             &mut store,
             parse_blueprint(
                 r#"@fret(1)
-template Spool { listbox &list { key: "list"; host_slot &rows @part(content) { key: "rows" } } }"#,
+export component Spool() {
+    listbox &list(key: "list") { host_slot &rows(key: "rows") as export part content }
+}"#,
             )
             .unwrap(),
             "Spool",
@@ -292,21 +294,18 @@ template Spool { listbox &list { key: "list"; host_slot &rows @part(content) { k
         )
         .unwrap();
     let surface = mount.root();
-    let owner = tree.find_by_key(surface, "list").unwrap();
+    let owner = find_by_key(&tree, &store, &mount, surface, "list").unwrap();
     let id = runtime.control(owner).unwrap();
     let module = parse_blueprint(
         r#"
-        @fret(1)
-
-        template Row {
-            state title: String = ""
-            box {
-                text_input &editor { key: "editor";
-                    value <=> title
-                }
-            }
-        }
-    "#,
+@fret(1)
+export component Row() {
+    state title: String = ""
+    row {
+        text_input &editor(key: "editor", value <=> title)
+    }
+}
+"#,
     )
     .unwrap()
     .compile(&[])
@@ -373,7 +372,14 @@ template Spool { listbox &list { key: "list"; host_slot &rows @part(content) { k
     assert_eq!(tree.focused(), Some(owner));
     assert_eq!(active(&tree), Some(row));
 
-    let editor = tree.find_by_key(row, "editor").unwrap();
+    let editor = find_by_key(
+        &tree,
+        &store,
+        pool.row_mount(&items[2].key).unwrap(),
+        row,
+        "editor",
+    )
+    .unwrap();
     assert!(tree.set_focus_in(surface, editor));
     assert!(tree.is_text_editing(editor));
     assert!(
@@ -458,7 +464,9 @@ fn pooled_list_pins_active_controller_edits_and_captured_descendants() {
             &mut store,
             parse_blueprint(
                 r#"@fret(1)
-template Main { listbox &list { key: "list"; host_slot &rows @part(content) { key: "rows" } } }"#,
+export component Main() {
+    listbox &list(key: "list") { host_slot &rows(key: "rows") as export part content }
+}"#,
             )
             .unwrap(),
             "Main",
@@ -467,21 +475,19 @@ template Main { listbox &list { key: "list"; host_slot &rows @part(content) { ke
         .unwrap();
     let surface = mount.root();
     let list = runtime
-        .control(tree.find_by_key(surface, "list").unwrap())
+        .control(find_by_key(&tree, &store, &mount, surface, "list").unwrap())
         .unwrap();
     let row = parse_blueprint(
         r#"
-        @fret(1)
-
-        template Row {
-            slider &slider { key: "slider";
-                default-value: 10
-                box @part(track)
-                box &thumb @part(thumb) { key: "thumb" }
-            }
-            box &gesture { key: "gesture" }
-        }
-        "#,
+@fret(1)
+export component Row() {
+    slider &slider(key: "slider", default_value: 10) {
+        row as export part track
+        row &thumb(key: "thumb") as export part thumb
+    }
+    row &gesture(key: "gesture")
+}
+"#,
     )
     .unwrap()
     .compile(CONTROL_TAGS)
@@ -506,9 +512,9 @@ template Main { listbox &list { key: "list"; host_slot &rows @part(content) { ke
     let [edit, captured, _] = items.map(|item| item.key);
     let edit_mount = pool.row_mount(&edit).unwrap();
     runtime.attach(&mut tree, &mut store, edit_mount).unwrap();
-    let slider = tree.find_by_key(edit_mount.root(), "slider").unwrap();
+    let slider = find_by_key(&tree, &store, edit_mount, edit_mount.root(), "slider").unwrap();
     let id = runtime.control(slider).unwrap();
-    let thumb = tree.find_by_key(slider, "thumb").unwrap();
+    let thumb = find_by_key(&tree, &store, edit_mount, slider, "thumb").unwrap();
     let input = |event| ControlInput {
         target: thumb,
         source: ChangeSource::Keyboard,
@@ -518,9 +524,14 @@ template Main { listbox &list { key: "list"; host_slot &rows @part(content) { ke
     let edit_key = runtime
         .handle(&mut tree, &mut store, surface, input(ControlEvent::Begin))
         .unwrap();
-    let target = tree
-        .find_by_key(pool.row_mount(&captured).unwrap().root(), "gesture")
-        .unwrap();
+    let target = find_by_key(
+        &tree,
+        &store,
+        pool.row_mount(&captured).unwrap(),
+        pool.row_mount(&captured).unwrap().root(),
+        "gesture",
+    )
+    .unwrap();
     let capture = PointerCapture {
         id: PointerId::Touch(7),
         button: PointerButton::Primary,
@@ -566,22 +577,14 @@ fn pooled_select_retires_pending_focus_when_the_popup_closes() {
             &mut store,
             parse_blueprint(
                 r#"
-                    @fret(1)
-
-                    template Picker {
-                        select &picker { key: "picker";
-                            width: 180px
-                            box &opener @part(trigger) { key: "opener";
-                                width: 100px
-                                height: 30px
-                            }
-                            host_slot &rows @part(content) {
-                                key: "rows"
-                                width: 100px
-                            }
-                        }
-                    }
-                    "#,
+@fret(1)
+export component Picker() {
+    select &picker(key: "picker", w: 180px) {
+        row &opener(key: "opener", w: 100px, h: 30px) as export part trigger
+        host_slot &rows(key: "rows", w: 100px) as export part content
+    }
+}
+"#,
             )
             .unwrap(),
             "Picker",
@@ -589,13 +592,15 @@ fn pooled_select_retires_pending_focus_when_the_popup_closes() {
         )
         .unwrap();
     let surface = mount.root();
-    let opener = tree.find_by_key(surface, "opener").unwrap();
+    let opener = find_by_key(&tree, &store, &mount, surface, "opener").unwrap();
     let id = runtime
-        .control(tree.find_by_key(surface, "picker").unwrap())
+        .control(find_by_key(&tree, &store, &mount, surface, "picker").unwrap())
         .unwrap();
     let template = parse_blueprint(
         r#"@fret(1)
-template Row { box { height: 24px } }"#,
+export component Row() {
+    row(h: 24px)
+}"#,
     )
     .unwrap()
     .compile(&[])
@@ -665,14 +670,10 @@ fn template_slots_fill_the_list_axis_and_keep_authored_main_sizes() {
     let module = parse_blueprint(
         r#"
 @fret(1)
-
-template Row {
+export component Row() {
     state width: Int = 20
     state height: Int = 16
-    box {
-        width: width
-        height: height
-    }
+    row(w: width * 1px, h: height * 1px)
 }
 "#,
     )

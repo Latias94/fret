@@ -5,7 +5,7 @@ use fret_core::{
     OccupantId, PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
     behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow, SelectionMode, SpringState},
     input::ControlKeys,
-    layout::{Display, Length, Position},
+    layout::{AxisSizing, Display, Length, Position},
     semantics::{Orientation, SemanticsFlags, SemanticsRole as Role},
 };
 use fret_data::{
@@ -31,7 +31,7 @@ use crate::{
 };
 
 const VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
-pub(crate) const DIRTY_INDICATOR: crate::PartId = crate::PartId("dirty-indicator");
+pub(crate) const DIRTY_INDICATOR: crate::PartId = crate::PartId("dirty_indicator");
 const PARTS: [ControlPartSpec; 6] = [
     ControlPartSpec::new(STRIP.0, Count::ZeroOrOne),
     ControlPartSpec::new(TAB.0, Count::OneOrMore),
@@ -194,8 +194,14 @@ impl TabCloseWidths {
 struct LockedTabWidth {
     owner: OccupantId,
     key: RowKey,
-    written: [Length; 2],
-    authored: [Length; 2],
+    size: Length,
+    authored: TabWidth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TabWidth {
+    Slot(AxisSizing),
+    Limits([Length; 2]),
 }
 
 impl LockedTabWidth {
@@ -207,28 +213,55 @@ impl LockedTabWidth {
         let Some(style) = tree.style(node) else {
             return;
         };
-        let current = width_limits(&style, orientation);
-        for (index, value) in current.into_iter().enumerate() {
-            if value != self.written[index] {
-                self.authored[index] = value;
+        let current = TabWidth::read(&style, orientation);
+        let written = match current {
+            TabWidth::Slot(_) => TabWidth::Slot(AxisSizing::Fixed(self.size)),
+            TabWidth::Limits(_) => TabWidth::Limits([self.size; 2]),
+        };
+        self.authored = match (current, self.authored) {
+            (TabWidth::Limits(current), TabWidth::Limits(authored)) => {
+                TabWidth::Limits(std::array::from_fn(|index| {
+                    if current[index] == self.size {
+                        authored[index]
+                    } else {
+                        current[index]
+                    }
+                }))
             }
-        }
-        let next = if locked { self.written } else { self.authored };
+            (current, _) if current != written => current,
+            (_, authored) => authored,
+        };
+        let next = if locked { written } else { self.authored };
         if current != next
             && let Ok(mut header) = tree.node_mut(node)
         {
-            let _ = header.edit_style(|style| match orientation {
-                Orientation::Horizontal => [style.min_width, style.max_width] = next,
-                Orientation::Vertical => [style.min_height, style.max_height] = next,
-            });
+            let _ = header.edit_style(|style| next.write(style, orientation));
         }
     }
 }
 
-fn width_limits(style: &NodeStyle, orientation: Orientation) -> [Length; 2] {
-    match orientation {
-        Orientation::Horizontal => [style.min_width, style.max_width],
-        Orientation::Vertical => [style.min_height, style.max_height],
+impl TabWidth {
+    fn read(style: &NodeStyle, orientation: Orientation) -> Self {
+        let (slot, limits) = match orientation {
+            Orientation::Horizontal => (style.w, [style.min_width, style.max_width]),
+            Orientation::Vertical => (style.h, [style.min_height, style.max_height]),
+        };
+        slot.map_or(Self::Limits(limits), Self::Slot)
+    }
+
+    fn write(self, style: &mut NodeStyle, orientation: Orientation) {
+        match (orientation, self) {
+            (Orientation::Horizontal, Self::Slot(size)) => style.w = Some(size),
+            (Orientation::Vertical, Self::Slot(size)) => style.h = Some(size),
+            (Orientation::Horizontal, Self::Limits(limits)) => {
+                style.w = None;
+                [style.min_width, style.max_width] = limits;
+            }
+            (Orientation::Vertical, Self::Limits(limits)) => {
+                style.h = None;
+                [style.min_height, style.max_height] = limits;
+            }
+        }
     }
 }
 
@@ -284,6 +317,7 @@ pub(crate) struct Tab {
     pub close: Option<NodeId>,
     pub closable: bool,
     pub dirty: bool,
+    pub navigable: bool,
     disabled: bool,
 }
 
@@ -313,7 +347,7 @@ pub(crate) fn step(
             continue;
         }
         let mut result = StepOutput::default();
-        if navigate {
+        if navigate && tab.navigable {
             result.effects.push(EffectOp::Focus(header));
             result.changes = Some(header);
         }
@@ -399,8 +433,8 @@ impl Tabs {
                 let mut header = LockedTabWidth {
                     owner,
                     key: tab.row_key.clone(),
-                    written: [Length::Px(size); 2],
-                    authored: width_limits(&style, orientation),
+                    size: Length::Px(size),
+                    authored: TabWidth::read(&style, orientation),
                 };
                 header.apply(tree, orientation, true);
                 widths.headers.push(header);
@@ -523,6 +557,10 @@ impl Tabs {
                         closable,
                         dirty: mount.active_prop(store, part.node, "dirty")
                             == Some(UiValue::Bool(true)),
+                        navigable: mount
+                            .active_prop(store, part.node, "tab-index")
+                            .and_then(|value| value.as_i64())
+                            .is_none_or(|index| index >= 0),
                         disabled: mount.active_prop(store, part.node, "disabled")
                             == Some(UiValue::Bool(true))
                             || tree.authored_semantics(part.node).is_some_and(|semantics| {
@@ -1009,52 +1047,84 @@ struct IndicatorStyle {
     written: IndicatorFields,
 }
 
-type IndicatorFields = [Option<Length>; 5];
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IndicatorFields {
+    insets: [Option<Length>; 4],
+    size: IndicatorSize,
+}
 
-fn indicator_fields(style: &fret_core::NodeStyle, axis: usize) -> IndicatorFields {
-    if axis == 0 {
-        [
-            style.inset.left,
-            style.inset.right,
-            Some(style.width),
-            Some(style.inset.start),
-            Some(style.inset.end),
-        ]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IndicatorSize {
+    Slot(AxisSizing),
+    Length(Length),
+}
+
+fn indicator_fields(style: &NodeStyle, axis: usize) -> IndicatorFields {
+    let (insets, slot, length) = if axis == 0 {
+        (
+            [
+                style.inset.left,
+                style.inset.right,
+                Some(style.inset.start),
+                Some(style.inset.end),
+            ],
+            style.w,
+            style.width,
+        )
     } else {
-        [
-            Some(style.inset.top),
-            Some(style.inset.bottom),
-            Some(style.height),
-            None,
-            None,
-        ]
+        (
+            [Some(style.inset.top), Some(style.inset.bottom), None, None],
+            style.h,
+            style.height,
+        )
+    };
+    IndicatorFields {
+        insets,
+        size: slot.map_or(IndicatorSize::Length(length), IndicatorSize::Slot),
     }
 }
 
-fn set_indicator_fields(style: &mut fret_core::NodeStyle, axis: usize, fields: IndicatorFields) {
-    let [first, second, size, inline_start, inline_end] = fields;
+fn set_indicator_fields(style: &mut NodeStyle, axis: usize, fields: IndicatorFields) {
+    let [first, second, inline_start, inline_end] = fields.insets;
+    let (slot, length) = if axis == 0 {
+        (&mut style.w, &mut style.width)
+    } else {
+        (&mut style.h, &mut style.height)
+    };
+    match fields.size {
+        IndicatorSize::Slot(size) => *slot = Some(size),
+        IndicatorSize::Length(size) => {
+            *slot = None;
+            *length = size;
+        }
+    }
     if axis == 0 {
         style.inset.left = first;
         style.inset.right = second;
-        style.width = size.unwrap_or(Length::Auto);
         style.inset.start = inline_start.unwrap_or(Length::Auto);
         style.inset.end = inline_end.unwrap_or(Length::Auto);
     } else {
         style.inset.top = first.unwrap_or(Length::Auto);
         style.inset.bottom = second.unwrap_or(Length::Auto);
-        style.height = size.unwrap_or(Length::Auto);
     }
 }
 
-fn authored_fields(style: &fret_core::NodeStyle, previous: &IndicatorStyle) -> IndicatorFields {
+fn authored_fields(style: &NodeStyle, previous: &IndicatorStyle) -> IndicatorFields {
     let current = indicator_fields(style, previous.axis);
-    std::array::from_fn(|i| {
-        if current[i] == previous.written[i] {
-            previous.authored[i]
+    IndicatorFields {
+        insets: std::array::from_fn(|index| {
+            if current.insets[index] == previous.written.insets[index] {
+                previous.authored.insets[index]
+            } else {
+                current.insets[index]
+            }
+        }),
+        size: if current.size == previous.written.size {
+            previous.authored.size
         } else {
-            current[i]
-        }
-    })
+            current.size
+        },
+    }
 }
 
 impl Indicator {
@@ -1188,21 +1258,28 @@ impl Indicator {
         let node = owner.node;
         let axis = self.axis;
         let horizontal = (axis == 0).then_some(Length::Auto);
-        let written = [
-            Some(Length::Px(start)),
-            Some(Length::Auto),
-            Some(Length::Px(end - start)),
-            horizontal,
-            horizontal,
-        ];
         let Some(style) = tree.style(node) else {
             return;
+        };
+        let current = indicator_fields(&style, axis);
+        let size = Length::Px(end - start);
+        let written = IndicatorFields {
+            insets: [
+                Some(Length::Px(start)),
+                Some(Length::Auto),
+                horizontal,
+                horizontal,
+            ],
+            size: match current.size {
+                IndicatorSize::Slot(_) => IndicatorSize::Slot(AxisSizing::Fixed(size)),
+                IndicatorSize::Length(_) => IndicatorSize::Length(size),
+            },
         };
         if self
             .applied
             .as_ref()
             .is_some_and(|old| old.axis == axis && old.written == written)
-            && indicator_fields(&style, axis) == written
+            && current == written
             && style.position == Position::Absolute
             && style.pointer_filter == PointerFilter::IgnoreTree
             && tree.focus_mode(node) == FocusMode::None

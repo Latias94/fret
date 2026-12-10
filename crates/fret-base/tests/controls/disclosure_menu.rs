@@ -8,19 +8,14 @@ use fret_base::{
 #[test]
 fn accordion_rejects_unmatched_and_duplicate_static_keys() {
     let source = r#"
-        @fret(1)
-
-        template Main {
-            accordion &fold { key: "fold";
-                box @part(trigger) {
-                    item-key: "one"
-                }
-                box @part(content) {
-                    item-key: "one"
-                }
-            }
-        }
-    "#;
+@fret(1)
+export component Main() {
+    accordion &fold(key: "fold") {
+        row(item_key: "one") as export part trigger
+        row(item_key: "one") as export part content
+    }
+}
+"#;
     let mut tree = fret_core::UiTree::new();
     let mut store = fret_data::DataStore::new();
     let mut runtime = fret_base::BaseRuntime::default();
@@ -36,13 +31,13 @@ fn accordion_rejects_unmatched_and_duplicate_static_keys() {
     let root = mount.root();
     for (candidate, expected) in [
         (
-            source.replace("@part(content) {\n                    item-key: \"one\"", "@part(content) {\n                    item-key: \"two\""),
+            source.replace("item_key: \"one\") as export part content", "item_key: \"two\") as export part content"),
             "unmatched key",
         ),
         (
             source.replace(
-                "box @part(trigger) {\n                    item-key: \"one\"\n                }",
-                "box @part(trigger) { item-key: \"one\" }\n                box @part(trigger) { item-key: \"one\" }",
+                "row(item_key: \"one\") as export part trigger",
+                "row(item_key: \"one\") as export part trigger\n        row(item_key: \"one\") as export part trigger",
             ),
             "duplicate key",
         ),
@@ -58,10 +53,15 @@ fn accordion_rejects_unmatched_and_duplicate_static_keys() {
         assert!(error.to_string().contains(expected), "{error}");
         assert_eq!(mount.root(), root);
     }
-    let dynamic = source.replace(
-        "@part(content) {\n                    item-key: \"one\"",
-        "@part(content) {\n                    item-key: dynamic_key",
-    );
+    let dynamic = source
+        .replace(
+            "export component Main()",
+            "state dynamic_key: String = \"one\"\nexport component Main()",
+        )
+        .replace(
+            "item_key: \"one\") as export part content",
+            "item_key: dynamic_key) as export part content",
+        );
     runtime
         .reload(
             &mut tree,
@@ -71,10 +71,10 @@ fn accordion_rejects_unmatched_and_duplicate_static_keys() {
         )
         .unwrap();
     let conditional = source.replace(
-        "box @part(content) {\n                    item-key: \"one\"\n                }",
-        r#"box @part(trigger) { item-key: "two" }
-                if (true) { box @part(content) { item-key: "one" } }
-                if (false) { box @part(content) { item-key: "two" } }"#,
+        "row(item_key: \"one\") as export part content",
+        r#"row(item_key: "two") as export part trigger
+        if true { row(item_key: "one") as export part content }
+        if false { row(item_key: "two") as export part content }"#,
     );
     runtime
         .reload(
@@ -87,8 +87,8 @@ fn accordion_rejects_unmatched_and_duplicate_static_keys() {
 }
 use fret_core::{
     ActiveInputDevice, ChangeSource, InputEvent, InputRoutePolicy, InputRoutingVerdict, KeyCode,
-    Modifiers, NavDirection, NodeId, NodeKind, PointerButton, PointerId, PseudoState, SeatId,
-    UiAction, UiTree,
+    Modifiers, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction,
+    UiTree,
     layout::{LayoutPass, ViewportMetrics},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
@@ -97,205 +97,141 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const SOURCE: &str = r#"
 @fret(1)
-
 action file_sample() = "file_sample"
-style (.paper) {
+extern hide_summer: Bool
+extern tools_open: Bool
+extern plants_open: Bool
+extern tree_checked: Bool
+extern fern_checked: Bool
+extern caption: String
+skin PaperSkin {
     opacity: 0.9
 }
-template Solarium {
-    box {
-        width: 480px
-        height: 640px
-        flex-direction: "column"
-        collapsible &ledger { key: "ledger";
-            default-open: true
-            reveal-duration: 100
-            box {
-                text &ledger_handle @part(trigger) { key: "ledger_handle";
-                    value: "Inventory"
-                    class: "paper"
-                    width: 140px
-                    height: 24px
-                }
+component SeasonTabs() wraps headless::Tabs {
+    event close(key: String)
+    tabs(key: "seasons", default_value: "spring", keep_lifecycle: "destroy", indicator_duration: 100) {
+        slot
+    }
+}
+export component Solarium() {
+    col(w: 480px, h: 640px) {
+        collapsible &ledger(key: "ledger", default_open: true, reveal_duration: 100) {
+            row {
+                text &ledger_handle(
+                    "Inventory",
+                    hit: .opaque,
+                    key: "ledger_handle",
+                    w: 140px,
+                    h: 24px,
+                    skin: PaperSkin,
+                ) as export part trigger
             }
-            box &ledger_content @part(content) { key: "ledger_content";
-                height: 36px
-                button &ledger_action { key: "ledger_action";
-                    value: "Inventory action"
-                    width: 140px
-                    height: 26px
+            row &ledger_content(key: "ledger_content", h: 36px) as export part content {
+                button &ledger_action(key: "ledger_action", value: "Inventory action", w: 140px, h: 26px)
+            }
+        }
+        accordion &books(key: "books", multiple: true, reveal_duration: 0) {
+            col {
+                text &seed_button(
+                    "Seed",
+                    hit: .opaque,
+                    key: "seed_button",
+                    item_key: "seed",
+                    h: 22px,
+                ) as export part trigger
+                row &seed_details(key: "seed_details", item_key: "seed", h: 20px) as export part content
+                text &soil_button(
+                    "Soil",
+                    hit: .opaque,
+                    key: "soil_button",
+                    item_key: "soil",
+                    h: 22px,
+                ) as export part trigger
+                row &soil_details(key: "soil_details", item_key: "soil", h: 20px) as export part content
+            }
+        }
+        SeasonTabs &seasons {
+            row(w: 320px, h: 36px) as export part strip {
+                text &spring_tab(
+                    "Spring",
+                    hit: .opaque,
+                    key: "spring_tab",
+                    item_key: "spring",
+                    w: 70px,
+                ) as export part tab
+                text &summer_tab(
+                    "Summer",
+                    hit: .opaque,
+                    key: "summer_tab",
+                    item_key: "summer",
+                    w: 90px,
+                    disabled: hide_summer,
+                ) as export part tab
+                text &autumn_tab(
+                    "Autumn",
+                    hit: .opaque,
+                    key: "autumn_tab",
+                    item_key: "autumn",
+                    w: 80px,
+                ) as export part tab
+                row &marker(key: "marker", h: 2px) as export part indicator
+            }
+            col {
+                row(item_key: "spring", h: 24px) as export part panel {
+                    text &buds("Buds", key: "buds")
+                }
+                row(item_key: "summer", h: 24px) as export part panel {
+                    text &fruit("Fruit", key: "fruit")
+                }
+                row(item_key: "autumn", h: 24px) as export part panel {
+                    text &leaves("Leaves", key: "leaves")
                 }
             }
         }
-        accordion &books { key: "books";
-            multiple: true
-            reveal-duration: 0
-            box {
-                flex-direction: "column"
-                text &seed_button @part(trigger) { key: "seed_button";
-                    value: "Seed"
-                    item-key: "seed"
-                    height: 22px
-                }
-                box &seed_details @part(content) { key: "seed_details";
-                    item-key: "seed"
-                    height: 20px
-                }
-                text &soil_button @part(trigger) { key: "soil_button";
-                    value: "Soil"
-                    item-key: "soil"
-                    height: 22px
-                }
-                box &soil_details @part(content) { key: "soil_details";
-                    item-key: "soil"
-                    height: 20px
-                }
-            }
-        }
-        tabs &seasons { key: "seasons";
-            default-value: "spring"
-            keep-lifecycle: "destroy"
-            indicator-duration: 100
-            box @part(strip) {
-                flex-direction: "row"
-                width: 320px
-                height: 36px
-                text &spring_tab @part(tab) { key: "spring_tab";
-                    value: "Spring"
-                    item-key: "spring"
-                    width: 70px
-                }
-                text &summer_tab @part(tab) { key: "summer_tab";
-                    value: "Summer"
-                    item-key: "summer"
-                    width: 90px
-                    disabled: hide_summer
-                }
-                text &autumn_tab @part(tab) { key: "autumn_tab";
-                    value: "Autumn"
-                    item-key: "autumn"
-                    width: 80px
-                }
-                box &marker @part(indicator) { key: "marker";
-                    height: 2px
-                }
-            }
-            box {
-                flex-direction: "column"
-                box @part(panel) {
-                    item-key: "spring"
-                    height: 24px
-                    text &buds { key: "buds";
-                        value: "Buds"
-                    }
-                }
-                box @part(panel) {
-                    item-key: "summer"
-                    height: 24px
-                    text &fruit { key: "fruit";
-                        value: "Fruit"
-                    }
-                }
-                box @part(panel) {
-                    item-key: "autumn"
-                    height: 24px
-                    text &leaves { key: "leaves";
-                        value: "Leaves"
-                    }
-                }
-            }
-        }
-        menu_bar &bench { key: "bench";
-            flex-direction: "row"
-            menu &tools @part(entry) { key: "tools";
-                width: 90px
-                text &tools_tab @part(trigger) { key: "tools_tab";
-                    value: "Tools"
-                    width: 90px
-                    height: 26px
-                }
-                box &tools_items @part(content) { key: "tools_items";
-                    width: 102px
-                    height: 75px
-                    flex-direction: "column"
-                    menu_item &restricted @part(entry) { key: "restricted";
-                        disabled: true
-                        aria-label: "Restricted"
-                        height: 25px
-                    }
-                    menu_item_checkbox &wash @part(entry) { key: "wash";
-                        aria-label: "Wash"
-                        height: 25px
-                    }
-                    menu_item &file @part(entry) { key: "file";
+        menu_bar &bench(key: "bench") {
+            menu &tools(key: "tools", w: 90px) as export part entry {
+                text &tools_tab("Tools", key: "tools_tab", w: 90px, h: 26px, hit: .opaque) as export part trigger
+                col &tools_items(key: "tools_items", w: 102px, h: 75px) as export part content {
+                    menu_item &restricted(
+                        key: "restricted",
+                        disabled: true,
+                        a11y_label: "Restricted",
+                        h: 25px,
+                    ) as export part entry
+                    menu_item_checkbox &wash(key: "wash", a11y_label: "Wash", h: 25px) as export part entry
+                    menu_item &file(key: "file", a11y_label: "File sample", h: 25px) as export part entry {
                         on select => emit file_sample()
-                        aria-label: "File sample"
-                        height: 25px
                     }
                 }
             }
-            menu &plants @part(entry) { key: "plants";
-                width: 100px
-                text &plants_tab @part(trigger) { key: "plants_tab";
-                    value: "Plants"
-                    width: 100px
-                    height: 26px
-                }
-                box &plants_items @part(content) { key: "plants_items";
-                    width: 108px
-                    height: 55px
-                    flex-direction: "column"
-                    menu_item_radio &tree_choice @part(entry) { key: "tree_choice";
-                        group: "species"
-                        default-value: true
-                        height: 25px
-                    }
-                    menu_item_radio &fern_choice @part(entry) { key: "fern_choice";
-                        group: "species"
-                        height: 25px
-                    }
+            menu &plants(key: "plants", w: 100px) as export part entry {
+                text &plants_tab("Plants", key: "plants_tab", w: 100px, h: 26px, hit: .opaque) as export part trigger
+                col &plants_items(key: "plants_items", w: 108px, h: 55px) as export part content {
+                    menu_item_radio &tree_choice(
+                        key: "tree_choice",
+                        group: "species",
+                        default_value: true,
+                        h: 25px,
+                    ) as export part entry
+                    menu_item_radio &fern_choice(
+                        key: "fern_choice",
+                        group: "species",
+                        h: 25px,
+                    ) as export part entry
                 }
             }
         }
-        context_menu &context { key: "context";
-            box &worktop @part(trigger) { key: "worktop";
-                width: 140px
-                height: 28px
-            }
-            box &context_items @part(content) { key: "context_items";
-                width: 102px
-                height: 44px
-                text @part(item) {
-                    value: "Sample"
-                    item-key: "sample"
-                    height: 26px
-                }
+        context_menu &context(key: "context") {
+            row &worktop(key: "worktop", w: 140px, h: 28px) as export part trigger
+            row &context_items(key: "context_items", w: 102px, h: 44px) as export part content {
+                text("Sample", item_key: "sample", h: 26px) as export part item
             }
         }
-        radial_menu &dial { key: "dial";
-            width: 160px
-            height: 160px
-            deadzone: 20
-            box &east @part(item) { key: "east";
-                item-key: "east"
-                width: 32px
-                height: 26px
-            }
-            box &south @part(item) { key: "south";
-                item-key: "south"
-                width: 32px
-                height: 26px
-            }
-            box &west @part(item) { key: "west";
-                item-key: "west"
-                width: 32px
-                height: 26px
-            }
-            box &north @part(item) { key: "north";
-                item-key: "north"
-                width: 32px
-                height: 26px
-            }
+        radial_menu &dial(key: "dial", w: 160px, h: 160px, deadzone: 20) {
+            row &east(key: "east", item_key: "east", w: 32px, h: 26px) as export part item
+            row &south(key: "south", item_key: "south", w: 32px, h: 26px) as export part item
+            row &west(key: "west", item_key: "west", w: 32px, h: 26px) as export part item
+            row &north(key: "north", item_key: "north", w: 32px, h: 26px) as export part item
         }
     }
 }
@@ -359,9 +295,9 @@ impl Harness {
     }
 
     fn find(&self, key: &str) -> Option<NodeId> {
-        self.mount
-            .live_nodes()
-            .find(|&node| self.tree.key(node) == Some(key))
+        self.mount.live_nodes().find(|&node| {
+            crate::fixture::matches_key(&self.tree, &self.store, &self.mount, node, key)
+        })
     }
 
     fn node(&self, key: &str) -> NodeId {
@@ -463,20 +399,53 @@ impl Harness {
     }
 }
 
+fn menu_requests(source: &str) -> String {
+    source.replace(
+        "@fret(1)",
+        r#"@fret(1)
+action menu_open(Bool)
+component RequestedMenu(key: String, menu_width: Length, shown: Bool, group_name: String? = null) wraps headless::Menu {
+    event open_change(Bool)
+    menu(key: key, w: menu_width, open: shown, menu_group: group_name) as export part entry {
+        slot
+    }
+}"#,
+    )
+}
+
+fn tabs_close_requests(source: &str) -> String {
+    source
+        .replace("@fret(1)", "@fret(1)\naction close_page(String)")
+        .replace(
+            "SeasonTabs &seasons {",
+            "SeasonTabs &seasons {\n            on close(key: closed) => emit close_page(closed)",
+        )
+}
+
+fn grouped_menus() -> String {
+    SOURCE
+        .replace("menu_bar &bench", "row &bench")
+        .replace(
+            r#"menu &tools(key: "tools", w: 90px) as export part entry"#,
+            r#"menu &tools(key: "tools", w: 90px, menu_group: "workbench")"#,
+        )
+        .replace(
+            r#"menu &plants(key: "plants", w: 100px) as export part entry"#,
+            r#"menu &plants(key: "plants", w: 100px, menu_group: "workbench")"#,
+        )
+}
+
 fn controlled_menus() -> Harness {
-    let source = SOURCE
-        .replacen(
-            r#"action file_sample() = "file_sample""#,
-            r#"action file_sample() = "file_sample"; action menu_open(Bool) = "menu_open""#,
-            1,
+    let source = menu_requests(SOURCE)
+        .replace(
+            r#"menu &tools(key: "tools", w: 90px) as export part entry {"#,
+            r#"RequestedMenu &tools(key: "tools", menu_width: 90px, shown: tools_open) as export part entry = entry {
+                on open_change(open) => emit menu_open(open)"#,
         )
         .replace(
-            "menu &tools @part(entry) { key: \"tools\";",
-            "menu &tools @part(entry) { key: \"tools\";\n                open: tools_open\n                on open_change(open) => emit menu_open(open)",
-        )
-        .replace(
-            "menu &plants @part(entry) { key: \"plants\";",
-            "menu &plants @part(entry) { key: \"plants\";\n                open: plants_open\n                on open_change(open) => emit menu_open(open)",
+            r#"menu &plants(key: "plants", w: 100px) as export part entry {"#,
+            r#"RequestedMenu &plants(key: "plants", menu_width: 100px, shown: plants_open) as export part entry = entry {
+                on open_change(open) => emit menu_open(open)"#,
         );
     Harness::from_source(&source)
 }
@@ -485,12 +454,12 @@ fn controlled_menus() -> Harness {
 fn menu_store_close_freezes_payload_before_exit_motion() {
     let source = SOURCE
         .replace(
-            "menu &tools @part(entry) { key: \"tools\";",
-            "menu &tools @part(entry) { key: \"tools\";\n                open: tools_open",
+            "key: \"tools\", w: 90px",
+            "key: \"tools\", w: 90px, open: tools_open",
         )
         .replace(
-            "box &tools_items @part(content) { key: \"tools_items\";",
-            "box &tools_items @part(content) { key: \"tools_items\";\n                    text &title(caption) { key: \"title\" }",
+            "h: 75px) as export part content {",
+            "h: 75px) as export part content {\n                    text &title(caption, key: \"title\")",
         );
     let mut ui = Harness::from_source(&source);
     for (path, value) in [("tools_open", true.into()), ("caption", "Tools".into())] {
@@ -510,8 +479,8 @@ fn menu_store_close_freezes_payload_before_exit_motion() {
     ui.flush();
     assert!(ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
     assert_eq!(
-        ui.tree.kind(title),
-        Some(&fret_core::NodeKind::Text("Tools".into()))
+        ui.tree.text_content(title).map(|text| text.as_str()),
+        Some("Tools")
     );
     assert!(!ui.tree.eligibility(popup).is_focus_eligible());
 }
@@ -520,12 +489,12 @@ fn menu_store_close_freezes_payload_before_exit_motion() {
 fn bound_menu_radios_project_one_selection_per_group() {
     let source = SOURCE
         .replace(
-            "group: \"species\"\n                        default-value: true",
-            "group: \"species\"\n                        value <=> tree_checked",
+            "group: \"species\",\n                        default_value: true",
+            "group: \"species\",\n                        value <=> tree_checked",
         )
         .replace(
-            "menu_item_radio &fern_choice @part(entry) { key: \"fern_choice\";",
-            "menu_item_radio &fern_choice @part(entry) { key: \"fern_choice\";\n                        value <=> fern_checked",
+            "key: \"fern_choice\",",
+            "key: \"fern_choice\", value <=> fern_checked,",
         );
     let mut ui = Harness::from_source(&source);
     assert!(ui.activate("plants_tab"));
@@ -682,14 +651,15 @@ fn menu_bar_arrows_retire_the_previous_panel_without_exit_overlap() {
 #[test]
 fn nested_drag_number_opens_its_context_menu_only_when_idle() {
     let source = SOURCE.replace(
-        "box &worktop @part(trigger) { key: \"worktop\";",
-        r#"box &worktop @part(trigger) { key: "worktop";
-                drag_number &quantity { key: "quantity";
-                    default-value: 4
-                    flex-direction: "row"
-                    box &scrub @part(handle) { key: "scrub"; width: 56px; height: 26px }
-                    text_input &number @part(input) { key: "number"; width: 70px; height: 26px }
-                }"#,
+        r#"row &worktop(key: "worktop", w: 140px, h: 28px) as export part trigger"#,
+        r#"row &worktop(key: "worktop", w: 140px, h: 28px) as export part trigger {
+                drag_number &quantity(key: "quantity", default_value: 4) {
+                    row {
+                        row &scrub(key: "scrub", w: 56px, h: 26px) as export part handle
+                        text_input &number(key: "number", w: 70px, h: 26px) as export part input
+                    }
+                }
+            }"#,
     );
     let mut ui = Harness::from_source(&source);
     let root = ui.mount.root();
@@ -815,15 +785,15 @@ fn tabs_keep_bindings_active_release_retained_state_and_destroy_inactive_childre
     for lifecycle in ["keep", "release", "destroy"] {
         let source = SOURCE
             .replace(
-                "keep-lifecycle: \"destroy\"",
-                &format!("keep-lifecycle: \"{lifecycle}\""),
+                "keep_lifecycle: \"destroy\"",
+                &format!("keep_lifecycle: \"{lifecycle}\""),
             )
             .replace(
-                "text &buds { key: \"buds\";\n                        value: \"Buds\"\n                    }",
+                "text &buds(\"Buds\", key: \"buds\")",
                 r#"
-                text &buds(caption) { key: "buds" }
-                toggle &tagged { key: "tagged"; box &tag_switch @part(trigger) { key: "tag_switch"; height: 20px } }
-            "#,
+text &buds(caption, key: "buds")
+toggle &tagged(key: "tagged") { row &tag_switch(key: "tag_switch", h: 20px) as export part trigger }
+"#,
             );
         let mut ui = Harness::from_source(&source);
         let label = ui.node("buds");
@@ -838,12 +808,12 @@ fn tabs_keep_bindings_active_release_retained_state_and_destroy_inactive_childre
         ui.layout();
         match lifecycle {
             "keep" => assert!(
-                matches!(ui.tree.kind(label), Some(NodeKind::Text(text)) if text == "Seedlings")
+                matches!(ui.tree.text_content(label), Some(fret_core::text::TextContent::Plain(text)) if text == "Seedlings")
             ),
             "release" => {
                 assert_eq!(ui.control("tagged"), toggle);
                 assert!(
-                    matches!(ui.tree.kind(label), Some(NodeKind::Text(text)) if text == "Buds")
+                    matches!(ui.tree.text_content(label), Some(fret_core::text::TextContent::Plain(text)) if text == "Buds")
                 );
                 assert!(!ui.activate("tag_switch"));
             }
@@ -856,7 +826,7 @@ fn tabs_keep_bindings_active_release_retained_state_and_destroy_inactive_childre
         assert!(ui.activate("spring_tab"));
         ui.flush();
         assert!(
-            matches!(ui.tree.kind(ui.node("buds")), Some(NodeKind::Text(text)) if text == "Seedlings")
+            matches!(ui.tree.text_content(ui.node("buds")), Some(fret_core::text::TextContent::Plain(text)) if text == "Seedlings")
         );
         if lifecycle == "destroy" {
             assert_ne!(ui.control("tagged"), toggle);
@@ -1107,7 +1077,7 @@ fn radial_capture_cannot_outlive_a_reloaded_control() {
             point: center,
         });
         assert_eq!(ui.tree.pointer_capture(id).unwrap().target, ui.node("dial"));
-        let removed = SOURCE.replace("radial_menu &dial", "box &dial");
+        let removed = SOURCE.replace("radial_menu &dial", "row &dial");
         for source in [&removed, SOURCE] {
             ui.runtime
                 .reload(
@@ -1141,7 +1111,10 @@ fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
     let count = ui.tree.len();
     for (candidate, expected) in [
         (
-            SOURCE.replace("&ledger_content @part(content)", "&ledger_content"),
+            SOURCE.replace(
+                "key: \"ledger_content\", h: 36px) as export part content",
+                "key: \"ledger_content\", h: 36px)",
+            ),
             ControlAttachErrorKind::Missing {
                 minimum: 1,
                 actual: 0,
@@ -1149,8 +1122,8 @@ fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
         ),
         (
             SOURCE.replace(
-                "box &ledger_content",
-                "box @part(content)\n            box &ledger_content",
+                "row &ledger_content",
+                "row as export part content\n            row &ledger_content",
             ),
             ControlAttachErrorKind::Duplicate {
                 maximum: 1,
@@ -1178,17 +1151,21 @@ fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
 
 #[test]
 fn dock_tabs_request_close_from_middle_click_and_close_button() {
-    let source = SOURCE
-        .replace(r#"action file_sample() = "file_sample""#, r#"action file_sample() = "file_sample"; action close_page(RowKey) = "close_page""#)
-        .replace("tabs &seasons { key: \"seasons\";", "tabs &seasons { key: \"seasons\";\n            on close(request) => emit close_page(request.key)")
+    let source = tabs_close_requests(SOURCE)
         .replace(
-            "text &spring_tab @part(tab) { key: \"spring_tab\";\n                    value: \"Spring\"",
-            r#"box &spring_tab @part(tab) { key: "spring_tab";
-                    closable: true
-                    text("Spring") { width: 44px; pointer-filter: "ignore-tree" }
-                    button &close_spring @part(close) { key: "close_spring"; width: 24px; height: 24px }"#,
+            r#"text &spring_tab(
+                    "Spring",
+                    hit: .opaque,
+                    key: "spring_tab",
+                    item_key: "spring",
+                    w: 70px,
+                ) as export part tab"#,
+            r#"row &spring_tab(key: "spring_tab", item_key: "spring", closable: true, w: 70px) as export part tab {
+                    text("Spring", w: 44px, hit: .none)
+                    button &close_spring(key: "close_spring", w: 24px, h: 24px) as export part close
+                }"#,
         )
-        .replace("text &autumn_tab @part(tab) { key: \"autumn_tab\";", "text &autumn_tab @part(tab) { key: \"autumn_tab\"; closable: false;");
+        .replace(r#"key: "autumn_tab","#, r#"key: "autumn_tab", closable: false,"#);
     let mut ui = Harness::from_source(&source);
     let mouse = PointerId::Mouse;
     for (node, button) in [
@@ -1229,16 +1206,15 @@ fn dock_tabs_request_close_from_middle_click_and_close_button() {
 
 #[test]
 fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
-    let source = SOURCE
-        .replace(
-            r#"action file_sample() = "file_sample""#,
-            r#"action file_sample() = "file_sample"; action close_page(RowKey) = "close_page""#,
-        )
-        .replace(
-            "tabs &seasons { key: \"seasons\";",
-            "tabs &seasons { key: \"seasons\";\n            on close(request) => emit close_page(request.key)",
-        )
-        .replace("@part(tab) {", "@part(tab) { closable: true;");
+    let source = ["spring_tab", "summer_tab", "autumn_tab"].into_iter().fold(
+        tabs_close_requests(SOURCE),
+        |source, tab| {
+            source.replace(
+                &format!(r#"key: "{tab}","#),
+                &format!(r#"key: "{tab}", closable: true,"#),
+            )
+        },
+    );
     let mut ui = Harness::from_source(&source);
     let point = |key| {
         let rect = ui.tree.bounds(ui.node(key)).unwrap();
@@ -1311,16 +1287,7 @@ fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
 
 #[test]
 fn sibling_menu_groups_switch_through_the_popup_shield() {
-    let source = SOURCE
-        .replace("menu_bar &bench", "box &bench")
-        .replace(
-            "menu &tools @part(entry) { key: \"tools\";",
-            "menu &tools { key: \"tools\";\n                menu-group: \"workbench\"",
-        )
-        .replace(
-            "menu &plants @part(entry) { key: \"plants\";",
-            "menu &plants { key: \"plants\";\n                menu-group: \"workbench\"",
-        );
+    let source = grouped_menus();
     let mut ui = Harness::from_source(&source);
     assert!(ui.activate("tools_tab"));
     ui.layout();
@@ -1371,20 +1338,17 @@ fn menu_hover_switch_ignores_touch_slides_and_keyboard_jitter() {
 
 #[test]
 fn controlled_menu_group_uses_the_latest_hover_at_the_close_receipt() {
-    let source = SOURCE
-        .replace(r#"action file_sample() = "file_sample""#, r#"action file_sample() = "file_sample"; action menu_open(Bool) = "menu_open""#)
-        .replace("menu_bar &bench", "box &bench")
-        .replace("menu &tools @part(entry) { key: \"tools\";", "menu &tools { key: \"tools\";\n                menu-group: \"workbench\"\n                open: tools_open\n                on open_change(open) => emit menu_open(open)")
-        .replace("menu &plants @part(entry) { key: \"plants\";", "menu &plants { key: \"plants\";\n                menu-group: \"workbench\"")
+    let source = menu_requests(&grouped_menus())
+        .replace(
+            r#"menu &tools(key: "tools", w: 90px, menu_group: "workbench") {"#,
+            r#"RequestedMenu &tools(key: "tools", menu_width: 90px, shown: tools_open, group_name: "workbench") {
+                on open_change(open) => emit menu_open(open)"#,
+        )
         .replace("        }\n        context_menu &context", r#"
-            menu &seeds { key: "seeds";
-                menu-group: "workbench"
-                width: 90px
-                text &seeds_tab("Seeds") @part(trigger) { key: "seeds_tab"; width: 90px; height: 26px }
-                box &seeds_items @part(content) { key: "seeds_items";
-                    width: 90px
-                    height: 26px
-                    text("Sow") @part(item) { height: 26px }
+            menu &seeds(key: "seeds", menu_group: "workbench", w: 90px) {
+                text &seeds_tab("Seeds", key: "seeds_tab", w: 90px, h: 26px, hit: .opaque) as export part trigger
+                col &seeds_items(key: "seeds_items", w: 90px, h: 26px) as export part content {
+                    text("Sow", h: 26px) as export part item
                 }
             }
         }

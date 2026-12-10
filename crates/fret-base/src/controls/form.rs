@@ -2,13 +2,14 @@ use std::{borrow::Cow, fmt, ops::Range, sync::Arc};
 
 use fret_core::{
     ChangeReason, ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, FocusMode,
-    InputEvent, InputResponse, KeyCode, NodeId, NodeKind, OccupantId, PseudoState as P, SeatId,
+    InputEvent, InputResponse, KeyCode, NodeId, OccupantId, PseudoState as P, SeatId,
     TransactionId, UiAction, UiTree, WriteBinding,
     behaviors::{InputRoutePolicy, Interaction},
     input::{
         ClipboardRequest, ControlKeys, EditReceiptDependency, InputRoutingVerdict, InputSample,
     },
     semantics::{ControlSemantics, SemanticsFlags, SemanticsProperties, SemanticsRole as Role},
+    text::TextContent,
     text::TextEditState,
 };
 use fret_data::{
@@ -37,7 +38,7 @@ const SUBMIT: &str = "submit";
 const COMPLETE: &str = "complete";
 const LABEL: PartId = PartId("label");
 const ERROR: PartId = PartId("error");
-const ERROR_TEXT: PartId = PartId("error-text");
+const ERROR_TEXT: PartId = PartId("error_text");
 const SLOT: PartId = PartId("slot");
 const STATUS: &[&str] = &[
     "data-dirty",
@@ -492,7 +493,7 @@ fn pin_byte_at_utf16(text: &str, index: usize) -> usize {
 }
 
 fn set_pin_text(tree: &mut UiTree, node: NodeId, value: &str) {
-    if matches!(tree.kind(node), Some(NodeKind::Text(current)) if current != value) {
+    if matches!(tree.text_content(node), Some(TextContent::Plain(current)) if current != value) {
         let _ = tree.set_text_authoritative(node, value);
     }
 }
@@ -503,7 +504,7 @@ fn pin_slot_text(tree: &UiTree, slot: NodeId, input: Option<NodeId>) -> Option<N
         if Some(node) == input {
             continue;
         }
-        if matches!(tree.kind(node), Some(NodeKind::Text(_)))
+        if matches!(tree.text_content(node), Some(TextContent::Plain(_)))
             && tree
                 .text_edit(node)
                 .and_then(|edit| edit.config())
@@ -940,7 +941,7 @@ impl FormBehavior {
         }
         let feedback = issue.map_or("", |issue| issue.message.as_str());
         if let Some(error) = control.part(ERROR_TEXT).or(error)
-            && matches!(tree.kind(error), Some(NodeKind::Text(text)) if text != feedback)
+            && matches!(tree.text_content(error), Some(TextContent::Plain(text)) if text != feedback)
         {
             let _ = tree
                 .node_mut(error)
@@ -1340,10 +1341,12 @@ impl BaseRuntime {
             target.is_some_and(|target| target.control.is_none() && !target.delegated)
                 && !tree.semantic_flags(node).contains(SemanticsFlags::SECRET)
                 && mount.property_source(node, "value").is_none()
+                && mount.active_prop(store, node, "value").is_none()
                 && mount.write_binding(node, "value").is_none()
-                && ["value", "default-value"]
-                    .into_iter()
-                    .any(|prop| mount.property_source(control.root, prop).is_some())
+                && ["value", "default-value"].into_iter().any(|prop| {
+                    mount.property_source(control.root, prop).is_some()
+                        || mount.active_prop(store, control.root, prop).is_some()
+                })
         });
         let changed = std::mem::replace(&mut field.text_port, next) != next;
         if changed {
@@ -1422,6 +1425,8 @@ impl BaseRuntime {
             if pin.private_editor
                 && (changed || !initialized)
                 && mount.property_source(input, "value").is_none()
+                && mount.active_prop(store, input, "value").is_none()
+                && mount.write_binding(input, "value").is_none()
                 && let Some(value) = mount
                     .active_prop(store, root, "value")
                     .or_else(|| mount.active_prop(store, root, "default-value"))
@@ -1650,7 +1655,7 @@ impl BaseRuntime {
                             control.displayed_value().as_str().unwrap_or_default()
                         };
                         if (!composing || replaced)
-                            && matches!(tree.kind(input), Some(NodeKind::Text(current)) if current != text || composing)
+                            && matches!(tree.text_content(input), Some(TextContent::Plain(current)) if current != text || composing)
                         {
                             let _ = tree
                                 .node_mut(input)

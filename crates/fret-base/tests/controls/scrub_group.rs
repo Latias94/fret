@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use fret_base::{BaseRuntime, ControlId, WriteOutcome, WriteRejection};
 use fret_core::{
     ChangeReason, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton,
@@ -9,26 +11,34 @@ use fret_data::{DataStore, UiValue, expr::VectorChannel, patch::MountedBlueprint
 
 const SKIN: &str = r#"
 @fret(1)
+struct Vec4 { x: Number; y: Number; z: Number; w: Number }
 extern position: Vec4
-template Main {
-    col {
-        align-items: "start"
-        drag_number { key: "x"; value <=> position.x; scrub-group: "position"; flex-direction: "row";
-            box @part(handle) { width: 96px; height: 30px }
-            text_input @part(input) { width: 48px; height: 30px }
+export component Main() {
+    col(align_x: .start) {
+        drag_number(key: "x", value <=> position.x, scrub_group: "position") {
+            row {
+                row(w: 96px, h: 30px) as export part handle
+                text_input(w: 48px, h: 30px) as export part input
+            }
         }
-        drag_number { key: "y"; value <=> position.y; scrub-group: "position"; relative: false; flex-direction: "row";
-            box { box @part(handle) { width: 96px; height: 30px } }
-            text_input @part(input) { width: 48px; height: 30px }
+        drag_number(key: "y", value <=> position.y, scrub_group: "position", relative: false) {
+            row {
+                row { row(w: 96px, h: 30px) as export part handle }
+                text_input(w: 48px, h: 30px) as export part input
+            }
         }
-        drag_number { key: "z"; value <=> position.z; scrub-group: "position"; flex-direction: "row";
-            box @part(handle) { width: 96px; height: 30px }
-            text_input @part(input) { width: 48px; height: 30px }
+        drag_number(key: "z", value <=> position.z, scrub_group: "position") {
+            row {
+                row(w: 96px, h: 30px) as export part handle
+                text_input(w: 48px, h: 30px) as export part input
+            }
         }
-        box {
-            drag_number { key: "w"; value <=> position.w; scrub-group: "position"; flex-direction: "row";
-                box @part(handle) { width: 96px; height: 30px }
-                text_input @part(input) { width: 48px; height: 30px }
+        row {
+            drag_number(key: "w", value <=> position.w, scrub_group: "position") {
+                row {
+                    row(w: 96px, h: 30px) as export part handle
+                    text_input(w: 48px, h: 30px) as export part input
+                }
             }
         }
     }
@@ -50,7 +60,7 @@ impl Ui {
         assert!(store.set(path, UiValue::Vec4([10.0, 20.0, 30.0, 40.0])));
         let (base, mut tree, store, mount) = crate::common::mount(source, "Main", store);
         let controls = ["x", "y", "z", "w"].map(|key| {
-            base.control(tree.find_by_key(mount.root(), key).unwrap())
+            base.control(find_by_key(&tree, &store, &mount, mount.root(), key).unwrap())
                 .unwrap()
         });
         tree.layout(LayoutPass::new(ViewportMetrics::new([320.0, 180.0])));
@@ -78,7 +88,7 @@ impl Ui {
     }
 
     fn node(&self, key: &str) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), key).unwrap()
+        find_by_key(&self.tree, &self.store, &self.mount, self.mount.root(), key).unwrap()
     }
 
     fn accepted(&self) -> [f64; 4] {
@@ -357,7 +367,10 @@ fn rejection_retires_the_whole_pending_scrub() {
 fn mounted_vector_channels_publish_together_or_roll_back_on_conflict() {
     for conflict in [false, true] {
         let source = SKIN
-            .replace("extern position: Vec4", "state axes: Vec4 = position")
+            .replace(
+                "extern position: Vec4",
+                "extern position: Vec4\nstate axes: Vec4 = position",
+            )
             .replace("value <=> position.", "value <=> axes.");
         let mut ui = Ui::new(&source);
         let root = ui.node("x");
@@ -417,7 +430,7 @@ fn retiring_an_enrolled_field_drops_the_whole_gesture_and_its_capture() {
 fn read_only_siblings_are_skipped_and_local_members_share_the_receipt_barrier() {
     let source = SKIN
         .replace("value <=> position.y", "value: position.y")
-        .replace("value <=> position.z", "default-value: 30.0");
+        .replace("value <=> position.z", "default_value: 30.0");
     let mut ui = Ui::new(&source);
     ui.pointer(PointerPhase::Down(PointerButton::Primary), [12.0, 12.0]);
     ui.pointer(PointerPhase::Move([10.0, 65.0]), [22.0, 77.0]);

@@ -29,7 +29,7 @@ const PREVIOUS: PartId = PartId("previous");
 const NEXT: PartId = PartId("next");
 const DOT: PartId = PartId("dot");
 const STATUS: PartId = PartId("status");
-const AUTOPLAY_TOGGLE: PartId = PartId("autoplay-toggle");
+const AUTOPLAY_TOGGLE: PartId = PartId("autoplay_toggle");
 const PARTS: [ControlPartSpec; 6] = [
     ControlPartSpec::new(SLIDE.0, Count::ZeroOrMore),
     ControlPartSpec::new(PREVIOUS.0, Count::ZeroOrOne),

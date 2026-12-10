@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use crate::common::modified_key_down as key_down;
 
 use fret_base::{
@@ -5,14 +7,14 @@ use fret_base::{
     UiSurfaceRuntime, WriteOutcome, WriteRejection,
 };
 use fret_core::{
-    ChangeReason, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind,
-    UiAction, UiTree, Utf16Range,
+    ChangeReason, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NodeId, UiAction,
+    UiTree, Utf16Range,
     behaviors::Interaction,
     input::{ClipboardIntent, ClipboardRequest},
     layout::{LayoutPass, ViewportMetrics},
     paint::PaintCache,
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
-    text::{ImePurpose, TextLayoutCache},
+    text::{ImePurpose, TextContent, TextLayoutCache},
 };
 use fret_data::{
     DataStore, PathPrivacy, UiValue,
@@ -22,38 +24,49 @@ use fret_data::{
 };
 
 const INLINE_SLOTS: &str = r#"
-    text_input @part(input) { key: "editor"; aria-label: "Verification code"; width: 120px; height: 24px; }
-    text("") @part(slot) { key: "first"; focusable: true; }
-    text("") @part(slot) { key: "second"; }
-    text("") @part(slot) { key: "third"; }
+text_input &editor(key: "editor", a11y_label: "Verification code", w: 120px, h: 24px) as export part input
+text(key: "first", focusable: true) as export part slot
+text(key: "second") as export part slot
+text(key: "third") as export part slot
 "#;
 
 const WRAPPED_SLOTS: &str = r#"
-    row {
-        box @part(slot) { key: "slot-one"; focusable: true; text("") { key: "first"; focusable: true; } }
-        box @part(slot) { key: "slot-two"; row { text("") { key: "second"; } } }
-    }
-    col {
-        box @part(slot) { key: "slot-three"; text("") { key: "third"; } }
-        text_input @part(input) { key: "editor"; aria-label: "Verification code"; width: 120px; height: 24px; }
-    }
+row {
+    row(key: "slot-one", focusable: true) as export part slot { text(key: "first", focusable: true) }
+    row(key: "slot-two") as export part slot { row { text(key: "second") } }
+}
+col {
+    row(key: "slot-three") as export part slot { text(key: "third") }
+    text_input &editor(key: "editor", a11y_label: "Verification code", w: 120px, h: 24px) as export part input
+}
 "#;
 
 fn source(header: &str, props: &str, skin: &str) -> String {
+    let (props, change) = props
+        .split_once("\non change")
+        .map_or((props, String::new()), |(props, change)| {
+            (props, format!("on change{change}"))
+        });
     format!(
         r#"@fret(1)
-        {header}
-        action completed(String) = "pin.complete"
-        template Main {{
-            col {{
-                pin_input {{ key: "pin";
-                    {props}
-                    on complete(code) => emit completed(code)
-                    {skin}
-                }}
-                button {{ key: "next"; width: 100px; height: 24px; }}
-            }}
-        }}"#
+{header}
+action completed(String) = "pin.complete"
+component Pin() wraps headless::PinInput {{
+    event complete(String)
+    event change(String)
+    pin_input(key: "pin", {props}) {{
+        {skin}
+    }}
+}}
+export component Main() {{
+    col {{
+        Pin {{
+            on complete(code) => emit completed(code)
+            {change}
+        }}
+        button(key: "next", w: 100px, h: 24px)
+    }}
+}}"#
     )
 }
 
@@ -87,7 +100,7 @@ impl PinUi {
     }
 
     fn node(&self, key: &str) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), key).unwrap()
+        find_by_key(&self.tree, &self.store, &self.mount, self.mount.root(), key).unwrap()
     }
 
     fn state(&self) -> &ControlState {
@@ -148,9 +161,11 @@ impl PinUi {
     }
 
     fn slot_text(&self) -> [&str; 3] {
-        ["first", "second", "third"].map(|key| match self.tree.kind(self.node(key)).unwrap() {
-            NodeKind::Text(text) => text.as_str(),
-            kind => panic!("expected slot text, got {kind:?}"),
+        ["first", "second", "third"].map(|key| {
+            match self.tree.text_content(self.node(key)).unwrap() {
+                TextContent::Plain(text) => text,
+                kind => panic!("expected slot text, got {kind:?}"),
+            }
         })
     }
 
@@ -310,14 +325,14 @@ fn compiled_skins_mount_one_labeled_editor_and_inert_decorations() {
 fn pin_anatomy_requires_exactly_one_input_part() {
     for (skin, expected) in [
         (
-            "text @part(slot);",
+            "text(\"\") as export part slot",
             ControlAttachErrorKind::Missing {
                 minimum: 1,
                 actual: 0,
             },
         ),
         (
-            "text_input @part(input); text_input @part(input);",
+            "text_input as export part input; text_input as export part input",
             ControlAttachErrorKind::Duplicate {
                 maximum: 1,
                 actual: 2,
@@ -347,10 +362,10 @@ fn pin_anatomy_requires_exactly_one_input_part() {
 #[test]
 fn pin_applies_length_and_pattern_inside_the_authored_editor_limits() {
     for (props, expected) in [
-        (r#"length: -5; pattern: "numeric";"#, "1"),
-        (r#"length: 3; pattern: "numeric";"#, "12"),
-        (r#"length: 4; pattern: "alphanumeric";"#, "1A2B"),
-        (r#"length: 4; pattern: "any";"#, "1A🦀é"),
+        (r#"length: -5, pattern: "numeric""#, "1"),
+        (r#"length: 3, pattern: "numeric""#, "12"),
+        (r#"length: 4, pattern: "alphanumeric""#, "1A2B"),
+        (r#"length: 4, pattern: "any""#, "1A🦀é"),
     ] {
         let mut ui = PinUi::new(props, INLINE_SLOTS);
         ui.focus();
@@ -358,16 +373,16 @@ fn pin_applies_length_and_pattern_inside_the_authored_editor_limits() {
         assert_eq!(ui.state().accepted_value().as_str(), Some(expected));
         assert_eq!(ui.draft(), expected);
     }
-    let mut ui = PinUi::new("length: 10000;", INLINE_SLOTS);
+    let mut ui = PinUi::new("length: 10000", INLINE_SLOTS);
     ui.focus();
     assert!(ui.type_text(&"a".repeat(65)).consumed);
     assert_eq!(ui.draft(), "a".repeat(64));
 
     let skin = INLINE_SLOTS.replace(
-        "key: \"editor\";",
-        "key: \"editor\"; max-length: 2; ime-purpose: \"number\";",
+        "key: \"editor\",",
+        "key: \"editor\", max_length: 2, ime_purpose: .number,",
     );
-    let mut ui = PinUi::new("length: 3;", &skin);
+    let mut ui = PinUi::new("length: 3", &skin);
     let editor = ui.focus();
     let config = ui.tree.text_edit(editor).unwrap().config().unwrap();
     assert_eq!(config.max_length, Some(2));
@@ -380,10 +395,7 @@ fn pin_applies_length_and_pattern_inside_the_authored_editor_limits() {
 #[test]
 fn slots_follow_dom_order_selection_and_the_accepted_completion_edge() {
     for skin in [INLINE_SLOTS, WRAPPED_SLOTS] {
-        let mut ui = PinUi::new(
-            r#"length: 3; pattern: "numeric"; default-value: "1";"#,
-            skin,
-        );
+        let mut ui = PinUi::new(r#"length: 3, pattern: "numeric", default_value: "1""#, skin);
         let editor = ui.focus();
         assert_eq!(ui.slot_text(), ["1", "", ""]);
         assert!(ui.type_text("2").consumed);
@@ -437,7 +449,7 @@ fn slots_follow_dom_order_selection_and_the_accepted_completion_edge() {
 
 #[test]
 fn ime_and_undo_use_the_same_core_document() {
-    let mut ui = PinUi::new("length: 3;", WRAPPED_SLOTS);
+    let mut ui = PinUi::new("length: 3", WRAPPED_SLOTS);
     let editor = ui.focus();
     ui.type_text("A");
     let incarnation = ui.tree.text_edit(editor).unwrap().editor_incarnation();
@@ -476,7 +488,7 @@ fn ime_and_undo_use_the_same_core_document() {
 #[test]
 fn invalid_ime_commit_restores_the_selected_text() {
     let mut ui = PinUi::new(
-        r#"length: 3; pattern: "numeric"; default-value: "12";"#,
+        r#"length: 3, pattern: "numeric", default_value: "12""#,
         INLINE_SLOTS,
     );
     let editor = ui.focus();
@@ -505,12 +517,12 @@ fn invalid_ime_commit_restores_the_selected_text() {
 #[test]
 fn invalid_ime_commit_owns_the_entire_confirm_key_press() {
     let skin = INLINE_SLOTS.replace(
-        "key: \"editor\";",
-        "key: \"editor\"; on submit => emit submit_pin();",
+        "as export part input",
+        "as export part input { on submit => emit submit_pin() }",
     );
     let source = source(
         r#"action submit_pin() = "pin.submit""#,
-        r#"length: 3; pattern: "numeric"; default-value: "12";"#,
+        r#"length: 3, pattern: "numeric", default_value: "12""#,
         &skin,
     );
     let mut ui = PinUi::mount(&source, DataStore::new());
@@ -557,13 +569,10 @@ fn invalid_ime_commit_owns_the_entire_confirm_key_press() {
 
 #[test]
 fn publishing_focus_styles_preserves_the_pin_editor_session() {
-    let skin = INLINE_SLOTS.replace(
-        "key: \"editor\";",
-        "key: \"editor\"; class: \"pin-editor\";",
-    );
+    let skin = INLINE_SLOTS.replace("key: \"editor\",", "key: \"editor\", skin: PinEditorSkin,");
     let source = source(
-        "style (.pin-editor:focus) { color: #ffffff; }",
-        "length: 3;",
+        "skin PinEditorSkin { when .focused { color: #ffffff } }",
+        "length: 3",
         &skin,
     );
     let mut ui = PinUi::mount(&source, DataStore::new());
@@ -591,7 +600,7 @@ fn publishing_focus_styles_preserves_the_pin_editor_session() {
 
 #[test]
 fn host_clipboard_filters_before_limiting_the_replacement() {
-    let mut ui = PinUi::new(r#"length: 3; pattern: "numeric";"#, INLINE_SLOTS);
+    let mut ui = PinUi::new(r#"length: 3, pattern: "numeric""#, INLINE_SLOTS);
     let editor = ui.focus();
     let incarnation = ui.tree.text_edit(editor).unwrap().editor_incarnation();
     assert!(ui.paste_through_host("a1b2c3"));
@@ -632,7 +641,7 @@ fn host_clipboard_filters_before_limiting_the_replacement() {
 #[test]
 fn core_clipboard_fallback_filters_only_the_replacement() {
     let mut ui = PinUi::new(
-        r#"length: 3; pattern: "numeric"; default-value: "123";"#,
+        r#"length: 3, pattern: "numeric", default_value: "123""#,
         WRAPPED_SLOTS,
     );
     let editor = ui.focus();
@@ -660,9 +669,9 @@ fn core_clipboard_fallback_filters_only_the_replacement() {
 
 #[test]
 fn core_clipboard_path_preserves_an_ordinary_pin_paste_as_one_undo_step() {
-    let skin = INLINE_SLOTS.replace("key: \"editor\";", "key: \"editor\"; max-length: 3;");
+    let skin = INLINE_SLOTS.replace("key: \"editor\",", "key: \"editor\", max_length: 3,");
     let mut ui = PinUi::new(
-        r#"length: 3; pattern: "numeric"; default-value: "123";"#,
+        r#"length: 3, pattern: "numeric", default_value: "123""#,
         &skin,
     );
     let editor = ui.focus();
@@ -694,7 +703,7 @@ fn completion_waits_for_the_current_host_receipt_and_uses_its_canonical_value() 
     assert!(store.set(path, "12".into()));
     let source = source(
         "extern pin_code: String",
-        r#"length: 3; pattern: "numeric"; value <=> pin_code using change;"#,
+        r#"length: 3, pattern: "numeric", value <=> pin_code using .change"#,
         INLINE_SLOTS,
     );
     let mut ui = PinUi::mount(&source, store);
@@ -764,7 +773,7 @@ fn a_matching_host_receipt_preserves_core_selection_and_undo_history() {
     assert!(store.set(path, "۱۲3".into()));
     let source = source(
         "extern pin_code: String",
-        "length: 3; value <=> pin_code using change;",
+        "length: 3, value <=> pin_code using .change",
         INLINE_SLOTS,
     );
     let mut ui = PinUi::mount(&source, store);
@@ -800,7 +809,7 @@ fn a_matching_host_receipt_preserves_core_selection_and_undo_history() {
 fn local_path_settles_before_completion_and_escape_cancels_enter_draft() {
     let source = source(
         r#"state pin_code: String = "12""#,
-        "length: 3; value <=> pin_code using enter;",
+        "length: 3, value <=> pin_code using .enter",
         WRAPPED_SLOTS,
     );
     let mut ui = PinUi::mount(&source, DataStore::new());
@@ -844,7 +853,7 @@ fn controlled_readback_acknowledges_the_request_once() {
     assert!(store.set(path, "12".into()));
     let source = source(
         "extern pin_code: String\naction request(String) = \"pin.change\"",
-        "length: 3; value: pin_code; on change(code) => emit request(code)",
+        "length: 3, value: pin_code\non change(code) => emit request(code)",
         INLINE_SLOTS,
     );
     let mut ui = PinUi::mount(&source, store);
@@ -869,7 +878,7 @@ fn observing_an_external_pin_updates_the_editor_without_emitting_complete() {
     assert!(store.set(path, "x1".into()));
     let source = source(
         "extern pin_code: String",
-        r#"length: 3; pattern: "numeric"; value <=> pin_code using change;"#,
+        r#"length: 3, pattern: "numeric", value <=> pin_code using .change"#,
         WRAPPED_SLOTS,
     );
     let mut ui = PinUi::mount(&source, store);
@@ -898,7 +907,7 @@ fn changing_bounds_normalizes_the_edited_local_pin() {
     assert!(store.set(pattern, "any".into()));
     let source = source(
         "extern pin_length: Int\nextern pin_pattern: String",
-        r#"length: pin_length; pattern: pin_pattern; default-value: "0";"#,
+        r#"length: pin_length, pattern: pin_pattern, default_value: "0""#,
         INLINE_SLOTS,
     );
     let mut ui = PinUi::mount(&source, store);
@@ -930,7 +939,7 @@ fn a_constraint_change_retires_an_incompatible_receipt_but_keeps_a_valid_one() {
     assert!(store.set(pattern, "any".into()));
     let source = source(
         "extern pin_code: String\nextern pin_pattern: String",
-        "length: 3; pattern: pin_pattern; value <=> pin_code using change;",
+        "length: 3, pattern: pin_pattern, value <=> pin_code using .change",
         WRAPPED_SLOTS,
     );
     let mut ui = PinUi::mount(&source, store);
@@ -975,7 +984,7 @@ fn tightening_path_privacy_revokes_the_pending_pin_write() {
     assert!(store.set(path, "12".into()));
     let source = source(
         "extern pin_code: String",
-        "length: 3; value <=> pin_code using change;",
+        "length: 3, value <=> pin_code using .change",
         INLINE_SLOTS,
     );
     let mut ui = PinUi::mount(&source, store);
@@ -1010,14 +1019,17 @@ fn reloading_the_input_part_retires_its_pending_receipt() {
     assert!(store.set(path, "12".into()));
     let source = source(
         "extern pin_code: String",
-        "length: 3; value <=> pin_code using change;",
+        "length: 3, value <=> pin_code using .change",
         WRAPPED_SLOTS,
     );
     let mut ui = PinUi::mount(&source, store);
     let editor = ui.focus();
     assert!(ui.type_text("3").consumed);
     let key = ui.state().edit_key().unwrap();
-    let replacement = source.replace("key: \"editor\";", "key: \"other-editor\";");
+    let replacement = source.replace(
+        "text_input &editor(key: \"editor\",",
+        "text_input &other_editor(key: \"other-editor\",",
+    );
     ui.base
         .reload(
             &mut ui.tree,
@@ -1054,11 +1066,14 @@ fn reloading_the_input_part_retires_its_pending_receipt() {
 #[test]
 fn mask_keeps_one_editable_core_input_and_omits_cleartext_from_the_skin() {
     let skin = WRAPPED_SLOTS.replace(
-        "aria-label: \"Verification code\";",
-        "aria-label: \"Verification code\"; labelled-by: \"#code_label\";",
+        "a11y_label: \"Verification code\",",
+        "a11y_label: \"Verification code\", labelled_by: &code_label,",
     );
-    let skin = format!(r#"text &code_label {{ key: "name"; value: "Verification code"; }} {skin}"#);
-    let mut ui = PinUi::new("mask: true; length: 3;", &skin);
+    let skin = format!(
+        r#"text &code_label("Verification code", key: "name")
+{skin}"#
+    );
+    let mut ui = PinUi::new("mask: true, length: 3", &skin);
     let editor = ui.focus();
     assert!(ui.type_text("xyz").consumed);
     assert_eq!(ui.slot_text(), ["•"; 3]);
@@ -1088,9 +1103,9 @@ fn mask_keeps_one_editable_core_input_and_omits_cleartext_from_the_skin() {
 
 #[test]
 fn secret_editor_never_publishes_a_pin_or_derived_slot_state() {
-    let skin = WRAPPED_SLOTS.replace("key: \"editor\";", "key: \"editor\"; secret: true;");
+    let skin = WRAPPED_SLOTS.replace("key: \"editor\",", "key: \"editor\", secret: true,");
     let mut ui = PinUi::new(
-        r#"length: 3; pattern: "numeric"; default-value: "1";"#,
+        r#"length: 3, pattern: "numeric", default_value: "1""#,
         &skin,
     );
     let editor = ui.focus();
@@ -1119,9 +1134,9 @@ fn secret_editor_never_publishes_a_pin_or_derived_slot_state() {
 
 #[test]
 fn read_only_and_disabled_pins_retain_their_accepted_value() {
-    for prop in ["read-only: true;", "disabled: true;"] {
+    for prop in ["read_only: true", "disabled: true"] {
         let mut ui = PinUi::new(
-            &format!("length: 3; default-value: \"12\"; {prop}"),
+            &format!("length: 3, default_value: \"12\", {prop}"),
             INLINE_SLOTS,
         );
         let surface = ui.mount.root();

@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use std::time::Duration;
 
 use fret_base::{
@@ -9,7 +11,7 @@ use fret_core::{
     KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId,
     UiAction, UiTree,
     input::{ActiveInputDevice, PointerCapture, PointerPhase},
-    layout::{LayoutPass, Length, ViewportMetrics},
+    layout::{AxisSizing, LayoutPass, Length, ViewportMetrics},
     paint::PaintCache,
     text::TextLayoutCache,
 };
@@ -33,7 +35,18 @@ struct Scene {
 
 impl Scene {
     fn new(source: &str) -> Self {
-        let (base, tree, store, mount) = crate::common::mount(source, "Main", DataStore::new());
+        let mut store = DataStore::new();
+        for name in [
+            "child_open",
+            "child_disabled",
+            "old",
+            "next",
+            "shown",
+            "large",
+        ] {
+            store.path(name);
+        }
+        let (base, tree, store, mount) = crate::common::mount(source, "Main", store);
         let mut scene = Self {
             tree,
             store,
@@ -49,7 +62,7 @@ impl Scene {
     }
 
     fn node(&self, name: &str) -> NodeId {
-        self.tree.find_by_key(self.root(), name).unwrap()
+        find_by_key(&self.tree, &self.store, &self.mount, self.root(), name).unwrap()
     }
 
     fn layout(&mut self) {
@@ -156,26 +169,24 @@ const SUBMENU: &str = r#"
 extern child_open: Bool = "child_open"
 extern child_disabled: Bool = "child_disabled"
 action dismiss_child() = "dismiss_child"
-template Main {
-    col { width: 480px; height: 360px
-        menu &parent {
-            key: "parent"
-            box @part(trigger) { key: "open-parent"; width: 96px; height: 36px }
-            box @part(content) {
-                key: "parent-panel"; width: 130px; height: 64px; flex-direction: "column"
-                menu @part(entry) {
-                    open: child_open
-                    box @part(trigger) { key: "open-child"; disabled: child_disabled; width: 130px; height: 32px }
-                    col @part(content) {
-                        key: "child-panel"; width: 110px; height: 32px
+export component Main() {
+    col(w: 480px, h: 360px) {
+        menu &parent(key: "parent") {
+            row(key: "open-parent", w: 96px, h: 36px) as export part trigger
+            col(key: "parent-panel", w: 130px, h: 64px) as export part content {
+                menu(open: child_open) as export part entry {
+                    row(key: "open-child", disabled: child_disabled, w: 130px, h: 32px) as export part trigger
+                    col(key: "child-panel", w: 110px, h: 32px) as export part content {
                         on dismiss => emit dismiss_child()
-                        menu_item @part(entry) { key: "child-entry"; height: 32px }
+                        menu_item(key: "child-entry", h: 32px) as export part entry
                     }
                 }
-                menu_item @part(entry) { key: "sibling"; height: 32px }
+                menu_item(key: "sibling", w: 130px, h: 32px) as export part entry
             }
         }
-        box @visual-from(&parent, open) { key: "parent-marker" }
+        row(key: "parent-marker") @visual_from(&parent, .open) {
+            when .open { opacity: 0.5 }
+        }
     }
 }
 "#;
@@ -239,8 +250,10 @@ fn menu_open_projects_from_the_root_and_disabled_submenu_cannot_open() {
     assert_eq!(
         scene
             .tree
-            .state_attr(scene.node("parent-marker"), "data-visual-open"),
-        Some("true")
+            .style(scene.node("parent-marker"))
+            .unwrap()
+            .opacity,
+        0.5
     );
     scene.set("child_disabled", true);
     scene.set("child_open", true);
@@ -254,32 +267,34 @@ fn menu_open_projects_from_the_root_and_disabled_submenu_cannot_open() {
 
     let source = SUBMENU
         .replace("menu &parent", "context_menu &parent")
-        .replace("key: \"parent\"", "key: \"parent\"; default-open: true");
+        .replace("key: \"parent\"", "key: \"parent\", default_open: true");
     let context = Scene::new(&source);
     assert_eq!(
         context
             .tree
-            .state_attr(context.node("parent-marker"), "data-visual-open"),
-        Some("true")
+            .style(context.node("parent-marker"))
+            .unwrap()
+            .opacity,
+        0.5
     );
 }
 
 const HOST_RADIO: &str = r#"
-        @fret(1)
-        extern old: Bool = "old"
-        extern next: Bool = "next"
-        template Main {
-            col { width: 480px; height: 360px
-                menu {
-                    box @part(trigger) { key: "trigger"; width: 120px; height: 32px }
-                    col @part(content) { key: "panel"; width: 120px; height: 64px
-                        menu_item_radio @part(entry) { key: "old"; value <=> old; height: 32px }
-                        menu_item_radio @part(entry) { key: "next"; value <=> next; close-on-select: true; height: 32px }
-                    }
-                }
+@fret(1)
+extern old: Bool = "old"
+extern next: Bool = "next"
+export component Main() {
+    col(w: 480px, h: 360px) {
+        menu {
+            row(key: "trigger", w: 120px, h: 32px) as export part trigger
+            col(key: "panel", w: 120px, h: 64px) as export part content {
+                menu_item_radio(key: "old", value <=> old, h: 32px) as export part entry
+                menu_item_radio(key: "next", value <=> next, close_on_select: true, h: 32px) as export part entry
             }
         }
-    "#;
+    }
+}
+"#;
 
 fn open_radio_scene(source: &str) -> Scene {
     let mut scene = Scene::new(source);
@@ -414,13 +429,17 @@ fn rejecting_the_radio_loser_keeps_the_previous_selection_after_the_winner_recei
 fn controlled_radio_readback_settles_its_local_slot_peer() {
     let source = HOST_RADIO
         .replace(
-            "template Main",
-            "action change(Bool) = \"change\"\n        template Main",
+            "export component Main",
+            "action change(Bool) = \"change\"\n\
+             component ControlledRadio(checked: Bool) wraps headless::MenuItemRadio {\n\
+                 event change(Bool)\n\
+                 menu_item_radio(key: \"next\", value: checked, close_on_select: true, h: 32px) as export part entry\n\
+             }\nexport component Main",
         )
-        .replace("value <=> old", "default-value: true")
+        .replace("value <=> old", "default_value: true")
         .replace(
-            "value <=> next",
-            "value: next; on change(checked) => emit change(checked)",
+            r#"menu_item_radio(key: "next", value <=> next, close_on_select: true, h: 32px) as export part entry"#,
+            "ControlledRadio(checked: next) as export part entry = entry { on change(checked) => emit change(checked) }",
         );
     let mut scene = open_radio_scene(&source);
     let [old, next] = [scene.node("old"), scene.node("next")];
@@ -500,8 +519,10 @@ fn mixed_host_and_mounted_local_radio_writers_reject_the_group_before_delivery()
         let source = HOST_RADIO
             .replace(&format!(r#"extern {mounted}: Bool = "{mounted}""#), "")
             .replace(
-                "template Main {",
-                &format!("template Main {{\n state {mounted}: Bool = {mounted_was_checked}"),
+                "export component Main() {",
+                &format!(
+                    "export component Main() {{\n    state {mounted}: Bool = {mounted_was_checked}"
+                ),
             );
         let mut scene = Scene::new(&source);
         scene.set(host, !mounted_was_checked);
@@ -570,19 +591,19 @@ fn stale_mounted_local_radio_edit_rejects_both_writes() {
     use fret_data::frame::SettlementOutcome;
 
     let source = r#"
-        @fret(1)
-        template Main {
-            state old: Bool = true
-            state next: Bool = false
-            menu {
-                box @part(trigger) { key: "trigger"; width: 120px; height: 32px }
-                col @part(content) { key: "panel"; width: 120px; height: 64px
-                    menu_item_radio @part(entry) { key: "old"; value <=> old; height: 32px }
-                    menu_item_radio @part(entry) { key: "next"; value <=> next; height: 32px }
-                }
-            }
+@fret(1)
+export component Main() {
+    state old: Bool = true
+    state next: Bool = false
+    menu {
+        row(key: "trigger", w: 120px, h: 32px) as export part trigger
+        col(key: "panel", w: 120px, h: 64px) as export part content {
+            menu_item_radio(key: "old", value <=> old, h: 32px) as export part entry
+            menu_item_radio(key: "next", value <=> next, h: 32px) as export part entry
         }
-        "#;
+    }
+}
+"#;
     let pipelines: [fn(&mut Scene); 3] = [
         Scene::flush,
         |scene| {
@@ -658,15 +679,18 @@ const DRAWER: &str = r#"
 @fret(1)
 extern shown: Bool = "shown"
 action dismiss() = "dismiss"
-template Main {
-    box { width: 480px; height: 360px
-        drawer {
-            open: shown; side: "bottom"; swipe: true
-            dismiss-on-escape: false; dismiss-on-backdrop: false
-            col @part(content) {
-                key: "panel"; width: 200px; height: 180px
+export component Main() {
+    row(w: 480px, h: 360px) {
+        drawer(
+            open: shown,
+            side: "bottom",
+            swipe: true,
+            dismiss_on_escape: false,
+            dismiss_on_backdrop: false,
+        ) {
+            col(key: "panel", w: 200px, h: 180px) as export part content {
                 on dismiss => emit dismiss()
-                box @part(handle) { key: "handle"; width: 150px; height: 40px }
+                row(key: "handle", w: 150px, h: 40px) as export part handle
             }
         }
     }
@@ -676,29 +700,29 @@ template Main {
 #[test]
 fn a_late_attached_modal_requires_a_deliverable_dismiss_route() {
     let source = r#"
-        @fret(1)
-        extern shown: Bool = "shown"
-        action dismiss() = "dismiss"
-        template Modal {
-            event close()
-            dialog {
-                open: shown
-                box @part(content) {
-                    key: "panel"; width: 120px; height: 80px
-                    on dismiss => emit self::close()
-                }
-            }
+@fret(1)
+extern shown: Bool = "shown"
+action dismiss() = "dismiss"
+export component Modal() {
+    event close()
+    dialog(open: shown) {
+        row(key: "panel", w: 120px, h: 80px) as export part content {
+            on dismiss => emit self::close()
         }
-        template Main { Modal { /* handler */ } }
-    "#;
+    }
+}
+export component Main() {
+    Modal { /* handler */ }
+}
+"#;
     for (deliverable, attach_before_placement) in [(false, false), (true, false), (true, true)] {
         let mut scene = Scene::new(
             r#"@fret(1)
-            template Main {
-                box { width: 480px; height: 360px
-                    host_slot { key: "slot" }
-                }
-            }"#,
+export component Main() {
+    row(w: 480px, h: 360px) {
+        host_slot(key: "slot")
+    }
+}"#,
         );
         scene.step(1, SECOND);
         scene.set("shown", true);
@@ -730,7 +754,8 @@ fn a_late_attached_modal_requires_a_deliverable_dismiss_route() {
                 .base
                 .attach(&mut scene.tree, &mut scene.store, &modal)
                 .unwrap();
-            let panel = scene.tree.find_by_key(modal.root(), "panel").unwrap();
+            let panel =
+                find_by_key(&scene.tree, &scene.store, &modal, modal.root(), "panel").unwrap();
             let generation = scene.tree.layer_open_generation(panel).unwrap();
             let _ = scene
                 .tree
@@ -749,7 +774,7 @@ fn a_late_attached_modal_requires_a_deliverable_dismiss_route() {
                 .unwrap();
         }
         scene.layout();
-        let panel = scene.node("panel");
+        let panel = find_by_key(&scene.tree, &scene.store, &modal, modal.root(), "panel").unwrap();
         let opening = scene.tree.layer_open_generation(panel);
         assert_eq!(
             scene
@@ -797,12 +822,14 @@ fn a_late_attached_modal_requires_a_deliverable_dismiss_route() {
 
 const TOAST: &str = r#"
 @fret(1)
-style (.card) { width: 140px }
-style (.card[data-timer="running"]) { width: 150px }
-template Main {
-    box { width: 480px; height: 360px
-        toast_viewport { key: "deck"; width: 150px; height: 40px
-            box @part(item) { key: "card"; class: "card"; height: 40px }
+skin CardSkin {
+    w: 140px
+    when .active { w: 150px }
+}
+export component Main() {
+    row(w: 480px, h: 360px) {
+        toast_viewport(key: "deck", w: 150px, h: 40px) {
+            row(key: "card", h: 40px, skin: CardSkin) as export part item
         }
     }
 }
@@ -1106,7 +1133,10 @@ fn surface_advances_toast_deadlines_before_the_authored_cascade() {
         .unwrap();
     scene.step(2, 8 * SECOND + SECOND / 2);
     let card = scene.node("card");
-    assert_eq!(scene.tree.style(card).unwrap().width, Length::Px(150.0));
+    assert_eq!(
+        scene.tree.style(card).unwrap().w,
+        Some(AxisSizing::Fixed(Length::Px(150.0)))
+    );
     assert_eq!(
         scene
             .base
@@ -1118,29 +1148,30 @@ fn surface_advances_toast_deadlines_before_the_authored_cascade() {
     );
     scene.step(3, 9 * SECOND);
     assert_eq!(scene.base.toast_presentations(deck).count(), 0);
-    assert_eq!(scene.tree.style(card).unwrap().width, Length::Px(140.0));
+    assert_eq!(
+        scene.tree.style(card).unwrap().w,
+        Some(AxisSizing::Fixed(Length::Px(140.0)))
+    );
 }
 
 #[test]
 fn disclosure_reopens_from_its_visible_pixels_when_the_natural_extent_changes() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-        extern large: Bool = "large"
-        template Main {
-            col {
-                collapsible {
-                    default-open: true; reveal-duration: 160
-                    box @part(trigger) { key: "trigger"; height: 30px }
-                    col @part(content) {
-                        key: "panel"
-                        box { height: (large ?? false) ? 160px : 80px }
-                    }
-                }
-                box { key: "after"; height: 32px }
+@fret(1)
+extern large: Bool = "large"
+export component Main() {
+    col {
+        collapsible(default_open: true, reveal_duration: 160) {
+            row(key: "trigger", h: 30px) as export part trigger
+            col(key: "panel") as export part content {
+                row(h: (large ?? false) ? 160px : 80px)
             }
         }
-    "#,
+        row(key: "after", h: 32px)
+    }
+}
+"#,
     );
     scene.set("large", false);
     scene.flush();

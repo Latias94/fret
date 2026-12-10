@@ -308,9 +308,13 @@ impl BaseRuntime {
             && let Some(key) = input.key()
             && let Some(next) = tabs.navigate(input.tree, input.surface, seat, target, &key)
         {
-            if input
-                .tree
-                .navigate_focus_for_seat(input.surface, seat, next)
+            if tabs
+                .tabs
+                .iter()
+                .any(|tab| tab.header == next && tab.navigable)
+                && input
+                    .tree
+                    .navigate_focus_for_seat(input.surface, seat, next)
                 && input.tree.focused_for_seat(seat) == Some(next)
             {
                 if let Behavior::Tabs(tabs) = &mut self.controls[owner.control].behavior {

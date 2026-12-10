@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use std::time::Duration;
 
 use fret_base::{BaseRuntime, CONTROL_TAGS, WriteOutcome};
@@ -16,19 +18,15 @@ use fret_data::{
 const SOURCE: &str = r#"
 @fret(1)
 action held() = "held"
-template Main {
-    col {
-        width: 220px
-        height: 220px
-        hold_button {
-            hold-duration: 80ms
+export component Main() {
+    col(w: 220px, h: 220px) {
+        hold_button(hold_duration: 80ms) {
             on press => emit held()
-            box @part(trigger) { key: "first"; width: 90px; height: 30px }
+            row(key: "first", w: 90px, h: 30px) as export part trigger
         }
-        hold_button {
-            hold-duration: 80ms
+        hold_button(hold_duration: 80ms) {
             on press => emit held()
-            box @part(trigger) { key: "second"; width: 90px; height: 30px }
+            row(key: "second", w: 90px, h: 30px) as export part trigger
         }
     }
 }
@@ -38,20 +36,13 @@ const DIALOGS: &str = r#"
 @fret(1)
 extern first_open: Bool
 extern second_open: Bool
-template Main {
-    col {
-        width: 220px; height: 220px
-        pointer-filter: "ignore-self"
-        dialog {
-            key: "first"
-            open <=> first_open
-            dismiss-on-backdrop: true
-            box @part(content) { width: 75px; height: 55px; key: "first-panel" }
+export component Main() {
+    col(w: 220px, h: 220px, hit: .passthrough) {
+        dialog(key: "first", open <=> first_open, dismiss_on_backdrop: true) {
+            row(w: 75px, h: 55px, key: "first-panel") as export part content
         }
-        dialog {
-            key: "second"
-            open <=> second_open
-            box @part(content) { width: 75px; height: 55px; key: "second-panel" }
+        dialog(key: "second", open <=> second_open) {
+            row(w: 75px, h: 55px, key: "second-panel") as export part content
         }
     }
 }
@@ -112,7 +103,7 @@ impl Scene {
     }
 
     fn node(&self, mount: &MountedBlueprint, key: &str) -> NodeId {
-        self.tree.find_by_key(mount.root(), key).unwrap()
+        find_by_key(&self.tree, &self.store, mount, mount.root(), key).unwrap()
     }
 
     fn layout(&mut self) {

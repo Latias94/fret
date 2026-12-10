@@ -1,66 +1,57 @@
+use crate::fixture::find_by_key;
+
 use fret_base::{
     BaseRuntime, ControlId, DismissReason, EditKey, WriteIssue, WriteOutcome, WriteRejection,
 };
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind,
-    PseudoState, SeatId, UiAction, UiTree,
+    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, PseudoState, SeatId,
+    UiAction, UiTree,
     layout::{LayoutPass, ViewportMetrics},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
 };
 use fret_data::{DataStore, PathId, UiValue, patch::MountedBlueprint};
 
 const INLINE: &str = r#"@fret(1)
-template Main {
-    col {
-        gap: 120px
-        combobox {
-            key: "combo"
-            width: 240px
-            multiple: true
-            @VALUE@
-            @PROPERTIES@
+export component Main() {
+    col(gap: 120px) {
+        combobox(key: "combo", w: 240px, multiple: true@ARGS@) {
             row {
-                col @part(chip) { item-key: "existing"
-                    row { box @part(chip-remove) { key: "remove"; width: 24px; height: 24px; aria-label: "Remove Existing" } }
+                col(item_key: "existing") as export part chip {
+                    row {
+                        row(key: "remove", w: 24px, h: 24px, a11y_label: "Remove Existing") as export part chip_remove
+                    }
                 }
-                text_input @part(input) { key: "search"; width: 160px; height: 24px }
+                text_input(key: "search", w: 160px, h: 24px) as export part input
             }
-            col @part(content) {
-                key: "options"
-                text("Existing") @part(option) { key: "existing"; item-key: "existing"; height: 24px }
-                text("Birch") @part(option) { key: "birch"; item-key: 42; height: 24px }
+            col(key: "options") as export part content {
+                text("Existing", hit: .opaque, selectable: false, key: "existing", item_key: "existing", w: 160px, h: 24px) as export part option
+                text("Birch", hit: .opaque, selectable: false, key: "birch", item_key: 42, w: 160px, h: 24px) as export part option
             }
         }
-        button { key: "outside"; width: 24px; height: 24px }
+        button(key: "outside", w: 24px, h: 24px)
     }
 }
 "#;
 
 const POPUP_EDITOR: &str = r#"@fret(1)
-template Main {
+export component Main() {
     row {
-        combobox {
-            key: "combo"
-            width: 240px
-            multiple: true
-            @VALUE@
-            @PROPERTIES@
+        combobox(key: "combo", w: 240px, multiple: true@ARGS@) {
             col {
                 row {
-                    button @part(trigger) { key: "trigger"; width: 180px; height: 24px }
-                    button @part(chip-remove) { key: "remove"; item-key: "existing"; width: 24px; height: 24px; aria-label: "Remove Existing" }
+                    button(key: "trigger", w: 180px, h: 24px) as export part trigger
+                    button(key: "remove", item_key: "existing", w: 24px, h: 24px, a11y_label: "Remove Existing") as export part chip_remove
                 }
-                col @part(content) {
-                    key: "options"
-                    row { text_input @part(input) { key: "search"; width: 160px; height: 24px } }
-                    col @part(group) {
-                        box @part(option) { key: "existing"; item-key: "existing"; height: 24px; aria-label: "Existing" }
-                        box @part(option) { key: "birch"; item-key: 42; height: 24px; aria-label: "Birch" }
+                col(key: "options") as export part content {
+                    row { text_input(key: "search", w: 160px, h: 24px) as export part input }
+                    col as export part group {
+                        row(key: "existing", item_key: "existing", w: 160px, h: 24px, a11y_label: "Existing") as export part option
+                        row(key: "birch", item_key: 42, w: 160px, h: 24px, a11y_label: "Birch") as export part option
                     }
                 }
             }
         }
-        button { key: "outside"; width: 24px; height: 24px }
+        button(key: "outside", w: 24px, h: 24px)
     }
 }
 "#;
@@ -80,7 +71,7 @@ impl Fixture {
 
     fn mount(source: &str, store: DataStore) -> Self {
         let (runtime, tree, store, mount) = crate::common::mount(source, "Main", store);
-        let root = tree.find_by_key(mount.root(), "combo").unwrap();
+        let root = find_by_key(&tree, &store, &mount, mount.root(), "combo").unwrap();
         let control = runtime.control(root).unwrap();
         let mut fixture = Self {
             tree,
@@ -94,25 +85,20 @@ impl Fixture {
     }
 
     fn local(skin: &str, value: &str, properties: &str) -> Self {
-        Self::new(
-            &skin
-                .replace("@VALUE@", value)
-                .replace("@PROPERTIES@", properties),
-        )
+        Self::new(&collection_source(skin, value, properties))
     }
 
     fn host(skin: &str, keys: &[UiValue], properties: &str) -> (Self, PathId) {
         let mut store = DataStore::new();
         let path = store.path("selected");
         assert!(store.set(path, UiValue::List(keys.into())));
-        let source = skin
+        let source = collection_source(skin, "value <=> selected", properties)
+            .replace("item_key: 42", "item_key: \"42\"")
             .replacen(
                 "@fret(1)",
-                "@fret(1)\nextern selected: List<RowKey> = \"selected\"",
+                "@fret(1)\nextern selected: List<String> = \"selected\"",
                 1,
-            )
-            .replace("@VALUE@", "value <=> selected")
-            .replace("@PROPERTIES@", properties);
+            );
         (Self::mount(&source, store), path)
     }
 
@@ -128,7 +114,7 @@ impl Fixture {
     }
 
     fn node(&self, key: &str) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), key).unwrap()
+        find_by_key(&self.tree, &self.store, &self.mount, self.mount.root(), key).unwrap()
     }
 
     fn event(&mut self, event: InputEvent) {
@@ -185,7 +171,9 @@ impl Fixture {
         assert_eq!(collection.filter_query(), query);
         let input = self.node("search");
         assert_eq!(self.tree.focused(), Some(input));
-        assert!(matches!(self.tree.kind(input), Some(NodeKind::Text(text)) if text == query));
+        assert!(
+            matches!(self.tree.text_content(input), Some(fret_core::text::TextContent::Plain(text)) if text == query)
+        );
     }
 
     fn option_selected(&self, key: &str, selected: bool) {
@@ -261,7 +249,7 @@ fn option_toggle_keeps_the_query_and_previously_selected_keys() {
         let start = ["existing".into(), "host-only".into(), "42".into()];
         let mut fixture = Fixture::local(
             skin,
-            r#"default-value: ["existing", "host-only", "42"]"#,
+            r#"default_value: ["existing", "host-only", "42"]"#,
             "",
         );
         fixture.open();
@@ -299,7 +287,7 @@ fn option_toggle_keeps_the_query_and_previously_selected_keys() {
 #[test]
 fn chip_click_and_empty_backspace_keep_editor_focus() {
     for skin in [INLINE, POPUP_EDITOR] {
-        let mut fixture = Fixture::local(skin, r#"default-value: ["existing", "host-only"]"#, "");
+        let mut fixture = Fixture::local(skin, r#"default_value: ["existing", "host-only"]"#, "");
         fixture.open();
         fixture.event(InputEvent::TextCommit("q".into()));
         fixture.key(KeyCode::Enter);
@@ -364,15 +352,24 @@ fn chip_click_and_empty_backspace_keep_editor_focus() {
 
 #[test]
 fn closed_inline_combobox_backspaces_the_last_typed_key_without_opening() {
-    let (mut fixture, path) =
-        Fixture::host(INLINE, &["existing".into(), UiValue::U64(u64::MAX)], "");
+    let source = collection_source(INLINE, "value <=> selected", "")
+        .replacen("@fret(1)", "@fret(1)\nextern selected: List<u64>", 1)
+        .replace("item_key: \"existing\"", "item_key: 1u64")
+        .replace("item_key: 42", "item_key: 42u64");
+    let mut store = DataStore::new();
+    let path = store.path("selected");
+    assert!(store.set(
+        path,
+        UiValue::List([UiValue::U64(1), UiValue::U64(u64::MAX)].into())
+    ));
+    let mut fixture = Fixture::mount(&source, store);
     assert!(
         fixture
             .tree
             .set_focus_in(fixture.mount.root(), fixture.node("search"))
     );
     fixture.key(KeyCode::Backspace);
-    fixture.commit_proposal(path, "search", ChangeSource::Keyboard, &["existing".into()]);
+    fixture.commit_proposal(path, "search", ChangeSource::Keyboard, &[UiValue::U64(1)]);
     assert!(
         !fixture
             .runtime
@@ -410,8 +407,8 @@ fn opening_search_preserves_a_pending_chip_removal() {
 fn chip_and_backspace_honor_write_authority_and_availability() {
     for (value, properties) in [
         (r#"value: ["existing"]"#, ""),
-        (r#"default-value: ["existing"]"#, "read-only: true"),
-        (r#"default-value: ["existing"]"#, "disabled: true"),
+        (r#"default_value: ["existing"]"#, "read_only: true"),
+        (r#"default_value: ["existing"]"#, "disabled: true"),
     ] {
         let mut fixture = Fixture::local(INLINE, value, properties);
         if properties != "disabled: true" {
@@ -449,7 +446,7 @@ fn removal_uses_accepted_keys_and_can_retry_after_host_rejection() {
         let (mut fixture, path) = Fixture::host(
             skin,
             &["42".into(), "existing".into()],
-            "close-on-select: true",
+            "close_on_select: true",
         );
         fixture.open();
         let remove = |fixture: &mut Fixture| {
@@ -497,7 +494,7 @@ fn removal_uses_accepted_keys_and_can_retry_after_host_rejection() {
 
 #[test]
 fn close_on_select_waits_for_an_accepted_option_edit() {
-    let (mut fixture, path) = Fixture::host(INLINE, &["existing".into()], "close-on-select: true");
+    let (mut fixture, path) = Fixture::host(INLINE, &["existing".into()], "close_on_select: true");
     fixture.open();
     fixture.event(InputEvent::TextCommit("Bir".into()));
     fixture.key(KeyCode::Enter);
@@ -505,7 +502,7 @@ fn close_on_select_waits_for_an_accepted_option_edit() {
         path,
         "search",
         ChangeSource::Keyboard,
-        &["existing".into(), UiValue::I64(42)],
+        &["existing".into(), "42".into()],
     );
     fixture.assert_open_query("Bir");
     fixture.option_selected("birch", false);
@@ -524,9 +521,9 @@ fn close_on_select_waits_for_an_accepted_option_edit() {
         path,
         "search",
         ChangeSource::Keyboard,
-        &["existing".into(), UiValue::I64(42)],
+        &["existing".into(), "42".into()],
     );
-    let canonical = UiValue::List([UiValue::I64(42), UiValue::from("existing")].into());
+    let canonical = UiValue::List(["42".into(), "existing".into()].into());
     assert!(fixture.store.set(path, canonical.clone()));
     assert!(fixture.receipt(
         accepted,
@@ -536,7 +533,7 @@ fn close_on_select_waits_for_an_accepted_option_edit() {
         }
     ));
     fixture.flush();
-    fixture.selected(&[UiValue::I64(42), "existing".into()]);
+    fixture.selected(&["42".into(), "existing".into()]);
     assert!(
         !fixture
             .runtime
@@ -551,8 +548,8 @@ fn close_on_select_waits_for_an_accepted_option_edit() {
 fn a_pending_selection_receipt_preserves_the_independent_search_composition() {
     for (skin, properties, query, preedit) in [
         (INLINE, "", "Bir", "ch"),
-        (INLINE, "close-on-select: true", "Bir", "ch"),
-        (POPUP_EDITOR, "close-on-select: true", "", "Birch"),
+        (INLINE, "close_on_select: true", "Bir", "ch"),
+        (POPUP_EDITOR, "close_on_select: true", "", "Birch"),
     ] {
         let (mut fixture, path) = Fixture::host(skin, &[], properties);
         fixture.open();
@@ -560,7 +557,7 @@ fn a_pending_selection_receipt_preserves_the_independent_search_composition() {
             UiValue::from("existing")
         } else {
             fixture.event(InputEvent::TextCommit(query.into()));
-            UiValue::I64(42)
+            UiValue::from("42")
         };
         let proposed = [proposed];
         fixture.key(KeyCode::Enter);
@@ -598,23 +595,42 @@ fn a_pending_selection_receipt_preserves_the_independent_search_composition() {
 
 const CREATE_HANDLER: &str = "on create(query) => emit create_tag(query)";
 
-fn with_create_action(skin: &str) -> String {
-    skin.replacen(
-        "@fret(1)",
-        "@fret(1)\naction create_tag(String) = \"tags.create\"",
-        1,
-    )
+fn collection_source(skin: &str, value: &str, properties: &str) -> String {
+    let handler = properties == CREATE_HANDLER;
+    let args: String = [value, if handler { "" } else { properties }]
+        .into_iter()
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| format!(", {arg}"))
+        .collect();
+    const COMBO: &str = r#"combobox(key: "combo", w: 240px, multiple: true@ARGS@)"#;
+    let source = if handler {
+        skin.replace(COMBO, "TagPicker")
+            .replace(
+                "TagPicker {",
+                &format!("TagPicker {{\n            {CREATE_HANDLER}"),
+            )
+            .replace(
+                "@fret(1)",
+                &format!(
+                    r#"@fret(1)
+action create_tag(String) = "tags.create"
+component TagPicker() wraps headless::Combobox {{
+    event create(String)
+    {COMBO} {{ slot }}
+}}"#
+                ),
+            )
+    } else {
+        skin.to_owned()
+    };
+    source.replace("@ARGS@", &args)
 }
 
 #[test]
 fn enter_emits_the_verbatim_create_query_and_prefers_an_eligible_option() {
     let query = "  nEw Café  ";
     for skin in [INLINE, POPUP_EDITOR] {
-        let mut fixture = Fixture::local(
-            &with_create_action(skin),
-            r#"default-value: ["existing"]"#,
-            CREATE_HANDLER,
-        );
+        let mut fixture = Fixture::local(skin, r#"default_value: ["existing"]"#, CREATE_HANDLER);
         fixture.open();
         fixture.event(InputEvent::TextCommit(query.into()));
         fixture.event(InputEvent::KeyDown {
@@ -662,12 +678,12 @@ fn enter_emits_the_verbatim_create_query_and_prefers_an_eligible_option() {
 
 #[test]
 fn create_requires_committed_nonempty_text_and_uses_the_authored_intent() {
-    let skin = with_create_action(INLINE)
+    let skin = INLINE
         .replace(
-            "item-key: \"existing\"; height:",
-            "item-key: \"existing\"; disabled: true; height:",
+            "item_key: \"existing\", h:",
+            "item_key: \"existing\", disabled: true, h:",
         )
-        .replace("item-key: 42;", "item-key: 42; disabled: true;");
+        .replace("item_key: 42,", "item_key: 42, disabled: true,");
     let mut fixture = Fixture::local(&skin, r#"value: ["existing"]"#, CREATE_HANDLER);
     fixture.open();
     fixture.event(InputEvent::ImePreedit {
@@ -710,19 +726,24 @@ fn handled_create_takes_precedence_over_form_submit() {
     let source = r#"@fret(1)
 action create_tag(String) = "tags.create"
 action submit_form() = "tags.submit"
-template Main {
+component TagPicker() wraps headless::Combobox {
+    event create(String)
+    combobox(key: "combo", multiple: true) {
+        text_input(key: "search", w: 160px, h: 24px) as export part input
+        col(key: "options", w: 160px, h: 24px) as export part content
+    }
+}
+export component Main() {
     form {
         on submit => emit submit_form()
         field {
-            box @part(input) {
-                combobox { key: "combo"; multiple: true
+            row as export part input {
+                TagPicker {
                     @HANDLER@
-                    text_input @part(input) { key: "search"; width: 160px; height: 24px }
-                    col @part(content) { key: "options"; width: 160px; height: 24px }
                 }
             }
         }
-        button @part(trigger) { width: 24px; height: 24px }
+        button(w: 24px, h: 24px) as export part trigger
     }
 }
 "#;

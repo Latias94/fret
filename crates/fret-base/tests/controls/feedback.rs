@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use crate::common::key_down as key;
 
 use std::time::Duration;
@@ -10,7 +12,7 @@ use fret_core::{
     ChangeSource, InputEvent, KeyCode, NodeId, PointerButton, PointerId, PseudoState, SeatId,
     UiAction, UiTree,
     behaviors::PlacementTarget,
-    layout::{LayoutPass, Length, ViewportMetrics},
+    layout::{LayoutPass, ViewportMetrics},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
@@ -23,482 +25,248 @@ use fret_data::{
 
 const QUARRY: &str = r#"
 @fret(1)
-
 action request_gate(Bool) = "request_gate"
 action seal_record() = "seal_record"
-style (.stone[data-state="open"]) {
-    opacity: 0.9
+extern gate_open: Bool
+extern level: Int
+skin GateSkin {
+    when .open { opacity: 0.9 }
 }
-template Quarry {
-    box {
-        width: 420px
-        height: 340px
-        flex-direction: "column"
-        dialog &gate { key: "gate";
-            open: gate_open
-            on open_change(open) => emit request_gate(open)
-            box &lever @part(trigger) { key: "lever";
-                width: 40px
-                height: 24px
-                aria-label: "Open gate"
-            }
-            box &alcove @part(content) { key: "alcove";
-                width: 120px
-                height: 74px
-                class: "stone"
-                box @part(close) {
-                    width: 50px
-                    height: 24px
-                    aria-label: "Close gate"
-                }
-            }
+component ControlledGate() wraps headless::Dialog {
+    event open_change(Bool)
+    dialog &gate(key: "gate", open: gate_open) {
+        row &lever(key: "lever", w: 40px, h: 24px, a11y_label: "Open gate") as export part trigger
+        row &alcove(key: "alcove", w: 120px, h: 74px, skin: GateSkin) as export part content {
+            row(w: 50px, h: 24px, a11y_label: "Close gate") as export part close
         }
-        alert_dialog &warning { key: "warning";
-            dismiss-on-backdrop: true
-            box @part(trigger) {
-                width: 40px
-                height: 24px
-            }
-            box @part(content) {
-                width: 120px
-                height: 72px
-                button &seal { key: "seal";
-                    value: "Apply"
-                    width: 42px
-                    height: 24px
+    }
+}
+export component Quarry() {
+    col(w: 420px, h: 340px) {
+        ControlledGate &gate {
+            on open_change(open) => emit request_gate(open)
+        }
+        alert_dialog &warning(key: "warning", dismiss_on_backdrop: true) {
+            row(w: 40px, h: 24px) as export part trigger
+            row(w: 120px, h: 72px) as export part content {
+                button &seal(key: "seal", value: "Apply", w: 42px, h: 24px) {
                     on click => emit seal_record()
                 }
-                box @part(safe-action) {
-                    width: 50px
-                    height: 24px
-                    aria-label: "Keep record"
+                row(w: 50px, h: 24px, a11y_label: "Keep record") as export part safe_action
+            }
+        }
+        sheet &docket(key: "docket", side: "left") {
+            row(w: 40px, h: 24px) as export part trigger
+            row(w: 90px, h: 64px) as export part content {
+                row(w: 32px, h: 20px) as export part close
+            }
+        }
+        drawer &trough(key: "trough", side: "bottom") {
+            row(w: 40px, h: 24px) as export part trigger
+            row(w: 130px, h: 65px) as export part content {
+                row(w: 84px, h: 28px) as export part handle
+            }
+        }
+        popover &sample(key: "sample") {
+            row(w: 40px, h: 24px) as export part trigger
+            row(w: 110px, h: 44px) as export part content {
+                row(w: 36px, h: 24px) as export part close
+            }
+        }
+        row(h: 32px) {
+            tooltip &grain(key: "grain", w: 100px, follow_cursor: true) {
+                row(w: 42px, h: 26px, a11y_label: "Grain") as export part trigger
+                row(w: 80px, h: 28px) as export part content {
+                    text("Grain detail")
+                }
+            }
+            hover_card &vein(key: "vein", w: 110px, placement_gap: 24) {
+                row(w: 46px, h: 26px, a11y_label: "Vein") as export part trigger
+                row(w: 90px, h: 32px) as export part content {
+                    text("Vein detail")
                 }
             }
         }
-        sheet &docket { key: "docket";
-            side: "left"
-            box @part(trigger) {
-                width: 40px
-                height: 24px
+        toast_viewport &ledger(key: "ledger", w: 160px, queue_capacity: 4, peek_size: 6) {
+            row(w: 70px, h: 22px, a11y_label: "All notices") as export part trigger
+            row(w: 140px, h: 28px) as export part item {
+                text("") as export part message
+                row(w: 28px, h: 20px, a11y_label: "Review") as export part toast_action
+                row(w: 28px, h: 20px, a11y_label: "Dismiss") as export part toast_dismiss
             }
-            box @part(content) {
-                width: 90px
-                height: 64px
-                box @part(close) {
-                    width: 32px
-                    height: 20px
-                }
+            row(w: 140px, h: 28px) as export part item {
+                text("") as export part message
+                row(w: 28px, h: 20px, a11y_label: "Review") as export part toast_action
+                row(w: 28px, h: 20px, a11y_label: "Dismiss") as export part toast_dismiss
             }
-        }
-        drawer &trough { key: "trough";
-            side: "bottom"
-            box @part(trigger) {
-                width: 40px
-                height: 24px
-            }
-            box @part(content) {
-                width: 130px
-                height: 65px
-                box @part(handle) {
-                    width: 84px
-                    height: 28px
-                }
+            row(w: 140px, h: 28px) as export part item {
+                text("") as export part message
+                row(w: 28px, h: 20px, a11y_label: "Review") as export part toast_action
+                row(w: 28px, h: 20px, a11y_label: "Dismiss") as export part toast_dismiss
             }
         }
-        popover &sample { key: "sample";
-            box @part(trigger) {
-                width: 40px
-                height: 24px
-            }
-            box @part(content) {
-                width: 110px
-                height: 44px
-                box @part(close) {
-                    width: 36px
-                    height: 24px
-                }
-            }
-        }
-        box {
-            flex-direction: "row"
-            height: 32px
-            tooltip &grain { key: "grain";
-                width: 100px
-                follow-cursor: true
-                box @part(trigger) {
-                    width: 42px
-                    height: 26px
-                    aria-label: "Grain"
-                }
-                box @part(content) {
-                    width: 80px
-                    height: 28px
-                    text {
-                        value: "Grain detail"
-                    }
-                }
-            }
-            hover_card &vein { key: "vein";
-                width: 110px
-                placement-gap: 24
-                box @part(trigger) {
-                    width: 46px
-                    height: 26px
-                    aria-label: "Vein"
-                }
-                box @part(content) {
-                    width: 90px
-                    height: 32px
-                    text {
-                        value: "Vein detail"
-                    }
-                }
-            }
-        }
-        toast_viewport &ledger { key: "ledger";
-            width: 160px
-            queue-capacity: 4
-            peek-size: 6
-            box @part(trigger) {
-                width: 70px
-                height: 22px
-                aria-label: "All notices"
-            }
-            box @part(item) {
-                width: 140px
-                height: 28px
-                class: "stone"
-                text @part(message) {
-                    value: ""
-                }
-                box @part(toast-action) {
-                    width: 28px
-                    height: 20px
-                    aria-label: "Review"
-                }
-                box @part(toast-dismiss) {
-                    width: 28px
-                    height: 20px
-                    aria-label: "Dismiss"
-                }
-            }
-            box @part(item) {
-                width: 140px
-                height: 28px
-                class: "stone"
-                text @part(message) {
-                    value: ""
-                }
-                box @part(toast-action) {
-                    width: 28px
-                    height: 20px
-                    aria-label: "Review"
-                }
-                box @part(toast-dismiss) {
-                    width: 28px
-                    height: 20px
-                    aria-label: "Dismiss"
-                }
-            }
-            box @part(item) {
-                width: 140px
-                height: 28px
-                class: "stone"
-                text @part(message) {
-                    value: ""
-                }
-                box @part(toast-action) {
-                    width: 28px
-                    height: 20px
-                    aria-label: "Review"
-                }
-                box @part(toast-dismiss) {
-                    width: 28px
-                    height: 20px
-                    aria-label: "Dismiss"
-                }
-            }
-        }
-        meter &grade { key: "grade";
-            value: level
-            width: 90px
-            height: 12px
-            min: 0
-            max: 100
-            low: 20
-            high: 85
-            optimum: 10
-        }
+        meter &grade(
+            key: "grade",
+            value: level,
+            w: 90px,
+            h: 12px,
+            minimum: 0,
+            maximum: 100,
+            low: 20,
+            high: 85,
+            optimum: 10,
+        )
     }
 }
 "#;
 
 const TIDEPOOL: &str = r#"
 @fret(1)
-
 action steer_hatch(Bool) = "steer_hatch"
 action confirm_marker() = "confirm_marker"
-style (.ripple[data-state="open"]) {
-    opacity: 0.85
+extern gate_open: Bool
+extern level: Int
+skin HatchSkin {
+    when .open { opacity: 0.85 }
 }
-template Tidepool {
-    box {
-        width: 420px
-        height: 340px
-        flex-direction: "column"
-        box {
-            height: 124px
-            flex-direction: "column"
-            dialog &hatch { key: "hatch";
-                open: gate_open
-                on open_change(open) => emit steer_hatch(open)
-                box {
-                    box &rope @part(trigger) { key: "rope";
-                        width: 48px
-                        height: 22px
-                        aria-label: "Open hatch"
-                    }
-                }
-                box {
-                    box &cabin @part(content) { key: "cabin";
-                        width: 132px
-                        height: 72px
-                        class: "ripple"
-                        box {
-                            box @part(close) {
-                                width: 44px
-                                height: 22px
-                                aria-label: "Close hatch"
-                            }
-                        }
-                    }
+component ControlledHatch() wraps headless::Dialog {
+    event open_change(Bool)
+    dialog &hatch(key: "hatch", open: gate_open) {
+        row {
+            row &rope(
+                key: "rope",
+                w: 48px,
+                h: 22px,
+                a11y_label: "Open hatch",
+            ) as export part trigger
+        }
+        row {
+            row &cabin(key: "cabin", w: 132px, h: 72px, skin: HatchSkin) as export part content {
+                row {
+                    row(w: 44px, h: 22px, a11y_label: "Close hatch") as export part close
                 }
             }
-            alert_dialog &buoy { key: "buoy";
-                dismiss-on-backdrop: true
-                box {
-                    box @part(trigger) {
-                        width: 48px
-                        height: 22px
-                    }
+        }
+    }
+}
+export component Tidepool() {
+    col(w: 420px, h: 340px) {
+        col(h: 124px) {
+            ControlledHatch &hatch {
+                on open_change(open) => emit steer_hatch(open)
+            }
+            alert_dialog &buoy(key: "buoy", dismiss_on_backdrop: true) {
+                row {
+                    row(w: 48px, h: 22px) as export part trigger
                 }
-                box @part(content) {
-                    width: 116px
-                    height: 70px
-                    flex-direction: "column"
-                    button &marker { key: "marker";
-                        value: "Mark"
-                        width: 48px
-                        height: 24px
+                col(w: 116px, h: 70px) as export part content {
+                    button &marker(key: "marker", value: "Mark", w: 48px, h: 24px) {
                         on click => emit confirm_marker()
                     }
-                    box {
-                        box @part(safe-action) {
-                            width: 52px
-                            height: 22px
-                            aria-label: "Leave marker"
-                        }
+                    row {
+                        row(w: 52px, h: 22px, a11y_label: "Leave marker") as export part safe_action
                     }
                 }
             }
-            sheet &sail { key: "sail";
-                side: "left"
-                box {
-                    box @part(trigger) {
-                        width: 48px
-                        height: 22px
-                    }
+            sheet &sail(key: "sail", side: "left") {
+                row {
+                    row(w: 48px, h: 22px) as export part trigger
                 }
-                box @part(content) {
-                    width: 92px
-                    height: 66px
-                    box {
-                        box @part(close) {
-                            width: 40px
-                            height: 22px
-                        }
+                row(w: 92px, h: 66px) as export part content {
+                    row {
+                        row(w: 40px, h: 22px) as export part close
                     }
                 }
             }
-            drawer &locker { key: "locker";
-                side: "bottom"
-                box {
-                    box @part(trigger) {
-                        width: 48px
-                        height: 22px
-                    }
+            drawer &locker(key: "locker", side: "bottom") {
+                row {
+                    row(w: 48px, h: 22px) as export part trigger
                 }
-                box @part(content) {
-                    width: 132px
-                    height: 66px
-                    box {
-                        box @part(handle) {
-                            width: 86px
-                            height: 28px
-                        }
+                row(w: 132px, h: 66px) as export part content {
+                    row {
+                        row(w: 86px, h: 28px) as export part handle
                     }
                 }
             }
-            popover &kelp { key: "kelp";
-                box {
-                    box @part(trigger) {
-                        width: 48px
-                        height: 22px
-                    }
+            popover &kelp(key: "kelp") {
+                row {
+                    row(w: 48px, h: 22px) as export part trigger
                 }
-                box @part(content) {
-                    width: 108px
-                    height: 44px
-                    box {
-                        box @part(close) {
-                            width: 38px
-                            height: 24px
-                        }
+                row(w: 108px, h: 44px) as export part content {
+                    row {
+                        row(w: 38px, h: 24px) as export part close
                     }
                 }
             }
         }
-        box {
-            flex-direction: "row"
-            height: 34px
-            box {
-                width: 102px
-                tooltip &shell { key: "shell";
-                    width: 98px
-                    follow-cursor: true
-                    text @part(trigger) {
-                        value: "Shell"
-                        width: 52px
-                        height: 24px
-                    }
-                    box {
-                        box @part(content) {
-                            width: 84px
-                            height: 28px
-                            text {
-                                value: "Shell detail"
-                            }
+        row(h: 34px) {
+            row(w: 102px) {
+                tooltip &shell(key: "shell", w: 98px, follow_cursor: true) {
+                    text("Shell", selectable: false, hit: .opaque, w: 52px, h: 24px) as export part trigger
+                    row {
+                        row(w: 84px, h: 28px) as export part content {
+                            text("Shell detail")
                         }
                     }
                 }
             }
-            hover_card &coral { key: "coral";
-                width: 110px
-                placement-gap: 24
-                box {
-                    text @part(trigger) {
-                        value: "Coral"
-                        width: 50px
-                        height: 24px
-                    }
+            hover_card &coral(key: "coral", w: 110px, placement_gap: 24) {
+                row {
+                    text("Coral", selectable: false, hit: .opaque, w: 50px, h: 24px) as export part trigger
                 }
-                box {
-                    box @part(content) {
-                        width: 94px
-                        height: 32px
-                        text {
-                            value: "Coral detail"
-                        }
+                row {
+                    row(w: 94px, h: 32px) as export part content {
+                        text("Coral detail")
                     }
                 }
             }
         }
-        toast_viewport &rack { key: "rack";
-            width: 166px
-            queue-capacity: 4
-            peek-size: 6
-            box {
-                box @part(trigger) {
-                    width: 68px
-                    height: 20px
-                    aria-label: "Notifications"
-                }
+        toast_viewport &rack(key: "rack", w: 166px, queue_capacity: 4, peek_size: 6) {
+            row {
+                row(w: 68px, h: 20px, a11y_label: "Notifications") as export part trigger
             }
-            box {
-                width: 150px
-                flex-direction: "column"
-                box @part(item) {
-                    class: "ripple"
-                    width: 150px
-                    height: 26px
-                    box {
-                        text @part(message) {
-                            value: ""
-                        }
+            col(w: 150px) {
+                row(w: 150px, h: 26px) as export part item {
+                    row {
+                        text("") as export part message
                     }
-                    box {
-                        width: 68px
-                        box @part(toast-dismiss) {
-                            width: 28px
-                            height: 20px
-                            aria-label: "Remove"
-                        }
-                        box @part(toast-action) {
-                            width: 30px
-                            height: 20px
-                            aria-label: "Read"
-                        }
+                    row(w: 68px) {
+                        row(w: 28px, h: 20px, a11y_label: "Remove") as export part toast_dismiss
+                        row(w: 30px, h: 20px, a11y_label: "Read") as export part toast_action
                     }
                 }
-                box @part(item) {
-                    class: "ripple"
-                    width: 150px
-                    height: 26px
-                    box {
-                        text @part(message) {
-                            value: ""
-                        }
+                row(w: 150px, h: 26px) as export part item {
+                    row {
+                        text("") as export part message
                     }
-                    box {
-                        width: 68px
-                        box @part(toast-dismiss) {
-                            width: 28px
-                            height: 20px
-                            aria-label: "Remove"
-                        }
-                        box @part(toast-action) {
-                            width: 30px
-                            height: 20px
-                            aria-label: "Read"
-                        }
+                    row(w: 68px) {
+                        row(w: 28px, h: 20px, a11y_label: "Remove") as export part toast_dismiss
+                        row(w: 30px, h: 20px, a11y_label: "Read") as export part toast_action
                     }
                 }
-                box @part(item) {
-                    class: "ripple"
-                    width: 150px
-                    height: 26px
-                    box {
-                        text @part(message) {
-                            value: ""
-                        }
+                row(w: 150px, h: 26px) as export part item {
+                    row {
+                        text("") as export part message
                     }
-                    box {
-                        width: 68px
-                        box @part(toast-dismiss) {
-                            width: 28px
-                            height: 20px
-                            aria-label: "Remove"
-                        }
-                        box @part(toast-action) {
-                            width: 30px
-                            height: 20px
-                            aria-label: "Read"
-                        }
+                    row(w: 68px) {
+                        row(w: 28px, h: 20px, a11y_label: "Remove") as export part toast_dismiss
+                        row(w: 30px, h: 20px, a11y_label: "Read") as export part toast_action
                     }
                 }
             }
         }
-        box {
-            meter &depth { key: "depth";
-                value: level
-                width: 94px
-                height: 14px
-                min: 0
-                max: 100
-                low: 20
-                high: 85
-                optimum: 10
-            }
+        row {
+            meter &depth(
+                key: "depth",
+                value: level,
+                w: 94px,
+                h: 14px,
+                minimum: 0,
+                maximum: 100,
+                low: 20,
+                high: 85,
+                optimum: 10,
+            )
         }
     }
 }
@@ -605,7 +373,15 @@ impl Harness {
             .control(
                 self.mount
                     .live_nodes()
-                    .find(|&node| self.tree.key(node) == Some(name))
+                    .find(|&node| {
+                        crate::fixture::matches_key(
+                            &self.tree,
+                            &self.store,
+                            &self.mount,
+                            node,
+                            name,
+                        )
+                    })
                     .unwrap(),
             )
             .unwrap()
@@ -858,7 +634,7 @@ fn overlay_receipts_and_safe_focus_work_in_replacement_skins() {
 
         let alert = ui.control(skin.alert);
         let opener = ui.part(alert, "trigger");
-        let safe = ui.part(alert, "safe-action");
+        let safe = ui.part(alert, "safe_action");
         ui.focus(opener);
         ui.activate(opener);
         assert_eq!(ui.tree.focused(), Some(safe));
@@ -987,25 +763,21 @@ fn drawer_swipe_cancel_and_capture_loss_preserve_open_intent() {
 fn tooltip_description_composes_with_authored_description() {
     let mut ui = Harness::from_source(
         r##"
-        @fret(1)
-        template Main {
-            text &hint { key: "hint"; value: "Persistent description" }
-            tooltip &tip { key: "tip";
-                box &trigger @part(trigger) { key: "trigger";
-                    width: 60px
-                    height: 24px
-                    described-by: "#hint"
-                }
-                text @part(content) { value: "More detail"; width: 80px; height: 24px }
-            }
-        }
-        "##,
+@fret(1)
+export component Main() {
+    text &hint("Persistent description", key: "hint")
+    tooltip &tip(key: "tip") {
+        row &trigger(key: "trigger", w: 60px, h: 24px, described_by: &hint) as export part trigger
+        text("More detail", w: 80px, h: 24px) as export part content
+    }
+}
+"##,
         "Main",
     );
     let tooltip = ui.control("tip");
     let trigger = ui.part(tooltip, "trigger");
     let content = ui.part(tooltip, "content");
-    let hint = ui.tree.find_by_key(ui.root(), "hint").unwrap();
+    let hint = find_by_key(&ui.tree, &ui.store, &ui.mount, ui.root(), "hint").unwrap();
     let point = ui.point(trigger);
     ui.move_pointer(point);
     ui.advance(500);
@@ -1108,56 +880,20 @@ fn rich_hover_layers_keep_kind_local_warmth_follow_cursor_and_preserve_a_safe_pa
 fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
     let mut ui = Harness::from_source(
         r#"
-        @fret(1)
-
-        template Main {
-            box {
-                width: 420px
-                height: 340px
-                hover_card &outer { key: "outer";
-                    delay-ms: 0
-                    side: "right"
-                    placement-gap: 16
-                    box @part(trigger) {
-                        width: 35px
-                        height: 28px
-                    }
-                    box @part(content) {
-                        width: 65px
-                        height: 54px
-                        hover_card &middle { key: "middle";
-                            delay-ms: 0
-                            side: "right"
-                            placement-gap: 16
-                            box @part(trigger) {
-                                width: 42px
-                                height: 28px
-                            }
-                            box @part(content) {
-                                width: 65px
-                                height: 54px
-                                hover_card &inner { key: "inner";
-                                    delay-ms: 0
-                                    side: "right"
-                                    placement-gap: 16
-                                    box @part(trigger) {
-                                        width: 42px
-                                        height: 28px
-                                    }
-                                    box @part(content) {
-                                        width: 85px
-                                        height: 64px
-                                        scroll_view &scroller { key: "scroller";
-                                            scroll-axis: "vertical"
-                                            width: 80px
-                                            height: 60px
-                                            box {
-                                                width: 72px
-                                                height: 260px
-                                                flex-shrink: 0
-                                            }
-                                        }
-                                    }
+@fret(1)
+export component Main() {
+    row(w: 420px, h: 340px) {
+        hover_card &outer(key: "outer", delay_ms: 0, side: "right", placement_gap: 16) {
+            row(w: 35px, h: 28px) as export part trigger
+            row(w: 65px, h: 54px) as export part content {
+                hover_card &middle(key: "middle", delay_ms: 0, side: "right", placement_gap: 16) {
+                    row(w: 42px, h: 28px) as export part trigger
+                    row(w: 65px, h: 54px) as export part content {
+                        hover_card &inner(key: "inner", delay_ms: 0, side: "right", placement_gap: 16) {
+                            row(w: 42px, h: 28px) as export part trigger
+                            row(w: 85px, h: 64px) as export part content {
+                                scroll_view &scroller(key: "scroller", axis: .y, w: 80px, h: 60px) {
+                                    row(w: 72px, h: 260px)
                                 }
                             }
                         }
@@ -1165,7 +901,9 @@ fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
                 }
             }
         }
-        "#,
+    }
+}
+"#,
         "Main",
     );
     let cards = ["outer", "middle", "inner"].map(|name| ui.control(name));
@@ -1178,7 +916,7 @@ fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
     let scroller = ui
         .mount
         .live_nodes()
-        .find(|&node| ui.tree.key(node) == Some("scroller"))
+        .find(|&node| crate::fixture::matches_key(&ui.tree, &ui.store, &ui.mount, node, "scroller"))
         .unwrap();
     let point = ui.point(scroller);
     ui.move_pointer(point);
@@ -1211,42 +949,22 @@ fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
 fn outside_wheel_dismisses_layer_before_editing_drag_number() {
     let mut ui = Harness::from_source(
         r#"
-        @fret(1)
-
-        template Main {
-            box {
-                width: 420px
-                height: 340px
-                flex-direction: "column"
-                popover &popover { key: "popover";
-                    dismiss-on-wheel: true
-                    box @part(trigger) {
-                        width: 40px
-                        height: 24px
-                    }
-                    box @part(content) {
-                        width: 60px
-                        height: 30px
-                    }
-                }
-                drag_number &number { key: "number";
-                    default-value: 4
-                    step: 2
-                    width: 160px
-                    height: 24px
-                    flex-direction: "row"
-                    box @part(handle) {
-                        width: 80px
-                        height: 24px
-                    }
-                    text_input @part(input) {
-                        width: 60px
-                        height: 24px
-                    }
-                }
+@fret(1)
+export component Main() {
+    col(w: 420px, h: 340px) {
+        popover &popover(key: "popover", dismiss_on_wheel: true) {
+            row(w: 40px, h: 24px) as export part trigger
+            row(w: 60px, h: 30px) as export part content
+        }
+        drag_number &number(key: "number", default_value: 4, step: 2, w: 160px, h: 24px) {
+            row {
+            row(w: 80px, h: 24px) as export part handle
+            text_input(w: 60px, h: 24px) as export part input
             }
         }
-        "#,
+    }
+}
+"#,
         "Main",
     );
     let popover = ui.control("popover");
@@ -1304,10 +1022,10 @@ fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
         let front = ui.toast(viewport, first).node.unwrap();
         let back = ui.toast(viewport, second).node.unwrap();
         let back_identity = ui.tree.semantics_id(back);
-        let dismiss_first = ui.card_part(viewport, front, "toast-dismiss");
+        let dismiss_first = ui.card_part(viewport, front, "toast_dismiss");
         let stale =
             SemanticActionRequest::new(&ui.tree, dismiss_first, SemanticsActions::ACTIVATE, None);
-        let withheld = ui.card_part(viewport, back, "toast-dismiss");
+        let withheld = ui.card_part(viewport, back, "toast_dismiss");
         let root = ui.root();
         assert!(ui.tree.eligibility(back).is_painted());
         assert!(!ui.tree.eligibility(back).is_pointer_hittable());
@@ -1328,7 +1046,7 @@ fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
         );
         let outside = [400.0, 320.0];
         ui.move_pointer(outside);
-        ui.focus(ui.card_part(viewport, front, "toast-dismiss"));
+        ui.focus(ui.card_part(viewport, front, "toast_dismiss"));
         ui.advance(200);
         assert_eq!(
             ui.toast(viewport, first).timer,
@@ -1369,7 +1087,7 @@ fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
                 .is_none()
         );
         assert_eq!(ui.tree.semantic_node(urgent_card).unwrap().live, None);
-        let action_target = ui.card_part(viewport, action_card, "toast-action");
+        let action_target = ui.card_part(viewport, action_card, "toast_action");
         let request =
             SemanticActionRequest::new(&ui.tree, action_target, SemanticsActions::ACTIVATE, None);
         assert!(
@@ -1445,7 +1163,7 @@ fn layout_sync_resumes_a_toast_after_direct_or_accessibility_focus_leaves() {
         let duration = Duration::from_secs(1);
         let toast = ui.push(viewport, Toast::new("Countdown", Some(duration)));
         let card = ui.toast(viewport, toast).node.unwrap();
-        ui.focus(ui.card_part(viewport, card, "toast-dismiss"));
+        ui.focus(ui.card_part(viewport, card, "toast_dismiss"));
         assert!(!ui.surface_frame(0).motion_busy);
         let _ = ui.tree.take_anim_frame_request();
         assert!(!ui.surface_frame(5_000).motion_busy);
@@ -1477,9 +1195,17 @@ fn layout_sync_resumes_a_toast_after_direct_or_accessibility_focus_leaves() {
 #[test]
 fn layout_sync_resumes_a_toast_when_it_moves_away_from_a_stationary_pointer() {
     let skin = &SKINS[0];
-    let mut ui = Harness::new(skin);
+    let source = skin
+        .source
+        .replace(
+            "toast_viewport &ledger(key: \"ledger\",",
+            "toast_viewport &ledger(key: \"ledger\", margin_start: shifted ? 240px : 0px,",
+        )
+        .replace("@fret(1)", "@fret(1)\nextern shifted: Bool?");
+    let source = source.replace("shifted ?", "(shifted ?? false) ?");
+    let mut ui = Harness::from_source(&source, skin.template);
     let viewport = ui.control(skin.toasts);
-    let root = ui.runtime.state(viewport).unwrap().node();
+    let shifted = ui.store.path("shifted");
     let duration = Duration::from_secs(1);
     let toast = ui.push(viewport, Toast::new("Countdown", Some(duration)));
     let card = ui.toast(viewport, toast).node.unwrap();
@@ -1491,12 +1217,7 @@ fn layout_sync_resumes_a_toast_when_it_moves_away_from_a_stationary_pointer() {
         ToastTimer::Paused(duration)
     );
 
-    assert!(
-        ui.tree
-            .node_mut(root)
-            .unwrap()
-            .apply_property("margin-left", &UiValue::Length(Length::Px(240.0)))
-    );
+    assert!(ui.store.set(shifted, UiValue::Bool(true)));
     assert!(!ui.surface_frame(5_000).motion_busy);
     assert_eq!(
         ui.toast(viewport, toast).timer,
@@ -1510,12 +1231,7 @@ fn layout_sync_resumes_a_toast_when_it_moves_away_from_a_stationary_pointer() {
     let persistent = ui.push(viewport, Toast::new("Persistent", None));
     ui.move_pointer(ui.point(ui.toast(viewport, persistent).node.unwrap()));
     let _ = ui.tree.take_anim_frame_request();
-    assert!(
-        ui.tree
-            .node_mut(root)
-            .unwrap()
-            .apply_property("margin-left", &UiValue::Length(Length::Px(0.0)))
-    );
+    assert!(ui.store.set(shifted, UiValue::Bool(false)));
     assert!(!ui.surface_frame(5_000).motion_busy);
     assert!(!ui.tree.has_anim_frame_request());
     assert_eq!(ui.toast(viewport, persistent).timer, ToastTimer::Persistent);
@@ -1524,38 +1240,27 @@ fn layout_sync_resumes_a_toast_when_it_moves_away_from_a_stationary_pointer() {
 #[test]
 fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
     let source = r#"
-        @fret(1)
-
-        keyframes fade {
-            from {
-                opacity: 1
-            }
-            to {
-                opacity: 0
-            }
+@fret(1)
+keyframes fade {
+    from {
+        opacity: 1
+    }
+    to {
+        opacity: 0
+    }
+}
+skin NoticeSkin {
+    @animation(track: "fade", frames: fade, duration: 100.0ms, curve: .linear, phase: .exit)
+}
+export component Main() {
+    toast_viewport &deck(key: "deck", w: 160px) {
+        row(w: 140px, h: 28px, skin: NoticeSkin) as export part item {
+            text("") as export part message
+            row(w: 28px, h: 20px, a11y_label: "Dismiss") as export part toast_dismiss
         }
-        style (.notice) {
-            @animation(track: "fade", frames: fade, duration: 100.0ms, curve: "linear", phase: "exit")
-        }
-        template Main {
-            toast_viewport &deck { key: "deck";
-                width: 160px
-                box @part(item) {
-                    width: 140px
-                    height: 28px
-                    class: "notice"
-                    text @part(message) {
-                        value: ""
-                    }
-                    box @part(toast-dismiss) {
-                        width: 28px
-                        height: 20px
-                        aria-label: "Dismiss"
-                    }
-                }
-            }
-        }
-    "#;
+    }
+}
+"#;
     for expire in [false, true] {
         let mut ui = Harness::from_source(source, "Main");
         let viewport = ui.control("deck");
@@ -1568,7 +1273,7 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
         ui.layout();
         let slot = ui.toast(viewport, departing).node.unwrap();
         let message = ui.card_part(viewport, slot, "message");
-        let dismiss = ui.card_part(viewport, slot, "toast-dismiss");
+        let dismiss = ui.card_part(viewport, slot, "toast_dismiss");
         let identity = ui.tree.semantics_id(dismiss);
         let stale = SemanticActionRequest::new(&ui.tree, dismiss, SemanticsActions::ACTIVATE, None);
         let replacement = ui.push(viewport, Toast::new("Next", None));
@@ -1606,7 +1311,7 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
             Some(departing.to_string().as_str())
         );
         assert!(
-            matches!(ui.tree.kind(message), Some(fret_core::NodeKind::Text(text)) if text == "Departing")
+            matches!(ui.tree.text_content(message), Some(fret_core::text::TextContent::Plain(text)) if text == "Departing")
         );
 
         let _ = ui.tree.tick_animations(0.05);
@@ -1621,7 +1326,7 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
         assert_eq!(ui.tree.state_attr(message, "data-tone"), None);
         assert_eq!(ui.tree.state_attr(message, "data-urgent"), None);
         assert!(
-            matches!(ui.tree.kind(message), Some(fret_core::NodeKind::Text(text)) if text == "Next")
+            matches!(ui.tree.text_content(message), Some(fret_core::text::TextContent::Plain(text)) if text == "Next")
         );
         assert_eq!(ui.tree.style(slot).unwrap().opacity, 1.0);
         let _ = ui.tree.take_anim_frame_request();
@@ -1676,7 +1381,7 @@ fn missing_replacement_content_is_a_structured_error() {
         let mut ui = Harness::new(skin);
         let dialog = ui.control(skin.dialog);
         let retained = ui.part(dialog, "content");
-        let invalid = skin.source.replacen("@part(content)", "", 1);
+        let invalid = skin.source.replacen("as export part content", "", 1);
         let error = ui
             .runtime
             .reload(
@@ -1703,17 +1408,13 @@ fn missing_replacement_content_is_a_structured_error() {
 fn alert_dialog_rejects_a_candidate_with_the_safe_action_outside_content() {
     let mut ui = Harness::new(&SKINS[0]);
     let alert = ui.control("warning");
-    let safe = ui.part(alert, "safe-action");
-    let inside = ui.store.path("inside_part");
-    let outside = ui.store.path("outside_part");
-    assert!(ui.store.set(inside, UiValue::from("other")));
-    assert!(ui.store.set(outside, UiValue::from("safe-action")));
+    let safe = ui.part(alert, "safe_action");
     let invalid = QUARRY
-        .replace("@part(safe-action)", "@part(name: inside_part)")
+        .replace("as export part safe_action", "as export part other")
         .replace(
-            "alert_dialog &warning { key: \"warning\";",
-            r#"alert_dialog &warning { key: "warning";
-            box @part(name: outside_part)"#,
+            r#"alert_dialog &warning(key: "warning", dismiss_on_backdrop: true) {"#,
+            r#"alert_dialog &warning(key: "warning", dismiss_on_backdrop: true) {
+            row as export part safe_action"#,
         );
     let error = ui
         .runtime
@@ -1725,24 +1426,24 @@ fn alert_dialog_rejects_a_candidate_with_the_safe_action_outside_content() {
         )
         .unwrap_err();
     let error = error.control_attachment().unwrap();
-    assert_eq!((error.tag, error.part), ("alert_dialog", "safe-action"));
+    assert_eq!((error.tag, error.part), ("alert_dialog", "safe_action"));
     assert!(matches!(
         error.kind,
         ControlAttachErrorKind::Misplaced(fret_data::schema::PartPlacement::DescendantOf(
             "content"
         ))
     ));
-    assert_eq!(ui.part(alert, "safe-action"), safe);
+    assert_eq!(ui.part(alert, "safe_action"), safe);
 }
 
 #[test]
 fn alert_dialog_focuses_content_when_the_safe_action_cannot_take_focus() {
-    for attribute in [Some("disabled: true"), Some(r#"focus-mode: "none""#), None] {
+    for attribute in [Some("disabled: true"), Some("focusable: false"), None] {
         let mut ui = Harness::new(&SKINS[0]);
         if let Some(attribute) = attribute {
             let source = QUARRY.replace(
-                "@part(safe-action) {",
-                &format!("@part(safe-action) {{ {attribute};"),
+                "a11y_label: \"Keep record\")",
+                &format!("a11y_label: \"Keep record\", {attribute})"),
             );
             ui.runtime
                 .reload(
@@ -1756,7 +1457,7 @@ fn alert_dialog_focuses_content_when_the_safe_action_cannot_take_focus() {
         }
         let alert = ui.control("warning");
         if attribute.is_none() {
-            let safe = ui.part(alert, "safe-action");
+            let safe = ui.part(alert, "safe_action");
             ui.tree
                 .node_mut(safe)
                 .unwrap()
@@ -1776,16 +1477,13 @@ fn alert_dialog_focuses_content_when_the_safe_action_cannot_take_focus() {
 fn alert_controller_and_authored_alert_role_honor_explicit_autofocus() {
     for authored_role in [false, true] {
         let mut ui = Harness::new(&SKINS[0]);
-        let mut source = QUARRY.replace(
-            "button &seal { key: \"seal\";",
-            "button &seal { key: \"seal\"; autofocus: true;",
-        );
+        let mut source = QUARRY.replace("button &seal(", "button &seal(autofocus: true, ");
         if authored_role {
             source = source
                 .replace("alert_dialog &warning", "dialog &warning")
                 .replace(
-                    "width: 120px\n                height: 72px",
-                    "role: \"alertdialog\"; width: 120px; height: 72px",
+                    "w: 120px, h: 72px",
+                    "role: .alert_dialog, w: 120px, h: 72px",
                 );
         }
         ui.runtime
@@ -1804,7 +1502,10 @@ fn alert_controller_and_authored_alert_role_honor_explicit_autofocus() {
             ui.tree.semantic_node(content).unwrap().role,
             SemanticsRole::AlertDialog
         );
-        assert_eq!(ui.tree.focused(), ui.tree.find_by_key(ui.root(), "seal"));
+        assert_eq!(
+            ui.tree.focused(),
+            find_by_key(&ui.tree, &ui.store, &ui.mount, ui.root(), "seal")
+        );
         let layer = ui
             .tree
             .surface_layers(ui.mount.root())
@@ -1827,7 +1528,7 @@ fn overlay_exit_preserves_local_open_after_the_controller_detaches() {
     assert!(ui.tree.pseudo_state(content).contains(PseudoState::EXITING));
     assert!(!ui.tree.pseudo_state(content).contains(PseudoState::OPEN));
 
-    let source = QUARRY.replace("popover &sample", "box &sample");
+    let source = QUARRY.replace("popover &sample", "row &sample");
     ui.runtime
         .reload(
             &mut ui.tree,

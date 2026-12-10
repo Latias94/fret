@@ -321,6 +321,7 @@ pub struct BaseRuntime {
     ranges: FxHashSet<ControlId>,
     tree_views: FxHashSet<ControlId>,
     menu_radio_groups: FxHashMap<menus::RadioGroupId, menus::RadioGroup>,
+    authored_read_only: FxHashSet<NodeId>,
     delta: BaseDelta,
 }
 
@@ -672,13 +673,8 @@ impl BaseRuntime {
             && controls.module.as_ptr() != Arc::as_ptr(mount.module())
         {
             controls.module = Arc::downgrade(mount.module());
-            affected.extend(
-                controls
-                    .ids
-                    .iter()
-                    .copied()
-                    .filter(|&id| matches!(self.controls[id].behavior, Behavior::TreeView(_))),
-            );
+            // Reload can rebind a contract while leaving its evaluated properties equal.
+            affected.extend(controls.ids.iter().copied());
         }
         for &node in &delta.parts_changed {
             if self.control(node).is_none() && mounted_spec(mount, node).is_some() {
@@ -753,6 +749,23 @@ impl BaseRuntime {
                 .or_else(|| self.mount_control(instance, boundary(tree, mount, node)?))
             {
                 parts_dirty.insert(id);
+            }
+        }
+        for node in &delta.removed {
+            self.authored_read_only.remove(node);
+        }
+        for &node in delta.spawned.iter().chain(&delta.props_changed) {
+            let read_only = mount
+                .active_prop(store, node, "read-only")
+                .and_then(|value| value.as_bool())
+                == Some(true);
+            let changed = if read_only {
+                self.authored_read_only.insert(node)
+            } else {
+                self.authored_read_only.remove(&node)
+            };
+            if changed {
+                tree.set_pseudo_state(node, PseudoState::READ_ONLY, read_only);
             }
         }
         for &node in delta.dirty_parents.iter().chain(&delta.spawned) {
@@ -920,8 +933,26 @@ impl BaseRuntime {
                         }),
                 );
             }
+            let coercions = control.spec.metadata.coercions;
             control.behavior.configure(
-                |prop| mount.active_prop(store, root, prop).unwrap_or_default(),
+                |prop| {
+                    let active = |name| mount.active_prop(store, root, name);
+                    if let Some(coercion) = coercions.iter().find(|entry| entry.runtime == prop)
+                        && let Some(value) = active(coercion.property)
+                    {
+                        use fret_core::layout::Length;
+                        use fret_data::schema::PropertyCoercion;
+
+                        let value = match (coercion.conversion, value) {
+                            (PropertyCoercion::LengthPxToF64, UiValue::Length(Length::Px(px))) => {
+                                UiValue::F64(f64::from(px))
+                            }
+                            (_, value) => value,
+                        };
+                        return value;
+                    }
+                    active(prop).unwrap_or_default()
+                },
                 self.timed.now(tree),
             );
             if let Behavior::Tabs(tabs) = &mut control.behavior {
@@ -1288,7 +1319,9 @@ impl BaseRuntime {
         owner: PartOwner,
     ) -> bool {
         let control = &mut self.controls[owner.control];
-        let value = mount.active_prop(store, node, "item-key");
+        let value = mount
+            .active_prop(store, node, "item-key")
+            .or_else(|| mount.active_prop(store, node, "key"));
         let typed_keys = match &mut control.behavior {
             Behavior::Tabs(tabs) => Some(&mut tabs.keys),
             Behavior::Choices(choices) => Some(&mut choices.keys),

@@ -13,6 +13,7 @@ use fret_core::{
         ControlSemantics, LiveRegion, SemanticsFlags as Flags, SemanticsNode, SemanticsNumeric,
         SemanticsProperties, SemanticsRole as Role,
     },
+    text::TextContent,
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
@@ -34,8 +35,8 @@ use crate::{
 };
 
 const MESSAGE: PartId = PartId("message");
-const TOAST_ACTION: PartId = PartId("toast-action");
-const TOAST_DISMISS: PartId = PartId("toast-dismiss");
+const TOAST_ACTION: PartId = PartId("toast_action");
+const TOAST_DISMISS: PartId = PartId("toast_dismiss");
 const TOAST_PARTS: [ControlPartSpec; 5] = [
     ControlPartSpec::new(ITEM.0, Count::OneOrMore),
     ControlPartSpec::new(TRIGGER.0, Count::ZeroOrOne),
@@ -93,7 +94,7 @@ pub(crate) const TOAST_VIEWPORT: ControlSpec = ControlSpec {
     projections: &[
         project(None, Role::Box, P::OPEN, &["data-state"]),
         project(Some(TRIGGER), Role::Button, P::OPEN, &["data-state"]),
-        project(Some(ITEM), Role::Status, P::empty(), TOAST_ATTRS),
+        project(Some(ITEM), Role::Status, P::ACTIVE, TOAST_ATTRS),
         project(
             Some(MESSAGE),
             Role::Text,
@@ -133,6 +134,8 @@ pub(crate) const METER: ControlSpec = ControlSpec {
         METER_VALUE.value_properties()[1],
         PropSpec::new("min", PropType::Scalar),
         PropSpec::new("max", PropType::Scalar),
+        PropSpec::new("minimum", PropType::Scalar),
+        PropSpec::new("maximum", PropType::Scalar),
         PropSpec::new("low", PropType::Scalar),
         PropSpec::new("high", PropType::Scalar),
         PropSpec::new("optimum", PropType::Scalar),
@@ -657,6 +660,7 @@ impl Deck {
                 && !self.queue.iter().any(|entry| entry.id == toast)
                 && let Some(owner) = tree.occupant_id(node)
             {
+                tree.set_pseudo_state(node, P::ACTIVE, false);
                 let exiting = tree.start_exit(node);
                 let deferred_by = pointer_dismissed
                     .filter(|&(dismissed, contact)| {
@@ -932,6 +936,13 @@ impl Deck {
             let mut next = Projection::default();
             match part {
                 ITEM => {
+                    tree.set_pseudo_state(
+                        node,
+                        P::ACTIVE,
+                        card.as_ref().is_some_and(|card| {
+                            card.node == Some(node) && matches!(card.timer, ToastTimer::Running(_))
+                        }),
+                    );
                     let Some(card) = card.filter(|card| card.node == Some(node)) else {
                         next.semantics.live_off = true;
                         tree.set_control_hidden(node, true);
@@ -1005,7 +1016,7 @@ impl Deck {
                         if card.toast.urgent {
                             next.attr("data-urgent", "true");
                         }
-                        if !matches!(tree.kind(node), Some(NodeKind::Text(text)) if *text == card.toast.message)
+                        if !matches!(tree.text_content(node), Some(TextContent::Plain(text)) if text == card.toast.message)
                         {
                             let _ = tree
                                 .node_mut(node)
@@ -1095,8 +1106,9 @@ impl Default for Meter {
 impl Meter {
     fn from_props(prop: impl Fn(&str) -> UiValue) -> Self {
         let number = |name, default| scalar(&prop(name)).unwrap_or(default);
-        let min = number("min", 0.0);
-        let max = number("max", 1.0).max(min);
+        let [min, max] = crate::controls::drag_number::numeric_bounds(&prop);
+        let min = min.unwrap_or(0.0);
+        let max = max.unwrap_or(1.0).max(min);
         let low = number("low", min).clamp(min, max);
         let high = number("high", max).clamp(low, max);
         let optimum = number("optimum", min.midpoint(max)).clamp(min, max);
@@ -1197,7 +1209,7 @@ impl Meter {
             projector.project(tree, control.spec, node, Some(METER_FILL), projection());
         }
         if let Some(node) = control.part(METER_READING) {
-            if !matches!(tree.kind(node), Some(NodeKind::Text(text)) if *text == reading)
+            if !matches!(tree.text_content(node), Some(TextContent::Plain(text)) if text == reading)
                 && let Ok(mut reading_node) = tree.node_mut(node)
             {
                 let _ = reading_node.set_text(reading.clone());

@@ -270,7 +270,11 @@ impl TreeViewSkin {
         if name.trim().is_empty() {
             return None;
         }
-        let template = resolve(name)?;
+        let template = match resolve(name) {
+            Some(template) => template,
+            None if module.is_entry_template(name) => name,
+            None => return None,
+        };
         let mut integer = |prop| property(prop).and_then(|value| value.as_i64());
         let capacity = integer("row-capacity")
             .map(|value| usize::try_from(value.max(1)).unwrap_or(usize::MAX));
