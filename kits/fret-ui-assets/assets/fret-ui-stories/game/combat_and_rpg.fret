@@ -13,12 +13,23 @@ const bindings: List<game::PromptBinding> = [
 ]
 
 export template Story {
-    col {
+    scroll_view &story_viewport {
+        key: "combat-and-rpg-scroll"
         width: 100vw
+        height: 100vh
+        scroll-axis: "vertical"
+        bg: $(game::hud.curtain)
+        CombatAndRpg
+    }
+}
+
+template CombatAndRpg {
+    col {
+        width: 100%
         min-height: 100vh
+        flex-shrink: 0
         gap: 16px
         padding: 20px
-        bg: $(game::hud.curtain)
         row {
             flex-wrap: "wrap"
             justify-content: "space-between"

@@ -18,9 +18,9 @@ style (.app-carousel-slides) {
 }
 style (.app-carousel-slide) {
     flex-basis: 0px
-    flex-grow: 1
     min-width: 0px
     flex-direction: "column"
+    [data-active] { flex-grow: 1 }
 }
 style (.app-carousel-caption, .app-carousel-reading) {
     color: $(text.primary)
@@ -73,8 +73,7 @@ export template Carousel {
     param show_autoplay_toggle: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     computed per_page: Int = max(1, slides_per_page)
-    computed page_count: Number = -floor(-len(slides) / per_page)
-    computed current_page: Number = page_count > 0 ? clamp(round(page ?? 1), 1, page_count) : 0
+    computed page_count: Number = ceil(len(slides) / per_page)
     carousel &carousel export @part(root) ...root {
         class: "app-carousel"
         aria-label: label
@@ -97,9 +96,8 @@ export template Carousel {
         box {
             class: "app-carousel-slides"
             flex-direction: vertical ? "column" : "row"
-            for slide, index in (slides) key (slide.id) {
+            for slide in (slides) key (slide.id) {
                 box @part(slide) {
-                    key: (index >= (current_page - 1) * per_page && index < current_page * per_page) ? "slide" : f"slide_{index}"
                     class: "app-carousel-slide"
                     aria-label: slide.label
                     slot content(slide: slide) {
@@ -118,9 +116,10 @@ export template Carousel {
                     class: "app-button-text app-button-variant-outline app-button-size-sm"
                 }
             }
-            text(f"{current_page:.0} / {page_count:.0}") @part(status) {
+            text @part(status) {
                 key: "pagination_page"
                 class: "app-carousel-reading"
+                value: f"{clamp(&carousel.page ?? 1, min(1, page_count), page_count):.0} / {page_count:.0}"
             }
             button @part(next) {
                 class: "app-button app-button-variant-outline app-button-size-sm"

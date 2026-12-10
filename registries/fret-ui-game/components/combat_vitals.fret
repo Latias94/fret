@@ -39,10 +39,11 @@ style (.game-vital-track) {
 style (.game-vital-ghost) {
     position: "absolute"
     inset-top: 0px
-    inset-left: 0px
+    inset-start: 0px
     width: 100%
     height: 100%
     origin-x: 0
+    :rtl { origin-x: 1 }
     bg: $(hud.damage-ghost)
 }
 export style (.game-vital-segments) {
@@ -70,10 +71,11 @@ style (.game-vital-track.critical, .game-vital-segment.critical) {
 style (.game-vital-fill) {
     position: "absolute"
     inset-top: 0px
-    inset-left: 0px
+    inset-start: 0px
     width: 100%
     height: 100%
     origin-x: 0
+    :rtl { origin-x: 1 }
     bg: $(resource.health)
 }
 style (.game-vital-fill.kind-mana) { bg: $(resource.mana) }
@@ -83,10 +85,11 @@ style (.game-vital-fill.critical) { bg: $(signal.danger) }
 style (.game-vital-shield) {
     position: "absolute"
     inset-top: 0px
-    inset-left: 0px
+    inset-start: 0px
     width: 100%
     height: 3px * $(view.scale)
     origin-x: 0
+    :rtl { origin-x: 1 }
     bg: $(resource.shield)
 }
 

@@ -43,6 +43,7 @@ export template HudLabel {
 style (.game-track) {
     width: 100%
     height: $(hud.track-height) * $(view.scale)
+    flex-shrink: 0
     bg: $(hud.track)
 }
 

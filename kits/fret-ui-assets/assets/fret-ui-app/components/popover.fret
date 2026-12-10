@@ -29,6 +29,7 @@ export template Popover {
     param description: String = ""
     param trigger_label: String = "Show details"
     param attached: Bool = false
+    param auto_focus: Bool = true
     param request_open: Bool = false
     param request_dismiss: Bool = false
     event open()
@@ -40,6 +41,7 @@ export template Popover {
             key: "popover"
             class: "app-popover"
             open <=>? open
+            auto-focus: auto_focus
             delegate-open: request_open
             delegate-dismiss: request_dismiss
             trigger-wrapper: !attached && has_slot("trigger")

@@ -99,6 +99,180 @@ fn records(rows: &[(&str, &str)]) -> UiValue {
     )
 }
 
+#[test]
+fn number_field_stepper_uses_the_uncommitted_display_value() {
+    let mut store = DataStore::new();
+    let amount = store.path("amount");
+    assert!(store.set(amount, 5.0.into()));
+    let mut ui = mount(
+        "app",
+        "light",
+        r#"import "@fret-ui/app/components/field.fret"
+        extern amount: Number?"#,
+        "NumberField(value <=> amount, min: 0, max: 5)",
+        store,
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let input = keyed(&ui, "number_input");
+    let increase = keyed(&ui, "number_increase");
+    assert!(
+        ui.tree
+            .pseudo_state(increase)
+            .contains(PseudoState::DISABLED)
+    );
+    assert!(ui.tree.set_focus_in(ui.root(), input));
+    assert!(ui.tree.set_text_selection_utf16(input, [0, 1]));
+    assert!(ui.dispatch(InputEvent::TextCommit("3".into())).consumed);
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "3");
+    assert_eq!(ui.store.get(amount).and_then(UiValue::as_f64), Some(5.0));
+    assert!(
+        !ui.tree
+            .pseudo_state(increase)
+            .contains(PseudoState::DISABLED)
+    );
+    ui.click(&Finder::Key("number_increase"), true).unwrap();
+    assert!(ui.take_output().actions.iter().any(|action| matches!(
+        action,
+        UiAction::SetPath { path, mode: EditMode::Absolute(value), phase: fret_core::EditPhase::Commit, .. }
+            if *path == amount && value.as_f64() == Some(4.0)
+    )));
+}
+
+#[test]
+fn app_hover_overlays_delay_dismissal_for_the_authored_duration() {
+    for (body, trigger) in [
+        (
+            r#"Tooltip(message: "Delayed tooltip", delay: 0ms, close_delay: 150ms)"#,
+            "tooltip_trigger",
+        ),
+        (
+            r#"HoverCard(title: "Delayed hover card", delay: 0ms, close_delay: 150ms)"#,
+            "card_trigger",
+        ),
+    ] {
+        let mut ui = mount(
+            "app",
+            "light",
+            r#"import "@fret-ui/app/components/tooltip.fret""#,
+            &if trigger == "card_trigger" {
+                format!(
+                    r#"{body} {{ slot trigger {{ button {{ key: "card_trigger"; label: "Preview"; width: 80px; height: 30px }} }} }}"#
+                )
+            } else {
+                body.into()
+            },
+            DataStore::new(),
+        );
+        ui.tree.set_reduced_motion(true);
+        ui.pump(Duration::ZERO).unwrap();
+        ui.hover(&Finder::Key(trigger), true).unwrap();
+        ui.pump(Duration::ZERO).unwrap();
+        let layer = ui.tree.layers().paint_order().next().unwrap().root;
+        ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, [350.0, 415.0]));
+        ui.pump(Duration::from_millis(149)).unwrap();
+        assert!(ui.tree.layers().contains(layer));
+        ui.pump(Duration::from_millis(1)).unwrap();
+        assert!(!ui.tree.layers().contains(layer));
+    }
+}
+
+#[test]
+fn app_dialog_nonmodal_and_popover_autofocus_opt_out_reach_base() {
+    let mut ui = mount(
+        "app",
+        "light",
+        r#"import "@fret-ui/app/components/dialog.fret"
+        import "@fret-ui/app/components/popover.fret"
+        state opened: Bool = false
+        action outside_pressed()"#,
+        r#"
+        button { key: "outside"; label: "Outside"; width: 80px; height: 24px; on click => emit outside_pressed() }
+        Dialog(modal: false)
+        Popover(open <=> opened, auto_focus: false) {
+            slot body { text_input { key: "pop_input"; width: 180px; height: 28px; autofocus: true } }
+        }
+        "#,
+        DataStore::new(),
+    );
+    ui.tree.set_reduced_motion(true);
+    ui.pump(Duration::ZERO).unwrap();
+    ui.click(&Finder::Key("dialog_trigger"), true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let layer = ui.tree.layers().paint_order().next().unwrap();
+    assert_eq!(layer.kind, LayerKind::Popover);
+    assert_eq!(layer.scrim_color, fret_render::Color::TRANSPARENT);
+    ui.click(&Finder::Key("outside"), true).unwrap();
+    assert!(ui.take_output().actions.iter().any(|action| matches!(action,
+        UiAction::Trigger { action, .. } if ui.store.action_interner().resolve(*action) == Some("outside_pressed")
+    )));
+    ui.click(&Finder::Label("Show details"), true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let trigger = only(&ui, &Finder::Label("Show details"));
+    assert!(ui.tree.layers().contains(keyed(&ui, "popover_panel")));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    ui.click(&Finder::Key("pop_input"), true).unwrap();
+    assert_eq!(ui.tree.focused(), Some(keyed(&ui, "pop_input")));
+}
+
+#[test]
+fn studio_split_panel_caps_both_panes() {
+    let mut ui = mount(
+        "studio",
+        "dark",
+        r#"import "@fret-ui/studio/components/split_panel.fret""#,
+        r#"SplitPanel(max_first: 230, max_second: 195) { root { width: 320px; height: 100px } }"#,
+        DataStore::new(),
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    for (delta, part, limit) in [
+        ([250.0, 0.0], "first", 230.0),
+        ([-250.0, 0.0], "second", 195.0),
+    ] {
+        ui.drag(&Finder::Key("divider"), delta, true).unwrap();
+        ui.pump(Duration::ZERO).unwrap();
+        let width = ui.tree.bounds(keyed(&ui, part)).unwrap().width;
+        assert!((width - limit).abs() <= 1.0, "{part} width: {width}");
+    }
+}
+
+#[test]
+fn studio_log_console_collapses_adjacent_duplicates_and_retains_the_first_row() {
+    let mut ui = mount(
+        "studio",
+        "dark",
+        r#"import "@fret-ui/studio/components/log_console.fret""#,
+        r#"LogConsole(collapsible: true, view_height: 140, rows: [
+            { id: "first", time: "11:00", message: "Loaded", repeats: 2 },
+            { id: "repeat", time: "11:01", message: "Loaded" },
+            { id: "detail", message: "Loaded", detail: "Materials" },
+            { id: "last", message: "Loaded" },
+        ])"#,
+        DataStore::new(),
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let messages = |ui: &FretTester| Finder::Key("message").find(&ui.snapshot());
+    let [first, duplicate, detail, last] = messages(&ui).try_into().unwrap();
+    let occupant = ui.tree.occupant_id(first);
+    let collapse = Finder::Label("Collapse repeated messages");
+    ui.click(&collapse, true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(messages(&ui), [first, detail, last]);
+    assert!(ui.tree.kind(duplicate).is_none());
+    assert_eq!(ui.tree.occupant_id(first), occupant);
+    let line = ui.tree.parent(first).unwrap();
+    let repeats = ui.tree.find_by_key(line, "repeats").unwrap();
+    assert_eq!(ui.tree.kind(repeats), Some(&NodeKind::Text("×2".into())));
+    ui.click(&collapse, true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let [still_first, _, still_detail, still_last] = messages(&ui).try_into().unwrap();
+    assert_eq!(
+        [still_first, still_detail, still_last],
+        [first, detail, last]
+    );
+    assert_eq!(ui.tree.occupant_id(still_first), occupant);
+}
+
 fn capture_projection(tester: &FretTester, name: &str) {
     if let Some(dir) = std::env::var_os("FRET_REGISTRY_CAPTURE_DIR") {
         fret_test::golden::CpuGoldenRenderer::default()

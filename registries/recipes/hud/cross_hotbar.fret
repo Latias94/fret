@@ -14,6 +14,7 @@ style (.hud-cross-hotbar) {
     pointer-filter: "ignore-self"
 }
 style (.hud-cross-set) {
+    max-width: 100%
     padding: $(hud.space-sm) * $(view.scale)
     gap: $(hud.space-xs) * $(view.scale)
     align-items: "center"
@@ -117,6 +118,7 @@ export template CrossHotbar {
     param allow_cooldown_queue: Bool = false
     event activate(trigger: CrossTrigger, ability: RowKey)
     forward root: Props<Layout, Paint, A11y>
+    let cell_width = max(62px, $(hud.label-size) * (62 / 14)) * $(view.scale)
 
     row &hotbar ...root export @part(root) {
         class: "hud-cross-hotbar"
@@ -137,8 +139,10 @@ export template CrossHotbar {
                     root { font-weight: 700; color: current ? $(hud.accent) : $(hud.muted) }
                 }
                 grid {
-                    columns: [62px * $(view.scale), 62px * $(view.scale), 62px * $(view.scale)]
-                    rows: [54px * $(view.scale), 54px * $(view.scale), 54px * $(view.scale)]
+                    width: 3 * cell_width + 2 * $(hud.space-xs) * $(view.scale)
+                    max-width: 100%
+                    columns: [1fr, 1fr, 1fr]
+                    rows: [minmax(54px * $(view.scale), auto), minmax(54px * $(view.scale), auto), minmax(54px * $(view.scale), auto)]
                     gap: $(hud.space-xs) * $(view.scale)
                     FaceAction(ability: actions.north, glyph: north_glyph, row_index: 1, column_index: 2, cooldown_label: cooldown_label, empty_label: empty_label, allow_cooldown_queue: allow_cooldown_queue) {
                         on activate(id) => emit self::activate(trigger: trigger, ability: id)

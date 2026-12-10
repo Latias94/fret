@@ -332,7 +332,7 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     assert_eq!(count.role(), Role::Status);
     assert_eq!(count.live(), Some(Live::Polite));
 
-    ui.click(&Finder::Key("search_clear"), true).unwrap();
+    ui.click(&Finder::Key("search_clear_hit"), true).unwrap();
     assert_eq!(ui.tree.focused(), Some(input));
     assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "");
     assert_eq!(ui.store.get(query).and_then(UiValue::as_str), Some("png"));
@@ -409,6 +409,70 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
         ExpectedWrite::Native,
         (ChangeSource::Keyboard, ChangeReason::Typing),
     );
+}
+
+#[test]
+fn search_clear_pointer_cancel_preserves_preedit_and_keyboard_space_clears() {
+    let mut store = DataStore::new();
+    let query = store.path("query");
+    assert!(store.set(query, "png".into()));
+    let mut ui = mount(
+        store,
+        r#"SearchInput(query <=> query) { root { width: 240px } }"#,
+    );
+    let input = one(&ui, Finder::Key("search_input"));
+    assert!(ui.tree.set_focus_in(ui.root(), input));
+    let clear = one(&ui, Finder::Key("search_clear"));
+    let hit = one(&ui, Finder::Key("search_clear_hit"));
+    let bounds = ui.tree.visual_bounds(clear).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    assert!(
+        ui.dispatch(InputEvent::ImePreedit {
+            text: "中".into(),
+            selection_utf16: None,
+        })
+        .consumed
+    );
+    let marked = ui.tree.marked_range_utf16(input);
+    assert!(marked.is_some());
+
+    assert_eq!(ui.tree.hit_test(ui.root(), point), Some(hit));
+    ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
+    assert_eq!(ui.tree.focused(), Some(input));
+    assert_eq!(ui.tree.marked_range_utf16(input), marked);
+    ui.dispatch(InputEvent::PointerCancel {
+        id: PointerId::Mouse,
+    });
+    assert_eq!(ui.tree.marked_range_utf16(input), marked);
+    assert!(ui.take_output().actions.is_empty());
+
+    ui.click(&Finder::Key("search_clear_hit"), true).unwrap();
+    assert_eq!(ui.tree.marked_range_utf16(input), marked);
+    assert!(ui.take_output().actions.is_empty());
+    key(&mut ui, KeyCode::Escape, Modifiers::default());
+    assert_eq!(ui.tree.marked_range_utf16(input), None);
+    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "png");
+
+    key(&mut ui, KeyCode::Tab, Modifiers::default());
+    assert_eq!(ui.tree.focused(), Some(clear));
+    let stroke = KeyStroke::logical(KeyCode::Space, Modifiers::default());
+    ui.dispatch(InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false,
+    });
+    ui.dispatch(InputEvent::KeyUp { stroke });
+    accept_write(
+        &mut ui,
+        input,
+        query,
+        "",
+        ExpectedWrite::Native,
+        (ChangeSource::Keyboard, ChangeReason::Typing),
+    );
+    assert_eq!(ui.tree.focused(), Some(input));
 }
 
 #[test]

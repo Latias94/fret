@@ -1,6 +1,7 @@
 @fret(1)
 
 import "property_row.fret"
+import "workbench_color_picker.fret"
 import "@fret-ui/icons/index.fret" as icons
 
 layer components {
@@ -278,9 +279,13 @@ template WorkbenchChannel {
 
 template WorkbenchScalar {
     param scalar: InspectorScalar
+    param row_id: RowKey
+    param path: String?
     param label: String
     param edit_request: Action<InspectorEditRequest>?
+    param color_edit_request: Action<InspectorColorEdit>?
     param reason_ref: NodeRef?
+    param color_material: Material?
 
     if (scalar.kind == "number") {
         WorkbenchChannel(channel: { id: scalar.id, label: "", value: scalar.number, driven: scalar.driven,
@@ -347,6 +352,34 @@ template WorkbenchScalar {
                 }
             }
         }
+    } else if (scalar.kind == "color" || scalar.kind == "rgb") {
+        WorkbenchColorPicker(
+            color: match (scalar.color) { Same(value) => value, _ => null },
+            mixed: match (scalar.color) { Mixed => true, _ => false },
+            label: label,
+            read_only: !scalar.editable,
+            material: color_material,
+            row: row_id,
+            reason_ref: reason_ref,
+        ) {
+            slot actions(chosen, locked) {
+                if (color_edit_request != null && path != null) {
+                    button &apply_color {
+                        key: "apply-color"
+                        class: "workbench-command"
+                        width: auto
+                        padding-x: $(space.sm)
+                        label: "Apply"
+                        disabled: locked || chosen == null
+                        on click => {
+                            if (!locked && chosen != null) {
+                                emit (color_edit_request)({ path: path ?? "", value: chosen ?? #000 })
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else {
         field &scalar_text {
             value: match (scalar.text) { Same(value) => value, _ => "" }
@@ -371,13 +404,22 @@ export struct InspectorRowStatus {
     reason: String? = null
 }
 
+/// A linear color edit for a reflected field in the current selection.
+export struct InspectorColorEdit {
+    path: String
+    value: Color
+}
+
 template WorkbenchInspector {
     param model: InspectorModel
     param row_status: Map<InspectorRowStatus>? = null
     param edit_request: Action<InspectorEditRequest>? = null
+    param color_edit_request: Action<InspectorColorEdit>? = null
     param pinned: Bool = false
     param feedback: String = ""
+    param color_material: Material? = null
     event pin()
+    event revert_override(String)
     forward root: Props<Layout, Paint, A11y>
     state query: String = ""
 
@@ -435,6 +477,7 @@ template WorkbenchInspector {
                             "number" => match (row.scalar.number) { Mixed => true, _ => false },
                             "boolean" => match (row.scalar.boolean) { Mixed => true, _ => false },
                             "enum" | "text" => match (row.scalar.text) { Mixed => true, _ => false },
+                            "color" | "rgb" => match (row.scalar.color) { Mixed => true, _ => false },
                             _ => false,
                         }
                         let status: InspectorRowStatus? = row_status[row.id]
@@ -453,27 +496,34 @@ template WorkbenchInspector {
                             "number" => match (row.scalar.number) { Unavailable(message) => message, _ => "" },
                             "boolean" => match (row.scalar.boolean) { Unavailable(message) => message, _ => "" },
                             "enum" | "text" => match (row.scalar.text) { Unavailable(message) => message, _ => "" },
+                            "color" | "rgb" => match (row.scalar.color) { Unavailable(message) => message, _ => "" },
                             _ => "",
                         }
                         let driven: Bool = row.scalar.driven || (first_channel.driven ?? false)
                         let keyframed: Bool = status.keyframed ?? false
+                        let has_override: Bool = row.override_state == "overridden" || row.override_state == "mixed"
                         PropertyRow(
                             label: row.label,
                             label_width: 30%,
                             label_max_width: 116px,
                             reflow: channel_count > 1,
                             read_only: channel_count > 0 ? !row.channels[0].editable : !row.scalar.editable,
-                            overridden: status.overridden ?? false,
+                            overridden: has_override || ((row.override_state ?? "unsupported") == "unsupported" && (status.overridden ?? false)),
+                            can_reset: has_override && row.path != null,
                             keyframed: keyframed,
                             keyframe_state: driven ? KeyframeState::Driven : (keyframed ? KeyframeState::Keyed : KeyframeState::None),
                             mixed: scalar_mixed || channel_mixed,
                             reason: status.reason ?? row.scalar.read_only_reason ?? first_channel.read_only_reason ?? unavailable_reason,
                         ) {
+                            on reset => {
+                                let path = row.path
+                                if (path != null) { emit self::revert_override(path ?? "") }
+                            }
                             slot control(reason_ref) {
                                 col {
                                     width: 100%
                                     if (row.scalar.kind != "unavailable") {
-                                        WorkbenchScalar(scalar: row.scalar, label: row.label, edit_request: edit_request, reason_ref: reason_ref)
+                                        WorkbenchScalar(scalar: row.scalar, row_id: row.id, path: row.path, label: row.label, edit_request: edit_request, color_edit_request: color_edit_request, reason_ref: reason_ref, color_material: color_material)
                                     } else if (channel_count == 0) {
                                         text("Unavailable") { class: "workbench-channel-reading" }
                                     }
@@ -500,12 +550,18 @@ export template PropertyInspector {
     param model: InspectorModel = { document: 0u64, targets: [] }
     param row_status: Map<InspectorRowStatus>? = null
     param edit_request: Action<InspectorEditRequest>? = null
+    /// Commit a picker color through the host's document edit route.
+    param color_edit_request: Action<InspectorColorEdit>? = null
     param pinned: Bool = false
     param feedback: String = ""
+    param color_material: Material? = null
     event pin()
+    /// Request that the host revert the reflected field at this path.
+    event revert_override(String)
     forward root: Props<Layout, Paint, A11y>
 
-    WorkbenchInspector(model: model, row_status: row_status, edit_request: edit_request, pinned: pinned, feedback: feedback) export @part(sections = sections) ...root {
+    WorkbenchInspector(model: model, row_status: row_status, edit_request: edit_request, color_edit_request: color_edit_request, pinned: pinned, feedback: feedback, color_material: color_material) export @part(sections = sections) ...root {
         on pin => emit self::pin()
+        on revert_override(path) => emit self::revert_override(path)
     }
 }

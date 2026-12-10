@@ -41,6 +41,7 @@ export template Tooltip {
     param trigger_label: String = "Help"
     param message: String = ""
     param delay: Duration = 500ms
+    param close_delay: Duration = 0ms
     param attached: Bool = false
     param warm_group: String = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
@@ -51,6 +52,7 @@ export template Tooltip {
                 key: "tooltip"
                 class: "app-tooltip"
                 delay: delay
+                close-delay: close_delay
                 warm-group: warm_group
                 trigger-wrapper: !attached && has_slot("trigger")
                 if (!attached) {
@@ -111,6 +113,7 @@ export template HoverCard {
     param title: String = "Details"
     param description: String = ""
     param delay: Duration = 400ms
+    param close_delay: Duration = 0ms
     param attached: Bool = false
     param warm_group: String = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
@@ -121,6 +124,7 @@ export template HoverCard {
             class: "app-hover-card"
             trigger-wrapper: !attached && has_slot("trigger")
             delay: delay
+            close-delay: close_delay
             warm-group: warm_group
             side: "bottom"
             align: "start"

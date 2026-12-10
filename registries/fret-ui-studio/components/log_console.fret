@@ -214,6 +214,12 @@ export struct LogEntry {
     detail: String? = null
 }
 
+fn same_log_message(left: LogEntry?, right: LogEntry?) -> Bool =
+    left != null && right != null &&
+    (left.level ?? "info") == (right.level ?? "info") &&
+    (left.message ?? "") == (right.message ?? "") &&
+    (left.detail ?? "") == (right.detail ?? "")
+
 template LogSeverityFilter {
     param label: String
     param inout checked: Bool
@@ -446,11 +452,11 @@ export template LogConsole {
                     error: error,
                     success: success,
                 ) {
-                    for entry in (rows) key (entry.id) {
-                        if (!filters ||((entry.level == "error" ? error : entry.level == "warning" ? warning : entry.level == "success" ? success : info) && contains(
+                    for entry, index in (rows) key (entry.id) {
+                        if ((!collapse || !same_log_message(rows[index - 1], entry)) && (!filters ||((entry.level == "error" ? error : entry.level == "warning" ? warning : entry.level == "success" ? success : info) && contains(
                             lower(entry.message ?? ""),
                             lower(trim(search)),
-                        ))) {
+                        )))) {
                             LogRow &entry(entry: entry)
                         }
                     }

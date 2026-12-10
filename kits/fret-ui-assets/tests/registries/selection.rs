@@ -126,6 +126,60 @@ fn open_select(ui: &mut FretTester) {
     ui.pump(Duration::from_millis(120)).unwrap();
 }
 
+#[test]
+fn option_checkmarks_follow_the_receipt_before_host_readback() {
+    for source in [SELECT, COMBOBOX] {
+        let source = source.replace("value <=> chosen", "open: true, value <=> chosen");
+        let mut store = DataStore::new();
+        let chosen = store.path("chosen");
+        assert!(store.set(chosen, "draft".into()));
+        set_presets(
+            &mut store,
+            [("draft", "Draft", false), ("high", "High", false)],
+        );
+        let mut ui = mount(&source, store);
+        ui.pump(Duration::from_millis(120)).unwrap();
+        let check = |ui: &FretTester, label| {
+            let row = option(ui, label);
+            let [_, mark] = ui.tree.children(row).try_into().unwrap();
+            mark
+        };
+        let old = check(&ui, "Draft");
+        let new = check(&ui, "High");
+        let opacity = |ui: &FretTester, node| ui.tree.style(node).unwrap().opacity;
+        assert_eq!((opacity(&ui, old), opacity(&ui, new)), (1.0, 0.0));
+        ui.click(
+            &Finder::Role(SemanticsRole::Option).and(Finder::Label("High")),
+            true,
+        )
+        .unwrap();
+        let output = ui.take_output();
+        let write = output
+            .actions
+            .iter()
+            .find(|action| {
+                matches!(action, UiAction::SetPath {
+            path, phase: EditPhase::Commit, mode: EditMode::Absolute(value), ..
+        } if *path == chosen && value.as_str() == Some("high"))
+            })
+            .unwrap();
+        let revision = ui.store.revision(chosen).unwrap() + 1;
+        assert!(ui.acknowledge_base_write(
+            write,
+            WriteOutcome::Accepted {
+                canonical: "high".into(),
+                revision,
+            }
+        ));
+        ui.pump(Duration::ZERO).unwrap();
+        assert_eq!(
+            ui.store.get(chosen).and_then(UiValue::as_str),
+            Some("draft")
+        );
+        assert_eq!((opacity(&ui, old), opacity(&ui, new)), (0.0, 1.0));
+    }
+}
+
 fn assert_select_exiting(ui: &FretTester, trigger: NodeId, popup: NodeId) {
     assert!(ui.tree.layers().contains(popup));
     assert!(ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
