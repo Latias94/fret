@@ -421,6 +421,7 @@ pub(crate) fn apply_patch(
     tape: &[u8],
     symbols: &Symbols,
     store: &mut DataStore,
+    extern_paths: &[fret_data::PathId],
     output: &mut ActionTape,
 ) -> FretResult<()> {
     let mut count = 0;
@@ -444,7 +445,7 @@ pub(crate) fn apply_patch(
             ..Default::default()
         };
         if let Some(path) = store.find_path(name)
-            && store.origin(path) == Some(fret_data::PathOrigin::Host)
+            && extern_paths.binary_search(&path).is_ok()
             && let Some(current) = store.public_value(path)
         {
             let unchanged = match (&value, current) {

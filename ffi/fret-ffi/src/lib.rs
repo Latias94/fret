@@ -24,7 +24,7 @@ use fret_core::{
     ActiveInputDevice, InputEvent, NavDirection, PointerButton, PointerId, SeatId,
     input::PointerPhase,
 };
-use session::{Session, handle_id, split_handle};
+use session::{AppAsset, Session, handle_id, split_handle};
 
 pub use abi::*;
 pub use fret_a11y;
@@ -304,17 +304,21 @@ macro_rules! session_call {
 }
 
 session_call! {
-    /// Mounts a verified portable Fret asset into an empty session.
+    /// Verifies an ABI v1 App bundle against the host schema hash and mounts its entry.
     fn fret_session_load_fretb(asset: *const FretAssetDesc) |s, _generation| {
-        let asset = descriptor(asset)?;
-        no_chain(asset.next_in_chain)?;
-        if [asset.bytes, asset.manifest_json, asset.template_name, asset.sandbox_namespace]
-            .iter()
-            .any(|span| span.len > s.max_asset)
-        {
+        let FretAssetDesc { next_in_chain, bytes, entry_name, host_schema_hash, externs, actions } = descriptor(asset)?;
+        no_chain(next_in_chain)?;
+        if bytes.len > s.max_asset || entry_name.len > s.max_asset {
             return Err(FRET_ERR_CAPACITY);
         }
-        s.load(asset.bytes.read()?, asset.manifest_json.utf8()?, asset.template_name.utf8()?, asset.sandbox_namespace.utf8()?)
+        let mut name_budget = s.max_asset;
+        s.load(AppAsset {
+            bytes: bytes.read()?,
+            entry: entry_name.utf8()?,
+            host_schema_hash,
+            externs: &externs.read(&mut name_budget)?,
+            actions: &actions.read(&mut name_budget)?,
+        })
     }
 }
 

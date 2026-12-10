@@ -19,6 +19,8 @@ pub const FRET_ERR_NOT_FOUND: FretStatus = 10;
 
 pub const FRET_ABI_VERSION: u32 = 1;
 pub const FRET_CHAIN_SESSION_LIMITS: u32 = 1;
+pub const FRET_DIRECTION_LTR: u32 = 0;
+pub const FRET_DIRECTION_RTL: u32 = 1;
 pub const FRET_CANCEL_CONTROLLER_DISCONNECTED: u32 = 1;
 pub const FRET_CANCEL_OS_OVERLAY: u32 = 2;
 pub const FRET_CANCEL_HOST: u32 = 3;
@@ -154,6 +156,7 @@ pub struct FretSessionDesc {
     pub scale: f32,
     pub action_capacity: u32,
     pub action_str_capacity: u32,
+    pub direction: u32,
     pub rows: FretVirtualSource,
 }
 
@@ -176,14 +179,46 @@ pub struct FretFrameDesc {
     pub scale: f32,
 }
 
+/// Borrowed array of UTF-8 host binding names.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FretNameList {
+    pub names: *const FretBytes,
+    pub count: usize,
+}
+
+impl FretNameList {
+    pub(crate) unsafe fn read<'a>(self, budget: &mut usize) -> FretResult<Vec<&'a str>> {
+        let descriptors = self
+            .count
+            .checked_mul(mem::size_of::<FretBytes>())
+            .ok_or(FRET_ERR_CAPACITY)?;
+        *budget = budget.checked_sub(descriptors).ok_or(FRET_ERR_CAPACITY)?;
+        // SAFETY: The caller provides the descriptor array and borrows its names for the load.
+        unsafe { read_slice(self.names, self.count)? }
+            .iter()
+            .map(|name| {
+                *budget = budget.checked_sub(name.len).ok_or(FRET_ERR_CAPACITY)?;
+                // SAFETY: The name span stays readable for the load call.
+                let name = unsafe { name.utf8()? };
+                if name.is_empty() {
+                    return Err(FRET_ERR_INVALID_ARGUMENT);
+                }
+                Ok(name)
+            })
+            .collect()
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FretAssetDesc {
     pub next_in_chain: *const FretChainedStruct,
     pub bytes: FretBytes,
-    pub manifest_json: FretBytes,
-    pub template_name: FretBytes,
-    pub sandbox_namespace: FretBytes,
+    pub entry_name: FretBytes,
+    pub host_schema_hash: [u8; 16],
+    pub externs: FretNameList,
+    pub actions: FretNameList,
 }
 
 #[repr(C)]
@@ -229,4 +264,30 @@ pub const FRET_A11Y_ASSERTIVE: u32 = 3;
 pub struct FretA11yAlerts {
     pub alerts: *const FretA11yAlert,
     pub count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_binding_name_lists_share_a_byte_limit() {
+        let names = [FretBytes::of(b"host.name")];
+        let list = FretNameList {
+            names: names.as_ptr(),
+            count: names.len(),
+        };
+        let charge = mem::size_of::<FretBytes>() + names[0].len;
+        for (limit, expected) in [
+            (2 * charge - 1, Err(FRET_ERR_CAPACITY)),
+            (2 * charge, Ok(vec!["host.name"])),
+        ] {
+            let mut budget = limit;
+            // SAFETY: The test keeps the list and its static name live for both reads.
+            unsafe {
+                assert_eq!(list.read(&mut budget), Ok(vec!["host.name"]));
+                assert_eq!(list.read(&mut budget), expected);
+            }
+        }
+    }
 }
