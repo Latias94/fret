@@ -283,6 +283,10 @@ export template CalendarBody {
     param next_month_label: String = "Next month"
     param next_year_label: String = "Next year"
     param drill_up_label: String = "Choose month or year"
+    // Period rows published by CalendarState use its view key as their prefix.
+    let first_row = view.rows[0].key
+    let months = first_row == "month|0"
+    let years = first_row == "year|0"
     box {
         display: "contents"
         row {
@@ -295,7 +299,7 @@ export template CalendarBody {
             }
             button @part(previous-month) {
                 class: "app-calendar-nav"
-                aria-label: previous_month_label
+                aria-label: years ? "Previous decade" : months ? previous_year_label : previous_month_label
                 CalendarChevron(path: $(icons::icon.chevron-left))
             }
             button @part(drill-up) {
@@ -306,7 +310,7 @@ export template CalendarBody {
             }
             button @part(next-month) {
                 class: "app-calendar-nav"
-                aria-label: next_month_label
+                aria-label: years ? "Next decade" : months ? next_year_label : next_month_label
                 CalendarChevron(path: $(icons::icon.chevron-right))
             }
             button @part(next-year) {

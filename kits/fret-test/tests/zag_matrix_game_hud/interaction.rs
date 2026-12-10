@@ -2,14 +2,15 @@
 
 use fret_a11y::accesskit::{Action, Live, Role};
 use fret_base::{WriteOutcome, WriteRejection};
-use fret_core::{Modifiers, NodeKind, PseudoState, input::GamepadAxis};
+use fret_core::{Modifiers, NodeKind, PseudoState, input::GamepadAxis, semantics::SemanticsRole};
 use fret_data::patch::EnvironmentScope;
 use fret_render::BorderStyle;
 
 use super::{
     AccessKitFrame, ActionResult, DOWN, FretTester, InputEvent, KeyCode, KeyStroke, NavDirection,
     NodeId, P1, P2, PointerId, UP, advance_ms, assert_parked, cancel, center, confirm, environment,
-    focus, key, labelled, mount, navigate, node, present, set, silent, store, take_trigger,
+    focus, key, labelled, labelled_role, mount, navigate, node, present, set, silent, store,
+    take_trigger,
 };
 
 const SIZE: (f32, f32) = (480.0, 320.0);
@@ -580,4 +581,219 @@ fn typewriter_live_reduced_motion_finishes_once_discards_wakes_and_does_not_rewi
     present(&mut ui);
     assert_eq!(ui.tree.text_style(text).unwrap().visible_chars, Some(0));
     assert_eq!(AccessKitFrame::new(&ui).node(advance).label(), Some("Skip"));
+}
+
+#[test]
+fn opening_pause_during_a_hold_clears_capture_and_requires_a_new_press() {
+    let mut ui = mount(
+        r#"@fret(1)
+import { PauseMenuShell } from "@fret-ui/game/components/pause_menu_shell.fret"
+import { HoldAction } from "@fret-ui/hud/hold_action.fret"
+extern paused: Bool
+action extracted()
+template Scene {
+    PauseMenuShell(open: paused, title: "Paused") {
+        slot content {
+            HoldAction(label: "Extract", hold_ms: 200, decay_rate: 1) {
+                on press => emit extracted()
+            }
+        }
+        slot actions { button("Resume") { key: "resume"; height: 36px } }
+    }
+}
+"#,
+        store([("paused", false.into())]),
+        SIZE,
+        Default::default(),
+    );
+    let trigger = node(&ui, "hold-trigger");
+    let pause = node(&ui, "game-pause");
+    let point = center(&ui, trigger);
+    ui.dispatch(DOWN.at(PointerId::Mouse, point));
+    advance_ms(&mut ui, 60);
+    assert!(progress(&ui, trigger) > 0.0);
+    assert_eq!(
+        ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+        trigger
+    );
+    set(&mut ui, "paused", true);
+    present(&mut ui);
+    assert!(ui.tree.layer_open_generation(pause).is_some());
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    assert!(!ui.tree.pseudo_state(trigger).contains(PseudoState::ACTIVE));
+    ui.dispatch(UP.at(PointerId::Mouse, point));
+    for _ in 0..4 {
+        advance_ms(&mut ui, 60);
+    }
+    silent(&mut ui);
+
+    set(&mut ui, "paused", false);
+    present(&mut ui);
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    assert_eq!(progress(&ui, trigger), 0.0);
+    ui.dispatch(DOWN.at(PointerId::Mouse, point));
+    for _ in 0..4 {
+        advance_ms(&mut ui, 60);
+    }
+    ui.dispatch(UP.at(PointerId::Mouse, point));
+    take_trigger(&mut ui, "extracted", P1, None);
+}
+
+#[test]
+fn covered_stack_layer_can_disable_and_unmount_without_stealing_input() {
+    use fret_core::behaviors::Interaction;
+    use fret_game::stack::{ActivatableStack, InputRoutePolicy};
+
+    let mut ui = mount(
+        r#"@fret(1)
+extern lower_visible: Bool
+extern lower_disabled: Bool
+action activated(String)
+template Scene {
+    col { key: "hud"; width: 100%; height: 100%
+        button("Base") { key: "base"; height: 32px; on click => emit activated("base") }
+        if (lower_visible) {
+            col { key: "lower"; disabled: lower_disabled
+                button("Lower") { key: "lower-action"; height: 32px; on click => emit activated("lower") }
+            }
+        }
+        col { key: "upper"
+            button("Upper") { key: "upper-action"; height: 32px; on click => emit activated("upper") }
+        }
+    }
+}
+"#,
+        store([
+            ("lower_visible", true.into()),
+            ("lower_disabled", false.into()),
+        ]),
+        SIZE,
+        Default::default(),
+    );
+    let hud = node(&ui, "hud");
+    let lower = node(&ui, "lower");
+    let lower_action = node(&ui, "lower-action");
+    let upper = node(&ui, "upper");
+    let upper_action = node(&ui, "upper-action");
+    let surface = ui.root();
+    let mut stack =
+        ActivatableStack::new(&mut ui.tree, hud, InputRoutePolicy::GAME_AND_UI).unwrap();
+    stack
+        .push(&mut ui.tree, lower, InputRoutePolicy::GAME_AND_UI)
+        .unwrap();
+    focus(&mut ui, P1, lower_action);
+    stack
+        .push(&mut ui.tree, upper, InputRoutePolicy::UI_ONLY)
+        .unwrap();
+    focus(&mut ui, P1, upper_action);
+    set(&mut ui, "lower_disabled", true);
+    present(&mut ui);
+    assert!(
+        !ui.tree
+            .can_interact_in(surface, lower_action, Interaction::Activate)
+    );
+    for remove in [false, true] {
+        if remove {
+            set(&mut ui, "lower_visible", false);
+            present(&mut ui);
+            assert!(ui.tree.occupant_id(lower).is_none());
+        }
+        stack.refresh(&mut ui.tree).unwrap();
+        assert_eq!(stack.active_node(), upper);
+        assert_eq!(stack.input_route_policy(), InputRoutePolicy::UI_ONLY);
+        assert_eq!(ui.tree.focused(), Some(upper_action));
+        key(&mut ui, KeyCode::Enter);
+        take_trigger(&mut ui, "activated", P1, Some("upper".into()));
+    }
+    assert_eq!(stack.pop(&mut ui.tree).unwrap(), Some(upper));
+    assert_eq!(stack.active_node(), hud);
+    assert_eq!(stack.input_route_policy(), InputRoutePolicy::GAME_AND_UI);
+    assert!(stack.pop(&mut ui.tree).unwrap().is_none());
+    silent(&mut ui);
+}
+
+#[test]
+fn pause_blocks_stale_radial_transfer_and_rebind_gestures() {
+    for (widget, start_label) in [
+        (
+            r#"RadialWheel(items: [{ id: "east", label: "East" }, { id: "west", label: "West" }]) { on select(id) => emit chosen(id) }"#,
+            "East",
+        ),
+        (
+            r#"InventoryTransfer(label: "Inventory", slots: [{ id: "one", label: "One" }, { id: "two", label: "Two" }]) { on pickup(id) => emit picked(id); on transfer(move) => emit moved(move) }"#,
+            "One",
+        ),
+        (
+            r#"KeybindCapture(action_label: "Interact", binding: "Key(E)") { on change(binding) => emit proposed(binding) }"#,
+            "Interact: Key(E)",
+        ),
+    ] {
+        let source = format!(
+            r#"@fret(1)
+import {{ PauseMenuShell }} from "@fret-ui/game/components/pause_menu_shell.fret"
+import {{ RadialWheel }} from "@fret-ui/hud/radial_wheel.fret"
+import {{ InventoryTransfer }} from "@fret-ui/hud/inventory_transfer.fret"
+import {{ KeybindCapture }} from "@fret-ui/hud/keybind_capture.fret"
+extern paused: Bool
+action chosen(RowKey)
+action picked(RowKey)
+action moved(Object)
+action proposed(String)
+template Scene {{
+    PauseMenuShell(open: paused) {{
+        slot content {{ {widget} }}
+        slot actions {{ button("Resume") {{ key: "resume"; height: 36px }} }}
+    }}
+}}
+"#
+        );
+        let mut ui = mount(
+            &source,
+            store([("paused", false.into())]),
+            SIZE,
+            Default::default(),
+        );
+        let target = if start_label == "One" {
+            labelled_role(&ui, start_label, SemanticsRole::Button)
+        } else {
+            labelled(&ui, start_label)
+        };
+        let point = center(&ui, target);
+        let release = if start_label == "One" {
+            center(&ui, labelled_role(&ui, "Two", SemanticsRole::Button))
+        } else {
+            point
+        };
+        if start_label == "Interact: Key(E)" {
+            AccessKitFrame::new(&ui).click(&mut ui, target);
+            assert_eq!(ui.tree.state_attr(target, "data-capturing"), Some("true"));
+        } else {
+            ui.dispatch(DOWN.at(PointerId::Mouse, point));
+            if start_label == "One" {
+                take_trigger(&mut ui, "picked", P1, Some("one".into()));
+                assert_eq!(ui.tree.state_attr(target, "data-picked"), Some("true"));
+            }
+            assert!(ui.tree.pointer_capture(PointerId::Mouse).is_some());
+        }
+        set(&mut ui, "paused", true);
+        present(&mut ui);
+        assert!(
+            ui.tree
+                .layer_open_generation(node(&ui, "game-pause"))
+                .is_some()
+        );
+        assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+        ui.dispatch(UP.at(PointerId::Mouse, release));
+        key(&mut ui, KeyCode::Character("j".into()));
+        silent(&mut ui);
+        set(&mut ui, "paused", false);
+        present(&mut ui);
+        assert_eq!(ui.tree.state_attr(target, "data-capturing"), None);
+        if start_label == "One" {
+            key(&mut ui, KeyCode::Escape);
+            assert_eq!(ui.tree.state_attr(target, "data-picked"), None);
+        }
+        ui.dispatch(UP.at(PointerId::Mouse, release));
+        silent(&mut ui);
+    }
 }

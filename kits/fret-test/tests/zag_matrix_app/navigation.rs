@@ -412,3 +412,134 @@ fn rtl_carousel_yields_vertical_touch_to_scroll_and_uses_horizontal_touch_for_pa
     assert_eq!(ui.tree.scroll_offset(viewport), [0.0, 0.0]);
     assert!(ui.tree.pointer_capture(id).is_none());
 }
+
+#[test]
+fn disabling_file_dropzone_during_external_hover_blocks_the_drop() {
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import { FileDropzone } from "@fret-ui/app/components/file_dropzone.fret"
+extern locked: Bool
+export template Main {
+    FileDropzone(disabled: locked)
+}
+"#,
+        &[("locked", false.into())],
+    );
+    let zone = node(&ui, "file_dropzone");
+    let point = super::center(&ui, zone);
+    let paths = vec!["sample.png".into()];
+    ui.dispatch(InputEvent::ExternalFileHover {
+        paths: paths.clone(),
+        point,
+    });
+    frame(&mut ui);
+    assert!(
+        ui.tree
+            .pseudo_state(zone)
+            .contains(fret_core::PseudoState::DRAG_OVER)
+    );
+    set(&mut ui, "locked", true);
+    assert!(
+        !ui.tree
+            .pseudo_state(zone)
+            .contains(fret_core::PseudoState::DRAG_OVER)
+    );
+    ui.dispatch(InputEvent::ExternalFileDrop {
+        paths: paths.clone(),
+        point,
+    });
+    assert!(ui.take_output().actions.is_empty());
+
+    set(&mut ui, "locked", false);
+    ui.dispatch(InputEvent::ExternalFileHover {
+        paths: paths.clone(),
+        point,
+    });
+    ui.dispatch(InputEvent::ExternalFileDrop {
+        paths: paths.clone(),
+        point,
+    });
+    let [
+        UiAction::ExternalFileDrop {
+            target,
+            paths: received,
+            ..
+        },
+    ]: [_; 1] = ui.take_output().actions.try_into().unwrap()
+    else {
+        panic!("the enabled drop must emit exactly one file-list action");
+    };
+    assert_eq!(target, zone);
+    assert_eq!(received, paths);
+}
+
+#[test]
+fn controlled_collapsible_restores_focus_before_its_contents_stop_painting() {
+    let mut ui = mount_at(
+        r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import { Collapsible } from "@fret-ui/app/components/accordion.fret"
+extern shown: Bool
+export template Main {
+    col { width: 100%; gap: 8px
+        Collapsible(open <=> shown, label: "Settings") {
+            button("Inside") { key: "inside"; height: 36px }
+        }
+    }
+}
+"#,
+        &[("shown", true.into())],
+        super::SIZE,
+        |env| env.reduced_motion = Some(true),
+    );
+    let trigger = node(&ui, "collapsible_toggle");
+    let inside = node(&ui, "inside");
+    focus(&mut ui, inside);
+    let native = Projection::new(&ui);
+    assert_eq!(native.update.focus, native.id(inside));
+    set(&mut ui, "shown", false);
+    let native = Projection::new(&ui);
+    assert_eq!(native.node(trigger).is_expanded(), Some(false));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    assert_eq!(native.update.focus, native.id(trigger));
+    assert!(!ui.tree.is_painted(inside));
+    assert!(ui.take_output().actions.is_empty());
+}
+
+#[test]
+fn shrinking_pagination_retires_focused_page_and_tabs_to_a_live_destination() {
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import { Pagination } from "@fret-ui/app/components/pagination.fret"
+extern page: Int
+extern count: Int
+export template Main {
+    Pagination(page <=> page, page_count: count)
+}
+"#,
+        &[("page", 6_i64.into()), ("count", 6_i64.into())],
+    );
+    let page = |ui: &FretTester, label| super::one(ui, fret_test::Finder::Label(label));
+    let removed = page(&ui, "Page 6");
+    focus(&mut ui, removed);
+    set(&mut ui, "count", 2_i64);
+    assert!(ui.tree.kind(removed).is_none());
+    assert_ne!(ui.tree.focused(), Some(removed));
+    assert!(
+        matches!(ui.tree.kind(node(&ui, "pagination_page")), Some(NodeKind::Text(value)) if value.as_str() == "2 / 2")
+    );
+    assert_eq!(
+        Projection::new(&ui)
+            .node(page(&ui, "Page 2"))
+            .aria_current(),
+        Some(fret_a11y::accesskit::AriaCurrent::Page)
+    );
+    press(&mut ui, KeyCode::Tab);
+    let recovered = ui.tree.focused().expect("Tab recovers a live page target");
+    let native = Projection::new(&ui);
+    assert_eq!(native.update.focus, native.id(recovered));
+    assert!(!native.node(recovered).is_disabled());
+    assert!(ui.take_output().actions.is_empty());
+}

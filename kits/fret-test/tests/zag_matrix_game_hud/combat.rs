@@ -360,3 +360,85 @@ fn aura_expiry_updates_duration_stacks_and_border_without_rekeying_effects() {
     silent(&mut ui);
     assert_parked(&ui);
 }
+
+const REPLACE_SLOT: &str = r#"@fret(1)
+import { CrossHotbar, CrossHotbarAction, CrossTrigger } from "@fret-ui/hud/cross_hotbar.fret"
+extern ability: CrossHotbarAction?
+action used(RowKey)
+template Scene {
+    CrossHotbar(left: { west: ability }, allow_cooldown_queue: true) {
+        on activate(trigger, ability) => { if (trigger == CrossTrigger::Left) { emit used(ability) } }
+    }
+}
+"#;
+
+#[test]
+fn cross_hotbar_release_belongs_to_the_ability_that_received_the_press() {
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        for (replacement, label, retained) in [
+            (
+                super::record([("id", "7".into()), ("label", "Bolt".into())]),
+                "X, Bolt",
+                false,
+            ),
+            (UiValue::Null, "X, Empty", false),
+            (
+                super::record([
+                    ("id", 7_i64.into()),
+                    ("label", "Ward".into()),
+                    ("cooldown", 0.5.into()),
+                ]),
+                "X, Ward, Cooldown, queue available",
+                true,
+            ),
+        ] {
+            let mut data = store([(
+                "ability",
+                super::record([("id", 7_i64.into()), ("label", "Ward".into())]),
+            )]);
+            data.set_system_locale(Some("en-US"), direction);
+            let mut ui = mount(REPLACE_SLOT, data, SIZE, Default::default());
+            let pressed = labelled(&ui, "X, Ward");
+            let physical_slot = |ui: &FretTester, button| {
+                std::iter::successors(Some(button), |&node| ui.tree.parent(node))
+                    .find(|&node| ui.tree.key(node) == Some("cross-slot"))
+                    .unwrap()
+            };
+            let slot = physical_slot(&ui, pressed);
+            let point = center(&ui, pressed);
+            ui.dispatch(super::DOWN.at(PointerId::Mouse, point));
+            silent(&mut ui);
+
+            set(&mut ui, "ability", replacement);
+            present(&mut ui);
+            let current = ui
+                .mounted()
+                .unwrap()
+                .live_nodes()
+                .find(|&candidate| {
+                    ui.tree
+                        .semantic_node(candidate)
+                        .is_some_and(|semantic| semantic.label.as_deref() == Some(label))
+                        && physical_slot(&ui, candidate) == slot
+                })
+                .unwrap_or_else(|| panic!("missing {label} in the original slot"));
+            assert_eq!(pressed == current, retained, "{label}");
+            if !retained {
+                assert!(ui.tree.kind(pressed).is_none());
+            }
+            ui.dispatch(super::UP.at(PointerId::Mouse, point));
+            present(&mut ui);
+            if retained {
+                take_trigger(&mut ui, "used", P1, Some(7_i64.into()));
+            } else {
+                silent(&mut ui);
+                click(&mut ui, current);
+                if label == "X, Bolt" {
+                    take_trigger(&mut ui, "used", P1, Some("7".into()));
+                } else {
+                    silent(&mut ui);
+                }
+            }
+        }
+    }
+}

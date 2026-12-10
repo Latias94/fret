@@ -1395,3 +1395,276 @@ fn family6_windows_replay_shrinkable_sequences_in_two_skins() {
         }
     }
 }
+
+fn shift_page_down() -> InputEvent {
+    InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::PageDown,
+            fret_core::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        ),
+        repeat: false,
+    }
+}
+
+#[test]
+fn mounted_table_extends_selection_through_a_row_outside_the_window() {
+    let (source, _, _, viewport_key) = TABLE_SKINS[0];
+    let mut ui = mount_table(source);
+    let mut tables = Tables::default();
+    ui.pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
+        tables.apply_delta(tree, store, Some(mount), delta, |_, _| {});
+    })
+    .unwrap();
+    let viewport = keyed(&ui, viewport_key);
+    let table = tables.get_mut(viewport).unwrap();
+    table
+        .table
+        .set_selection_mode(SelectionMode::Multiple, SelectionMode::Multiple);
+    table
+        .table
+        .set_columns(vec![ColumnDef::new("name", 100.0)])
+        .unwrap();
+    table
+        .table
+        .set_rows((0..BANDS).map(|i| Row::new(band_key(i))).collect())
+        .unwrap();
+    let mut request = WindowRequest {
+        viewport: [300.0, 90.0],
+        ..Default::default()
+    };
+    let window = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &window, bind_table_cell)
+        .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let trailing = (0..BANDS)
+        .take_while(|&i| {
+            table
+                .row_node(&TableRowKey::Data(band_key(i).into()))
+                .is_some()
+        })
+        .last()
+        .unwrap();
+    let anchor = band_key(trailing);
+    let anchor_node = table
+        .row_node(&TableRowKey::Data(anchor.as_str().into()))
+        .unwrap();
+    let surface = ui.root();
+    assert!(ui.tree.set_focus_in(surface, anchor_node));
+    assert!(table.handle_row_key(&mut ui.tree, &window, &shift_page_down()));
+    request.scroll[1] = table.take_scroll_request_in(&ui.tree).unwrap();
+    assert!(request.scroll[1] > 0.0);
+    let window = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &window, bind_table_cell)
+        .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    table.settle_focus(&mut ui.tree);
+    let endpoint = table
+        .table
+        .row_selection()
+        .cursor(SeatId::PRIMARY)
+        .unwrap()
+        .range_head
+        .as_ref()
+        .unwrap();
+    let endpoint_node = table
+        .row_node(&TableRowKey::Data(endpoint.clone()))
+        .unwrap();
+    assert_eq!(ui.tree.focused(), Some(endpoint_node));
+    let selected = table.table.row_selection();
+    assert!(selected.len() > 2);
+    assert!(selected.contains(anchor.as_str()));
+    assert!(selected.contains(band_key(trailing + 1).as_str()));
+    let accessibility = Consumer::new(&ui);
+    assert_eq!(
+        accessibility
+            .node(accessibility.id(endpoint_node))
+            .data()
+            .is_selected(),
+        Some(true)
+    );
+}
+
+#[test]
+fn mounted_grid_pages_to_a_fresh_occupant_with_a_stable_accessibility_owner() {
+    let (source, key) = GRID_SKINS[0];
+    let (mut ui, viewport, mut grids) = mount_grid(source, key);
+    let grid = grids.get_mut(viewport).unwrap();
+    grid.set_viewport([42.0, 72.0]).unwrap();
+    grid.set_sections(vec![GridSection {
+        items: (0..BANDS)
+            .map(|index| {
+                let key = band_key(index);
+                GridItem {
+                    key: key.as_str().into(),
+                    value: key.as_str().into(),
+                }
+            })
+            .collect(),
+        ..Default::default()
+    }])
+    .unwrap();
+    sync_grid(&mut ui, grid, viewport);
+    let surface = ui.root();
+    let anchor = band_key(2);
+    assert!(grid.select_item(&anchor.as_str().into(), Default::default()));
+    assert!(grid.focus_item(
+        &mut ui.tree,
+        surface,
+        SeatId::PRIMARY,
+        &anchor.as_str().into()
+    ));
+    grid.settle_focus(&mut ui.tree);
+    let mut accessibility = Consumer::new(&ui);
+    let owner = accessibility.id(viewport);
+    let old_item = grid_item(&accessibility, grid, &anchor);
+    let event = shift_page_down();
+    let response = ui.dispatch_with(event, |tree, event, response| {
+        assert!(grid.handle_selection_input(tree, event, response));
+    });
+    assert!(response.consumed);
+    sync_grid(&mut ui, grid, viewport);
+    grid.settle_focus(&mut ui.tree);
+    let endpoint = grid.selection_cursor().unwrap().as_str().unwrap();
+    assert_ne!(endpoint, anchor);
+    assert!(grid.scroll_offset()[1] > 0.0);
+    accessibility.replay(&ui);
+    let next_item = grid_item(&accessibility, grid, endpoint);
+    assert_ne!(old_item, next_item);
+    assert_eq!(accessibility.id(viewport), owner);
+    assert_eq!(
+        accessibility.node(owner).data().active_descendant(),
+        Some(next_item)
+    );
+}
+
+#[test]
+fn mounted_table_keeps_inline_edit_across_scroll_and_cancels_header_gestures() {
+    let (source, _, _, viewport_key) = TABLE_SKINS[0];
+    let mut ui = mount_table(source);
+    let mut tables = Tables::default();
+    ui.pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
+        tables.apply_delta(tree, store, Some(mount), delta, |_, _| {});
+    })
+    .unwrap();
+    let viewport = keyed(&ui, viewport_key);
+    let table = tables.get_mut(viewport).unwrap();
+    table
+        .table
+        .set_columns([ColumnDef::new("name", 100.0), ColumnDef::new("rank", 100.0)].into())
+        .unwrap();
+    table
+        .table
+        .set_rows((0..BANDS).map(|i| Row::new(band_key(i))).collect())
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [300.0, 90.0],
+        ..Default::default()
+    };
+    let first = table.table.window(request);
+    let bind = |tree: &mut fret_core::UiTree, change: TableNodeChange<'_>| {
+        if let TableNodeChange::Cell(fret_table::PoolChange::Bind { node, .. }) = change {
+            bind_table_cell(tree, change);
+            tree.set_text_input(node, Some(Default::default()));
+            let style = tree
+                .style(node)
+                .unwrap()
+                .with(|style| style.focus_mode = FocusMode::All);
+            tree.node_mut(node).unwrap().set_style(style).unwrap();
+        }
+    };
+    table.reconcile_nodes(&mut ui.tree, &first, bind).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let cell = CellKey {
+        row: band_key(0).into(),
+        column: "name".into(),
+    };
+    let editor = table.cell_node(&cell).unwrap();
+    let stamp = ui.tree.occupant_id(editor).unwrap();
+    assert!(ui.tree.set_focus_in(ui.root(), editor));
+    assert!(
+        ui.dispatch(InputEvent::TextCommit(" draft".into()))
+            .consumed
+    );
+    let draft = ui.tree.text_edit(editor).unwrap().draft().to_owned();
+    assert!(draft.ends_with(" draft"));
+    let scrolled = table.table.window(WindowRequest {
+        scroll: [0.0, 150.0],
+        ..request
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &scrolled, bind)
+        .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(table.cell_node(&cell), Some(editor));
+    assert!(stamp.is_live_in(&ui.tree));
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), draft);
+    ui.dispatch(key(KeyCode::Escape));
+
+    let name = keyed(&ui, "name");
+    let rank = keyed(&ui, "rank");
+    let divider = ui
+        .tree
+        .find_by_key(ui.tree.parent(name).unwrap(), "data_table_resize")
+        .unwrap();
+    let point = |ui: &FretTester, node| {
+        let bounds = ui.tree.visual_bounds(node).unwrap();
+        [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ]
+    };
+    let send = |ui: &mut FretTester, table: &mut fret_table::MountedTable, event| {
+        ui.dispatch_with(event, |tree, event, response| {
+            table.handle_input(tree, event, response);
+        });
+    };
+    let mouse = PointerId::Mouse;
+    let down = PointerPhase::Down(PointerButton::Primary);
+    let up = PointerPhase::Up(PointerButton::Primary);
+    let start = point(&ui, divider);
+    let end = [start[0] + 24.0, start[1]];
+    let original = table.table.column("name").unwrap().size;
+    send(&mut ui, table, down.at(mouse, start));
+    assert_eq!(ui.tree.pointer_capture(mouse).unwrap().target, divider);
+    send(
+        &mut ui,
+        table,
+        PointerPhase::Move([24.0, 0.0]).at(mouse, end),
+    );
+    assert!(table.table.column("name").unwrap().size > original);
+    send(&mut ui, table, key(KeyCode::Escape));
+    assert_eq!(table.table.column("name").unwrap().size, original);
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+    send(&mut ui, table, up.at(mouse, end));
+
+    let start = point(&ui, name);
+    let mut end = point(&ui, rank);
+    end[0] += 12.0;
+    send(&mut ui, table, down.at(mouse, start));
+    send(
+        &mut ui,
+        table,
+        PointerPhase::Move([end[0] - start[0], 0.0]).at(mouse, end),
+    );
+    assert!(table.column_drop_slot().is_some());
+    send(&mut ui, table, InputEvent::WindowFocus(false));
+    assert!(table.column_drop_slot().is_none());
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+    send(&mut ui, table, InputEvent::WindowFocus(true));
+    send(&mut ui, table, up.at(mouse, end));
+    assert!(table.take_column_order_change().is_none());
+    let order = table.table.window(request).columns;
+    assert_eq!(
+        order
+            .iter()
+            .map(|column| column.key.as_str())
+            .collect::<Vec<_>>(),
+        ["name", "rank"]
+    );
+}

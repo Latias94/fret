@@ -61,8 +61,8 @@ template ScoreboardCells {
     HudLabel(label: rank, budget: 4) {
         root {
             role: role
-            width: $(hud.rank-width) * $(view.scale)
-            max-width: 13%
+            width: max($(hud.rank-width) * 1px, 2.25rem) * $(view.scale)
+            max-width: $(env.font-scale) > 1 ? 19% : 13%
             color: ink
             text-align: "end"
             font-variant-numeric: "tabular"
@@ -79,8 +79,9 @@ template ScoreboardCells {
     HudLabel(label: kda, budget: 8) {
         root {
             role: role
-            width: $(hud.kda-width) * $(view.scale)
-            max-width: 24%
+            text-direction: "ltr"
+            width: ($(env.font-scale) > 1 ? max($(hud.kda-width) * 1px, $(hud.label-size) * 4.5) : $(hud.kda-width) * 1px) * $(view.scale)
+            max-width: $(env.font-scale) > 1 ? 35% : 24%
             color: ink
             text-align: "end"
             font-variant-numeric: "tabular"
@@ -89,8 +90,8 @@ template ScoreboardCells {
     HudLabel(label: ping, budget: 6) {
         root {
             role: role
-            width: $(hud.ping-width) * $(view.scale)
-            max-width: 17%
+            width: max($(hud.ping-width) * 1px, 3.5rem) * $(view.scale)
+            max-width: $(env.font-scale) > 1 ? 32% : 17%
             color: ink
             text-align: "end"
             font-variant-numeric: "tabular"

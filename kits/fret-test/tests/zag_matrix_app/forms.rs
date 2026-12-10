@@ -1,14 +1,14 @@
 use fret_a11y::accesskit::{Invalid, Role};
 use fret_base::{ControlEvent, ControlInput, WriteRejection};
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
-    SeatId, UiAction, Utf16Range,
+    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind,
+    PointerButton, PointerId, SeatId, UiAction, Utf16Range,
     input::{ClipboardIntent, PointerPhase},
     observe::SnapshotMode,
-    semantics::SemanticsFlags,
+    semantics::{SemanticsFlags, SemanticsRole},
 };
 use fret_data::UiValue;
-use fret_test::FretTester;
+use fret_test::{Finder, FretTester};
 use fret_tooling::oracle::{
     FormResetFrame, FormResetReplay, NumberFieldRepeatSample, OracleVerdict,
     inspect_form_initial_reset, inspect_number_field_hold_repeat,
@@ -17,7 +17,7 @@ use fret_tooling::oracle::{
 
 use super::{
     Projection, SIZE, accept, advance, center, commit, control, focus, frame, mount, mount_at,
-    node, part, parts, press,
+    node, one, part, parts, press, set,
 };
 
 const PIN_FORM: &str = r#"@fret(1)
@@ -518,4 +518,207 @@ fn masked_pin_rtl_slot_clicks_and_delayed_receipt_keep_the_code_private() {
     );
     press(&mut ui, KeyCode::Enter);
     expect_event(&mut ui, "pin.submit", None);
+}
+
+#[test]
+fn search_clear_preserves_preedit_selection_and_accepts_the_next_ime_update() {
+    let mut ui = super::mount(
+        r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import { SearchInput } from "@fret-ui/app/components/search_input.fret"
+extern query: String
+export template Main {
+    SearchInput(query <=> query) { root { width: 260px } }
+}
+"#,
+        &[("query", "png".into())],
+    );
+    let editor = super::node(&ui, "search_input");
+    super::focus(&mut ui, editor);
+    let key = KeyStroke::logical(KeyCode::End, Default::default());
+    ui.dispatch(InputEvent::KeyDown {
+        stroke: key.clone(),
+        repeat: false,
+    });
+    ui.dispatch(InputEvent::KeyUp { stroke: key });
+    assert!(
+        ui.dispatch(InputEvent::ImePreedit {
+            text: "🌿葉".into(),
+            selection_utf16: Some(fret_core::Utf16Range::new(2, 3)),
+        })
+        .consumed
+    );
+    super::frame(&mut ui);
+    let marked = ui.tree.marked_range_utf16(editor).unwrap();
+    let selection = ui.tree.selected_range_utf16(editor).unwrap();
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "png🌿葉");
+    ui.click(&fret_test::Finder::Key("search_clear_hit"), true)
+        .unwrap();
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(ui.tree.marked_range_utf16(editor), Some(marked));
+    assert_eq!(ui.tree.selected_range_utf16(editor), Some(selection));
+    assert!(ui.take_output().actions.is_empty());
+    assert!(
+        ui.dispatch(InputEvent::ImePreedit {
+            text: "葉".into(),
+            selection_utf16: None,
+        })
+        .consumed
+    );
+    assert!(ui.dispatch(InputEvent::TextCommit("葉".into())).consumed);
+    super::frame(&mut ui);
+    super::commit(&mut ui, "query", "png葉".into());
+    set(&mut ui, "query", "png葉");
+    assert_eq!(ui.tree.marked_range_utf16(editor), None);
+    assert_eq!(ui.tree.capture_ime_commit(editor), None);
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "png葉");
+    ui.click(&fret_test::Finder::Key("search_clear_hit"), true)
+        .unwrap();
+    super::commit(&mut ui, "query", "".into());
+    assert_eq!(ui.tree.focused(), Some(editor));
+}
+
+#[test]
+fn password_paste_select_copy_and_cut_keep_plaintext_inside_the_editor() {
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import { PasswordInput } from "@fret-ui/app/components/password_input.fret"
+export template Main {
+    PasswordInput() { root { width: 280px } }
+}
+
+"#,
+        &[],
+    );
+    let editor = one(&ui, Finder::Role(SemanticsRole::TextInput));
+    focus(&mut ui, editor);
+    let secret = "synthetic-42";
+    paste(&mut ui, editor, secret);
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), secret);
+    let primary = ui.tree.shortcut_platform().primary_modifiers();
+    for character in ["a", "c", "x"] {
+        let stroke = KeyStroke::logical(KeyCode::Character(character.into()), primary);
+        let response = ui.dispatch(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        });
+        ui.dispatch(InputEvent::KeyUp { stroke });
+        frame(&mut ui);
+        assert!(
+            response.clipboard.is_none(),
+            "clipboard request on {character}"
+        );
+        assert!(ui.tree.copy_selection(ui.root()).is_none());
+        assert!(ui.take_output().actions.is_empty());
+        assert!(!format!("{:?}", ui.snapshot()).contains(secret));
+        assert!(!format!("{:?}", ui.draw_list()).contains(secret));
+        let native = Projection::new(&ui);
+        let field = native.node(editor);
+        assert_eq!(field.role(), Role::PasswordInput);
+        assert!(!field.value().unwrap_or_default().contains(secret));
+    }
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), secret);
+}
+
+#[test]
+fn official_text_fields_keep_a_logical_selection_through_reverse_drags_and_soft_wrap() {
+    let mut ui = mount(
+        r#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/field.fret"
+import "@fret-ui/app/components/text_area.fret"
+export template Main {
+    state line: String = "alpha beta gamma"
+    state notes: String = "alpha beta gamma\nsecond line\n日本語 中文 العربية English trailing words"
+    col { width: 160px; gap: 12px
+        Input(value <=> line)
+        TextArea(value <=> notes, height: 184)
+    }
+}
+"#,
+        &[],
+    );
+    let input = node(&ui, "input");
+    let area = node(&ui, "text_area");
+    let caret = |ui: &mut FretTester, editor, index| {
+        let mut cache = std::mem::take(ui.text_cache());
+        let bounds = ui
+            .tree
+            .bounds_for_range_utf16(editor, Utf16Range::new(index, index), &mut cache)
+            .unwrap();
+        *ui.text_cache() = cache;
+        [bounds.x + 1.0, bounds.y + bounds.height * 0.5]
+    };
+    let click_at = |ui: &mut FretTester, point| {
+        ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
+        ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point));
+        frame(ui);
+    };
+    let reverse_drag = |ui: &mut FretTester, from: [f32; 2], to: [f32; 2]| {
+        let mouse = PointerId::Mouse;
+        ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(mouse, from));
+        ui.dispatch(PointerPhase::Move([to[0] - from[0], to[1] - from[1]]).at(mouse, to));
+        ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(mouse, to));
+        frame(ui);
+    };
+    focus(&mut ui, input);
+    let beta = caret(&mut ui, input, 7);
+    let alpha = caret(&mut ui, input, 2);
+    click_at(&mut ui, beta);
+    reverse_drag(&mut ui, beta, alpha);
+    assert_eq!(ui.tree.copy_selection(ui.root()), Some("alpha beta"));
+
+    focus(&mut ui, area);
+    let second = caret(&mut ui, area, 19);
+    let first = caret(&mut ui, area, 2);
+    click_at(&mut ui, second);
+    click_at(&mut ui, second);
+    reverse_drag(&mut ui, second, first);
+    assert_eq!(
+        ui.tree.copy_selection(ui.root()),
+        Some("alpha beta gamma\nsecond line")
+    );
+
+    let draft = ui.tree.text_edit(area).unwrap().draft().to_owned();
+    let start = "alpha beta gamma\nsecond line\n".encode_utf16().count();
+    assert!(ui.tree.set_text_selection_utf16(area, [start; 2]));
+    frame(&mut ui);
+    let first_line = caret(&mut ui, area, start);
+    let last_line = caret(&mut ui, area, draft.encode_utf16().count());
+    assert!(last_line[1] > first_line[1]);
+    for direction in [NavDirection::Down, NavDirection::Up] {
+        let down = direction == NavDirection::Down;
+        let stroke = KeyStroke::logical(
+            KeyCode::Arrow(direction),
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            ui.dispatch(InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false
+            })
+            .consumed
+        );
+        ui.dispatch(InputEvent::KeyUp { stroke });
+        frame(&mut ui);
+        let range = ui.tree.selected_range_utf16(area).unwrap();
+        assert_eq!(range.start, start);
+        if down {
+            assert!(range.end > start + "日本語 中文 ".encode_utf16().count());
+            assert!(
+                ui.tree
+                    .copy_selection(ui.root())
+                    .unwrap()
+                    .starts_with("日本語 中文")
+            );
+        } else {
+            assert_eq!(range.end, start);
+        }
+    }
+    assert_eq!(ui.tree.text_edit(area).unwrap().draft(), draft);
+    assert!(ui.take_output().actions.is_empty());
 }

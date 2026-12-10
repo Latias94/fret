@@ -819,3 +819,43 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
     );
     assert_eq!(clock.value(), time(9, 30));
 }
+
+#[test]
+fn calendar_navigation_names_follow_the_published_view() {
+    let labels = CalendarLocaleLabels::default();
+    let mut state = CalendarState::new(feb(12), CalendarOptions::default());
+    let mut store = DataStore::new();
+    put_calendar(&mut store, &state, &labels);
+    let mut ui = mount(
+        "light",
+        false,
+        (480.0, 470.0),
+        r#"Calendar(view: month, previous_month_label: "Earlier month", next_month_label: "Later month",
+            previous_year_label: "Earlier year", next_year_label: "Later year")"#,
+        store,
+    );
+    let mut calendar = bind(&mut ui, "calendar");
+    use fret_datetime::CalendarView;
+    for (view, previous, next) in [
+        (CalendarView::Day, "Earlier month", "Later month"),
+        (CalendarView::Month, "Earlier year", "Later year"),
+        (CalendarView::Year, "Previous decade", "Next decade"),
+        (CalendarView::Day, "Earlier month", "Later month"),
+    ] {
+        let _ = state.set_view(view);
+        put_calendar(&mut ui.store, &state, &labels);
+        flush(&mut ui, &mut [&mut calendar]);
+        project_calendar(&mut ui, &calendar, &state, &labels);
+        for (slot, expected) in [("previous-month", previous), ("next-month", next)] {
+            let node = part(&calendar, slot);
+            assert_eq!(
+                ui.tree.authored_semantics(node).unwrap().label.as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                ui.tree.semantic_node(node).unwrap().label.as_deref(),
+                Some(expected)
+            );
+        }
+    }
+}

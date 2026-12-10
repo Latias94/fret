@@ -22,15 +22,15 @@ style (.hud-radial-wheel:focus-visible) {
     ring-offset: 2
 }
 style (.hud-radial-item) {
-    width: 80px
-    height: 28px
+    width: max(80px, 5rem)
+    height: max(28px, 1.75rem)
     padding-start: 4px
     padding-end: 4px
     bg: $(hud.band)
     border-width: $(hud.outline-width)
     border-color: $(hud.outline)
     color: $(hud.ink)
-    font-size: 12px
+    font-size: 0.75rem
     text-align: "center"
     vertical-align: "center"
     text-overflow: "ellipsis"
@@ -116,13 +116,14 @@ export template RadialWheel {
                     rotation: angle
                     text &radial_item @part(item) {
                         class: "hud-radial-item"
+                        max-width: max(80px, 50% - 10px)
                         item-key: item.id
                         value: item.label
                         aria-label: item.label
                         disabled: item.disabled
                         position: "absolute"
                         inset-right: 10px
-                        inset-top: size * 0.5 - 14
+                        inset-top: size * 0.5 * 1px - max(14px, 0.875rem)
                         rotation: -angle
                     }
                 }
