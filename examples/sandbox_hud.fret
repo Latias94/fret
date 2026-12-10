@@ -1,195 +1,162 @@
 @fret(1)
+extern readonly atlas: AssetRef<Image> = "hud.atlas"
 
-extern readonly atlas: Texture = "hud.atlas"
-extern readonly card_uv: Vec4 = "hud.card_uv"
-extern readonly preview_uv: Vec4 = "hud.preview_uv"
-extern readonly panel_insets: Vec4 = "hud.insets"
-extern readonly preview_texture: Texture = "hud.viewport"
+extern readonly card_uv: (Number, Number, Number, Number) = "hud.card_uv"
+
+extern readonly preview_uv: (Number, Number, Number, Number) = "hud.preview_uv"
+
+extern readonly panel_insets: (Length, Length, Length, Length) = "hud.insets"
+
+extern readonly preview_texture: AssetRef<Image> = "hud.viewport"
+
 extern readonly cooling: Bool = "hud.cooling"
 
 action sandbox_cover() = "sandbox.cover"
+
 action sandbox_locale() = "sandbox.locale"
+
 action sandbox_pulse() = "sandbox.pulse"
+
 action sandbox_theme() = "sandbox.theme"
-@tokens {
-    panel: #7ca5c2
-    preview: #7692b5
-    foreground: #eef7ff
-    muted: #adc1d4
-    accent: #75f4d4
-    control: #233e53
-    focus: #245b56
+
+tokens SandboxTokens as hud {
+    panel: Color = #7ca5c2
+    preview: Color = #7692b5
+    foreground: Color = #eef7ff
+    muted: Color = #adc1d4
+    accent: Color = #75f4d4
+    control: Color = #233e53
+    focus: Color = #245b56
 }
-theme amber {
-    @tokens {
-        panel: #d2a476
-        preview: #bea07d
-        accent: #ffd297
-        control: #49332c
-        focus: #71452e
+
+export theme amber for SandboxTokens {
+    panel = #d2a476
+    preview = #bea07d
+    accent = #ffd297
+    control = #49332c
+    focus = #71452e
+}
+
+skin SandboxControl {
+    w: 1fr
+    h: clamp(36px, .fit, 56px)
+    align_x: .center
+    align_y: .center
+    radius: 6px
+    border: { width: 2px, color: $hud.control }
+    bg: $hud.control
+    color: $hud.foreground
+    font_size: 14px
+    text_align: .center
+    when .focus_visible {
+        bg: $hud.focus
+        border_color: $hud.accent
     }
 }
-style (text) {
-    font-family: "sans-serif, 'Noto Sans Hebrew'"
-    text-direction: "inherit"
-    wrap: false
-    color: $(foreground)
-}
-style (.card) {
-    position: "absolute"
-    inset-left: 24px
-    inset-top: 24px
-    width: 356px
-    padding: 16px
-    gap: 10px
-    flex-direction: "column"
-    tint: $(panel)
-}
-style (.preview) {
-    position: "absolute"
-    inset-right: 24px
-    inset-bottom: 24px
-    width: 344px
-    height: 248px
-    padding: 12px
-    gap: 4px
-    flex-direction: "column"
-    tint: $(preview)
-}
-style (.control) {
-    width: 0px
-    height: 36px
-    flex-grow: 1
-    radius: 6
-    border-width: 2
-    border-color: $(control)
-    bg: $(control)
-    color: $(foreground)
-    font-family: "sans-serif, 'Noto Sans Hebrew'"
-    font-size: 14px
-    text-align: "center"
-    vertical-align: "center"
-    text-box-trim: "cap-alphabetic"
-    text-direction: "inherit"
-    wrap: false
-    @cue(focus, "sandbox/focus")
-    @cue(click, "sandbox/activate", haptic: "light")
-}
-style (.control:focus-visible) {
-    bg: $(focus)
-    border-color: $(accent)
-}
-export template SandboxHud {
-    box {
-        width: 100vw
-        height: 100vh
-        pointer-filter: "ignore-self"
-        nine_slice &card {
-            key: "card"
-            class: "card"
-            texture: atlas
-            uv: card_uv
-            nine-slice: panel_insets
-            text &title {
-                key: "title"
-                value: t("hud.title")
-                height: 32px
-                font-size: 24px
-            }
-            row {
-                height: 76px
-                gap: 12px
-                align-items: "center"
-                box {
-                    width: 96px
-                    height: 76px
-                    pointer-filter: "ignore-tree"
-                    custom &cooldown {
-                        key: "cooldown"
+
+export component SandboxHud() {
+    // The sandbox host selects RTL for its Hebrew locale.
+    let he = $view.is_rtl
+    let pulse_label = he ? "שגר פעימה" : "Emit pulse"
+    let theme_label = he ? "שנה ערכת צבעים" : "Change theme"
+    let locale_label = he ? "English" : "עברית"
+    let cover_label = he ? "הזז מחסום" : "Move occluder"
+
+    hud_layer(w: 100vw, h: 100vh, hit: .passthrough, color: $hud.foreground) {
+        col &card(
+            key: "card",
+            w: clamp(0px, 100% - 48px, 356px),
+            anchor: .top_start,
+            offset_x: 24px,
+            offset_y: 24px,
+            pad: 16px,
+            gap: 10px,
+            bg: #192d40,
+            bg_image: {
+                src: atlas,
+                slice: {
+                    top: panel_insets.1,
+                    bottom: panel_insets.3,
+                    start: panel_insets.0,
+                    end: panel_insets.2,
+                },
+                tint: $hud.panel,
+            },
+        ) {
+            text &title(
+                he ? "מערכות טיסה" : "Flight systems",
+                key: "title",
+                h: 32px,
+                font_size: 24px,
+            )
+            row(h: 76px, gap: 12px, align_y: .center) {
+                stack(w: 96px, h: 76px, hit: .none) {
+                    frame &cooldown(key: "cooldown", w: 80px, h: .fill, anchor: .center)
                         @material("hud_glow.wgsl")
-                        position: "absolute"
-                        inset-left: 8px
-                        inset-top: 0px
-                        width: 80px
-                        height: 76px
-                    }
-                    custom &particles {
-                        key: "particles"
+                    frame &particles(key: "particles", w: 96px, h: .fill)
                         @material("hud_particles.wgsl")
-                        position: "absolute"
-                        inset-left: 0px
-                        inset-top: 0px
-                        width: 96px
-                        height: 76px
-                    }
                 }
-                text &status {
-                    key: "status"
-                    value: t("hud.status", args: { cooling: cooling })
-                    width: 200px
-                    height: 24px
-                    font-size: 17px
-                }
+                text &status(
+                    he ? (cooling ? "בטעינה" : "הפעימה מוכנה") : (
+                        cooling ? "Recharging" : "Pulse ready"
+                    ),
+                    key: "status",
+                    w: 1fr,
+                    h: 24px,
+                    font_size: 17px,
+                )
             }
-            row {
-                height: 36px
-                gap: 8px
-                button &pulse {
-                    key: "pulse"
-                    class: "control"
-                    label: t("hud.pulse")
+            row(gap: 8px) {
+                button &pulse(key: "pulse", skin: SandboxControl, a11y_label: pulse_label) {
                     on click => emit sandbox_pulse()
+                    text(pulse_label, selectable: false)
                 }
-                button &theme {
-                    key: "theme"
-                    class: "control"
-                    label: t("hud.theme")
+                button &theme(key: "theme", skin: SandboxControl, a11y_label: theme_label) {
                     on click => emit sandbox_theme()
+                    text(theme_label, selectable: false)
                 }
             }
-            row {
-                height: 36px
-                gap: 8px
-                button &locale {
-                    key: "locale"
-                    class: "control"
-                    label: t("hud.locale")
+            row(gap: 8px) {
+                button &locale(key: "locale", skin: SandboxControl, a11y_label: locale_label) {
                     on click => emit sandbox_locale()
+                    text(locale_label, selectable: false)
                 }
-                button &cover {
-                    key: "cover"
-                    class: "control"
-                    label: t("hud.cover")
+                button &cover(key: "cover", skin: SandboxControl, a11y_label: cover_label) {
                     on click => emit sandbox_cover()
+                    text(cover_label, selectable: false)
                 }
             }
-            text {
-                value: t("hud.input")
-                height: 20px
-                font-size: 13px
-                color: $(muted)
-            }
+            text(
+                he ? "חצים לבחירה ולחצן אישור" : "D-pad + A  /  Arrows + Enter",
+                h: 20px,
+                font_size: 13px,
+                color: $hud.muted,
+            )
         }
-        nine_slice &preview {
-            key: "preview"
-            class: "preview"
-            isolate-layer: true
-            texture: atlas
-            uv: preview_uv
-            nine-slice: panel_insets
-            text {
-                value: t("hud.preview")
-                width: 320px
-                height: 20px
-                font-size: 14px
-                color: $(muted)
-            }
-            viewport &preview_image {
-                key: "preview-image"
-                texture: preview_texture
-                width: 320px
-                height: 200px
-            }
+        col &preview(
+            key: "preview",
+            w: 344px,
+            h: 248px,
+            anchor: .bottom_end,
+            offset_x: -24px,
+            offset_y: -24px,
+            pad: 12px,
+            gap: 4px,
+            isolation: .isolate,
+            bg: #192d40,
+            bg_image: {
+                src: atlas,
+                slice: {
+                    top: panel_insets.1,
+                    bottom: panel_insets.3,
+                    start: panel_insets.0,
+                    end: panel_insets.2,
+                },
+                tint: $hud.preview,
+            },
+        ) {
+            text(he ? "תצוגת הסצנה" : "Scene viewport", h: 20px, font_size: 14px, color: $hud.muted)
+            image &preview_image(preview_texture, key: "preview-image", w: .fill, h: 200px)
         }
     }
 }

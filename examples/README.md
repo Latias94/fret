@@ -3,6 +3,19 @@
 Run these commands from the repository root. Examples load this directory by default.
 Set `FRET_EXAMPLES_DIR` to run with a different copy of the assets.
 
+The showcase sources declare `export component` entries under `@fret(1)`. Skins use `when`
+for control state, and the HUD palettes use typed `tokens` and `theme` declarations.
+Run the source check for all seven modules with the compiler integration test.
+
+```sh
+cargo nextest run -p fret-compiler --test examples_v1
+```
+
+The native and WASM launch commands describe the host integration. Full playback requires
+the v1 host adapters for external textures, lengths, material parameters, cues, and retained
+node keys. The Editor source compiles against `@fret_ui/studio` and its Icons dependency.
+The Editor host still needs a package-aware loader for those dependencies.
+
 ## Phantom // Rift
 
 The stylized game HUD interleaves a live Reverse-Z arena between HUD layers in the caller's
@@ -134,4 +147,4 @@ Switch between App, Studio, and Dual Coexistence (an App 36 px `Dialog` inside a
 workspace). Toggle Dark, Light, and High-Contrast palettes and LTR or RTL layout direction to
 try the controls, overlays, resizable `PropertyRow` divider, and clipboard actions. Set
 `FRET_REGISTRIES_DIR` to point to a different copy of `registries/`.
-[App catalog](../registries/fret-ui-app/index.fret) · [Studio catalog](../registries/fret-ui-studio/index.fret)
+[App catalog](../registries/fret-ui-app/src/index.fret) · [Studio catalog](../registries/fret-ui-studio/src/index.fret)

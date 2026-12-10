@@ -1,806 +1,490 @@
 @fret(1)
-
-@tokens {
-    ink: #100c17
-    paper: #fff2dc
-    dim: #e3ac9a
-    amber: #ffca59
-    red: #f13e55
-    edge: #793843
+tokens RiftInk as rift {
+    ink: Color = #100c17
+    paper: Color = #fff2dc
+    dim: Color = #e3ac9a
+    amber: Color = #ffca59
+    red: Color = #f13e55
+    edge: Color = #793843
 }
 
-extern readonly hp_bar: Length = "hud.hp_bar" @codec("length-text")
+extern readonly hp_bar: Length = "hud.hp_bar"
+
 extern readonly hp_label: String = "hud.hp_label"
-extern readonly sentinel_bar: Length = "hud.sentinel_bar" @codec("length-text")
-extern readonly hud_filter: Filter = "hud.filter" @codec("filter-text")
+
+extern readonly sentinel_bar: Length = "hud.sentinel_bar"
+
+extern readonly hud_filter: String = "hud.filter"
+
 extern readonly cooldown_label: String = "hud.cooldown_label"
+
 extern readonly skill_label: String = "hud.skill_label"
-extern readonly hold_bar: Length = "hud.hold_bar" @codec("logical-px")
+
+extern readonly hold_bar: Number = "hud.hold_bar"
+
 extern readonly dialogue: Bool = "hud.dialogue"
+
 extern readonly cutin: Bool = "hud.cutin"
+
 extern readonly paused: Bool = "hud.paused"
+
 extern readonly wheel: Bool = "hud.wheel"
-extern readonly frame_insets: Vec4 = "hud.frame_insets"
+
+extern readonly frame_insets: (Length, Length, Length, Length) = "hud.frame_insets"
+
 extern readonly line: String = "hud.line"
-extern readonly crest_texture: Texture = "hud.crest"
-extern readonly ring_texture: Texture = "hud.ring"
-extern readonly frame_texture: Texture = "hud.frame"
-extern readonly portrait_texture: Texture = "hud.portrait"
-extern readonly mask_texture: Texture = "hud.mask"
+
+extern readonly crest_texture: AssetRef<Image> = "hud.crest"
+
+extern readonly ring_texture: AssetRef<Image> = "hud.ring"
+
+extern readonly frame_texture: AssetRef<Image> = "hud.frame"
+
+extern readonly portrait_texture: AssetRef<Image> = "hud.portrait"
+
+extern readonly mask_texture: AssetRef<Image> = "hud.mask"
 
 action phantom_strike() = "phantom.strike"
+
 action phantom_relay() = "phantom.relay"
+
 action phantom_wheel() = "phantom.wheel"
+
 action phantom_pause() = "phantom.pause"
+
 action phantom_ultimate() = "phantom.ultimate"
 
-style (text, rich_text) {
-    color: $(paper)
-    font-family: "Noto Sans"
+skin RiftMicro {
+    h: 18px
+    color: $rift.dim
+    font_size: 11px
+    font_weight: 700
+    letter_spacing: 2px
 }
-style (.micro) {
-    font-size: 11px
-    font-weight: 700
-    letter-spacing: 2px
-    height: 18px
-    color: $(dim)
-    wrap: false
+
+skin RiftTitle {
+    color: $rift.paper
+    font_size: 57px
+    font_weight: 900
+    font_style: .italic
+    letter_spacing: -2px
+    max_lines: 1
+    text_outline: { width: 2px, color: #210f1b }
+    text_shadow: { offset_x: 5px, offset_y: 6px, color: #8a1734, blur: 0px }
 }
-style (.title) {
-    font-size: 57px
-    font-weight: 900
-    font-style: "italic"
-    letter-spacing: -2px
-    wrap: false
-    color: $(paper)
-    text-stroke-width: 2
-    text-stroke-color: #210f1b
-    text-shadow-offset-x: 5
-    text-shadow-offset-y: 6
-    text-shadow-color: #8a1734
-}
-style (.plate) {
+
+skin RiftPlate {
     bg: #1c101d
-    border-width: 1
-    border-color: $(edge)
-    clip-path: polygon([0%, 0%], [100%, 0%], [100%, 78%], [94%, 100%], [0%, 100%])
+    border: { width: 1px, color: $rift.edge }
 }
-style (.command) {
-    width: 111px
-    height: 40px
-    vertical-align: "center"
-    text-align: "center"
-    font-size: 14px
-    font-weight: 700
-    color: $(paper)
+
+skin RiftCommand {
+    w: 111px
+    h: 40px
+    align_x: .center
+    align_y: .center
+    text_align: .center
+    font_size: 14px
+    font_weight: 700
+    color: $rift.paper
     bg: #371b2b
-    border-width: 1
-    border-color: $(edge)
-    clip-path: polygon([0%, 0%], [100%, 0%], [100%, 70%], [88%, 100%], [0%, 100%])
-    @cue(focus, "phantom/focus")
-    @cue(click, "phantom/select", haptic: "light")
+    border: { width: 1px, color: $rift.edge }
+    when .hover { bg: #643144 }
+    when .focus_visible {
+        bg: $rift.amber
+        color: $rift.ink
+        border_color: $rift.paper
+    }
+    when .pressed { bg: $rift.red }
 }
-style (.command:hover) {
-    bg: #643144
-}
-style (.command:focus-visible) {
-    bg: $(amber)
-    color: $(ink)
-    border-color: $(paper)
-}
-style (.command:active) {
-    bg: $(red)
-}
-style (.charge) {
-    width: 232px
-    height: 38px
+
+skin RiftChargeKey {
+    ...RiftCommand
+    w: .fill
+    h: .fill
     bg: #74243a
-    color: $(paper)
+    when .focus_visible {
+        bg: $rift.amber
+        color: $rift.ink
+    }
+    when .pressed {
+        bg: $rift.red
+        color: $rift.ink
+    }
 }
-style (.charge:focus-visible) {
-    bg: $(amber)
-    color: $(ink)
-}
-style (.charge[data-state="holding"]) {
-    bg: $(red)
-    color: $(ink)
-}
-style (.sector) {
-    position: "absolute"
-    width: 78px
-    height: 32px
-    font-size: 12px
-    font-weight: 700
-    vertical-align: "center"
-    text-align: "center"
-    color: $(paper)
+
+skin SkillSector {
+    w: 78px
+    h: 32px
+    align_x: .center
+    align_y: .center
+    font_size: 12px
+    font_weight: 700
+    color: $rift.paper
     bg: #2b1626
-    border-width: 1
-    border-color: $(edge)
-    clip-path: polygon([12%, 0%], [100%, 0%], [100%, 70%], [88%, 100%], [0%, 100%], [0%, 30%])
+    border: { width: 1px, color: $rift.edge }
+    when .selected {
+        color: $rift.ink
+        bg: $rift.amber
+        border_color: $rift.paper
+    }
 }
-style (.sector:selected) {
-    color: $(ink)
-    bg: $(amber)
-    border-color: $(paper)
-}
-style (.meter) {
-    height: 5px
+
+skin RiftMeter {
+    h: 5px
     bg: #4a2531
 }
-style (.dialogue-copy) {
-    font-size: 20px
-    line-height: 26px
-    color: $(paper)
-    text-shadow-offset-y: 2
-    text-shadow-color: #140d18
+
+skin DialogueCopy {
+    font_size: 20px
+    line_height: 1.3x
+    color: $rift.paper
+    text_shadow: { offset_x: 0px, offset_y: 2px, color: #140d18, blur: 0px }
 }
 
-enum CutInPhase { Resting, Active }
+keyframes cutin_in { from { opacity: 0.0 } to { opacity: 1.0 } }
 
-keyframes cutin_in {
-    from { opacity: 0 }
-    to { opacity: 1 }
-}
+component RiftCharge() wraps headless::HoldButton {
+    out hold_duration: Duration = 700ms
+    out cancel_distance: Length = 9px
 
-export template PhantomHud {
-    computed cutin_phase: CutInPhase = cutin ? CutInPhase::Active : CutInPhase::Resting
-
-    choreography cutin_flow(cutin_phase) {
-        from Resting -> Active {
-            &cutin { play cutin_in duration: 160ms curve: "ease-out" phase: enter }
+    stack &ultimate(key: "ultimate", w: 232px, h: 38px, hit: .passthrough) {
+        row &ult_trigger(key: "ult-trigger", skin: RiftChargeKey, a11y_label: "Sever the rift")
+            as part trigger {
+            on press => emit phantom_ultimate()
+            text("SEVER THE RIFT", selectable: false, hit: .none)
         }
+        frame(w: 1px * hold_bar, h: 3px, anchor: .bottom_start, bg: $rift.amber, hit: .none)
     }
+}
 
-    box &hud_panel {
-        width: 100vw
-        height: 100vh
-        pointer-filter: "ignore-self"
-        box {
-            position: "absolute"
-            width: 100%
-            height: 170px
-            bg: #160e1d
-            pointer-filter: "ignore-tree"
-            box {
-                position: "absolute"
-                width: 78%
-                height: 168px
-                bg: #5b1831
-                clip-path: polygon([0%, 0%], [100%, 0%], [81%, 100%], [0%, 100%])
+component SkillOption(
+    label: String,
+    left: Length,
+    top: Length,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    row(
+        item_key: label,
+        skin: SkillSector,
+        offset_x: left,
+        offset_y: top,
+        a11y_label: label,
+        ...root,
+    ) as export part surface: Skin<Paint> {
+        text(label, selectable: false, hit: .none)
+    }
+}
+
+component SkillWheel() wraps headless::RadialMenu {
+    out deadzone: Length = 22px
+
+    stack &wheel(key: "wheel", w: 344px, h: 266px, anchor: .center, hit: .opaque) {
+        frame(
+            w: 328px,
+            h: 252px,
+            anchor: .center,
+            radius: 32px,
+            bg: radial_gradient([(#502431, 0%), (#170e20, 100%)]),
+            border: { width: 2px, color: $rift.edge },
+            hit: .none,
+        )
+        image(ring_texture, w: 114px, h: 114px, anchor: .center, tint: $rift.red, hit: .none)
+        text("RIFT ARSENAL", anchor: .center, font_size: 15px, font_weight: 800, color: $rift.amber)
+        SkillOption &edge_skill(label: "EDGE", key: "edge-skill", left: 252px, top: 117px)
+            as part item = surface
+        SkillOption(label: "WARP", left: 224px, top: 193px) as part item = surface
+        SkillOption(label: "ECHO", left: 133px, top: 226px) as part item = surface
+        SkillOption(label: "VEIL", left: 42px, top: 193px) as part item = surface
+        SkillOption(label: "PARRY", left: 14px, top: 117px) as part item = surface
+        SkillOption(label: "FLARE", left: 42px, top: 41px) as part item = surface
+        SkillOption(label: "LANCE", left: 133px, top: 8px) as part item = surface
+        SkillOption &trace_skill(label: "TRACE", key: "trace-skill", left: 224px, top: 41px)
+            as part item = surface
+    }
+}
+
+export component PhantomHud() {
+    hud_layer &hud_panel(color: $rift.paper, w: 100vw, h: 100vh, hit: .passthrough) {
+        stack(w: .fill, h: 170px, bg: #160e1d, hit: .none) {
+            frame(w: 78%, h: 168px, bg: #5b1831)
+            frame(w: 74%, h: 168px, bg: linear_gradient(0deg, [(#381329, 0%), (#651632, 100%)]))
+            frame(w: .fill, h: 46px, bg: #301321, offset_y: 124px)
+            frame(w: .fill, h: 42px, bg: #160e1d, offset_y: 128px)
+        }
+        stack(w: 100%, h: 176px, bg: #130d18, hit: .none, anchor: .bottom_start) {
+            frame(w: 100%, h: 170px, bg: #401628, anchor: .bottom_start)
+            frame(w: 100%, h: 146px, bg: #1d101e, anchor: .bottom_start)
+        }
+        render_slot(key: "arena", id: 8, hit: .none, w: .fill, h: 100% - 266px, offset_y: 138px)
+        col(w: 535px, h: 105px, hit: .none, offset_x: 39px, offset_y: 23px) {
+            text(
+                "BREACH DIVISION       /       THE CINDER VAULT",
+                color: $rift.amber,
+                skin: RiftMicro,
+            )
+            text &title("PHANTOM // RIFT", key: "title", h: 76px, skin: RiftTitle)
+        }
+        col &status(
+            key: "status",
+            w: 259px,
+            h: 93px,
+            pad: 11px,
+            gap: 4px,
+            hit: .none,
+            anchor: .top_end,
+            offset_x: -40px,
+            offset_y: 34px,
+            skin: RiftPlate,
+            rotate: -3deg,
+        ) {
+            text("VESPER  /  RIFT OPERATIVE", color: $rift.amber, skin: RiftMicro)
+            row(h: 19px, gap: 8px, align_y: .center) {
+                text("HP", w: 26px, color: $rift.paper, skin: RiftMicro)
+                frame(w: 143px, skin: RiftMeter) {
+                    frame(w: hp_bar, bg: $rift.red, h: .fill)
+                }
+                text(hp_label, w: 56px, color: $rift.paper, letter_spacing: 0px, skin: RiftMicro)
             }
-            box {
-                position: "absolute"
-                width: 74%
-                height: 168px
-                gradient: linear_gradient(0deg, #381329, #651632)
-                clip-path: polygon([0%, 0%], [100%, 0%], [78%, 100%], [0%, 100%])
-            }
-            box {
-                position: "absolute"
-                inset-top: 124px
-                width: 100%
-                height: 46px
-                bg: #301321
-                clip-path: polygon([0%, 0%], [66%, 0%], [100%, 94%], [100%, 100%], [0%, 100%])
-            }
-            box {
-                position: "absolute"
-                inset-top: 128px
-                width: 100%
-                height: 42px
-                bg: #160e1d
-                clip-path: polygon([0%, 0%], [66%, 0%], [100%, 100%], [0%, 100%])
+            row(h: 19px, gap: 8px, align_y: .center) {
+                text("SP", w: 26px, color: $rift.paper, skin: RiftMicro)
+                frame(w: 143px, skin: RiftMeter) {
+                    frame(w: 64%, h: .fill, bg: $rift.amber)
+                }
+                text("064", w: 56px, color: $rift.paper, letter_spacing: 0px, skin: RiftMicro)
             }
         }
-        box {
-            position: "absolute"
-            inset-bottom: 0px
-            width: 100%
-            height: 176px
-            bg: #130d18
-            pointer-filter: "ignore-tree"
-            box {
-                position: "absolute"
-                inset-bottom: 0px
-                width: 100%
-                height: 170px
-                bg: #401628
-                clip-path: polygon([36%, 0%], [100%, 0%], [100%, 100%], [0%, 100%], [0%, 77%])
-            }
-            box {
-                position: "absolute"
-                inset-bottom: 0px
-                width: 100%
-                height: 146px
-                bg: #1d101e
-                clip-path: polygon([48%, 0%], [100%, 0%], [100%, 100%], [0%, 100%], [0%, 77%])
+        col(w: 206px, h: 101px, hit: .none, offset_x: 36px, offset_y: 158px) {
+            text("ENGAGEMENT / 04", color: $rift.amber, skin: RiftMicro)
+            text(
+                "CORE SENTINEL",
+                h: 34px,
+                font_size: 23px,
+                font_style: .italic,
+                font_weight: 800,
+                color: $rift.paper,
+            )
+            frame(w: 150px, h: 3px, bg: #65243a) {
+                frame(w: sentinel_bar, bg: $rift.red, h: .fill)
             }
         }
-        render_slot {
-            key: "arena"
-            id: 8
-            position: "absolute"
-            inset-top: 138px
-            inset-bottom: 128px
-            inset-left: 0px
-            inset-right: 0px
-            pointer-filter: "ignore-tree"
-        }
-        col {
-            position: "absolute"
-            inset-top: 23px
-            inset-left: 39px
-            width: 535px
-            height: 105px
-            pointer-filter: "ignore-tree"
-            text {
-                value: "BREACH DIVISION       /       THE CINDER VAULT"
-                class: "micro"
-                color: $(amber)
-            }
-            text &title {
-                key: "title"
-                value: "PHANTOM // RIFT"
-                class: "title"
-                height: 76px
-                skew-x: -8deg
-                origin-x: 0
-            }
-        }
-        col &status {
-            key: "status"
-            class: "plate"
-            position: "absolute"
-            inset-top: 34px
-            inset-right: 40px
-            width: 259px
-            height: 93px
-            perspective: 560
-            rotate-x: 12deg
-            rotate-y: -14deg
-            skew-x: -7deg
-            translate-z: 13
-            padding: 11px
-            gap: 4px
-            pointer-filter: "ignore-tree"
-            color-matrix: hud_filter
-            text {
-                value: "VESPER  /  RIFT OPERATIVE"
-                class: "micro"
-                color: $(amber)
-            }
-            row {
-                height: 19px
-                gap: 8px
-                align-items: "center"
-                text {
-                    value: "HP"
-                    class: "micro"
-                    width: 26px
-                    color: $(paper)
-                }
-                box {
-                    class: "meter"
-                    width: 143px
-                    box {
-                        width: hp_bar
-                        bg: $(red)
-                    }
-                }
-                text {
-                    value: hp_label
-                    class: "micro"
-                    width: 56px
-                    color: $(paper)
-                    letter-spacing: 0px
-                }
-            }
-            row {
-                height: 19px
-                gap: 8px
-                align-items: "center"
-                text {
-                    value: "SP"
-                    class: "micro"
-                    width: 26px
-                    color: $(paper)
-                }
-                box {
-                    class: "meter"
-                    width: 143px
-                    box {
-                        width: 64%
-                        bg: $(amber)
-                    }
-                }
-                text {
-                    value: "064"
-                    class: "micro"
-                    width: 56px
-                    color: $(paper)
-                    letter-spacing: 0px
-                }
-            }
-        }
-        col {
-            position: "absolute"
-            inset-left: 36px
-            inset-top: 158px
-            width: 206px
-            height: 101px
-            pointer-filter: "ignore-tree"
-            text {
-                value: "ENGAGEMENT / 04"
-                class: "micro"
-                color: $(amber)
-            }
-            text {
-                value: "CORE SENTINEL"
-                height: 34px
-                font-size: 23px
-                font-style: "italic"
-                font-weight: 800
-                color: $(paper)
-                wrap: false
-                text-effect: shake(0.45, 12)
-            }
-            box {
-                width: 150px
-                height: 3px
-                bg: #65243a
-                box {
-                    width: sentinel_bar
-                    bg: $(red)
-                }
-            }
-        }
-        sprite &crest {
-            key: "crest"
-            position: "absolute"
-            inset-left: 47px
-            inset-top: 224px
-            width: 70px
-            height: 70px
-            texture: crest_texture
-            pointer-filter: "stop"
+        image &crest(
+            crest_texture,
+            key: "crest",
+            w: 70px,
+            h: 70px,
+            hit: .opaque,
+            a11y_label: "Open Vesper's relay",
+            role: .button,
+            focus_mode: .none,
+            offset_x: 47px,
+            offset_y: 224px,
+        ) {
             on click => emit phantom_relay()
-            aria-label: "Open Vesper's relay"
-            role: "button"
-            focus-mode: "none"
-            @cue(click, "phantom/crest", haptic: "light")
         }
-        col {
-            position: "absolute"
-            inset-bottom: 34px
-            inset-left: 39px
-            width: 326px
-            height: 113px
-            perspective: 650
-            rotate-x: 11deg
-            rotate-y: 13deg
-            skew-x: -8deg
-            translate-z: 18
-            origin-x: 0
-            gap: 5px
-            pointer-filter: "ignore-self"
-            color-matrix: hud_filter
-            text {
-                value: "FIELD COMMANDS"
-                class: "micro"
-                color: $(amber)
-                pointer-filter: "ignore-tree"
-            }
-            row {
-                gap: 6px
-                height: 40px
-                pointer-filter: "ignore-self"
-                button &strike {
-                    key: "strike"
-                    value: "STRIKE"
-                    class: "command"
+        col(
+            w: 326px,
+            h: 113px,
+            gap: 5px,
+            hit: .passthrough,
+            anchor: .bottom_start,
+            offset_x: 39px,
+            offset_y: -34px,
+        ) {
+            text("FIELD COMMANDS", color: $rift.amber, hit: .none, skin: RiftMicro)
+            row(gap: 6px, h: 40px, hit: .passthrough) {
+                button &strike(key: "strike", a11y_label: "STRIKE", skin: RiftCommand) {
                     on click => emit phantom_strike()
+                    text("STRIKE", selectable: false)
                 }
-                button &relay {
-                    key: "relay"
-                    value: "RELAY"
-                    class: "command"
+                button &relay(key: "relay", a11y_label: "RELAY", skin: RiftCommand) {
                     on click => emit phantom_relay()
+                    text("RELAY", selectable: false)
                 }
             }
-            row {
-                gap: 6px
-                height: 40px
-                pointer-filter: "ignore-self"
-                button &skills {
-                    key: "skills"
-                    value: "SKILLS"
-                    class: "command"
+            row(gap: 6px, h: 40px, hit: .passthrough) {
+                button &skills(key: "skills", a11y_label: "SKILLS", skin: RiftCommand) {
                     on click => emit phantom_wheel()
+                    text("SKILLS", selectable: false)
                 }
-                button &pause {
-                    key: "pause"
-                    value: "PAUSE"
-                    class: "command"
+                button &pause(key: "pause", a11y_label: "PAUSE", skin: RiftCommand) {
                     on click => emit phantom_pause()
+                    text("PAUSE", selectable: false)
                 }
             }
         }
-        col {
-            position: "absolute"
-            inset-right: 35px
-            inset-bottom: 29px
-            width: 247px
-            height: 154px
-            gap: 4px
-            pointer-filter: "ignore-self"
-            color-matrix: hud_filter
-            row {
-                width: 232px
-                height: 60px
-                gap: 8px
-                align-items: "center"
-                pointer-filter: "ignore-tree"
-                sprite {
-                    position: "absolute"
-                    inset-left: 0px
-                    inset-top: 4px
-                    width: 50px
-                    height: 50px
-                    texture: ring_texture
-                    tint: #7e293f
-                }
-                sprite &cooldown {
-                    key: "cooldown"
-                    width: 50px
-                    height: 50px
-                    texture: ring_texture
-                    tint: $(amber)
-                    radial-fill: 0.72
-                }
-                col {
-                    width: 171px
-                    text {
-                        value: skill_label
-                        class: "micro"
-                        color: $(amber)
-                    }
-                    text {
-                        value: cooldown_label
-                        height: 20px
-                        font-size: 13px
-                    }
-                }
-            }
-            hold_button &ultimate {
-                key: "ultimate"
-                on press => emit phantom_ultimate()
-                hold-duration: 700ms
-                cancel-threshold: 9px
-                pointer-filter: "ignore-self"
-                text &ult_trigger @part(trigger) {
-                    key: "ult-trigger"
-                    value: "SEVER THE RIFT"
-                    class: "command charge"
-                    @cue(click, "phantom/ultimate", haptic: "heavy")
-                }
-                box {
-                    position: "absolute"
-                    inset-left: 0px
-                    inset-bottom: 0px
-                    width: hold_bar
-                    height: 3px
-                    bg: $(amber)
-                    pointer-filter: "ignore-tree"
-                }
-            }
-            rich_text &charge_prompt {
-                // The standalone host uses the literal fallback until a localizer supplies a prompt.
-                key: "charge-prompt"
-                class: "micro"
-                value: ($(input.device) == "gamepad"
-                    ? t("hud.hold",
-                        inline: { key: input_prompt(phantom_ultimate) },
-                        fallback: "HOLD  A  /  ULTIMATE",
+        col(
+            w: 247px,
+            h: 154px,
+            gap: 4px,
+            hit: .passthrough,
+            anchor: .bottom_end,
+            offset_x: -35px,
+            offset_y: -29px,
+        ) {
+            row(w: 232px, h: 60px, gap: 8px, align_y: .center, hit: .none) {
+                stack(w: 50px, h: 50px) {
+                    image(ring_texture, w: .fill, h: .fill, tint: #7e293f)
+                    image &cooldown(
+                        ring_texture,
+                        key: "cooldown",
+                        w: .fill,
+                        h: .fill,
+                        tint: $rift.amber,
                     )
-                    : t("hud.hold",
-                        inline: { key: input_prompt(phantom_ultimate) },
-                        fallback: "HOLD  SPACE  /  ULTIMATE",
-                    ))
-                pointer-filter: "ignore-tree"
+                }
+                col(w: 171px) {
+                    text(skill_label, color: $rift.amber, skin: RiftMicro)
+                    text(cooldown_label, h: 20px, font_size: 13px)
+                }
             }
+            RiftCharge()
+            text &charge_prompt(
+                "HOLD  A / SPACE  /  ULTIMATE",
+                key: "charge-prompt",
+                hit: .none,
+                skin: RiftMicro,
+            )
         }
-        text &input_prompt {
-            key: "input-prompt"
-            class: "micro"
-            position: "absolute"
-            inset-left: 40px
-            inset-bottom: 10px
-            height: 17px
-            value: $(input.device) == "gamepad" ? "LS MOVE   /   RS AIM   /   A SELECT" : "ARROWS MOVE   /   ENTER SELECT   /   R RELAY"
-            pointer-filter: "ignore-tree"
-        }
-        text {
-            class: "micro"
-            position: "absolute"
-            inset-right: 51px
-            inset-bottom: 10px
-            height: 17px
-            value: $(env.reduced-motion) ? "MOTION OFF  /  M TO TOGGLE" : "MOTION ON  /  M TO TOGGLE"
-            pointer-filter: "ignore-tree"
-        }
-        if (dialogue) {
-            box &transmission {
-                key: "transmission"
-                position: "absolute"
-                inset-left: 25%
-                inset-bottom: 62px
-                width: 488px
-                height: 126px
-                bg: #221226f5
-                pointer-filter: "ignore-tree"
-                nine_slice &dialogue_frame {
-                    key: "dialogue-frame"
-                    position: "absolute"
-                    width: 100%
-                    height: 100%
-                    texture: frame_texture
-                    nine-slice: frame_insets
-                    nine-slice-x: "tile"
-                    nine-slice-y: "tile"
-                    omit-center: true
+        text &input_prompt(
+            "ARROWS / LS MOVE   /   ENTER / A SELECT   /   R RELAY",
+            key: "input-prompt",
+            h: 17px,
+            hit: .none,
+            anchor: .bottom_start,
+            offset_x: 40px,
+            offset_y: -10px,
+            skin: RiftMicro,
+        )
+        text(
+            $env.prefers_reduced_motion ? "MOTION OFF  /  M TO TOGGLE" : "MOTION ON  /  M TO TOGGLE",
+            h: 17px,
+            hit: .none,
+            anchor: .bottom_end,
+            offset_x: -51px,
+            offset_y: -10px,
+            skin: RiftMicro,
+        )
+        if dialogue {
+            stack &transmission(
+                key: "transmission",
+                w: 488px,
+                h: 126px,
+                bg: #221226f5,
+                hit: .none,
+                anchor: .bottom_start,
+                offset_x: 25%,
+                offset_y: -62px,
+            ) {
+                frame &dialogue_frame(
+                    key: "dialogue-frame",
+                    w: .fill,
+                    h: .fill,
+                    bg_image: {
+                        src: frame_texture,
+                        slice: {
+                            top: frame_insets.1,
+                            bottom: frame_insets.3,
+                            start: frame_insets.0,
+                            end: frame_insets.2,
+                        },
+                        repeat: .both,
+                    },
+                )
+                frame(w: 108px, h: 103px, bg: #6d213b, offset_x: 13px, offset_y: 11px) {
+                    image(portrait_texture, w: 100%, h: 100%, hit: .none)
                 }
-                box {
-                    position: "absolute"
-                    inset-top: 11px
-                    inset-left: 13px
-                    width: 108px
-                    height: 103px
-                    bg: #6d213b
-                    clip-path: polygon([19%, 0%], [100%, 0%], [83%, 100%], [0%, 100%])
-                    sprite {
-                        width: 100%
-                        height: 100%
-                        texture: portrait_texture
-                    }
-                }
-                col {
-                    position: "absolute"
-                    inset-top: 15px
-                    inset-left: 135px
-                    width: 328px
-                    height: 93px
-                    gap: 5px
-                    text {
-                        value: "VESPER  /  OPEN CHANNEL"
-                        class: "micro"
-                        color: $(amber)
-                    }
-                    text &dialogue_copy {
-                        key: "dialogue-copy"
-                        class: "dialogue-copy"
-                        value: line
-                        visible-chars: 0
-                        visible-chars-mode: "after-shaping"
-                        text-effect: wave(0.8, 0.5, 5)
-                    }
+                col(w: 328px, h: 93px, gap: 5px, offset_x: 135px, offset_y: 15px) {
+                    text("VESPER  /  OPEN CHANNEL", color: $rift.amber, skin: RiftMicro)
+                    text &dialogue_copy(
+                        line,
+                        key: "dialogue-copy",
+                        visible_chars: 0,
+                        visible_chars_mode: .after_shaping,
+                        skin: DialogueCopy,
+                    )
                 }
             }
         }
-        if (wheel) {
-            box {
-                position: "absolute"
-                inset-left: 0px
-                inset-top: 0px
-                width: 100%
-                height: 100%
-                justify-content: "center"
-                align-items: "center"
-                pointer-filter: "ignore-self"
-                radial_menu &wheel {
-                    key: "wheel"
-                    width: 344px
-                    height: 266px
-                    deadzone: 22px
-                    pointer-filter: "stop"
-                    box {
-                        position: "absolute"
-                        inset-left: 8px
-                        inset-top: 6px
-                        width: 328px
-                        height: 252px
-                        gradient: radial_gradient(#502431, #170e20)
-                        border-width: 2
-                        border-color: $(edge)
-                        clip-path: polygon([24%, 0%], [76%, 0%], [100%, 25%], [100%, 75%], [76%, 100%], [24%, 100%], [0%, 75%], [0%, 25%])
-                        pointer-filter: "ignore-tree"
-                    }
-                    sprite {
-                        position: "absolute"
-                        inset-left: 115px
-                        inset-top: 76px
-                        width: 114px
-                        height: 114px
-                        texture: ring_texture
-                        tint: $(red)
-                        pointer-filter: "ignore-tree"
-                    }
-                    text {
-                        value: "RIFT ARSENAL"
-                        position: "absolute"
-                        inset-left: 100px
-                        inset-top: 123px
-                        width: 144px
-                        height: 24px
-                        text-align: "center"
-                        font-size: 15px
-                        font-weight: 800
-                        color: $(amber)
-                        pointer-filter: "ignore-tree"
-                    }
-                    text &edge_skill @part(item) {
-                        key: "edge-skill"
-                        value: "EDGE"
-                        item-key: "EDGE"
-                        class: "sector"
-                        inset-left: 252px
-                        inset-top: 117px
-                    }
-                    text @part(item) {
-                        value: "WARP"
-                        item-key: "WARP"
-                        class: "sector"
-                        inset-left: 224px
-                        inset-top: 193px
-                    }
-                    text @part(item) {
-                        value: "ECHO"
-                        item-key: "ECHO"
-                        class: "sector"
-                        inset-left: 133px
-                        inset-top: 226px
-                    }
-                    text @part(item) {
-                        value: "VEIL"
-                        item-key: "VEIL"
-                        class: "sector"
-                        inset-left: 42px
-                        inset-top: 193px
-                    }
-                    text @part(item) {
-                        value: "PARRY"
-                        item-key: "PARRY"
-                        class: "sector"
-                        inset-left: 14px
-                        inset-top: 117px
-                    }
-                    text @part(item) {
-                        value: "FLARE"
-                        item-key: "FLARE"
-                        class: "sector"
-                        inset-left: 42px
-                        inset-top: 41px
-                    }
-                    text @part(item) {
-                        value: "LANCE"
-                        item-key: "LANCE"
-                        class: "sector"
-                        inset-left: 133px
-                        inset-top: 8px
-                    }
-                    text &trace_skill @part(item) {
-                        key: "trace-skill"
-                        value: "TRACE"
-                        item-key: "TRACE"
-                        class: "sector"
-                        inset-left: 224px
-                        inset-top: 41px
-                    }
+        if wheel {
+            SkillWheel()
+        }
+        if cutin {
+            stack &cutin(
+                key: "cutin",
+                w: .fill,
+                h: 240px,
+                hit: .none,
+                isolation: .isolate,
+                backdrop_blur: 13px,
+                offset_y: 195px,
+            )
+                @animation(
+                    frames: cutin_in,
+                    duration: 160ms,
+                    track: "cutin",
+                    curve: .ease_out,
+                    phase: .enter,
+                ) {
+                stack(w: .fill, h: .fill, isolation: .isolate) {
+                    frame(
+                        w: .fill,
+                        h: .fill,
+                        bg: linear_gradient(0deg, [(#8f2346, 0%), (#b31842, 50%), (#e8603c, 100%)]),
+                    )
+                    frame(
+                        w: .fill,
+                        h: 4px,
+                        bg: (
+                            $env.hdr_headroom > 1 ? linear_rgba($env.hdr_headroom, 0.59, 0.1, 1) : $rift.amber
+                        ),
+                        offset_y: 76px,
+                    )
+                    frame(w: .fill, h: 3px, bg: $rift.paper, offset_y: 151px)
+                    frame(w: .fill, h: 8px, bg: #ec8d4f, offset_y: 177px)
+                    image(
+                        portrait_texture,
+                        w: 274px,
+                        h: 224px,
+                        anchor: .top_end,
+                        offset_x: -132px,
+                        offset_y: 6px,
+                        hit: .none,
+                    )
+                    text &cutin_title(
+                        "RIFT // SEVERED",
+                        key: "cutin-title",
+                        w: 580px,
+                        h: 82px,
+                        color: $rift.amber,
+                        offset_x: 133px,
+                        offset_y: 86px,
+                        skin: RiftTitle,
+                    )
+                    image(mask_texture, w: .fill, h: .fill, blend_mode: .dst_in, hit: .none)
                 }
             }
         }
-        if (cutin) {
-            box &cutin {
-                key: "cutin"
-                position: "absolute"
-                inset-top: 195px
-                inset-left: 0px
-                width: 100%
-                height: 240px
-                pointer-filter: "ignore-tree"
-                isolate-layer: true
-                clip-path: polygon([0%, 40%], [100%, 0%], [100%, 60%], [0%, 100%])
-                backdrop-blur: 13
-                backdrop-saturation: 0.4
-                box {
-                    position: "absolute"
-                    width: 100%
-                    height: 100%
-                    isolate-layer: true
-                    box {
-                        position: "absolute"
-                        width: 100%
-                        height: 100%
-                        gradient: linear_gradient(0deg, #8f2346, #b31842, #e8603c)
-                    }
-                    box {
-                        position: "absolute"
-                        inset-top: 76px
-                        width: 100%
-                        height: 4px
-                        bg: ($(env.hdr-headroom) > 1
-                            ? linear_rgba($(env.hdr-headroom), 0.59, 0.1, 1)
-                            : $(amber))
-                        skew-y: -5deg
-                    }
-                    box {
-                        position: "absolute"
-                        inset-top: 151px
-                        width: 100%
-                        height: 3px
-                        bg: $(paper)
-                        skew-y: -5deg
-                    }
-                    box {
-                        position: "absolute"
-                        inset-top: 177px
-                        width: 100%
-                        height: 8px
-                        bg: #ec8d4f
-                        skew-y: -5deg
-                    }
-                    sprite {
-                        position: "absolute"
-                        inset-right: 132px
-                        inset-top: 6px
-                        width: 274px
-                        height: 224px
-                        texture: portrait_texture
-                        clip-path: polygon([24%, 0%], [100%, 0%], [76%, 100%], [0%, 100%])
-                    }
-                    text &cutin_title {
-                        key: "cutin-title"
-                        value: "RIFT // SEVERED"
-                        class: "title"
-                        position: "absolute"
-                        inset-left: 133px
-                        inset-top: 86px
-                        width: 580px
-                        height: 82px
-                        color: $(amber)
-                        skew-x: -14deg
-                        text-effect: jitter(1.2, 10)
-                    }
-                    sprite {
-                        position: "absolute"
-                        width: 100%
-                        height: 100%
-                        texture: mask_texture
-                        blend-mode: "dst-in"
-                    }
-                }
-            }
-        }
-        if (paused) {
-            box &pause_banner {
-                key: "pause-banner"
-                position: "absolute"
-                inset-top: 152px
-                inset-left: 34%
-                width: 335px
-                height: 61px
-                class: "plate"
-                pointer-filter: "ignore-tree"
-                text {
-                    value: "ARENA PAUSED"
-                    width: 100%
-                    height: 100%
-                    font-size: 27px
-                    font-weight: 800
-                    text-align: "center"
-                    vertical-align: "center"
-                    color: $(amber)
-                }
+        if paused {
+            frame &pause_banner(
+                key: "pause-banner",
+                w: 335px,
+                h: 61px,
+                hit: .none,
+                offset_x: 34%,
+                offset_y: 152px,
+                skin: RiftPlate,
+            ) {
+                text(
+                    "ARENA PAUSED",
+                    w: 100%,
+                    h: .fit,
+                    font_size: 27px,
+                    font_weight: 800,
+                    text_align: .center,
+                    color: $rift.amber,
+                    anchor: .center,
+                )
             }
         }
     }
