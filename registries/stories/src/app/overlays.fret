@@ -37,7 +37,13 @@ export component Story() {
         text_style: $app::AppTokens.font.body,
     ) {
         app::AlertDialog(open <=> alert_open, title: "Remove draft?")
-        app::CommandPalette(open: true, presentation: "embedded", items: commands) {
+        app::CommandPalette(
+            open: true,
+            presentation: "embedded",
+            show_trigger: false,
+            items: commands,
+            results_height: 160,
+        ) {
             on select(key) => set selection = action_label(key)
         }
         app::ContextMenu(

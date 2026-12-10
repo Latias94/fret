@@ -78,11 +78,14 @@ export component ChatOverlay(
             scroll_view &log(
                 axis: .y,
                 w: .fill,
-                h: 132dp * $GameViewportTokens.scale,
+                h: clamp(0dp, .fit, 132dp),
                 gap: $GameTokens.space_xs,
                 role: .list,
                 a11y_label: label,
             ) as export part log: Skin<Paint, Typography, Motion> {
+                when $GameViewportTokens.scale != 1.0 {
+                    h: clamp(0dp, .fit, 132dp * $GameViewportTokens.scale)
+                }
                 for entry in messages key entry.id {
                     row(w: .fill, role: .listitem, gap: $GameTokens.space_xs) {
                         if entry.author != "" {
@@ -93,7 +96,7 @@ export component ChatOverlay(
                                 font_weight: 700,
                             )
                         }
-                        text(entry.body, w: 1fr, overflow_wrap: .anywhere, selectable: false)
+                        text(entry.body, w: 1fr, overflow_wrap: .anywhere, selectable: true)
                     }
                 }
             }

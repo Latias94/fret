@@ -187,7 +187,7 @@ export component RegistryApp(contrast: Bool = false) {
                     Combobox(virtualized: true, adapter: choice_window, value <=> selected)
                     Autocomplete(items: choices, value <=> text_value)
                     Autocomplete(items: choices, value <=> autocomplete_key)
-                    TagInput(items: [1, 2, 3], value <=> selected_many)
+                    TagInput(items: choices, value <=> selected_many)
                     FileDropzone(show_browse: true) { fill files { text("Preview.png", selectable: true) } }
                 }
                 Form() {
@@ -226,7 +226,7 @@ export component RegistryApp(contrast: Bool = false) {
                 Submenu(item: menu_items[0], selected: selected)
                 ContextMenu(items: menu_items) { fill { text("Context target", selectable: false) } }
                 CommandPalette()
-                CommandPalette(query <=> text_value, open <=> open, items: [{ id: 1, label: "Open settings" }])
+                CommandPalette(query <=> text_value, open <=> open, show_trigger: false, items: [{ id: 1, label: "Open settings" }])
                 CommandPalette(query <=> text_value, open <=> open, virtualized: true, adapter: command_window)
                 CommandPalette(query <=> command_query, matches: command_matches) {
                     fill results(_, matches) {

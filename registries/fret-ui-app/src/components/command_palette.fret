@@ -73,6 +73,117 @@ component RegisteredCommandRow() {
     }
 }
 
+skin CommandPaletteModalSkin {
+    ...OverlaySurfaceSkin
+    ...ModalMotionSkin
+}
+
+component CommandPaletteSurface(
+    embedded: Bool,
+    is_open: Bool,
+    title: String,
+    backdrop_blur: Length,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event dismiss()
+    col &host(w: 100%, gap: $AppTokens.space.sm, ...root, backdrop_blur: backdrop_blur)
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        slot trigger
+        if embedded {
+            col(
+                key: "command_palette_panel",
+                w: 100%,
+                display: is_open ? .auto : .none,
+                skin: OverlaySurfaceSkin,
+                a11y_label: title,
+            ) as export part content: Skin<Paint, Typography> {
+                on dismiss => emit self::dismiss()
+                slot panel
+            }
+        } else {
+            col(
+                key: "command_palette_panel",
+                w: clamp(0dp, 416dp, 100vw),
+                display: is_open ? .auto : .none,
+                skin: CommandPaletteModalSkin,
+                a11y_label: title,
+                anchor: .center,
+            ) as export part content: Skin<Paint, Typography> @portal(to: &host) {
+                on dismiss => emit self::dismiss()
+                slot panel
+            }
+        }
+    }
+}
+
+component CommandPalettePanel(
+    inout query: String = "",
+    title: String,
+    close_label: String,
+    search_label: String,
+    empty_label: String,
+    show_close: Bool,
+    results_height: Int,
+    virtualized: Bool,
+    adapter: VirtualAdapter<CommandItem>?,
+) {
+    event select(RowKey)
+    // Instantiate the virtual loop only when its adapter is enabled.
+    let active_adapters: List<VirtualAdapter<CommandItem>?> = virtualized && adapter != null ? [
+        adapter,
+    ] : []
+    row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
+        text(title, w: 1fr, skin: OverlayTitleSkin, selectable: false)
+        if show_close {
+            frame(key: "command_palette_close", skin: AppControl, a11y_label: close_label)
+                as export part close: Skin<Paint> {
+                Icon(glyph: $Icons.close, color: $AppTokens.text.secondary, a11y: .decorative)
+            }
+        }
+    }
+    text_input(
+        key: "command_palette_search",
+        w: 100%,
+        skin: FieldSkin,
+        value <=>? query using .change,
+        placeholder: search_label,
+        a11y_label: search_label,
+        autofocus: true,
+    ) as export part input: Skin<Paint, Typography>
+    scroll_view(
+        w: 100%,
+        h: clamp(0dp, .fit, 480dp),
+        axis: .y,
+        overscroll: .contain,
+        focusable: false,
+    ) as export part results: Skin<Paint> {
+        when (results_height * 1px) < 480dp { h: clamp(0dp, .fit, max(0px, results_height * 1px)) }
+        text(empty_label, role: .status, color: $AppTokens.text.muted, selectable: false)
+            as export part empty: Skin<Paint, Typography>
+        for candidate in active_adapters key 0 {
+            if let window = candidate {
+                for item in @virtual(
+                    window,
+                    extent: $AppDensityTokens.control.row_height,
+                    capacity: 64,
+                    overscan: 4,
+                ) {
+                    CommandRow(item: item) as export part option = option {
+                        export part option_label = option_label
+                        export part shortcut = shortcut
+                        on select(key) => emit self::select(key)
+                    }
+                }
+            }
+        }
+        if !virtualized {
+            slot results
+        }
+    }
+    slot footer
+}
+
 export component CommandPalette(
     inout query: String = "",
     items: List<CommandItem>? = null,
@@ -82,6 +193,7 @@ export component CommandPalette(
     adapter: VirtualAdapter<CommandItem>? = null,
     inout open: Bool = false,
     presentation: String = "modal",
+    show_trigger: Bool = true,
     title: String = "Command palette",
     trigger_label: String = "Open command palette",
     close_label: String = "Close",
@@ -99,91 +211,57 @@ export component CommandPalette(
     let empty_items: List<CommandItem> = []
     let rows = items ?? empty_items
     let result_matches = matches ?? (query == "" ? rows : empty_items)
-    col &host(
-        w: 100%,
-        gap: $AppTokens.space.sm,
+    CommandPaletteSurface(
+        embedded: presentation == "embedded",
+        is_open: open,
+        title: title,
+        backdrop_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
         ...root,
         open <=>? open,
         query: query,
         presentation: presentation,
         authored_results: virtualized || items != null || matches != null,
         scrim_color: $AppTokens.scrim.modal,
-        backdrop_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
-    )
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
-        row(
-            key: "command_palette_trigger",
-            skin: AppControl,
-            w: .fit,
-            align_y: .center,
-            a11y_label: trigger_label,
-            display: presentation == "embedded" ? .none : .auto,
-        ) as export part trigger: Skin<Paint, Typography> {
-            on click => emit self::open()
-            slot trigger {
-                Icon(glyph: $Icons.search, color: $AppTokens.text.secondary, a11y: .decorative)
-                text(trigger_label, selectable: false)
+    ) as export part root = root: Skin<Paint> {
+        export part content = content
+        on dismiss => emit self::dismiss()
+        fill trigger {
+            row(
+                key: "command_palette_trigger",
+                skin: AppControl,
+                w: .fit,
+                align_y: .center,
+                a11y_label: trigger_label,
+                display: show_trigger ? .auto : .none,
+            ) as export part trigger: Skin<Paint, Typography> {
+                on click => emit self::open()
+                slot trigger {
+                    Icon(glyph: $Icons.search, color: $AppTokens.text.secondary, a11y: .decorative)
+                    text(trigger_label, selectable: false)
+                }
             }
         }
-        col(
-            key: "command_palette_panel",
-            w: clamp(0dp, 416dp, 100vw),
-            skin: [OverlaySurfaceSkin, ModalMotionSkin],
-            a11y_label: title,
-            anchor: .center,
-        ) as export part content: Skin<Paint, Typography> @portal(to: &host) {
-            on dismiss => emit self::dismiss()
-            row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
-                text(title, w: 1fr, skin: OverlayTitleSkin, selectable: false)
-                if show_close {
-                    frame(key: "command_palette_close", skin: AppControl, a11y_label: close_label)
-                        as export part close: Skin<Paint> {
-                        Icon(
-                            glyph: $Icons.close,
-                            color: $AppTokens.text.secondary,
-                            a11y: .decorative,
-                        )
-                    }
-                }
-            }
-            text_input(
-                key: "command_palette_search",
-                w: 100%,
-                skin: FieldSkin,
-                value <=>? query using .change,
-                placeholder: search_label,
-                a11y_label: search_label,
-                autofocus: true,
-            ) as export part input: Skin<Paint, Typography>
-            scroll_view(
-                w: 100%,
-                h: clamp(0dp, .fit, 480dp),
-                axis: .y,
-                overscroll: .contain,
-                focusable: false,
-            ) as export part results: Skin<Paint> {
-                when (results_height * 1px) < 480dp {
-                    h: clamp(0dp, .fit, max(0px, results_height * 1px))
-                }
-                text(empty_label, role: .status, color: $AppTokens.text.muted, selectable: false)
-                    as export part empty: Skin<Paint, Typography>
-                if virtualized {
-                    if let window = adapter {
-                        for item in @virtual(
-                            window,
-                            extent: $AppDensityTokens.control.row_height,
-                            capacity: 64,
-                            overscan: 4,
-                        ) {
-                            CommandRow(item: item) as export part option = option {
-                                export part option_label = option_label
-                                export part shortcut = shortcut
-                                on select(key) => emit self::select(key)
-                            }
-                        }
-                    }
-                } else {
+        fill panel {
+            CommandPalettePanel(
+                query <=>? query,
+                title: title,
+                close_label: close_label,
+                search_label: search_label,
+                empty_label: empty_label,
+                show_close: show_close,
+                results_height: results_height,
+                virtualized: virtualized,
+                adapter: adapter,
+            ) {
+                export part close = close
+                export part input = input
+                export part results = results
+                export part empty = empty
+                export part option = option
+                export part option_label = option_label
+                export part shortcut = shortcut
+                on select(key) => emit self::select(key)
+                fill results {
                     slot results(search_query: query, matches: result_matches) {
                         for item in matches ?? rows key item.id {
                             CommandRow(item: item) as export part option = option {
@@ -202,15 +280,17 @@ export component CommandPalette(
                         }
                     }
                 }
-            }
-            slot footer {
-                if show_footer_hints && footer_hint != "" {
-                    text(
-                        footer_hint,
-                        color: $AppTokens.text.secondary,
-                        font_size: $AppTokens.font.size_xs,
-                        selectable: false,
-                    )
+                fill footer {
+                    slot footer {
+                        if show_footer_hints && footer_hint != "" {
+                            text(
+                                footer_hint,
+                                color: $AppTokens.text.secondary,
+                                font_size: $AppTokens.font.size_xs,
+                                selectable: false,
+                            )
+                        }
+                    }
                 }
             }
         }
