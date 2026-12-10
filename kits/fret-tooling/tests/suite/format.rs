@@ -5,12 +5,12 @@ use fret_tooling::format::{
 };
 use fret_tooling::{Position, Source, TextEdit};
 
-const SPEC: &str = include_str!("../../../docs/fret-language-spec.md");
+const SPEC: &str = include_str!("../../../../docs/fret-language-spec.md");
 
 #[test]
 fn formats_multiline_node_match_patterns() {
     let fixture =
-        include_str!("../../../crates/fret-syntax/tests/fixtures/multiline_match_node.fret")
+        include_str!("../../../../crates/fret-syntax/tests/fixtures/multiline_match_node.fret")
             .replace("\r\n", "\n");
     for input in [fixture.clone(), fixture.replace('\n', "\r\n")] {
         for line_width in [35, 100] {
@@ -96,7 +96,7 @@ fn formats_pre_freeze_syntax_with_stable_normalized_trees_and_edits() {
         ast::{self, AstNode},
     };
 
-    let fixture = include_str!("../../../crates/fret-syntax/tests/fixtures/pre_freeze.fret")
+    let fixture = include_str!("../../../../crates/fret-syntax/tests/fixtures/pre_freeze.fret")
         .replace("\r\n", "\n");
     for input in [fixture.clone(), fixture.replace('\n', "\r\n")] {
         for line_width in [34, 60, 100, 180] {

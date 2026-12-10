@@ -36,7 +36,8 @@ export template Panel {
     )
     .unwrap();
     let standard = standard_descriptor_catalog();
-    let extension = load_descriptor_catalog_json(include_str!("fixtures/scrubber.json")).unwrap();
+    let extension =
+        load_descriptor_catalog_json(include_str!("../fixtures/scrubber.json")).unwrap();
     let catalog = merge_descriptor_catalogs([&standard, &extension]).unwrap();
     let pack = context_pack(&catalog, &["timeline::Scrubber", "Panel"], &[&authored]);
     let json = pack.to_json().unwrap();
@@ -82,7 +83,7 @@ export template Panel {
 fn worst_case_payload_is_valid_bounded_and_order_independent() {
     let mut catalog = standard_descriptor_catalog();
     let oversized = "q".repeat(5_000);
-    let mut extension = load_descriptor_catalog_json(include_str!("fixtures/scrubber.json"))
+    let mut extension = load_descriptor_catalog_json(include_str!("../fixtures/scrubber.json"))
         .unwrap()
         .get("timeline", "Scrubber")
         .unwrap()
@@ -142,9 +143,10 @@ fn worst_case_payload_is_valid_bounded_and_order_independent() {
 #[test]
 fn unique_names_do_not_depend_on_catalog_precedence() {
     let standard = standard_descriptor_catalog();
-    let extension = load_descriptor_catalog_json(include_str!("fixtures/scrubber.json")).unwrap();
+    let extension =
+        load_descriptor_catalog_json(include_str!("../fixtures/scrubber.json")).unwrap();
     let duplicate = load_descriptor_catalog_json(
-        &include_str!("fixtures/scrubber.json").replace("\"timeline\"", "\"alt\""),
+        &include_str!("../fixtures/scrubber.json").replace("\"timeline\"", "\"alt\""),
     )
     .unwrap();
     let catalog = merge_descriptor_catalogs([&standard, &extension, &duplicate]).unwrap();

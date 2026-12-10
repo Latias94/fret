@@ -11,7 +11,7 @@ use fret_tooling::{
 };
 
 fn scrubber_json() -> &'static str {
-    include_str!("fixtures/scrubber.json")
+    include_str!("../fixtures/scrubber.json")
 }
 
 fn scrubber() -> TagDescriptor {

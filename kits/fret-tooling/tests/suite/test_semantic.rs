@@ -13,7 +13,7 @@ use fret_tooling::{
 };
 
 fn scrubber() -> fret_data::schema::DescriptorCatalog {
-    load_descriptor_catalog_json(include_str!("fixtures/scrubber.json")).unwrap()
+    load_descriptor_catalog_json(include_str!("../fixtures/scrubber.json")).unwrap()
 }
 
 fn at(index: &DocumentIndex, text: &str) -> Position {

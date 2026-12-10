@@ -221,6 +221,17 @@ impl DockInputController {
                         size: (fl.outer_bounds.width(), fl.outer_bounds.height()),
                     });
                     outcome.manipulating = true;
+                    outcome.focus_item = outcome.focus_item.or_else(|| {
+                        fl.tree
+                            .panes
+                            .iter()
+                            .find(|pane| {
+                                pane.layout_bounds.width() > 0.0
+                                    && pane.layout_bounds.height() > 0.0
+                            })
+                            .or_else(|| fl.tree.panes.first())
+                            .map(|pane| pane.item)
+                    });
                 }
                 outcome.repaint |= raised;
                 Ok((PointerRoute::Dock, outcome))

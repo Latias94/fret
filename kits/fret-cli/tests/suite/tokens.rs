@@ -87,7 +87,7 @@ fn failed_wcag_pairs_suggest_the_nearest_passing_lightness() {
     let dir = dir.path();
     fs::write(
         dir.join("low.fret"),
-        include_str!("fixtures/tokens/low.fret"),
+        include_str!("../fixtures/tokens/low.fret"),
     )
     .unwrap();
     let report = check(dir, "low.fret", false);
@@ -184,7 +184,7 @@ fn imports_shadcn_cssvars_as_app_semantic_color_layers() {
     let dir = dir.path();
     fs::write(
         dir.join("shadcn.json"),
-        include_str!("fixtures/tokens/shadcn.json"),
+        include_str!("../fixtures/tokens/shadcn.json"),
     )
     .unwrap();
     fret(
@@ -240,13 +240,16 @@ fn imported_and_derived_palettes_color_the_builtin_app_button() {
     for (name, source) in [
         (
             "app-base.fret",
-            include_str!("fixtures/tokens/app-base.fret"),
+            include_str!("../fixtures/tokens/app-base.fret"),
         ),
         (
             "app-button.fret",
-            include_str!("fixtures/tokens/app-button.fret"),
+            include_str!("../fixtures/tokens/app-button.fret"),
         ),
-        ("shadcn.json", include_str!("fixtures/tokens/shadcn.json")),
+        (
+            "shadcn.json",
+            include_str!("../fixtures/tokens/shadcn.json"),
+        ),
     ] {
         fs::write(dir.join(name), source).unwrap();
     }
@@ -377,7 +380,7 @@ fn cli_round_trips_all_dtcg_modes_and_selects_one_by_name() {
     assert!(help.contains("[--theme <name> | --all-modes]"), "{help}");
     fs::write(
         dir.join("figma.json"),
-        include_str!("fixtures/tokens/figma.json"),
+        include_str!("../fixtures/tokens/figma.json"),
     )
     .unwrap();
     let source = fret(
@@ -475,7 +478,7 @@ fn tokens_studio_modes_use_selected_sets_and_precedence() {
     let dir = dir.path();
     fs::write(
         dir.join("studio.json"),
-        include_str!("fixtures/tokens/tokens-studio.json"),
+        include_str!("../fixtures/tokens/tokens-studio.json"),
     )
     .unwrap();
     fret(

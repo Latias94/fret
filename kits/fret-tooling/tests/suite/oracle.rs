@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use fret_core::{
     EditMode, FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PseudoState,
     SeatId, Transform2d, UiTree, UiValue,
@@ -286,7 +284,7 @@ fn double_text_scale_checks_each_equal_sized_label() {
         let mut text = TextLayoutCache::new();
         assert!(
             text.register_font_bytes(include_bytes!(
-                "../../fret-test/tests/fixtures/FiraMono-subset.ttf"
+                "../../../fret-test/tests/fixtures/FiraMono-subset.ttf"
             )) > 0
         );
         tree.layout(
@@ -374,7 +372,7 @@ fn double_text_scale_fails_when_an_ancestor_scrolls_one_label_out_of_view() {
         let mut text = TextLayoutCache::new();
         assert!(
             text.register_font_bytes(include_bytes!(
-                "../../fret-test/tests/fixtures/FiraMono-subset.ttf"
+                "../../../fret-test/tests/fixtures/FiraMono-subset.ttf"
             )) > 0
         );
         tree.layout(
@@ -479,7 +477,7 @@ fn scaled_overlay_glyph_coverage_measures_clipped_ink_in_a_reached_item() {
         let mut text = TextLayoutCache::new();
         assert!(
             text.register_font_bytes(include_bytes!(
-                "../../fret-test/tests/fixtures/FiraMono-subset.ttf"
+                "../../../fret-test/tests/fixtures/FiraMono-subset.ttf"
             )) > 0
         );
         tree.layout(

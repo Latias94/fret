@@ -398,14 +398,24 @@ impl MountedTable {
                 };
                 rect.end = viewport.content_point(point);
                 let access = self.interaction(tree, tree.interaction_root(self.root), gesture.seat);
-                let (rows, cells) = (&self.rows, &self.cells);
+                let (rows, cells, disabled_rows, disabled_cells) = (
+                    &self.rows,
+                    &self.cells,
+                    &self.disabled_rows,
+                    &self.disabled_cells,
+                );
                 self.table.preview_marquee_with(
                     gesture.seat,
                     *rect,
                     |key| {
-                        access.allows(rows, &TableRowKey::Data(key.clone()), Interaction::Activate)
+                        access.allows(
+                            rows,
+                            disabled_rows,
+                            &TableRowKey::Data(key.clone()),
+                            Interaction::Activate,
+                        )
                     },
-                    |key| access.allows(cells, key, Interaction::Activate),
+                    |key| access.allows(cells, disabled_cells, key, Interaction::Activate),
                 );
             }
         }

@@ -9,7 +9,7 @@ const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../fret-bindgen/tests/fixtures"
 );
-const GENERATED: &str = include_str!("../../fret-bindgen/tests/fixtures/hud.rs");
+const GENERATED: &str = include_str!("../../../fret-bindgen/tests/fixtures/hud.rs");
 
 #[test]
 fn cli_output_matches_generated_fixture() {

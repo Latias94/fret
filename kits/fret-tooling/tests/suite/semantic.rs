@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use fret_tooling::{
     Source, {DocumentIndex, hover, plan_rename, standard_descriptor_catalog},
 };

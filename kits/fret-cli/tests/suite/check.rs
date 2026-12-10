@@ -221,7 +221,7 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
     assert!(success(&generated).contains("pub const RELAY"));
     assert!(success(&generated).contains("pub const REQUEST_RELAY"));
 
-    let duplicate = include_str!("fixtures/base_controls.fret").replace(
+    let duplicate = include_str!("../fixtures/base_controls.fret").replace(
         "text @part(trigger)",
         "box @part(trigger); text @part(trigger)",
     );
@@ -656,7 +656,7 @@ fn style_usage_follows_authored_keys_and_forwarded_selector_attributes() {
         "--deny-warnings",
     ]));
     let blueprint =
-        parse_blueprint(include_str!("fixtures/check/selector_forwarding.fret")).unwrap();
+        parse_blueprint(include_str!("../fixtures/check/selector_forwarding.fret")).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
@@ -697,7 +697,7 @@ fn float_parameters_widen_integer_defaults_and_arguments() {
     success(&run(&["check", "check/typed_float_params.fret"]));
 
     let blueprint =
-        parse_blueprint(include_str!("fixtures/check/typed_float_params.fret")).unwrap();
+        parse_blueprint(include_str!("../fixtures/check/typed_float_params.fret")).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let size = store.path("host.size");

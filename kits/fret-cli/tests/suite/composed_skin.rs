@@ -33,13 +33,13 @@ impl Cabinet {
         assets
             .insert(
                 "main.fret",
-                AssetBytes::Static(include_bytes!("fixtures/composed_skin/main.fret")),
+                AssetBytes::Static(include_bytes!("../fixtures/composed_skin/main.fret")),
             )
             .unwrap();
         assets
             .insert(
                 "cabinet.fret",
-                AssetBytes::Static(include_bytes!("fixtures/composed_skin/cabinet.fret")),
+                AssetBytes::Static(include_bytes!("../fixtures/composed_skin/cabinet.fret")),
             )
             .unwrap();
         let uri = AssetUri::new("main.fret").unwrap();

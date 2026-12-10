@@ -1,7 +1,7 @@
 use std::{fs, io::Cursor, path::Path, process::Command};
 
-const SETTINGS: &[u8] = include_bytes!("../../../examples/settings-starter/ui/settings.fret");
-const PREVIEW_DATA: &[u8] = include_bytes!("../../../examples/settings-starter/ui/preview.json");
+const SETTINGS: &[u8] = include_bytes!("../../../../examples/settings-starter/ui/settings.fret");
+const PREVIEW_DATA: &[u8] = include_bytes!("../../../../examples/settings-starter/ui/preview.json");
 
 fn fret(dir: &Path, args: &[&str]) -> Vec<u8> {
     let output = Command::new(env!("CARGO_BIN_EXE_fret"))

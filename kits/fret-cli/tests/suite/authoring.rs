@@ -505,7 +505,7 @@ fn docs_show_examples_from_the_original_story_helper() {
             "_craft_page.fret",
             "CraftPage",
             "Drawer &bottom_drawer(",
-            include_str!("../../../registries/stories/app/_craft_page.fret"),
+            include_str!("../../../../registries/stories/app/_craft_page.fret"),
         ),
         (
             "DataGrid",
@@ -513,7 +513,7 @@ fn docs_show_examples_from_the_original_story_helper() {
             "_collections_page.fret",
             "CollectionsPage",
             "DataGrid &preview_grid(",
-            include_str!("../../../registries/stories/app/_collections_page.fret"),
+            include_str!("../../../../registries/stories/app/_collections_page.fret"),
         ),
     ] {
         let output = fret(temp.path(), &["docs", symbol]);
