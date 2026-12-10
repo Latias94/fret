@@ -4,7 +4,7 @@ use fret_core::{
     ActiveInputDevice, InputEvent, NodeKind, SeatId, UiTree, behaviors::ControllerGlyphFamily,
     layout::Direction,
 };
-use fret_data::i18n::{L10nRequest, Localizer};
+use fret_data::i18n::{InputPrompt, L10nRequest, Localizer};
 
 pub(super) const PROMPT_SEAT: SeatId = SeatId(u32::MAX);
 
@@ -111,23 +111,41 @@ impl ChaosBench {
     }
 }
 
-pub(super) struct ArabicLocalizer;
+#[derive(Default)]
+pub(super) struct PreviewLocalizer {
+    pub(super) arabic: bool,
+}
 
-impl Localizer for ArabicLocalizer {
+impl Localizer for PreviewLocalizer {
     fn revision(&self) -> u64 {
         0
     }
 
     fn locale(&self) -> &str {
-        "ar"
+        if self.arabic { "ar" } else { "en" }
     }
 
     fn direction(&self) -> Direction {
-        Direction::Rtl
+        if self.arabic {
+            Direction::Rtl
+        } else {
+            Direction::Ltr
+        }
     }
 
     fn format(&self, _: &L10nRequest<'_>, out: &mut String) -> bool {
+        if !self.arabic {
+            return false;
+        }
         out.push_str(ARABIC_OVERFLOW);
         true
+    }
+
+    fn input_prompt(&self, _: &str, family: &str, _: bool) -> Option<InputPrompt> {
+        Some(InputPrompt {
+            width: 16.0,
+            height: 16.0,
+            alt: family.into(),
+        })
     }
 }

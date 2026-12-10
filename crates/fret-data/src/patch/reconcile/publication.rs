@@ -35,6 +35,8 @@ impl<'tree, 'mount> TreeMounts<'tree, 'mount> {
 impl PreparedApply {
     pub(super) fn layout_only() -> Self {
         Self {
+            #[cfg(feature = "source")]
+            bundle: None,
             replacement: None,
             container_sites: None,
             themes: None,
@@ -253,11 +255,6 @@ impl DataStore {
             store.reject_publication_for(groups.iter_mut().map(|group| &mut *group.tree));
             return Err(error.into());
         }
-        #[cfg(feature = "source")]
-        if let Err(error) = store.reload_bundle_replacement(groups, batch) {
-            store.reject_publication_for(groups.iter_mut().map(|group| &mut *group.tree));
-            return Err(error.into());
-        }
         store.start_atomic_publish([]);
         for group in &mut *groups {
             if direct {
@@ -268,6 +265,7 @@ impl DataStore {
                 group.actions.actions.iter().map(|item| &item.action),
             );
         }
+        let mut projection = Ok(());
         for TreeMounts {
             tree,
             mounts,
@@ -280,7 +278,9 @@ impl DataStore {
                 if direct {
                     store.sync_tree_language(tree);
                 } else {
-                    store.publish_tree_mounts(tree, mounts, actions, plans, controllers);
+                    let result =
+                        store.publish_tree_mounts(tree, mounts, actions, plans, controllers);
+                    projection = std::mem::replace(&mut projection, Ok(())).and(result);
                 }
                 for mount in &mut *mounts {
                     if !mount.retired && store.mount_changes(mount.token).is_some() {
@@ -307,26 +307,7 @@ impl DataStore {
         for group in groups {
             group.tree.flush_observer_invalidations();
         }
-        Ok(published)
-    }
-
-    #[cfg(feature = "source")]
-    fn reload_bundle_replacement(
-        &mut self,
-        groups: &mut [TreeMounts<'_, '_>],
-        batch: &MountBatch,
-    ) -> Checked<()> {
-        if let Some((token, program)) = &batch.replacement {
-            for group in groups {
-                if let Some(mount) = group.mounts.iter_mut().find(|mount| mount.token == *token) {
-                    if mount.mounted_bundle.is_some() && self.mount_changes(*token).is_some() {
-                        mount.reload_bundle(group.tree, self, program)?;
-                    }
-                    break;
-                }
-            }
-        }
-        Ok(())
+        projection.map(|()| published).map_err(Into::into)
     }
 
     fn publish_tree_mounts(
@@ -336,7 +317,7 @@ impl DataStore {
         actions: &mut StagedActions,
         plans: &mut SmallVec<[Option<PreparedApply>; 4]>,
         controllers: &mut impl MountPublication,
-    ) {
+    ) -> Checked<()> {
         // Closing layers use tree-local NodeIds.
         self.set_closing_layers(
             plans
@@ -351,6 +332,14 @@ impl DataStore {
                 && self.mount_changes(mount.token).is_some()
                 && !mount.retire_if_lost(tree, self)
             {
+                #[cfg(feature = "source")]
+                if mount.mounted_bundle.is_some() {
+                    self.sync_tree_language(tree);
+                    mount.publish_bundle_update(tree, self, plan.replacement, plan.bundle)?;
+                    controllers.publish_resident_mounts(tree, self, mount);
+                    changed_presence.push(presence);
+                    continue;
+                }
                 (_, presence) = mount.publish_apply(tree, self, plan);
                 mount.reap_frame_exits(tree, self, false);
                 controllers.publish_resident_mounts(tree, self, mount);
@@ -362,6 +351,7 @@ impl DataStore {
             mount.retire_if_lost(tree, self);
             controllers.commit(tree, self, mount, &presence, &actions.settlements);
         }
+        Ok(())
     }
 
     fn deliver_mount_batch(
@@ -455,7 +445,6 @@ impl DataStore {
                 .collect::<Checked<_>>()?;
         }
 
-        // Every tree reads the same final staged inputs before any retained state changes.
         for TreeMounts {
             tree,
             mounts,
@@ -471,6 +460,25 @@ impl DataStore {
                 }
                 Ok::<_, crate::sandbox::ValidationIssue>(())
             })?;
+        }
+        // Resident admission can stage additional inputs for another mount.
+        #[cfg(feature = "source")]
+        for TreeMounts {
+            tree,
+            mounts,
+            plans,
+            ..
+        } in &mut *groups
+        {
+            for (mount, plan) in mounts.iter().zip(plans.iter_mut()) {
+                if let Some(plan) = plan
+                    && mount.mounted_bundle.is_some()
+                {
+                    (plan.bundle, _) = self.prepare_mount(mount.token, |store| {
+                        mount.prepare_bundle_update(tree, store, plan.replacement.as_deref(), false)
+                    })?;
+                }
+            }
         }
         self.check_affected_mounts(
             |id| {

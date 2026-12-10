@@ -221,8 +221,8 @@ pub struct NodeDependencyTrace {
 }
 
 impl NodeDependencyTrace {
-    /// Use the live subject mount when available to prioritize its winning bindings before
-    /// the bounded store scan. The scan also finds selector subscriptions and anonymous paths.
+    /// Use the live subject mount to include active v1 declarations in the dependency graph.
+    /// The bounded store scan also finds host subscriptions and anonymous paths.
     pub fn inspect(
         tree: &UiTree,
         store: &DataStore,
@@ -233,23 +233,31 @@ impl NodeDependencyTrace {
         let mut seen = HashSet::new();
         let mut pending = VecDeque::new();
         let mut truncated = false;
-        if let Some(mount) = mount {
-            'properties: for property in mount.cascade_trace(tree, store, node) {
-                if let Some(binding) = mount.read_binding(node, &property.property) {
-                    for path in binding.dependencies() {
-                        if !schedule(&mut seen, &mut pending, path) {
-                            truncated = true;
-                            break 'properties;
-                        }
+        let mut roots = BTreeSet::new();
+        let mut bindings = Vec::new();
+        if let Some(trace) = mount.and_then(|mount| mount.style_trace(tree, store, node)) {
+            'properties: for (property, _, _, dependencies) in trace {
+                for path in dependencies {
+                    if bindings.len() == BINDING_LIMIT
+                        || roots.len() == PATH_LIMIT && !roots.contains(&path)
+                    {
+                        truncated = true;
+                        break 'properties;
                     }
+                    roots.insert(path);
+                    bindings.push(ReactiveBinding {
+                        path,
+                        tree: tree.id(),
+                        node,
+                        property: property.into(),
+                    });
+                    schedule(&mut seen, &mut pending, path);
                 }
             }
         }
         let mut named = store
             .inspect_paths(DISCOVERY_LIMIT + 1)
             .map(|(path, _, _)| path);
-        let mut roots = BTreeSet::new();
-        let mut bindings = Vec::new();
         loop {
             let path = if let Some(path) = pending.pop_front() {
                 path
@@ -293,6 +301,7 @@ impl NodeDependencyTrace {
             }
         }
         bindings.sort_unstable();
+        bindings.dedup();
         let mut graph = ReactiveEdgeDiagnostic::from_roots(store, roots.into_iter().collect());
         graph.truncated |= truncated;
         Some(Self {

@@ -1,4 +1,4 @@
-use super::UniformType;
+use super::{UniformDescriptor, UniformSemantic, UniformType};
 use crate::UiValue;
 
 /// A validated reflected field, encoded in an internal property key after linking.
@@ -33,6 +33,14 @@ impl UniformField {
             .then_some(field)
     }
 
+    pub(crate) fn from_descriptor(descriptor: &UniformDescriptor) -> Self {
+        Self {
+            kind: descriptor.kind,
+            color: descriptor.semantic == Some(UniformSemantic::LinearRgba),
+            offset: descriptor.offset as usize,
+        }
+    }
+
     fn size(self) -> usize {
         match self.kind {
             UniformType::Float | UniformType::U32 => 4,
@@ -40,6 +48,10 @@ impl UniformField {
             UniformType::Vec3 => 12,
             UniformType::Vec4 => 16,
         }
+    }
+
+    pub(crate) fn end(self) -> usize {
+        self.offset + self.size()
     }
 
     pub(crate) fn accepts(self, value: &UiValue) -> bool {
@@ -73,7 +85,7 @@ impl UniformField {
     }
 
     pub(crate) fn pack(self, value: &UiValue, bytes: &mut [u8; 64]) -> usize {
-        let end = self.offset + self.size();
+        let end = self.end();
         let (lanes, _) = bytes[self.offset..end].as_chunks_mut::<4>();
         for (lane, word) in lanes.iter_mut().zip(self.words(value).unwrap_or_default()) {
             *lane = word.to_le_bytes();

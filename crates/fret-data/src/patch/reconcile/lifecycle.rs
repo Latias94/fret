@@ -29,17 +29,9 @@ impl MountedBlueprint {
         }
         #[cfg(feature = "source")]
         if self.mounted_bundle.is_some() {
-            let stats = tree.defer_observer_invalidations(|tree| {
-                let derived = store.evaluate_derived(tree);
-                let stats = self.flush_changes(tree, store, derived);
-                self.refresh_bundle(tree, store);
-                store.settle_focus_requests(tree, Some(tree.interaction_root(self.root)));
-                stats
-            });
-            tree.flush_observer_invalidations();
             return self
-                .bundle_projection_error()
-                .map_or(Ok(stats), |error| Err(self.bundle_error(error)));
+                .apply_bundle(tree, store, None, false)
+                .map_err(Into::into);
         }
         let themes = self.next_theme_stack(
             &self.program,

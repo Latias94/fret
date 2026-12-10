@@ -1,22 +1,22 @@
 use std::{error::Error, fmt, sync::Arc};
 
 use fret_base::{
-    BaseRuntime, ControlId, ControlKind, EditKey, PartId, TreeRow, TreeViewError, TreeViewSkin,
-    ValuePort, WriteOutcome, WriteRejection,
+    BaseRuntime, ControlId, ControlKind, EditKey, PartId, ValuePort, WriteOutcome, WriteRejection,
 };
 use fret_core::{
     ActionId, ChangeSource, DispatchOptions, EventKind, InputEvent, InputResponse, NodeId, PathId,
-    PointerButton, SeatId, SelectionCore, SurfaceOrigin, UiAction, UiTree,
+    SeatId, SelectionCore, SurfaceOrigin, UiAction, UiTree,
     behaviors::Interaction,
     input::{DragPayload, DropTarget, DropZone},
+    layout::Length,
     semantics::{SemanticActionRequest, SemanticsActions},
 };
 use fret_data::{
     BlueprintError, DataStore, FieldKind, PathOrigin, UiValue, ValueKind,
-    patch::{CustomPropSpec, CustomTagSpec, EventRoute, MountedBlueprint},
+    patch::{CustomPropSpec, CustomTagSpec, EventRoute, MountedBlueprint, VirtualAdapterError},
     reflect::SmolStr,
     schema::{ControlPortSpec, PartSpec, PortKind},
-    store::{BindingExpr, StoreId},
+    store::StoreId,
 };
 use fret_render::Rect;
 
@@ -34,24 +34,26 @@ const MODEL: &str = "model";
 const SEARCH: &str = "search";
 const RESULTS: &str = "results";
 const CLEAR: &str = "clear";
-const DROP_TARGET: &str = "drop-target";
+const DROP_TARGET: &str = "drop_target";
 const CONTENT: PartId = PartId("content");
 
 /// The authored part and projection contract shared by the compiler and picker attachment.
 ///
 /// - `model` reads from a dedicated writable local or host path. Bind presentation to that path's
 ///   `reference`, `label`, `status` (`empty`, `resolved`, `missing`, or `incompatible`),
-///   `can_clear`, and `options`. Options expose `id`, `name`, `asset_type`, `reference`, and
+///   `can_clear`, `result_extent`, and `options`. Options expose `id`, `name`, `asset_type`, `reference`, and
 ///   `label` (a search label containing name, type, and reference).
 /// - `search` is a base `combobox` with `value=""` and a change handler that emits the
 ///   configured pick action with the selected ID. Its `content` can render keyed `option`
-///   parts from `model.options`, using `id` as `item-key` and `label` as their semantic label.
-/// - `results` is a base `tree_view` with a local value port and a vertical viewport around its
-///   `content` host slot. The caller supplies its [`TreeViewSkin`]. Click selects; Shift extends;
-///   Control or Command toggles. Drag from blank space to select intersecting visible rows.
-///   Enter or an accessibility activation proposes one reference assignment.
+///   parts from `model.options`, using `id` as `item_key` and `label` as their semantic label.
+/// - `results` is a vertical `scroll_view` containing one `result_rows` part sized to
+///   `model.result_extent`. Render its rows with `@virtual` over the configured adapter.
+///   Its records expose `id: u64`, `label: String`, `offset: Length`, and `height: Length`.
+///   Give each row `item_key: f"{row.id}"` and `as part item`, and place it at `offset_y: row.offset`.
+///   Click selects, Shift extends, and Control or Command toggles. Drag from blank space
+///   to select a range. Enter or an accessibility activation proposes one assignment.
 /// - Optional `clear` is a button with a click handler that emits the configured clear action.
-///   Optional `drop-target` receives compatible asset links. Authored IDs, labels, style and
+///   Optional `drop_target` receives compatible asset links. Authored IDs, labels, style and
 ///   layout are owned by the skin.
 pub const ASSET_PICKER_TAG: CustomTagSpec = CustomTagSpec::new(
     "asset_picker",
@@ -79,7 +81,7 @@ pub const ASSET_PICKER_TAG: CustomTagSpec = CustomTagSpec::new(
 );
 
 /// Action names and quick-pick limits for an attached asset picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct AssetPickerConfig {
     /// Action emitted by quick picks and browser selections.
@@ -88,6 +90,10 @@ pub struct AssetPickerConfig {
     pub clear_action: SmolStr,
     /// Maximum number of authored quick-pick options. The virtual browser shows every match.
     pub suggestion_limit: usize,
+    /// Name of the `extern readonly` virtual row adapter in the skin.
+    pub browser_adapter: SmolStr,
+    /// Height of one browser row in logical layout pixels.
+    pub browser_row_height: f32,
 }
 
 impl Default for AssetPickerConfig {
@@ -96,6 +102,8 @@ impl Default for AssetPickerConfig {
             pick_action: ASSET_PICK_ACTION.into(),
             clear_action: ASSET_CLEAR_ACTION.into(),
             suggestion_limit: 8,
+            browser_adapter: "asset_picker_rows".into(),
+            browser_row_height: 24.0,
         }
     }
 }
@@ -105,7 +113,7 @@ impl Default for AssetPickerConfig {
 pub struct AssetPickerParts {
     /// Combobox for search and quick picks.
     pub search: NodeId,
-    /// Tree view that hosts the virtual result rows.
+    /// Scroll viewport that hosts the virtual result rows.
     pub results: NodeId,
     /// Optional button for clearing the reference.
     pub clear: Option<NodeId>,
@@ -186,7 +194,7 @@ pub enum AssetPickerError {
     /// The blueprint could not provide a required mount or binding.
     Blueprint(BlueprintError),
     /// The virtual result browser reported an error.
-    Browser(TreeViewError),
+    Browser(VirtualAdapterError),
 }
 
 impl fmt::Display for AssetPickerError {
@@ -221,8 +229,8 @@ impl Error for AssetPickerError {
     }
 }
 
-impl From<TreeViewError> for AssetPickerError {
-    fn from(error: TreeViewError) -> Self {
+impl From<VirtualAdapterError> for AssetPickerError {
+    fn from(error: VirtualAdapterError) -> Self {
         Self::Browser(error)
     }
 }
@@ -279,6 +287,7 @@ pub struct AssetPicker {
     search: ControlId,
     popup: NodeId,
     browser: Browser,
+    browser_adapter: SmolStr,
     pick: ActionId,
     clear: ActionId,
     suggestion_limit: usize,
@@ -287,14 +296,13 @@ pub struct AssetPicker {
 
 impl AssetPicker {
     /// Attaches this instance after [`BaseRuntime::attach`]. Reattach after replacing any of its
-    /// parts or bindings. `skin` supplies the fixed-topology browser row and its pool capacity.
+    /// parts or bindings. The skin sets capacity on the authored `@virtual` loop.
     pub fn attach(
         tree: &mut UiTree,
         store: &mut DataStore,
         runtime: &mut BaseRuntime,
         mount: &MountedBlueprint,
         root: NodeId,
-        skin: TreeViewSkin,
         config: AssetPickerConfig,
     ) -> Result<Self, AssetPickerError> {
         if mount.tree_id() != tree.id()
@@ -342,8 +350,8 @@ impl AssetPicker {
                 requirement: "must emit the configured clear action on click",
             });
         }
-        let browser = Browser::attach(runtime, tree, parts.results)?;
-        runtime.set_tree_view_skin(tree, store, mount, browser.control, skin)?;
+        let browser = Browser::attach(tree, mount, parts.results, config.browser_row_height)?;
+        browser.project(tree);
         if let Some(target) = parts.drop_target {
             tree.set_drop_target(
                 target,
@@ -364,6 +372,7 @@ impl AssetPicker {
             search,
             popup,
             browser,
+            browser_adapter: config.browser_adapter,
             pick: actions.intern(&config.pick_action),
             clear: actions.intern(&config.clear_action),
             suggestion_limit: config.suggestion_limit,
@@ -379,6 +388,25 @@ impl AssetPicker {
     /// Current selection in the asset browser, separate from the committed reference.
     pub fn selection(&self) -> &SelectionCore<AssetId> {
         &self.browser.selection
+    }
+
+    /// Number of matching assets, including rows outside the viewport.
+    pub fn result_count(&self) -> usize {
+        self.browser.count()
+    }
+
+    /// Resolves a matching asset to its live row when the viewport has realized it.
+    pub fn result_row(&self, tree: &UiTree, asset: AssetId) -> Option<NodeId> {
+        (self.surface.tree == tree.id()).then_some(())?;
+        self.browser.row(tree, asset)
+    }
+
+    /// Counts the currently mounted browser rows on the attached tree.
+    pub fn mounted_result_count(&self, tree: &UiTree) -> usize {
+        if self.surface.tree != tree.id() {
+            return 0;
+        }
+        self.browser.rows(tree).count()
     }
 
     /// Surface-space marquee geometry for a caller-supplied overlay, while dragging.
@@ -402,7 +430,14 @@ impl AssetPicker {
         self.check_mount(tree, store, runtime, mount)?;
         let field = asset_kind(field).ok_or(AssetPickerError::InvalidField)?;
         let query = self.query(runtime)?;
-        let model = PickerModel::new(catalog, field, reference, &query, self.suggestion_limit);
+        let model = PickerModel::new(
+            catalog,
+            field,
+            reference,
+            &query,
+            self.suggestion_limit,
+            self.browser.row_height(),
+        );
         self.publish(tree, store, runtime, mount, model, |id| {
             catalog
                 .get(id)
@@ -413,7 +448,7 @@ impl AssetPicker {
             reference: reference.into(),
             query,
         });
-        self.browser.project(tree, runtime);
+        self.browser.project(tree);
         Ok(())
     }
 
@@ -423,12 +458,11 @@ impl AssetPicker {
         tree: &mut UiTree,
         store: &mut DataStore,
         runtime: &mut BaseRuntime,
+        mount: &mut MountedBlueprint,
     ) -> Result<(), AssetPickerError> {
-        if !self.owns(tree, store) {
-            return Err(AssetPickerError::Detached);
-        }
-        runtime.refresh_tree_view(tree, store, self.browser.control)?;
-        self.browser.project(tree, runtime);
+        self.check_mount(tree, store, runtime, mount)?;
+        self.refresh_window(tree, store, runtime, mount, false)?;
+        self.browser.project(tree);
         Ok(())
     }
 
@@ -446,7 +480,6 @@ impl AssetPicker {
         options: DispatchOptions<'_>,
     ) -> Result<InputResponse, AssetPickerError> {
         self.check_mount(tree, store, runtime, mount)?;
-        let revision = self.browser.revision(runtime);
         let captured = self.browser.has_capture(tree);
         let drop_allowed = |tree: &UiTree, source, target, payload: &DragPayload, zone| {
             (self.parts.drop_target != Some(target)
@@ -465,37 +498,30 @@ impl AssetPicker {
                 ..options
             },
         );
-        response.consumed |= self.browser.route_marquee(
-            tree,
-            runtime,
-            self.surface.root,
-            &event,
-            response.target,
-            captured,
-        );
-        if let Some(id) = self.browser.activation(runtime, revision)
-            && self.accepts(catalog, id)
-        {
-            if matches!(
-                event,
-                InputEvent::PointerUp {
-                    button: PointerButton::Primary,
-                    ..
-                }
-            ) {
-                let seat = tree.seat_for_input(&event, fret_core::InputDeviceId::DEFAULT);
-                self.browser.click(id, seat, tree.input_modifiers());
-            } else {
-                let seat = tree.seat_for_input(&event, fret_core::InputDeviceId::DEFAULT);
-                let source = tree.active_input_device_for_seat(seat).source();
-                self.emit_pick(tree, id, source, seat);
+        if !response.suppressed {
+            let target = response.target;
+            response.consumed |=
+                self.browser
+                    .route_marquee(tree, self.surface.root, &event, target, captured);
+            if let Some(id) = self
+                .browser
+                .route(tree, self.surface.root, &event, &mut response)
+                && self.accepts(catalog, id)
+            {
+                let seat = response.seat;
+                self.emit_pick(
+                    tree,
+                    id,
+                    tree.active_input_device_for_seat(seat).source(),
+                    seat,
+                );
             }
         }
         for attempt in tree.take_matching_dismiss_attempts(|attempt| attempt.root == self.popup) {
             response.consumed |= runtime.resolve_collection_dismissal(tree, store, attempt, true);
         }
         self.refresh_query(tree, store, runtime, mount, catalog)?;
-        self.browser.project(tree, runtime);
+        self.refresh_layout(tree, store, runtime, mount)?;
         Ok(response)
     }
 
@@ -523,17 +549,20 @@ impl AssetPicker {
                     seat,
                 );
         }
-        let revision = self.browser.revision(runtime);
-        let handled = runtime
-            .dispatch_semantic(tree, store, self.surface.root, seat, request)
-            .is_some();
-        if let Some(id) = self.browser.activation(runtime, revision)
+        if request.action == SemanticsActions::ACTIVATE
+            && tree.semantic_action_allowed(self.surface.root, request.target, request.action)
+            && let Some(id) = self
+                .browser
+                .activate(tree, self.surface.root, seat, request.target)
             && self.accepts(catalog, id)
         {
             self.emit_pick(tree, id, ChangeSource::Programmatic, seat);
+            self.browser.project(tree);
+            return true;
         }
-        self.browser.project(tree, runtime);
-        handled
+        runtime
+            .dispatch_semantic_detailed(tree, store, self.surface.root, seat, request)
+            .handled
     }
 
     /// Checks whether a live asset drop may enter this instance's drop target.
@@ -658,7 +687,7 @@ impl AssetPicker {
                 .state(self.search)
                 .and_then(|state| state.part(CONTENT))
                 == Some(self.popup)
-            && self.browser.is_live(runtime)
+            && self.browser.is_live(tree, mount)
             && self
                 .parts
                 .clear
@@ -702,6 +731,7 @@ impl AssetPicker {
                 &binding.reference,
                 &query,
                 self.suggestion_limit,
+                self.browser.row_height(),
             );
             let field = binding.field.clone();
             self.publish(tree, store, runtime, mount, model, |id| {
@@ -729,34 +759,44 @@ impl AssetPicker {
         if changed && !store.set(self.model, model.value) {
             return Err(AssetPickerError::ModelPath);
         }
-        runtime.set_tree_view_rows(tree, store, self.browser.control, model.rows)?;
-        self.browser.update_inventory(tree, model.visible, exists);
-        if changed {
+        self.browser.update_inventory(tree, model.rows, exists);
+        self.refresh_window(tree, store, runtime, mount, changed)
+    }
+
+    fn refresh_window(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        runtime: &mut BaseRuntime,
+        mount: &mut MountedBlueprint,
+        model_changed: bool,
+    ) -> Result<(), AssetPickerError> {
+        let window = self
+            .browser
+            .stage_window(tree, mount, &self.browser_adapter)?;
+        if model_changed || window.is_some() {
             runtime
                 .flush(tree, store, mount)
                 .map_err(AssetPickerError::Blueprint)?;
+            if let Some(window) = window {
+                self.browser.retain_window(tree, store, mount, window)?;
+            }
         }
         Ok(())
     }
 }
 
 fn model_path(mount: &MountedBlueprint, store: &DataStore, root: NodeId) -> Option<PathId> {
-    let path = mount
-        .read_binding(root, MODEL)
-        .and_then(BindingExpr::direct_path)?;
+    let path = mount.binding_path(root, MODEL)?;
     (matches!(
         store.origin(path),
         Some(PathOrigin::Host | PathOrigin::Local)
-    ) && matches!(
-        store.public_value(path),
-        Some(UiValue::Null | UiValue::Object(_))
-    ))
+    ) && store.public_value(path).is_some())
     .then_some(path)
 }
 
 struct PickerModel {
-    rows: Vec<TreeRow>,
-    visible: Vec<AssetId>,
+    rows: Vec<(AssetId, SmolStr)>,
     value: UiValue,
 }
 
@@ -767,12 +807,12 @@ impl PickerModel {
         reference: &str,
         query: &str,
         limit: usize,
+        row_height: f32,
     ) -> Self {
-        let (mut rows, mut visible, mut options) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut rows, mut options) = (Vec::new(), Vec::new());
         for entry in catalog.matches(field, query) {
             let info = &entry.info;
-            rows.push(TreeRow::new(entry.key.clone(), info.name.clone()));
-            visible.push(info.id);
+            rows.push((info.id, info.name.clone()));
             if options.len() < limit {
                 options.push(UiValue::Object(Arc::new(
                     [
@@ -803,13 +843,13 @@ impl PickerModel {
                 ("status".into(), status.into()),
                 ("can_clear".into(), UiValue::Bool(!reference.is_empty())),
                 ("options".into(), UiValue::List(options.into())),
+                (
+                    "result_extent".into(),
+                    UiValue::Length(Length::Px(rows.len() as f32 * row_height)),
+                ),
             ]
             .into(),
         ));
-        Self {
-            rows,
-            visible,
-            value,
-        }
+        Self { rows, value }
     }
 }

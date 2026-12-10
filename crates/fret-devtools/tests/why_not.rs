@@ -102,11 +102,8 @@ impl Scene {
     }
 
     fn model(&self, name: &str) -> &UiValue {
-        let suffix = format!(".{name}");
         self.store
-            .inspect_paths(usize::MAX)
-            .find_map(|(path, name, _)| name.ends_with(&suffix).then_some(path))
-            .and_then(|path| self.store.public_value(path))
+            .public_value(self.tools.panel_state_path(name).unwrap())
             .unwrap()
     }
 
@@ -616,33 +613,36 @@ fn reactive_edges_follow_computed_chains_and_redact_private_paths_in_both_views(
     let mut scene = Scene::new();
     let source = scene.store.path("host.reactive_count");
     let secret = scene.store.path("host.private_credential_path");
+    let [doubled, result, private_mirror, private_result] =
+        ["doubled", "result", "private_mirror", "private_result"]
+            .map(|name| scene.store.path(name));
     assert!(scene.store.set(source, 7.into()));
     assert!(scene.store.set(secret, "classified-value".into()));
+    scene
+        .store
+        .replace_computed([
+            (doubled, Some(CompiledExpr::Direct(source))),
+            (result, Some(CompiledExpr::Direct(doubled))),
+            (private_mirror, Some(CompiledExpr::Direct(secret))),
+            (private_result, Some(CompiledExpr::Direct(private_mirror))),
+        ])
+        .unwrap();
     let mut mount = scene.mount(
         r#"@fret(1)
-        extern input: Int = "host.reactive_count"
+        extern sample: Int = "host.reactive_count"
         extern credential: String = "host.private_credential_path"
-        computed doubled: Value = input * 2
-        computed result: Value = doubled
-        computed private_mirror: Value = credential
-        computed private_result: Value = private_mirror
-        template Main {
-            text &readout { key: "readout"; value: result }
-            text &private_readout { key: "private_readout"; value: private_result }
+        export component Main() {
+            computed doubled: Int = sample * 2
+            computed result: Int = doubled
+            computed private_result: String = credential
+            col {
+                text &readout(f"{result}")
+                text &private_readout(private_result)
+            }
         }"#,
     );
-    let readout = scene.tree.find_by_key(mount.root(), "readout").unwrap();
-    let private_readout = scene
-        .tree
-        .find_by_key(mount.root(), "private_readout")
-        .unwrap();
-    let [doubled, result, private_mirror, private_result] =
-        ["doubled", "result", "private_mirror", "private_result"].map(|name| {
-            scene
-                .store
-                .find_path(&mount.namespace().qualify(name))
-                .unwrap()
-        });
+    let readout = mount.named_node("readout").unwrap();
+    let private_readout = mount.named_node("private_readout").unwrap();
     let edges = [
         ReactiveEdge {
             source,
@@ -658,14 +658,13 @@ fn reactive_edges_follow_computed_chains_and_redact_private_paths_in_both_views(
     assert!(forward.upstream.is_empty());
     assert_eq!(forward.downstream, edges);
     assert!(!forward.truncated);
-    assert!(
-        forward
-            .subscribers
-            .iter()
-            .any(|binding| binding.path == result
-                && binding.tree == scene.tree.id()
-                && binding.node == readout
-                && binding.property == "value")
+    assert_eq!(
+        scene
+            .tools
+            .reactive_edges(&scene.store, result)
+            .unwrap()
+            .upstream,
+        edges
     );
     scene
         .tools
@@ -681,18 +680,21 @@ fn reactive_edges_follow_computed_chains_and_redact_private_paths_in_both_views(
         .node_dependencies(&scene.tree, &scene.store, &[&mount])
         .unwrap();
     assert_eq!(backward.node, readout);
-    assert_eq!(backward.graph.roots, [result]);
-    assert_eq!(backward.graph.upstream, edges);
+    assert_eq!(backward.graph.roots, [source]);
+    assert_eq!(backward.graph.downstream, edges);
     assert!(
         backward
             .bindings
             .iter()
-            .any(|binding| binding.path == result && binding.property == "value")
+            .any(|binding| binding.path == source
+                && binding.tree == scene.tree.id()
+                && binding.node == readout
+                && binding.property == "text")
     );
     assert!(!backward.graph.truncated);
     assert!(scene.store.set(source, 11.into()));
     mount.flush(&mut scene.tree, &mut scene.store).unwrap();
-    assert_eq!(scene.tree.kind(readout), Some(&NodeKind::Text("22".into())));
+    assert_eq!(scene.tree.text_content(readout).unwrap().as_str(), "22");
     scene
         .tools
         .sync(&mut scene.tree, &mut scene.store, &mut [&mut mount])
@@ -701,7 +703,7 @@ fn reactive_edges_follow_computed_chains_and_redact_private_paths_in_both_views(
     let graph = events["node_dependencies"].as_object().unwrap()["graph"]
         .as_object()
         .unwrap();
-    assert_eq!(graph["upstream"].as_list().unwrap().len(), 2);
+    assert_eq!(graph["downstream"].as_list().unwrap().len(), 2);
 
     // Changing privacy invalidates every transitive diagnostic name and value.
     assert!(scene.store.set_privacy(secret, PathPrivacy::Secret));
@@ -730,14 +732,6 @@ fn reactive_edges_follow_computed_chains_and_redact_private_paths_in_both_views(
         assert_redacted(&scene.tools.reactive_edges(&scene.store, path).unwrap());
     }
     let forward = scene.tools.reactive_edges(&scene.store, secret).unwrap();
-    assert!(
-        forward
-            .subscribers
-            .iter()
-            .any(|binding| binding.path == private_result
-                && binding.node == private_readout
-                && binding.property == "value")
-    );
     scene
         .tools
         .select(
@@ -752,6 +746,15 @@ fn reactive_edges_follow_computed_chains_and_redact_private_paths_in_both_views(
         .node_dependencies(&scene.tree, &scene.store, &[&mount])
         .unwrap();
     assert_redacted(&backward.graph);
+    assert_eq!(backward.graph.roots, [secret]);
+    assert!(
+        backward
+            .bindings
+            .iter()
+            .any(|binding| binding.path == secret
+                && binding.node == private_readout
+                && binding.property == "text")
+    );
     assert!(scene.store.set(secret, "x".into()));
     mount.flush(&mut scene.tree, &mut scene.store).unwrap();
     assert_eq!(
@@ -789,7 +792,7 @@ fn reactive_edges_follow_computed_chains_and_redact_private_paths_in_both_views(
         .unwrap()["graph"]
         .as_object()
         .unwrap();
-    assert_eq!(events_graph["upstream"].as_list().unwrap().len(), 2);
+    assert_eq!(events_graph["downstream"].as_list().unwrap().len(), 2);
     for path in events_graph["paths"].as_list().unwrap() {
         let path = path.as_object().unwrap();
         assert_eq!(path["name"], UiValue::Null);
@@ -848,20 +851,31 @@ fn reactive_edges_follow_computed_chains_and_redact_private_paths_in_both_views(
 fn reactive_graph_traversal_is_bounded_and_deduplicates_shared_paths() {
     let mut store = DataStore::new();
     let source = store.path("input");
-    let [left, right, merged] = ["left", "right", "merged"].map(|name| store.path(name));
+    let [left, right, tail] = ["left", "right", "tail"].map(|name| store.path(name));
     assert!(store.set(source, 1.into()));
     store
         .replace_computed([
             (left, Some(CompiledExpr::Direct(source))),
             (right, Some(CompiledExpr::Direct(source))),
+            (
+                tail,
+                Some(CompiledExpr::interpolate([
+                    CompiledExpr::Direct(left),
+                    CompiledExpr::Direct(right),
+                ])),
+            ),
         ])
         .unwrap();
-    // A real expression with two dependencies gives a converging graph.
-    let expr = CompiledExpr::compile_expr("left + right", |path| store.path(path)).unwrap();
-    store.replace_computed([(merged, Some(expr))]).unwrap();
     let graph = ReactiveEdgeDiagnostic::inspect(&store, source).unwrap();
     assert_eq!(graph.paths.len(), 4);
     assert_eq!(graph.downstream.len(), 4);
+    for (source, dependent) in [(source, left), (source, right), (left, tail), (right, tail)] {
+        assert!(
+            graph
+                .downstream
+                .contains(&ReactiveEdge { source, dependent })
+        );
+    }
     assert!(!graph.truncated);
     let aliases: Vec<_> = (0..512)
         .map(|i| store.path(&format!("alias_{i}")))
@@ -870,7 +884,7 @@ fn reactive_graph_traversal_is_bounded_and_deduplicates_shared_paths() {
         .replace_computed(
             aliases
                 .iter()
-                .map(|&alias| (alias, Some(CompiledExpr::Direct(merged)))),
+                .map(|&alias| (alias, Some(CompiledExpr::Direct(tail)))),
         )
         .unwrap();
     let graph = ReactiveEdgeDiagnostic::inspect(&store, source).unwrap();
@@ -886,23 +900,24 @@ fn reactive_graph_traversal_is_bounded_and_deduplicates_shared_paths() {
 #[test]
 fn split_pane_container_diagnostics_track_settled_metrics_collapse_and_clip() {
     let mut scene = Scene::new();
+    let span = scene.store.path("split_span");
+    assert!(scene.store.set(span, UiValue::Length(Length::Px(240.0))));
     let mut mount = scene.mount(
         r#"@fret(1)
-        template Main {
-            row &split {
-                key: "split"; width: 240px; height: 80px; flex-shrink: 0;
-                box { width: 100px; height: 80px; flex-shrink: 0 }
-                box &pane @container(axis: inline) {
-                    key: "pane"; width: 140px; min-width: 0px; flex-shrink: 1;
-                    height: $(self.width) >= 100px ? 60px : 40px;
-                    flex-direction: "column"; clip-children: true;
-                    box &content { key: "content"; width: 80px; height: 20px; flex-shrink: 0 }
+        extern span: Length = "split_span"
+        export component Main() {
+            row &split(w: span, h: 80dp) {
+                frame(w: 100dp, h: 80dp)
+                col &pane(w: 140dp, h: .fit, overflow: .clip) @container(axis: .inline) {
+                    frame &content(w: 80dp, h: 40dp) {
+                        when container.w >= 100dp { h: 60dp }
+                    }
                 }
             }
         }"#,
     );
     let [split, pane, content] =
-        ["split", "pane", "content"].map(|key| scene.tree.find_by_key(mount.root(), key).unwrap());
+        ["split", "pane", "content"].map(|handle| mount.named_node(handle).unwrap());
     scene
         .tools
         .select(
@@ -913,10 +928,25 @@ fn split_pane_container_diagnostics_track_settled_metrics_collapse_and_clip() {
         )
         .unwrap();
     let settle = |scene: &mut Scene, mount: &mut MountedBlueprint| {
-        for _ in 0..3 {
+        let layout = |scene: &mut Scene| {
+            scene
+                .tree
+                .node_mut(pane)
+                .unwrap()
+                .edit_style(|style| {
+                    style.w = None;
+                    style.width = Length::Px(140.0);
+                    style.min_width = Length::Px(0.0);
+                    style.flex_shrink = 1.0;
+                })
+                .unwrap();
             scene.layout();
+        };
+        for _ in 0..3 {
+            layout(scene);
             mount.flush(&mut scene.tree, &mut scene.store).unwrap();
         }
+        layout(scene);
         scene
             .tools
             .sync(&mut scene.tree, &mut scene.store, &mut [mount])
@@ -932,12 +962,7 @@ fn split_pane_container_diagnostics_track_settled_metrics_collapse_and_clip() {
     assert!(wide[0].issues.is_empty());
     assert!(wide[1].issues.is_empty());
 
-    scene
-        .tree
-        .node_mut(split)
-        .unwrap()
-        .edit_style(|style| style.width = Length::Px(100.0))
-        .unwrap();
+    assert!(scene.store.set(span, UiValue::Length(Length::Px(100.0))));
     settle(&mut scene, &mut mount);
     let narrow: Vec<_> = scene.tools.container_diagnostics(&scene.tree).collect();
     assert_eq!(narrow[1].layout_metrics[..2], [0.0, 40.0]);
@@ -946,6 +971,7 @@ fn split_pane_container_diagnostics_track_settled_metrics_collapse_and_clip() {
     assert!(narrow[1].issues.contains(&LayoutIssue::ZeroSize {
         axes: [true, false]
     }));
+    assert_eq!(narrow[1].flex_shrink, 1.0);
     assert!(narrow[1].issues.contains(&LayoutIssue::FlexShrink {
         parent: split,
         axis: 0

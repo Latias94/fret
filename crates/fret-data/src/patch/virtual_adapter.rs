@@ -353,6 +353,11 @@ impl VirtualAdapters {
         self.entries.get(id)?.snapshot.as_ref()
     }
 
+    /// Returns the last published provider revision, including after removal.
+    pub fn last_revision(&self, id: &str) -> Option<VirtualRevision> {
+        self.entries.get(id).map(|entry| entry.revision)
+    }
+
     /// Captures a key for persistence or reveal, including a key outside the realized window.
     pub fn lease_key(
         &mut self,

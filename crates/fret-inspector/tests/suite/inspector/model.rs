@@ -3,39 +3,41 @@ use fret_base::{BaseRuntime, CONTROL_TAGS, PartId, WriteOutcome};
 use fret_core::{
     PointerButton, PointerId, input::PointerPhase, layout::RootSizing, value::VectorChannel,
 };
-use fret_data::{
-    asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
-    frame::PublishedAction,
+use fret_data::{UiBlueprint, frame::PublishedAction};
+use fret_inspector::{
+    FieldDraft,
+    color::{ColorPicker, ColorPickerController, ColorPickerEvent, ColorPickerParts},
 };
+use std::{fs, path::Path};
 
-pub(super) const SKIN: &str = r#"@fret(1)
-extern readonly selection: InspectorModel = "selection"
+const MODEL_TYPES: &str = include_str!("../../fixtures/inspector_model.fret");
+
+pub(super) const SKIN: &str = r#"
+extern readonly selection: InspectorModel
+extern readonly rows: List<InspectorRow>
 action edit(InspectorEditRequest) = "edit"
-template Main {
-    reflection_inspector &panel {
-        key: "panel"
-        model: selection
-        edit-request: edit
-        box @part(sections) {
-            for row in (&panel.rows) key (row.id) {
+
+export component Main() {
+    reflection_inspector &panel(model: selection, rows: rows, edit_request: "edit") {
+        col(w: 600dp) as part sections {
+            for row in rows key row.id {
                 text(row.label)
-                for channel, idx in (row.channels) key (channel.id) @bounded(max: 4) {
-                    text(f"{channel.label}: {match (channel.value) {
-                        Same(n) => f"{n:.1}",
-                        SameNull => "unset",
-                        Mixed => "mixed",
-                        Unavailable(reason) => reason,
+                for channel, idx in row.channels key channel.id {
+                    text(f"{channel.label}: {match channel.value {
+                        .Same(n) => f"{n:.1}",
+                        .SameNull => "unset",
+                        .Mixed => "mixed",
+                        .Unavailable(reason) => reason,
                     }}")
-                    if (channel.driven) {
+                    if channel.driven {
                         text(f"{row.label}: driven")
                     }
-                    if (channel.read_only_reason != null) {
-                        text(channel.read_only_reason ?? "")
+                    if let reason = channel.read_only_reason {
+                        text(reason)
                     }
-                    if (channel.editable) {
-                        button("Edit") {
-                            test-id: row.in_favorites == true ? f"Favorite {row.label}/{idx}" : f"{row.label}/{idx}"
-                            on click => emit edit({ channel: channel.id, value: 12.0 })
+                    if channel.editable {
+                        button(value: "Edit", test_id: row.in_favorites ? f"Favorite {row.label}/{idx}" : f"{row.label}/{idx}") {
+                            on click => emit edit({ channel: channel.id, number: 12.0 })
                         }
                     }
                 }
@@ -44,6 +46,94 @@ template Main {
     }
 }
 "#;
+
+pub(super) fn model_source(body: &str) -> String {
+    format!("{MODEL_TYPES}\n{body}")
+}
+
+pub(super) fn initialize_rows(store: &mut DataStore) -> fret_data::PathId {
+    let rows = store.path("rows");
+    assert!(store.set(rows, UiValue::List([].into())));
+    rows
+}
+
+const STUDIO_APP_MANIFEST: &str = r#"
+[package]
+name = "inspector_test"
+version = "1.0.0"
+role = "app"
+entry = "src/main.fret"
+
+[dependencies]
+"@fret_ui/studio" = { path = "../registries/fret-ui-studio" }
+"#;
+
+const STUDIO_APP: &str = r#"
+extern readonly selection: InspectorModel
+extern readonly rows: List<InspectorRow>
+extern readonly studio_model: StudioModel
+
+action edit(StudioEditRequest) = "edit"
+action revert(String) = "revert"
+action color_preview(StudioColorEdit) = "color_preview"
+action color_edit(StudioColorEdit) = "color_edit"
+
+export component Main() {
+    reflection_inspector &panel(model: selection, rows: rows, studio_model: studio_model, edit_request: "edit", revert_request: "revert", color_preview_request: "color_preview", color_edit_request: "color_edit") {
+        PropertyInspector(model: studio_model, w: 1000dp, h: 1000dp) @theme(apply: [studio_dark, compact]) {
+            on edit(request) => emit edit(request)
+            on revert_override(path) => emit revert(path)
+            on color_preview(request) => emit color_preview(request)
+            on color_edit(request) => emit color_edit(request)
+        }
+    }
+}
+"#;
+
+fn studio_blueprint() -> UiBlueprint {
+    fn collect(workspace: &Path, dir: &str, extension: &str, files: &mut Vec<(String, Vec<u8>)>) {
+        let entries = fs::read_dir(workspace.join(dir)).unwrap();
+        for entry in entries {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let name = format!("{dir}/{}", entry.file_name().to_str().unwrap());
+            if entry.file_type().unwrap().is_dir() {
+                collect(workspace, &name, extension, files);
+            } else if path.extension().is_some_and(|ext| ext == extension) {
+                files.push((name, fs::read(path).unwrap()));
+            }
+        }
+    }
+
+    let types = MODEL_TYPES.strip_prefix("@fret(1)").unwrap();
+    let source = format!(
+        "@fret(1)\nimport {{ PropertyInspector, InspectorModel as StudioModel, InspectorEditRequest as StudioEditRequest, InspectorColorEdit as StudioColorEdit, studio_dark, compact }} from \"@fret_ui/studio\"\n{types}\n{STUDIO_APP}"
+    );
+    let mut files = vec![
+        (
+            "app/fret.toml".into(),
+            STUDIO_APP_MANIFEST.as_bytes().to_vec(),
+        ),
+        ("app/src/main.fret".into(), source.into_bytes()),
+    ];
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for package in ["registries/fret-ui-studio", "registries/fret-ui-icons"] {
+        let manifest = format!("{package}/fret.toml");
+        files.push((
+            manifest.clone(),
+            fs::read(workspace.join(manifest)).unwrap(),
+        ));
+        collect(&workspace, &format!("{package}/src"), "fret", &mut files);
+    }
+    collect(
+        &workspace,
+        "registries/fret-ui-icons/assets/icons",
+        "svg",
+        &mut files,
+    );
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    UiBlueprint::from_package_files("app", files).unwrap()
+}
 
 struct StudioInspector {
     tree: UiTree,
@@ -65,52 +155,27 @@ impl StudioInspector {
     }
 
     fn with_favorites(favorites: &[&str]) -> Self {
-        let mut assets = MemoryAssetProvider::default();
-        for (path, bytes) in [
-            ("test.fret", &br#"@fret(1)
-                import "@fret-ui/studio/components/workbench_inspector.fret"
-                import "@fret-ui/studio/themes/dark.fret"
-                action edit(InspectorEditRequest)
-                template Main {
-                    PropertyInspector(model: { document: 5u64, targets: [1u64, 2u64] }, edit_request: edit) {
-                        root { width: 1000px; height: 1000px }
-                    }
-                }
-            "#[..]),
-            ("@fret-ui/studio/components/workbench_inspector.fret", &include_bytes!("../../../../../registries/fret-ui-studio/components/workbench_inspector.fret")[..]),
-            ("@fret-ui/studio/components/workbench_color_picker.fret", &include_bytes!("../../../../../registries/fret-ui-studio/components/workbench_color_picker.fret")[..]),
-            ("@fret-ui/studio/components/color_picker_popover.fret", &include_bytes!("../../../../../registries/fret-ui-studio/components/color_picker_popover.fret")[..]),
-            ("@fret-ui/studio/components/scrub_number.fret", &include_bytes!("../../../../../registries/fret-ui-studio/components/scrub_number.fret")[..]),
-            ("@fret-ui/studio/components/property_row.fret", &include_bytes!("../../../../../registries/fret-ui-studio/components/property_row.fret")[..]),
-            ("@fret-ui/studio/themes/dark.fret", &include_bytes!("../../../../../registries/fret-ui-studio/themes/dark.fret")[..]),
-            ("@fret-ui/icons/index.fret", &include_bytes!("../../../../../registries/fret-ui-icons/index.fret")[..]),
-        ] {
-            assets.insert(path, AssetBytes::Static(bytes)).unwrap();
-        }
-        let LoadOutcome::Ready(blueprint) =
-            load_blueprint(&mut assets, &AssetUri::new("test.fret").unwrap()).unwrap()
-        else {
-            panic!("expected the Studio registry to load");
-        };
+        let blueprint = studio_blueprint();
         let mut tags = CONTROL_TAGS.to_vec();
-        tags.push(ModelInspectorParts::TAG_SPEC);
+        tags.extend([ModelInspectorParts::TAG_SPEC, ColorPickerParts::STUDIO_TAG]);
         let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+        initialize_rows(&mut store);
+        let selection = store.path("selection");
+        let model = InspectorModel {
+            document: DOCUMENT,
+            targets: vec![A, B],
+        };
+        assert!(store.set(selection, model.to_value()));
+        let studio = store.path("studio_model");
+        let mut initial_model = model.to_value().as_object().unwrap().clone();
+        initial_model.insert("groups".into(), UiValue::List([].into()));
+        assert!(store.set(studio, UiValue::from(initial_model)));
         let mount = blueprint
             .compile(&tags)
             .unwrap()
-            .mount(
-                &mut tree,
-                &mut store,
-                "Main",
-                fret_data::patch::MountOptions {
-                    track_changes: true,
-                    ..Default::default()
-                },
-            )
+            .mount(&mut tree, &mut store, "Main", tracked_mount())
             .unwrap();
-        let panel = tree
-            .find_by_key(mount.root(), "property-inspector")
-            .unwrap();
+        let panel = mount.named_node("panel").unwrap();
         let parts = ModelInspectorParts::attach(&tree, &store, &mount, panel).unwrap();
         let mut inspector = InspectorController::default();
         inspector.set_favorites(SchemaId("Entry".into()), favorites.iter().copied());
@@ -251,6 +316,256 @@ impl StudioInspector {
 }
 
 #[test]
+fn studio_color_tracks_preview_cancel_and_commit_one_multi_target_undo() {
+    let mut ui = StudioInspector::new();
+    let before = [
+        Color::from_linear(0.8, 0.2, 0.1, 0.4),
+        Color::from_linear(0.2, 0.6, 0.3, 0.7),
+    ];
+    for (id, color) in [A, B].into_iter().zip(before) {
+        ui.entries
+            .0
+            .get_mut(&target(id))
+            .unwrap()
+            .values
+            .insert("tint", color.into());
+    }
+    ui.refresh();
+    let published_colors = |ui: &StudioInspector| {
+        [A, B].map(|id| ui.entries.0[&target(id)].values["tint"].as_color().unwrap())
+    };
+    let (control, trigger, content) = ui
+        .mount
+        .live_nodes()
+        .find_map(|node| {
+            if ui.mount.tag(node) != Some("popover") {
+                return None;
+            }
+            let control = ui.base.control(node)?;
+            let state = ui.base.state(control)?;
+            let trigger = state.part(PartId("trigger"))?;
+            (ui.tree.semantic_node(trigger)?.label.as_deref() == Some("Tint")).then_some((
+                control,
+                trigger,
+                state.part(PartId("content"))?,
+            ))
+        })
+        .unwrap();
+    let root = ui
+        .mount
+        .live_nodes()
+        .find(|&node| {
+            ui.mount.tag(node) == Some(ColorPickerParts::STUDIO_TAG.tag)
+                && std::iter::successors(ui.tree.parent(node), |&node| ui.tree.parent(node))
+                    .any(|node| node == content)
+        })
+        .unwrap();
+    let studio_model = ui
+        .store
+        .public_value(ui.store.find_path("studio_model").unwrap())
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let tint_row = studio_model["groups"]
+        .as_list()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group.as_object().unwrap()["fields"].as_list().unwrap())
+        .map(|field| field.as_object().unwrap())
+        .find(|field| field["path"].as_str() == Some("tint"))
+        .unwrap();
+    assert_eq!(
+        ui.mount.authored_row_key(&ui.store, root),
+        tint_row["id"].as_u64()
+    );
+    let center = |tree: &UiTree, node| {
+        let rect = tree.visual_bounds(node).unwrap();
+        [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
+    };
+    let _ = ui.tree.scroll_into_view(ui.mount.root(), trigger);
+    ui.layout();
+    let surface = ui.mount.root();
+    let point = center(&ui.tree, trigger);
+    assert!(ui.tree.overlay_anchor_bounds(surface, trigger).is_some());
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        ui.base.dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            surface,
+            phase.at(PointerId::Mouse, point),
+            Default::default(),
+        );
+    }
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    ui.layout();
+    assert_eq!(
+        ui.base.state(control).unwrap().accepted_value(),
+        &true.into()
+    );
+    assert_eq!(ui.tree.layer_surface(content), Some(surface));
+    let mut picker = ColorPickerController::attach(
+        &mut ui.tree,
+        &mut ui.store,
+        &ui.mount,
+        root,
+        ColorPicker::new(before[0]).unwrap(),
+    )
+    .unwrap();
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    ui.layout();
+    let plane = ui
+        .mount
+        .live_nodes()
+        .find(|&node| {
+            ui.mount.part(node) == Some("plane")
+                && std::iter::successors(ui.tree.parent(node), |&node| ui.tree.parent(node))
+                    .any(|node| node == root)
+        })
+        .unwrap();
+    let start = center(&ui.tree, plane);
+    let end = [start[0] + 12.0, start[1] + 10.0];
+    assert_eq!(ui.tree.hit_test(ui.mount.root(), start), Some(plane));
+    let mut dispatch = |ui: &mut StudioInspector, event: InputEvent| {
+        let surface = ui.mount.root();
+        let mut response = ui.base.dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            surface,
+            event.clone(),
+            Default::default(),
+        );
+        picker
+            .handle_input(&mut ui.tree, &mut ui.store, surface, &event, &mut response)
+            .unwrap();
+        let edits: Vec<_> = picker
+            .drain_events()
+            .filter_map(|event| match event {
+                ColorPickerEvent::Edit(edit) => Some(edit),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !edits.is_empty(),
+            "no picker edit for {event:?}, target {:?}",
+            response.target
+        );
+        for edit in edits {
+            assert!(picker.dispatch_authored_edit(
+                &mut ui.tree,
+                &ui.mount,
+                edit,
+                ChangeSource::Mouse,
+                response.seat
+            ));
+        }
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap()
+            .actions;
+        assert!(
+            actions.iter().all(|published| {
+                let expected = if published.edit_phase() == Some(EditPhase::Commit) {
+                    "color_edit"
+                } else {
+                    "color_preview"
+                };
+                matches!(&published.action, UiAction::Trigger { action, .. }
+                if ui.store.action_interner().resolve(*action) == Some(expected))
+            }),
+            "{actions:?}"
+        );
+        actions
+    };
+    for terminal in [EditPhase::Cancel, EditPhase::Commit] {
+        let preview = dispatch(
+            &mut ui,
+            PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, start),
+        );
+        assert_eq!(
+            preview
+                .iter()
+                .map(PublishedAction::edit_phase)
+                .collect::<Vec<_>>(),
+            [Some(EditPhase::Begin), Some(EditPhase::Live)]
+        );
+        for action in &preview {
+            assert_eq!(ui.deliver(action), InspectorAction::Handled);
+        }
+        let move_event = PointerPhase::Move([12.0, 10.0]).at(PointerId::Mouse, end);
+        let preview = dispatch(&mut ui, move_event);
+        for action in &preview {
+            assert_eq!(ui.deliver(action), InspectorAction::Handled);
+        }
+        let view = ui.inspector.view();
+        let tint = view
+            .sections
+            .iter()
+            .flat_map(|section| &section.fields)
+            .find(|field| field.meta.path == "tint")
+            .unwrap();
+        assert_eq!(tint.value, Consensus::Mixed);
+        let Some(FieldDraft {
+            mode: EditMode::Absolute(UiValue::Color(draft)),
+            ..
+        }) = &tint.draft
+        else {
+            panic!("expected a color preview draft")
+        };
+        let draft = *draft;
+        assert_eq!(published_colors(&ui), before);
+        assert_eq!(ui.history.undo_len(), 0);
+        let event = if terminal == EditPhase::Cancel {
+            InputEvent::PointerCancel {
+                id: PointerId::Mouse,
+            }
+        } else {
+            PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, end)
+        };
+        let [action]: [_; 1] = dispatch(&mut ui, event).try_into().unwrap();
+        assert_eq!(action.edit_phase(), Some(terminal));
+        let outcome = ui.deliver(&action);
+        if terminal == EditPhase::Cancel {
+            assert_eq!(outcome, InspectorAction::Handled);
+            assert_eq!(published_colors(&ui), before);
+            assert_eq!(ui.history.undo_len(), 0);
+        } else {
+            assert!(
+                matches!(outcome, InspectorAction::Applied(receipt) if receipt.applied.changes.len() == 2)
+            );
+            assert_eq!(published_colors(&ui), [draft; 2]);
+        }
+        assert!(
+            ui.inspector
+                .view()
+                .sections
+                .iter()
+                .flat_map(|section| &section.fields)
+                .find(|field| field.meta.path == "tint")
+                .unwrap()
+                .draft
+                .is_none()
+        );
+    }
+    assert_eq!(ui.history.undo_len(), 1);
+    assert!(
+        ui.history
+            .try_undo(|edits| ReflectedSink(&mut ui.entries)
+                .apply(edits[0].reversed())
+                .map(drop))
+            .unwrap()
+    );
+    assert_eq!(published_colors(&ui), before);
+}
+
+#[test]
 fn studio_favorite_scrub_uses_the_same_route_and_undo_as_the_canonical_field() {
     let mut ui = StudioInspector::with_favorites(&["position"]);
     let before = ui.positions();
@@ -269,12 +584,9 @@ fn studio_favorite_scrub_uses_the_same_route_and_undo_as_the_canonical_field() {
     let projected_drafts = |ui: &StudioInspector| {
         let rows = ui
             .store
-            .inspect_paths(usize::MAX)
-            .find_map(|(_, name, value)| {
-                name.ends_with(":&property_inspector.rows")
-                    .then_some(value)?
-                    .and_then(UiValue::as_list)
-            })
+            .public_value(ui.parts.rows())
+            .unwrap()
+            .as_list()
             .unwrap();
         rows.iter()
             .filter_map(|row| {
@@ -302,12 +614,28 @@ fn studio_favorite_scrub_uses_the_same_route_and_undo_as_the_canonical_field() {
             else {
                 panic!("expected a favorite row request");
             };
-            assert!(
-                payload.as_object().unwrap()["channel"]
-                    .as_str()
-                    .unwrap()
-                    .contains("/favorite/")
-            );
+            let studio = ui
+                .store
+                .public_value(ui.store.find_path("studio_model").unwrap())
+                .unwrap()
+                .as_object()
+                .unwrap();
+            let favorite = studio["groups"]
+                .as_list()
+                .unwrap()
+                .iter()
+                .find_map(|group| {
+                    let group = group.as_object()?;
+                    (group["label"].as_str() == Some("Favorites")).then_some(group)
+                })
+                .unwrap();
+            let field = favorite["fields"].as_list().unwrap()[0]
+                .as_object()
+                .unwrap();
+            let channel = field["channels"].as_list().unwrap()[1].as_object().unwrap();
+            let payload = payload.as_object().unwrap();
+            assert_eq!(payload["field"], field["id"]);
+            assert_eq!(payload["channel"], channel["id"]);
         }
         ui.scrub(300.0, 500.0);
         assert_eq!(
@@ -322,7 +650,7 @@ fn studio_favorite_scrub_uses_the_same_route_and_undo_as_the_canonical_field() {
         assert_eq!(drafts[0], drafts[1]);
         let draft = drafts[0].as_object().unwrap();
         assert_eq!(draft["mode"].as_str(), Some("relative_delta"));
-        assert_eq!(draft["value"].as_f64(), Some(5.0));
+        assert_eq!(draft["number"].as_f64(), Some(5.0));
         let actions = if terminal == EditPhase::Cancel {
             ui.dispatch(InputEvent::PointerCancel {
                 id: PointerId::Mouse,
@@ -562,38 +890,52 @@ fn native_descriptor_owns_model_rows_and_edit_requests() {
         "InspectorModel"
     );
     assert_eq!(
-        descriptor.value_output("rows").unwrap().kind,
+        descriptor.effective_property("rows").unwrap().kind,
         "List<InspectorRow>"
     );
     assert_eq!(
-        descriptor.effective_property("edit-request").unwrap().kind,
-        "Action<InspectorEditRequest>"
+        descriptor.effective_property("edit_request").unwrap().kind,
+        "String"
     );
     let mut catalog = fret_data::schema::DescriptorCatalog::default();
     catalog.register(descriptor).unwrap();
-    parse_blueprint(SKIN)
+    parse_blueprint(&model_source(SKIN))
         .unwrap()
         .compile_with_descriptor_catalog(&catalog, &[("fret-inspector", tag)])
         .unwrap();
     for source in [
-        SKIN.replace("model: selection", ""),
-        SKIN.replace("model: selection", "model <=> selection")
-            .replace("extern readonly selection", "extern selection"),
-        SKIN.replace(
-            "extern readonly selection: InspectorModel",
-            "extern readonly selection: String",
-        ),
-        SKIN.replace("edit-request: edit", "edit-request: wrong")
+        SKIN.replace("number: 12.0", "number: \"wrong\""),
+        SKIN.replace("number: 12.0", "channel: true"),
+        SKIN.replace("selection: InspectorModel", "selection: Consensus<Number?>")
             .replace(
-                "action edit(",
-                "action wrong(String) = \"wrong\"\naction edit(",
+                "model: selection",
+                "model: { document: selection, targets: [] }",
             ),
-        SKIN.replace(
-            "extern readonly selection: InspectorModel",
-            "extern readonly selection: Consensus<Number?>",
-        ),
     ] {
-        assert!(parse_blueprint(&source).unwrap().compile(&[tag]).is_err());
+        assert!(parse_blueprint(&model_source(&source)).is_err());
+    }
+    for source in [
+        SKIN.replace("model: selection, ", ""),
+        SKIN.replace("model: selection", "model: \"wrong\""),
+        SKIN.replace("edit_request: \"edit\"", "edit_request: 1"),
+    ] {
+        let mut store = DataStore::new();
+        let selection = store.path("selection");
+        let model = InspectorModel {
+            document: DOCUMENT,
+            targets: vec![A],
+        };
+        assert!(store.set(selection, model.to_value()));
+        initialize_rows(&mut store);
+        let blueprint = parse_blueprint(&model_source(&source)).unwrap();
+        assert!(
+            blueprint
+                .compile(&[tag])
+                .unwrap()
+                .mount(&mut UiTree::new(), &mut store, "Main", tracked_mount())
+                .is_err(),
+            "{source}"
+        );
     }
 }
 
@@ -602,6 +944,7 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let selection = store.path("selection");
+    initialize_rows(&mut store);
     let model = InspectorModel {
         document: DOCUMENT,
         targets: vec![A, B],
@@ -624,13 +967,13 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
         .values
         .remove("offset");
     entries.0.get_mut(&target(B)).unwrap().tint_locked = true;
-    let mut mount = parse_blueprint(SKIN)
+    let mut mount = parse_blueprint(&model_source(SKIN))
         .unwrap()
         .compile(&[ModelInspectorParts::TAG_SPEC])
         .unwrap()
-        .mount(&mut tree, &mut store, "Main", Default::default())
+        .mount(&mut tree, &mut store, "Main", tracked_mount())
         .unwrap();
-    let panel = tree.find_by_key(mount.root(), "panel").unwrap();
+    let panel = mount.named_node("panel").unwrap();
     let mut parts = ModelInspectorParts::attach(&tree, &store, &mount, panel).unwrap();
     let mut controller = InspectorController::default();
     controller.set_favorites(SchemaId("Entry".into()), ["tint", "rotation", "position"]);
@@ -641,19 +984,11 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
     parts
         .publish(&mut controller, &entries, &mut tree, &mut store, &mut mount)
         .unwrap();
-    assert!(mount.local_path(mount.root_instance(), "rows").is_none());
+    assert!(mount.state_path(None, "rows").is_none());
 
-    let button = |tree: &UiTree, mount: &MountedBlueprint, id| {
-        mount
-            .live_nodes()
-            .find(|&node| {
-                tree.semantic_node(node)
-                    .is_some_and(|semantics| semantics.test_id.as_deref() == Some(id))
-            })
-            .unwrap()
-    };
-    let x = button(&tree, &mount, "Position/0");
-    let y = button(&tree, &mount, "Favorite Position/1");
+    let button = |id| node_with_test_id(&mount, &store, id).unwrap();
+    let x = button("Position/0");
+    let y = button("Favorite Position/1");
     let labels: Vec<_> = mount
         .live_nodes()
         .filter_map(|node| mount.active_prop(&store, node, "value"))
@@ -668,29 +1003,44 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
     assert!(labels.contains(&"R: 2.0".into()));
     assert!(labels.contains(&"Locked by permissions".into()));
     assert!(!mount.live_nodes().any(|node| {
-        tree.semantic_node(node).is_some_and(|semantics| {
-            matches!(
-                semantics.test_id.as_deref(),
-                Some(
-                    "Optional UV/0"
-                        | "UV/0"
-                        | "Rotation/0"
-                        | "Tint/0"
-                        | "Favorite Rotation/0"
-                        | "Favorite Tint/0"
+        mount
+            .active_prop(&store, node, "test_id")
+            .is_some_and(|test_id| {
+                matches!(
+                    test_id.as_str(),
+                    Some(
+                        "Optional UV/0"
+                            | "UV/0"
+                            | "Rotation/0"
+                            | "Tint/0"
+                            | "Favorite Rotation/0"
+                            | "Favorite Tint/0"
+                    )
                 )
-            )
-        })
+            })
     }));
-    assert!(!mount.publish_typed_controller_output(&mut store, panel, "rows", &UiValue::Null));
+    assert!(!store.set(parts.rows(), UiValue::Null));
+    assert!(mount.host_action("edit").is_some());
     for node in [x, y] {
+        assert!(
+            mount
+                .request_route(&tree, &store, node, &EventKind::Click)
+                .is_some()
+        );
         assert!(tree.trigger(node, &EventKind::Click, ChangeSource::Keyboard));
     }
+    assert_eq!(tree.queued_authored_input().0.len(), 2);
+    assert!(
+        tree.queued_authored_input()
+            .0
+            .iter()
+            .all(|(_, event)| event.input_is_current(&tree))
+    );
     let requests = store
         .publish_frame(&mut tree, [&mut mount])
         .unwrap()
         .actions;
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 2, "{requests:?}");
     for request in &requests {
         let result = parts.handle_action(
             &mut controller,
@@ -742,27 +1092,23 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
 
 #[test]
 fn typed_property_inspector_color_and_revert_override_apply_to_every_target() {
-    let skin = r#"@fret(1)
-        extern readonly selection: InspectorModel = "selection"
+    let skin = r#"
+        extern readonly selection: InspectorModel
+        extern readonly rows: List<InspectorRow>
         action edit(InspectorEditRequest) = "edit"
-        template PropertyInspector {
-            reflection_inspector &panel {
-                key: "panel"
-                model: selection
-                edit-request: edit
-                box @part(sections) {
-                    for row in (&panel.rows) key (row.id) {
-                        if (row.path == "tint" && row.scalar.kind == "color" && row.scalar.editable) {
-                            button("Set tint") {
-                                key: "set-tint"
+        export component PropertyInspector() {
+            reflection_inspector &panel(model: selection, rows: rows, edit_request: "edit") {
+                col as part sections {
+                    for row in rows key row.id {
+                        if row.path == "tint" && row.scalar.kind == "color" && row.scalar.editable {
+                            button(value: "Set tint", test_id: "set_tint") {
                                 on click => emit edit({ channel: row.scalar.id, color: #ff0000 })
                             }
                         }
-                        if (row.path == "weight") {
-                            text(row.override_state) { key: "override-state" }
-                            if (row.override_state == "overridden") {
-                                button("Revert weight") {
-                                    key: "revert-weight"
+                        if row.path == "weight" {
+                            text(row.override_state, test_id: "override_state")
+                            if row.override_state == "overridden" {
+                                button(value: "Revert weight", test_id: "revert_weight") {
                                     on click => emit edit({ op: "revert_override", path: row.path })
                                 }
                             }
@@ -774,6 +1120,7 @@ fn typed_property_inspector_color_and_revert_override_apply_to_every_target() {
     "#;
     let (mut tree, mut store) = (UiTree::new(), DataStore::new());
     let selection = store.path("selection");
+    initialize_rows(&mut store);
     assert!(
         store.set(
             selection,
@@ -788,30 +1135,25 @@ fn typed_property_inspector_color_and_revert_override_apply_to_every_target() {
         (target(A), Entry::new()),
         (target(B), Entry::new()),
     ]));
-    let mut mount = parse_blueprint(skin)
+    let mut mount = parse_blueprint(&model_source(skin))
         .unwrap()
         .compile(&[ModelInspectorParts::TAG_SPEC])
         .unwrap()
-        .mount(
-            &mut tree,
-            &mut store,
-            "PropertyInspector",
-            Default::default(),
-        )
+        .mount(&mut tree, &mut store, "PropertyInspector", tracked_mount())
         .unwrap();
-    let panel = tree.find_by_key(mount.root(), "panel").unwrap();
+    let panel = mount.named_node("panel").unwrap();
     let mut parts = ModelInspectorParts::attach(&tree, &store, &mount, panel).unwrap();
     let mut controller = InspectorController::default();
     parts
         .publish(&mut controller, &entries, &mut tree, &mut store, &mut mount)
         .unwrap();
-    let state = tree.find_by_key(mount.root(), "override-state").unwrap();
+    let state = node_with_test_id(&mount, &store, "override_state").unwrap();
     assert_eq!(
         mount.active_prop(&store, state, "value"),
         Some("overridden".into())
     );
-    for key in ["set-tint", "revert-weight"] {
-        let button = tree.find_by_key(mount.root(), key).unwrap();
+    for key in ["set_tint", "revert_weight"] {
+        let button = node_with_test_id(&mount, &store, key).unwrap();
         assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Keyboard));
         let [request]: [_; 1] = store
             .publish_frame(&mut tree, [&mut mount])
@@ -847,29 +1189,30 @@ fn typed_property_inspector_color_and_revert_override_apply_to_every_target() {
         mount.active_prop(&store, state, "value"),
         Some("inherited".into())
     );
-    assert!(tree.find_by_key(mount.root(), "revert-weight").is_none());
+    assert!(node_with_test_id(&mount, &store, "revert_weight").is_none());
 }
 
 #[test]
 fn inspector_attachment_publishes_flat_rows_for_an_authored_skin() {
-    let source = parse_blueprint(
+    let source = compile_skin(
         r#"@fret(1)
-        template Main {
+        extern ledger_rows: List<InspectorFieldRow>
+        export component Main() {
             state query: String = ""
-            state rows: List<InspectorFieldRow>? = null
-            reflection_inspector &panel {
-                text_input &filter @part(filter) { value <=> query using change }
-                box @part(sections) {}
+            reflection_inspector &panel(rows: ledger_rows) {
+                col {
+                    text_input &filter(value <=> query using .change) as part filter
+                    col as part sections
+                }
             }
         }"#,
-    )
-    .unwrap();
+    );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
+    let rows = store.path("ledger_rows");
+    assert!(store.set(rows, UiValue::List([].into())));
     let mut mount = source
-        .compile(&[InspectorParts::TAG_SPEC])
-        .unwrap()
-        .mount(&mut tree, &mut store, "Main", Default::default())
+        .mount(&mut tree, &mut store, "Main", tracked_mount())
         .unwrap();
     let panel = mount
         .live_nodes()

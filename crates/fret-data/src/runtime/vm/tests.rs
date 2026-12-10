@@ -487,7 +487,7 @@ fn mod_sdr_limits_straight_color_channels_with_partial_alpha() {
         let Payload::Color(result) = scope.rgba(lanes).expect("finite color") else {
             panic!("expected RGBA");
         };
-        assert_eq!(result, expected);
+        assert_eq!(result.premultiplied(), expected);
     }
 }
 

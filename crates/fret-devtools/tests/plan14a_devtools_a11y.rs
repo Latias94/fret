@@ -13,56 +13,7 @@ use fret_devtools::{
 };
 use fret_render::DrawList;
 
-const SKIN: &str = r#"
-    @fret(1)
-
-    template Panel {
-        state view: String = "elements"
-        state elements: Value = null
-        state element_query: String = ""
-        state cascade: Value = null
-        state store_model: Value = null
-        state store_query: String = ""
-        state store_draft: String = ""
-        state events: Value = null
-        state perf: Value = null
-        devtools_panel {
-            box @part(elements) {
-                host_slot &rows @part(element-rows) {
-                    key: "rows"
-                    scroll-axis: "vertical"
-                    width: 180px
-                    height: 64px
-                }
-                box &details @part(accessibility-details) {
-                    key: "details"
-                    text {
-                        value: elements.accessibility.role ?? ""
-                    }
-                }
-            }
-            box @part(cascade)
-            box @part(store)
-            box @part(events)
-            box @part(perf) {
-                box @part(perf-plot)
-            }
-        }
-    }
-    template Row {
-        state label: String = ""
-        state depth: Int = 0
-        state branch: Bool = false
-        state expanded: Bool = false
-        state selected: Bool = false
-        devtools_element {
-            height: 20px
-            text @part(item) {
-                value: label
-            }
-        }
-    }
-"#;
+const SKIN: &str = include_str!("fixtures/accessible_panel.fret");
 
 struct Scene {
     tree: UiTree,
@@ -102,15 +53,11 @@ impl Scene {
     }
 
     fn open(&mut self, source: &str) {
-        self.open_skin(source, "Panel", "Row");
-    }
-
-    fn open_skin(&mut self, source: &str, panel: &str, row: &str) {
         let module = parse_blueprint(source)
             .unwrap()
             .compile(DevToolsParts::TAGS)
             .unwrap();
-        let skin = DevToolsSkin::new(module, panel, row, 20.0, 4);
+        let skin = DevToolsSkin::new(module, "Panel", "Row", 20.0, 4);
         self.tools
             .open(
                 &mut self.tree,
@@ -138,11 +85,7 @@ impl Scene {
     }
 
     fn elements_path(&self) -> fret_core::PathId {
-        self.store
-            .inspect_paths(usize::MAX)
-            .find(|(_, name, _)| name.ends_with(".elements"))
-            .unwrap()
-            .0
+        self.tools.panel_state_path("elements").unwrap()
     }
 
     fn elements(&self) -> &UiValue {
@@ -249,10 +192,7 @@ fn accessibility_details_are_only_published_when_visible() {
     let mut scene = Scene::new();
     scene.open(SKIN);
     assert_ne!(scene.accessibility(), &UiValue::Null);
-    let details = scene
-        .tree
-        .find_by_key(scene.tools.root().unwrap(), "details")
-        .unwrap();
+    let details = scene.tools.panel_node("details").unwrap();
     scene.tree.set_control_hidden(details, true);
     scene.sync();
     assert_eq!(scene.accessibility(), &UiValue::Null);
@@ -271,7 +211,7 @@ fn accessibility_details_are_only_published_when_visible() {
 
     scene
         .tools
-        .set_view(&mut scene.tree, &mut scene.store, DevToolsView::Cascade)
+        .set_view(&mut scene.tree, &mut scene.store, DevToolsView::Style)
         .unwrap();
     scene.sync();
     assert_eq!(scene.elements(), &UiValue::Null);
@@ -286,42 +226,33 @@ fn accessibility_details_are_only_published_when_visible() {
 #[test]
 fn conditionally_mounted_disabled_details_rebind_and_project() {
     let skin = SKIN.replace(
-        r#"box &details @part(accessibility-details) {
-                    key: "details"
-                    text {
-                        value: elements.accessibility.role ?? ""
-                    }
+        r#"col &details(h: 20dp) as part accessibility_details {
+                    text(elements?.accessibility?.role ?? "")
                 }"#,
-        r#"if (element_query == "box") {
-                    box &details @part(accessibility-details) {
-                        key: "details"
-                        disabled: true
-                    }
+        r#"if element_query == "box" {
+                    frame &details(disabled: true) as part accessibility_details
                 }"#,
     );
     let mut scene = Scene::new();
     scene.open(&skin);
-    let panel = scene.tools.root().unwrap();
-    let query = scene
-        .store
-        .inspect_paths(usize::MAX)
-        .find(|(_, name, _)| name.ends_with(".element_query"))
-        .unwrap()
-        .0;
     assert_eq!(scene.accessibility(), &UiValue::Null);
-    let mut previous = None;
+    let mut retained = None;
     for _ in 0..2 {
+        let query = scene.tools.panel_state_path("element_query").unwrap();
         assert!(scene.store.set(query, "box".into()));
         scene.sync();
-        let details = scene.tree.find_by_key(panel, "details").unwrap();
-        assert_ne!(Some(details), previous);
+        let details = scene.tools.panel_node("details").unwrap();
+        if let Some(previous) = retained {
+            assert_eq!(details, previous);
+        }
         assert!(!scene.tree.is_available(details));
         assert_eq!(field(scene.accessibility(), "role").as_str(), Some("Box"));
+        let query = scene.tools.panel_state_path("element_query").unwrap();
         assert!(scene.store.set(query, "".into()));
         scene.sync();
-        assert!(scene.tree.kind(details).is_none());
+        assert!(!scene.tree.eligibility(details).is_painted());
         assert_eq!(scene.accessibility(), &UiValue::Null);
-        previous = Some(details);
+        retained = Some(details);
     }
 }
 
@@ -439,48 +370,11 @@ fn pick_does_not_intercept_cancelling_a_secondary_capture() {
 }
 
 #[test]
-fn host_skin_wires_pick_and_renders_accessibility_details() {
-    assert_skin_wires_pick_and_renders_accessibility_details(
-        include_str!("../../fret-host/src/session/devtools.fret"),
-        "HostDevTools",
-        "HostDevToolsRow",
-        "pick",
-        "accessibility_details",
-    );
-}
-
-#[test]
-fn studio_skin_wires_pick_and_renders_accessibility_details() {
-    let component = include_str!("../../../registries/fret-ui-studio/components/devtools.fret");
-    let studio = [
-        include_str!("../../../registries/fret-ui-studio/themes/dark.fret"),
-        component
-            .trim_start()
-            .strip_prefix("@fret(1)")
-            .expect("the Studio DevTools skin must declare @fret(1)"),
-    ]
-    .join("\n");
-    assert_skin_wires_pick_and_renders_accessibility_details(
-        &studio,
-        "DevTools",
-        "DevToolsElement",
-        "devtools_pick",
-        "devtools_accessibility_details",
-    );
-}
-
-fn assert_skin_wires_pick_and_renders_accessibility_details(
-    source: &str,
-    panel: &str,
-    row: &str,
-    pick: &str,
-    details: &str,
-) {
+fn authored_skin_wires_pick_and_renders_accessibility_details() {
     let mut scene = Scene::new();
-    scene.open_skin(source, panel, row);
-    let root = scene.tools.root().unwrap();
-    let pick = scene.tree.find_by_key(root, pick).unwrap();
-    let details = scene.tree.find_by_key(root, details).unwrap();
+    scene.open(SKIN);
+    let pick = scene.tools.panel_node("pick").unwrap();
+    let details = scene.tools.panel_node("details").unwrap();
     assert!(scene.tree.is_available(details));
     assert_eq!(field(scene.accessibility(), "role").as_str(), Some("Box"));
 

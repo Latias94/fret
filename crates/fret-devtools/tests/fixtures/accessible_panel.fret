@@ -1,0 +1,50 @@
+@fret(1)
+
+action pick() = "fret.devtools.pick"
+
+struct Numeric { value: Number }
+struct Accessibility { role: String; numeric: Numeric? = null }
+struct Elements { accessibility: Accessibility? = null }
+struct Inactive {}
+
+export component Panel() {
+    state view: String = "elements"
+    state elements: Elements? = null
+    state element_query: String = ""
+    state style: Inactive? = null
+    state store_model: Inactive? = null
+    state store_query: String = ""
+    state store_draft: String = ""
+    state events: Inactive? = null
+    state perf: Inactive? = null
+
+    devtools_panel(w: 240dp, h: 240dp, cpu_color: #eabe65, gpu_color: #83d697) {
+        col(w: 1fr, h: 1fr) {
+            col as part elements {
+                button &pick(w: 60dp, h: 20dp, a11y_label: "Pick") {
+                    on click => emit pick()
+                    text("Pick")
+                }
+                host_slot &rows(key: "rows", axis: .y, w: 180dp, h: 64dp) as part element_rows
+                col &details(h: 20dp) as part accessibility_details {
+                    text(elements?.accessibility?.role ?? "")
+                }
+            }
+            frame as part style
+            frame as part store
+            frame as part events
+            col as part perf {
+                frame(w: 180dp, h: 60dp) as part perf_plot
+            }
+        }
+    }
+}
+
+export component Row() {
+    state label: String = ""
+    state depth: Int = 0
+    state branch: Bool = false
+    state expanded: Bool = false
+    state selected: Bool = false
+    devtools_element(h: 20dp) { text(label) as part item }
+}

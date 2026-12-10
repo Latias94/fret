@@ -3,8 +3,10 @@
 mod build;
 pub(crate) mod choreography;
 pub(crate) mod events;
+mod inspection;
 mod keyboard;
 mod localize;
+mod material;
 mod motion;
 mod overlay;
 mod paint;
@@ -40,7 +42,9 @@ use crate::patch::{VirtualAdapterSnapshot, VirtualAdapters, VirtualRevision};
 use crate::{DataStore, PathId, PathPrivacy, SurfaceEnvironment, UiValue, store::StoreId};
 
 use super::{BundleError, FretBundle, ModArchive, vm};
+pub use material::BundleMaterialBinding;
 use pools::Pools;
+pub(crate) use reload::PreparedReload;
 use rom::{Binding, INVALID, QUOTA, Templates};
 
 /// Host inputs to an App mount. All paths must belong to the supplied `DataStore`.
@@ -73,6 +77,8 @@ pub struct BundleMountOptions<'a> {
     pub presentation_seat: fret_core::SeatId,
     /// Host-resolved textures, keyed by verified asset digest.
     pub textures: &'a [([u8; 16], fret_render::TextureId)],
+    /// Host material bindings matched against the App's reflected layouts by name.
+    pub materials: &'a [BundleMaterialBinding],
     /// Host snapshots for declared `@virtual` adapters, indexed by extern name.
     pub virtual_adapters: Option<&'a VirtualAdapters>,
     /// Host resource and signature policy for Mods attached to this App.
@@ -192,7 +198,35 @@ struct HostBus {
     ports: Vec<EntryPortDesc>,
     controls: Vec<ControlWrapDesc>,
     materials: Vec<MaterialParamLayout>,
+    material_bindings: BTreeMap<SmolStr, BundleMaterialBinding>,
     outputs: BTreeMap<u16, u16>,
+}
+
+fn extern_types(bundle: &FretBundle, rom: &Templates) -> Result<BTreeMap<u16, u16>, LoadError> {
+    let mut types = BTreeMap::new();
+    for id in &rom.globals {
+        let owner = &rom.owners[id];
+        let decl = &owner.records[0];
+        if decl.tag != rom::EXTERN {
+            continue;
+        }
+        let mut bindings = owner.refs(decl);
+        let binding = bindings.next().ok_or(INVALID)?;
+        let dag = bundle.dag(binding.dag).ok_or(INVALID)?;
+        let slot = binding.slot.ok_or(INVALID)?;
+        let mut sources = dag.sources();
+        let source = sources.next().ok_or(INVALID)?;
+        if bindings.next().is_some()
+            || sources.next().is_some()
+            || source.opcode != fret_loader::OP_LOAD_EXTERN
+            || source.a != slot
+            || source.ty != dag.result_ty
+            || types.insert(slot, source.ty).is_some()
+        {
+            return Err(INVALID);
+        }
+    }
+    Ok(types)
 }
 
 impl HostBus {
@@ -209,29 +243,7 @@ impl HostBus {
         let bus = bundle.host_bus().ok_or(INVALID)?;
         let entry_hash = blake3_64(entry.as_bytes());
         let mut bound = Self::default();
-        let mut extern_types = BTreeMap::new();
-        for id in &rom.globals {
-            let owner = &rom.owners[id];
-            let decl = &owner.records[0];
-            if decl.tag != rom::EXTERN {
-                continue;
-            }
-            let mut bindings = owner.refs(decl);
-            let binding = bindings.next().ok_or(INVALID)?;
-            let dag = bundle.dag(binding.dag).ok_or(INVALID)?;
-            let slot = binding.slot.ok_or(INVALID)?;
-            let mut sources = dag.sources();
-            let source = sources.next().ok_or(INVALID)?;
-            if bindings.next().is_some()
-                || sources.next().is_some()
-                || source.opcode != fret_loader::OP_LOAD_EXTERN
-                || source.a != slot
-                || source.ty != dag.result_ty
-                || extern_types.insert(slot, source.ty).is_some()
-            {
-                return Err(INVALID.into());
-            }
-        }
+        let mut extern_types = extern_types(bundle, rom)?;
         for index in 0..bus.header.extern_count as usize {
             let descriptor = bus.extern_slot(index).ok_or(INVALID)?;
             let explicitly_bound = opts
@@ -300,6 +312,16 @@ impl HostBus {
         }
         for index in 0..bus.header.material_count as usize {
             bound.materials.push(bus.material(index).ok_or(INVALID)?);
+        }
+        for binding in opts.materials {
+            binding.check_source(store)?;
+            if bound
+                .material_bindings
+                .insert(binding.name.clone(), binding.clone())
+                .is_some()
+            {
+                return Err(mount_error("E410", "duplicate host material binding"));
+            }
         }
         for i in 0..bus.header.entry_port_count as usize {
             let port = bus.entry_port(i).ok_or(INVALID)?;
@@ -380,6 +402,7 @@ struct Retained {
     exiting: bool,
     transform: bool,
     gradient: bool,
+    material: bool,
     motion: Option<Box<motion::Projection>>,
 }
 
@@ -388,6 +411,7 @@ struct NodeDefaults {
     kind: NodeKind,
     style: NodeStyle,
     semantics: Option<SemanticsNode>,
+    editor: Option<fret_core::text::TextEditConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -420,11 +444,13 @@ enum LiveBinding {
 struct Instance {
     owner: u16,
     identity: u64,
+    state_scope: usize,
     caller: Option<(usize, usize)>,
     theme_parent: Option<usize>,
     values: BTreeMap<u16, UiValue>,
     contexts: BTreeMap<u16, UiValue>,
     parameters: BTreeMap<u16, UiValue>,
+    loop_inputs: Option<build::LoopInputs>,
     handles: BTreeMap<SmolStr, NodeId>,
     provided: SmallVec<[u16; 4]>,
     host_parameters: SmallVec<[u16; 4]>,
@@ -472,19 +498,29 @@ pub struct MountedBundle {
     drag: BTreeMap<NodeId, crate::patch::configuration::DragConfig>,
     row_exits: Vec<reload::RowExit>,
     capture_properties: bool,
-    properties: BTreeMap<NodeId, Vec<(SmolStr, UiValue)>>,
+    properties: BTreeMap<NodeId, Vec<inspection::PropertySample>>,
+    control_properties: BTreeMap<NodeId, Vec<inspection::ControlProperty>>,
+    preview_properties: BTreeMap<NodeId, Vec<inspection::PropertySample>>,
+    preview_paint: Vec<fret_core::MotionSampleLease>,
+    inspected_node: Option<fret_core::OccupantId>,
+    pseudo_previews: BTreeMap<NodeId, (fret_core::OccupantId, fret_core::PseudoState)>,
     #[cfg(feature = "source")]
     pub(crate) changed_properties: BTreeSet<NodeId>,
     #[cfg(feature = "source")]
     pub(crate) reset_sessions: BTreeSet<NodeId>,
+    #[cfg(feature = "source")]
+    pub(crate) changed_parts: BTreeSet<NodeId>,
     instances: Vec<Instance>,
     port_schedule: ports::Schedule,
     event_sites: Vec<events::Site>,
     event_scope: Option<events::Scope>,
+    structural_reads: BTreeMap<WriteTarget, bool>,
     structural_paths: BTreeSet<PathId>,
     loop_revisions: BTreeMap<PathId, Option<u64>>,
     virtual_adapters: VirtualAdapters,
-    virtual_revisions: BTreeMap<SmolStr, VirtualRevision>,
+    virtual_revisions: BTreeMap<SmolStr, Option<VirtualRevision>>,
+    #[cfg(feature = "source")]
+    virtual_budgets: BTreeMap<usize, BTreeMap<SmolStr, crate::patch::WindowBudget>>,
     structure_generation: u64,
     entry: EntryInputs,
     globals: BTreeMap<u16, UiValue>,
@@ -525,6 +561,22 @@ impl std::fmt::Debug for MountedBundle {
 }
 
 impl FretBundle {
+    #[cfg(feature = "source")]
+    pub(crate) fn public_extern_types(&self) -> Result<Vec<(ExternSlotDesc, u16)>, BundleError> {
+        let rom = Templates::read(self)?;
+        let types = extern_types(self, &rom)?;
+        let bus = self.host_bus().ok_or(INVALID)?;
+        let mut externs = Vec::new();
+        for index in 0..bus.header.extern_count as usize {
+            let descriptor = bus.extern_slot(index).ok_or(INVALID)?;
+            if descriptor.flags & (EXTERN_FLAG_IS_OUTER_SECRET | EXTERN_FLAG_CONTAINS_SECRET) == 0 {
+                let slot = u16::try_from(descriptor.slot_id).map_err(|_| QUOTA)?;
+                externs.push((descriptor, *types.get(&slot).ok_or(INVALID)?));
+            }
+        }
+        Ok(externs)
+    }
+
     /// Instantiates one named App entry into the store and the retained tree.
     pub fn mount(
         &self,
@@ -535,14 +587,21 @@ impl FretBundle {
     ) -> Result<MountedBundle, BundleError> {
         store.reap_dropped_mounts();
         let mut mount = self.mount_candidate(entry, tree, store, options, None)?;
-        if let Err(error) = mount
-            .update_choreography(tree, store, false)
-            .and_then(|()| mount.activate_events(tree, store))
-        {
-            mount.forget_choreography(store);
-            let _ = tree.remove_subtree(mount.root);
-            return Err(error);
-        }
+        let events = mount.prepare_events(tree, store).and_then(|events| {
+            mount.update_choreography(tree, store, false)?;
+            Ok(events)
+        });
+        let events = match events {
+            Ok(events) => events,
+            Err(error) => {
+                mount.forget_choreography(store);
+                let _ = tree.remove_subtree(mount.root);
+                return Err(error);
+            }
+        };
+        mount.activate_events(tree, store, events, None, false);
+        mount.bind_structure_reads(store);
+        mount.observe_focus_requests(tree, store);
         mount.publish_motion_faults(store);
         Ok(mount)
     }
@@ -553,7 +612,7 @@ impl FretBundle {
         tree: &mut UiTree,
         store: &mut DataStore,
         options: BundleMountOptions<'_>,
-        previous: Option<&HostBus>,
+        previous: Option<&MountedBundle>,
     ) -> Result<MountedBundle, BundleError> {
         if self.header().role != BundleRole::App
             || options
@@ -600,7 +659,7 @@ impl FretBundle {
             store,
             options,
             &record_fields,
-            previous,
+            previous.map(|mount| &mount.bus),
         ) {
             Ok(bus) => bus,
             Err(error) => {
@@ -629,18 +688,28 @@ impl FretBundle {
             row_exits: Vec::new(),
             capture_properties: options.capture_properties,
             properties: BTreeMap::new(),
+            control_properties: BTreeMap::new(),
+            preview_properties: BTreeMap::new(),
+            preview_paint: Vec::new(),
+            inspected_node: None,
+            pseudo_previews: BTreeMap::new(),
             #[cfg(feature = "source")]
             changed_properties: BTreeSet::new(),
             #[cfg(feature = "source")]
             reset_sessions: BTreeSet::new(),
+            #[cfg(feature = "source")]
+            changed_parts: BTreeSet::new(),
             instances: Vec::new(),
             port_schedule: ports::Schedule::default(),
             event_sites: Vec::new(),
             event_scope: None,
+            structural_reads: BTreeMap::new(),
             structural_paths: BTreeSet::new(),
             loop_revisions: BTreeMap::new(),
             virtual_adapters: options.virtual_adapters.cloned().unwrap_or_default(),
             virtual_revisions: BTreeMap::new(),
+            #[cfg(feature = "source")]
+            virtual_budgets: BTreeMap::new(),
             structure_generation: 0,
             entry: EntryInputs {
                 name: SmolStr::new(entry),
@@ -690,12 +759,18 @@ impl FretBundle {
             if let Some(parent) = options.parent {
                 tree.append_child(parent, root).map_err(tree_error)?;
             }
-            mounted.instantiate(tree, store, id, options.parameters, options.input_roles)?;
+            mounted.instantiate(
+                tree,
+                store,
+                id,
+                options.parameters,
+                options.input_roles,
+                previous,
+            )?;
             mounted.install_shortcuts(tree, store)?;
             mounted.refresh(tree, store)?;
             mounted.link_choreography(tree, store)?;
             mounted.install_layout_scopes(tree, store)?;
-            mounted.observe_focus_requests(tree, store);
             Ok::<_, BundleError>(())
         })();
         if let Err(error) = result {
@@ -711,6 +786,18 @@ impl MountedBundle {
     #[cfg(feature = "source")]
     pub(crate) fn update_virtual_adapters(&mut self, adapters: &VirtualAdapters) {
         self.virtual_adapters = adapters.clone();
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn virtual_row_budget(
+        &self,
+        parent: NodeId,
+        adapter: &str,
+    ) -> Option<(usize, usize)> {
+        let index = self.nodes.iter().position(|node| node.node == parent)?;
+        let budget = self.virtual_budgets.get(&index)?.get(adapter)?;
+        (budget.columns.is_none() && budget.frozen_rows == 0)
+            .then_some((budget.rows.min(budget.cells), budget.overscan))
     }
 
     #[cfg(feature = "source")]
@@ -735,15 +822,6 @@ impl MountedBundle {
         self.nodes
             .iter()
             .any(|node| node.node == id && node.host_container)
-    }
-
-    /// Returns the last published public value for a property on a tracked node or host control.
-    pub fn active_property(&self, id: NodeId, name: &str) -> Option<&UiValue> {
-        let name = style::property_key(self.tag(id)?, name);
-        self.properties
-            .get(&id)?
-            .iter()
-            .find_map(|(key, value)| (key == &name).then_some(value))
     }
 
     /// Returns the retained root of the component instance.
@@ -801,6 +879,11 @@ impl MountedBundle {
     /// Reflected material parameter layouts of the verified App.
     pub fn material_layouts(&self) -> &[MaterialParamLayout] {
         &self.bus.materials
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn material_bindings(&self) -> impl Iterator<Item = &BundleMaterialBinding> {
+        self.bus.material_bindings.values()
     }
 
     /// Returns the controller or primitive tag attached to a live authored node.
@@ -905,6 +988,18 @@ impl MountedBundle {
     /// as doing so clears Mod quota diagnostics before `flush` runs.
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), BundleError> {
         self.check_owner(tree, store)?;
+        let prepared = self.prepare_structure(tree, store, None, self.environment, false)?;
+        self.flush_admitted(tree, store, prepared.map(|prepared| *prepared))
+    }
+
+    pub(crate) fn flush_admitted(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        prepared: Option<PreparedReload>,
+    ) -> Result<(), BundleError> {
+        self.release_preview_paint(tree);
+        store.sync_material_paint(tree);
         tree.begin_frame();
         let mut rolled_back = 0;
         for layer in &mut self.mods {
@@ -917,9 +1012,12 @@ impl MountedBundle {
         if rolled_back != 0 {
             self.compact_mods(rolled_back)?;
         }
-        if self.refresh_structure(tree, store)? {
+        if let Some(prepared) = prepared {
+            self.publish_reconciliation(prepared, tree, store)?;
+            self.reap_row_exits(tree, store);
             return Ok(());
         }
+        self.reap_row_exits(tree, store);
         self.refresh_values(tree, store)?;
         self.update_choreography(tree, store, false)?;
         self.publish_nodes(tree, store)?;

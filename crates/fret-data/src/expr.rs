@@ -285,6 +285,9 @@ impl CompiledExpr {
     accessors! {
         /// Creates an expression with a constant value and no dependencies.
         pub fn literal(value: UiValue) -> Self = Self::stack(smallvec![Literal(value)]);
+        /// Formats consecutive segments and tracks the combined dependencies.
+        pub fn interpolate(segments: impl IntoIterator<Item = Self>) -> Self =
+            Format(ExprCode(Program::pack(segments.into_iter().map(Self::into_operand).collect(), (), false)));
         pub(crate) fn constant(&self) -> Option<&UiValue> = {
             let StackOps(code) = self else { return None };
             let [Literal(value)] = code.0.ops.as_slice() else { return None };
@@ -1289,11 +1292,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn interpolate(values: impl IntoIterator<Item = CompiledExpr>) -> CompiledExpr {
-        Format(ExprCode(Program::pack(
-            values.into_iter().map(CompiledExpr::into_operand).collect(),
-            (),
-            false,
-        )))
+        CompiledExpr::interpolate(values)
     }
 
     #[test]

@@ -89,7 +89,7 @@ pub(super) enum Payload<'a> {
     Uint(u64),
     Float(f64),
     Text(Text<'a>),
-    Color([f32; 4]),
+    Color(ColorValue),
     Length(LengthValue),
     Size(SizeAtom),
     SizeClamp([Register; 3]),
@@ -104,6 +104,32 @@ pub(super) enum Payload<'a> {
     Gradient(Gradient<'a>),
     Span(Span<'a>),
     Rich(Rich<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ColorValue {
+    // Keep host channels exact across projections and action payloads.
+    Straight(Color),
+    Premultiplied([f32; 4]),
+}
+
+impl ColorValue {
+    pub(super) fn straight(self) -> Color {
+        match self {
+            Self::Straight(color) => color,
+            Self::Premultiplied(rgba) => straight(rgba),
+        }
+    }
+
+    pub(super) fn premultiplied(self) -> [f32; 4] {
+        match self {
+            Self::Straight(color) => {
+                let [r, g, b, a] = color.to_array();
+                [r * a, g * a, b * a, a]
+            }
+            Self::Premultiplied(rgba) => rgba,
+        }
+    }
 }
 
 impl Payload<'_> {
@@ -213,14 +239,19 @@ impl<'a> Scope<'a> {
         if a > 0.0 && !rgb.into_iter().all(|channel| (channel / a).is_finite()) {
             return Err(VmFault::Arithmetic);
         }
-        Ok(Payload::Color([r, g, b, a]))
+        Ok(Payload::Color(ColorValue::Premultiplied([r, g, b, a])))
     }
 
     pub(super) fn input_color(self, color: Color) -> VmResult<Payload<'a>> {
         let [r, g, b, a] = color.to_array();
         verify_static_rgba_slot([r, g, b, a], BundleRole::App, true)
             .map_err(|_| VmFault::Arithmetic)?;
-        self.rgba([r * a, g * a, b * a, a])
+        let color = ColorValue::Straight(color);
+        if self.is_mod {
+            self.rgba(color.premultiplied())
+        } else {
+            Ok(Payload::Color(color))
+        }
     }
 
     pub(super) fn input(self, ty: Type, value: Input<'a>, tree: &UiTree) -> VmResult<Payload<'a>> {
@@ -599,7 +630,7 @@ impl<'a> ValueRef<'a> {
 
     pub(in crate::runtime) fn as_color(self) -> Option<Color> {
         match self.public()? {
-            Payload::Color(v) => Some(straight(v)),
+            Payload::Color(v) => Some(v.straight()),
             _ => None,
         }
     }
@@ -702,6 +733,19 @@ impl<'a> ValueRef<'a> {
         })
     }
 
+    pub(in crate::runtime) fn matches_stored(self, tree: &UiTree, value: &UiValue) -> bool {
+        let Ok(payload) = super::stored::decode(self.read.scope, self.slot.ty, value) else {
+            return false;
+        };
+        equal(
+            self.read,
+            tree,
+            self.slot,
+            ValSlot::new(self.slot.ty, payload),
+        )
+        .unwrap_or(false)
+    }
+
     /// Copies a value into the mount's typed state or parameter storage.
     /// `allow_secret` grants access to private payloads and requires private storage.
     pub(in crate::runtime) fn to_owned_value(
@@ -792,7 +836,9 @@ pub(super) fn equal<'a>(
             (Payload::Uint(a), Payload::Uint(b)) if a == b => None,
             (Payload::Float(a), Payload::Float(b)) if a == b => None,
             (Payload::Asset(a), Payload::Asset(b)) if a == b => None,
-            (Payload::Color(a), Payload::Color(b)) if a == b => None,
+            (Payload::Color(a), Payload::Color(b)) if a.premultiplied() == b.premultiplied() => {
+                None
+            }
             (Payload::Text(a), Payload::Text(b)) => {
                 if !equal_text(read, tree, a, b)? {
                     return Ok(false);

@@ -2,10 +2,10 @@ use std::borrow::Cow;
 
 use fret_core::{
     ActiveInputDevice, ChangeReason, ChangeSource, CoreEditProposal, EditPhase, InputEvent,
-    InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton, PointerId,
-    PseudoState, SeatId, TransactionId, UiAction, UiTree, UiValue, WriterAuthority,
+    InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, PointerButton,
+    PointerId, PseudoState, SeatId, TransactionId, UiAction, UiTree, UiValue, WriterAuthority,
     input::PointerPhase,
-    layout::{Display, LayoutPass, ViewportMetrics},
+    layout::{DisplayMode, LayoutPass, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     semantics::{SemanticActionRequest, SemanticsActions as A, SemanticsRole},
     text::TextLayoutCache,
@@ -15,6 +15,8 @@ use fret_data::{
     frame::{EditSettlement, SettlementOutcome},
     fret_schema, parse_blueprint,
     patch::{MountOptions, MountedBlueprint, patch_blueprint},
+    runtime::BundleMaterialBinding,
+    schema::{UniformDescriptor, UniformType},
 };
 use fret_inspector::{
     DocumentEdit, DocumentId, EditHistory, EditReceipt, InspectorController, InspectorTargets,
@@ -30,6 +32,24 @@ use fret_render::{Color, DrawCmd, DrawList, MaterialId};
 const SKIN: &str = include_str!("../fixtures/color_picker.fret");
 const HDR: Color = Color::from_linear(2.0, 0.5, 0.25, 0.4);
 const TAGS: &[fret_data::patch::CustomTagSpec] = &[ColorPickerParts::tag("ink_console")];
+const INK_MATERIAL: MaterialId = MaterialId(119);
+
+fn ink_material(path: fret_data::PathId) -> BundleMaterialBinding {
+    let uniforms = [
+        ("mode", UniformType::Float, 0),
+        ("hue", UniformType::Float, 4),
+        ("linear", UniformType::Vec4, 16),
+    ]
+    .map(|(name, kind, offset)| UniformDescriptor {
+        name: name.into(),
+        kind,
+        offset,
+        required: true,
+        semantic: None,
+        default: None,
+    });
+    BundleMaterialBinding::new("ink_material", path, &uniforms).unwrap()
+}
 
 fn close_to(actual: f64, expected: f64, tolerance: f64) {
     assert!(
@@ -55,22 +75,34 @@ impl Skin {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let material = store.path("ink_material");
-        assert!(store.set(material, 119.into()));
+        let binding = ink_material(material);
+        let generation = store
+            .material_registry_mut()
+            .register(INK_MATERIAL, binding.layout().clone())
+            .unwrap();
+        assert!(
+            store
+                .set_registered_material(material, INK_MATERIAL, generation)
+                .unwrap()
+        );
+        let blocked = store.path("blocked");
+        assert!(store.set(blocked, false.into()));
         let mount = parse_blueprint(source)
             .unwrap()
             .compile(TAGS)
             .unwrap()
-            .mount(
+            .mount_with_admission(
                 &mut tree,
                 &mut store,
                 "InkPanel",
                 MountOptions {
                     track_changes: true,
                     ..Default::default()
-                },
+                }
+                .with_materials(vec![binding]),
             )
             .unwrap();
-        let root = tree.find_by_key(mount.root(), "workbench").unwrap();
+        let root = mount.named_node("workbench").unwrap();
         let picker = ColorPickerController::attach(
             &mut tree,
             &mut store,
@@ -95,7 +127,7 @@ impl Skin {
     }
 
     fn node(&self, key: &str) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), key).unwrap()
+        self.mount.named_node(key).unwrap()
     }
 
     fn flush(&mut self) {
@@ -185,8 +217,8 @@ impl Skin {
     }
 
     fn value(&self, field: &str) -> &UiValue {
-        self.mount
-            .get_local(&self.store, self.mount.root_instance(), "sample_view")
+        self.store
+            .public_value(self.mount.state_path(None, "sample_view").unwrap())
             .unwrap()
             .as_object()
             .unwrap()
@@ -198,7 +230,7 @@ impl Skin {
         self.picker.drain_events().collect()
     }
 
-    fn material_floats(&self) -> Vec<(f32, [f32; 4])> {
+    fn material_floats(&self) -> Vec<(f32, f32, [f32; 4])> {
         let mut draw = DrawList::new();
         extract_draw_list(
             &self.tree,
@@ -212,7 +244,7 @@ impl Skin {
             .iter()
             .filter_map(|command| {
                 let DrawCmd::CustomMaterial {
-                    material: MaterialId(119),
+                    material: INK_MATERIAL,
                     payload,
                     ..
                 } = command
@@ -222,7 +254,7 @@ impl Skin {
                 let bytes = draw.material_payload(*payload).unwrap();
                 let read =
                     |offset| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-                Some((read(0), [read(16), read(20), read(24), read(28)]))
+                Some((read(0), read(4), [read(16), read(20), read(24), read(28)]))
             })
             .collect()
     }
@@ -499,23 +531,39 @@ fn independent_skin_preserves_hdr_on_tab_switch_hex_preview_and_close() {
     assert_eq!(skin.value("ev").as_f64(), Some(1.0));
     assert_eq!(skin.value("hex_sdr_preview").as_bool(), Some(true));
     assert_eq!(
-        skin.tree.style(skin.node("warning")).unwrap().display,
-        Display::Flex
+        skin.tree.style(skin.node("warning")).unwrap().display_mode,
+        DisplayMode::Auto
     );
+    let initial_material = skin.material_floats();
+    let hue = |skin: &Skin| skin.picker.picker().coordinates()[0] as f32;
+    assert!(initial_material.contains(&(0.0, hue(&skin), [1.0, 0.25, 0.125, 0.4])));
+
+    let path = skin.store.find_path("ink_material").unwrap();
+    let generation = skin
+        .store
+        .material_registry_mut()
+        .register(INK_MATERIAL, ink_material(path).layout().clone())
+        .unwrap();
+    assert!(skin.material_floats().is_empty());
+    skin.flush();
+    assert!(skin.material_floats().is_empty());
     assert!(
-        skin.material_floats()
-            .contains(&(0.0, [1.0, 0.25, 0.125, 0.4]))
+        skin.store
+            .set_registered_material(path, INK_MATERIAL, generation)
+            .unwrap()
     );
+    skin.flush();
+    assert_eq!(skin.material_floats(), initial_material);
 
     skin.click("perceptual");
     assert_eq!(skin.picker.picker().plane(), ColorPlane::Okhsl);
     assert!(
         skin.material_floats()
-            .contains(&(1.0, [1.0, 0.25, 0.125, 0.4]))
+            .contains(&(1.0, hue(&skin), [1.0, 0.25, 0.125, 0.4]))
     );
     assert!(
         skin.material_floats()
-            .contains(&(2.0, [1.0, 0.25, 0.125, 0.4]))
+            .contains(&(2.0, 0.0, [1.0, 0.25, 0.125, 0.4]))
     );
     skin.click("encoded");
     assert_eq!(skin.picker.picker().readout(), ColorReadout::Srgb);
@@ -538,11 +586,16 @@ fn independent_skin_preserves_hdr_on_tab_switch_hex_preview_and_close() {
     skin.click("dismiss");
     assert_eq!(skin.color(), HDR);
     assert_eq!(skin.value("open").as_bool(), Some(false));
+    assert!(skin.material_floats().is_empty());
     assert_eq!(skin.events(), [ColorPickerEvent::Closed]);
     skin.picker.open(&mut skin.tree, &mut skin.store).unwrap();
     skin.flush();
     assert_eq!(skin.value("hex").as_str(), Some(shown.as_str()));
     assert!(!skin.tree.pseudo_state(hex).contains(PseudoState::INVALID));
+    assert!(
+        skin.material_floats()
+            .contains(&(1.0, hue(&skin), [1.0, 0.25, 0.125, 0.4]))
+    );
 }
 
 #[test]
@@ -701,13 +754,20 @@ fn color_plane_exposes_independent_numeric_axes_and_commits_each_adjustment_once
 
 #[test]
 fn interactive_viewport_plane_claims_focused_arrow_keys_in_both_color_spaces() {
-    let source = SKIN.replace(
-        "box &sheet @part(plane) {",
-        "viewport &sheet @part(plane) {\n interactive: true",
-    );
+    let plane_header = "stack &sheet(";
+    assert_eq!(SKIN.matches(plane_header).count(), 1);
+    let source = SKIN.replacen(plane_header, "viewport &sheet(interactive: true, ", 1);
     let mut skin = Skin::with_source(&source);
     let root = skin.mount.root();
     let plane = skin.node("sheet");
+    assert_eq!(skin.mount.part(plane), Some("plane"));
+    assert!(matches!(
+        skin.tree.kind(plane),
+        Some(NodeKind::Viewport {
+            interactive: true,
+            ..
+        })
+    ));
     for mode in ["cone", "perceptual"] {
         skin.click(mode);
         assert!(skin.tree.set_focus_in(root, plane));
@@ -873,10 +933,10 @@ fn published_exposure_commit_applies_once_for_its_live_editor() {
 fn stamped_exposure_commit_retries_after_phase_a_rejection() {
     let program = parse_blueprint(
         r#"@fret(1)
-        template Rows {
-            state rows: Value = null
-            for row in (rows) key (row.self) {
-                text { value: row }
+        extern readonly phase_a_rows: List<Int>
+        export component Rows() {
+            for item in phase_a_rows key item {
+                text(f"{item}")
             }
         }"#,
     )
@@ -885,6 +945,10 @@ fn stamped_exposure_commit_retries_after_phase_a_rejection() {
     .unwrap();
     for retire_origin in [false, true] {
         let mut skin = Skin::new();
+        let rows_path = skin.store.path("phase_a_rows");
+        let empty = UiValue::List([].into());
+        assert!(skin.store.set(rows_path, empty.clone()));
+        let ingress = skin.store.enable_ingress();
         let mut rows = program
             .mount(
                 &mut skin.tree,
@@ -925,20 +989,21 @@ fn stamped_exposure_commit_retries_after_phase_a_rejection() {
         }
         let stamps = skin.tree.queued_authored_input().1.to_vec();
         skin.picker.capture_text_commits(&skin.tree, &skin.store);
-        let instance = rows.root_instance();
-        assert!(rows.set_local(
-            &mut skin.store,
-            instance,
-            "rows",
-            UiValue::List([UiValue::I64(7), UiValue::I64(7)].into()),
-        ));
+        let pending_rows = UiValue::List([UiValue::I64(7)].into());
+        ingress.submit(rows_path, pending_rows.clone());
         let error = skin
             .store
-            .publish_frame(&mut skin.tree, [&mut skin.mount, &mut rows])
+            .publish_frame(&mut skin.tree, [&mut skin.mount])
             .unwrap_err();
-        assert!(error.to_string().contains("duplicate row key"));
+        assert!(
+            error
+                .to_string()
+                .contains("must participate in publication")
+        );
         assert_eq!(skin.tree.queued_authored_input().1, stamps);
         assert_eq!(skin.store.public_value(path), Some(&previous));
+        assert_eq!(skin.store.public_value(rows_path), Some(&empty));
+        assert!(!ingress.is_empty());
         assert!(skin.store.edit_settlement_for(occupant, tx).is_none());
         assert!(
             !skin
@@ -949,11 +1014,12 @@ fn stamped_exposure_commit_retries_after_phase_a_rejection() {
         assert_eq!(skin.color(), HDR);
         assert!(skin.events().is_empty());
 
-        assert!(rows.set_local(&mut skin.store, instance, "rows", UiValue::Null));
         let batch = skin
             .store
             .publish_frame(&mut skin.tree, [&mut skin.mount, &mut rows])
             .unwrap();
+        assert!(ingress.is_empty());
+        assert_eq!(skin.store.public_value(rows_path), Some(&pending_rows));
         assert!(batch.actions.is_empty());
         assert!(matches!(batch.settlements.as_slice(), [EditSettlement {
             tx: settled_tx,
@@ -979,6 +1045,13 @@ fn stamped_exposure_commit_retries_after_phase_a_rejection() {
                 matches!(skin.events().as_slice(), [ColorPickerEvent::Edit(edit)] if edit.tx == tx)
             );
         }
+        assert!(
+            !skin
+                .picker
+                .settle_text_commits(&mut skin.tree, &mut skin.store, &skin.mount)
+                .unwrap()
+        );
+        assert!(skin.events().is_empty());
     }
 }
 
@@ -986,10 +1059,11 @@ fn stamped_exposure_commit_retries_after_phase_a_rejection() {
 fn independent_skin_uses_saved_recent_colors_and_rejects_stale_sampling_replies() {
     let mut skin = Skin::new();
     skin.click("keep");
+    assert_eq!(skin.picker.picker().saved_swatches(), &[HDR]);
     let saved = skin
         .mount
         .live_nodes()
-        .find(|&node| skin.mount.part(node) == Some("saved-swatch"))
+        .find(|&node| skin.mount.part(node) == Some("saved_swatch"))
         .unwrap();
     let request = skin.eyedropper();
     skin.click("stop");
@@ -1032,7 +1106,7 @@ fn independent_skin_uses_saved_recent_colors_and_rejects_stale_sampling_replies(
     let recent = skin
         .mount
         .live_nodes()
-        .find(|&node| skin.mount.part(node) == Some("recent-swatch"))
+        .find(|&node| skin.mount.part(node) == Some("recent_swatch"))
         .unwrap();
     skin.click_node(saved);
     assert_eq!(skin.color(), HDR);
@@ -1088,10 +1162,13 @@ fn independent_skin_uses_saved_recent_colors_and_rejects_stale_sampling_replies(
 fn malformed_replacement_skin_preserves_the_attached_picker() {
     let mut skin = Skin::new();
     let plane = skin.node("sheet");
+    let materials = skin.material_floats();
+    assert_eq!(materials.len(), 2);
     for candidate in [
-        SKIN.replace("@part(plane)", "@part(extra)"),
-        SKIN.replace("@part(hue-track)", "@part(plane)"),
+        SKIN.replace("as part plane {", "{"),
+        SKIN.replace("as part hue_track", "as part plane"),
     ] {
+        assert_ne!(candidate, SKIN);
         assert!(
             patch_blueprint(
                 &mut skin.tree,
@@ -1103,7 +1180,19 @@ fn malformed_replacement_skin_preserves_the_attached_picker() {
         );
         assert_eq!(skin.node("sheet"), plane);
         assert_eq!(skin.color(), HDR);
+        assert_eq!(skin.material_floats(), materials);
     }
+    let revised = SKIN.replace("SDR preview", "SDR preview only");
+    patch_blueprint(
+        &mut skin.tree,
+        &mut skin.store,
+        &mut skin.mount,
+        parse_blueprint(&revised).unwrap(),
+    )
+    .unwrap();
+    skin.flush();
+    assert_eq!(skin.node("sheet"), plane);
+    assert_eq!(skin.material_floats(), materials);
     skin.click("perceptual");
     assert_eq!(skin.picker.picker().plane(), ColorPlane::Okhsl);
 }
@@ -1267,15 +1356,15 @@ fn color_drag_only_honors_explicit_cancellation_from_its_seat() {
 
 #[test]
 fn color_drag_cancels_on_reconcile_when_open_picker_becomes_uneditable() {
-    for prop in ["read-only", "disabled"] {
+    for prop in ["readonly", "disabled"] {
         let source = SKIN
             .replace(
-                "template InkPanel",
-                "extern blocked: Bool\ntemplate InkPanel",
+                "export component InkPanel",
+                "extern readonly blocked: Bool\nexport component InkPanel",
             )
             .replace(
-                "key: \"workbench\"",
-                &format!("key: \"workbench\"\n        {prop}: blocked"),
+                "bg: $ink.face,",
+                &format!("bg: $ink.face,\n        {prop}: blocked,"),
             );
         let mut skin = Skin::with_source(&source);
         let track = skin.node("sheet");

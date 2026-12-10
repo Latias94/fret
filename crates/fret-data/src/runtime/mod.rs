@@ -6,4 +6,4 @@ mod vm;
 
 pub use bundle::{BundleError, FretBundle, ModArchive};
 pub(crate) use mount::ExternType;
-pub use mount::{BundleMountOptions, ModMount, MountedBundle};
+pub use mount::{BundleMaterialBinding, BundleMountOptions, ModMount, MountedBundle};

@@ -68,7 +68,7 @@ fn fixture() -> (
     let mut store = DataStore::new();
     let mount = parse_blueprint(
         r#"@fret(1)
-template Panel { box &picker { key: "picker" } }"#,
+export component Panel() { frame &picker }"#,
     )
     .unwrap()
     .compile(&[])
@@ -91,7 +91,7 @@ fn edit(tx: TransactionId, phase: EditPhase, after: Color) -> ColorEdit {
 #[test]
 fn preview_is_live_and_a_multiselect_gesture_is_one_undoable_edit() {
     let (mut inspector, mut targets, tree, _store, mount) = fixture();
-    let picker = tree.find_by_key(mount.root(), "picker").unwrap();
+    let picker = mount.named_node("picker").unwrap();
     let target = inspector
         .capture_color_target("tint", &tree, &mount, picker)
         .unwrap();
@@ -172,7 +172,7 @@ fn multi_select_eyedropper_preserves_each_alpha_and_undoes_together() {
     targets.0[1].0.a = 0.85;
     inspector.refresh(&targets);
     let baseline = targets.0.each_ref().map(|material| material.0);
-    let picker = tree.find_by_key(mount.root(), "picker").unwrap();
+    let picker = mount.named_node("picker").unwrap();
     let target = inspector
         .capture_color_target("tint", &tree, &mount, picker)
         .unwrap();
@@ -216,7 +216,7 @@ fn multi_select_eyedropper_preserves_each_alpha_and_undoes_together() {
 #[test]
 fn conflicting_cancelled_and_stale_sessions_cannot_turn_into_one_shot_writes() {
     let (mut inspector, mut targets, mut tree, mut store, mut mount) = fixture();
-    let picker = tree.find_by_key(mount.root(), "picker").unwrap();
+    let picker = mount.named_node("picker").unwrap();
     let target = inspector
         .capture_color_target("tint", &tree, &mount, picker)
         .unwrap();
@@ -331,7 +331,7 @@ fn conflicting_cancelled_and_stale_sessions_cannot_turn_into_one_shot_writes() {
 #[test]
 fn multiselect_color_alpha_and_ev_preserve_each_target_rgb_and_alpha() {
     let (mut inspector, mut targets, tree, _store, mount) = fixture();
-    let picker = tree.find_by_key(mount.root(), "picker").unwrap();
+    let picker = mount.named_node("picker").unwrap();
     let target = inspector
         .capture_color_target("tint", &tree, &mount, picker)
         .unwrap();

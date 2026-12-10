@@ -7,7 +7,7 @@ use fret_core::{
 #[cfg(feature = "hot-reload")]
 use fret_data::patch::patch_blueprint;
 use fret_data::{
-    DataStore, MountId, parse_blueprint,
+    DataStore, MountId, UiValue, parse_blueprint,
     patch::{MountDelta, MountOptions, MountedBlueprint},
 };
 
@@ -40,6 +40,111 @@ export component Main() {
     if shown { row &detail }
 }
 "#;
+
+#[test]
+fn bounded_bundle_rejection_keeps_staged_values_and_input() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    let initial = UiValue::from(vec![1_i64.into()]);
+    assert!(store.set(rows, initial.clone()));
+    let mut mount = mount(
+        &mut tree,
+        &mut store,
+        "bounded",
+        r#"@fret(1)
+extern readonly rows: List<Int>
+action clicked()
+export component Main() {
+    button &button { on click => emit clicked() }
+    col &list {
+        for group in [0] key group {
+            for entry, _ in rows key entry @bounded(max: 2) {
+                text("entry")
+            }
+        }
+    }
+}"#,
+    );
+    let ingress = store.enable_ingress();
+    let button = mount.named_node("button").unwrap();
+    let list = mount.named_node("list").unwrap();
+    let before = tree.children(list).to_vec();
+    ingress.submit(
+        rows,
+        UiValue::from(vec![1_i64.into(), 2_i64.into(), 3_i64.into()]),
+    );
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+    let error = store.publish_frame(&mut tree, [&mut mount]).unwrap_err();
+    assert!(error.message.contains("@bounded maximum"), "{error}");
+    assert_eq!(store.get(rows), Some(&initial));
+    assert_eq!(tree.children(list), before);
+    assert!(tree.has_input_output());
+    assert!(!ingress.is_empty());
+
+    ingress.submit(rows, UiValue::from(vec![1_i64.into(), 2_i64.into()]));
+    let published = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    assert_eq!(published.actions.len(), 1);
+    assert_eq!(tree.children(list).len(), 2);
+    assert_eq!(&tree.children(list)[..1], before);
+    assert!(ingress.is_empty());
+}
+
+#[test]
+fn rejected_bundle_reset_keeps_local_state_and_queued_edits() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let defaults = store.path("defaults");
+    assert!(store.set(defaults, UiValue::from(vec![1_i64.into()])));
+    let mut mount = mount(
+        &mut tree,
+        &mut store,
+        "reset",
+        r#"@fret(1)
+extern readonly defaults: List<Int>
+export component Main() {
+    state rows: List<Int> = defaults
+    state caption: String = "initial"
+    text_input &editor(value <=> caption using .enter)
+    col &list {
+        for group in [0] key group {
+            for entry, _ in rows key entry @bounded(max: 2) {
+                text("entry")
+            }
+        }
+    }
+}"#,
+    );
+    let editor = mount.named_node("editor").unwrap();
+    let caption = mount.write_binding(editor, "value").unwrap().path;
+    assert!(store.set(caption, "accepted".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    let nodes = tree.children(mount.root()).to_vec();
+    assert!(store.set(
+        defaults,
+        UiValue::from(vec![1_i64.into(), 2_i64.into(), 3_i64.into()])
+    ));
+    assert!(tree.edit_bound_value(
+        editor,
+        "value",
+        ValueEdit {
+            mode: EditMode::Absolute("pending".into()),
+            phase: EditPhase::Commit,
+            trigger: CommitPolicy::Enter,
+            source_kind: ChangeSource::Programmatic,
+        }
+    ));
+    let error = mount.hard_reset_state(&mut tree, &mut store).unwrap_err();
+    assert!(error.message.contains("@bounded maximum"), "{error}");
+    assert_eq!(store.get(caption), Some(&"accepted".into()));
+    assert_eq!(tree.children(mount.root()), nodes);
+    assert!(tree.has_input_output());
+    store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    assert_eq!(store.get(caption), Some(&"pending".into()));
+    assert!(store.set(defaults, UiValue::from(vec![2_i64.into()])));
+    mount.hard_reset_state(&mut tree, &mut store).unwrap();
+    assert_eq!(store.get(caption), Some(&"initial".into()));
+}
 
 #[test]
 fn single_tree_publication_requires_the_other_structural_reader() {

@@ -2,7 +2,7 @@
 //!
 //! Compile the picker skin with [`fret_base::CONTROL_TAGS`] and [`ASSET_PICKER_TAG`]. Mount it
 //! with change tracking and attach it to the surface's [`fret_base::BaseRuntime`]. Pass the picker
-//! root and a caller-authored [`fret_base::TreeViewSkin`] to [`AssetPicker::attach`]. The host
+//! root and the virtual adapter settings to [`AssetPicker::attach`]. The host
 //! supplies the current reflected value and inventory to [`AssetPicker::refresh`] and calls
 //! [`AssetPicker::refresh_layout`] after layout or programmatic scrolling.
 //!

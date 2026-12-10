@@ -1,13 +1,14 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
-use fret_base::{BaseRuntime, CONTROL_TAGS, TreeViewSkin};
+use fret_base::{BaseRuntime, CONTROL_TAGS};
 use fret_core::{
     EditMode, InputEvent, PointerButton, PointerId, UiTree, UiValue,
     layout::{LayoutPass, ViewportMetrics},
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, FieldKind, FieldMeta, UiReflect, UiSchema, parse_blueprint, patch::MountOptions,
+    DataStore, FieldKind, FieldMeta, UiReflect, UiSchema, parse_blueprint,
+    patch::{MountOptions, MountedBlueprint},
 };
 use fret_inspector::{
     Consensus, DocumentId, GroupId, InspectorController, InspectorTargets, ReflectedSink, SchemaId,
@@ -336,14 +337,13 @@ fn asset_browser_marquee_selects_offscreen_virtual_rows_across_scroll() {
         )
         .unwrap();
     runtime.attach(&mut tree, &mut store, &mount).unwrap();
-    let cabinet_node = tree.find_by_key(mount.root(), "cabinet").unwrap();
+    let cabinet_node = mount.named_node("cabinet").unwrap();
     let mut picker = AssetPicker::attach(
         &mut tree,
         &mut store,
         &mut runtime,
         &mount,
         cabinet_node,
-        TreeViewSkin::new(module, "InventoryCard", 5).with_overscan(0),
         AssetPickerConfig::default(),
     )
     .unwrap();
@@ -362,16 +362,23 @@ fn asset_browser_marquee_selects_offscreen_virtual_rows_across_scroll() {
                   store: &mut DataStore,
                   runtime: &mut BaseRuntime,
                   picker: &mut AssetPicker,
+                  mount: &mut MountedBlueprint,
                   text: &mut TextLayoutCache| {
         tree.layout(LayoutPass::new(ViewportMetrics::new([420.0, 250.0])).with_text(text, 1.0));
-        picker.refresh_layout(tree, store, runtime).unwrap();
+        picker.refresh_layout(tree, store, runtime, mount).unwrap();
         tree.layout(LayoutPass::new(ViewportMetrics::new([420.0, 250.0])).with_text(text, 1.0));
     };
-    layout(&mut tree, &mut store, &mut runtime, &mut picker, &mut text);
+    layout(
+        &mut tree,
+        &mut store,
+        &mut runtime,
+        &mut picker,
+        &mut mount,
+        &mut text,
+    );
 
-    let viewport = tree.find_by_key(mount.root(), "viewport").unwrap();
+    let viewport = mount.named_node("viewport").unwrap();
     let rect = tree.visual_bounds(viewport).unwrap();
-    let results_id = runtime.control(picker.parts().results).unwrap();
 
     // Start marquee in blank bottom margin at scroll=0, then scroll down so early rows unmount,
     // and release near the bottom of the viewport.
@@ -396,10 +403,16 @@ fn asset_browser_marquee_selects_offscreen_virtual_rows_across_scroll() {
 
     // Scroll far down so item 1 unmounts while dragging.
     let _ = tree.set_scroll_offset(viewport, [0.0, 240.0]);
-    layout(&mut tree, &mut store, &mut runtime, &mut picker, &mut text);
-    let view = runtime.tree_view(results_id).unwrap();
+    layout(
+        &mut tree,
+        &mut store,
+        &mut runtime,
+        &mut picker,
+        &mut mount,
+        &mut text,
+    );
     assert!(
-        view.row_node("1").is_none(),
+        picker.result_row(&tree, AssetId(1)).is_none(),
         "item 1 must be unmounted after scrolling down"
     );
 

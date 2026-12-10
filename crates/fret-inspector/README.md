@@ -1,21 +1,22 @@
 # Fret Inspector
 
-`InspectorController` reads reflected fields through `InspectorTargets`. Model-driven skins register
-`ModelInspectorParts::TAG_SPEC` and attach with `ModelInspectorParts::attach`. Bind `model` to
-an `InspectorModel` encoded with `to_value`. Call `publish` after the mounted input changes, a
-document closes, or the host accepts a write. The `rows` output exposes `List<InspectorRow>`. Use
-`&inspector.rows` in a keyed loop and iterate `row.channels` by `channel.id` inside it. Vector and
-color components appear in schema order. Each channel has `label`, `value: Consensus<Number>`,
-`driven`, `editable`, and `read_only_reason`. Scalar and channel records expose a nullable
-`draft` with `mode`, `value`, and an optional validation `issue`.
+`InspectorController` reads reflected fields through `InspectorTargets`. For a model-driven
+`@fret(1)` skin, register `ModelInspectorParts::TAG_SPEC` and bind `model` and `rows` to
+`extern readonly` paths. Initialize the paths with `InspectorModel::to_value` and an empty
+`List<InspectorRow>` before mounting. Call `ModelInspectorParts::attach`, then call `publish`
+after the selection changes, a document closes, or the host accepts a write. Iterate the `rows`
+source by `row.id` and `row.channels` by `channel.id`. Vector and color components appear in
+schema order. Each channel has `label`, `value: Consensus<Number>`, `driven`, `editable`, and
+`read_only_reason`. Scalar and channel records expose a nullable `draft` with `mode`, a typed
+value field, and an optional validation `issue`.
 
-Bind `edit-request` to a declared `Action<InspectorEditRequest>` to enable edits. A skin can emit
-that action with `{ channel: channel.id, value: number }` from a descendant of `sections`. Forward
-the published action to `ModelInspectorParts::handle_action` with the document transaction sink.
-For Base edits, `BaseRuntime::proposal_for_action` supplies the `EditProposal` metadata that
+Declare `action edit(InspectorEditRequest) = "inspector.edit"` and set
+`edit_request: "inspector.edit"` to enable edits. A handler inside `as part sections` can emit
+`edit({ channel: channel.id, number: value })`. Forward the published action to
+`ModelInspectorParts::handle_action` with the document transaction sink. Base edit metadata
 travels with the authored payload through publication. Numeric scrubs apply their delta to every
 selected target, and typed input sets the same value on each target. A read-only skin can omit
-`edit-request`.
+`edit_request`.
 
 Restore a host's ordered field paths for each `SchemaId` with `InspectorController::set_favorites`
 and save them with `favorites`. `InspectorView::favorites` follows the current selection and filter.
@@ -23,29 +24,31 @@ Both row models place favorites before the regular fields. `favorite` marks a sa
 `in_favorites` identifies its pinned occurrence. Each occurrence has its own row ID and shares
 the reflected field, draft, and transaction with the canonical row.
 
-## Inspector skins with local row state
+## Inspector skins with editable rows
 
-Skins with local row state register `InspectorParts::TAG_SPEC` with the compiler, then use
-`InspectorParts::attach`. Register `parts.rows` with `DataStore::register_transactional_row_source`
-so reflected row edits reach the document sink. Call `DataStore::publish_frame` and pass the
-published actions to `InspectorParts::handle_published_action`. Forward `InspectorAction::Forward`
-to the rest of the application. After an applied settlement for the filter editor, read
-`parts.query` and pass it to `InspectorController::set_filter`. Call `InspectorParts::publish`
-after refreshing the reflected state or handling input.
+Register `InspectorParts::TAG_SPEC` and mount with `MountOptions::track_changes`. Initialize
+a writable host `extern rows: List<InspectorFieldRow>` with an empty list before mounting, then
+bind `reflection_inspector(rows: rows)` and call `InspectorParts::attach`. Call
+`DataStore::publish_frame` and pass the published actions to `InspectorParts::handle_published_action`.
+Forward `InspectorAction::Forward` to the rest of the application. After an applied settlement
+for the filter editor, resolve `mount.state_path(Some(parts.root()), "query")` and pass its
+value to `InspectorController::set_filter`. Call `InspectorParts::publish` after refreshing the
+reflected state or handling input.
 
-- The controller's template declares the local sources `state query: String = ""` and `state rows: List<InspectorFieldRow>? = null`.
-- The `text_input` marked `@part(filter)` binds `value <=> query using change`.
-- The node marked `@part(sections)` contains a keyed loop `for row in (rows) key (row.id)`.
+- The component declares `state query: String = ""`. Use
+  `text_input(value <=> query using .change) as part filter` for its filter field.
+- Place a keyed loop `for row, idx in rows key row.id` under `as part sections`.
 - Every row exposes an opaque `id` for action payloads and a `role`. `section` rows expose `label`
-  and `expanded`. `field` and `channel` rows expose `path`, `label`, `depth`, `state`, `value`,
+  and `expanded`. `field` and `channel` rows expose `path`, `label`, `depth`, `state`,
   `editor`, `read_only`, `reason`, `error_code`, and `error`. `state` distinguishes `same`, `mixed`,
-  and `unavailable`. `value` carries a typed value. `editor` retains raw textual input on rejection.
+  and `unavailable`. Typed values use fields such as `value`, `number_value`, and `color_value`.
+  `editor` retains raw textual input on rejection.
 - Field rows also expose `kind`, `unit`, `precision`, `step`, `tooltip`, `options`, `widget`,
-  `keyframe`, `override`, `optional`, `present`, `presence_state`, `list_item`, and
+  `keyframe`, `override_state`, `optional`, `present`, `presence_state`, `list_item`, and
   `read_only_reason`. Use `widget` to select a custom editor and `depth` to style nested fields.
-- A `map-key` row exposes its committed `label`, draft `editor`, and validation error. Give key
-  editors a stable keyed loop and bind them to `row.editor` to retain focus through a rejected or
-  successful rename. Bind typed controls to `row.value` and text inputs to `row.editor`.
+- A `map-key` row exposes its committed `label`, draft `editor`, and validation error. Bind text
+  inputs with `value <=> rows[idx].editor using .change` and `inspector_row: row.id`. For typed
+  controls, bind the matching typed field and set `inspector_column` to that field's name.
 
 Declare and bind the controls your skin uses. Declare each action with a row ID payload and pass `row.id` to `emit`.
 

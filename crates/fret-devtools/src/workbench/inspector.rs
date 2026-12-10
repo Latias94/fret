@@ -12,74 +12,28 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{
-    BlueprintError, ContainerAxisProof, DataStore, SandboxPolicy, UiValue, parse_blueprint,
-    patch::{CompiledIr, FretbError, MountOptions, MountedBlueprint},
-    schema::{EngineRegistryPins, EngineSchemaManifest},
+    BlueprintError, ContainerAxisProof, DataStore, SurfaceEnvironment, UiValue, parse_blueprint,
+    runtime::{BundleError, BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_render::{Color, DrawList, Rect};
 
 pub use telemetry::{FrameOverlay, FrameOverlayKind, InspectorSnapshot};
 
 const SOURCE: &str = include_str!("inspector.fret");
-const TEMPLATE: &str = "Inspector";
+const ENTRY: &str = "Inspector";
+const OPEN: &str = "inspector_open";
+const STATUS: &str = "inspector_status";
+const ERROR: &str = "inspector_error";
 
-/// Portable bytes for a `fret-devtools.fretb` overlay and the manifest required for admission.
-pub struct InspectorPackage {
-    manifest: EngineSchemaManifest,
-    bytes: Vec<u8>,
-}
-
-impl fmt::Debug for InspectorPackage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("InspectorPackage")
-            .field("manifest", &self.manifest)
-            .field("byte_len", &self.bytes.len())
-            .finish()
-    }
-}
-
-impl InspectorPackage {
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-    pub fn manifest(&self) -> &EngineSchemaManifest {
-        &self.manifest
-    }
-}
-
-/// Failure to build, mount, or update the workbench inspector.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum InspectorError {
-    #[error(transparent)]
-    Blueprint(#[from] BlueprintError),
-    #[error(transparent)]
-    Container(#[from] FretbError),
-    #[error("{0}")]
-    Manifest(String),
-}
-
-/// Builds the bundled source for offline packaging. The panel uses only built-in
-/// tags and has no extension registry or host capability requirements.
-pub fn compile_inspector_package() -> Result<InspectorPackage, InspectorError> {
+/// Compiles the bundled v1 inspector App into portable `.fretb` bytes.
+pub fn compile_inspector_package() -> Result<Vec<u8>, BlueprintError> {
     let module = parse_blueprint(SOURCE)?.compile(&[])?;
-    let none = "0".repeat(64);
-    let manifest = module
-        .engine_schema_manifest(
-            1,
-            EngineRegistryPins {
-                intrinsics: none.clone(),
-                codecs: none.clone(),
-                directives: none.clone(),
-                capabilities: none.clone(),
-                reflection: none,
-            },
+    module.fretb_bytes().map(<[u8]>::to_vec).ok_or_else(|| {
+        BlueprintError::new(
+            Default::default(),
+            "Inspector compilation emitted no `.fretb`",
         )
-        .map_err(|error| InspectorError::Manifest(error.to_string()))?;
-    let (ir, _) = module.compiled_ir()?;
-    let bytes = ir.to_fretb(&manifest, &[])?;
-    Ok(InspectorPackage { manifest, bytes })
+    })
 }
 
 /// The inspector stores owned preview state and consumes only copied subject telemetry.
@@ -88,7 +42,7 @@ pub struct InspectorSession {
     open: bool,
     tree: UiTree,
     store: DataStore,
-    mount: Option<MountedBlueprint>,
+    mount: Option<MountedBundle>,
     panel_bounds: Option<Rect>,
     panel_presses: Vec<(PointerId, PointerButton)>,
     escape_held: bool,
@@ -141,23 +95,31 @@ impl InspectorSession {
 
     /// Mounts a precompiled inspector inside a fresh tree and store. The presenter
     /// supplies local fonts through [`Self::register_font_bytes`].
-    pub fn from_fretb(
-        bytes: &[u8],
-        manifest: &EngineSchemaManifest,
-    ) -> Result<Self, InspectorError> {
-        let module = CompiledIr::load_fretb(bytes, manifest, &[], &SandboxPolicy::trusted(), None)?;
+    pub fn from_fretb(bytes: &[u8]) -> Result<Self, BundleError> {
+        Self::from_bundle(&FretBundle::from_fretb(bytes, &Default::default())?)
+    }
+
+    /// Mounts a verified inspector bundle, with fresh paths for its three inputs.
+    pub fn from_bundle(bundle: &FretBundle) -> Result<Self, BundleError> {
         let mut session = Self::new();
-        for name in ["inspector_status", "inspector_error"] {
+        let paths = [
+            (OPEN, false.into()),
+            (STATUS, "".into()),
+            (ERROR, "".into()),
+        ]
+        .map(|(name, value)| {
             let path = session.store.path(name);
-            let _ = session.store.set(path, UiValue::from(""));
-        }
-        let path = session.store.path("inspector_open");
-        let _ = session.store.set(path, UiValue::Bool(false));
-        session.mount = Some(module.mount(
+            let _ = session.store.set(path, value);
+            path
+        });
+        session.mount = Some(bundle.mount(
+            ENTRY,
             &mut session.tree,
             &mut session.store,
-            TEMPLATE,
-            MountOptions::default(),
+            BundleMountOptions {
+                extern_paths: &paths,
+                ..Default::default()
+            },
         )?);
         Ok(session)
     }
@@ -214,7 +176,7 @@ impl InspectorSession {
     }
 
     fn route_panel(&mut self, event: InputEvent) -> Option<InputResponse> {
-        let root = self.mount.as_ref().map(MountedBlueprint::root);
+        let root = self.mount.as_ref().map(MountedBundle::root);
         if let InputEvent::WindowFocus(focused) = event {
             if !focused {
                 self.panel_presses.clear();
@@ -374,16 +336,18 @@ impl InspectorSession {
         });
         let status = format!("Frame {frame} · {count} marks{tail}");
         for (name, value) in [
-            ("inspector_open", UiValue::Bool(self.open)),
-            ("inspector_status", UiValue::from(status.as_str())),
+            (OPEN, UiValue::Bool(self.open)),
+            (STATUS, UiValue::from(status.as_str())),
             (
-                "inspector_error",
+                ERROR,
                 UiValue::from(self.rollback.as_deref().unwrap_or_default()),
             ),
         ] {
             let path = self.store.path(name);
             let _ = self.store.set(path, value);
         }
+        let metrics = ViewportMetrics::new([viewport.width, viewport.height]);
+        mount.set_surface_environment(SurfaceEnvironment::new(metrics, 1.0, scale));
         if mount.flush(&mut self.tree, &mut self.store).is_err() {
             return;
         }
@@ -402,13 +366,13 @@ impl InspectorSession {
             return;
         }
         self.tree.layout(
-            LayoutPass::new(ViewportMetrics::new([viewport.width, viewport.height]))
+            LayoutPass::new(metrics)
                 .for_root(root, RootSizing::Surface)
                 .with_text(&mut self.text, scale),
         );
-        self.panel_bounds = self
-            .tree
-            .find_by_key(root, "inspector-panel")
+        self.panel_bounds = mount
+            .named_node("panel")
+            .filter(|&node| self.tree.is_available(node))
             .and_then(|node| self.tree.visual_bounds(node));
         extract_draw_list_unobserved(
             &self.tree,

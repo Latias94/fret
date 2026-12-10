@@ -537,6 +537,15 @@ type PresenceSettlement<'a> =
 struct InitialMount {
     environment: Option<crate::SurfaceEnvironment>,
     input: Option<(SeatId, Vec<(SmolStr, SeatId)>)>,
+    #[cfg(feature = "source")]
+    materials: Vec<crate::runtime::BundleMaterialBinding>,
+}
+
+#[derive(Default)]
+struct Admission {
+    schema: Option<Arc<super::MountSchemaAdmission>>,
+    #[cfg(feature = "source")]
+    materials: Vec<crate::runtime::BundleMaterialBinding>,
 }
 
 enum ApplyMode<'seed, 'values> {
@@ -553,6 +562,8 @@ enum ApplyMode<'seed, 'values> {
 type ReloadEvidenceMap = FxHashMap<NodeId, (Span, super::ReloadEvidence)>;
 
 struct PreparedApply {
+    #[cfg(feature = "source")]
+    bundle: Option<Box<crate::runtime::mount::PreparedReload>>,
     replacement: Option<Arc<CompiledModule>>,
     container_sites: Option<FxHashMap<Span, u8>>,
     themes: Option<ThemeStack>,
@@ -696,6 +707,98 @@ fn set_controller_output(store: &mut DataStore, path: PathId, value: &UiValue) -
 }
 
 impl MountedBlueprint {
+    /// Resolves public component state in an authored node's scope, or in the entry scope.
+    pub fn state_path(&self, node: Option<NodeId>, name: &str) -> Option<PathId> {
+        #[cfg(feature = "source")]
+        if let Some(mount) = &self.mounted_bundle {
+            return mount.state_path(node, name);
+        }
+        let instance = node
+            .and_then(|node| self.instance(node))
+            .unwrap_or_else(|| self.root_instance());
+        self.local_path(instance, name)
+    }
+
+    /// Resolves an authored property that directly reads a public store path.
+    pub fn binding_path(&self, node: NodeId, name: &str) -> Option<PathId> {
+        #[cfg(feature = "source")]
+        if let Some(mount) = &self.mounted_bundle {
+            return mount.public_binding_path(node, name);
+        }
+        self.read_binding(node, name)?.direct_path()
+    }
+
+    /// Returns the public `RowKey` of the nearest authored eager loop enclosing `node`.
+    #[cfg(feature = "source")]
+    pub fn authored_row_key(&self, store: &DataStore, node: NodeId) -> Option<u64> {
+        self.ensure_mounted(store).ok()?;
+        self.mounted_bundle.as_ref()?.authored_row_key(store, node)
+    }
+
+    /// Captures v1 style diagnostics for a selected node of this mount.
+    pub fn inspect_style(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        node: Option<NodeId>,
+    ) -> Result<()> {
+        self.check_owner(tree, store)?;
+        self.ensure_mounted(store)?;
+        #[cfg(feature = "source")]
+        if let Some(mount) = &mut self.mounted_bundle {
+            mount
+                .inspect_style(tree, store, node)
+                .map_err(|error| self.bundle_error(error))?;
+            self.record_bundle_updates(store);
+        }
+        #[cfg(not(feature = "source"))]
+        let _ = node;
+        Ok(())
+    }
+
+    /// Returns the active v1 property names, values, origins and reactive reads.
+    pub fn style_trace<'a>(
+        &'a self,
+        tree: &UiTree,
+        store: &'a DataStore,
+        node: NodeId,
+    ) -> Option<impl Iterator<Item = (&'a str, Option<&'a UiValue>, &'static str, Vec<PathId>)>>
+    {
+        #[cfg(feature = "source")]
+        {
+            self.ensure_mounted(store).ok()?;
+            self.mounted_bundle.as_ref()?.style_trace(tree, store, node)
+        }
+        #[cfg(not(feature = "source"))]
+        {
+            let _ = (tree, store, node);
+            None::<std::iter::Empty<_>>
+        }
+    }
+
+    /// Forces v1 visual predicates for a live node, preserving the input state.
+    pub fn force_pseudo(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        node: NodeId,
+        mask: Option<PseudoState>,
+    ) -> Result<bool> {
+        self.check_owner(tree, store)?;
+        self.ensure_mounted(store)?;
+        #[cfg(feature = "source")]
+        if let Some(mount) = &mut self.mounted_bundle {
+            let applied = mount
+                .force_pseudo(tree, store, node, mask)
+                .map_err(|error| self.bundle_error(error))?;
+            self.record_bundle_updates(store);
+            return Ok(applied);
+        }
+        #[cfg(not(feature = "source"))]
+        let _ = (node, mask);
+        Ok(false)
+    }
+
     /// Retires an attachment granted by the host, independently of any source reload.
     pub fn revoke_host_attachment(
         &self,
@@ -1036,7 +1139,7 @@ impl MountedBlueprint {
         pub fn active_prop(&self, store: &DataStore, id: NodeId, prop: &str) -> Option<UiValue> = {
             self.ensure_mounted(store).ok()?;
             #[cfg(feature = "source")]
-            if let Some(mount) = &self.mounted_bundle { return mount.active_property(id, prop).cloned(); }
+            if let Some(mount) = &self.mounted_bundle { return mount.active_property(store, id, prop).cloned(); }
             let prop = canonical_property(self.tag(id)?, prop);
             let changes = store.mount_changes(self.token)?;
             changes.prop(id, prop).or_else(|| match prop {
@@ -1064,6 +1167,10 @@ impl MountedBlueprint {
             });
         /// Returns the source of the last applicable authored declaration.
         pub fn property_source(&self, id: NodeId, property: &str) -> Option<Span> = {
+            #[cfg(feature = "source")]
+            if let Some(mount) = &self.mounted_bundle {
+                return mount.has_active_property(id, property).then(|| self.source_span(id)).flatten();
+            }
             let node = self.nodes.get(id)?;
             let property = canonical_property(&node.tag, property);
             node.properties().rev().find_map(|(_, Property(name, _, span))| {
@@ -1220,9 +1327,10 @@ impl MountedBlueprint {
         self.ensure_mounted(store)?;
         #[cfg(feature = "source")]
         if self.mounted_bundle.is_some() {
-            return Err(self.bundle_error(
-                "resetting component state in a bundle mount requires a fresh mount",
-            ));
+            return self
+                .apply_bundle(tree, store, None, true)
+                .map(|_| ())
+                .map_err(Into::into);
         }
         self.apply(tree, store, None, None, ApplyMode::Reset, None)
             .map(|_| ())
@@ -1402,6 +1510,18 @@ impl MountedBlueprint {
         self.schema_admission
             .as_ref()
             .map_or(&[], |admission| &admission.warnings)
+    }
+
+    /// Returns the most recent adapter revision, including a removed provider's revision.
+    pub fn virtual_adapter_revision(&self, id: &str) -> Option<super::VirtualRevision> {
+        self.virtual_adapters.last_revision(id)
+    }
+
+    /// Returns the authored `(capacity, overscan)` of a one-dimensional row loop.
+    /// Capacity is the smaller of the row and occupant limits.
+    #[cfg(feature = "source")]
+    pub fn virtual_row_budget(&self, parent: NodeId, id: &str) -> Option<(usize, usize)> {
+        self.mounted_bundle.as_ref()?.virtual_row_budget(parent, id)
     }
 
     /// Stages an adapter revision for the next reconcile.
@@ -1702,11 +1822,12 @@ accessors! {
         admission::verify_container_axes(&program, &program.source)?;
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, template)?; }
         let virtual_adapters = options.virtual_adapters.take().unwrap_or_default();
-        mount_compiled(tree, store, program, template, options, virtual_adapters, None)
+        mount_compiled(tree, store, program, template, options, virtual_adapters, Admission::default())
     };
     fn mount_compiled(tree: &mut UiTree, store: &mut DataStore, program: Arc<CompiledModule>,
         template: &str, options: MountOptions, virtual_adapters: VirtualAdapters,
-        schema: Option<Arc<super::MountSchemaAdmission>>) -> Checked<MountedBlueprint> = {
+        admission: Admission) -> Checked<MountedBlueprint> = {
+        let Admission { schema, #[cfg(feature = "source")] materials } = admission;
         #[cfg(feature = "source")]
         if program.bundle.is_some() && schema.is_some() {
             return Err(invalid(Span::default(), "pinned constants and schema compatibility are unavailable on compiled source mounts").into());
@@ -1714,6 +1835,7 @@ accessors! {
         let (mut mounted, initial) = init_compiled_mount(tree, store, Arc::clone(&program), template, options, virtual_adapters)?;
         #[cfg(feature = "source")]
         if let Some(bundle) = &program.bundle {
+            let initial = InitialMount { materials, ..initial };
             if let Err(error) = mounted.mount_bundle(bundle, initial, tree, store) {
                 store.remove_mount(mounted.token);
                 return Err(error.into());
@@ -1764,6 +1886,7 @@ accessors! {
             environment,
             input: (options.presentation_seat != SeatId::PRIMARY || !options.input_roles.is_empty())
                 .then_some((options.presentation_seat, options.input_roles)),
+            ..Default::default()
         };
         let mounted = MountedBlueprint {
             tree: tree.id(), store: store.id(), root: NodeId::default(), surface, template: template.into(), namespace,
@@ -2054,8 +2177,16 @@ impl CompiledModule {
         options: MountOptions,
         adapters: VirtualAdapters,
     ) -> Result<MountedBlueprint> {
-        mount_compiled(tree, store, self.clone(), template, options, adapters, None)
-            .map_err(|error| self.source.attach_error_source(error.into()))
+        mount_compiled(
+            tree,
+            store,
+            self.clone(),
+            template,
+            options,
+            adapters,
+            Admission::default(),
+        )
+        .map_err(|error| self.source.attach_error_source(error.into()))
     }
 
     /// Mounts with optional read-only constants and patch-day wire negotiation.
@@ -2070,6 +2201,8 @@ impl CompiledModule {
             mut mount,
             pinned_constants,
             schema_compat,
+            #[cfg(feature = "source")]
+            materials,
         } = options;
         let result = (|| {
             #[cfg(feature = "source")]
@@ -2093,7 +2226,11 @@ impl CompiledModule {
                 template,
                 mount,
                 adapters,
-                schema,
+                Admission {
+                    schema,
+                    #[cfg(feature = "source")]
+                    materials,
+                },
             )
         })();
         result.map_err(|error| self.source.attach_error_source(error.into()))

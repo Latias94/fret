@@ -1,0 +1,43 @@
+@fret(1)
+
+struct InspectorFieldRow {
+    id: String
+    role: String
+    label: String
+    in_favorites: Bool
+    editor: String
+    kind: String? = null
+    path: String? = null
+    depth: Int? = null
+    state: String? = null
+    value: String? = null
+    number_value: Number? = null
+    int_value: Int? = null
+    uint_value: u64? = null
+    bool_value: Bool? = null
+    color_value: Color? = null
+    vec2_value: List<Number>? = null
+    vec3_value: List<Number>? = null
+    vec4_value: List<Number>? = null
+    count: Int? = null
+    optional: Bool? = null
+    present: Bool? = null
+    presence_state: String? = null
+    keyframe: String? = null
+    override_state: String? = null
+    read_only: Bool? = null
+    driven: Bool? = null
+    favorite: Bool? = null
+    read_only_reason: String? = null
+    reason: String? = null
+    error_code: String? = null
+    error: String? = null
+    list_item: Bool? = null
+    widget: String? = null
+    options: List<String>? = null
+    unit: String? = null
+    tooltip: String? = null
+    precision: Int? = null
+    step: Number? = null
+    expanded: Bool? = null
+}

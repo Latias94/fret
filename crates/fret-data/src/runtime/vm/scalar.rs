@@ -8,7 +8,7 @@ use fret_loader::*;
 use fret_render::{Color, GradientStop, oklab_to_linear_srgb};
 
 use super::text::concat;
-use super::value::{Payload, Read, Scope, straight};
+use super::value::{Payload, Read, Scope};
 use super::{Operands, Register, ValSlot, VmFault, VmResult};
 
 // Mode numbers are shared with the compiler's canonical FlatExprDag emitter.
@@ -1058,7 +1058,9 @@ pub(super) fn color<'a>(x: Operands<'_, 'a>) -> VmResult<Payload<'a>> {
     let mode = x.op.operands[2];
     let a = x.arg(0)?;
     let premultiplied = |slot: ValSlot<'a>| match slot.get()? {
-        Payload::Color(rgba) if slot.ty.inner == TY_COLOR_ID => Ok(rgba.map(f64::from)),
+        Payload::Color(color) if slot.ty.inner == TY_COLOR_ID => {
+            Ok(color.premultiplied().map(f64::from))
+        }
         _ => Err(VmFault::Type),
     };
     let lanes = match x.op.regs() {
@@ -1190,7 +1192,7 @@ impl GradientValue {
             let Payload::Color(color) = scope.input_color(stop.color)? else {
                 return Err(VmFault::Type);
             };
-            stop.color = straight(color);
+            stop.color = color.straight();
         }
         Ok(value)
     }
@@ -1239,9 +1241,9 @@ impl Gradient<'_> {
             }
             let (a, b) = (read.field(tuple, 0)?, read.field(tuple, 1)?);
             match (a.ty.id, a.get()?, b.ty.id, b.get()?) {
-                (TY_COLOR_ID, Payload::Color(rgba), TY_RATIO_ID, Payload::Float(offset)) => {
+                (TY_COLOR_ID, Payload::Color(color), TY_RATIO_ID, Payload::Float(offset)) => {
                     *stop = GradientStop {
-                        color: straight(rgba),
+                        color: color.straight(),
                         offset: finite_f32(offset)?,
                     };
                 }

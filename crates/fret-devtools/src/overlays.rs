@@ -131,7 +131,7 @@ impl Overlays {
                     node,
                     kind,
                     rect,
-                    color: panel.tint(store, kind.tint()),
+                    color: panel.tint(tree, store, kind.tint()),
                 });
             }
         };

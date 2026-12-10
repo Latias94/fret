@@ -2,6 +2,7 @@
 
 use fret_core::{
     ModFrameUsage, NodeId, NodeKind, NodeStyle, PseudoState, Transform2d, UiTree,
+    behaviors::MotionProperty,
     layout::{
         ContainerTopology, Direction, DisplayMode, EdgeInsets, LayoutDirection, Length, Overflow,
     },
@@ -19,7 +20,9 @@ use crate::{PathPrivacy, UiValue, motion::Effects, patch::configuration::DragCon
 
 use super::{
     Binding, BundleError, DataStore, FretBundle, LiveBinding, ModLayer, MountedBundle, QUOTA,
-    Retained, motion, mount_error, paint, pools, rom, tree_error, typography, vm,
+    Retained,
+    inspection::{ControlProperty, PropertyReads, PropertySample, PublishedValue, StyleOrigin},
+    material, motion, mount_error, paint, pools, rom, tree_error, typography, vm,
 };
 
 #[derive(Clone, Copy)]
@@ -47,22 +50,7 @@ impl<'a> Inputs<'a> {
         let retained = node.and_then(|index| mount.nodes.get(index));
         let rtl = tree.is_some_and(|tree| tree.root_direction() == Direction::Rtl);
         let pseudo = tree.zip(retained).map_or(0, |(tree, retained)| {
-            let mut pseudo = if tree.kind(retained.node).is_some() {
-                pseudo_bits(tree, retained.node)
-            } else {
-                0
-            };
-            for source in &retained.visual_sources {
-                if let Some(target) = mount.instances.get(source.instance).and_then(|instance| {
-                    instance.handles.iter().find_map(|(name, &id)| {
-                        (blake3_64(name.as_bytes()) == source.target && tree.kind(id).is_some())
-                            .then_some(id)
-                    })
-                }) {
-                    pseudo = (pseudo & !source.mask) | (pseudo_bits(tree, target) & source.mask);
-                }
-            }
-            pseudo
+            projected_pseudo(mount, tree, retained, false)
         });
         let reduced_motion = mount
             .environment
@@ -82,6 +70,13 @@ impl<'a> Inputs<'a> {
         }
     }
 
+    fn with_preview(mut self, tree: &UiTree, preview: bool) -> Self {
+        if preview && let Some(node) = self.node.and_then(|index| self.mount.nodes.get(index)) {
+            self.pseudo = projected_pseudo(self.mount, tree, node, true);
+        }
+        self
+    }
+
     fn with_mod(mut self, layer: &'a ModLayer) -> Self {
         self.layer = Some(layer);
         self
@@ -94,14 +89,12 @@ impl<'a> Inputs<'a> {
             })
     }
 
+    pub(super) fn store(&self) -> &'a DataStore {
+        self.store
+    }
+
     fn handle(&self, value: vm::ValueRef<'_>) -> Option<NodeId> {
-        let hash = value.as_u64()?;
-        self.mount
-            .instances
-            .get(self.instance?)?
-            .handles
-            .iter()
-            .find_map(|(name, &id)| (blake3_64(name.as_bytes()) == hash).then_some(id))
+        self.mount.scoped_handle(self.instance?, value.as_u64()?)
     }
 
     pub(super) fn motion_units(&self) -> (f32, f32) {
@@ -249,7 +242,13 @@ impl vm::VmInputs for Inputs<'_> {
             }
             OP_LOAD_STATE => vm::Input::Stored(
                 self.instance
-                    .and_then(|index| self.mount.event_state(self.store, index, a))
+                    .and_then(|index| {
+                        self.mount.event_state(
+                            self.store,
+                            self.mount.instances[index].state_scope,
+                            a,
+                        )
+                    })
                     .or_else(|| {
                         instance
                             .and_then(|instance| instance.values.get(&a))
@@ -316,9 +315,39 @@ impl vm::VmInputs for Inputs<'_> {
     }
 }
 
-fn pseudo_bits(tree: &UiTree, id: NodeId) -> u16 {
+fn pseudo_bits(mount: &MountedBundle, tree: &UiTree, id: NodeId, preview: bool) -> u16 {
+    let forced = if preview {
+        mount.preview_pseudo(tree, id)
+    } else {
+        PseudoState::empty()
+    };
+    (u16::from(tree.resolved_layout_direction(id) == Direction::Rtl) << 6)
+        | pseudo_mask(tree.pseudo_state(id) | forced)
+}
+
+fn projected_pseudo(mount: &MountedBundle, tree: &UiTree, node: &Retained, preview: bool) -> u16 {
+    let mut pseudo = if tree.kind(node.node).is_some() {
+        pseudo_bits(mount, tree, node.node, preview)
+    } else {
+        0
+    };
+    for source in &node.visual_sources {
+        if let Some(target) = mount
+            .scoped_handle(source.instance, source.target)
+            .filter(|&id| tree.kind(id).is_some())
+        {
+            pseudo =
+                (pseudo & !source.mask) | (pseudo_bits(mount, tree, target, preview) & source.mask);
+        }
+    }
+    if preview {
+        pseudo |= pseudo_mask(mount.preview_pseudo(tree, node.node));
+    }
+    pseudo
+}
+
+fn pseudo_mask(state: PseudoState) -> u16 {
     use PseudoState as P;
-    let state = tree.pseudo_state(id);
     let order = [
         P::HOVERED,
         P::ACTIVE,
@@ -338,11 +367,7 @@ fn pseudo_bits(tree: &UiTree, id: NodeId) -> u16 {
     ];
     let mut mask = 0;
     for (index, bit) in order.into_iter().enumerate() {
-        if if bit.is_empty() {
-            tree.resolved_layout_direction(id) == Direction::Rtl
-        } else {
-            state.contains(bit)
-        } {
+        if !bit.is_empty() && state.contains(bit) {
             mask |= 1 << index;
         }
     }
@@ -480,6 +505,8 @@ pub(super) fn primitive(symbol: &str, flags: u16) -> (NodeKind, NodeStyle) {
         NodeKind::Text(Default::default())
     } else if matches!(symbol, "canvas" | "render_slot") {
         NodeKind::RenderSlot { id: 0 }
+    } else if symbol == "viewport" {
+        NodeKind::viewport(None, fret_render::UvRect::FULL, false)
     } else {
         NodeKind::Box
     };
@@ -563,12 +590,24 @@ pub(super) fn gates_pass(
     tree: &mut UiTree,
     node: usize,
 ) -> bool {
+    gates_pass_with_preview(mount, gates, store, tree, node, false)
+}
+
+fn gates_pass_with_preview(
+    mount: &MountedBundle,
+    gates: &[super::Guard],
+    store: &DataStore,
+    tree: &mut UiTree,
+    node: usize,
+    preview: bool,
+) -> bool {
     gates.iter().all(|gate| {
         !container_condition(&mount.bundle, gate.dag)
             && vm::evaluate(
                 &mount.bundle,
                 gate.dag,
-                &Inputs::app(mount, store, Some(gate.instance), Some(node), Some(tree)),
+                &Inputs::app(mount, store, Some(gate.instance), Some(node), Some(tree))
+                    .with_preview(tree, preview),
                 tree,
             )
             .ok()
@@ -578,6 +617,17 @@ pub(super) fn gates_pass(
 }
 
 impl MountedBundle {
+    pub(super) fn scoped_handle(&self, instance: usize, hash: u64) -> Option<NodeId> {
+        let frame = self.instances.get(instance)?;
+        let handles = &frame.handles;
+        let outer =
+            (frame.state_scope != instance).then(|| &self.instances[frame.state_scope].handles);
+        handles
+            .iter()
+            .chain(outer.into_iter().flatten())
+            .find_map(|(name, &id)| (blake3_64(name.as_bytes()) == hash).then_some(id))
+    }
+
     pub(super) fn refresh_globals(&mut self, tree: &mut UiTree, store: &DataStore, initial: bool) {
         for &id in &self.rom.globals {
             let owner = &self.rom.owners[&id];
@@ -586,7 +636,9 @@ impl MountedBundle {
                 continue;
             }
             for binding in owner.refs(declaration) {
-                if let Some(slot) = binding.slot {
+                if let Some(slot) = binding.slot
+                    && (declaration.tag != rom::STATE || !self.globals.contains_key(&slot))
+                {
                     let inputs = Inputs::app(self, store, None, None, None);
                     let value = owned(&self.bundle, binding, &inputs, tree).unwrap_or_default();
                     self.globals.insert(slot, value);
@@ -629,7 +681,11 @@ impl MountedBundle {
         let result = self.refresh_nodes(tree, store, &mut usage);
         self.mod_frame_usage = usage;
         self.refresh_event_inputs();
-        result
+        result?;
+        if !self.pseudo_previews.is_empty() {
+            self.refresh_pseudo_preview(tree, store)?;
+        }
+        Ok(())
     }
 
     fn refresh_nodes(
@@ -643,6 +699,7 @@ impl MountedBundle {
             sample.resources.font_atlas_bytes = u64::from(layer.summary.font_atlas_bytes);
             sample.resources.texture_atlas_bytes = u64::from(layer.summary.texture_atlas_bytes);
         }
+        let mut reads = PropertyReads::new();
         for index in 0..self.nodes.len() {
             let node = self.nodes.get(index).ok_or(rom::INVALID)?.node;
             if tree.kind(node).is_none()
@@ -687,14 +744,33 @@ impl MountedBundle {
                 tree.clear_completed_exit(node);
             }
             self.refresh_theme(index, store, tree)?;
+            let control = self.nodes[index].host_container && self.nodes[index].host_slot.is_none();
+            let mut controller_properties =
+                control.then(|| std::mem::take(self.control_properties.entry(node).or_default()));
+            let result = self.refresh_node(
+                index,
+                store,
+                tree,
+                usage,
+                present,
+                controller_properties.as_mut(),
+                &mut reads,
+            );
+            if let Some(properties) = controller_properties {
+                *self
+                    .control_properties
+                    .get_mut(&node)
+                    .expect("control property storage") = properties;
+            }
             let Published {
                 visible,
                 transform,
                 gradient,
+                material,
                 motion,
                 drag,
                 properties,
-            } = self.refresh_node(index, store, tree, usage, present)?;
+            } = result?;
             if !properties.is_empty() || self.properties.contains_key(&node) {
                 let previous = self.properties.remove(&node).unwrap_or_default();
                 #[cfg(feature = "source")]
@@ -723,6 +799,7 @@ impl MountedBundle {
             node.visible = visible;
             node.transform = transform;
             node.gradient = gradient;
+            node.material = material;
             if motion.is_empty() {
                 node.motion = None;
             } else if let Some(current) = &mut node.motion {
@@ -863,6 +940,7 @@ impl MountedBundle {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_node(
         &self,
         index: usize,
@@ -870,6 +948,8 @@ impl MountedBundle {
         tree: &mut UiTree,
         usage: &mut [ModFrameUsage],
         present: bool,
+        control: Option<&mut Vec<ControlProperty>>,
+        reads: &mut PropertyReads,
     ) -> Result<Published, BundleError> {
         let node = self.nodes.get(index).ok_or(rom::INVALID)?;
         if let Some(property) = node.props.iter().rev().find(|prop| {
@@ -911,75 +991,13 @@ impl MountedBundle {
                     .map_err(tree_error)?;
             }
         }
-        let mut projection = Projection::new(node, self, tree);
-        for prop in node
-            .props
-            .iter()
-            .filter(|prop| self.bundle.string(prop.binding.name) == Some("skin"))
-        {
-            if !gates_pass(self, &prop.guards, store, tree, index) {
-                continue;
-            }
-            let input = Inputs::app(self, store, Some(prop.instance), Some(index), Some(tree));
-            if let Ok(result) = vm::evaluate(&self.bundle, prop.binding.dag, &input, tree) {
-                projection.skin_value(result.value(), &input, node, tree)?;
-            }
-        }
-        for prop in &node.props {
-            if self.bundle.string(prop.binding.name) == Some("skin")
-                || !gates_pass(self, &prop.guards, store, tree, index)
-            {
-                continue;
-            }
-            let input = Inputs::app(self, store, Some(prop.instance), Some(index), Some(tree));
-            if let Some(record) = prop.directive
-                && matches!(
-                    self.bundle.string(prop.binding.name),
-                    Some("@transition:prop" | "@animation:track")
-                )
-            {
-                let owner = self
-                    .instances
-                    .get(prop.instance)
-                    .and_then(|instance| self.rom.owners.get(&instance.owner))
-                    .ok_or(rom::INVALID)?;
-                projection
-                    .motion
-                    .collect(owner, record, &input, node, tree)?;
-            } else {
-                projection.bind(&self.bundle, prop.binding, &input, node, tree)?;
-            }
-        }
-        let visible = present && projection.style.display_mode != DisplayMode::None;
-        for caller in self.caller_styles.get(&index).into_iter().flatten() {
-            let owner = &self.rom.owners[&self.instances[caller.instance].owner];
-            let mut input = Inputs::app(
-                self,
-                store,
-                Some(caller.instance),
-                caller.theme_parent,
-                Some(tree),
-            );
-            input.pseudo = pseudo_bits(tree, node.node);
-            projection.apply_body(owner, caller.record, &input, node, tree, 0)?;
-        }
-        if let Some(part) = node.part.filter(|_| visible) {
-            for (layer, sample) in self.mods.iter().zip(usage) {
-                let inputs = Inputs::app(self, store, Some(node.instance), Some(index), Some(tree))
-                    .with_mod(layer);
-                projection.mod_usage = ModFrameUsage::default();
-                for entry in layer.overrides.iter().filter(|entry| entry.part == part) {
-                    projection.apply_body(&entry.owner, 0, &inputs, node, tree, 0)?;
-                }
-                projection.mod_usage.resources.total_anim_tracks =
-                    projection.motion.take_mod_claims();
-                charge(sample, projection.mod_usage);
-            }
-        }
-        if !visible {
-            projection.style.display_mode = DisplayMode::None;
-            projection.motion = motion::Projection::default();
-        }
+        let capture = self.capture_properties
+            || self
+                .inspected_node
+                .is_some_and(|id| id.node == node.node && id.is_live_in(tree));
+        let mut projection = Projection::new(node, self, tree, capture, control, reads, false);
+        let visible =
+            self.project_node(index, store, tree, usage, &mut projection, present, false)?;
         if node.secret && matches!(tree.kind(node.node), Some(NodeKind::Text(_))) {
             tree.node_mut(node.node)
                 .map_err(tree_error)?
@@ -993,6 +1011,216 @@ impl MountedBundle {
                     .iter()
                     .any(|prop| self.bundle.string(prop.binding.name) == Some("@portal:to")));
         projection.publish(node, visible, deferred, tree)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_node(
+        &self,
+        index: usize,
+        store: &DataStore,
+        tree: &mut UiTree,
+        usage: &mut [ModFrameUsage],
+        projection: &mut Projection<'_>,
+        present: bool,
+        preview: bool,
+    ) -> Result<bool, BundleError> {
+        let node = &self.nodes[index];
+        projection.property_origin = StyleOrigin::Skin;
+        for prop in node
+            .props
+            .iter()
+            .filter(|prop| self.bundle.string(prop.binding.name) == Some("skin"))
+        {
+            if !gates_pass_with_preview(self, &prop.guards, store, tree, index, preview) {
+                continue;
+            }
+            let input = Inputs::app(self, store, Some(prop.instance), Some(index), Some(tree))
+                .with_preview(tree, preview);
+            if let Ok(result) = vm::evaluate(&self.bundle, prop.binding.dag, &input, tree) {
+                projection.capture_guards(&node.gates, &prop.guards);
+                if projection.captures_values() {
+                    projection
+                        .property_reads
+                        .push((input.instance, prop.binding.dag));
+                }
+                projection.skin_value(result.value(), &input, node, tree)?;
+            }
+        }
+        projection.property_origin = StyleOrigin::Inline;
+        for prop in &node.props {
+            if self.bundle.string(prop.binding.name) == Some("skin")
+                || !gates_pass_with_preview(self, &prop.guards, store, tree, index, preview)
+            {
+                continue;
+            }
+            let input = Inputs::app(self, store, Some(prop.instance), Some(index), Some(tree))
+                .with_preview(tree, preview);
+            if let Some(record) = prop.directive
+                && matches!(
+                    self.bundle.string(prop.binding.name),
+                    Some("@transition:prop" | "@animation:track" | "@material:")
+                )
+            {
+                let owner = self
+                    .instances
+                    .get(prop.instance)
+                    .and_then(|instance| self.rom.owners.get(&instance.owner))
+                    .ok_or(rom::INVALID)?;
+                projection.directive(owner, record, &input, node, tree)?;
+            } else {
+                projection.capture_guards(&node.gates, &prop.guards);
+                projection.bind(&self.bundle, prop.binding, &input, node, tree)?;
+            }
+        }
+        let visible = present && projection.style.display_mode != DisplayMode::None;
+        projection.capture_guards(&node.gates, &[]);
+        projection.property_origin = StyleOrigin::Caller;
+        for caller in self.caller_styles.get(&index).into_iter().flatten() {
+            let owner = &self.rom.owners[&self.instances[caller.instance].owner];
+            let mut input = Inputs::app(
+                self,
+                store,
+                Some(caller.instance),
+                caller.theme_parent,
+                Some(tree),
+            );
+            input.pseudo = pseudo_bits(self, tree, node.node, preview);
+            projection.apply_body(owner, caller.record, &input, node, tree, 0)?;
+        }
+        projection.property_origin = StyleOrigin::Mod;
+        if let Some(part) = node.part.filter(|_| visible || projection.inspect_only) {
+            for (layer_index, layer) in self.mods.iter().enumerate() {
+                if !layer.active
+                    || tree.mod_runtime_state(layer.id) != Some(super::ModRuntimeState::Active)
+                {
+                    continue;
+                }
+                let inputs = Inputs::app(self, store, Some(node.instance), Some(index), Some(tree))
+                    .with_preview(tree, preview)
+                    .with_mod(layer);
+                projection.mod_usage = ModFrameUsage::default();
+                for entry in layer.overrides.iter().filter(|entry| entry.part == part) {
+                    projection.apply_body(&entry.owner, 0, &inputs, node, tree, 0)?;
+                }
+                projection.mod_usage.resources.total_anim_tracks =
+                    projection.motion.take_mod_claims();
+                if let Some(sample) = usage.get_mut(layer_index) {
+                    charge(sample, projection.mod_usage);
+                }
+            }
+        }
+        if !visible {
+            projection.style.display_mode = DisplayMode::None;
+            projection.motion = motion::Projection::default();
+            projection.material = None;
+        }
+        Ok(visible)
+    }
+
+    pub(super) fn capture_inspected_node(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        node: NodeId,
+    ) -> Result<(), BundleError> {
+        if let Some(index) = self.nodes.iter().position(|retained| retained.node == node) {
+            let samples = self.sample_node(index, tree, store, false)?;
+            self.properties.insert(node, samples);
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_pseudo_preview(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Result<(), BundleError> {
+        let mut samples = std::collections::BTreeMap::new();
+        let mut paint = Vec::new();
+        if !self.pseudo_previews.is_empty() {
+            for (index, node) in self.nodes.iter().enumerate() {
+                if tree.kind(node.node).is_none() || tree.is_exiting_snapshot(node.node) {
+                    continue;
+                }
+                if projected_pseudo(self, tree, node, true)
+                    != projected_pseudo(self, tree, node, false)
+                {
+                    let preview = self.sample_node(index, tree, store, true)?;
+                    let live = self.sample_node(index, tree, store, false)?;
+                    for sample in &preview {
+                        let Some(channel) =
+                            MotionProperty::from_name(&sample.key).filter(|channel| {
+                                matches!(
+                                    channel,
+                                    MotionProperty::Background
+                                        | MotionProperty::BorderColor
+                                        | MotionProperty::TextColor
+                                        | MotionProperty::Tint
+                                        | MotionProperty::Opacity
+                                )
+                            })
+                        else {
+                            continue;
+                        };
+                        if live
+                            .iter()
+                            .find(|live| live.key == sample.key)
+                            .is_some_and(|live| live.published.value == sample.published.value)
+                        {
+                            continue;
+                        }
+                        if let Some(value) = self
+                            .public_property_sample(store, sample)
+                            .and_then(|value| channel.encode_sample(value))
+                        {
+                            paint.push((node.node, channel, value));
+                        }
+                    }
+                    samples.insert(node.node, preview);
+                }
+            }
+        }
+        self.release_preview_paint(tree);
+        for (node, channel, value) in paint {
+            // Preview shares the paint compositor with motion. Active live writers keep ownership.
+            if let Some(lease) = tree.lease_motion_sample(node, channel) {
+                if tree.write_leased_motion_sample(lease, Some(value)) {
+                    self.preview_paint.push(lease);
+                } else {
+                    tree.release_motion_sample(lease);
+                }
+            }
+        }
+        self.preview_properties = samples;
+        Ok(())
+    }
+
+    pub(super) fn release_preview_paint(&mut self, tree: &mut UiTree) {
+        for lease in self.preview_paint.drain(..) {
+            tree.release_motion_sample(lease);
+        }
+    }
+
+    fn sample_node(
+        &self,
+        index: usize,
+        tree: &mut UiTree,
+        store: &DataStore,
+        preview: bool,
+    ) -> Result<Vec<PropertySample>, BundleError> {
+        let node = &self.nodes[index];
+        let mut reads = PropertyReads::new();
+        let mut projection = Projection::new(node, self, tree, true, None, &mut reads, true);
+        self.project_node(
+            index,
+            store,
+            tree,
+            &mut [],
+            &mut projection,
+            node.visible,
+            preview,
+        )?;
+        Ok(projection.properties.unwrap_or_default())
     }
 }
 
@@ -1011,7 +1239,7 @@ fn charge(target: &mut ModFrameUsage, sample: ModFrameUsage) {
     target.blur_radius_dp = target.blur_radius_dp.max(sample.blur_radius_dp);
 }
 
-struct Projection {
+struct Projection<'a> {
     style: NodeStyle,
     typography: typography::Typography,
     typography_reset: bool,
@@ -1022,7 +1250,9 @@ struct Projection {
     max_lines: Option<std::num::NonZeroU16>,
     truncate: bool,
     selectable: bool,
+    hit: Option<fret_core::PointerFilter>,
     sprite_fit: fret_render::TextureFit,
+    material: Option<material::Projection>,
     transform: Option<Transform2d>,
     semantic_role: Option<SemanticsRole>,
     semantic_label: Option<Option<smol_str::SmolStr>>,
@@ -1032,7 +1262,11 @@ struct Projection {
     semantic_invalid: Option<bool>,
     drag_properties: smallvec::SmallVec<[(smol_str::SmolStr, UiValue); 4]>,
     drag_preview: Option<NodeId>,
-    properties: Option<Vec<(smol_str::SmolStr, UiValue)>>,
+    properties: Option<Vec<PropertySample>>,
+    control_properties: Option<&'a mut Vec<ControlProperty>>,
+    inspect_only: bool,
+    property_origin: StyleOrigin,
+    property_reads: &'a mut PropertyReads,
     motion: motion::Projection,
     mod_usage: ModFrameUsage,
     origin: (fret_core::ChangeSource, fret_core::SeatId),
@@ -1042,9 +1276,10 @@ struct Published {
     visible: bool,
     transform: bool,
     gradient: bool,
+    material: bool,
     motion: motion::Projection,
     drag: DragConfig,
-    properties: Vec<(smol_str::SmolStr, UiValue)>,
+    properties: Vec<PropertySample>,
 }
 
 pub(super) fn property_key(tag: &str, name: &str) -> smol_str::SmolStr {
@@ -1052,8 +1287,33 @@ pub(super) fn property_key(tag: &str, name: &str) -> smol_str::SmolStr {
     crate::schema::canonical_property(tag, &normalized).into()
 }
 
-impl Projection {
-    fn new(node: &Retained, mount: &MountedBundle, tree: &UiTree) -> Self {
+pub(super) fn property_matches(tag: &str, name: &str, key: &str) -> bool {
+    let name = match name {
+        "color_matrix" => "color-matrix",
+        "focus_mode" => "focus-mode",
+        _ => name,
+    };
+    crate::schema::canonical_property(tag, name)
+        .bytes()
+        .map(|byte| if byte == b'_' { b'-' } else { byte })
+        .eq(key.bytes())
+}
+
+impl<'a> Projection<'a> {
+    fn new(
+        node: &Retained,
+        mount: &MountedBundle,
+        tree: &UiTree,
+        capture: bool,
+        mut control: Option<&'a mut Vec<ControlProperty>>,
+        reads: &'a mut PropertyReads,
+        inspect_only: bool,
+    ) -> Self {
+        if let Some(properties) = &mut control {
+            for property in properties.iter_mut() {
+                property.active = false;
+            }
+        }
         use fret_core::{ChangeSource, SeatId, behaviors::FocusCause};
         let mut origin = tree.motion_origin();
         if origin == (ChangeSource::Programmatic, SeatId::PRIMARY) {
@@ -1115,11 +1375,13 @@ impl Projection {
                 .environment
                 .map_or(16.0, |env| env.viewport.root_font_size),
             split: None,
-            editor: text_editor_config(&node.tag),
+            editor: node.defaults.editor,
             max_lines: None,
             truncate: false,
             selectable: false,
+            hit: None,
             sprite_fit: fret_render::TextureFit::Fill,
+            material: None,
             transform: None,
             semantic_role: None,
             semantic_label: None,
@@ -1129,9 +1391,11 @@ impl Projection {
             semantic_invalid: None,
             drag_properties: Default::default(),
             drag_preview: None,
-            properties: (mount.capture_properties
-                || node.host_container && node.host_slot.is_none())
-            .then(Vec::new),
+            properties: capture.then(Vec::new),
+            control_properties: control,
+            inspect_only,
+            property_origin: StyleOrigin::Inline,
+            property_reads: reads,
             motion: motion::Projection::default(),
             mod_usage: ModFrameUsage::default(),
             origin,
@@ -1147,18 +1411,28 @@ impl Projection {
         tree: &mut UiTree,
     ) -> Result<(), BundleError> {
         let name = bundle.string(binding.name).ok_or(rom::INVALID)?;
-        if binding.taint != TAINT_PUBLIC || (name.starts_with('@') && name != "@split_scope:apply")
-        {
+        if binding.taint != TAINT_PUBLIC {
+            if node.secret {
+                self.sample_property(name, binding, input, node, None);
+            }
             return Ok(());
         }
-        if self.typography.pooled(bundle, binding, input, tree) && self.properties.is_none() {
+        if name.starts_with('@') && name != "@split_scope:apply" {
+            return Ok(());
+        }
+        if !self.inspect_only
+            && self.typography.pooled(bundle, binding, input, tree)
+            && !self.captures_values()
+        {
             return Ok(());
         }
         let text_binding = matches!(name, "text" | "rich" | "rich_text" | "content" | "value")
             && !node.secret
             && tree.text_content(node.node).is_some();
         let Ok(result) = vm::evaluate(bundle, binding.dag, input, tree) else {
-            if text_binding
+            self.sample_property(name, binding, input, node, None);
+            if !self.inspect_only
+                && text_binding
                 && tree
                     .text_content(node.node)
                     .is_some_and(|text| !text.as_str().is_empty())
@@ -1171,19 +1445,28 @@ impl Projection {
             return Ok(());
         };
         let value = result.value();
-        if let Some(properties) = &mut self.properties
-            && !node.secret
-            && input.layer.is_none()
-            && !name.starts_with('@')
-            && let Some(value) =
-                super::events::host_value(value, &input.mount.record_fields, tree, 0)
-        {
-            let key = property_key(&node.tag, name);
-            if let Some((_, current)) = properties.iter_mut().find(|(name, _)| name == &key) {
-                *current = value;
-            } else {
-                properties.push((key, value));
-            }
+        if self.captures_values() && !name.starts_with('@') {
+            let previous = self.control_properties.as_ref().and_then(|properties| {
+                properties
+                    .iter()
+                    .find(|property| property_matches(&node.tag, name, &property.key))
+                    .and_then(|property| property.published.value.as_ref())
+            });
+            let public_value = (!node.secret)
+                .then(|| {
+                    super::events::host_value_reusing(
+                        value,
+                        &input.mount.record_fields,
+                        tree,
+                        0,
+                        previous,
+                    )
+                })
+                .flatten();
+            self.sample_property(name, binding, input, node, public_value);
+        }
+        if self.inspect_only {
+            return Ok(());
         }
         if let Some(layer) = input.layer {
             if let Some(&resources) = layer.dynamic.get(&binding.dag) {
@@ -1332,6 +1615,18 @@ impl Projection {
             "selectable" => {
                 self.selectable = value.as_bool().unwrap_or(false);
             }
+            "hit" => {
+                use fret_core::PointerFilter as P;
+                self.hit = enum_value(
+                    value,
+                    &[
+                        ("opaque", P::Stop),
+                        ("force", P::Stop),
+                        ("passthrough", P::IgnoreSelf),
+                        ("none", P::IgnoreTree),
+                    ],
+                );
+            }
             "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" => {
                 motion::project_transform(
                     &mut self.transform,
@@ -1362,6 +1657,22 @@ impl Projection {
                 self.sprite_fit =
                     enum_value(value, &[("contain", Fit::Contain), ("cover", Fit::Cover)])
                         .unwrap_or_default();
+                if matches!(tree.kind(node.node), Some(NodeKind::Viewport { .. }))
+                    && let Some(fit) = authored_name(value, &["contain", "cover", "stretch"])
+                {
+                    let _ = tree
+                        .node_mut(node.node)
+                        .map_err(tree_error)?
+                        .apply_property("fit", &fit.into());
+                }
+            }
+            "interactive" if matches!(tree.kind(node.node), Some(NodeKind::Viewport { .. })) => {
+                if let Some(interactive) = value.as_bool() {
+                    let _ = tree
+                        .node_mut(node.node)
+                        .map_err(tree_error)?
+                        .apply_property(name, &interactive.into());
+                }
             }
             "id" if node.tag == "render_slot" => {
                 if let Some(id) = value.as_i64().and_then(|id| u32::try_from(id).ok()) {
@@ -1391,6 +1702,91 @@ impl Projection {
             }
         }
         Ok(())
+    }
+
+    fn captures_values(&self) -> bool {
+        self.properties.is_some() || self.control_properties.is_some()
+    }
+
+    fn sample_property(
+        &mut self,
+        name: &str,
+        binding: Binding,
+        input: &Inputs<'_>,
+        node: &Retained,
+        value: Option<UiValue>,
+    ) {
+        if !self.captures_values() {
+            return;
+        }
+        let app_read = matches!(
+            self.property_origin,
+            StyleOrigin::Caller | StyleOrigin::Inline
+        );
+        let extra = app_read.then_some((input.instance, binding.dag));
+        let reads = self.property_reads.iter().copied().chain(extra);
+        let known = input.layer.is_none_or(|layer| {
+            layer.bundle.dag(binding.dag).is_some_and(|dag| {
+                dag.taint == TAINT_PUBLIC
+                    && dag
+                        .sources()
+                        .all(|source| matches!(source.opcode, OP_LOAD_TOKEN | OP_LOAD_PSEUDO_STATE))
+            })
+        });
+        if let Some(properties) = &mut self.properties {
+            let sample = PropertySample {
+                key: property_key(&node.tag, name),
+                name: smol_str::SmolStr::new(name),
+                origin: self.property_origin,
+                published: PublishedValue {
+                    value: value.clone(),
+                    reads: reads.clone().collect(),
+                    known,
+                },
+            };
+            if let Some(previous) = properties
+                .iter_mut()
+                .find(|property| property.key == sample.key)
+            {
+                *previous = sample;
+            } else {
+                properties.push(sample);
+            }
+        }
+        if let Some(properties) = &mut self.control_properties {
+            if let Some(property) = properties
+                .iter_mut()
+                .find(|property| property_matches(&node.tag, name, &property.key))
+            {
+                property.active = true;
+                property.published.value = value;
+                property.published.known = known;
+                property.published.reads.clear();
+                property.published.reads.extend(reads);
+            } else {
+                properties.push(ControlProperty {
+                    key: property_key(&node.tag, name),
+                    active: true,
+                    published: PublishedValue {
+                        value,
+                        reads: reads.collect(),
+                        known,
+                    },
+                });
+            }
+        }
+    }
+
+    fn capture_guards(&mut self, presence: &[super::Guard], guards: &[super::Guard]) {
+        if self.captures_values() {
+            self.property_reads.clear();
+            self.property_reads.extend(
+                presence
+                    .iter()
+                    .chain(guards)
+                    .map(|guard| (Some(guard.instance), guard.dag)),
+            );
+        }
     }
 
     fn skin_value(
@@ -1496,6 +1892,30 @@ impl Projection {
         self.apply_body(owner, 0, &scope, node, tree, depth + 1)
     }
 
+    fn directive(
+        &mut self,
+        owner: &rom::Owner,
+        index: usize,
+        input: &Inputs<'_>,
+        node: &Retained,
+        tree: &mut UiTree,
+    ) -> Result<(), BundleError> {
+        if self.inspect_only {
+            return Ok(());
+        }
+        let (bundle, _) = input.image();
+        if bundle.string(owner.records[index].symbol) == Some("material") {
+            if matches!(node.defaults.kind, NodeKind::Box) {
+                let projected = material::project(owner.directive_bindings(index), input, tree);
+                if input.layer.is_none() || projected.is_some() {
+                    self.material = projected;
+                }
+            }
+            return Ok(());
+        }
+        self.motion.collect(owner, index, input, node, tree)
+    }
+
     fn apply_body(
         &mut self,
         owner: &rom::Owner,
@@ -1521,7 +1941,7 @@ impl Projection {
                 rom::DIRECTIVE => {
                     for (index, record) in owner.children(index) {
                         if record.tag == rom::DIRECTIVE_ATTACHMENT {
-                            self.motion.collect(owner, index, input, node, tree)?;
+                            self.directive(owner, index, input, node, tree)?;
                         }
                     }
                 }
@@ -1543,7 +1963,16 @@ impl Projection {
                         }
                     };
                     if selected {
-                        self.apply_body(owner, index, input, node, tree, depth + 1)?;
+                        let records_reads =
+                            self.captures_values() && self.property_origin == StyleOrigin::Caller;
+                        if records_reads {
+                            self.property_reads.push((input.instance, dag));
+                        }
+                        let result = self.apply_body(owner, index, input, node, tree, depth + 1);
+                        if records_reads {
+                            self.property_reads.pop();
+                        }
+                        result?;
                     }
                 }
                 rom::SKIN_SPREAD if input.layer.is_none() => {
@@ -1616,13 +2045,29 @@ impl Projection {
     ) -> Result<Published, BundleError> {
         use fret_core::behaviors::{Curve, MotionProperty, TransitionSpec};
 
-        if self.selectable {
-            if self.style.pointer_filter == fret_core::PointerFilter::IgnoreSelf {
-                self.style.pointer_filter = fret_core::PointerFilter::Pass;
-            }
-            if self.style.focus_mode == fret_core::FocusMode::None {
-                self.style.focus_mode = fret_core::FocusMode::Click;
-            }
+        use fret_core::PointerFilter;
+        let material = self.material.is_some();
+        if let Some(material) = self.material.take() {
+            material.publish(tree, retained.node)?;
+        } else if retained.material {
+            material::clear(tree, retained.node, &retained.defaults.kind)?;
+        }
+        if let Some(hit) = self.hit {
+            self.style.pointer_filter = hit;
+        } else if self.style.pointer_filter == PointerFilter::IgnoreSelf
+            && (self.selectable
+                || material
+                || self.style.background.a > 0.0
+                || self
+                    .style
+                    .decoration
+                    .as_ref()
+                    .is_some_and(|paint| paint.gradient.is_some()))
+        {
+            self.style.pointer_filter = PointerFilter::Pass;
+        }
+        if self.selectable && self.style.focus_mode == fret_core::FocusMode::None {
+            self.style.focus_mode = fret_core::FocusMode::Click;
         }
         self.motion
             .complete(&self.style, self.transform.unwrap_or_default())?;
@@ -1725,10 +2170,16 @@ impl Projection {
             deferred,
             origin,
         );
+        if !visible && let Some(properties) = self.control_properties {
+            for property in properties.iter_mut() {
+                property.active = false;
+            }
+        }
         Ok(Published {
             visible,
             transform: self.transform.is_some(),
             gradient,
+            material,
             motion: self.motion,
             drag: if visible {
                 DragConfig::from_properties(&self.drag_properties, |_| self.drag_preview)
@@ -1763,7 +2214,12 @@ pub(super) fn validate_override(
     for record in &entry.owner.records {
         if record.tag == rom::DIRECTIVE_ATTACHMENT {
             let name = bundle.string(record.symbol).ok_or(rom::INVALID)?;
-            if !matches!(name, "transition" | "animation") || entry.caps & 32 == 0 {
+            let required = match name {
+                "material" => 1 << 2,
+                "transition" | "animation" => 1 << 5,
+                _ => return Err(fret_loader::LoadError::ModPolicyOrBoundsViolation.into()),
+            };
+            if entry.caps & required == 0 {
                 return Err(fret_loader::LoadError::ModPolicyOrBoundsViolation.into());
             }
         }
@@ -2059,19 +2515,6 @@ pub(super) fn project_layout_and_paint(
             }
         }
         "visible" if value.as_bool() == Some(false) => style.display_mode = DisplayMode::None,
-        "hit" => {
-            use fret_core::PointerFilter as P;
-            style.pointer_filter = enum_value(
-                value,
-                &[
-                    ("opaque", P::Stop),
-                    ("force", P::Stop),
-                    ("passthrough", P::IgnoreSelf),
-                    ("none", P::IgnoreTree),
-                ],
-            )
-            .unwrap_or(style.pointer_filter);
-        }
         "stop_propagation" => style.stop_propagation = value.as_bool().unwrap_or_default(),
         "bg" => paint::background(style, value),
         "color" => {

@@ -1,12 +1,16 @@
-use std::{collections::BTreeMap, iter::successors};
+use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    iter::successors,
+};
 
 use fret_core::{
-    ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, FocusMode, InputDeviceId,
-    InputEvent, InputResponse, InputRoutingVerdict, KeyCode, NavDirection, NodeId, OccupantId,
-    PointerButton, PointerId, SeatId, SeatStamp, SurfaceOrigin, TransactionId, TreeId, UiAction,
-    UiTree, ValueEdit, WriterAuthority,
+    ChangeReason, ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, FocusMode,
+    InputDeviceId, InputEvent, InputResponse, InputRoutingVerdict, KeyCode, NavDirection, NodeId,
+    OccupantId, PointerButton, PointerId, PseudoState, SeatId, SeatStamp, SurfaceOrigin,
+    TransactionId, TreeId, UiAction, UiTree, ValueEdit, WriterAuthority,
     behaviors::Interaction,
-    input::{AuthoredActionStamp, ControlKeys, PointerCapture},
+    input::{AuthoredActionStamp, AuthoredEventInput, ControlKeys, PointerCapture},
     layout::Length,
     semantics::{
         ControlSemantics, Orientation, SemanticActionRequest, SemanticsActions as A,
@@ -15,7 +19,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, PathId, PathOrigin, UiValue, ValueKind,
-    frame::SettlementOutcome,
+    frame::{AuthoredEdit, SettlementOutcome},
     patch::{CustomPropSpec, CustomTagSpec, EventRoute, MountDelta, MountedBlueprint},
     schema::{ControlPortSpec, PartSpec, PortKind, PortPhase, PropSpec, PropType},
     store::StoreId,
@@ -29,7 +33,10 @@ use super::{
 
 const VIEW: &str = "picker-view";
 const SWATCHES: &str = "picker-swatches";
-const LAYER_PROPS: &[PropSpec] = &[PropSpec::new("open", PropType::Bool)];
+const LAYER_PROPS: &[PropSpec] = &[
+    PropSpec::new("open", PropType::Bool),
+    PropSpec::new("readonly", PropType::Bool),
+];
 const PROPS: &[CustomPropSpec] = &[
     CustomPropSpec {
         name: VIEW,
@@ -76,24 +83,23 @@ const fn optional(name: &'static str) -> PartSpec {
 /// Authored anatomy of one mounted color picker.
 ///
 /// Register [`Self::tag`] under a caller-chosen custom tag. Give each picker its own writable
-/// local object through `picker-view="{local_view}"`. Its members are `open`, `linear` (color),
+/// local record through `picker_view: local_view`. Its members are `open`, `linear` (color),
 /// `base_rgba` (linear RGB at exposure zero, with unscaled alpha), `hue` (degrees), `saturation`,
 /// `tone`, `alpha`, `ev`, `ev_min`, `ev_max`, `ev_step`, `plane_x`/`plane_y`, `hue_x`, `alpha_x`,
 /// `ev_x` (percent lengths), `plane_mode` (0 for SV or 1 for OKHSL), `readout` (`linear`, `srgb`,
 /// or `hex`), `hex`, `hex_sdr_preview`, `invalid_part` (empty when valid), and `sampling`.
-/// A caller can bind `plane_mode`, `hue`, and `base_rgba` to `material-param.float.0`,
-/// `material-param.float.4`, and `material-param.vec4.16` on its own custom material. The alpha
+/// A caller can bind `plane_mode`, `hue`, and `base_rgba` to a reflected `@material` record. The alpha
 /// track can use the same RGB payload and the caller's checkerboard colors.
 ///
-/// `plane`, `hue-track`, `alpha-track`, and optional `exposure-track` use the part's border box.
+/// `plane`, `hue_track`, `alpha_track`, and optional `exposure_track` use the part's border box.
 /// Keep these parts focusable for arrow, Home, and End input, and let decorative children pass
 /// pointer hits through. The plane's vertical axis grows upward. Other tracks grow left to right.
-/// Place the non-painting `plane-saturation` and `plane-tone` parts inside `plane`,
-/// with distinct bounds and `pointer-filter: "ignore-tree"`, to expose its two numeric axes.
-/// Text parts use `text_input` and `commit=enter`, each with a separate local string `bind:value`.
+/// Place the non-painting `plane_saturation` and `plane_tone` parts inside `plane`,
+/// with distinct bounds and `hit: .none`, to expose its two numeric axes.
+/// Text parts use `text_input(value <=> local_text using .enter)` with distinct local strings.
 /// Button parts use click handlers with a caller-selected action ID. The optional
-/// `picker-swatches` local object contains `saved` and `recent` lists of
-/// `{ id, color, display, label }`. Emit the raw linear `color` as the swatch action payload
+/// `picker_swatches` local record contains `saved` and `recent` lists of
+/// `{ id, color, display, label }`. Emit the raw linear `color` as the action payload
 /// and use `display` for painting. A Base `popover` can use the same
 /// parts with mount-local `picker_view` and `picker_swatches` states instead of custom props.
 #[derive(Debug)]
@@ -101,40 +107,45 @@ pub struct ColorPickerParts {
     tree: TreeId,
     store: StoreId,
     root: NodeId,
+    studio: bool,
     view: PathId,
     swatches: Option<PathId>,
     tracks: Vec<(Track, NodeId)>,
     plane_axes: [Option<NodeId>; 2],
     editors: Vec<TextPort>,
+    read_only: Option<bool>,
 }
 
 impl ColorPickerParts {
+    /// Register this tag for Studio components declaring `wraps headless::ColorPicker`.
+    pub const STUDIO_TAG: CustomTagSpec = Self::tag("color_picker");
+
     pub const SPECS: &'static [PartSpec] = &[
         one("plane"),
-        optional("plane-saturation"),
-        optional("plane-tone"),
-        one("hue-track"),
-        one("alpha-track"),
-        optional("exposure-track"),
-        optional("hue-number"),
-        optional("saturation-number"),
-        optional("tone-number"),
-        optional("red-number"),
-        optional("green-number"),
-        optional("blue-number"),
-        optional("alpha-number"),
-        optional("exposure-number"),
+        optional("plane_saturation"),
+        optional("plane_tone"),
+        one("hue_track"),
+        one("alpha_track"),
+        optional("exposure_track"),
+        optional("hue_number"),
+        optional("saturation_number"),
+        optional("tone_number"),
+        optional("red_number"),
+        optional("green_number"),
+        optional("blue_number"),
+        optional("alpha_number"),
+        optional("exposure_number"),
         optional("hex"),
-        optional("sv-tab"),
-        optional("okhsl-tab"),
-        optional("linear-tab"),
-        optional("srgb-tab"),
-        optional("hex-tab"),
-        optional("save-swatch"),
-        PartSpec::optional("saved-swatch"),
-        PartSpec::optional("recent-swatch"),
+        optional("sv_tab"),
+        optional("okhsl_tab"),
+        optional("linear_tab"),
+        optional("srgb_tab"),
+        optional("hex_tab"),
+        optional("save_swatch"),
+        PartSpec::optional("saved_swatch"),
+        PartSpec::optional("recent_swatch"),
         optional("eyedropper"),
-        optional("cancel-eyedropper"),
+        optional("cancel_eyedropper"),
         optional("close"),
     ];
 
@@ -159,33 +170,26 @@ impl ColorPickerParts {
             return Err(ColorSkinError::Attachment);
         }
         let port = |name| {
-            mount
-                .read_binding(root, name)
-                .and_then(|binding| binding.direct_path())
-                .filter(|&path| local_source(mount, store, path))
+            picker_port(mount, root, name)
+                .filter(|&path| local_record(store, path))
                 .ok_or(ColorSkinError::Port(name))
         };
         let (view, swatches) = if mount.tag(root) == Some("popover") {
-            let instance = mount
-                .instance(root)
-                .unwrap_or_else(|| mount.root_instance());
             let local = |name| {
                 mount
-                    .local_path(instance, name)
-                    .filter(|&path| local_source(mount, store, path))
+                    .state_path(Some(root), name)
+                    .filter(|&path| local_record(store, path))
             };
             (
                 local("picker_view").ok_or(ColorSkinError::Port(VIEW))?,
                 local("picker_swatches"),
             )
         } else {
-            (
-                port(VIEW)?,
-                mount
-                    .property_source(root, SWATCHES)
-                    .map(|_| port(SWATCHES))
-                    .transpose()?,
-            )
+            let swatches = (mount.write_binding(root, SWATCHES).is_some()
+                || mount.property_source(root, SWATCHES).is_some())
+            .then(|| port(SWATCHES))
+            .transpose()?;
+            (port(VIEW)?, swatches)
         };
         if swatches == Some(view) {
             return Err(ColorSkinError::Port(SWATCHES));
@@ -193,6 +197,7 @@ impl ColorPickerParts {
         let mut tracks = Vec::new();
         let mut plane_axes = [None; 2];
         let mut editors: Vec<TextPort> = Vec::new();
+        let mut counts = [0; Self::SPECS.len()];
         let mut pending = tree.children(root).to_vec();
         while let Some(node) = pending.pop() {
             if !mount.is_live_node(node) || part_boundary(mount, node) {
@@ -202,6 +207,17 @@ impl ColorPickerParts {
             let Some(part) = mount.part(node) else {
                 continue;
             };
+            if let Some((index, spec)) = Self::SPECS
+                .iter()
+                .enumerate()
+                .find(|(_, spec)| spec.name == part)
+            {
+                let count = &mut counts[index];
+                *count += 1;
+                if spec.max_count.is_some_and(|max| *count > max) {
+                    return Err(ColorSkinError::DuplicatePart(spec.name));
+                }
+            }
             if let Some(track) = Track::named(part) {
                 tracks.push((track, node));
             }
@@ -215,7 +231,7 @@ impl ColorPickerParts {
                     .write_binding(node, "value")
                     .filter(|write| {
                         write.commit == CommitPolicy::Enter
-                            && local_source(mount, store, write.path)
+                            && local_source(store, write.path)
                             && store
                                 .public_value(write.path)
                                 .and_then(UiValue::as_str)
@@ -236,15 +252,15 @@ impl ColorPickerParts {
                 });
             }
         }
+        for (spec, count) in Self::SPECS.iter().zip(counts) {
+            if count < spec.min_count {
+                return Err(ColorSkinError::MissingPart(spec.name));
+            }
+        }
         let plane = tracks
             .iter()
             .find_map(|&(track, node)| (track == Track::Plane).then_some(node))
             .ok_or(ColorSkinError::MissingPart(Track::Plane.part()))?;
-        for track in [Track::Hue, Track::Alpha] {
-            if !tracks.iter().any(|&(part, _)| part == track) {
-                return Err(ColorSkinError::MissingPart(track.part()));
-            }
-        }
         if plane_axes.into_iter().flatten().any(|node| {
             !successors(tree.parent(node), |&ancestor| tree.parent(ancestor))
                 .any(|ancestor| ancestor == plane)
@@ -256,11 +272,13 @@ impl ColorPickerParts {
             tree: tree.id(),
             store: store.id(),
             root,
+            studio: mount.tag(root) == Some(Self::STUDIO_TAG.tag),
             view,
             swatches,
             tracks,
             plane_axes,
             editors,
+            read_only: None,
         })
     }
 
@@ -305,6 +323,24 @@ impl ColorPickerParts {
                 ControlKeys::empty()
             };
             tree.set_control_keys(node, keys);
+            tree.set_control_focus_mode(node, enabled.then_some(FocusMode::All));
+        }
+    }
+
+    fn sync_read_only(&mut self, tree: &mut UiTree, store: &DataStore, mount: &MountedBlueprint) {
+        if mount.tree_id() != self.tree
+            || store.id() != self.store
+            || !mount.is_live_node(self.root)
+        {
+            return;
+        }
+        let read_only = mount
+            .active_prop(store, self.root, "readonly")
+            .as_ref()
+            .and_then(UiValue::as_bool);
+        if read_only != self.read_only {
+            self.read_only = read_only;
+            tree.set_pseudo_state(self.root, PseudoState::READ_ONLY, read_only == Some(true));
         }
     }
 }
@@ -324,13 +360,24 @@ fn part_boundary(mount: &MountedBlueprint, node: NodeId) -> bool {
         .any(|spec| mount.tag(node) == Some(spec.tag) && spec.is_part_boundary())
 }
 
-fn local_source(mount: &MountedBlueprint, store: &DataStore, path: PathId) -> bool {
+fn local_source(store: &DataStore, path: PathId) -> bool {
+    store.origin(path) == Some(PathOrigin::Local) && store.public_value(path).is_some()
+}
+
+fn local_record(store: &DataStore, path: PathId) -> bool {
     store.origin(path) == Some(PathOrigin::Local)
-        && store.public_value(path).is_some()
-        && store.resolve_path(path).is_some_and(|name| {
-            name.strip_prefix(mount.namespace().0.as_str())
-                .is_some_and(|suffix| suffix.starts_with('.'))
-        })
+        && store.writer_authority(path) == WriterAuthority::MountedLocalPath(path)
+        && matches!(
+            store.public_value(path),
+            Some(UiValue::Object(_) | UiValue::List(_))
+        )
+}
+
+fn picker_port(mount: &MountedBlueprint, root: NodeId, name: &str) -> Option<PathId> {
+    mount
+        .write_binding(root, name)
+        .map(|binding| binding.path)
+        .or_else(|| mount.binding_path(root, name))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -340,9 +387,11 @@ pub enum ColorSkinError {
     Attachment,
     #[error("the color picker is missing part `{0}`")]
     MissingPart(&'static str),
-    #[error("the color picker requires a writable mount-local object for `{0}`")]
+    #[error("the color picker has more than one `{0}` part")]
+    DuplicatePart(&'static str),
+    #[error("the color picker requires a writable mount-local record for `{0}`")]
     Port(&'static str),
-    #[error("color picker part `{0}` requires its own mount-local string and commit=enter")]
+    #[error("color picker part `{0}` requires its own mount-local string with `using .enter`")]
     TextPort(&'static str),
     #[error(transparent)]
     Color(#[from] ColorValueError),
@@ -483,7 +532,8 @@ impl ColorPickerController {
         root: NodeId,
         picker: ColorPicker,
     ) -> Result<Self, ColorSkinError> {
-        let parts = ColorPickerParts::resolve(tree, store, mount, root)?;
+        let mut parts = ColorPickerParts::resolve(tree, store, mount, root)?;
+        parts.sync_read_only(tree, store, mount);
         let controller = Self {
             parts,
             picker,
@@ -526,6 +576,93 @@ impl ColorPickerController {
         self.events.drain(..)
     }
 
+    /// Publishes a controller edit through Studio's authored `preview`, `commit` and `cancel`
+    /// handlers. Call before frame publication when forwarding a drained Studio picker edit.
+    pub fn dispatch_authored_edit(
+        &self,
+        tree: &mut UiTree,
+        mount: &MountedBlueprint,
+        edit: ColorEdit,
+        source_kind: ChangeSource,
+        seat: SeatId,
+    ) -> bool {
+        let root = self.parts.root;
+        if mount.tag(root) != Some(ColorPickerParts::STUDIO_TAG.tag)
+            || !self.parts.owns(tree, mount, root)
+        {
+            return false;
+        }
+        let surface = tree.surface_origin(tree.interaction_root(root));
+        let kind = EventKind::named(if edit.phase == EditPhase::Commit {
+            "commit"
+        } else {
+            "preview"
+        });
+        let Some(route) = mount.event_route(tree, root, &kind) else {
+            return false;
+        };
+        let session = match edit.kind {
+            ColorEditKind::Session | ColorEditKind::Eyedropper => true,
+            ColorEditKind::Alpha { session } | ColorEditKind::Exposure { session, .. } => session,
+            _ => false,
+        };
+        let mode = match edit.kind {
+            ColorEditKind::Alpha { .. } => EditMode::Absolute(UiValue::F64(edit.after.a.into())),
+            ColorEditKind::Exposure { stops, .. } => EditMode::RelativeDelta(stops),
+            ColorEditKind::RgbOnly | ColorEditKind::Eyedropper => {
+                EditMode::Absolute(UiValue::Vec3([edit.after.r, edit.after.g, edit.after.b]))
+            }
+            _ => EditMode::Absolute(edit.after.into()),
+        };
+        let input = AuthoredEventInput {
+            source_kind,
+            seat,
+            surface,
+            tx: edit.tx,
+            point: None,
+            command_context: None,
+            payload: Some(edit.after.into()),
+        };
+        let delivered = route.dispatch_edit(
+            tree,
+            root,
+            root,
+            &kind,
+            input,
+            AuthoredEdit {
+                tx: edit.tx,
+                phase: edit.phase,
+                mode,
+                reason: if session {
+                    ChangeReason::Drag
+                } else {
+                    ChangeReason::Programmatic
+                },
+            },
+        );
+        if edit.phase == EditPhase::Cancel {
+            let cancel = EventKind::named("cancel");
+            if let Some(route) = mount.event_route(tree, root, &cancel) {
+                route.dispatch(
+                    tree,
+                    root,
+                    root,
+                    &cancel,
+                    AuthoredEventInput {
+                        source_kind,
+                        seat,
+                        surface,
+                        tx: edit.tx,
+                        point: None,
+                        command_context: None,
+                        payload: None,
+                    },
+                );
+            }
+        }
+        delivered
+    }
+
     /// Call on the current mount's delta after a patch or structural changes. Reused parts whose
     /// sessions were reset are retired before accepting their new actions.
     pub fn reconcile(
@@ -535,6 +672,7 @@ impl ColorPickerController {
         mount: &MountedBlueprint,
         delta: &MountDelta,
     ) -> Result<(), ColorSkinError> {
+        self.parts.sync_read_only(tree, store, mount);
         self.cancel_ineligible_sample(tree, store)?;
         let relevant = |node| {
             node == self.parts.root()
@@ -551,10 +689,7 @@ impl ColorPickerController {
             .any(relevant)
             || delta.props_changed.contains(&self.parts.root())
                 && mount.tag(self.parts.root()) != Some("popover")
-                && mount
-                    .read_binding(self.parts.root(), VIEW)
-                    .and_then(|view| view.direct_path())
-                    != Some(self.parts.view)
+                && picker_port(mount, self.parts.root(), VIEW) != Some(self.parts.view)
             || delta
                 .spawned
                 .iter()
@@ -592,7 +727,11 @@ impl ColorPickerController {
         if self.parts.tree != tree.id() || self.parts.store != store.id() {
             return Err(ColorSkinError::Attachment);
         }
-        let parts = ColorPickerParts::resolve(tree, store, mount, root)?;
+        let mut parts = ColorPickerParts::resolve(tree, store, mount, root)?;
+        if root == self.parts.root {
+            parts.read_only = self.parts.read_only;
+        }
+        parts.sync_read_only(tree, store, mount);
         self.retire_input(tree);
         self.parts.keys(tree, false);
         self.clear_numeric_semantics(tree, true);
@@ -1556,10 +1695,13 @@ impl ColorPickerController {
             ColorReadout::Hex => "hex",
         };
         let hex = picker.hex_preview();
-        let view = object([
+        let mut view = [
             ("open", self.open.into()),
             ("linear", color.into()),
-            ("base_rgba", [r, g, b, color.a].into()),
+            (
+                "base_rgba",
+                UiValue::List([r.into(), g.into(), b.into(), color.a.into()].into()),
+            ),
             ("hue", hue.into()),
             ("saturation", saturation.into()),
             ("tone", tone.into()),
@@ -1585,11 +1727,29 @@ impl ColorPickerController {
                 self.invalid.map_or("", |port| port.field.part()).into(),
             ),
             ("sampling", self.sample.is_some().into()),
-        ]);
-        store
-            .commit_local_value(self.parts.view, view)
-            .ok_or(ColorSkinError::Port(VIEW))?;
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.into(), value))
+        .collect::<BTreeMap<_, _>>();
         let rgb = picker.rgb_readout();
+        if self.parts.studio {
+            view.remove("base_rgba");
+            let [red, green, blue] =
+                super::space::from_hsv([hue, 1.0, 1.0]).map(|value| value as f32);
+            view.insert(
+                "plane_color".into(),
+                Color::from_linear(red, green, blue, 1.0).into(),
+            );
+            view.extend(
+                ["red", "green", "blue"]
+                    .into_iter()
+                    .zip(rgb)
+                    .map(|(name, value)| (name.into(), value.into())),
+            );
+        }
+        store
+            .commit_local_value(self.parts.view, view.into())
+            .ok_or(ColorSkinError::Port(VIEW))?;
         for port in &self.parts.editors {
             let value = match port.field {
                 TextField::Hex => hex.as_str().into(),
@@ -1624,8 +1784,15 @@ impl ColorPickerController {
                             let [r, g, b, a] = color
                                 .to_array()
                                 .map(|channel| if channel == 0.0 { 0 } else { channel.to_bits() });
+                            let id = if self.parts.studio {
+                                let mut hash = DefaultHasher::new();
+                                [r, g, b, a].hash(&mut hash);
+                                hash.finish().into()
+                            } else {
+                                format!("{r:08x}{g:08x}{b:08x}{a:08x}").into()
+                            };
                             object([
-                                ("id", format!("{r:08x}{g:08x}{b:08x}{a:08x}").into()),
+                                ("id", id),
                                 ("color", color.into()),
                                 (
                                     "display",
@@ -1701,8 +1868,8 @@ impl PlaneAxis {
 
     fn named(part: &str) -> Option<Self> {
         match part {
-            "plane-saturation" => Some(Self::Saturation),
-            "plane-tone" => Some(Self::Tone),
+            "plane_saturation" => Some(Self::Saturation),
+            "plane_tone" => Some(Self::Tone),
             _ => None,
         }
     }
@@ -1759,9 +1926,9 @@ impl Track {
     fn part(self) -> &'static str {
         match self {
             Self::Plane => "plane",
-            Self::Hue => "hue-track",
-            Self::Alpha => "alpha-track",
-            Self::Exposure => "exposure-track",
+            Self::Hue => "hue_track",
+            Self::Alpha => "alpha_track",
+            Self::Exposure => "exposure_track",
         }
     }
 
@@ -1897,14 +2064,14 @@ impl TextField {
     fn part(self) -> &'static str {
         match self {
             Self::Hex => "hex",
-            Self::Number(ColorNumber::Hue) => "hue-number",
-            Self::Number(ColorNumber::Saturation) => "saturation-number",
-            Self::Number(ColorNumber::Tone) => "tone-number",
-            Self::Number(ColorNumber::Red) => "red-number",
-            Self::Number(ColorNumber::Green) => "green-number",
-            Self::Number(ColorNumber::Blue) => "blue-number",
-            Self::Number(ColorNumber::Alpha) => "alpha-number",
-            Self::Number(ColorNumber::Exposure) => "exposure-number",
+            Self::Number(ColorNumber::Hue) => "hue_number",
+            Self::Number(ColorNumber::Saturation) => "saturation_number",
+            Self::Number(ColorNumber::Tone) => "tone_number",
+            Self::Number(ColorNumber::Red) => "red_number",
+            Self::Number(ColorNumber::Green) => "green_number",
+            Self::Number(ColorNumber::Blue) => "blue_number",
+            Self::Number(ColorNumber::Alpha) => "alpha_number",
+            Self::Number(ColorNumber::Exposure) => "exposure_number",
         }
     }
 
@@ -1941,16 +2108,16 @@ enum Command {
 impl Command {
     fn named(part: &str) -> Option<Self> {
         Some(match part {
-            "sv-tab" => Self::Plane(ColorPlane::Sv),
-            "okhsl-tab" => Self::Plane(ColorPlane::Okhsl),
-            "linear-tab" => Self::Readout(ColorReadout::Linear),
-            "srgb-tab" => Self::Readout(ColorReadout::Srgb),
-            "hex-tab" => Self::Readout(ColorReadout::Hex),
-            "saved-swatch" => Self::Swatch(true),
-            "recent-swatch" => Self::Swatch(false),
-            "save-swatch" => Self::Save,
+            "sv_tab" => Self::Plane(ColorPlane::Sv),
+            "okhsl_tab" => Self::Plane(ColorPlane::Okhsl),
+            "linear_tab" => Self::Readout(ColorReadout::Linear),
+            "srgb_tab" => Self::Readout(ColorReadout::Srgb),
+            "hex_tab" => Self::Readout(ColorReadout::Hex),
+            "saved_swatch" => Self::Swatch(true),
+            "recent_swatch" => Self::Swatch(false),
+            "save_swatch" => Self::Save,
             "eyedropper" => Self::Sample,
-            "cancel-eyedropper" => Self::CancelSample,
+            "cancel_eyedropper" => Self::CancelSample,
             "close" => Self::Close,
             _ => return None,
         })

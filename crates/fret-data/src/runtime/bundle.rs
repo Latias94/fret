@@ -75,6 +75,8 @@ pub enum BundleError {
         /// Template owner and preorder node record for source diagnostics.
         site: (u16, u32),
     },
+    /// A registered control's authored parts do not satisfy its attachment contract.
+    ControlPart(crate::schema::ControlAttachError),
     /// The runtime could not resolve or apply a bundle record.
     Runtime {
         /// Diagnostic code for the failed operation.
@@ -95,7 +97,7 @@ impl BundleError {
                 .find(|diag| diag.severity == fret_compiler::Severity::Error)
                 .map_or("E507", |diag| diag.code.as_str()),
             Self::Mount { code, .. } | Self::Runtime { code, .. } => code,
-            Self::ControlProperty { .. } => "E205",
+            Self::ControlProperty { .. } | Self::ControlPart(_) => "E205",
         }
     }
 }
@@ -144,6 +146,7 @@ impl fmt::Display for BundleError {
                     "E205: `{tag}` property `{property}` has an incompatible type"
                 )
             }
+            Self::ControlPart(error) => error.fmt(f),
         }
     }
 }

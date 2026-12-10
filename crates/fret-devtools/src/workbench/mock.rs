@@ -19,7 +19,7 @@ use fret_data::{
 use fret_render::DrawList;
 
 use crate::EventTap;
-use chaos::{ARABIC_OVERFLOW, ArabicLocalizer, PROMPT_SEAT};
+use chaos::{ARABIC_OVERFLOW, PROMPT_SEAT, PreviewLocalizer};
 use loopback::Loopback;
 
 pub use chaos::{ChaosBench, ChaosGlyphs, ChaosSeed};
@@ -72,13 +72,14 @@ impl AutoMock {
         template: &str,
         environment: SurfaceEnvironment,
     ) -> Result<Self, BlueprintError> {
-        let (mut externs, actions) = schema::scan(module);
+        let (mut externs, actions) = schema::scan(module)?;
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
+        store.set_localizer(Some(Box::new(PreviewLocalizer::default())));
         for declaration in &externs {
             let path = store.path(&declaration.path);
             if is_public_host(&store, path)
-                && let Some(value) = declaration.initial_value()
+                && let Some(value) = declaration.sample()
             {
                 store.set_default(path, value);
             }
@@ -134,6 +135,11 @@ impl AutoMock {
         &self.tree
     }
 
+    /// Looks up a node by its handle in the entry component.
+    pub fn named_node(&self, handle: &str) -> Option<NodeId> {
+        self.mount.named_node(handle)
+    }
+
     pub fn draw_list(&self) -> &DrawList {
         &self.draw_list
     }
@@ -164,12 +170,12 @@ impl AutoMock {
         self.store.action_interner().resolve(action)
     }
 
-    /// Reads a public extern value. Local and private paths are outside the mock editor.
+    /// Reads a public extern value in its v1 host binding representation.
     pub fn value(&self, path: &str) -> Option<&UiValue> {
         self.store.public_value(self.extern_path(path)?)
     }
 
-    /// Updates a public extern using its live store contract, returning whether it changed.
+    /// Updates a public extern using its v1 host binding contract, returning whether it changed.
     /// The mock supplies host inputs, including externs declared read-only to the authored UI.
     pub fn set_value(&mut self, path: &str, value: UiValue) -> bool {
         self.extern_path(path)
@@ -206,8 +212,9 @@ impl AutoMock {
             );
         }
         if self.chaos.arabic_rtl != chaos.arabic_rtl {
-            self.store
-                .set_localizer(chaos.arabic_rtl.then(|| Box::new(ArabicLocalizer) as _));
+            self.store.set_localizer(Some(Box::new(PreviewLocalizer {
+                arabic: chaos.arabic_rtl,
+            })));
             fixtures(
                 &mut self.store,
                 &self.externs,

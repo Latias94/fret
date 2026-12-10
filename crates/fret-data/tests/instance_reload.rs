@@ -18,6 +18,93 @@ fn text(tree: &UiTree, node: NodeId) -> &str {
 }
 
 #[test]
+fn self_backed_inout_drives_loop_structure_and_survives_reload() {
+    let source = r#"@fret(1)
+component Collection(inout rows: List<Int> = [1]) {
+    col &list {
+        button &add(value: "Add") { on click => emit write_intent(rows, [1, 2]) }
+        for item in rows key item { text(f"{item}") }
+    }
+}
+export component Main() { Collection &collection() }
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = mount(source, &mut tree, &mut store);
+    let list = mount.named_node("collection").unwrap();
+    let [button, first] = <[NodeId; 2]>::try_from(tree.children(list)).unwrap();
+    assert!(tree.trigger(
+        button,
+        &fret_core::EventKind::Click,
+        fret_core::ChangeSource::Programmatic
+    ));
+    store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    let [_, retained, second] = <[NodeId; 3]>::try_from(tree.children(list)).unwrap();
+    assert_eq!(retained, first);
+    assert_eq!(text(&tree, second), "2");
+    reload(
+        &source.replace("= [1]", "= [99]"),
+        &mut tree,
+        &mut store,
+        &mut mount,
+    );
+    assert_eq!(tree.children(list), [button, first, second]);
+    assert_eq!(text(&tree, first), "1");
+    assert_eq!(text(&tree, second), "2");
+}
+
+#[test]
+fn reload_keeps_consumed_focus_request_and_publishes_retained_part_changes() {
+    let source = r#"@fret(1)
+extern readonly request: Int
+export component Main() {
+    col {
+        button &first(w: 40dp, h: 24dp, focusable: true) @focus(request: request) as part first
+        button &second(w: 40dp, h: 24dp, focusable: true) as part second
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let request = store.path("request");
+    assert!(store.set(request, 0.into()));
+    let mut mount = parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let [first, second] = ["first", "second"].map(|name| mount.named_node(name).unwrap());
+    tree.layout(fret_core::layout::LayoutPass::new(
+        fret_core::layout::ViewportMetrics::new([100.0, 100.0]),
+    ));
+    assert!(store.set(request, 1.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.focused(), Some(first));
+    assert!(tree.set_focus_in(mount.root(), second));
+    mount.take_delta(&mut store);
+    let next = source
+        .replace("as part first", "as part swapped_first")
+        .replace("as part second", "as part swapped_second");
+    reload(&next, &mut tree, &mut store, &mut mount);
+    assert_eq!(tree.focused(), Some(second));
+    assert_eq!(mount.named_node("first"), Some(first));
+    assert_eq!(mount.part(first), Some("swapped_first"));
+    let delta = mount.take_delta(&mut store);
+    assert_eq!(delta.parts_changed.len(), 2);
+    assert!(delta.parts_changed.contains(&first) && delta.parts_changed.contains(&second));
+    assert!(store.set(request, 2.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.focused(), Some(first));
+}
+
+#[test]
 fn visual_links_follow_keyed_rows_and_retarget_compatible_nodes_on_reload() {
     let source = r#"@fret(1)
 extern readonly rows: List<Int> = "rows"
