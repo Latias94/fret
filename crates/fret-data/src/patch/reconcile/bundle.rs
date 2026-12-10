@@ -1,6 +1,6 @@
 use super::*;
 use crate::blueprint::{SourceSnapshot, source_compile};
-use crate::runtime::{BundleError, BundleMountOptions, FretBundle, mount::PreparedReload};
+use crate::runtime::{BundleError, BundleMountOptions, FretBundle, mount::PreparedBundleUpdate};
 use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_loader::{EntryPortDesc, EntryPortKind, NominalTypeKind, blake3_64};
 use std::collections::BTreeMap;
@@ -157,6 +157,31 @@ impl HostTypeView<'_> {
 }
 
 impl MountedBlueprint {
+    pub(super) fn bundle_instance(&self, node: NodeId) -> Option<InstanceId> {
+        self.is_live_node(node).then_some(())?;
+        self.mounted_bundle
+            .as_ref()?
+            .instance_id(self.root_instance(), node)
+    }
+
+    pub(super) fn bundle_instance_state(
+        &self,
+        instance: InstanceId,
+        template: Option<&str>,
+        name: &str,
+    ) -> Option<PathId> {
+        self.mounted_bundle.as_ref()?.instance_state_path(
+            self.root_instance(),
+            instance,
+            template,
+            name,
+        )
+    }
+
+    pub(super) fn bundle_module_state(&self, name: &str) -> Option<PathId> {
+        self.mounted_bundle.as_ref()?.global_state_path(name)
+    }
+
     /// Resolves the verified cue asset and optional haptic configured on a headless control.
     pub fn authored_cue(
         &self,
@@ -206,6 +231,10 @@ impl MountedBlueprint {
             let bundle = self.prepare_bundle_update(tree, store, replacement.as_deref(), reset)?;
             Ok((bundle, derived))
         });
+        let prepared = prepared.and_then(|plan| {
+            publication.validate_gpu_reservations()?;
+            Ok(plan)
+        });
         let ((prepared, derived), _) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -235,7 +264,7 @@ impl MountedBlueprint {
         initial: InitialMount,
         tree: &mut UiTree,
         store: &mut DataStore,
-    ) -> Result<()> {
+    ) -> Checked<()> {
         let InitialMount {
             environment,
             input,
@@ -266,10 +295,14 @@ impl MountedBlueprint {
                 |store, options| {
                     store.with_event_action_checkpoint(|store| {
                         bundle
-                            .mount(&self.template, tree, store, options)
-                            .map_err(|error| {
-                                self.bundle_runtime_error(self.source(), &error).into()
-                            })
+                            .mount_on_surface(
+                                &self.template,
+                                tree,
+                                store,
+                                options,
+                                (self.surface != NodeId::default()).then_some(self.surface),
+                            )
+                            .map_err(|error| self.bundle_runtime_issue(self.source(), &error))
                     })
                 },
             )?;
@@ -294,7 +327,7 @@ impl MountedBlueprint {
             Ok::<_, crate::sandbox::ValidationIssue>(())
         });
         tree.flush_observer_invalidations();
-        mounted.map_err(Into::into)
+        mounted
     }
 
     pub(super) fn prepare_bundle_update(
@@ -303,21 +336,26 @@ impl MountedBlueprint {
         store: &mut DataStore,
         replacement: Option<&CompiledModule>,
         reset: bool,
-    ) -> Checked<Option<Box<PreparedReload>>> {
+    ) -> Checked<Option<PreparedBundleUpdate>> {
         let surface = store
             .mount_presentation_surface(self.token)
             .unwrap_or(self.surface);
         let environment = store.surface_environment(self.tree, surface);
         let mount = self.mounted_bundle.as_ref().expect("mounted bundle");
         let replacement = replacement.filter(|replacement| {
-            self.program
-                .source
-                .compilation
-                .as_ref()
-                .zip(replacement.source.compilation.as_ref())
-                .is_none_or(|(prior, next)| prior.bytes != next.bytes)
+            self.program.sandbox != replacement.sandbox
+                || self
+                    .program
+                    .source
+                    .compilation
+                    .as_ref()
+                    .zip(replacement.source.compilation.as_ref())
+                    .is_none_or(|(prior, next)| prior.bytes != next.bytes)
         });
         if let Some(replacement) = replacement {
+            if let Some(sandbox) = &replacement.sandbox {
+                sandbox.validate_module(replacement, store, &self.template)?;
+            }
             let roles = store.mount_input_roles(self.token);
             let materials: Vec<_> = mount.material_bindings().cloned().collect();
             let bundle = replacement
@@ -342,25 +380,28 @@ impl MountedBlueprint {
                     mount.prepare_replacement(bundle, &self.template, tree, store, options)
                 },
             )
-            .map(Some)
-            .map_err(|error| {
-                self.bundle_runtime_error(&replacement.source, &error)
-                    .into()
-            })
+            .map(|prepared| Some(PreparedBundleUpdate::Structure(prepared)))
+            .map_err(|error| self.bundle_runtime_issue(&replacement.source, &error))
         } else {
-            mount
-                .prepare_structure(
+            let prepared = mount
+                .prepare_bundle_structure(
                     tree,
                     store,
                     self.virtual_dirty.then_some(&self.virtual_adapters),
                     environment,
                     reset,
                 )
-                .map_err(|error| self.bundle_runtime_error(self.source(), &error).into())
+                .map_err(|error| self.bundle_runtime_issue(self.source(), &error))?;
+            if prepared.is_none() {
+                mount
+                    .admit_sandbox_surface(tree, store, surface, environment)
+                    .map_err(|error| self.bundle_runtime_issue(self.source(), &error))?;
+            }
+            Ok(prepared)
         }
     }
 
-    fn track_bundle_nodes(&mut self, store: &mut DataStore) {
+    pub(super) fn track_bundle_nodes(&mut self, store: &mut DataStore) {
         if let Some(mount) = &self.mounted_bundle {
             for (id, host_slot) in mount.tracked_nodes() {
                 if self.bundle_nodes.insert(id) {
@@ -373,9 +414,14 @@ impl MountedBlueprint {
         }
     }
 
-    fn prune_bundle_nodes(&mut self, tree: &UiTree, store: &mut DataStore) {
+    fn prune_bundle_nodes(&mut self, store: &mut DataStore) {
+        let live: FxHashSet<_> = self
+            .mounted_bundle
+            .iter()
+            .flat_map(|mount| mount.tracked_nodes().map(|(node, _)| node))
+            .collect();
         self.bundle_nodes.retain(|&id| {
-            if tree.kind(id).is_some() {
+            if live.contains(&id) {
                 return true;
             }
             let host_container = store.untrack_mount_node(self.token, id);
@@ -442,12 +488,12 @@ impl MountedBlueprint {
         tree: &mut UiTree,
         store: &mut DataStore,
         replacement: Option<Arc<CompiledModule>>,
-        prepared: Option<Box<PreparedReload>>,
+        prepared: Option<PreparedBundleUpdate>,
     ) -> Checked<()> {
         #[cfg(feature = "hot-reload")]
         let impact = replacement
             .as_ref()
-            .zip(prepared.as_ref())
+            .zip(prepared.as_ref().and_then(PreparedBundleUpdate::structure))
             .map(|(next, prepared)| {
                 prepared.impact(
                     self.mounted_bundle.as_ref().expect("mounted bundle"),
@@ -475,10 +521,6 @@ impl MountedBlueprint {
         });
         let mount = self.mounted_bundle.as_mut().expect("mounted bundle");
         let generation = mount.structure_generation();
-        if self.virtual_dirty {
-            mount.update_virtual_adapters(&self.virtual_adapters);
-            self.virtual_dirty = false;
-        }
         mount.update_input_seats(
             tree,
             store.mount_presentation_seat_stamp(self.token),
@@ -493,15 +535,24 @@ impl MountedBlueprint {
         if replacement.is_some() && prepared.is_none() {
             mount.retire_positional_drags(tree);
         }
-        self.bundle_projection_error = mount
-            .flush_admitted(tree, store, prepared.map(|plan| *plan))
-            .err();
+        self.bundle_projection_error = match prepared {
+            Some(PreparedBundleUpdate::Structure(plan)) => {
+                mount.flush_admitted(tree, store, Some(*plan))
+            }
+            Some(PreparedBundleUpdate::Window(plan)) => {
+                mount.publish_virtual_update(tree, store, *plan)
+            }
+            None => mount.flush_admitted(tree, store, None),
+        }
+        .err();
         if let Some(error) = &self.bundle_projection_error {
             let source = replacement
                 .as_ref()
                 .map_or_else(|| self.source(), |program| &program.source);
-            return Err(self.bundle_runtime_error(source, error).into());
+            return Err(self.bundle_runtime_issue(source, error));
         }
+        self.virtual_dirty = false;
+        mount.publish_sandbox_surface(store, tree, surface);
         if let Some(program) = replacement {
             self.program = program;
         }
@@ -510,8 +561,8 @@ impl MountedBlueprint {
             mount.bind_event_input(tree, store, self.token);
             store.watch(self.token, mount.structural_paths().collect());
         }
-        self.prune_bundle_nodes(tree, store);
         if changed {
+            self.prune_bundle_nodes(store);
             self.track_bundle_nodes(store);
         }
         self.record_bundle_updates(store);
@@ -568,6 +619,9 @@ impl MountedBlueprint {
         source: &UiBlueprint,
         error: &BundleError,
     ) -> crate::BlueprintError {
+        if let BundleError::ControlPart(error) = error {
+            return source.attach_error_source((*error).into());
+        }
         if let BundleError::ControlProperty { site, .. } = error
             && let Some(span) = source
                 .compilation
@@ -577,6 +631,13 @@ impl MountedBlueprint {
             return source.attach_error_source(invalid(span, error.to_string()));
         }
         self.bundle_source_error(source, error)
+    }
+
+    fn bundle_runtime_issue(&self, source: &UiBlueprint, error: &BundleError) -> ValidationIssue {
+        match error {
+            BundleError::Sandbox(issue) => issue.clone(),
+            _ => self.bundle_runtime_error(source, error).into(),
+        }
     }
 
     pub(super) fn bundle_source_error(
@@ -592,7 +653,7 @@ impl MountedBlueprint {
     }
 }
 
-fn with_options<T>(
+pub(super) fn with_options<T>(
     program: &CompiledModule,
     store: &mut DataStore,
     options: BundleMountOptions<'_>,
@@ -638,6 +699,11 @@ fn with_options<T>(
             schema_names: &names("tokens"),
             tags: program.custom_tags(),
             record_fields: &record_fields,
+            sandbox: program
+                .sandbox
+                .as_ref()
+                .map(|sandbox| sandbox.policy.as_ref()),
+            namespace: program.sandbox.as_ref().map(|sandbox| &sandbox.namespace),
             ..options
         },
     )

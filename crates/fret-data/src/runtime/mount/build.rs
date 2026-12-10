@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::Arc,
 };
 
@@ -29,22 +30,168 @@ use super::{
 pub(super) const MAX_MOUNT_NODES: usize = 32_768;
 const MAX_EXPANSION_DEPTH: usize = 96;
 
+pub(super) struct VirtualSource {
+    pub(super) name: SmolStr,
+    pub(super) ty: u16,
+    pub(super) handle: UiValue,
+}
+
+pub(super) struct VirtualWindow {
+    pub(super) budget: WindowBudget,
+    pub(super) admitted: Arc<AdmittedWindow>,
+    pub(super) item_ty: u16,
+    pub(super) rows: Vec<VirtualRow>,
+    pub(super) identity: u64,
+    pub(super) parent: Option<usize>,
+}
+
+#[derive(Clone)]
+pub(super) struct VirtualRow {
+    pub(super) frames: Range<usize>,
+    pub(super) nodes: Range<usize>,
+}
+
+#[cfg(feature = "source")]
+pub(super) struct VirtualRowRoot {
+    pub(super) adapter: SmolStr,
+    pub(super) generation: u64,
+    pub(super) key: crate::patch::VirtualItemKey,
+}
+
+pub(super) fn virtual_sources(
+    bundle: &FretBundle,
+    rom: &rom::Templates,
+) -> Result<BTreeMap<u16, VirtualSource>, BundleError> {
+    let mut sources = BTreeMap::new();
+    for &id in &rom.globals {
+        let owner = &rom.owners[&id];
+        let record = &owner.records[0];
+        if record.tag != rom::EXTERN {
+            continue;
+        }
+        let Some(binding) = owner
+            .refs(record)
+            .find(|binding| bundle.string(binding.name) == Some("virtual_adapter"))
+        else {
+            continue;
+        };
+        let slot = binding.slot.ok_or(rom::INVALID)?;
+        let ty = bundle.dag(binding.dag).ok_or(rom::INVALID)?.result_ty;
+        if bundle.nominal_kind(ty) != Some(fret_loader::NominalTypeKind::Struct)
+            || bundle.child_count(ty) != Some(2)
+            || !bundle.child_type(ty, 0).is_some_and(|items| {
+                bundle.nominal_kind(items) == Some(fret_loader::NominalTypeKind::List)
+            })
+            || bundle.child_type(ty, 1) != Some(fret_loader::TY_U64_ID)
+        {
+            return Err(rom::INVALID.into());
+        }
+        let name = bundle.string(owner.name).ok_or(rom::INVALID)?.into();
+        let handle =
+            UiValue::List([UiValue::List(Arc::from([])), UiValue::U64(u64::from(slot))].into());
+        sources.insert(slot, VirtualSource { name, ty, handle });
+    }
+    Ok(sources)
+}
+
 struct Build<'a> {
     mount: &'a mut MountedBundle,
     tree: &'a mut UiTree,
     store: &'a DataStore,
     defaults: BTreeMap<(u32, u16, Option<&'static str>), Arc<NodeDefaults>>,
     input_roles: &'a [(SmolStr, fret_core::SeatId)],
-    structural_dags: Vec<(usize, u32)>,
+    branches: Vec<Branch>,
     loop_dags: Vec<(usize, u32)>,
-    loop_sites: BTreeMap<(u64, u64, u64), u32>,
     ports: BTreeMap<(usize, u16), super::ports::Read>,
+    controller_scopes: BTreeMap<usize, usize>,
     public_parts: BTreeMap<(usize, u32), SmallVec<[usize; 1]>>,
+    settled_branches: BTreeMap<(u64, usize), u32>,
     prior_state: Option<super::reload::PriorState<'a>>,
+    #[cfg(feature = "source")]
+    seeded_entry: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Branch {
+    pub(super) instance: usize,
+    pub(super) parent: Option<usize>,
+    record: usize,
+    pub(super) selected: u32,
+}
+
+impl Branch {
+    pub(super) fn dags(self, mount: &MountedBundle) -> impl Iterator<Item = u32> + '_ {
+        let owner = &mount.rom.owners[&mount.instances[self.instance].owner];
+        let record = &owner.records[self.record];
+        owner.payload(record).first().copied().into_iter().chain(
+            owner.children(self.record).filter_map(move |(_, arm)| {
+                (record.tag == rom::MATCH && arm.tag == rom::ARM)
+                    .then(|| owner.payload(arm).first().copied())
+                    .flatten()
+            }),
+        )
+    }
+
+    fn select(
+        self,
+        owner: &Owner,
+        mut evaluate: impl FnMut(u32) -> Result<Option<bool>, BundleError>,
+    ) -> Result<u32, BundleError> {
+        let record = owner.records.get(self.record).ok_or(rom::INVALID)?;
+        let &[dag, yes, no] = owner.payload(record) else {
+            return Err(rom::INVALID.into());
+        };
+        if record.tag == rom::IF {
+            for branch in [yes, no].into_iter().filter(|&branch| branch != NO_REF) {
+                if branch as usize <= self.record || branch as usize >= record.end {
+                    return Err(rom::INVALID.into());
+                }
+            }
+            return Ok(if evaluate(dag)? == Some(true) {
+                yes
+            } else {
+                no
+            });
+        }
+        // A successful scrutinee can be null. A fault admits no arm, including
+        // patterns whose compiled predicate is the constant true.
+        if evaluate(dag)?.is_some() {
+            for (index, arm) in owner
+                .children(self.record)
+                .filter(|(_, arm)| arm.tag == rom::ARM)
+            {
+                let dag = *owner.payload(arm).first().ok_or(rom::INVALID)?;
+                if evaluate(dag)? == Some(true) {
+                    return Ok(index as u32);
+                }
+            }
+        }
+        Ok(NO_REF)
+    }
+
+    pub(super) fn resolve(
+        self,
+        mount: &MountedBundle,
+        store: &DataStore,
+        tree: &mut UiTree,
+        environment: Option<crate::SurfaceEnvironment>,
+        values: Option<&super::ports::ProbeValues>,
+    ) -> Result<u32, BundleError> {
+        let owner = &mount.rom.owners[&mount.instances[self.instance].owner];
+        self.select(owner, |dag| {
+            let input =
+                style::Inputs::app(mount, store, Some(self.instance), self.parent, Some(tree))
+                    .with_structure_inputs(environment, values);
+            Ok(super::vm::evaluate(&mount.bundle, dag, &input, tree)
+                .ok()
+                .map(|result| result.value().as_bool().unwrap_or(false)))
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct LoopInputs {
+    pub(super) frame: usize,
     #[cfg(feature = "source")]
     pub(super) row_key: Option<(u32, u64)>,
     pub(super) parent: usize,
@@ -71,7 +218,9 @@ struct Site {
     providers: SmallVec<[Provider; 4]>,
     projection: Option<(u64, Option<usize>)>,
     keyed_row: bool,
-    controller: Option<&'static str>,
+    structural_branch: bool,
+    controller: Option<(&'static str, usize)>,
+    root_directives: SmallVec<[(usize, usize); 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -90,12 +239,12 @@ struct Provider {
 impl MountedBundle {
     pub(super) fn instantiate(
         &mut self,
-        tree: &mut UiTree,
-        store: &DataStore,
+        (tree, store): (&mut UiTree, &DataStore),
         entry: u16,
         parameters: &[(&str, UiValue)],
         input_roles: &[(SmolStr, fret_core::SeatId)],
         previous: Option<&MountedBundle>,
+        #[cfg(feature = "source")] mut row_seed: Option<&mut super::row_pool::RowSeed<'_>>,
     ) -> Result<(), BundleError> {
         let prior_state = previous.map(super::reload::PriorState::new);
         if let Some(prior) = &prior_state {
@@ -109,17 +258,26 @@ impl MountedBundle {
             store,
             defaults: BTreeMap::new(),
             input_roles,
-            structural_dags: Vec::new(),
+            branches: Vec::new(),
             loop_dags: Vec::new(),
-            loop_sites: BTreeMap::new(),
             ports: BTreeMap::new(),
+            controller_scopes: BTreeMap::new(),
             public_parts: BTreeMap::new(),
+            settled_branches: BTreeMap::new(),
             prior_state,
+            #[cfg(feature = "source")]
+            seeded_entry: false,
         };
-        let instance = build.instance(entry, None, None, parameters)?;
-        build.walk(
-            0,
-            &Site {
+        if !previous.is_some_and(|prior| {
+            Arc::ptr_eq(&prior.rom, &build.mount.rom)
+                && prior.entry.name == build.mount.entry.name
+                && prior.input_roles == input_roles
+        }) {
+            build.validate_input_roles(entry)?;
+        }
+        for pass in 0..MAX_EXPANSION_DEPTH {
+            let instance = build.instance(entry, None, None, parameters)?;
+            let site = Site {
                 instance,
                 parent: None,
                 parent_node: root,
@@ -129,120 +287,178 @@ impl MountedBundle {
                 providers: SmallVec::new(),
                 projection: None,
                 keyed_row: false,
-                controller: build.controller(entry),
-            },
-        )?;
-        build.validate_parts()?;
-        build.mount.port_schedule =
-            super::ports::Schedule::build(build.mount, std::mem::take(&mut build.ports))?;
+                structural_branch: false,
+                controller: build.controller(entry).map(|tag| (tag, instance)),
+                root_directives: SmallVec::new(),
+            };
+            #[cfg(feature = "source")]
+            if let Some(seed) = row_seed.as_deref_mut() {
+                build.seed_entry(&site, seed)?;
+            }
+            build.walk(0, &site)?;
+            build.mount.port_schedule =
+                super::ports::Schedule::build(build.mount, std::mem::take(&mut build.ports))?;
+            if !build.settle_branches()? {
+                break;
+            }
+            if pass + 1 == MAX_EXPANSION_DEPTH {
+                return Err(super::mount_error(
+                    "E216",
+                    "structural output dependencies did not settle",
+                ));
+            }
+            #[cfg(feature = "source")]
+            if row_seed.is_some() {
+                return Err(super::mount_error(
+                    "E410",
+                    "a pooled row cannot have dynamic structure",
+                ));
+            }
+            build.clear_cold_projection()?;
+        }
         let loop_dags = std::mem::take(&mut build.loop_dags);
-        let loops = build.reads_for(loop_dags);
-        let structural_dags = std::mem::take(&mut build.structural_dags);
-        let structural = build.reads_for(structural_dags);
-        build
+        let branches = std::mem::take(&mut build.branches);
+        let branch_dags: Vec<_> = branches
+            .iter()
+            .flat_map(|branch| branch.dags(build.mount).map(|dag| (branch.instance, dag)))
+            .collect();
+        build.mount.has_structure = !branches.is_empty() || !loop_dags.is_empty();
+        build.mount.loop_reads = build
             .mount
-            .structural_reads
-            .extend(structural.into_iter().map(|read| (read, false)));
-        build
+            .collect_structure_reads(loop_dags.iter().copied());
+        build.mount.structural_reads = build
             .mount
-            .structural_reads
-            .extend(loops.into_iter().map(|read| (read, true)));
+            .collect_structure_reads(branch_dags.iter().copied());
+        build.mount.structural_reads.extend(&build.mount.loop_reads);
+        build.mount.branch_probe = super::ports::BranchProbe::new(build.mount, &branch_dags)?;
+        build.mount.branches = branches;
+        build.mount.has_structural_loops = !loop_dags.is_empty();
         build.mount.nodes.shrink_to_fit();
         Ok(())
     }
 }
 
 impl Build<'_> {
-    fn validate_parts(&mut self) -> Result<(), BundleError> {
-        use crate::schema::{ControlAttachError, ControlAttachErrorKind, PartPlacement};
-
-        let mut boundaries = Vec::<Option<usize>>::with_capacity(self.mount.nodes.len());
-        let mut parts = BTreeMap::<(usize, &str), SmallVec<[usize; 1]>>::new();
-        let mut controls = Vec::new();
-        for (index, node) in self.mount.nodes.iter().enumerate() {
-            let boundary = node.parent.and_then(|parent| boundaries[parent]);
-            if let Some(key) = boundary.zip(node.part_name.as_deref()) {
-                parts.entry(key).or_default().push(index);
-            }
-            let spec = crate::schema::registered_tag(&self.mount.tags, &node.tag)
-                .filter(|spec| spec.is_part_boundary());
-            if let Some(spec) = spec {
-                controls.push((index, spec));
-            }
-            boundaries.push(spec.map(|_| index).or(boundary));
+    fn settle_branches(&mut self) -> Result<bool, BundleError> {
+        if self.mount.port_schedule.is_empty() || self.branches.is_empty() {
+            return Ok(false);
         }
-        for (root, spec) in controls {
-            for part in spec.parts() {
-                let nodes = parts
-                    .get(&(root, part.name))
-                    .map_or(&[][..], |nodes| nodes.as_slice());
-                let error = |kind| {
-                    BundleError::ControlPart(ControlAttachError {
-                        tag: spec.tag,
-                        part: part.name,
-                        kind,
-                        span: Default::default(),
-                    })
-                };
-                let minimum = if part
-                    .required_when
-                    .is_none_or(|name| parts.contains_key(&(root, name)))
-                {
-                    part.min_count
-                } else {
-                    0
-                };
-                if nodes.len() < minimum {
-                    return Err(error(ControlAttachErrorKind::Missing {
-                        minimum,
-                        actual: nodes.len(),
-                    }));
+        self.mount.refresh_values(self.tree, self.store)?;
+        let mut changed = false;
+        for &branch in &self.branches {
+            let selected = branch.resolve(
+                self.mount,
+                self.store,
+                self.tree,
+                self.mount.environment,
+                None,
+            )?;
+            changed |= selected != branch.selected;
+            let instance = &self.mount.instances[branch.instance];
+            self.settled_branches
+                .insert((instance.identity, branch.record), selected);
+        }
+        Ok(changed)
+    }
+
+    fn clear_cold_projection(&mut self) -> Result<(), BundleError> {
+        while let Some(&child) = self.tree.children(self.mount.root).last() {
+            if !self.tree.remove_subtree(child) {
+                return Err(rom::INVALID.into());
+            }
+        }
+        self.mount.nodes.clear();
+        self.mount.instances.clear();
+        self.mount.decorator_sites.clear();
+        self.mount.portal_sites.clear();
+        self.mount.event_sites.clear();
+        self.mount.virtual_windows.clear();
+        self.mount.caller_styles.clear();
+        self.mount.port_schedule = Default::default();
+        #[cfg(feature = "source")]
+        {
+            self.mount.virtual_budgets.clear();
+            self.mount.virtual_row_roots.clear();
+        }
+        self.branches.clear();
+        self.loop_dags.clear();
+        self.controller_scopes.clear();
+        self.public_parts.clear();
+        Ok(())
+    }
+
+    #[cfg(feature = "source")]
+    fn seed_entry(
+        &mut self,
+        site: &Site,
+        seed: &mut super::row_pool::RowSeed<'_>,
+    ) -> Result<(), BundleError> {
+        if seed.is_empty() {
+            return Ok(());
+        }
+        // Resolve declarations against their defaults before seeding the row.
+        // Child calls and live bindings then see the initialized values.
+        let owner = self.owner(site)?;
+        let declarations: SmallVec<[usize; 8]> = owner
+            .children(0)
+            .filter(|(_, record)| record.tag == rom::COMPONENT_BODY)
+            .flat_map(|(body, _)| owner.children(body))
+            .filter(|(_, record)| {
+                matches!(
+                    record.tag,
+                    rom::STATE
+                        | rom::LET
+                        | rom::COMPUTED
+                        | rom::OUT
+                        | rom::PURE_ALIAS
+                        | rom::CONSUME
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in declarations {
+            self.walk(index, site)?;
+        }
+        self.mount.instances[site.instance].live_bindings.clear();
+        seed.apply(self.mount, site.instance)?;
+        self.mount.refresh_globals(self.tree, self.store, false);
+        self.seeded_entry = true;
+        Ok(())
+    }
+
+    fn validate_input_roles(&mut self, entry: u16) -> Result<(), BundleError> {
+        let mut pending = vec![entry];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let owner = self.mount.rom.owners.get(&id).ok_or(rom::INVALID)?;
+            for (index, record) in owner.records.iter().enumerate() {
+                if record.tag == rom::NODE && record.flags & rom::NODE_COMPONENT != 0 {
+                    let callee = *owner.payload(record).first().ok_or(rom::INVALID)?;
+                    pending.push(u16::try_from(callee).map_err(|_| rom::INVALID)?);
                 }
-                if let Some(maximum) = part.max_count
-                    && nodes.len() > maximum
+                if record.tag != rom::DIRECTIVE_ATTACHMENT
+                    || self.mount.bundle.string(record.symbol) != Some("input_seat")
                 {
-                    let actual = nodes
-                        .iter()
-                        .filter(|&&index| {
-                            let gates = &self.mount.nodes[index].gates;
-                            // The controller can be hidden by its caller. Its own anatomy still applies.
-                            let outer = self.mount.nodes[root].gates.len().min(gates.len());
-                            style::gates_pass(
-                                self.mount,
-                                &gates[outer..],
-                                self.store,
-                                self.tree,
-                                index,
-                            )
-                        })
-                        .count();
-                    if actual > maximum {
-                        return Err(error(ControlAttachErrorKind::Duplicate { maximum, actual }));
+                    continue;
+                }
+                for binding in owner.directive_bindings(index) {
+                    if !matches!(
+                        self.mount.bundle.string(binding.name),
+                        Some("@input_seat:" | "@input_seat:seat")
+                    ) {
+                        continue;
                     }
-                }
-                for &index in nodes {
-                    let parent = self.mount.nodes[index].parent.ok_or(rom::INVALID)?;
-                    let parent_is = |index: usize, name| {
-                        self.mount.nodes[index].part_name.as_deref() == Some(name)
-                    };
-                    let placed = match part.placement {
-                        PartPlacement::Descendant => true,
-                        PartPlacement::DirectChild => parent == root,
-                        PartPlacement::DirectChildOrChildOf(name) => {
-                            parent == root
-                                || self.mount.nodes[parent].parent == Some(root)
-                                    && parent_is(parent, name)
-                        }
-                        PartPlacement::DescendantOf(name) => {
-                            std::iter::successors(Some(parent), |&index| {
-                                self.mount.nodes[index].parent
-                            })
-                            .take_while(|&index| index != root)
-                            .any(|index| parent_is(index, name))
-                        }
-                    };
-                    if !placed {
-                        return Err(error(ControlAttachErrorKind::Misplaced(part.placement)));
+                    let input = style::Inputs::app(self.mount, self.store, None, None, None);
+                    let role = style::owned(&self.mount.bundle, binding, &input, self.tree);
+                    if !role
+                        .as_ref()
+                        .and_then(UiValue::as_str)
+                        .is_some_and(|role| self.input_roles.iter().any(|(name, _)| name == role))
+                    {
+                        return Err(super::mount_error("E205", "unknown input seat role"));
                     }
                 }
             }
@@ -251,45 +467,12 @@ impl Build<'_> {
     }
 
     fn controller(&self, owner: u16) -> Option<&'static str> {
-        let (_, wraps) = self
-            .mount
-            .rom
-            .owners
-            .get(&owner)?
-            .children(0)
-            .find(|(_, record)| record.tag == rom::WRAPS)?;
-        let name = self
-            .mount
-            .bundle
-            .string(wraps.symbol)?
-            .strip_prefix("headless::")?;
-        self.mount
-            .tags
-            .iter()
-            .find(|spec| {
-                // The primitive `button` and the registered headless Button have distinct tags.
-                let tag = match spec.tag {
-                    "base_button" => "button",
-                    tag => tag,
-                };
-                tag.bytes()
-                    .filter(|&byte| byte != b'_')
-                    .eq(name.bytes().map(|byte| byte.to_ascii_lowercase()))
-            })
-            .map(|spec| spec.tag)
-    }
-
-    fn reads_for(&self, pending: Vec<(usize, u32)>) -> BTreeSet<WriteTarget> {
-        self.mount
-            .walk_property_reads(
-                &mut pending
-                    .into_iter()
-                    .map(|(instance, dag)| (Some(instance), dag))
-                    .collect(),
-            )
-            .targets
-            .into_iter()
-            .collect()
+        super::anatomy::wrapped_controller(
+            &self.mount.bundle,
+            self.mount.rom.owners.get(&owner)?,
+            &self.mount.tags,
+        )
+        .map(|spec| spec.tag)
     }
 
     fn instance(
@@ -336,6 +519,11 @@ impl Build<'_> {
             state_scope: id,
             caller,
             theme_parent,
+            parameters: definition
+                .outputs
+                .keys()
+                .map(|&slot| (slot, UiValue::Null))
+                .collect(),
             ..Instance::default()
         });
         for (slot, name, default, mode) in params {
@@ -358,7 +546,13 @@ impl Build<'_> {
                     self.mount.instances[id].channels.insert(slot, channel);
                 }
                 let scope = self.mount.instances[parent].theme_parent;
-                let inputs = style::Inputs::app(self.mount, self.store, Some(parent), scope, None);
+                let inputs = style::Inputs::app(
+                    self.mount,
+                    self.store,
+                    Some(parent),
+                    scope,
+                    Some(self.tree),
+                );
                 style::owned(&self.mount.bundle, actual.value, &inputs, self.tree)
             } else if let Some(default) = default {
                 if mode == 0 {
@@ -373,8 +567,13 @@ impl Build<'_> {
                         },
                     );
                 }
-                let inputs =
-                    style::Inputs::app(self.mount, self.store, Some(id), theme_parent, None);
+                let inputs = style::Inputs::app(
+                    self.mount,
+                    self.store,
+                    Some(id),
+                    theme_parent,
+                    Some(self.tree),
+                );
                 let previous = (mode != 0)
                     .then(|| {
                         self.prior_state
@@ -419,6 +618,10 @@ impl Build<'_> {
             }
             rom::CONSUME => self.consume(index, site)?,
             rom::STATE | rom::LET | rom::COMPUTED | rom::OUT | rom::PURE_ALIAS => {
+                #[cfg(feature = "source")]
+                if tag == rom::STATE && site.instance == 0 && self.seeded_entry {
+                    return Ok(());
+                }
                 let bindings: SmallVec<[_; 1]> = owner.refs(record).collect();
                 for binding in bindings {
                     if tag == rom::STATE
@@ -452,27 +655,26 @@ impl Build<'_> {
                     }
                 }
             }
-            rom::IF => {
-                let &[dag, yes, no] = owner.payload(record) else {
-                    return Err(rom::INVALID.into());
+            rom::IF | rom::MATCH => {
+                let mut branch = Branch {
+                    instance: site.instance,
+                    parent: site.parent,
+                    record: index,
+                    selected: NO_REF,
                 };
-                let end = record.end;
-                self.structural_dags.push((site.instance, dag));
-                for (branch, sense) in [(yes, true), (no, false)] {
-                    if branch == NO_REF {
-                        continue;
-                    }
-                    let branch = branch as usize;
-                    if branch <= index || branch >= end {
-                        return Err(rom::INVALID.into());
-                    }
-                    next.gates.push(Guard {
-                        instance: site.instance,
-                        dag,
-                        sense,
-                    });
-                    self.walk(branch, &next)?;
-                    next.gates.pop();
+                let identity = self.mount.instances[site.instance].identity;
+                branch.selected =
+                    if let Some(&selected) = self.settled_branches.get(&(identity, index)) {
+                        selected
+                    } else {
+                        let image = self.mount.rom.clone();
+                        let owner = &image.owners[&self.mount.instances[site.instance].owner];
+                        branch.select(owner, |dag| self.condition(site, dag))?
+                    };
+                self.branches.push(branch);
+                if branch.selected != NO_REF {
+                    next.structural_branch = true;
+                    self.walk(branch.selected as usize, &next)?;
                 }
             }
             rom::ELSE | rom::ARM => {
@@ -480,30 +682,34 @@ impl Build<'_> {
                     self.walk(child, &next)?;
                 }
             }
-            rom::MATCH => {
-                let arms: SmallVec<[(usize, u32); 8]> = owner
-                    .children(index)
-                    .filter(|(_, r)| r.tag == rom::ARM)
-                    .filter_map(|(i, r)| Some((i, *owner.payload(r).first()?)))
-                    .collect();
-                for (arm, dag) in arms {
-                    self.structural_dags.push((site.instance, dag));
-                    next.gates.push(Guard {
-                        instance: site.instance,
-                        dag,
-                        sense: true,
-                    });
-                    self.walk(arm, &next)?;
-                    if let Some(prior) = next.gates.last_mut() {
-                        prior.sense = false;
-                    }
-                }
-            }
             rom::FOR => self.expand_loop(index, site)?,
             rom::SLOT => self.slot(index, &next)?,
             _ => {}
         }
         Ok(())
+    }
+
+    fn condition(&mut self, site: &Site, dag: u32) -> Result<Option<bool>, BundleError> {
+        super::ports::refresh_cold_dag(
+            self.mount,
+            self.store,
+            self.tree,
+            &self.ports,
+            site.instance,
+            dag,
+        )?;
+        let inputs = style::Inputs::app(
+            self.mount,
+            self.store,
+            Some(site.instance),
+            site.parent,
+            Some(self.tree),
+        );
+        Ok(
+            super::vm::evaluate(&self.mount.bundle, dag, &inputs, self.tree)
+                .ok()
+                .map(|result| result.value().as_bool().unwrap_or(false)),
+        )
     }
 
     fn walk_items(
@@ -764,6 +970,16 @@ impl Build<'_> {
             let callee = u16::try_from(callee).map_err(|_| rom::INVALID)?;
             let before = self.mount.nodes.len();
             let caller = (site.instance, index);
+            let mut root_directives = site.root_directives.clone();
+            root_directives.extend(owner.children(index).filter_map(|(index, record)| {
+                (record.tag == rom::DIRECTIVE_ATTACHMENT
+                    && matches!(
+                        self.mount.bundle.string(record.symbol),
+                        Some("attach_to" | "input_seat")
+                    ))
+                .then_some((site.instance, index))
+            }));
+            let projects_directives = !root_directives.is_empty();
             let ports = super::ports::decode(self.mount, callee, ports)?;
             let instance = self.instance(callee, Some(caller), site.parent, &[])?;
             if let Some((projection, theme_parent)) = site.projection {
@@ -794,10 +1010,38 @@ impl Build<'_> {
                     instance,
                     caller: Some(caller),
                     projection: None,
-                    controller: self.controller(callee).or(site.controller),
+                    controller: self
+                        .controller(callee)
+                        .map(|tag| (tag, instance))
+                        .or(site.controller),
+                    root_directives,
                     ..site.clone()
                 },
             )?;
+            for (&(caller, slot), read) in &self.ports {
+                if caller == site.instance
+                    && read.instance == instance
+                    && let super::ports::Output::Component(binding) = read.output
+                    && let Some(value) = binding
+                        .slot
+                        .and_then(|slot| self.mount.instances[instance].values.get(&slot))
+                        .cloned()
+                {
+                    self.mount.instances[caller].parameters.insert(slot, value);
+                }
+            }
+            if projects_directives
+                && self.mount.nodes[before..]
+                    .iter()
+                    .filter(|node| node.parent == site.parent)
+                    .nth(1)
+                    .is_some()
+            {
+                return Err(super::mount_error(
+                    "E205",
+                    "component directive requires one retained root",
+                ));
+            }
             self.link_call_parts(index, site, instance, before)?;
             if let Some(body) = body
                 && self.mount.nodes.len() > before
@@ -829,7 +1073,8 @@ impl Build<'_> {
         }
         let bundle = self.mount.bundle.clone();
         let symbol = bundle.string(record.symbol).ok_or(rom::INVALID)?;
-        let tag = site.controller.unwrap_or(symbol);
+        let controller = site.controller.map(|(tag, _)| tag);
+        let tag = controller.unwrap_or(symbol);
         let mut identity = site_identity(
             &self.mount.bundle,
             self.mount.instances[site.instance].identity,
@@ -839,7 +1084,7 @@ impl Build<'_> {
         if let Some((projection, _)) = site.projection {
             identity = scoped_identity(identity, projection);
         }
-        let defaults_key = (record.symbol, record.flags, site.controller);
+        let defaults_key = (record.symbol, record.flags, controller);
         let secret = record.flags & rom::NODE_SECRET != 0;
         let authored_part = owner.children(index).find_map(|(_, part)| {
             if part.tag != rom::PART {
@@ -852,14 +1097,6 @@ impl Build<'_> {
         let part_name = authored_part
             .filter(|_| site.controller.is_none())
             .map(|(name, _)| SmolStr::new(name));
-        let part = authored_part
-            .filter(|(_, flags)| *flags == 1)
-            .and_then(|(part, _)| {
-                Some((
-                    blake3_64(self.mount.bundle.string(owner.name)?.as_bytes()),
-                    blake3_64(part.as_bytes()),
-                ))
-            });
         let mut writebacks = SmallVec::new();
         let mut props = Vec::new();
         let actuals = self.projected_actuals(owner, index, site.instance);
@@ -912,6 +1149,18 @@ impl Build<'_> {
                 _ => {}
             }
         }
+        for &(instance, directive) in site.root_directives.iter().rev() {
+            let owner = &self.mount.rom.owners[&self.mount.instances[instance].owner];
+            collect_directive(
+                owner,
+                directive,
+                instance,
+                &bundle,
+                &mut props,
+                &mut portal_host,
+                &SmallVec::new(),
+            );
+        }
         let event_body =
             body.filter(|&body| owner.children(body).any(|(_, item)| item.tag == rom::ON));
         let tag = SmolStr::new(tag);
@@ -932,16 +1181,19 @@ impl Build<'_> {
                     style::owned(&self.mount.bundle, prop.binding, &input, self.tree)
                 })
         };
+        let node_key = initial("key");
         let host_slot = if tag == "host_slot" {
-            let Some(UiValue::Str(key)) =
-                initial("key").filter(|value| value.as_str().is_some_and(|s| !s.is_empty()))
+            let Some(key) = node_key
+                .as_ref()
+                .and_then(UiValue::as_str)
+                .filter(|s| !s.is_empty())
             else {
                 return Err(super::mount_error(
                     "E205",
                     "host_slot requires a non-empty literal key",
                 ));
             };
-            Some(SmolStr::new(key.as_ref()))
+            Some(SmolStr::new(key))
         } else {
             None
         };
@@ -990,11 +1242,11 @@ impl Build<'_> {
             let _ = self.tree.remove_subtree(node);
             return Err(tree_error(error));
         }
-        if let Some(key) = &host_slot {
+        if let Some(key) = node_key.as_ref().and_then(UiValue::as_str) {
             self.tree
                 .node_mut(node)
                 .map_err(tree_error)?
-                .set_key(key.clone())
+                .set_key(key)
                 .map_err(tree_error)?;
         }
         let theme_scope = if has_theme {
@@ -1021,21 +1273,30 @@ impl Build<'_> {
                 .map_err(tree_error)?;
         }
         let parent = self.mount.nodes.len();
+        if spec.is_some_and(crate::patch::TagSpec::is_part_boundary) {
+            let scope = site.controller.map_or(site.instance, |(_, scope)| scope);
+            self.controller_scopes
+                .insert(parent, self.mount.instances[scope].state_scope);
+        }
         let owner = &self.mount.rom.owners[&self.mount.instances[site.instance].owner];
-        for (_, part) in owner
+        let parts = owner
             .children(index)
             .filter(|(_, record)| record.tag == rom::PART && record.flags == 1)
-        {
-            self.public_parts
-                .entry((site.instance, part.symbol))
-                .or_default()
-                .push(parent);
-        }
+            .map(|(_, part)| part.symbol)
+            .collect::<SmallVec<[u32; 1]>>();
         if props
             .iter()
             .any(|prop| bundle.string(prop.binding.name) == Some("@portal:to"))
         {
             self.mount.portal_sites.push(parent);
+        }
+        if props.iter().any(|prop| {
+            matches!(
+                bundle.string(prop.binding.name),
+                Some("@attach_to:" | "@attach_to:target")
+            )
+        }) {
+            self.mount.decorator_sites.push(parent);
         }
         if let Some(body) = event_body {
             self.mount.event_sites.push(super::events::Site {
@@ -1046,7 +1307,6 @@ impl Build<'_> {
             });
         }
         self.mount.nodes.push(Retained {
-            #[cfg(feature = "source")]
             record: node_record,
             tag,
             part_name,
@@ -1055,6 +1315,7 @@ impl Build<'_> {
             host_container,
             positional: handle.is_none(),
             keyed_row: site.keyed_row,
+            structural_branch: site.structural_branch,
             defaults: Arc::clone(defaults),
             writebacks,
             node,
@@ -1068,7 +1329,7 @@ impl Build<'_> {
             theme_scope,
             themes: SmallVec::new(),
             theme_context: 0,
-            part,
+            parts: SmallVec::new(),
             portal_host,
             secret,
             visible: false,
@@ -1078,6 +1339,25 @@ impl Build<'_> {
             material: false,
             motion: None,
         });
+        for part in parts {
+            self.publish_part(site.instance, part, parent)?;
+        }
+        let owner = &self.mount.rom.owners[&self.mount.instances[site.instance].owner];
+        let record = &owner.records[index];
+        if record.flags & rom::NODE_TEXT == 0 && !owner.payload(record).is_empty() {
+            let ports = owner.payload(record).to_vec();
+            super::ports::link_native(
+                self.mount,
+                self.store,
+                self.tree,
+                parent,
+                &ports,
+                self.prior_state
+                    .as_ref()
+                    .map(super::reload::PriorState::mount),
+                &mut self.ports,
+            )?;
+        }
         if theme_scope.is_some() {
             self.mount.refresh_theme(parent, self.store, self.tree)?;
         }
@@ -1095,6 +1375,7 @@ impl Build<'_> {
                     gates: site.gates.clone(),
                     projection: site.projection.map(|(scope, _)| (scope, Some(parent))),
                     controller: None,
+                    root_directives: SmallVec::new(),
                     ..site.clone()
                 },
             )?;
@@ -1110,7 +1391,9 @@ impl Build<'_> {
         root: usize,
     ) -> Result<(), BundleError> {
         let frame = &self.mount.instances[site.instance];
-        let owner = &self.mount.rom.owners[&frame.owner];
+        let caller = frame.state_scope;
+        let rom = Arc::clone(&self.mount.rom);
+        let owner = &rom.owners[&frame.owner];
         let records: SmallVec<[_; 4]> = owner
             .children(call)
             .flat_map(|(index, item)| {
@@ -1165,38 +1448,92 @@ impl Build<'_> {
                         });
                 }
             } else {
-                if record.tag == rom::PART {
-                    let name = self
-                        .mount
-                        .bundle
-                        .string(record.symbol)
-                        .ok_or(rom::INVALID)?;
-                    let callee_is_controller = self
-                        .controller(self.mount.instances[callee].owner)
-                        .is_some();
-                    for &endpoint in &endpoints {
-                        if !style::gates_pass(
+                let name = self
+                    .mount
+                    .bundle
+                    .string(record.symbol)
+                    .ok_or(rom::INVALID)?;
+                for &endpoint in &endpoints {
+                    let local = record.tag == rom::PART
+                        && (record.flags == 0 || owner.payload(record).is_empty());
+                    let forwarded = !local
+                        && self.forwarded_behavior_part(
+                            endpoint,
+                            root,
+                            caller,
+                            record.tag == rom::PART,
+                        );
+                    if (local || forwarded)
+                        && style::gates_pass(
                             self.mount,
                             &self.mount.nodes[endpoint].gates,
                             self.store,
                             self.tree,
                             endpoint,
-                        ) {
-                            continue;
-                        }
-                        let node = &mut self.mount.nodes[endpoint];
-                        if record.flags == 0 || !callee_is_controller || endpoint == root {
-                            node.part_name = Some(SmolStr::new(name));
-                        }
+                        )
+                    {
+                        self.mount.nodes[endpoint].part_name = Some(SmolStr::new(name));
                     }
                 }
                 if record.tag != rom::PART || record.flags != 0 {
-                    self.public_parts
-                        .entry((site.instance, record.symbol))
-                        .or_default()
-                        .extend(endpoints);
+                    let symbol = record.symbol;
+                    for endpoint in endpoints {
+                        self.publish_part(site.instance, symbol, endpoint)?;
+                    }
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn nearest_controller(&self, node: Option<usize>) -> Option<(usize, usize)> {
+        std::iter::successors(node, |&index| self.mount.nodes[index].parent)
+            .find_map(|index| Some((index, *self.controller_scopes.get(&index)?)))
+    }
+
+    fn forwarded_behavior_part(
+        &self,
+        endpoint: usize,
+        callee_root: usize,
+        caller: usize,
+        is_part: bool,
+    ) -> bool {
+        match self.nearest_controller(Some(endpoint)) {
+            // A nested controller can be an enclosing controller's part when
+            // the enclosing controller explicitly selects that public root.
+            Some((root, _)) if root == endpoint => self
+                .nearest_controller(self.mount.nodes[root].parent)
+                .is_some_and(|(_, scope)| scope == caller),
+            boundary => is_part && boundary.is_none_or(|(root, _)| root < callee_root),
+        }
+    }
+
+    fn publish_part(
+        &mut self,
+        instance: usize,
+        symbol: u32,
+        endpoint: usize,
+    ) -> Result<(), BundleError> {
+        let frame = &self.mount.instances[instance];
+        let owner = &self.mount.rom.owners[&frame.owner];
+        let part = |symbol| {
+            self.mount
+                .bundle
+                .string(symbol)
+                .map(|name| blake3_64(name.as_bytes()))
+                .ok_or(rom::INVALID)
+        };
+        let name = (part(owner.name)?, part(symbol)?);
+        let endpoints = self
+            .public_parts
+            .entry((frame.state_scope, symbol))
+            .or_default();
+        if !endpoints.contains(&endpoint) {
+            endpoints.push(endpoint);
+        }
+        let names = &mut self.mount.nodes[endpoint].parts;
+        if !names.contains(&name) {
+            names.push(name);
         }
         Ok(())
     }
@@ -1461,22 +1798,41 @@ impl Build<'_> {
             .parent
             .map_or(outer.identity, |parent| self.mount.nodes[parent].identity);
         let header = u64::from(lo) | u64::from(hi) << 32;
-        let occurrence = self
-            .loop_sites
-            .entry((outer.identity, parent, header))
-            .or_default();
-        let mut identity_bytes = [0; 28];
-        identity_bytes[..8].copy_from_slice(&outer.identity.to_le_bytes());
-        identity_bytes[8..16].copy_from_slice(&parent.to_le_bytes());
-        identity_bytes[16..24].copy_from_slice(&header.to_le_bytes());
-        identity_bytes[24..].copy_from_slice(&occurrence.to_le_bytes());
-        *occurrence += 1;
-        let loop_identity = blake3_64(&identity_bytes);
+        let mut identity = fret_loader::Blake3Hasher::new();
+        identity.update(&outer.identity.to_le_bytes());
+        identity.update(&parent.to_le_bytes());
+        identity.update(&header.to_le_bytes());
+        if let Some((projection, _)) = site.projection {
+            identity.update(&projection.to_le_bytes());
+        }
+        if owner.repeated_loop_headers.contains(&header) {
+            identity.update(&outer.owner.to_le_bytes());
+            identity.update(&(index as u64).to_le_bytes());
+        }
+        let [byte0, byte1, byte2, byte3, byte4, byte5, byte6, byte7, ..] = identity.finalize();
+        let loop_identity =
+            u64::from_le_bytes([byte0, byte1, byte2, byte3, byte4, byte5, byte6, byte7]);
         let (items, window) = if virtualized {
-            let Some(window) = self.virtual_window(index, site, source)? else {
+            let Some((adapter, snapshot, budget, item_ty, admitted)) =
+                self.virtual_window(index, site, source)?
+            else {
                 return Ok(());
             };
-            (None, Some(window))
+            (
+                None,
+                Some((
+                    adapter,
+                    snapshot,
+                    VirtualWindow {
+                        budget,
+                        item_ty,
+                        rows: Vec::with_capacity(admitted.rows.len()),
+                        admitted,
+                        identity: loop_identity,
+                        parent: site.parent,
+                    },
+                )),
+            )
         } else {
             self.loop_dags.push((site.instance, source));
             let inputs = style::Inputs::app(
@@ -1484,7 +1840,7 @@ impl Build<'_> {
                 self.store,
                 Some(site.instance),
                 site.parent,
-                None,
+                Some(self.tree),
             );
             let Some(UiValue::List(items)) = style::owned_dag(&bundle, source, &inputs, self.tree)
             else {
@@ -1492,13 +1848,9 @@ impl Build<'_> {
             };
             (Some(items), None)
         };
-        let count = items.as_ref().map_or_else(
-            || {
-                window
-                    .as_ref()
-                    .map_or(0, |(_, admitted)| admitted.rows.len())
-            },
-            |items| items.len(),
+        let count = window.as_ref().map_or_else(
+            || items.as_ref().map_or(0, |items| items.len()),
+            |(_, _, window)| window.admitted.rows.len(),
         );
         if count as u64 > max {
             return Err(super::mount_error(
@@ -1510,11 +1862,18 @@ impl Build<'_> {
             return Err(QUOTA.into());
         }
         let mut duplicates = std::collections::BTreeMap::<u64, u32>::new();
+        let mut window = window;
         for ordinal in 0..count {
-            let (item, virtual_key, item_index) = if let Some((snapshot, admitted)) = &window {
-                let (index, key) = &admitted.rows[ordinal];
+            let id = self.mount.instances.len();
+            let (item, virtual_key, item_index) = if let Some((adapter, snapshot, window)) = &window
+            {
+                let (index, key) = &window.admitted.rows[ordinal];
                 let item = snapshot.row_at(*index).ok_or(rom::INVALID)?;
-                (item, Some((snapshot.generation(), key)), *index)
+                (
+                    item,
+                    Some((adapter.as_str(), snapshot.generation(), key)),
+                    *index,
+                )
             } else {
                 (
                     items
@@ -1525,7 +1884,6 @@ impl Build<'_> {
                     ordinal,
                 )
             };
-            let id = self.mount.instances.len();
             if id >= MAX_MOUNT_NODES {
                 return Err(QUOTA.into());
             }
@@ -1551,6 +1909,7 @@ impl Build<'_> {
                 theme_parent: site.parent,
                 parameters,
                 loop_inputs: Some(LoopInputs {
+                    frame: id,
                     #[cfg(feature = "source")]
                     row_key: None,
                     parent: site.instance,
@@ -1566,10 +1925,20 @@ impl Build<'_> {
                 actuals: outer.actuals.clone(),
                 ..Instance::default()
             });
-            let input = style::Inputs::app(self.mount, self.store, Some(id), None, None);
-            let key_hash = if let Some((generation, key)) = virtual_key {
-                virtual_key_hash(generation, key).ok_or(rom::INVALID)?
+            let input = style::Inputs::app(
+                self.mount,
+                self.store,
+                Some(id),
+                site.parent,
+                Some(self.tree),
+            );
+            let key_hash = if let Some((adapter, generation, key)) = virtual_key {
+                scoped_identity(
+                    virtual_key_hash(generation, key).ok_or(rom::INVALID)?,
+                    blake3_64(adapter.as_bytes()),
+                )
             } else {
+                self.loop_dags.push((id, key));
                 match style::owned_dag(&bundle, key, &input, self.tree) {
                     Some(UiValue::Str(value)) => blake3_64(value.as_bytes()),
                     Some(UiValue::I64(value)) => blake3_64(&value.to_le_bytes()),
@@ -1584,13 +1953,10 @@ impl Build<'_> {
                 }
             };
             let duplicate = duplicates.entry(key_hash).or_default();
-            let mut bytes = [0; 24];
-            bytes[..8].copy_from_slice(&loop_identity.to_le_bytes());
-            bytes[8..16].copy_from_slice(&key_hash.to_le_bytes());
-            bytes[16..].copy_from_slice(&u64::from(*duplicate).to_le_bytes());
-            let identity = blake3_64(&bytes);
+            let identity = row_identity(loop_identity, key_hash, *duplicate);
             *duplicate += 1;
             self.mount.instances[id].identity = identity;
+            let first_node = self.mount.nodes.len();
             self.walk(
                 body as usize,
                 &Site {
@@ -1600,6 +1966,34 @@ impl Build<'_> {
                     ..site.clone()
                 },
             )?;
+            #[cfg(feature = "source")]
+            if let Some((adapter, generation, key)) = virtual_key {
+                for index in first_node..self.mount.nodes.len() {
+                    if self.mount.nodes[index].parent == site.parent {
+                        self.mount
+                            .virtual_row_roots
+                            .entry(index)
+                            .or_insert_with(|| VirtualRowRoot {
+                                adapter: adapter.into(),
+                                generation,
+                                key: crate::patch::VirtualItemKey::Row(key.clone()),
+                            });
+                    }
+                }
+            }
+            if let Some((_, _, window)) = &mut window {
+                window.rows.push(VirtualRow {
+                    frames: id..self.mount.instances.len(),
+                    nodes: first_node..self.mount.nodes.len(),
+                });
+            }
+        }
+        if let Some((adapter, _, window)) = window {
+            self.mount
+                .virtual_windows
+                .entry(adapter)
+                .or_default()
+                .push(window);
         }
         Ok(())
     }
@@ -1609,38 +2003,10 @@ impl Build<'_> {
         index: usize,
         site: &Site,
         source: u32,
-    ) -> Result<Option<(VirtualAdapterSnapshot, Arc<AdmittedWindow>)>, BundleError> {
+    ) -> Result<Option<AdmittedLoop>, BundleError> {
         let owner = self.owner(site)?;
         let bundle = self.mount.bundle.clone();
         let dag = bundle.dag(source).ok_or(rom::INVALID)?;
-        let mut sources = dag.sources();
-        let adapter_slot = sources
-            .next()
-            .filter(|source| source.opcode == OP_LOAD_EXTERN)
-            .ok_or(rom::INVALID)?
-            .a;
-        if sources.next().is_some() {
-            return Err(rom::INVALID.into());
-        }
-        let adapter = self
-            .mount
-            .rom
-            .globals
-            .iter()
-            .find_map(|id| {
-                let owner = self.mount.rom.owners.get(id)?;
-                let declaration = owner.records.first()?;
-                if declaration.tag == rom::EXTERN
-                    && owner
-                        .refs(declaration)
-                        .any(|binding| binding.slot == Some(adapter_slot))
-                {
-                    bundle.string(declaration.symbol)
-                } else {
-                    None
-                }
-            })
-            .ok_or(rom::INVALID)?;
         let directive = owner
             .children(index)
             .flat_map(|(index, _)| owner.children(index))
@@ -1651,13 +2017,6 @@ impl Build<'_> {
             })
             .ok_or(rom::INVALID)?;
         let bindings: SmallVec<[Binding; 8]> = owner.directive_bindings(directive).collect();
-        self.mount.virtual_revisions.insert(
-            SmolStr::new(adapter),
-            self.mount
-                .virtual_adapters
-                .get(adapter)
-                .map(super::adapter_revision),
-        );
         let binding = |name| {
             bindings
                 .iter()
@@ -1690,15 +2049,7 @@ impl Build<'_> {
             frozen_columns: integer("@virtual:frozen_cols", 0)?,
             overscan: integer("@virtual:overscan", 0)?,
         };
-        #[cfg(feature = "source")]
-        if let Some(parent) = site.parent {
-            self.mount
-                .virtual_budgets
-                .entry(parent)
-                .or_default()
-                .insert(adapter.into(), budget);
-        }
-        if let Some(when) = binding("@virtual:when") {
+        let visible = if let Some(when) = binding("@virtual:when") {
             self.loop_dags.push((site.instance, when.dag));
             let input = style::Inputs::app(
                 self.mount,
@@ -1707,20 +2058,71 @@ impl Build<'_> {
                 site.parent,
                 None,
             );
-            let visible =
-                style::owned(&bundle, *when, &input, self.tree).and_then(|value| value.as_bool());
-            if visible != Some(true) {
-                return Ok(None);
-            }
+            style::owned(&bundle, *when, &input, self.tree).and_then(|value| value.as_bool())
+                == Some(true)
+        } else {
+            true
+        };
+        self.loop_dags.push((site.instance, source));
+        let input = style::Inputs::app(
+            self.mount,
+            self.store,
+            Some(site.instance),
+            site.parent,
+            None,
+        );
+        let handle = style::owned_dag(&bundle, source, &input, self.tree);
+        let adapter = handle
+            .as_ref()
+            .and_then(UiValue::as_list)
+            .and_then(|fields| {
+                let [_, UiValue::U64(slot)] = fields else {
+                    return None;
+                };
+                self.mount.virtual_sources.get(&u16::try_from(*slot).ok()?)
+            })
+            .filter(|adapter| adapter.ty & !NULLABLE_TYPE_BIT == dag.result_ty);
+        let Some(adapter) = adapter else {
+            return if visible {
+                Err(super::mount_error(
+                    "E410",
+                    "virtual adapter is not supplied",
+                ))
+            } else {
+                Ok(None)
+            };
+        };
+        let adapter = adapter.name.clone();
+        #[cfg(feature = "source")]
+        if let Some(parent) = site.parent {
+            self.mount
+                .virtual_budgets
+                .entry(parent)
+                .or_default()
+                .insert(adapter.clone(), budget);
+        }
+        if !visible {
+            return Ok(None);
         }
         let snapshot = self
             .mount
             .virtual_adapters
-            .get(adapter)
+            .get(&adapter)
             .ok_or_else(|| super::mount_error("E410", "virtual adapter snapshot is missing"))?;
-        let admitted = VirtualAdmission::default()
-            .admit(adapter, snapshot, budget)
-            .map_err(|_| super::mount_error("E307", "virtual adapter window exceeds its budget"))?;
+        let windows = self
+            .mount
+            .virtual_windows
+            .get(&adapter)
+            .into_iter()
+            .flatten();
+        let admitted =
+            if let Some(window) = windows.into_iter().find(|window| window.budget == budget) {
+                Arc::clone(&window.admitted)
+            } else {
+                VirtualAdmission::default()
+                    .admit(&adapter, snapshot, budget)
+                    .map_err(BundleError::VirtualAdapter)?
+            };
         if admitted.columns.is_some() {
             return Err(super::mount_error(
                 "E307",
@@ -1731,19 +2133,9 @@ impl Build<'_> {
         let item_ty = bundle.child_type(adapter_items, 0).ok_or(rom::INVALID)?;
         for (index, _) in &admitted.rows {
             let item = snapshot.row_at(*index).ok_or(rom::INVALID)?;
-            if !super::vm::accepts_ui(
-                &bundle,
-                &super::events::RecordFields(&self.mount.record_fields),
-                item_ty,
-                item,
-            ) {
-                return Err(super::mount_error(
-                    "E205",
-                    "virtual item does not match the declared adapter type",
-                ));
-            }
+            self.mount.check_virtual_item(item_ty, item)?;
         }
-        Ok(Some((snapshot.clone(), admitted)))
+        Ok(Some((adapter, snapshot.clone(), budget, item_ty, admitted)))
     }
 
     fn owner(&self, site: &Site) -> Result<&Owner, BundleError> {
@@ -1759,6 +2151,53 @@ impl Build<'_> {
             .get(&id)
             .ok_or_else(|| rom::INVALID.into())
     }
+}
+
+type AdmittedLoop = (
+    SmolStr,
+    VirtualAdapterSnapshot,
+    WindowBudget,
+    u16,
+    Arc<AdmittedWindow>,
+);
+
+impl MountedBundle {
+    pub(super) fn check_virtual_item(&self, ty: u16, item: &UiValue) -> Result<(), BundleError> {
+        if super::vm::accepts_ui(
+            &self.bundle,
+            &super::events::RecordFields(&self.record_fields),
+            ty,
+            item,
+        ) {
+            Ok(())
+        } else {
+            Err(super::mount_error(
+                "E205",
+                "virtual item does not match the declared adapter type",
+            ))
+        }
+    }
+}
+
+pub(super) fn virtual_row_identity(
+    loop_id: u64,
+    adapter: &str,
+    generation: u64,
+    key: &ValueKey,
+) -> Option<u64> {
+    let key = scoped_identity(
+        virtual_key_hash(generation, key)?,
+        blake3_64(adapter.as_bytes()),
+    );
+    Some(row_identity(loop_id, key, 0))
+}
+
+fn row_identity(loop_id: u64, key: u64, duplicate: u32) -> u64 {
+    let mut bytes = [0; 24];
+    bytes[..8].copy_from_slice(&loop_id.to_le_bytes());
+    bytes[8..16].copy_from_slice(&key.to_le_bytes());
+    bytes[16..].copy_from_slice(&u64::from(duplicate).to_le_bytes());
+    blake3_64(&bytes)
 }
 
 fn virtual_key_hash(generation: u64, key: &ValueKey) -> Option<u64> {
@@ -1958,7 +2397,7 @@ fn collect_command_context(
     );
 }
 
-fn site_identity(
+pub(super) fn site_identity(
     bundle: &FretBundle,
     instance: u64,
     owner: &Owner,

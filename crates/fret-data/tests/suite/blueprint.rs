@@ -307,10 +307,8 @@ export component Main() {
     );
     assert!(store.set(visible, false.into()));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(
-        tree.style(body).unwrap().display_mode,
-        fret_core::layout::DisplayMode::None
-    );
+    assert!(tree.kind(body).is_none());
+    assert!(mount.named_node("body").is_none());
 }
 
 #[test]

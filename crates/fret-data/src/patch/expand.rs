@@ -258,16 +258,10 @@ impl CompiledModule {
     pub(super) fn entry_template_name(&self, name: &str) -> Option<&str> {
         #[cfg(feature = "source")]
         if self.bundle.is_some() {
-            let root = self
-                .source
-                .compilation
-                .as_ref()?
-                .standalone_file
-                .unwrap_or(0);
-            return self.source.declarations("component").find_map(|node| {
-                let declared = node.name().ok()?;
-                (node.span.file_id == root && declared == name).then_some(declared)
-            });
+            return self
+                .bundle_entries
+                .get_key_value(name)
+                .map(|(name, _)| name.as_str());
         }
         if name.starts_with(SPECIALIZED_TEMPLATE) {
             return None;
@@ -314,15 +308,30 @@ impl CompiledModule {
                 source.declarations.as_slice() == compilation.declarations.as_ref(),
                 "compiled source declarations were edited; recompile the source document",
             )?;
-            Span::default().ensure(
-                sandbox.is_none(),
-                "An App bundle mount cannot enforce a blueprint sandbox policy",
-            )?;
             let bundle = crate::runtime::FretBundle::from_fretb(
                 &compilation.bytes,
                 &fret_loader::MountProfile::default(),
             )
             .map_err(|error| invalid(Span::default(), error.to_string()))?;
+            let bundle_entries = bundle
+                .source_entries()
+                .map_err(|error| invalid(Span::default(), error.to_string()))?
+                .into_iter()
+                .map(|(name, owner)| {
+                    let span = compilation.node_sources.get((owner, 0));
+                    (name, span.unwrap_or_default())
+                })
+                .collect();
+            bundle
+                .validate_control_anatomy(custom_tags, |site| compilation.node_sources.get(site))
+                .map_err(|error| -> crate::sandbox::ValidationIssue {
+                    match error {
+                        crate::runtime::BundleError::ControlPart(part) => {
+                            crate::BlueprintError::from(part).into()
+                        }
+                        error => invalid(Span::default(), error.to_string()).into(),
+                    }
+                })?;
             let type_tables = crate::lowering::types::bundle_types(
                 custom_tags,
                 &source,
@@ -330,8 +339,10 @@ impl CompiledModule {
             )?;
             return Ok(Self {
                 source,
+                sandbox,
                 custom_tags: custom_tags.to_vec(),
                 bundle: Some(bundle),
+                bundle_entries,
                 type_tables,
                 ..Self::default()
             });

@@ -342,7 +342,7 @@ impl SizeAtom {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::runtime) enum SizeValue {
     Simple(SizeAtom),
     Clamp {

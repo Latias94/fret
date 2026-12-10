@@ -214,7 +214,22 @@ impl MountedBlueprint {
         container: NodeId,
         module: &CompiledModule,
     ) -> ThemeStack {
-        self.row_themes_for_scope(&self.nodes[container].style.theme, module)
+        #[cfg(feature = "source")]
+        if let Some(mount) = &self.mounted_bundle {
+            let themes = mount.row_theme_names(container);
+            if module.bundle().is_some() {
+                return themes;
+            }
+            return themes
+                .into_iter()
+                .filter(|name| module.themes.contains_key(name))
+                .collect();
+        }
+        self.nodes
+            .get(container)
+            .map_or_else(ThemeStack::new, |node| {
+                self.row_themes_for_scope(&node.style.theme, module)
+            })
     }
 
     pub(super) fn row_themes_for_scope(
@@ -228,7 +243,13 @@ impl MountedBlueprint {
             .names(module)
             .cloned()
             .chain(scoped)
-            .filter(|name| module.themes.contains_key(name))
+            .filter(|name| {
+                #[cfg(feature = "source")]
+                if module.bundle().is_some() {
+                    return true;
+                }
+                module.themes.contains_key(name)
+            })
             .collect()
     }
 
@@ -238,6 +259,10 @@ impl MountedBlueprint {
         store: &DataStore,
         overrides: impl IntoIterator<Item = &'a SmolStr, IntoIter: Clone>,
     ) -> Option<ThemeStack> {
+        #[cfg(feature = "source")]
+        if self.mounted_bundle.is_some() {
+            return None;
+        }
         let next = program
             .system_themes(store, (self.tree, self.surface))
             .into_iter()

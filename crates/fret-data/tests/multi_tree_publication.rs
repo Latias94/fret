@@ -165,7 +165,7 @@ fn single_tree_publication_requires_the_other_structural_reader() {
                 .to_string()
                 .contains("must participate in publication")
         );
-        assert!(!tree.is_available(view.named_node("detail").unwrap()));
+        assert!(view.named_node("detail").is_none());
         assert_eq!(store.value_revision(), revision);
         assert_eq!(store.get(shown), Some(&false.into()));
         assert!(!ingress.is_empty());
@@ -249,7 +249,7 @@ export component Main() {
             for ((tree, view), path) in [(&left, &a), (&right, &b)].into_iter().zip(counts) {
                 assert_eq!(store.get(path), Some(&"0".into()));
                 assert_eq!(view.output("value"), Some(&"0".into()));
-                assert!(!tree.is_available(view.named_node("detail").unwrap()));
+                assert!(view.named_node("detail").is_none());
                 assert!(tree.has_input_output());
                 assert_eq!(view.take_delta(&mut store), MountDelta::default());
             }

@@ -1562,13 +1562,14 @@ impl DataStore {
             .find(|(id, _)| *id == event.handler)
             .map(|(_, route)| Arc::clone(route));
         let prepared = if let Some(route) = &bundle_route {
-            route
-                .prepare(tree, self, event)
-                .map(|(locals, actions)| Prepared {
+            route.prepare(tree, self, event).map(|(locals, actions)| {
+                let confirmations = self.bundle_action_confirmations(mount, &actions);
+                Prepared {
                     locals,
                     actions,
-                    confirmations: SmallVec::new(),
-                })
+                    confirmations,
+                }
+            })
         } else {
             let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler)
             else {

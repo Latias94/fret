@@ -223,7 +223,7 @@ export component Main() {
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(mounted.output(initial), Some(&UiValue::Bool(true)));
     assert_eq!(mounted.output(reduced), Some(&UiValue::Bool(false)));
-    assert_eq!(tree.style(hint).unwrap().display_mode, DisplayMode::None);
+    assert!(tree.kind(hint).is_none());
     let allocations = allocation_counter::measure(|| mounted.flush(&mut tree, &mut store).unwrap());
     assert_eq!(allocations.count_total, 0, "{allocations:?}");
 }
@@ -778,7 +778,7 @@ fn entering_and_exiting_keep_one_retained_node_and_resume_from_the_live_sample()
     let _ = tree.tick_animations(1.0);
     mount.flush(&mut tree, &mut store).unwrap();
     assert!(!tree.is_exiting_snapshot(panel));
-    assert_eq!(tree.style(panel).unwrap().display_mode, DisplayMode::None);
+    assert!(tree.kind(panel).is_none());
     assert_eq!(actions(&mut tree, &store), [(panel, "complete".into())]);
 }
 
@@ -804,7 +804,7 @@ fn synchronous_exit_publishes_terminal_emit_once_after_interaction_is_revoked() 
         assert!(store.set(shown, UiValue::Bool(false)));
         mounted.flush(&mut tree, &mut store).unwrap();
         assert!(!tree.is_exiting_snapshot(panel));
-        assert_eq!(tree.style(panel).unwrap().display_mode, DisplayMode::None);
+        assert!(tree.kind(panel).is_none());
         assert_ne!(tree.focused(), Some(panel));
         assert_eq!(actions(&mut tree, &store), [(panel, "complete".into())]);
         let _ = tree.tick_animations(1.0);

@@ -1,6 +1,6 @@
 //! Installs lexical portal and container dependencies after handles are bound.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fret_core::{
     NodeId, UiTree,
@@ -15,12 +15,19 @@ use fret_loader::{
     OP_CONST_SCALAR, OP_EQ_NE_CMP, OP_LOAD_CONTAINER, OP_LOAD_TOKEN, OP_PURE_ARITH, SafeBytes,
     blake3_64,
 };
+use smallvec::SmallVec;
 
 use super::{
     BundleError, DataStore, FretBundle, MountedBundle, QUOTA, Retained, mount_error, pools, rom,
     style, tree_error, vm,
 };
-use crate::runtime::bundle::ConstantValue;
+use crate::{
+    patch::{DecoratorAttachment, TagSpec},
+    runtime::bundle::ConstantValue,
+    schema::PartRole,
+};
+
+type Dependencies = BTreeMap<usize, SmallVec<[usize; 2]>>;
 
 impl MountedBundle {
     pub(super) fn observe_focus_requests(&mut self, tree: &mut UiTree, store: &mut DataStore) {
@@ -68,8 +75,117 @@ impl MountedBundle {
         store: &DataStore,
     ) -> Result<(), BundleError> {
         self.install_focus_scopes(tree, store);
-        self.refresh_portals(tree, store, true)?;
+        self.install_decorators(tree, store)?;
+        self.validate_parts(tree, store)?;
+        self.validate_portal_topology(tree, store)?;
+        self.refresh_portals(tree, store)?;
         self.install_queries(tree, store)
+    }
+
+    /// Returns the admitted interaction attachments of the active projection.
+    pub fn decorator_attachments(&self) -> &[DecoratorAttachment] {
+        &self.decorators
+    }
+
+    fn install_decorators(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Result<(), BundleError> {
+        let mut edges = Vec::with_capacity(self.decorator_sites.len());
+        let mut graph = Dependencies::new();
+        let mut counts = BTreeMap::<usize, usize>::new();
+        let mut claims = BTreeSet::new();
+        let spec = |node: &Retained| {
+            crate::schema::registered_tag(&self.tags, &node.tag)
+                .or_else(|| crate::schema::builtin_tag(&node.tag))
+        };
+        for &index in &self.decorator_sites {
+            let node = &self.nodes[index];
+            let target = self
+                .directive(node, index, "@attach_to:", tree, store)
+                .or_else(|| self.directive(node, index, "@attach_to:target", tree, store))
+                .ok_or_else(attachment_error)?;
+            let (primary_index, primary) = self.find_handle(target).ok_or_else(attachment_error)?;
+            let secondary = spec(node).ok_or_else(attachment_error)?;
+            let owner = spec(primary).ok_or_else(attachment_error)?;
+            if attachment_routes(secondary, PartRole::Decorator)
+                .next()
+                .is_none()
+                || attachment_routes(owner, PartRole::Primary).next().is_none()
+            {
+                return Err(attachment_error());
+            }
+            let route = self
+                .directive(node, index, "@attach_to:route", tree, store)
+                .map(|(_, hash)| {
+                    attachment_routes(secondary, PartRole::Decorator)
+                        .flatten()
+                        .copied()
+                        .find(|route| blake3_64(route.as_bytes()) == hash)
+                        .filter(|route| {
+                            attachment_routes(owner, PartRole::Primary)
+                                .flatten()
+                                .copied()
+                                .any(|grant| grant == *route)
+                        })
+                        .ok_or_else(attachment_error)
+                })
+                .transpose()?;
+            let count = counts.entry(primary_index).or_default();
+            *count += 1;
+            if *count > 8 || route.is_some_and(|route| !claims.insert((primary_index, route))) {
+                return Err(attachment_error());
+            }
+            graph.entry(index).or_default().push(primary_index);
+            edges.push(DecoratorAttachment {
+                decorator: node.node,
+                primary: primary.node,
+                route: route.map(Into::into),
+            });
+        }
+        if cyclic(&graph) {
+            return Err(attachment_error());
+        }
+        self.decorators = edges;
+        Ok(())
+    }
+
+    fn validate_portal_topology(
+        &self,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Result<(), BundleError> {
+        let portals = self.portal_sites.iter().copied().collect::<BTreeSet<_>>();
+        let mut dependencies = Dependencies::new();
+        for &index in &self.portal_sites {
+            let node = &self.nodes[index];
+            let to = self
+                .directive(node, index, "@portal:to", tree, store)
+                .ok_or_else(portal_error)?;
+            let (host, target) = self.find_handle(to).ok_or_else(portal_error)?;
+            if !target.portal_host || !tree.same_interaction_mount(node.node, target.node) {
+                return Err(portal_error());
+            }
+            let mut targets = SmallVec::<[usize; 2]>::from_slice(&[host]);
+            if let Some(Some((anchor, target))) = self.portal_anchor(index, tree, store)? {
+                if !tree.same_interaction_mount(node.node, target.node) {
+                    return Err(portal_error());
+                }
+                targets.push(anchor);
+            }
+            let upstream = dependencies.entry(index).or_default();
+            for target in targets {
+                upstream.extend(
+                    std::iter::successors(Some(target), |&node| self.nodes[node].parent)
+                        .filter(|node| portals.contains(node)),
+                );
+            }
+        }
+        if cyclic(&dependencies) {
+            return Err(portal_error());
+        }
+        Ok(())
     }
 
     fn live_portal_seat_stamp(
@@ -95,7 +211,6 @@ impl MountedBundle {
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
-        validate_hidden: bool,
     ) -> Result<(), BundleError> {
         for site_pos in 0..self.portal_sites.len() {
             let index = self.portal_sites[site_pos];
@@ -109,6 +224,10 @@ impl MountedBundle {
                 if open && !exiting {
                     let _ = tree.close_layer(node_id);
                 }
+                if !exiting {
+                    tree.park_layer(node_id).map_err(tree_error)?;
+                }
+                continue;
             }
             let live_stamp = self.live_portal_seat_stamp(tree, &self.nodes[index]);
             if visible
@@ -122,12 +241,22 @@ impl MountedBundle {
                 }
             }
             let open = tree.layer_surface(node_id).is_some();
-            if !validate_hidden
-                && (!visible
-                    || open
-                    || self.retired_portals.contains(&node_id)
-                    || live_stamp.is_none())
-            {
+            let Some(stamp) = live_stamp else {
+                continue;
+            };
+            let anchor = match self.portal_anchor(index, tree, store)? {
+                Some(Some((_, target))) if tree.is_available(target.node) => Some(target.node),
+                Some(_) => {
+                    self.portal_seats.remove(&node_id);
+                    if open {
+                        let _ = tree.close_layer(node_id);
+                    }
+                    tree.park_layer(node_id).map_err(tree_error)?;
+                    continue;
+                }
+                None => None,
+            };
+            if open || self.retired_portals.contains(&node_id) {
                 continue;
             }
             let node = &self.nodes[index];
@@ -158,39 +287,24 @@ impl MountedBundle {
             } else {
                 PortalModal::Surface
             };
-            let portal = tree
-                .capture_portal_host(surface, host.node, clip, modal)
-                .ok_or_else(portal_error)?;
-            let anchor = self
-                .directive(node, index, "@anchor_to:", tree, store)
-                .or_else(|| self.directive(node, index, "@anchor_to:target", tree, store))
-                .map(|target| {
-                    let (_, target) = self.find_handle(target).ok_or_else(portal_error)?;
-                    let placement =
-                        self.directive(node, index, "@anchor_to:placement", tree, store);
-                    let collision = self
-                        .directive(node, index, "@anchor_to:collision", tree, store)
-                        .map(|(_, hash)| hash);
-                    Ok::<_, BundleError>(AnchorPlacementSpec {
-                        target: target.node,
-                        placement: anchor_placement(placement),
-                        offset: [0.0; 2],
-                        flip: collision == selector("flip") || collision == selector("flip_shift"),
-                        clamp_to_viewport: collision == selector("shift")
-                            || collision == selector("flip_shift"),
-                    })
-                })
-                .transpose()?;
-            if !visible {
+            let Some(portal) = tree.capture_portal_host(surface, host.node, clip, modal) else {
                 tree.park_layer(node_id).map_err(tree_error)?;
                 continue;
-            }
-            if self.retired_portals.contains(&node_id) {
-                continue;
-            }
-            let Some(stamp) = live_stamp else {
-                continue;
             };
+            let anchor = anchor.map(|target| {
+                let placement = self.directive(node, index, "@anchor_to:placement", tree, store);
+                let collision = self
+                    .directive(node, index, "@anchor_to:collision", tree, store)
+                    .map(|(_, hash)| hash);
+                AnchorPlacementSpec {
+                    target,
+                    placement: anchor_placement(placement),
+                    offset: [0.0; 2],
+                    flip: collision == selector("flip") || collision == selector("flip_shift"),
+                    clamp_to_viewport: collision == selector("shift")
+                        || collision == selector("flip_shift"),
+                }
+            });
             let explicit_layer = self
                 .directive(node, index, "@portal:layer", tree, store)
                 .map(|(_, hash)| hash);
@@ -345,16 +459,46 @@ impl MountedBundle {
     }
 
     fn find_handle(&self, (instance, hash): (usize, u64)) -> Option<(usize, &Retained)> {
-        let &id = self
-            .instances
-            .get(instance)?
-            .handles
-            .iter()
-            .find_map(|(name, id)| (blake3_64(name.as_bytes()) == hash).then_some(id))?;
+        let id = self.scoped_handle(instance, hash)?;
         self.nodes
             .iter()
             .enumerate()
             .find(|(_, node)| node.node == id)
+    }
+
+    fn portal_anchor(
+        &self,
+        index: usize,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Result<Option<Option<(usize, &Retained)>>, BundleError> {
+        let node = &self.nodes[index];
+        let Some((instance, hash)) = self
+            .directive(node, index, "@anchor_to:", tree, store)
+            .or_else(|| self.directive(node, index, "@anchor_to:target", tree, store))
+        else {
+            return Ok(None);
+        };
+        if let Some(anchor) = self.find_handle((instance, hash)) {
+            return Ok(Some(Some(anchor)));
+        }
+        let frame = &self.instances[instance];
+        let owner = &self.rom.owners[&self.instances[frame.state_scope].owner];
+        let mut branch_end = 0;
+        for (index, record) in owner.records.iter().enumerate() {
+            if matches!(record.tag, rom::IF | rom::MATCH) {
+                branch_end = branch_end.max(record.end);
+            } else if index < branch_end
+                && record.tag == rom::NODE
+                && self
+                    .bundle
+                    .string(record.handle)
+                    .is_some_and(|name| blake3_64(name.as_bytes()) == hash)
+            {
+                return Ok(Some(None));
+            }
+        }
+        Err(portal_error())
     }
 
     fn install_queries(&self, tree: &mut UiTree, store: &DataStore) -> Result<(), BundleError> {
@@ -573,4 +717,51 @@ fn anchor_placement(hash: Option<(usize, u64)>) -> AnchorPlacement {
 
 fn portal_error() -> BundleError {
     mount_error("E310", "portal host or anchor is unavailable")
+}
+
+fn attachment_error() -> BundleError {
+    mount_error("E205", "invalid or conflicting decorator attachment")
+}
+
+fn attachment_routes(
+    spec: &TagSpec,
+    role: PartRole,
+) -> impl Iterator<Item = &'static [&'static str]> {
+    spec.root_part
+        .filter(move |(part, _)| *part == role)
+        .map(|(_, routes)| routes)
+        .into_iter()
+        .chain(
+            spec.parts()
+                .iter()
+                .filter(move |part| part.role == role)
+                .map(|part| part.routes),
+        )
+}
+
+fn cyclic(graph: &Dependencies) -> bool {
+    let mut active = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    for &start in graph.keys() {
+        let mut visits = SmallVec::<[(usize, bool); 16]>::from_slice(&[(start, false)]);
+        while let Some((node, leaving)) = visits.pop() {
+            if leaving {
+                active.remove(&node);
+                done.insert(node);
+            } else if !done.contains(&node) {
+                if !active.insert(node) {
+                    return true;
+                }
+                visits.push((node, true));
+                visits.extend(
+                    graph
+                        .get(&node)
+                        .into_iter()
+                        .flatten()
+                        .map(|&node| (node, false)),
+                );
+            }
+        }
+    }
+    false
 }

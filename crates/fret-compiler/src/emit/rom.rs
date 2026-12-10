@@ -37,7 +37,7 @@ pub(super) fn node_sources(
         let id = u16::try_from(id).map_err(|_| CAPACITY)?;
         let module = program.modules.get(owner.module).ok_or(INVALID)?;
         for (record, node) in tree_nodes(&owner.node).enumerate() {
-            if node.kind() == K::Node {
+            if matches!(node.kind(), K::Node | K::Component) {
                 let range = node.range();
                 sources.push(crate::NodeSource {
                     owner: id,
@@ -674,6 +674,17 @@ impl<'a> Tree<'a> {
         payload: &mut Vec<u32>,
     ) -> Result<u16, LoadError> {
         let flags = match node.kind() {
+            K::Component => {
+                let owner = self
+                    .checked
+                    .owners
+                    .get(usize::from(self.owner))
+                    .ok_or(INVALID)?;
+                for name in &owner.entry_names {
+                    payload.push(strings.id(name)?);
+                }
+                0
+            }
             K::IfNode | K::IfHandler => {
                 let cond = ast::child::<ast::IfCond>(node).ok_or(INVALID)?;
                 payload.extend([
@@ -850,8 +861,32 @@ impl<'a> Tree<'a> {
             }
             K::MotionCue => {
                 let cue = ast::MotionCue::cast(node.clone()).ok_or(INVALID)?;
-                let arg = cue.arguments().next().ok_or(INVALID)?;
-                payload.extend([self.dag(arg.syntax(), "cue"), self.dag(node, "delay")]);
+                let mut args = cue.arguments();
+                let asset = args
+                    .next()
+                    .filter(|arg| arg.key().is_none())
+                    .ok_or(INVALID)?;
+                let asset = self.dag(asset.syntax(), "cue");
+                if dag_expr(self.checked, asset).is_none_or(|value| value.ty != TY_ASSET_CUE_ID) {
+                    return Err(INVALID);
+                }
+                let mut haptic = NO_DAG;
+                let mut param = NO_DAG;
+                for arg in args {
+                    let name = arg.key().and_then(|key| key.identifier()).ok_or(INVALID)?;
+                    let dag = self.dag(arg.syntax(), "cue");
+                    let ty = dag_expr(self.checked, dag).ok_or(INVALID)?.ty;
+                    let slot = match (name.text(), ty) {
+                        ("haptic", TY_U64_ID) => &mut haptic,
+                        ("param", TY_NUMBER_ID | TY_INT_ID) => &mut param,
+                        _ => return Err(INVALID),
+                    };
+                    if std::mem::replace(slot, dag) != NO_DAG {
+                        return Err(INVALID);
+                    }
+                }
+                // Optional fields use the same absent-DAG sentinel as the offset.
+                payload.extend([asset, self.dag(node, "delay"), haptic, param]);
                 0
             }
             K::Property
@@ -905,6 +940,16 @@ impl<'a> Tree<'a> {
                     payload.push(u32::from(slot));
                 }
                 ast::Param::cast(node.clone()).map_or(0, param_flags)
+            }
+            K::State => {
+                let ty = self
+                    .checked
+                    .state_types
+                    .get(&(self.owner, node.range().start));
+                if let Some(&ty) = ty {
+                    payload.push(u32::from(self.types.id(ty).ok_or(INVALID)?));
+                }
+                0
             }
             K::Binding => ast::Binding::cast(node.clone())
                 .map_or(0, |binding| binding_flags(binding.mode(), binding.policy())),

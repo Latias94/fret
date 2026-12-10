@@ -39,11 +39,11 @@ export component Main() {
             },
         )
         .unwrap();
-    let node = mount.named_node("dialog").unwrap();
-    assert_eq!(tree.style(node).unwrap().display_mode, DisplayMode::None);
+    assert!(mount.named_node("dialog").is_none());
     assert!(store.set(divisor, UiValue::F64(0.0)));
     assert!(store.set(opened, true.into()));
     mount.flush(&mut tree, &mut store).unwrap();
+    let node = mount.named_node("dialog").unwrap();
     assert_eq!(tree.style(node).unwrap().display_mode, DisplayMode::Auto);
     assert!(store.set(divisor, UiValue::F64(4.0)));
     mount.flush(&mut tree, &mut store).unwrap();

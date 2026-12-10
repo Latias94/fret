@@ -425,7 +425,7 @@ export component StudioWorkbench() {
 }
 
 #[test]
-fn theme_conditions_switch_and_hidden_nodes_keep_the_same_identity() {
+fn theme_conditions_switch_without_instantiating_hidden_branches() {
     let bundle = app(r##"@fret(1)
 extern readonly night: Bool = "night"
 tokens Palette { accent: Color = #ff0000 }
@@ -456,17 +456,21 @@ export component App() {
         .unwrap();
     let scope = mounted.named_node("scope").unwrap();
     let fill = mounted.named_node("body_panel").unwrap();
-    let status = mounted.named_node("status").unwrap();
     let context = tree.node_theme_context(scope);
     let base = style(&tree, fill).background;
-    assert_eq!(style(&tree, status).display_mode, DisplayMode::None);
+    assert!(mounted.named_node("status").is_none());
+    assert_eq!(tree.children(scope), &[fill]);
     assert!(store.set(night, UiValue::Bool(true)));
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_ne!(tree.node_theme_context(scope), context);
     assert_ne!(style(&tree, fill).background, base);
     assert_eq!(style(&tree, fill).opacity, 0.75);
-    assert_eq!(mounted.named_node("status"), Some(status));
+    let status = mounted.named_node("status").unwrap();
     assert_eq!(style(&tree, status).display_mode, DisplayMode::Auto);
+    assert!(store.set(night, UiValue::Bool(false)));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(scope), &[fill]);
+    assert!(tree.kind(status).is_none());
 }
 
 #[test]
@@ -744,6 +748,7 @@ export component App() {
     assert!(store.set(title, UiValue::Str("After".into())));
     mount.flush(&mut tree, &mut store).unwrap();
     assert!(tree.is_exiting_snapshot(panel));
+    assert!(mount.named_node("panel").is_none());
     assert_eq!(tree.exit_snapshot_bounds(panel), Some(bounds));
     assert_eq!(text(&tree, label), "Before");
     assert!(tree.tick_animations(0.1));
@@ -752,14 +757,15 @@ export component App() {
     assert_eq!(text(&tree, label), "Before");
     assert!(tree.tick_animations(0.11));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert!(!tree.is_exiting_snapshot(panel));
-    assert_eq!(style(&tree, panel).display_mode, DisplayMode::None);
+    assert!(tree.kind(panel).is_none());
 
     assert!(store.set(shown, UiValue::Bool(true)));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(mount.named_node("panel"), Some(panel));
-    assert_eq!(style(&tree, panel).display_mode, DisplayMode::Auto);
-    assert_eq!(style(&tree, panel).opacity, 1.0);
+    let next = mount.named_node("panel").unwrap();
+    assert_ne!(next, panel);
+    let label = mount.named_node("label").unwrap();
+    assert_eq!(style(&tree, next).display_mode, DisplayMode::Auto);
+    assert_eq!(style(&tree, next).opacity, 1.0);
     assert_eq!(text(&tree, label), "After");
 }
 
@@ -1005,7 +1011,15 @@ export component ModHost() {
     }
 
     fn mod_pack(source: &str, image: Option<(u32, u32)>) -> Result<Vec<u8>, BundleError> {
-        let mut fs = mod_host_fs(MOD_HOST);
+        mod_pack_for(MOD_HOST, source, image)
+    }
+
+    fn mod_pack_for(
+        host: &str,
+        source: &str,
+        image: Option<(u32, u32)>,
+    ) -> Result<Vec<u8>, BundleError> {
+        let mut fs = mod_host_fs(host);
         fs.insert_text("fret.toml", "[workspace]\nmembers = ['host', 'patch']\n");
         let mut manifest = String::from(
             "[package]\nname = 'mod_patch'\nversion = '1.0.0'\nrole = 'mod'\nentry = 'src/main.fret'\n[mod]\ntarget = 'mod_host'\ntarget_version = '>=1.0, <2.0'\n",
@@ -1036,6 +1050,33 @@ export component ModHost() {
 
     fn mod_archive(source: &str, profile: &MountProfile) -> Result<ModArchive, BundleError> {
         ModArchive::from_fretpak(&mod_pack(source, None)?, profile)
+    }
+
+    #[test]
+    fn mod_styles_forwarded_exports_on_each_retained_key() -> Result<(), BundleError> {
+        let host = r#"@fret(1)
+component Items() {
+    col {
+        for name in ["first", "second"] key name {
+            row(key: name) as export part item: Skin<Paint>
+        }
+    }
+}
+export component ModHost() { Items() { export part card = item } }
+"#;
+        let profile = MountProfile::default();
+        let archive = ModArchive::from_fretpak(&mod_pack_for(host, MOD_PRIOR, None)?, &profile)?;
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = mod_mount_host(host, &mut tree, &mut store, profile)?;
+        let admitted = mount.mount_mod(&archive, &mut tree, &mut store)?;
+        assert_eq!(admitted.stale_parts, 0);
+        mount.flush(&mut tree, &mut store)?;
+        for key in ["first", "second"] {
+            let node = tree.find_by_key(mount.root(), key).ok_or(BAD_FIXTURE)?;
+            assert_eq!(tree.style(node).ok_or(BAD_FIXTURE)?.opacity, 0.75);
+        }
+        Ok(())
     }
 
     fn mod_mount_host(

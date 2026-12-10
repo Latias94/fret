@@ -40,6 +40,13 @@ pub(super) struct Scope {
     image: Arc<Image>,
 }
 
+#[cfg(feature = "source")]
+impl Scope {
+    pub(super) fn token(&self) -> MountToken {
+        self.registration.token
+    }
+}
+
 struct EventRegistration {
     token: MountToken,
     dropped: Weak<DroppedMounts>,
@@ -268,26 +275,32 @@ impl MountedBundle {
 
     pub(super) fn bind_structure_reads(&mut self, store: &DataStore) {
         self.structural_paths.clear();
-        self.loop_revisions.clear();
-        for (&target, &is_loop) in &self.structural_reads {
-            let path = self.diagnostic_target_path(target);
-            if let Some(path) = path {
+        self.structural_paths
+            .extend(self.port_schedule.structural_native_paths());
+        for &target in &self.structural_reads {
+            if let Some(path) = self.diagnostic_target_path(target) {
                 self.structural_paths.insert(path);
-                if is_loop {
-                    self.loop_revisions.insert(path, store.revision(path));
-                }
             }
         }
+        self.loop_revisions = self
+            .loop_reads
+            .iter()
+            .filter_map(|&target| {
+                let path = self.diagnostic_target_path(target)?;
+                Some((path, store.revision(path)))
+            })
+            .collect();
     }
 
     #[cfg(feature = "source")]
     pub(crate) fn bind_event_input(
         &self,
         tree: &mut UiTree,
-        store: &DataStore,
+        store: &mut DataStore,
         input_mount: MountToken,
     ) {
         if let Some(scope) = &self.event_scope {
+            store.link_bundle_mount(scope.token(), input_mount);
             for site in &self.event_sites {
                 let node = &self.nodes[site.node];
                 store.bind_bundle_event_input(
@@ -311,26 +324,26 @@ impl MountedBundle {
                 !matches!(write.target, WriteTarget::Extern(_)) || !write.fields.is_empty()
             })
         });
-        let has_public_state = (self.capture_properties || !self.structural_reads.is_empty())
-            && self
-                .rom
-                .globals
-                .iter()
-                .copied()
-                .chain(self.instances.iter().map(|instance| instance.owner))
-                .any(|id| {
-                    let owner = &self.rom.owners[&id];
-                    owner.records.iter().any(|record| {
-                        record.tag == rom::STATE
-                            && owner
-                                .refs(record)
-                                .any(|binding| binding.taint == TAINT_PUBLIC)
-                    })
-                });
+        let has_public_state = self
+            .rom
+            .globals
+            .iter()
+            .copied()
+            .chain(self.instances.iter().map(|instance| instance.owner))
+            .any(|id| {
+                let owner = &self.rom.owners[&id];
+                owner.records.iter().any(|record| {
+                    record.tag == rom::STATE
+                        && owner
+                            .refs(record)
+                            .any(|binding| binding.taint == TAINT_PUBLIC)
+                })
+            });
         if self.event_sites.is_empty()
             && !needs_scope
             && self.bus.externs.is_empty()
             && !has_public_state
+            && !self.port_schedule.has_native_outputs()
         {
             return Ok(None);
         }
@@ -403,6 +416,7 @@ impl MountedBundle {
             return;
         };
         let token = registration.token;
+        store.set_bundle_action_confirmations(token, &self.bus.action_prompts);
         for external in self.bus.externs.values() {
             store.retain_bundle_extern(token, external.path, external.contract.clone());
         }
@@ -612,6 +626,7 @@ impl MountedBundle {
             _lifetime: lifetime,
             image,
         });
+        self.bind_native_outputs(store, token);
         self.install_write_bindings(tree);
         store.retain_published_mount(token);
     }
@@ -624,7 +639,8 @@ impl MountedBundle {
     }
 
     pub(super) fn clear_event_routes(&self, tree: &mut UiTree, store: &mut DataStore) {
-        if self.event_scope.is_some() {
+        if let Some(scope) = &self.event_scope {
+            store.preserve_bundle_edit_paths(tree, scope.registration.token);
             for Site { node, .. } in &self.event_sites {
                 store.retire_node_events(tree, self.nodes[*node].node);
             }

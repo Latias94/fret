@@ -77,6 +77,10 @@ pub enum BundleError {
     },
     /// A registered control's authored parts do not satisfy its attachment contract.
     ControlPart(crate::schema::ControlAttachError),
+    /// The host submitted an invalid or stale virtual adapter snapshot.
+    VirtualAdapter(crate::patch::VirtualAdapterError),
+    /// A restricted App exceeded a host capability or resource limit.
+    Sandbox(crate::sandbox::ValidationIssue),
     /// The runtime could not resolve or apply a bundle record.
     Runtime {
         /// Diagnostic code for the failed operation.
@@ -98,6 +102,8 @@ impl BundleError {
                 .map_or("E507", |diag| diag.code.as_str()),
             Self::Mount { code, .. } | Self::Runtime { code, .. } => code,
             Self::ControlProperty { .. } | Self::ControlPart(_) => "E205",
+            Self::VirtualAdapter(_) => "E307",
+            Self::Sandbox(_) => "E410",
         }
     }
 }
@@ -147,6 +153,8 @@ impl fmt::Display for BundleError {
                 )
             }
             Self::ControlPart(error) => error.fmt(f),
+            Self::VirtualAdapter(error) => error.fmt(f),
+            Self::Sandbox(error) => error.fmt(f),
         }
     }
 }
@@ -155,6 +163,7 @@ impl std::error::Error for BundleError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Load(error) => Some(error),
+            Self::Sandbox(error) => Some(error),
             _ => None,
         }
     }
@@ -195,6 +204,10 @@ impl fmt::Debug for FretBundle {
 }
 
 impl FretBundle {
+    pub(super) fn same_image(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Verifies a standalone `.fretb` and takes an owned snapshot of the bytes.
     /// Signature verification fails unless a verifier is supplied when the profile requires it.
     pub fn from_fretb(bytes: &[u8], profile: &MountProfile) -> Result<Self, BundleError> {

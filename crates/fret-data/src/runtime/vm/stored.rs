@@ -179,6 +179,9 @@ impl<'a> Encoder<'_, 'a> {
                 this.remaining = this.remaining.checked_sub(1).ok_or(VmFault::Bounds)?;
                 this.span(read.span(slot, index)?, next)
             })?,
+            Payload::Collection(Collection::Ui(value)) if value.as_vector().is_some() => {
+                value.clone()
+            }
             Payload::Collection(_) => self.items(read.collection_len(slot)?, |this, index| {
                 this.value(read.field(slot, index)?, next)
             })?,

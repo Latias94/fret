@@ -28,6 +28,7 @@ const MOD_CAPS: u8 = CAP_PAINT | CAP_COMPOSITE | CAP_TYPOGRAPHY | CAP_TRANSFORM 
 
 #[derive(Debug, Default)]
 pub(crate) struct Structure {
+    pub(crate) entries: BTreeMap<Site, Vec<String>>,
     pub(crate) export_parts: BTreeMap<(String, String), u8>,
     pub(crate) overrides: Vec<Override>,
     pub(super) verified_roots: BTreeMap<Site, ast::Node>,
@@ -2883,11 +2884,15 @@ pub(crate) fn check_structure(
         }
     }
     let mut export_parts = BTreeMap::new();
+    let mut entries = BTreeMap::<_, Vec<_>>::new();
     if let Some(package) = program
         .packages
         .get(program.root)
         .filter(|package| package.manifest.role == PackageRole::App)
     {
+        for (name, site) in public_components(program, package.entry, package.entry) {
+            entries.entry(site).or_default().push(name);
+        }
         for (name, site) in public_components(
             program,
             program.emission_modules().iter().copied(),
@@ -2944,6 +2949,7 @@ pub(crate) fn check_structure(
         }
     }
     Structure {
+        entries,
         export_parts,
         overrides,
         verified_roots,

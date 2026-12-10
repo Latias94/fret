@@ -31,6 +31,44 @@ fn layout(tree: &mut UiTree, root: fret_core::NodeId) {
 }
 
 #[test]
+fn resident_portal_parks_with_its_conditional_anchor_and_reopens() {
+    let program = parse_blueprint(
+        r#"@fret(1)
+extern readonly shown: Bool
+export component Main() {
+    stack &panel(w: 100px, h: 70px) @portal_host(modal: .local, space: .local, clip: .panel) {
+        if shown { frame &anchor(w: 20px, h: 10px) }
+    }
+    frame &overlay(w: 15px, h: 10px) @portal(to: &panel) @anchor_to(&anchor)
+}
+"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let shown = store.path("shown");
+    assert!(store.set(shown, true.into()));
+    let mut mount = program
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let root = mount.root();
+    let overlay = mount.named_node("overlay").unwrap();
+    layout(&mut tree, root);
+    assert_eq!(tree.layer_surface(overlay), Some(root));
+    assert!(store.set(shown, false.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(mount.named_node("anchor").is_none());
+    assert_eq!(mount.named_node("overlay"), Some(overlay));
+    assert_eq!(tree.layer_surface(overlay), None);
+    assert!(store.set(shown, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(mount.named_node("anchor").is_some());
+    assert_eq!(tree.layer_surface(overlay), Some(root));
+}
+
+#[test]
 fn local_portal_and_registered_domain_hit_publish_on_the_mount_surface() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -209,6 +247,37 @@ export component Main() {
         .unwrap_err();
     assert!(error.message.starts_with("E310"), "{error}");
     assert!(tree.is_empty());
+}
+
+#[test]
+fn disabled_portal_host_parks_a_valid_portal_until_enabled() {
+    let source = r#"@fret(1)
+extern readonly disabled: Bool
+export component Main() {
+    stack &panel(disabled: disabled) @portal_host(space: .local, clip: .panel, modal: .local) {
+        row &trigger
+        frame &overlay @portal(to: &panel) @anchor_to(&trigger)
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let disabled = store.path("disabled");
+    assert!(store.set(disabled, true.into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let overlay = mount.named_node("overlay").unwrap();
+    assert!(tree.layer_surface(overlay).is_none());
+    assert!(store.set(disabled, false.into()));
+    store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    assert_eq!(mount.named_node("overlay"), Some(overlay));
+    assert!(tree.layer_surface(overlay).is_some());
 }
 
 #[cfg(feature = "hot-reload")]

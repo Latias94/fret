@@ -47,21 +47,17 @@ export component Main() {
         },
     );
     let face = scene.node("face");
-    let caption = scene.node("caption");
+    assert!(scene.mount.named_node("caption").is_none());
     assert_eq!(scene.mount.part(face), Some("surface"));
     assert_eq!(scene.tree.style(face).unwrap().background, Color::BLACK);
     assert_eq!(scene.tree.style(face).unwrap().opacity, 0.5);
-    assert_eq!(
-        scene.tree.style(caption).unwrap().display_mode,
-        DisplayMode::None
-    );
     scene.layout();
     assert_eq!(scene.tree.bounds(face).unwrap().width, 19.0);
 
     scene.set("active", true);
     scene.layout();
     assert_eq!(scene.node("face"), face);
-    assert_eq!(scene.node("caption"), caption);
+    let caption = scene.node("caption");
     assert_eq!(scene.tree.bounds(face).unwrap().width, 31.0);
     assert_eq!(
         scene.tree.style(face).unwrap().background,

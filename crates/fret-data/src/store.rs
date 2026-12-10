@@ -67,7 +67,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, hash_map::Entry},
     fmt,
     iter::successors,
     mem,
@@ -206,6 +206,8 @@ struct MountRuntime {
     namespace: MountId,
     pooled: bool,
     transactional_row_sources: FxHashSet<PathId>,
+    bundle_parent: Option<MountToken>,
+    bundle_action_prompts: FxHashMap<crate::ActionId, SmolStr>,
     sources: MountSources,
     owned_paths: FxHashSet<PathId>,
     changes: MountChanges,
@@ -450,6 +452,7 @@ struct PublicationBatch {
     changed_at: FxHashMap<PathId, u64>,
     revision: u64,
     gpu: FxHashMap<MountToken, (NodeId, GpuAdmissionBudget)>,
+    row_overlay_growth: FxHashMap<(TreeId, NodeId), usize>,
     action_projections: FxHashSet<PathId>,
     closing_layers: SmallVec<[NodeId; 4]>,
 }
@@ -686,10 +689,15 @@ impl ValueField {
         replacement: UiValue,
     ) -> Option<UiValue> {
         let mut destination = &mut value;
-        for field in fields {
+        for (index, field) in fields.iter().enumerate() {
             destination = match destination {
                 UiValue::List(values) => Arc::make_mut(values).get_mut(field.ordinal)?,
                 UiValue::Object(values) => Arc::make_mut(values).get_mut(field.name.as_deref()?)?,
+                vector if index + 1 == fields.len() && vector.as_vector().is_some() => {
+                    *vector =
+                        VectorChannel::from_index(field.ordinal)?.merge(vector, &replacement)?;
+                    return Some(value);
+                }
                 _ => return None,
             };
         }
@@ -699,8 +707,21 @@ impl ValueField {
 }
 
 struct ValueLens {
+    owner: Option<MountToken>,
     base: PathId,
     fields: SmallVec<[ValueField; 2]>,
+}
+
+impl ValueLens {
+    fn vector_input<'a>(&self, base: &'a UiValue) -> Option<(&'a UiValue, VectorChannel)> {
+        let (last, prefix) = self.fields.split_last()?;
+        let component = VectorChannel::from_index(last.ordinal)?;
+        let value = prefix
+            .iter()
+            .try_fold(base, |value, field| field.get(value))?;
+        value.as_vector()?.get(component.index())?;
+        Some((value, component))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1105,6 +1126,7 @@ pub struct DataStore {
     surface_removals: FxHashMap<TreeId, SurfaceRemovals>,
     local_edits: FxHashMap<LocalAddress, LocalEdit>,
     value_lenses: FxHashMap<PathId, ValueLens>,
+    nested_vector_readers: FxHashMap<PathId, SmallVec<[PathId; 2]>>,
     pub(crate) published_begins: FxHashMap<(TreeId, TransactionId), SmallVec<[PublishedAction; 2]>>,
     pub(crate) confirmation_decisions: Vec<(ConfirmationRequest, bool)>,
     pub(crate) deferred_frame_actions: FxHashMap<TreeId, crate::patch::events::StagedActions>,
@@ -1136,7 +1158,7 @@ impl Default for DataStore {
             id: StoreId(next_id()), value_revision: 0, privacy_generation: 0, evaluation_faults: EvaluationFaultCounts::default(), trees: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
             formatted: String::new(), parked_readers: ParkedReaders::default(), projection_work: SmallVec::new(), ingress: None, attributions: None,
             journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), mount_roots: FxHashMap::default(), watches: FxHashMap::default(),
-            row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(), value_lenses: FxHashMap::default(),
+            row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(), value_lenses: FxHashMap::default(), nested_vector_readers: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
             published_begins: FxHashMap::default(), confirmation_decisions: Vec::new(),
             deferred_frame_actions: FxHashMap::default(),
@@ -1226,10 +1248,29 @@ impl DataStore {
             changed_at: FxHashMap::default(),
             revision: 0,
             gpu: FxHashMap::default(),
+            row_overlay_growth: FxHashMap::default(),
             action_projections: FxHashSet::default(),
             closing_layers: SmallVec::new(),
         });
         Publication(self)
+    }
+
+    pub(crate) fn admit_row_overlay_growth(
+        &mut self,
+        mount: (TreeId, NodeId),
+        growth: usize,
+        check: impl FnOnce(usize) -> Result<(), fret_core::TreeError>,
+    ) -> Result<(), fret_core::TreeError> {
+        let batch = self.batch.as_mut().expect("staged frame publication");
+        let total = batch
+            .row_overlay_growth
+            .get(&mount)
+            .copied()
+            .unwrap_or_default()
+            .saturating_add(growth);
+        check(total)?;
+        batch.row_overlay_growth.insert(mount, total);
+        Ok(())
     }
 
     pub(crate) fn start_atomic_publish(
@@ -2477,7 +2518,10 @@ impl DataStore {
         /// Reads the value through the trusted host API.
         pub fn get(&self, path: PathId) -> Option<&UiValue> = {
             if let Some(lens) = self.value_lenses.get(&path) {
-                return lens.fields.iter().try_fold(self.public_value(lens.base)?, |value, field| field.get(value));
+                let base = self.public_value(lens.base)?;
+                if lens.vector_input(base).is_none() {
+                    return lens.fields.iter().try_fold(base, |value, field| field.get(value));
+                }
             }
             let index = self.state.interner.index(path)?;
             Some(self.state.paths[index].secret.as_ref().unwrap_or_else(|| &self.state.values[index]))
@@ -2493,7 +2537,12 @@ impl DataStore {
             Some(_) => PathPrivacy::Secret, None => PathPrivacy::Public,
         });
         /// Returns the revision of the value at a live path.
-        pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(self.value_lenses.get(&path).map_or(path, |lens| lens.base))?.revision);
+        pub fn revision(&self, path: PathId) -> Option<u64> = {
+            let base = self.value_lenses.get(&path)
+                .filter(|_| self.vector_projection(path).is_none())
+                .map_or(path, |lens| lens.base);
+            Some(self.slot(base)?.revision)
+        };
         fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(self.state.interner.index(path)?);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
         pub(crate) fn is_local_state(&self, path: PathId) -> bool =
@@ -2506,11 +2555,11 @@ impl DataStore {
                 if let Some(row) = self.state.projections.get(&path) {
                     if row.writes_key() || self.state.row_index(row).is_none() { return false; }
                     path = row.list;
+                } else if let Some(lens) = self.value_lenses.get(&path) {
+                    if lens.owner.is_none() || self.get(path).is_none() { return false; }
+                    path = lens.base;
                 } else if let Some((base, _)) = self.vector_projection(path) {
                     path = base;
-                } else if let Some(lens) = self.value_lenses.get(&path) {
-                    if self.get(path).is_none() { return false; }
-                    path = lens.base;
                 } else {
                     return true;
                 }
@@ -2711,10 +2760,14 @@ impl DataStore {
             .interner
             .index(path)
             .expect("admitted extern path");
-        self.state.paths[index]
+        let (active, refs) = self.state.paths[index]
             .extern_refs
-            .get_or_insert((contract, 0))
-            .1 += 1;
+            .get_or_insert_with(|| (contract.clone(), 0));
+        if *active != contract {
+            debug_assert_eq!(*refs, 1);
+            *active = contract;
+        }
+        *refs += 1;
         self.mounts
             .get_mut(&token)
             .expect("active mount")
@@ -3193,12 +3246,40 @@ impl DataStore {
             .is_some_and(|mount| mount.transactional_row_sources.contains(&source))
     }
 
+    pub(crate) fn projected_host_source(&self, path: PathId) -> Option<PathId> {
+        let base = self.vector_projection(path).map_or(path, |(base, _)| base);
+        if self.row_projection(base).is_some() {
+            let host = self.row_source_path(base);
+            return (self.origin(path) == Some(Host) || self.registered_row_writer(base, host))
+                .then_some(host);
+        }
+        let (host, _, _) = self.row_field_binding(path)?;
+        let lens = self.value_lenses.get(&path)?;
+        let owner = self.mounts.get(&lens.owner?)?;
+        let parent = owner
+            .bundle_parent
+            .and_then(|parent| self.mounts.get(&parent));
+        (self.origin(host) == Some(Host)
+            || parent
+                .unwrap_or(owner)
+                .transactional_row_sources
+                .contains(&host))
+        .then_some(host)
+    }
+
     /// Returns the base value path and component backing a controller's scalar path.
     pub fn vector_projection(&self, path: PathId) -> Option<(PathId, VectorChannel)> {
-        self.state
-            .channels
-            .get(&path)
-            .map(|&(base, channel, _)| (base, channel))
+        let &(base, channel, _) = self.state.channels.get(&path)?;
+        if self.value_lenses.contains_key(&path)
+            && self
+                .public_value(base)?
+                .as_vector()?
+                .get(channel.index())
+                .is_none()
+        {
+            return None;
+        }
+        Some((base, channel))
     }
 
     pub(crate) fn project_channel(
@@ -3283,6 +3364,27 @@ impl DataStore {
             .flat_map(|staged| staged.actions.iter().map(|item| &item.action));
         let mut pending =
             self.action_projections(tree.pending_actions().iter().chain(open).chain(deferred));
+        let writer_paths = tree
+            .queued_authored_input()
+            .1
+            .iter()
+            .filter_map(|stamp| stamp.edit.as_ref()?.writer)
+            .chain(
+                self.published_begins
+                    .iter()
+                    .filter(|(key, _)| key.0 == tree.id())
+                    .flat_map(|(_, begins)| begins.iter().filter_map(|begin| begin.writer)),
+            );
+        for writer in writer_paths {
+            match writer {
+                WriterAuthority::HostPath(path)
+                | WriterAuthority::ProjectedHostPath { local: path, .. }
+                | WriterAuthority::MountedLocalPath(path) => {
+                    self.collect_projection_paths(path, &mut pending)
+                }
+                _ => {}
+            }
+        }
         if let Some(batch) = &self.batch {
             pending.extend(&batch.action_projections);
         }
@@ -3296,16 +3398,29 @@ impl DataStore {
         let mut pending = FxHashSet::default();
         for action in actions {
             if let UiAction::SetPath { path, .. } = action {
-                let mut path = *path;
-                while let Some(parent) = self.state.projection_parent(path) {
-                    if !pending.insert(path) {
-                        break;
-                    }
-                    path = parent;
-                }
+                self.collect_projection_paths(*path, &mut pending);
             }
         }
         pending
+    }
+
+    fn collect_projection_paths(&self, mut path: PathId, pending: &mut FxHashSet<PathId>) {
+        loop {
+            let lens = self.value_lenses.get(&path);
+            let Some(parent) = lens
+                .map(|lens| lens.base)
+                .or_else(|| self.state.projection_parent(path))
+            else {
+                break;
+            };
+            if !pending.insert(path) {
+                break;
+            }
+            if lens.is_some() && self.origin(parent) == Some(Local) {
+                pending.insert(parent);
+            }
+            path = parent;
+        }
     }
 
     pub(crate) fn hold_staged_action_projections<'a>(
@@ -3352,7 +3467,15 @@ impl DataStore {
     }
 
     fn remove_path_slot(&mut self, path: PathId) {
-        self.value_lenses.remove(&path);
+        if let Some(lens) = self.value_lenses.remove(&path) {
+            self.state.forget_projection(path);
+            if let Entry::Occupied(mut entry) = self.nested_vector_readers.entry(lens.base) {
+                entry.get_mut().retain(|reader| *reader != path);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
         self.state.topology.remove(&path);
         let index = self.state.interner.remove(path, true);
         self.state.paths[index] = PathState::default();
@@ -4843,21 +4966,10 @@ impl DataStore {
         self.reap_dropped_mounts();
         let selected_writer = writer.unwrap_or_else(|| self.writer_authority(path));
         let (base, selected) = self.canonical_local_address(path, channel);
-        let host = match selected_writer {
+        let (bound, host) = match selected_writer {
             WriterAuthority::HostPath(bound)
-            | WriterAuthority::ProjectedHostPath { local: bound, .. }
-                if bound == path
-                    || self.canonical_local_address(bound, None) == (base, selected) =>
-            {
-                true
-            }
-            WriterAuthority::MountedLocalPath(bound)
-                if (bound == path
-                    || self.canonical_local_address(bound, None) == (base, selected))
-                    && self.origin(base) == Some(Local) =>
-            {
-                false
-            }
+            | WriterAuthority::ProjectedHostPath { local: bound, .. } => (bound, true),
+            WriterAuthority::MountedLocalPath(bound) => (bound, false),
             _ => return (None, (phase == EditPhase::Commit).then_some(Rejected)),
         };
         let retiring_host_edit = host
@@ -4866,8 +4978,11 @@ impl DataStore {
                 || self
                     .retiring_projections
                     .get(&tree)
-                    .is_some_and(|paths| paths.contains(&path)));
-        if !retiring_host_edit && !self.is_writable(path) {
+                    .is_some_and(|paths| paths.contains(&bound)));
+        if (bound != path && self.canonical_local_address(bound, None) != (base, selected))
+            || (!retiring_host_edit
+                && (!self.is_writable(path) || self.writer_authority(bound) != selected_writer))
+        {
             return (None, (phase == EditPhase::Commit).then_some(Rejected));
         }
         match &mode {
@@ -4896,32 +5011,27 @@ impl DataStore {
             _ => {}
         }
         if host {
-            let (base, mode) = if let Some(lens) = self.value_lenses.get(&path) {
-                if self.mounts.values().any(|mount| {
-                    mount.tree == tree
-                        && mount.tracked_nodes.contains_key(source)
-                        && mount.transactional_row_sources.contains(&lens.base)
-                }) {
-                    (path, mode)
-                } else {
-                    let proposal = self
-                        .public_value(path)
-                        .and_then(|current| mode.apply_to(current))
-                        .and_then(|value| {
-                            ValueField::replace(
-                                &lens.fields,
-                                self.public_value(lens.base)?.clone(),
-                                value,
-                            )
-                        })
-                        .filter(|value| self.can_set_value(lens.base, value));
-                    let mode = match proposal {
-                        Some(value) => EditMode::Absolute(value),
-                        None if phase == EditPhase::Cancel => mode,
-                        None => return (None, (phase == EditPhase::Commit).then_some(Rejected)),
-                    };
-                    (lens.base, mode)
-                }
+            let (base, mode) = if let Some(lens) = self.value_lenses.get(&path)
+                && selected.is_none()
+                && !matches!(selected_writer, WriterAuthority::ProjectedHostPath { .. })
+            {
+                let proposal = self
+                    .public_value(path)
+                    .and_then(|current| mode.apply_to(current))
+                    .and_then(|value| {
+                        ValueField::replace(
+                            &lens.fields,
+                            self.public_value(lens.base)?.clone(),
+                            value,
+                        )
+                    })
+                    .filter(|value| self.can_set_value(lens.base, value));
+                let mode = match proposal {
+                    Some(value) => EditMode::Absolute(value),
+                    None if phase == EditPhase::Cancel => mode,
+                    None => return (None, (phase == EditPhase::Commit).then_some(Rejected)),
+                };
+                (lens.base, mode)
             } else {
                 (base, mode)
             };
@@ -5204,6 +5314,8 @@ impl DataStore {
                 namespace: namespace.clone(),
                 pooled: false,
                 transactional_row_sources: FxHashSet::default(),
+                bundle_parent: None,
+                bundle_action_prompts: FxHashMap::default(),
                 sources: MountSources::default(),
                 owned_paths: FxHashSet::default(),
                 changes: MountChanges::default(),
@@ -5292,6 +5404,19 @@ impl DataStore {
             .expect("active event scope")
             .owned_paths
             .insert(path);
+        if let Some(lens) = self.value_lenses.get_mut(&path) {
+            lens.owner = Some(new);
+            if let Some((base, channel, owner)) = self.state.channels.get_mut(&path) {
+                let readers = self
+                    .state
+                    .channel_readers
+                    .get_mut(base)
+                    .expect("live channel");
+                readers.remove(&(*channel, *owner));
+                readers.insert((*channel, new), path);
+                *owner = new;
+            }
+        }
         true
     }
 
@@ -5302,6 +5427,21 @@ impl DataStore {
         fields: SmallVec<[ValueField; 2]>,
     ) -> Option<PathId> {
         let origin = self.origin(base)?;
+        let _ = self.mounts.get(&token)?;
+        let channel = match fields.as_slice() {
+            [field] => VectorChannel::from_index(field.ordinal),
+            _ => None,
+        };
+        let lens = ValueLens {
+            owner: Some(token),
+            base,
+            fields,
+        };
+        let value = self
+            .public_value(base)
+            .and_then(|value| lens.vector_input(value))
+            .and_then(|(value, channel)| channel.project(value))
+            .unwrap_or(Null);
         let (path, index) = self.state.interner.insert_anonymous();
         self.init_path_slot(
             path,
@@ -5310,11 +5450,81 @@ impl DataStore {
                 origin,
                 ..Default::default()
             },
-            Null,
+            value,
         );
-        self.value_lenses.insert(path, ValueLens { base, fields });
+        if let Some(channel) = channel {
+            self.state
+                .channel_readers
+                .entry(base)
+                .or_default()
+                .insert((channel, token), path);
+            self.state.channels.insert(path, (base, channel, token));
+        } else if lens
+            .fields
+            .last()
+            .is_some_and(|field| VectorChannel::from_index(field.ordinal).is_some())
+        {
+            self.nested_vector_readers
+                .entry(base)
+                .or_default()
+                .push(path);
+        }
+        self.value_lenses.insert(path, lens);
         self.mounts.get_mut(&token)?.owned_paths.insert(path);
         Some(path)
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn link_bundle_mount(&mut self, token: MountToken, parent: MountToken) {
+        if let Some(mount) = self.mounts.get_mut(&token) {
+            mount.bundle_parent = Some(parent);
+        }
+    }
+
+    pub(crate) fn preserve_bundle_edit_paths(&mut self, tree: &UiTree, token: MountToken) {
+        let pending = self.queued_projections(tree);
+        let Some(mount) = self.mounts.get_mut(&token) else {
+            return;
+        };
+        let retired: SmallVec<[_; 4]> = pending
+            .into_iter()
+            .filter(|path| mount.owned_paths.remove(path))
+            .collect();
+        for path in retired {
+            if let Some(lens) = self.value_lenses.get_mut(&path) {
+                lens.owner = None;
+            }
+            self.hold_projection(tree.id(), path);
+        }
+    }
+
+    pub(crate) fn set_bundle_action_confirmations(
+        &mut self,
+        token: MountToken,
+        prompts: &FxHashMap<crate::ActionId, SmolStr>,
+    ) {
+        if let Some(mount) = self.mounts.get_mut(&token) {
+            mount.bundle_action_prompts.clone_from(prompts);
+        }
+    }
+
+    pub(crate) fn bundle_action_confirmations(
+        &self,
+        token: MountToken,
+        actions: &[UiAction],
+    ) -> SmallVec<[(crate::ActionId, SmolStr); 2]> {
+        let Some(mount) = self.mounts.get(&token) else {
+            return SmallVec::new();
+        };
+        actions
+            .iter()
+            .filter_map(|action| {
+                let UiAction::Trigger { action, .. } = action else {
+                    return None;
+                };
+                Some((*action, mount.bundle_action_prompts.get(action)?.clone()))
+            })
+            .collect()
     }
 
     pub(crate) fn untrack_mount_node(&mut self, token: MountToken, node: NodeId) -> bool {
@@ -5563,6 +5773,13 @@ impl DataStore {
                     .flat_map(|channels| channels.values().copied()),
             )
             .chain(
+                self.nested_vector_readers
+                    .get(&path)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
+            .chain(
                 self.state
                     .rows
                     .get(&path)
@@ -5694,6 +5911,16 @@ impl DataStore {
                     .iter()
                     .map(|(&(channel, _), &id)| (id, channel.project(value).unwrap_or(Null), path)),
             );
+        }
+        if let Some(readers) = self.nested_vector_readers.get(&path) {
+            let value = value_at(self.state.value_slots(), path);
+            pending.extend(readers.iter().map(|&id| {
+                let value = self.value_lenses[&id]
+                    .vector_input(value)
+                    .and_then(|(vector, channel)| channel.project(vector))
+                    .unwrap_or(Null);
+                (id, value, path)
+            }));
         }
     }
 }
