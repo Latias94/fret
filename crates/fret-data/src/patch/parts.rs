@@ -5,8 +5,7 @@ use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
 use super::{CompiledModule, MountedBlueprint};
-use crate::blueprint::{Parsed, SourceSpan, SpanCheck, fail, invalid};
-use crate::motion::Effect;
+use crate::blueprint::{Parsed, SourceSpan, SpanCheck, invalid};
 use crate::schema::TagDescriptor;
 use crate::{BlueprintEntry, BlueprintNode};
 
@@ -58,20 +57,6 @@ impl MountedBlueprint {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Endpoint {
-    pub component: SmolStr,
-    pub name: SmolStr,
-    pub scope_file: u32,
-    pub invocation_scope: usize,
-}
-
-#[derive(Debug)]
-pub(super) struct Forward<'a> {
-    pub target: &'a str,
-    pub endpoint: Endpoint,
-}
-
 #[derive(Debug, Default)]
 pub(super) struct PublicParts {
     names: FxHashMap<SmolStr, FxHashMap<SmolStr, PublicPart>>,
@@ -81,7 +66,6 @@ pub(super) struct PublicParts {
 struct PublicPart {
     optional: bool,
     grants: BTreeSet<String>,
-    tag: SmolStr,
 }
 
 struct Declaration {
@@ -90,7 +74,6 @@ struct Declaration {
     callee: Option<SmolStr>,
     grants: BTreeSet<String>,
     explicit_grants: Option<BTreeSet<String>>,
-    tag: SmolStr,
     span: SourceSpan,
 }
 
@@ -181,7 +164,6 @@ impl PublicParts {
                         callee,
                         grants,
                         explicit_grants,
-                        tag: node.tag.clone(),
                         span: entry.span,
                     };
                     entry.span.ensure(
@@ -225,7 +207,6 @@ impl PublicParts {
                     let mut terminal = PublicPart {
                         optional: declaration.optional,
                         grants: declaration.grants.clone(),
-                        tag: declaration.tag.clone(),
                     };
                     narrow_grants(&mut terminal.grants, declaration)?;
                     result
@@ -250,48 +231,8 @@ impl PublicParts {
         Ok(result)
     }
 
-    pub(super) fn contains(&self, component: &str, name: &str) -> bool {
-        self.get(component, name).is_some()
-    }
-
     fn get(&self, component: &str, name: &str) -> Option<&PublicPart> {
         self.names.get(component)?.get(name)
-    }
-
-    pub(super) fn validate_style(
-        &self,
-        component: &str,
-        name: &str,
-        node: &BlueprintNode,
-        effect: Option<&Effect>,
-    ) -> Parsed<()> {
-        let part = &self.names[component][name];
-        let allows = |property| {
-            let property = super::canonical_property(&part.tag, property);
-            part.grants.contains(super::style::property_group(property))
-        };
-        let allowed = match effect {
-            None => allows(&node.tag),
-            Some(Effect::Transition(..)) => part.grants.contains("motion") && allows(node.name()?),
-            Some(Effect::Cue(..)) => part.grants.contains("cue"),
-            Some(Effect::Layout(..)) => {
-                part.grants.contains("motion") && part.grants.contains("layout")
-            }
-            Some(Effect::Animation(_, None) | Effect::Exit(None)) => part.grants.contains("motion"),
-            Some(Effect::Animation(_, Some(timeline)) | Effect::Exit(Some(timeline))) => {
-                part.grants.contains("motion") && timeline.style_writes().all(allows)
-            }
-        };
-        if !allowed {
-            return fail(
-                node.span,
-                format!(
-                    "public endpoint `{component}::part({name})` does not grant style property group for `{}`",
-                    node.tag,
-                ),
-            );
-        }
-        Ok(())
     }
 }
 

@@ -7,11 +7,10 @@ use smol_str::SmolStr;
 use super::{
     CompiledModule, Template,
     expand::{
-        CallProperty, PropertyWinner, call_properties, call_root_properties, element_declarations,
-        forwards_rest, projected_content, projected_slot,
+        CallProperty, call_properties, call_root_properties, element_declarations, forwards_rest,
+        projected_content, projected_slot,
     },
     is_flow,
-    style::Rule,
     theme_scope::inline_token,
     validation,
 };
@@ -41,6 +40,21 @@ impl CompiledModule {
         &self,
         palette_tokens: impl IntoIterator<Item = &'a str>,
     ) -> StaticAnalysis {
+        #[cfg(feature = "source")]
+        if let Some(compilation) = &self.source.compilation {
+            return StaticAnalysis {
+                errors: Vec::new(),
+                warnings: compilation
+                    .warnings
+                    .iter()
+                    .map(|diagnostic| {
+                        let mut warning = BlueprintError::new(diagnostic.span, &diagnostic.message);
+                        warning.diagnostics.push(diagnostic.clone());
+                        warning
+                    })
+                    .collect(),
+            };
+        }
         let mut available: FxHashSet<_> = self
             .base
             .tokens
@@ -57,27 +71,9 @@ impl CompiledModule {
                     .cloned(),
             );
         }
-        let mut rules: Vec<_> = self
-            .base
-            .sheet
-            .rules
-            .iter()
-            .map(|rule| (None, rule))
-            .chain(self.themes.iter().flat_map(|(theme, layer)| {
-                layer
-                    .sheet
-                    .rules
-                    .iter()
-                    .map(|rule| (Some(theme.as_str()), rule))
-            }))
-            .collect();
-        rules.sort_unstable_by_key(|(_, rule)| (rule.span.file_id, rule.span.start));
         let mut analysis = ProjectAnalysis {
             module: self,
             available,
-            rules,
-            used_styles: FxHashSet::default(),
-            checked_styles: FxHashSet::default(),
             visited: FxHashSet::default(),
             missing: FxHashSet::default(),
             result: StaticAnalysis {
@@ -200,9 +196,6 @@ type Openers<'a> = FxHashMap<&'a str, OpenerCandidates>;
 struct ProjectAnalysis<'a> {
     module: &'a CompiledModule,
     available: FxHashSet<SmolStr>,
-    rules: Vec<(Option<&'a str>, &'a Rule)>,
-    used_styles: FxHashSet<SourceSpan>,
-    checked_styles: FxHashSet<SourceSpan>,
     visited: FxHashSet<TemplateContext>,
     missing: FxHashSet<(SourceSpan, SmolStr)>,
     result: StaticAnalysis,
@@ -424,7 +417,6 @@ impl<'a> ProjectAnalysis<'a> {
             {
                 self.check_entry(entry, &scope.lexical, scope.checked_scope);
             }
-            self.styles(node, &properties, &scope.lexical);
             for handler in node.children.iter().filter(|node| node.tag == "on") {
                 self.check_tree(handler, &scope.lexical, scope.checked_scope);
             }
@@ -531,49 +523,7 @@ impl<'a> ProjectAnalysis<'a> {
         }
     }
 
-    fn styles(&mut self, node: &Node, properties: &[PropertyWinner<'_, ()>], scope: &LexicalScope) {
-        for index in 0..self.rules.len() {
-            let (theme, rule) = self.rules[index];
-            if !rule.visible_in(self.module, node.span.file_id, theme.is_some())
-                || !rule.selector.could_match(node, properties)
-            {
-                continue;
-            }
-            self.used_styles.insert(rule.span);
-            let mut active_mount = None;
-            if let Some(theme) = theme.filter(|name| !scope.themes.contains(*name)) {
-                if !self
-                    .module
-                    .color_schemes
-                    .iter()
-                    .chain([&self.module.high_contrast])
-                    .any(|name| name.as_deref() == Some(theme))
-                {
-                    continue;
-                }
-                let mut scope = scope.clone();
-                scope.themes.insert(theme.into());
-                active_mount = Some(scope);
-            }
-            self.checked_styles.insert(rule.span);
-            for (property, _) in &rule.properties {
-                self.check_tree(property, active_mount.as_ref().unwrap_or(scope), false);
-            }
-        }
-    }
-
     fn declaration(&mut self, node: &Node, scope: &LexicalScope) {
-        if node.tag == "style" {
-            if !node.exported && !self.used_styles.contains(&node.span) {
-                let selector = node.name().unwrap_or_default();
-                let warning =
-                    self.diagnostic(node.span, format!("unused file-private style `{selector}`"));
-                self.result.warnings.push(warning);
-            }
-            if self.checked_styles.contains(&node.span) {
-                return;
-            }
-        }
         if let Some(name) = self.module.theme_declarations.get(&node.span) {
             let mut scope = scope.clone();
             scope.themes.insert(name.clone());

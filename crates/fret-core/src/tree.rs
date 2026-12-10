@@ -1635,10 +1635,16 @@ impl UiTree {
     }
 
     fn apply_live_text_value(&mut self, id: NodeId, value: &UiValue) -> bool {
-        if self
-            .write_binding(id, "value")
-            .is_none_or(|binding| binding.commit != crate::CommitPolicy::Change)
-        {
+        let edit = &self.text_edits[id];
+        let accepts_update = self.write_binding(id, "value").map_or_else(
+            || {
+                edit.config().is_some()
+                    && !edit.composing()
+                    && edit.is_controlled_text_echo(edit.draft())
+            },
+            |binding| binding.commit == crate::CommitPolicy::Change,
+        );
+        if !accepts_update {
             return false;
         }
         let mut next = NodeKind::Text(SmolStr::default());

@@ -93,8 +93,45 @@ pub struct CompileOutput {
     pub fretpak: Option<Vec<u8>>,
     /// App ABI baseline for `fret semver-check`.
     pub abi_snapshot: Option<AbiSnapshot>,
+    /// Linked names and payload types for host adapters using the compiled App.
+    pub host_types: HostTypes,
+    /// Source-only locations for rendered template records, outside the binary image.
+    pub node_sources: Vec<NodeSource>,
     /// Usage inside the selected package, suitable for manifest linting.
     pub usage: ManifestUsageReport,
+}
+
+/// The authored location of an App template's retained node record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSource {
+    /// Template owner ID in section `0x0B`.
+    pub owner: u16,
+    /// Preorder record index within the owner.
+    pub record: u32,
+    /// Source module path in the package filesystem.
+    pub path: String,
+    /// Inclusive start and exclusive end byte offsets in the authored module.
+    pub span: (u32, u32),
+}
+
+/// Source-side names indexed by the App's ABI v1 type and action identifiers.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HostTypes {
+    /// Nominal types keyed by their relocated bundle-local type ID.
+    pub nominal: std::collections::BTreeMap<u16, HostType>,
+    /// Payload-carrying actions keyed by their canonical host name.
+    pub actions: std::collections::BTreeMap<String, u16>,
+}
+
+/// The names and member types associated with one ABI v1 nominal type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostType {
+    /// ABI v1 nominal kind.
+    pub kind: fret_loader::NominalTypeKind,
+    /// The nominal name, empty for structural types.
+    pub name: String,
+    /// Fields or variants in ABI order. A unit variant has no payload type.
+    pub members: Vec<(String, Option<u16>)>,
 }
 
 /// Compiles `package_root/fret.toml` and its source closure using host-supplied reads.
@@ -167,6 +204,8 @@ pub fn compile_package(
                 output.fretb = Some(artifacts.fretb);
                 output.fretpak = artifacts.fretpak;
                 output.abi_snapshot = artifacts.snapshot;
+                output.host_types = artifacts.host_types;
+                output.node_sources = artifacts.node_sources;
             }
         }
         Err(error) => output.diagnostics.push(CompilerDiagnostic::error(

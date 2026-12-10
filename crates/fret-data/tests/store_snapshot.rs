@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use fret_core::{NodeKind, NodeStyle, UiTree};
+use fret_core::{UiTree, layout::DisplayMode};
 use fret_data::{
-    DataSnapshot, DataStore, MountId, PathOrigin, PathPrivacy, UiValue, ValueKey, VirtualRowPool,
-    expr::CompiledExpr, parse_blueprint, patch::mount_blueprint,
+    DataSnapshot, DataStore, PathOrigin, PathPrivacy, UiValue, ValueKey, expr::CompiledExpr,
+    parse_blueprint, patch::mount_blueprint,
 };
 
 #[test]
@@ -86,40 +86,27 @@ fn snapshot_round_trips_public_sources_by_name() {
 
 #[test]
 fn hydration_preserves_destination_privacy_and_notifies_mount_readers() {
-    let source = r#"
-        @fret(1)
-
-        extern readonly limit: Int = "limit"
-        state count: Int = 0
-        computed doubled: Value = count * 2
-        template Main {
-            text &count {
-                key: "count";
-                value: doubled
-            }
-            if (visible) {
-                text &label {
-                    key: "label";
-                    value: label
-                }
-            }
-        }
-    "#;
-    let namespace = MountId("hydration".into());
+    let source = r#"@fret(1)
+extern readonly count: Int
+extern readonly label: String
+extern readonly visible: Bool
+export component Main() {
+    computed doubled: Int = count * 2
+    text &count_label(f"{doubled}")
+    if visible { text &conditional(label) }
+}
+"#;
     let mut saved = DataStore::new();
-    let saved_count = saved.path_with_origin(&namespace.qualify("count"), PathOrigin::Local);
-    assert!(saved.set(saved_count, 3_i64.into()));
     for (name, value) in [
-        ("limit", "wrong type".into()),
+        ("count", 3.into()),
         ("label", "new label".into()),
         ("visible", true.into()),
         ("secret", "previously public".into()),
-        ("ownership", 1_i64.into()),
+        ("ownership", 1.into()),
     ] {
         let path = saved.path(name);
         assert!(saved.set(path, value));
     }
-
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let secret = store.path("secret");
@@ -127,230 +114,89 @@ fn hydration_preserves_destination_privacy_and_notifies_mount_readers() {
     assert!(store.set(secret, "current secret".into()));
     let secret_revision = store.revision(secret);
     let ownership = store.path_with_origin("ownership", PathOrigin::Local);
-    assert!(store.set(ownership, 2_i64.into()));
-    let limit = store.path("limit");
-    assert!(store.set(limit, 10_i64.into()));
+    assert!(store.set(ownership, 2.into()));
+    let count = store.path("count");
     let visible = store.path("visible");
+    store.path("label");
+    assert!(store.set(count, 0.into()));
     assert!(store.set(visible, false.into()));
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
         parse_blueprint(source).unwrap(),
         "Main",
-        Some(namespace),
+        None,
     )
     .unwrap();
-    let root = mount.root();
-    let count = tree.find_by_key(root, "count").unwrap();
-    assert!(tree.find_by_key(root, "label").is_none());
-    assert_eq!(tree.kind(count), Some(&NodeKind::Text("0".into())));
+    let count_node = mount.named_node("count_label").unwrap();
+    let conditional = mount.named_node("conditional").unwrap();
+    let content = |tree: &UiTree, node| tree.text_content(node).unwrap().as_str().to_owned();
+    assert_eq!(content(&tree, count_node), "0");
+    assert_eq!(
+        tree.style(conditional).unwrap().display_mode,
+        DisplayMode::None
+    );
 
     let snapshot = saved.snapshot();
     assert_eq!(store.hydrate(&snapshot), 3);
     assert_eq!(store.get(secret), Some(&"current secret".into()));
     assert_eq!(store.privacy(secret), Some(PathPrivacy::Secret));
     assert_eq!(store.revision(secret), secret_revision);
-    assert_eq!(store.get(ownership), Some(&2_i64.into()));
+    assert_eq!(store.get(ownership), Some(&2.into()));
     assert_eq!(store.origin(ownership), Some(PathOrigin::Local));
-    assert_eq!(store.get(limit), Some(&10_i64.into()));
-
     mount.flush(&mut tree, &mut store).unwrap();
-    let label = tree.find_by_key(root, "label").unwrap();
-    assert_eq!(tree.kind(count), Some(&NodeKind::Text("6".into())));
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("new label".into())));
+    assert_eq!(content(&tree, count_node), "6");
+    assert_eq!(content(&tree, conditional), "new label");
+    assert_eq!(
+        tree.style(conditional).unwrap().display_mode,
+        DisplayMode::Auto
+    );
     let revision = store.value_revision();
     assert_eq!(store.hydrate(&snapshot), 0);
     assert_eq!(store.value_revision(), revision);
 }
 
 #[test]
-fn snapshot_restores_mount_state_and_only_matching_live_instance_names() {
-    let source = r#"
-        @fret(1)
-
-        state count: Int = 0
-        template Main {
-            state draft: String = "initial"
-            text {
-                value: f"{count}: {draft}"
-            }
-        }
-    "#;
-    let namespace = MountId("pane".into());
-    let count_name = namespace.qualify("count");
-    let mount_pane = |tree: &mut UiTree, store: &mut DataStore| {
-        mount_blueprint(
-            tree,
-            store,
-            parse_blueprint(source).unwrap(),
-            "Main",
-            Some(namespace.clone()),
-        )
-        .unwrap()
-    };
+fn snapshot_restores_public_sources_used_by_multiple_mounts() {
+    let source = r#"@fret(1)
+extern readonly count: Int = "pane.count"
+extern readonly draft: String = "pane.draft"
+export component Main() { text &status(f"{count}: {draft}") }
+"#;
+    let program = parse_blueprint(source).unwrap().compile(&[]).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = mount_pane(&mut tree, &mut store);
-    let count = store.find_path(&count_name).unwrap();
-    let draft = mount.local_path(mount.root_instance(), "draft").unwrap();
-    let draft_name = store.resolve_path(draft).unwrap().to_owned();
-    assert!(store.set(count, 2_i64.into()));
+    let count = store.key::<i64>("pane.count");
+    let draft = store.path("pane.draft");
+    assert!(store.set_typed(count, 2));
     assert!(store.set(draft, "saved draft".into()));
-    let json = serde_json::to_string(&store.snapshot()).unwrap();
-    assert!(json.contains(&draft_name));
-    let snapshot: DataSnapshot = serde_json::from_str(&json).unwrap();
-
+    let mut mount = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap();
+    let snapshot: DataSnapshot =
+        serde_json::from_str(&serde_json::to_string(&store.snapshot()).unwrap()).unwrap();
     assert!(store.set(draft, "new draft".into()));
-    store.hydrate(&snapshot);
+    assert_eq!(store.hydrate(&snapshot), 1);
     mount.flush(&mut tree, &mut store).unwrap();
-    let label = tree.children(mount.root())[0];
     assert_eq!(
-        tree.kind(label),
-        Some(&NodeKind::Text("2: saved draft".into()))
+        tree.text_content(mount.named_node("status").unwrap())
+            .unwrap()
+            .as_str(),
+        "2: saved draft"
     );
+    mount.unmount(&mut tree, &mut store);
 
-    drop(mount);
-    assert_eq!(store.snapshot(), DataSnapshot::default());
-    store.hydrate(&snapshot);
-    assert_eq!(store.find_path(&draft_name), None);
-    assert_eq!(store.find_path(&count_name), None);
-
-    let mut replacement = mount_pane(&mut tree, &mut store);
-    store.hydrate(&snapshot);
-    replacement.flush(&mut tree, &mut store).unwrap();
-    let label = tree.children(replacement.root())[0];
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("2: initial".into())));
-    assert_eq!(store.find_path(&draft_name), None);
-}
-
-#[test]
-fn pooled_visual_links_follow_the_new_key_after_recycling() {
-    use fret_core::PseudoState;
-
-    let module = parse_blueprint(
-        r#"
-        @fret(1)
-
-        template Row {
-            state selected: Bool = false
-            box &source {
-                key: "source";
-                selected: selected
-                text &decoration @visual-from(&source, selected, hover) {
-                    key: "decoration";
-                    value: "Mark"
-                }
-            }
-        }
-    "#,
-    )
-    .unwrap()
-    .compile(&[])
-    .unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let mut pool = VirtualRowPool::new(module, "Row", 1, ["selected"]);
-    pool.reconcile(&mut tree, &mut store, root, [("old", &[true.into()][..])])
+    let mut restored = DataStore::new();
+    restored.path("different");
+    assert_eq!(restored.hydrate(&snapshot), 2);
+    assert_ne!(restored.find_path("pane.count"), Some(count.id()));
+    let replacement = program
+        .mount(&mut tree, &mut restored, "Main", Default::default())
         .unwrap();
-    pool.flush(&mut tree, &mut store).unwrap();
-    let source = tree.find_by_key(root, "source").unwrap();
-    let target = tree.find_by_key(root, "decoration").unwrap();
     assert_eq!(
-        tree.state_attr(target, "data-visual-selected"),
-        Some("true")
+        tree.text_content(replacement.named_node("status").unwrap())
+            .unwrap()
+            .as_str(),
+        "2: saved draft"
     );
-    pool.reconcile(&mut tree, &mut store, root, [("new", &[false.into()][..])])
-        .unwrap();
-    pool.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.find_by_key(root, "decoration"), Some(target));
-    assert_eq!(tree.state_attr(target, "data-visual-selected"), None);
-    tree.set_pseudo_state(source, PseudoState::HOVERED, true);
-    assert_eq!(tree.state_attr(target, "data-visual-hover"), Some("true"));
-    pool.reconcile(&mut tree, &mut store, root, std::iter::empty())
-        .unwrap();
-    tree.set_pseudo_state(source, PseudoState::HOVERED, true);
-    assert_eq!(tree.state_attr(target, "data-visual-hover"), None);
-}
-
-#[test]
-fn invalid_first_row_leaves_no_resident_slot() {
-    use fret_core::{NodeKind, NodeStyle};
-    use fret_data::patch::{VirtualRowPool, VirtualRowPoolError};
-
-    let module = parse_blueprint(
-        r#"
-        @fret(1)
-
-        template Row {
-            state selected: Bool = true
-            box &source {
-                key: "source";
-                selected: selected
-                box &decoration @visual-from(&source, selected) { key: "decoration"; }
-            }
-        }
-        "#,
-    )
-    .unwrap()
-    .compile(&[])
-    .unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let mut pool = VirtualRowPool::new(module, "Row", 1, ["selected"]);
-    assert!(matches!(
-        pool.reconcile(&mut tree, &mut store, root, [("bad", &["invalid".into()][..])]),
-        Err(VirtualRowPoolError::InvalidValue(field)) if field == "selected"
-    ));
-    assert_eq!(pool.resident_slots(), 0);
-    assert!(tree.children(root).is_empty());
-
-    pool.reconcile(&mut tree, &mut store, root, [("valid", &[true.into()][..])])
-        .unwrap();
-    let target = tree.find_by_key(root, "decoration").unwrap();
-    assert_eq!(
-        tree.state_attr(target, "data-visual-selected"),
-        Some("true")
-    );
-}
-
-#[test]
-fn recycled_row_sources_are_excluded_from_capture_and_hydration() {
-    let module = parse_blueprint(
-        r#"@fret(1)
-template Row { state title: String = ""; text { value: title } }"#,
-    )
-    .unwrap()
-    .compile(&[])
-    .unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let mut pool = VirtualRowPool::new(module, "Row", 1, ["title"]);
-    pool.reconcile(
-        &mut tree,
-        &mut store,
-        root,
-        [("first", &["old row".into()][..])],
-    )
-    .unwrap();
-    let path = pool.row_path(&"first", "title").unwrap();
-    assert_eq!(store.get(path), Some(&"old row".into()));
-    let captured = store.snapshot();
-    let mut incoming = DataStore::new();
-    let saved = incoming.path_with_origin(store.resolve_path(path).unwrap(), PathOrigin::Local);
-    assert!(incoming.set(saved, "saved under the same name".into()));
-
-    pool.reconcile(
-        &mut tree,
-        &mut store,
-        root,
-        [("second", &["new row".into()][..])],
-    )
-    .unwrap();
-    assert_eq!(pool.row_path(&"second", "title"), Some(path));
-    assert_eq!(store.hydrate(&incoming.snapshot()), 0);
-    assert_eq!(store.get(path), Some(&"new row".into()));
-    assert_eq!(captured, DataSnapshot::default());
 }

@@ -23,7 +23,7 @@ impl DataStore {
             !binding.is_presence
                 && binding.effect.is_none()
                 && self.mounts.get(&binding.owner).is_none_or(|mount| {
-                    !mount.changes.drives_selector(&binding.prop)
+                    binding.prop != "part"
                         && mount.changes.presence_default_property(binding.node)
                             != Some(binding.prop.as_str())
                 })

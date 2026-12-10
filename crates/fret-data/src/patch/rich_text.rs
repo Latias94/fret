@@ -7,8 +7,6 @@ use smol_str::SmolStr;
 
 use crate::expr::EvalError;
 use crate::i18n::{LocalizedPart, Localizer};
-#[cfg(feature = "source")]
-use crate::value::ValueKind;
 use crate::value::{UiObject, UiValue};
 
 const PLACEHOLDER: char = RichToken::PLACEHOLDER;
@@ -37,17 +35,6 @@ impl SpanStyle {
             "link" => Self::Link,
             _ => return None,
         })
-    }
-
-    #[cfg(feature = "source")]
-    pub(crate) fn accepts(self, kind: ValueKind) -> bool {
-        match self {
-            Self::Color => kind == ValueKind::Color,
-            Self::Weight => matches!(kind, ValueKind::I64 | ValueKind::F64),
-            Self::Size => matches!(kind, ValueKind::Length | ValueKind::I64 | ValueKind::F64),
-            Self::Underline | Self::Strikethrough | Self::Overline => kind == ValueKind::Bool,
-            Self::Link => kind == ValueKind::Str,
-        }
     }
 
     pub(crate) fn apply(self, span: &mut TextSpan, value: &UiValue) -> Option<()> {
@@ -104,7 +91,8 @@ fn read_style(value: &UiValue) -> Option<TextSpan> {
     Some(span)
 }
 
-pub(crate) fn span(values: &[UiValue]) -> Result<UiValue, EvalError> {
+#[cfg(test)]
+fn span(values: &[UiValue]) -> Result<UiValue, EvalError> {
     let [text, style @ ..] = values else {
         return Err(EvalError::InvalidOperand);
     };
@@ -151,6 +139,7 @@ impl Projection {
         Ok(true)
     }
 
+    #[cfg(test)]
     fn push_span(&mut self, fields: &UiObject, limit: usize) -> Result<bool, EvalError> {
         let Some(text) = fields.get("@span").and_then(UiValue::as_str) else {
             return Ok(false);
@@ -244,6 +233,7 @@ impl Projection {
         Ok(())
     }
 
+    #[cfg(test)]
     fn push_rich(
         &mut self,
         value: &UiValue,
@@ -297,7 +287,8 @@ fn valid_geometry(width: f32, height: f32) -> bool {
 }
 
 /// Projects authored spans and inline prompts in list order.
-pub(crate) fn structured(
+#[cfg(test)]
+fn structured(
     host: Option<&dyn Localizer>,
     values: &[UiValue],
     limit: usize,

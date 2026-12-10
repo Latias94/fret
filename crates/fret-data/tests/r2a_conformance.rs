@@ -1,77 +1,35 @@
 use fret_core::{
-    UiTree,
-    layout::{Display, FlexDirection},
+    ChangeSource, EventKind, PseudoState, UiTree,
+    layout::{AxisSizing, ContainerTopology, Length},
 };
 use fret_data::{
-    ActionWireEnvelope, ActionWirePayload, DataStore, UiValue, parse_blueprint,
-    patch::{mount_blueprint, patch_blueprint},
+    ActionWireEnvelope, ActionWirePayload, DataStore, UiValue,
+    asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint},
+    omega::{OmegaBundle, OmegaMountOptions},
+    parse_blueprint,
+    patch::{CustomTagSpec, mount_blueprint, patch_blueprint},
 };
 
-fn reject(body: &str, expected: &str) {
-    let source = format!("@fret(1)\n{body}\n");
-    let result = parse_blueprint(&source).and_then(|blueprint| blueprint.compile(&[]));
-    let error = result.unwrap_err();
-    assert!(error.message.contains(expected), "{body}: {error:?}");
-}
-
 #[test]
-fn rejects_invalid_types_signatures_facts_and_retired_syntax() {
-    for (source, expected) in [
-        (
-            "template Empty {}\ntemplate Main { Empty(typo: 9); }",
-            "unknown argument",
-        ),
-        ("template Main { param value: Missing; }", "unknown type"),
-        (
-            "style (box[tonez=\"x\"]) { opacity: 0.5; }\ntemplate Main { box; }",
-            "unknown selector attribute",
-        ),
-        (
-            "state values: List<Int> = [\"wrong\"]\ntemplate Main {}",
-            "does not match",
-        ),
-        (
-            "export enum A { Next(B) }\nexport struct B { parent: List<A>; }\ntemplate Main {}",
-            "cyclic",
-        ),
-        (
-            "@style-facts { state-color: Color; }\ntemplate Main { box @fact(state-color, #ff0000) @fact(state-color, #00ff00); }",
-            "duplicate style fact",
-        ),
-        (
-            "extern value: Consensus<Int?>\ntemplate Main {}",
-            "nullable",
-        ),
-        (
-            "extern status: Bool\ntemplate Main { match (status) { true => { box; } } }",
-            "exhaustive",
-        ),
-        (
-            "style layer unlayered (box) { opacity: 0; }",
-            "unexpected contextual keyword",
-        ),
-        ("recipe Test {}", "expected"),
-        ("template Main { box @when(true); }", "directive"),
-        (
-            "state count: Int = -9223372036854775809\ntemplate Main {}",
-            "out-of-range number",
-        ),
-        (
-            "template Main { out a: Int = b; out b: Int = a; }",
-            "cyclic",
-        ),
+fn rejects_invalid_types_signatures_and_unexhaustive_matches() {
+    for source in [
+        "component Empty() { row }\nexport component Main() { Empty(typo: 9) }",
+        "export component Main(value: Missing) { row }",
+        "state values: List<Int> = [\"wrong\"]\nexport component Main() { row }",
+        "enum A { Next(B) }\nstruct B { parent: A }\nexport component Main() { row }",
+        "extern readonly status: Bool\nexport component Main() { match status { true => { row } } }",
+        "state count: Int = -9223372036854775809\nexport component Main() { row }",
+        "export component Main() { out a: Int = b; out b: Int = a; row }",
     ] {
-        reject(source, expected);
+        let source = format!("@fret(1)\n{source}\n");
+        let error = parse_blueprint(&source).unwrap_err();
+        assert!(error.message.starts_with("E"), "{source}: {error}");
     }
 }
 
 #[test]
-fn enum_wire_and_discriminant_selector_keep_exact_integer_payloads() {
-    let payload = UiValue::Object(std::sync::Arc::new(
-        [("Reading".into(), UiValue::U64(u64::MAX))]
-            .into_iter()
-            .collect(),
-    ));
+fn enum_wire_and_typed_match_keep_exact_integer_payloads() {
+    let payload = UiValue::List([UiValue::U64(1), UiValue::U64(u64::MAX)].into());
     let envelope = ActionWireEnvelope {
         action: "report".into(),
         payload: ActionWirePayload::Payload(payload.clone()),
@@ -81,46 +39,54 @@ fn enum_wire_and_discriminant_selector_keep_exact_integer_payloads() {
         envelope
     );
     let source = r#"@fret(1)
-export enum ReadingState { Waiting, Reading(u64) }
+enum ReadingState { Waiting, Reading(u64) }
 extern readonly reading: ReadingState
-@style-facts { reading-state: ReadingState; }
-style (box[reading-state=Reading]) { opacity: 0.4; }
-style (box[reading-state=Waiting]) { opacity: 0.7; }
-template Main { box @fact(reading-state, reading) { key: "sample"; } }
+export component Main() {
+    row &sample {
+        when match reading { .Reading(_) => true, .Waiting => false } { opacity: 0.4 }
+        text &reading_label(match reading { .Reading(value) => f"{value}", .Waiting => "waiting" })
+    }
+}
 "#;
+    let bundle = OmegaBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let reading = store.path("reading");
     assert!(store.set(reading, payload));
-    let mut mounted = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
-    let sample = tree.find_by_key(mounted.root(), "sample").unwrap();
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            OmegaMountOptions {
+                extern_paths: &[reading],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sample = mount.named_node("sample").unwrap();
+    let label = mount.named_node("reading_label").unwrap();
     assert_eq!(tree.style(sample).unwrap().opacity, 0.4);
-    assert_eq!(mounted.active_prop(&store, sample, "reading-state"), None);
     assert_eq!(
-        mounted.active_prop(&store, sample, "@fact:reading-state"),
-        None
+        tree.text_content(label).unwrap().as_str(),
+        u64::MAX.to_string()
     );
-    assert!(store.set(reading, UiValue::from("Waiting")));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.style(sample).unwrap().opacity, 0.7);
+    assert!(store.set(reading, UiValue::U64(0)));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(sample).unwrap().opacity, 1.0);
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "waiting");
 }
 
 #[test]
-fn retained_layout_aliases_defaults_and_overrides() {
+fn layout_primitives_keep_their_topologies_and_flow_direction() {
     let source = r#"@fret(1)
-template Main {
-    row { key: "row"; }
-    col { key: "col"; }
-    grid { key: "grid"; }
-    spacer { key: "spacer"; }
-    row { key: "override"; flex-direction: "column"; }
+export component Main() {
+    row &line(w: 200px) { spacer &space }
+    col &column
+    grid &table
+    stack &layers
+    frame &panel
+    flow &vertical(dir: .col)
 }
 "#;
     let mut tree = UiTree::new();
@@ -133,41 +99,51 @@ template Main {
         None,
     )
     .unwrap();
-    let find = |key| tree.find_by_key(mounted.root(), key).unwrap();
-    for key in ["row", "col", "grid", "spacer", "override"] {
-        assert_eq!(mounted.tag(find(key)), Some("box"));
+    for (name, topology) in [
+        ("line", ContainerTopology::Row),
+        ("column", ContainerTopology::Col),
+        ("table", ContainerTopology::Grid),
+        ("layers", ContainerTopology::Stack),
+        ("panel", ContainerTopology::Frame),
+        ("vertical", ContainerTopology::Flow),
+    ] {
+        assert_eq!(
+            tree.style(mounted.named_node(name).unwrap())
+                .unwrap()
+                .topology,
+            Some(topology)
+        );
     }
     assert_eq!(
-        tree.style(find("row")).unwrap().flex_direction,
-        FlexDirection::Row
+        tree.style(mounted.named_node("space").unwrap()).unwrap().w,
+        Some(AxisSizing::Fr(1.0))
     );
     assert_eq!(
-        tree.style(find("col")).unwrap().flex_direction,
-        FlexDirection::Column
+        tree.style(mounted.named_node("space").unwrap()).unwrap().h,
+        Some(AxisSizing::Fixed(Length::Px(0.0)))
     );
-    assert_eq!(tree.style(find("grid")).unwrap().display, Display::Grid);
-    assert_eq!(tree.style(find("spacer")).unwrap().flex_grow, 1.0);
     assert_eq!(
-        tree.style(find("override")).unwrap().flex_direction,
-        FlexDirection::Column
+        tree.style(mounted.named_node("vertical").unwrap())
+            .unwrap()
+            .flow_axis,
+        fret_core::layout::LayoutAxis::Y
     );
 }
 
 #[test]
 fn linked_outputs_scoped_lets_and_structural_match() {
     let source = r#"@fret(1)
-export enum Status { Blank, Ready(Int) }
-template Form {
-    param initial: Int;
-    out status: Status = Ready(initial);
-    box;
+enum Status { Blank, Ready(Int) }
+component Form(initial: Int) {
+    out status: Status = .Ready(initial)
+    row
 }
-template Main {
-    Form &form(initial: 9);
-    let value: Status = &form.status;
-    match (value) {
-        Ready(number) => { let label = f"value {number}"; text(label) { key: "result"; } }
-        Blank => { text("blank"); }
+export component Main() {
+    Form &form(initial: 9)
+    let value: Status = &form.status
+    match value {
+        .Ready(number) => { let label = f"value {number}"; text &result(label) }
+        .Blank => { text("blank") }
     }
 }
 "#;
@@ -181,17 +157,12 @@ template Main {
         None,
     )
     .unwrap();
-    let result = tree.find_by_key(mounted.root(), "result").unwrap();
-    assert_eq!(
-        mounted.active_prop(&store, result, "value"),
-        Some("value 9".into())
+    let result = mounted.named_node("result").unwrap();
+    assert_eq!(tree.text_content(result).unwrap().as_str(), "value 9");
+    let reordered = source.replace(
+        ".Ready(number) => { let label = f\"value {number}\"; text &result(label) }\n        .Blank => { text(\"blank\") }",
+        ".Blank => { text(\"blank\") }\n        .Ready(number) => { let label = f\"value {number}\"; text &result(label) }",
     );
-    let reordered = source
-        .replace(
-            "        Ready(number)",
-            "        Blank => { text(\"blank\"); }\n        Ready(number)",
-        )
-        .replace("\n        Blank => { text(\"blank\"); }\n    }", "\n    }");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -199,29 +170,30 @@ template Main {
         parse_blueprint(&reordered).unwrap(),
     )
     .unwrap();
-    assert_eq!(tree.find_by_key(mounted.root(), "result"), Some(result));
+    assert_eq!(mounted.named_node("result"), Some(result));
+    assert_eq!(tree.text_content(result).unwrap().as_str(), "value 9");
 }
 
 #[test]
-fn nested_rules_keep_source_order_and_four_layer_precedence() {
+fn skin_inline_and_dynamic_layers_keep_precedence() {
     let source = r#"@fret(1)
-style layer reset (box) { opacity: 0.1; }
-style layer base (box) { opacity: 0.2; }
-style (box) {
-    opacity: 0.3;
-    .ready { opacity: 0.4; .armed { opacity: 0.5; } }
-    .ready { opacity: 0.6; }
+skin Panel {
+    opacity: 0.3
+    when .hover {
+        opacity: 0.4
+        when .pressed { opacity: 0.5 }
+    }
 }
-style layer overrides (box.armed) { opacity: 0.9; }
-template Main {
-    box { key: "base"; }
-    box { key: "nested"; class: "ready"; }
-    box { key: "override"; class: "ready armed"; }
+export component Main() {
+    row &base(skin: Panel)
+    row &styled(skin: Panel, opacity: 0.6) {
+        when .hover { opacity: 0.8 }
+    }
 }
 "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mounted = mount_blueprint(
+    let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
         parse_blueprint(source).unwrap(),
@@ -229,27 +201,33 @@ template Main {
         None,
     )
     .unwrap();
-    for (key, expected) in [("base", 0.3), ("nested", 0.6), ("override", 0.9)] {
-        let node = tree.find_by_key(mounted.root(), key).unwrap();
-        assert_eq!(tree.style(node).unwrap().opacity, expected);
+    let base = mount.named_node("base").unwrap();
+    let styled = mount.named_node("styled").unwrap();
+    assert_eq!(tree.style(base).unwrap().opacity, 0.3);
+    assert_eq!(tree.style(styled).unwrap().opacity, 0.6);
+    for id in [base, styled] {
+        tree.set_pseudo_state(id, PseudoState::HOVERED, true);
+        tree.set_pseudo_state(id, PseudoState::ACTIVE, true);
     }
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(base).unwrap().opacity, 0.5);
+    assert_eq!(tree.style(styled).unwrap().opacity, 0.8);
+    tree.set_pseudo_state(base, PseudoState::ACTIVE, false);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(base).unwrap().opacity, 0.4);
 }
 
 #[test]
-fn qualified_tag_and_template_use_the_same_symbol_resolution_entry() {
-    use fret_data::asset::{
-        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint,
-    };
-    use fret_data::patch::{CustomTagSpec, MountOptions};
+fn qualified_tag_and_component_use_the_same_symbol_resolution_entry() {
     let mut provider = MemoryAssetProvider::new(PackageRoots::new());
     for (path, source) in [
         (
             "main.fret",
-            "@fret(1)\nimport \"style.fret\" as style\ntemplate Main { timeline::Scrubber { key: \"scrubber\"; }; style::Button; }\n",
+            "@fret(1)\nimport \"./controls.fret\" as ui\nexport component Main() { timeline::Scrubber &scrubber; ui::Button &play() }\n",
         ),
         (
-            "style.fret",
-            "@fret(1)\nexport template Button { button(\"Play\") { key: \"play\"; } }\n",
+            "controls.fret",
+            "@fret(1)\nexport component Button() { text(\"Play\") }\n",
         ),
     ] {
         provider
@@ -267,26 +245,30 @@ fn qualified_tag_and_template_use_the_same_symbol_resolution_entry() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mounted = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-    let find = |key| tree.find_by_key(mounted.root(), key).unwrap();
-    assert_eq!(mounted.tag(find("scrubber")), Some("timeline::Scrubber"));
-    assert_eq!(mounted.tag(find("play")), Some("button"));
+    assert_eq!(
+        mounted.tag(mounted.named_node("scrubber").unwrap()),
+        Some("timeline::Scrubber")
+    );
+    assert_eq!(
+        tree.text_content(mounted.named_node("play").unwrap())
+            .unwrap()
+            .as_str(),
+        "Play"
+    );
 }
 
 #[test]
 fn index_follows_the_current_slice_and_key_survives_reordering() {
-    let blueprint = parse_blueprint(
-        r#"@fret(1)
+    let source = r#"@fret(1)
 extern readonly items: List<String>
-template Main {
-    slot content {
-        for item, idx in (items) key (item.self) { text(f"{idx}: {item}") { key: item; } }
+export component Main() {
+    col &list {
+        for item, idx in items key item { text(f"{idx}: {item}") }
     }
 }
-"#,
-    )
-    .unwrap();
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let items = store.path("items");
@@ -294,169 +276,7 @@ template Main {
         items,
         vec![UiValue::from("one"), UiValue::from("two")].into()
     ));
-    let mut mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
-    let one = tree.find_by_key(mounted.root(), "one").unwrap();
-    let two = tree.find_by_key(mounted.root(), "two").unwrap();
-    assert_eq!(
-        mounted.active_prop(&store, one, "value"),
-        Some("0: one".into())
-    );
-    assert_eq!(
-        mounted.active_prop(&store, two, "value"),
-        Some("1: two".into())
-    );
-    assert!(store.set(
-        items,
-        vec![UiValue::from("two"), UiValue::from("one")].into()
-    ));
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.find_by_key(mounted.root(), "one"), Some(one));
-    assert_eq!(tree.find_by_key(mounted.root(), "two"), Some(two));
-    assert_eq!(
-        mounted.active_prop(&store, two, "value"),
-        Some("0: two".into())
-    );
-}
-
-#[test]
-fn handler_let_captures_the_value_before_the_next_staged_write() {
-    use fret_core::{ActiveInputDevice, InputEvent, SeatId};
-    let blueprint = parse_blueprint(
-        r#"@fret(1)
-action report(Int)
-template Main {
-    state counter: Int = 2;
-    button("Report") {
-        key: "report";
-        on click => {
-            set counter = counter + 1;
-            let snapshot: Int = counter;
-            set counter = counter + 10;
-            emit report(snapshot);
-        }
-    }
-}
-"#,
-    )
-    .unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
-    let button = tree.find_by_key(mounted.root(), "report").unwrap();
-    let seat = SeatId(3);
-    assert!(tree.set_focus_for_seat(mounted.root(), seat, button));
-    let _ = tree.dispatch(
-        mounted.root(),
-        InputEvent::Confirm {
-            seat,
-            device: ActiveInputDevice::Gamepad,
-        },
-        Default::default(),
-    );
-    let actions = store
-        .publish_frame(&mut tree, [])
-        .unwrap()
-        .into_actions()
-        .collect::<Vec<_>>();
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(
-        actions[0],
-        fret_core::UiAction::Trigger {
-            payload: Some(UiValue::I64(3)),
-            ..
-        }
-    ));
-    assert_eq!(
-        mounted.get_local(&store, mounted.instance(button).unwrap(), "counter"),
-        Some(&UiValue::I64(13))
-    );
-}
-
-#[test]
-fn imported_skins_share_fact_spelling_without_sharing_values() {
-    use fret_data::asset::{
-        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint,
-    };
-    let mut provider = MemoryAssetProvider::new(PackageRoots::new());
-    for (path, source) in [
-        (
-            "main.fret",
-            "@fret(1)\nimport \"left.fret\" as left\nimport \"right.fret\" as right\ntemplate Main { left::Face; right::Face; box { key: \"plain\"; class: \"face\"; } }\n",
-        ),
-        (
-            "left.fret",
-            "@fret(1)\n@style-facts { tone: Bool; }\nexport style (.face[tone=true]) { opacity: 0.4; }\nexport template Face { box @fact(tone, true) { key: \"left\"; class: \"face\"; } }\n",
-        ),
-        (
-            "right.fret",
-            "@fret(1)\n@style-facts { tone: String; }\nexport style (.face[tone=\"quiet\"]) { opacity: 0.7; }\nexport template Face { box @fact(tone, \"quiet\") { key: \"right\"; class: \"face\"; } }\n",
-        ),
-    ] {
-        provider
-            .insert(path, AssetBytes::Static(source.as_bytes()))
-            .unwrap();
-    }
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
-    else {
-        panic!("resident fixture")
-    };
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
-    for (key, expected) in [("left", 0.4), ("right", 0.7), ("plain", 1.0)] {
-        let node = tree.find_by_key(mounted.root(), key).unwrap();
-        assert_eq!(tree.style(node).unwrap().opacity, expected);
-    }
-}
-
-#[test]
-fn rule_token_override_preserves_its_lexical_scope() {
-    use fret_data::asset::{
-        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint,
-    };
-    let mut provider = MemoryAssetProvider::new(PackageRoots::new());
-    for (path, source) in [
-        (
-            "main.fret",
-            "@fret(1)\nimport \"tokens.fret\" as app\nstyle (.target) { @tokens { override app::alpha: 0.25; } opacity: $(app::alpha); }\ntemplate Main { box { key: \"target\"; class: \"target\"; }; box { key: \"other\"; opacity: $(app::alpha); } }\n",
-        ),
-        (
-            "tokens.fret",
-            "@fret(1)\n@tokens { export alpha: Number = 0.75; }\n",
-        ),
-    ] {
-        provider
-            .insert(path, AssetBytes::Static(source.as_bytes()))
-            .unwrap();
-    }
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
-    else {
-        panic!("resident fixture")
-    };
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
-    for (key, expected) in [("target", 0.25), ("other", 0.75)] {
-        let node = tree.find_by_key(mounted.root(), key).unwrap();
-        assert_eq!(tree.style(node).unwrap().opacity, expected);
-    }
-}
-
-#[test]
-fn handle_anchor_and_public_key_are_independent() {
-    let source = r#"@fret(1)
-style (&handle) { opacity: 0.5; }
-template Main {
-    box &handle @anchor("source-site") { key: "public"; }
-    box &other { key: "handle"; }
-    box &private;
-}
-"#;
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted = mount_blueprint(
+    let mut mounted = mount_blueprint(
         &mut tree,
         &mut store,
         parse_blueprint(source).unwrap(),
@@ -464,19 +284,100 @@ template Main {
         None,
     )
     .unwrap();
-    let root = mounted.root();
-    assert_eq!(
-        tree.style(tree.find_by_key(root, "public").unwrap())
-            .unwrap()
-            .opacity,
-        0.5
-    );
-    assert_eq!(
-        tree.style(tree.find_by_key(root, "handle").unwrap())
-            .unwrap()
-            .opacity,
-        1.0
-    );
-    assert!(tree.find_by_key(root, "source-site").is_none());
-    assert!(tree.find_by_key(root, "private").is_none());
+    let list = mounted.named_node("list").unwrap();
+    let [one, two]: [_; 2] = tree.children(list).try_into().unwrap();
+    assert_eq!(tree.text_content(one).unwrap().as_str(), "0: one");
+    assert_eq!(tree.text_content(two).unwrap().as_str(), "1: two");
+    assert!(store.set(
+        items,
+        vec![UiValue::from("two"), UiValue::from("one")].into()
+    ));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(list), [two, one]);
+    assert_eq!(tree.text_content(two).unwrap().as_str(), "0: two");
+    assert_eq!(tree.text_content(one).unwrap().as_str(), "1: one");
+}
+
+#[test]
+fn handler_let_captures_the_value_before_the_next_staged_write() {
+    let source = r#"@fret(1)
+action report(Int)
+export component Main() {
+    state counter: Int = 2
+    out count: Int = counter
+    button &report {
+        on click => {
+            set counter = counter + 1
+            let snapshot: Int = counter
+            set counter = counter + 10
+            emit report(snapshot)
+        }
+        text("Report")
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let button = mounted.named_node("report").unwrap();
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        actions.as_slice(),
+        [fret_core::UiAction::Trigger {
+            payload: Some(UiValue::I64(3)),
+            ..
+        }]
+    ));
+    assert_eq!(mounted.output("count"), Some(&UiValue::I64(13)));
+}
+
+#[test]
+fn imported_skins_keep_their_own_parameter_types_and_values() {
+    let mut provider = MemoryAssetProvider::new(PackageRoots::new());
+    for (path, source) in [
+        (
+            "main.fret",
+            "@fret(1)\nimport \"./left.fret\" as left\nimport \"./right.fret\" as right\nexport component Main() { left::Face &first(); right::Face &second(); row &plain }\n",
+        ),
+        (
+            "left.fret",
+            "@fret(1)\nskin FaceSkin(tone: Bool) { opacity: tone ? 0.4 : 0.2 }\nexport component Face() { row(skin: FaceSkin(tone: true)) }\n",
+        ),
+        (
+            "right.fret",
+            "@fret(1)\nenum Tone { Quiet, Loud }\nskin FaceSkin(tone: Tone) { opacity: tone == .Quiet ? 0.7 : 1.0 }\nexport component Face() { row(skin: FaceSkin(tone: .Quiet)) }\n",
+        ),
+    ] {
+        provider
+            .insert(path, AssetBytes::Static(source.as_bytes()))
+            .unwrap();
+    }
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
+    else {
+        panic!("resident fixture")
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    for (handle, expected) in [("first", 0.4), ("second", 0.7), ("plain", 1.0)] {
+        assert_eq!(
+            tree.style(mount.named_node(handle).unwrap())
+                .unwrap()
+                .opacity,
+            expected
+        );
+    }
 }

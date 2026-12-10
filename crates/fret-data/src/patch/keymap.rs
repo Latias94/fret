@@ -217,7 +217,7 @@ fn read_flag(node: &BlueprintNode, name: &str) -> Parsed<bool> {
         })
 }
 
-fn parse_stroke(text: &str) -> Option<ShortcutStroke> {
+pub(crate) fn parse_stroke(text: &str) -> Option<ShortcutStroke> {
     let mut parts = text.rsplit('+');
     let key = parts.next()?;
     let mut modifiers = Modifiers::default();
@@ -271,7 +271,10 @@ mod tests {
     use fret_core::{ActionId, KeyCode, KeyRoutePolicy, ShortcutPlatform};
 
     use super::parse_keymap;
-    use crate::blueprint::parse_blueprint_with_file_id;
+    use crate::{
+        BlueprintEntry, PropExpr, SourceSpan,
+        patch::test_support::{arg, node, prop},
+    };
 
     #[test]
     fn extended_key_names_parse_as_distinct_shortcuts() {
@@ -325,18 +328,39 @@ mod tests {
 
     #[test]
     fn scopes_flags_and_literal_arguments_keep_their_authored_values() {
-        let source = r#"
-            @fret(1)
-
-            keymap Editor {
-                @shortcut("Primary+K Alt+Left F4", rename, allow-in-text-input: true)
-                @shortcut("Shift+F2", inspect, route: "hover-then-focus")
-                @shortcut("Ctrl+Plus", reset)
-            }
-        "#;
-        let blueprint = parse_blueprint_with_file_id(source, 4).unwrap();
-        let node = blueprint.declarations("keymap").next().unwrap();
-        let [rename, inspect, reset] = parse_keymap(node).unwrap().try_into().unwrap();
+        let source = "Primary+K Alt+Left F4 rename";
+        let mut command = arg("rename");
+        command.span = SourceSpan {
+            file_id: 4,
+            start: source.find("rename").unwrap(),
+            len: "rename".len(),
+        };
+        let keymap = node(
+            "keymap",
+            [arg("Editor")],
+            [
+                node(
+                    "bind",
+                    [
+                        arg("Primary+K Alt+Left F4"),
+                        command,
+                        prop("allow-in-text-input", true),
+                    ],
+                    [],
+                ),
+                node(
+                    "bind",
+                    [
+                        arg("Shift+F2"),
+                        arg("inspect"),
+                        prop("route", "hover-then-focus"),
+                    ],
+                    [],
+                ),
+                node("bind", [arg("Ctrl+Plus"), arg("reset")], []),
+            ],
+        );
+        let [rename, inspect, reset] = parse_keymap(&keymap).unwrap().try_into().unwrap();
         assert_eq!(rename.command, "rename");
         let span = rename.command_span;
         assert_eq!(span.file_id, 4);
@@ -371,33 +395,30 @@ mod tests {
 
     #[test]
     fn malformed_bindings_report_the_invalid_keymap_entry() {
-        for (entry, message) in [
+        let route = BlueprintEntry {
+            value: PropExpr::Expression("route".into()),
+            ..prop("route", "")
+        };
+        for (shortcut, field, message) in [
+            ("Primary+Primary+A", None, "invalid shortcut stroke"),
+            ("K F0", None, "invalid shortcut stroke"),
+            ("K", Some(prop("route", "hover")), "keymap route must be"),
             (
-                r#"@shortcut("Primary+Primary+A", rename)"#,
-                "invalid shortcut stroke",
+                "K",
+                Some(prop("allow-in-text-input", 1)),
+                "requires a boolean",
             ),
-            (r#"@shortcut("K F0", rename)"#, "invalid shortcut stroke"),
-            (
-                r#"@shortcut("K", rename, route: "hover")"#,
-                "keymap route must be",
-            ),
-            (
-                r#"@shortcut("K", rename, allow-in-text-input: 1)"#,
-                "expected",
-            ),
-            (r#"@shortcut("K", rename, route: route)"#, "expected"),
-            (
-                r#"@shortcut("K", rename, unsupported: 0)"#,
-                "unknown directive field",
-            ),
+            ("K", Some(route), "expected"),
+            ("K", Some(prop("unsupported", 0)), "unknown keymap property"),
         ] {
-            let source = format!("@fret(1)\nkeymap {{\n    {entry}\n}}");
-            let error = match parse_blueprint_with_file_id(&source, 9) {
-                Ok(blueprint) => parse_keymap(&blueprint.declarations[0]).unwrap_err(),
-                Err(error) => error,
-            };
-            assert_eq!(error.span.file_id, 9, "{source}");
-            assert!(error.message.contains(message), "{error:?} for {source}");
+            let mut entries = vec![arg(shortcut), arg("rename")];
+            entries.extend(field);
+            let failing = if entries.len() == 2 { 0 } else { 2 };
+            entries[failing].span.file_id = 9;
+            let span = entries[failing].span;
+            let error = parse_keymap(&node("keymap", [], [node("bind", entries, [])])).unwrap_err();
+            assert_eq!(error.span, span, "{shortcut}");
+            assert!(error.message.contains(message), "{error:?} for {shortcut}");
         }
     }
 }

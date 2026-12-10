@@ -19,9 +19,10 @@ use std::collections::BTreeMap;
 use fret_loader::*;
 
 use crate::{
-    AbiSnapshot, CompileOptions, DOMAIN_PKGID, PackageManifest, blake3_64, blake3_128_domain,
+    AbiSnapshot, CompileOptions, DOMAIN_PKGID, HostTypes, PackageManifest, blake3_64,
+    blake3_128_domain,
     linker::LinkedProgram,
-    typecheck::{Checked, tokens::TokenTables, types::EncodedTypes},
+    typecheck::{Checked, types::EncodedTypes},
 };
 use container::Section;
 use dag::{Constant, EncodedDags};
@@ -35,6 +36,8 @@ pub(crate) struct Artifacts {
     pub(crate) fretpak: Option<Vec<u8>>,
     pub(crate) snapshot: Option<AbiSnapshot>,
     pub(crate) mod_near_quota: Vec<&'static str>,
+    pub(crate) host_types: HostTypes,
+    pub(crate) node_sources: Vec<crate::NodeSource>,
 }
 
 #[derive(Default)]
@@ -83,12 +86,7 @@ pub(crate) fn encode(
     admission.pkg_semver = manifest.version;
     let mut pools = pools::Pools::default();
     let mut sections = Vec::new();
-    sections.push(encode_types(
-        program,
-        &types,
-        &checked.tokens,
-        &mut strings,
-    )?);
+    sections.push(encode_types(program, &types, &checked, &mut strings)?);
     sections.push(pools::resources(&checked.resources, &mut strings)?);
     sections.push(pools::tokens(
         program,
@@ -171,6 +169,18 @@ pub(crate) fn encode(
             .any(uses_hdr);
     let (fretb, presentation_hash) =
         container::bundle(role, binding_hash, sections, uses_hdr, host_semver, profile)?;
+    let host_types = if role == BundleRole::App {
+        checked
+            .types
+            .host_types(&types, &checked.bus.action_types)?
+    } else {
+        HostTypes::default()
+    };
+    let node_sources = if role == BundleRole::App {
+        rom::node_sources(program, &checked)?
+    } else {
+        Vec::new()
+    };
     let snapshot = (role == BundleRole::App).then_some(AbiSnapshot {
         host_schema_hash: binding_hash,
         presentation_hash,
@@ -204,6 +214,8 @@ pub(crate) fn encode(
         fretpak,
         snapshot,
         mod_near_quota,
+        host_types,
+        node_sources,
     })
 }
 
@@ -288,9 +300,25 @@ fn uses_hdr(expr: &dag::Expr) -> bool {
 fn encode_types(
     program: &LinkedProgram,
     types: &EncodedTypes,
-    tokens: &TokenTables,
+    checked: &Checked,
     strings: &mut Strings,
 ) -> Result<Section, LoadError> {
+    let tokens = &checked.tokens;
+    let mut enum_symbols = BTreeMap::new();
+    for slot in &tokens.imports {
+        if slot.abi.slot_type_tag == SLOT_TYPE_TAG_DISCRETE_ENUM {
+            let ty = types.id(slot.ty).ok_or(INVALID)?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = enum_symbols.entry(ty) {
+                let nominal = checked.types.get(slot.ty).ok_or(INVALID)?;
+                let mut symbol = nominal.name.clone();
+                for (name, _) in &nominal.members {
+                    symbol.push('\0');
+                    symbol.push_str(name);
+                }
+                entry.insert(strings.id(&symbol)?.checked_add(1).ok_or(CAPACITY)?);
+            }
+        }
+    }
     let mut bytes = Vec::new();
     let defined_count = tokens
         .definitions
@@ -307,11 +335,17 @@ fn encode_types(
         bytes.extend_from_slice(&field.to_le_bytes());
     }
     let mut units = vec![0u8; types.children.len().div_ceil(8)];
-    for (header, variants) in types.headers.iter().zip(&types.units) {
-        bytes.extend_from_slice(&[header.kind as u8, header.declared_taint, 0, 0]);
+    for (index, (header, variants)) in types.headers.iter().zip(&types.units).enumerate() {
+        let ty = FIRST_NOMINAL_TYPE_ID + u16::try_from(index).map_err(|_| CAPACITY)?;
+        let [a, b, c, d] = enum_symbols
+            .get(&ty)
+            .copied()
+            .unwrap_or_default()
+            .to_le_bytes();
+        bytes.extend_from_slice(&[header.kind as u8, header.declared_taint, a, b]);
         bytes.extend_from_slice(&header.child_offset.to_le_bytes());
         bytes.extend_from_slice(&header.child_count.to_le_bytes());
-        bytes.extend_from_slice(&[0; 2]);
+        bytes.extend_from_slice(&[c, d]);
         for &variant in variants {
             let offset = (header.child_offset as usize)
                 .checked_add(usize::from(variant))
@@ -361,8 +395,14 @@ fn encode_types(
             slot.abi.slot_type_tag,
             slot.abi.type_abi_hash,
             |local| {
-                (local == ty && types.kind(local) == Some(NominalTypeKind::Enum))
-                    .then_some(slot.abi.type_abi_hash)
+                let nominal = checked.types.get(slot.ty)?;
+                if local != ty || types.kind(local) != Some(NominalTypeKind::Enum) {
+                    return None;
+                }
+                discrete_enum_abi_hash(
+                    &nominal.name,
+                    nominal.members.iter().map(|(name, _)| name.as_str()),
+                )
             },
         )?;
     }

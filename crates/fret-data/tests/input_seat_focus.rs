@@ -1,46 +1,33 @@
+use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::{
     SeatId, UiTree,
     behaviors::{Layer, LayerKind},
 };
 use fret_data::{
-    DataStore, SandboxPolicy, parse_blueprint,
-    patch::{CompiledIr, CompiledModule, MountOptions, patch_blueprint},
-    schema::EngineRegistryPins,
+    DataStore, UiValue,
+    omega::{OmegaBundle, OmegaMountOptions},
+    parse_blueprint,
+    patch::{MountOptions, patch_blueprint},
 };
-
-fn portable(program: &CompiledModule) -> std::sync::Arc<CompiledModule> {
-    let digest = "0".repeat(64);
-    let manifest = program
-        .engine_schema_manifest(
-            1,
-            EngineRegistryPins {
-                intrinsics: digest.clone(),
-                codecs: digest.clone(),
-                directives: digest.clone(),
-                capabilities: digest.clone(),
-                reflection: digest,
-            },
-        )
-        .unwrap();
-    let (ir, _) = program.compiled_ir().unwrap();
-    let bytes = ir.to_fretb(&manifest, &[]).unwrap();
-    CompiledIr::load_fretb(&bytes, &manifest, &[], &SandboxPolicy::trusted(), None).unwrap()
-}
+use fret_loader::MountProfile;
 
 const SEATS: &str = r#"@fret(1)
-    template Panel @input-seat(player) {
-        box { key: "panel"; slot content; }
+component Panel() {
+    col &panel @input_seat(.hud) {
+        slot content { row }
     }
-    template Main @input-seat(hud) {
-        box { key: "inherited"; }
-        box @input-seat(player) {
-            key: "player"
-            button { key: "child"; }
-            text @input-seat(hud) { key: "override"; value: "tip"; }
+}
+export component Main() {
+    col &surface @input_seat(.hud) {
+        row &inherited
+        col &branch @input_seat(.player) {
+            row &child
+            row &override_seat @input_seat(.hud) { text("tip") }
+            Panel() { fill content { row &projected } }
         }
-        Panel @input-seat(hud) { slot content { button { key: "projected"; } } }
-        if (false) { box @input-seat(inactive) {} }
+        if false { row @input_seat(.inactive) }
     }
+}
 "#;
 
 fn seats() -> MountOptions {
@@ -55,113 +42,132 @@ fn seats() -> MountOptions {
 }
 
 #[test]
-fn authored_seat_roles_inherit_through_templates_and_rebind_live() {
-    let source = parse_blueprint(SEATS).unwrap().compile(&[]).unwrap();
+fn authored_seat_roles_inherit_through_components_and_rebind_live() {
+    let program = parse_blueprint(SEATS).unwrap().compile(&[]).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    for program in [source.clone(), portable(&source)] {
-        let mut options = seats();
-        options.input_roles.pop();
-        let error = program
-            .mount(&mut tree, &mut store, "Main", options)
-            .unwrap_err();
-        assert!(
-            error.message.contains("unknown input seat role `inactive`"),
-            "{error}"
+    let mounted = program
+        .mount(&mut tree, &mut store, "Main", seats())
+        .unwrap();
+    let surface = mounted.named_node("surface").unwrap();
+    let branch = mounted.named_node("branch").unwrap();
+    let panel = tree.children(branch)[2];
+    for (node, role, seat) in [
+        (surface, "hud", SeatId(1)),
+        (mounted.named_node("inherited").unwrap(), "hud", SeatId(1)),
+        (branch, "player", SeatId(2)),
+        (mounted.named_node("child").unwrap(), "player", SeatId(2)),
+        (
+            mounted.named_node("override_seat").unwrap(),
+            "hud",
+            SeatId(1),
+        ),
+        (panel, "hud", SeatId(1)),
+        (tree.children(panel)[0], "hud", SeatId(1)),
+    ] {
+        assert_eq!(mounted.input_seat_role(node), Some(role), "{node:?}");
+        assert_eq!(
+            mounted.input_seat(&tree, &store, node),
+            Some(seat),
+            "{node:?}"
         );
-        let mounted = program
-            .mount(&mut tree, &mut store, "Main", seats())
-            .unwrap();
-        let root = mounted.root();
-        assert_eq!(mounted.input_seat_role(root), Some("hud"));
-        assert_eq!(mounted.input_seat(&tree, &store, root), Some(SeatId(1)));
-        for (key, role, seat) in [
-            ("inherited", "hud", SeatId(1)),
-            ("player", "player", SeatId(2)),
-            ("child", "player", SeatId(2)),
-            ("override", "hud", SeatId(1)),
-            ("panel", "hud", SeatId(1)),
-            ("projected", "hud", SeatId(1)),
-        ] {
-            let id = tree.find_by_key(root, key).unwrap();
-            assert_eq!(mounted.input_seat_role(id), Some(role), "{key}");
-            assert_eq!(mounted.input_seat(&tree, &store, id), Some(seat), "{key}");
-        }
-        mounted
-            .set_input_role(&tree, &mut store, "player", SeatId(4))
-            .unwrap();
-        let child = tree.find_by_key(root, "child").unwrap();
-        assert_eq!(mounted.input_seat(&tree, &store, child), Some(SeatId(4)));
     }
+    mounted
+        .set_input_role(&tree, &mut store, "player", SeatId(4))
+        .unwrap();
+    let child = mounted.named_node("child").unwrap();
+    assert_eq!(mounted.input_seat(&tree, &store, child), Some(SeatId(4)));
+}
+
+#[test]
+fn inactive_branches_validate_seat_roles_before_mount() {
+    let program = parse_blueprint(SEATS).unwrap().compile(&[]).unwrap();
+    let mut options = seats();
+    options.input_roles.pop();
+    let error = program
+        .mount(&mut UiTree::new(), &mut DataStore::new(), "Main", options)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unknown input seat role"),
+        "{error}"
+    );
 }
 
 #[test]
 fn reloading_seat_metadata_validates_roles_before_publication() {
-    let source = parse_blueprint(SEATS).unwrap().compile(&[]).unwrap();
+    let program = parse_blueprint(SEATS).unwrap().compile(&[]).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mounted = source
+    let mut mounted = program
         .mount(&mut tree, &mut store, "Main", seats())
         .unwrap();
-    let child = tree.find_by_key(mounted.root(), "child").unwrap();
+    let child = mounted.named_node("child").unwrap();
     let role = |name| {
-        parse_blueprint(&SEATS.replace(
-            "box @input-seat(player)",
-            &format!("box @input-seat({name})"),
-        ))
-        .unwrap()
+        parse_blueprint(&SEATS.replace("@input_seat(.player)", &format!("@input_seat(.{name})")))
+            .unwrap()
     };
     assert!(patch_blueprint(&mut tree, &mut store, &mut mounted, role("unknown")).is_err());
     assert_eq!(mounted.input_seat(&tree, &store, child), Some(SeatId(2)));
     patch_blueprint(&mut tree, &mut store, &mut mounted, role("hud")).unwrap();
-    assert_eq!(tree.find_by_key(mounted.root(), "child"), Some(child));
+    assert_eq!(mounted.named_node("child"), Some(child));
     assert_eq!(mounted.input_seat(&tree, &store, child), Some(SeatId(1)));
 }
 
 const FOCUS: &str = r#"@fret(1)
-state extra: Bool = false
-
-template Main {
-    button { key: "start"; }
-    box {
-        key: "memory"
-        @focus { scope: "remember"; }
-        button { key: "memory-first"; }
-        button { key: "memory-last"; }
-    }
-    box {
-        key: "rover"
-        @focus { scope: "roving"; }
-        button &first { key: "first"; @focus { right: &second; unavailable: block; } }
-        button &second { key: "second"; }
-        if (extra) { button { key: "inserted"; } }
-    }
-    button { key: "after"; }
-    box {
-        @focus { scope: "trap"; }
-        button { key: "trapped-first"; }
-        button { key: "trapped-last"; }
+extern readonly extra: Bool = "extra"
+export component Main() {
+    col {
+        row &memory @focus(remember: true) {
+            button &memory_first
+            button &memory_last
+        }
+        row &rover @focus(scope: .roving) {
+            button &first @focus(right: &second, unavailable: .block)
+            button &second
+            if extra { button &inserted }
+        }
+        button &after
+        row @focus(scope: .trap) {
+            button &trapped_first
+            button &trapped_last
+        }
     }
 }
 "#;
 
 #[test]
-fn source_and_portable_focus_policies_install_real_focus_scopes() {
-    let source = parse_blueprint(FOCUS).unwrap().compile(&[]).unwrap();
-    assert!(
-        parse_blueprint(&FOCUS.replace("\"roving\"", "\"wrap\""))
-            .unwrap_err()
-            .message
-            .contains("unimplemented focus scope policy `wrap`")
+fn source_and_abi_v1_focus_policies_install_real_focus_scopes() {
+    let source = OmegaBundle::compile_single_module(FOCUS).unwrap();
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
+        "[package]\nname = 'scope_app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'main.fret'\n",
     );
-    for program in [source.clone(), portable(&source)] {
+    fs.insert_text("main.fret", FOCUS);
+    let output = compile_package(&fs, "", None, &CompileOptions::default());
+    let bytes = output
+        .fretb
+        .unwrap_or_else(|| panic!("{:#?}", output.diagnostics));
+    assert!(bytes.starts_with(&fret_loader::FRETB_MAGIC));
+    let abi = OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap();
+
+    for program in [source, abi] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
+        let extra = store.path("extra");
+        assert!(store.set(extra, UiValue::Bool(false)));
         let mut mounted = program
-            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .mount(
+                "Main",
+                &mut tree,
+                &mut store,
+                OmegaMountOptions {
+                    extern_paths: &[extra],
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let root = mounted.root();
-        let get = |key| tree.find_by_key(root, key).unwrap();
         let [
             memory,
             memory_last,
@@ -173,15 +179,15 @@ fn source_and_portable_focus_policies_install_real_focus_scopes() {
             trapped_last,
         ] = [
             "memory",
-            "memory-last",
+            "memory_last",
             "rover",
             "first",
             "second",
             "after",
-            "trapped-first",
-            "trapped-last",
+            "trapped_first",
+            "trapped_last",
         ]
-        .map(get);
+        .map(|handle| mounted.named_node(handle).unwrap());
         assert_eq!(tree.navigation_scope(first), rover);
         assert_eq!(tree.navigation_scope(memory_last), memory);
         assert!(tree.set_focus_in(root, memory_last));
@@ -195,10 +201,9 @@ fn source_and_portable_focus_policies_install_real_focus_scopes() {
         assert_eq!(tree.focused(), Some(after));
         assert!(tree.tab_focus(root, true));
         assert_eq!(tree.focused(), Some(second));
-        let extra = mounted.module_local_path(&store, rover, "extra").unwrap();
-        assert!(store.set(extra, true.into()));
+        assert!(store.set(extra, UiValue::Bool(true)));
         mounted.flush(&mut tree, &mut store).unwrap();
-        let inserted = tree.find_by_key(root, "inserted").unwrap();
+        let inserted = mounted.named_node("inserted").unwrap();
         assert!(tree.set_focus_in(root, inserted));
         assert!(tree.tab_focus(root, false));
         assert_eq!(tree.focused(), Some(after));

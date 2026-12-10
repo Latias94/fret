@@ -1,16 +1,12 @@
 use fret_core::UiTree;
 use fret_data::{
-    DataStore, UiValue, ValueKind, parse_blueprint,
+    DataStore, UiValue, parse_blueprint,
     patch::CustomTagSpec,
-    schema::{
-        OutputDescriptor, OutputOwner, OutputUse, OutputVisibility, PartSpec, PropSpec, PropType,
-        TagDescriptor,
-    },
+    schema::{OutputDescriptor, OutputOwner, OutputUse, OutputVisibility, PartSpec, TagDescriptor},
 };
 
 const INSPECTOR: CustomTagSpec = CustomTagSpec::new("inspector", &[])
     .with_parts(&[PartSpec::required("entries").with_max_count(1)])
-    .with_properties(&[PropSpec::new("rows", PropType::Value(ValueKind::List))])
     .with_authoring_descriptor(inspector_descriptor);
 
 fn inspector_descriptor() -> TagDescriptor {
@@ -45,31 +41,28 @@ fn inspector_descriptor() -> TagDescriptor {
 }
 
 #[test]
-fn custom_outputs_subscribe_to_root_and_named_part_properties() {
+fn custom_component_outputs_project_root_and_named_part_values() {
     let source = parse_blueprint(
         r#"@fret(1)
-        extern locked: Bool
-        extern caption: String
-        extern entries: List<String>
-        template Main {
-            box {
-                inspector &panel { key: "panel";
-                    disabled: locked
-                    rows: entries
-                    text @part(entries) { value: caption }
-                }
-                text { key: "mirror"; value: &panel.value ?? "empty"; disabled: &panel.disabled }
-                if (len(&panel.rows) > 1) { box { key: "multiple-entries" } }
-            }
-            box {
-                inspector &panel {
-                    disabled: false
-                    text @part(entries) { value: "Other panel" }
-                }
-                text { key: "other"; value: &panel.value ?? "empty"; disabled: &panel.disabled }
-            }
-        }
-        "#,
+extern readonly locked: Bool
+extern readonly caption: String?
+extern readonly entries: List<String>
+component Inspector(locked: Bool = false, caption: String?, entries: List<String> = []) {
+    out disabled: Bool = locked
+    out rows: List<String> = entries
+    out value: String? = caption
+    inspector(disabled: locked) {
+        text(caption ?? "") as part entries
+    }
+}
+export component Main() {
+    Inspector &panel(locked: locked, caption: caption, entries: entries)
+    Inspector &other_panel(caption: "Other panel")
+    text &mirror(&panel.value ?? "empty", disabled: &panel.disabled)
+    text &other(&other_panel.value ?? "empty", disabled: &other_panel.disabled)
+    if len(&panel.rows) > 1 { frame &multiple_entries }
+}
+"#,
     )
     .unwrap();
     let mut tree = UiTree::new();
@@ -85,18 +78,20 @@ fn custom_outputs_subscribe_to_root_and_named_part_properties() {
         .unwrap()
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-    let mirror = tree.find_by_key(mount.root(), "mirror").unwrap();
-    let other = tree.find_by_key(mount.root(), "other").unwrap();
-    let panel = tree.find_by_key(mount.root(), "panel").unwrap();
-    assert!(tree.find_by_key(mount.root(), "multiple-entries").is_none());
+    let mirror = mount.named_node("mirror").unwrap();
+    let other = mount.named_node("other").unwrap();
+    let multiple = mount.named_node("multiple_entries").unwrap();
+    let content = |tree: &UiTree, node| tree.text_content(node).unwrap().as_str().to_owned();
+    let disabled = |tree: &UiTree, node| {
+        tree.pseudo_state(node)
+            .contains(fret_core::PseudoState::DISABLED)
+    };
     assert_eq!(
-        mount.active_prop(&store, mirror, "value"),
-        Some(UiValue::from("Before"))
+        tree.style(multiple).unwrap().display_mode,
+        fret_core::layout::DisplayMode::None
     );
-    assert_eq!(
-        mount.active_prop(&store, mirror, "disabled"),
-        Some(UiValue::Bool(false))
-    );
+    assert_eq!(content(&tree, mirror), "Before");
+    assert!(!disabled(&tree, mirror));
 
     assert!(store.set(locked, UiValue::Bool(true)));
     assert!(store.set(caption, UiValue::from("After")));
@@ -105,31 +100,20 @@ fn custom_outputs_subscribe_to_root_and_named_part_properties() {
         UiValue::from(vec![UiValue::from("one"), UiValue::from("two")])
     ));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert!(tree.find_by_key(mount.root(), "multiple-entries").is_some());
-    assert_eq!(
-        mount.active_prop(&store, mirror, "value"),
-        Some(UiValue::from("After"))
+    assert_ne!(
+        tree.style(multiple).unwrap().display_mode,
+        fret_core::layout::DisplayMode::None
     );
-    assert_eq!(
-        mount.active_prop(&store, mirror, "disabled"),
-        Some(UiValue::Bool(true))
-    );
-    assert_eq!(
-        mount.active_prop(&store, other, "value"),
-        Some(UiValue::from("Other panel"))
-    );
-    assert_eq!(
-        mount.active_prop(&store, other, "disabled"),
-        Some(UiValue::Bool(false))
-    );
+    assert_eq!(content(&tree, mirror), "After");
+    assert!(disabled(&tree, mirror));
+    assert_eq!(content(&tree, other), "Other panel");
+    assert!(!disabled(&tree, other));
 
-    assert!(mount.publish_controller_output(&mut store, panel, "value", &UiValue::Null));
-    assert!(!mount.publish_controller_output(&mut store, panel, "disabled", &UiValue::Bool(false)));
+    assert!(store.set(caption, UiValue::Null));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(
-        mount.active_prop(&store, mirror, "value"),
-        Some(UiValue::from("empty"))
-    );
+    assert_eq!(content(&tree, mirror), "empty");
+    let panel = mount.named_node("panel").unwrap();
     mount.unmount(&mut tree, &mut store);
-    assert!(!mount.publish_controller_output(&mut store, panel, "value", &UiValue::from("Stale")));
+    assert!(tree.kind(panel).is_none());
+    assert!(tree.kind(mirror).is_none());
 }

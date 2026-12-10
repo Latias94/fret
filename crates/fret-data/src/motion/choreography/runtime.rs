@@ -247,6 +247,15 @@ impl Runtime {
         (previous, previous_source): (&Program, &UiBlueprint),
         (next, next_source): (&Program, &UiBlueprint),
     ) -> bool {
+        self.matches_reload(previous, next, Some((previous_source, next_source)))
+    }
+
+    pub(crate) fn matches_reload(
+        &self,
+        previous: &Program,
+        next: &Program,
+        sources: Option<(&UiBlueprint, &UiBlueprint)>,
+    ) -> bool {
         let Some(to) = self.previous.as_deref() else {
             return true;
         };
@@ -258,9 +267,7 @@ impl Runtime {
             previous
                 .edge_for_cases(from, to)
                 .zip(next.edge_for_cases(from, to))
-                .is_some_and(|(old, new)| {
-                    previous.same_edge((old, previous_source), next, (new, next_source))
-                })
+                .is_some_and(|(old, new)| previous.same_edge(old, next, new, sources))
         })
     }
 
@@ -475,9 +482,10 @@ impl Program {
 
     fn same_edge(
         &self,
-        (edge, source): (usize, &UiBlueprint),
+        edge: usize,
         next: &Self,
-        (next_edge, next_source): (usize, &UiBlueprint),
+        next_edge: usize,
+        sources: Option<(&UiBlueprint, &UiBlueprint)>,
     ) -> bool {
         match (self.handoffs[edge], next.handoffs[next_edge]) {
             (Handoff::Immediate, Handoff::Immediate) | (Handoff::WaitExit, Handoff::WaitExit) => {}
@@ -492,7 +500,7 @@ impl Program {
             || !tracks
                 .iter()
                 .zip(next_tracks)
-                .all(|(old, new)| old.same_definition(new, source, next_source))
+                .all(|(old, new)| old.same_definition(new, sources))
         {
             return false;
         }
@@ -560,6 +568,31 @@ impl Program {
                             curve: None,
                         }]),
                     });
+                }
+                TrackKind::Samples(tracks) => {
+                    for (property, stops) in tracks {
+                        let initial = if track.phase == Phase::Exit {
+                            Some(
+                                candidate
+                                    .channel(generation, track.phase, *property)?
+                                    .current,
+                            )
+                        } else {
+                            None
+                        };
+                        channels.push(BoundChannel {
+                            property: *property,
+                            initial,
+                            frames: stops
+                                .iter()
+                                .map(|&(offset, pose)| PoseStop {
+                                    offset,
+                                    pose,
+                                    curve: None,
+                                })
+                                .collect(),
+                        });
+                    }
                 }
                 TrackKind::Play(tracks) => {
                     for authored in tracks.iter() {
@@ -709,12 +742,7 @@ impl Program {
 }
 
 impl Track {
-    fn same_definition(
-        &self,
-        next: &Self,
-        source: &UiBlueprint,
-        next_source: &UiBlueprint,
-    ) -> bool {
+    fn same_definition(&self, next: &Self, sources: Option<(&UiBlueprint, &UiBlueprint)>) -> bool {
         self.site == next.site
             && self.phase == next.phase
             && self.at == next.at
@@ -728,12 +756,16 @@ impl Track {
                                 let PropExpr::Token(path) = &old.entry.value else {
                                     return true;
                                 };
+                                let Some((source, next_source)) = sources else {
+                                    return false;
+                                };
                                 source.canonical_token(old.entry.span.file_id, path)
                                     == next_source.canonical_token(new.entry.span.file_id, path)
                             })
                         })
                 }
                 (TrackKind::Transition(old), TrackKind::Transition(new)) => old == new,
+                (TrackKind::Samples(old), TrackKind::Samples(new)) => old == new,
                 _ => false,
             }
     }

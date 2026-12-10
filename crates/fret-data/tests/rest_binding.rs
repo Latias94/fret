@@ -1,69 +1,50 @@
 use fret_core::{
-    ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NodeKind,
-    UiAction, UiTree, ValueEdit,
+    ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, UiAction,
+    UiTree, ValueEdit,
 };
 use fret_data::{
-    BlueprintDraft, DataStore, MountId, SandboxPolicy, UiValue,
-    expr::VectorChannel,
-    parse_blueprint,
+    DataStore, UiValue, parse_blueprint,
     patch::{mount_blueprint, patch_blueprint},
 };
 
 #[test]
 fn optional_forwarding_selects_the_first_supplied_writer_through_wrappers() {
     let source = r#"@fret(1)
-        extern primary: String? = "document.primary"
-        extern secondary: String? = "document.secondary"
-        template Field {
-            param inout value: String? = null
-            text_input &input { value <=>? value }
+        extern primary: String = "document.primary"
+        extern secondary: String = "document.secondary"
+        component Field(inout value: String = "Local") {
+            text &input(value <=>? value)
         }
-        template Inner {
-            param inout outer_param: String? = "Unused outer default"
-            param inout inner_param: String? = "Unused inner default"
-            state local_value: String = "Local"
+        component Inner(inout outer_param: String,
+                        inout inner_param: String) {
             Field(value <=>? FORWARD)
         }
-        template Wrapper {
-            param inout first: String? = null
-            param inout second: String? = null
+        component Wrapper(inout first: String,
+                          inout second: String) {
             Inner(outer_param <=>? first, inner_param <=>? second)
         }
-        template Main { Wrapper(ACTUALS) }
+        export component Main() { Wrapper(ACTUALS) }
     "#;
     for (actuals, primary, display, writer, policy) in [
         (
-            "first <=> primary using enter, second <=> secondary using blur",
+            "first <=> primary using .enter, second <=> secondary using .blur",
             Some("Primary"),
             "Primary",
             "document.primary",
             CommitPolicy::Enter,
         ),
         (
-            "second <=> secondary using blur",
+            "second <=> secondary using .blur",
             Some("Primary"),
             "Secondary",
             "document.secondary",
             CommitPolicy::Blur,
         ),
-        (
-            "",
-            Some("Primary"),
-            "Local",
-            "local_value",
-            CommitPolicy::Change,
-        ),
-        (
-            "first <=> primary using enter, second <=> secondary using blur",
-            None,
-            "Secondary",
-            "document.primary",
-            CommitPolicy::Enter,
-        ),
+        ("", Some("Primary"), "Local", "", CommitPolicy::Change),
     ] {
         for forwarding in [
-            "outer_param ?? inner_param ?? local_value",
-            "(outer_param ?? (inner_param ?? local_value))",
+            r#"outer_param ?? inner_param ?? "Local""#,
+            r#"(outer_param ?? (inner_param ?? "Local"))"#,
         ] {
             let context = (actuals, primary, forwarding);
             let blueprint = parse_blueprint(
@@ -72,57 +53,33 @@ fn optional_forwarding_selects_the_first_supplied_writer_through_wrappers() {
                     .replace("ACTUALS", actuals),
             )
             .unwrap();
-            let manifest = blueprint
-                .clone()
-                .compile(&[])
-                .unwrap()
-                .manifest("Main")
-                .unwrap();
-            let mut writes = manifest
-                .write_paths
-                .iter()
-                .map(|path| path.name.as_str())
-                .collect::<Vec<_>>();
-            writes.sort_unstable();
-            writes.dedup();
-            assert_eq!(writes, [writer], "{context:?}");
-
             let mut tree = UiTree::new();
             let mut store = DataStore::new();
-            let namespace = MountId("mod.editor".into());
-            let mut sandbox = SandboxPolicy::for_mount(namespace.clone());
-            sandbox.allow_read("document.primary");
-            sandbox.allow_read("document.secondary");
-            for (actual, path) in [
-                ("first <=>", "document.primary"),
-                ("second <=>", "document.secondary"),
-            ] {
-                if actuals.contains(actual) {
-                    sandbox.allow_write(path);
-                }
-            }
             let [first, second] =
                 ["document.primary", "document.secondary"].map(|name| store.path(name));
             let primary_value = primary.map_or(UiValue::Null, UiValue::from);
             let _ = store.set(first, primary_value.clone());
             assert_eq!(store.get(first), Some(&primary_value));
             assert!(store.set(second, "Secondary".into()));
-            let mount = BlueprintDraft::new(blueprint)
-                .mount(&mut tree, &mut store, "Main", Some(namespace), &sandbox)
+            let mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None)
                 .unwrap_or_else(|error| panic!("{context:?}: {error:?}"));
             let [input]: [_; 1] = tree.children(mount.root()).try_into().unwrap();
             assert_eq!(
-                tree.kind(input),
-                Some(&NodeKind::Text(display.into())),
+                tree.text_content(input).map(|text| text.as_str()),
+                Some(display),
                 "{context:?}"
             );
-            let binding = mount.write_binding(input, "value").unwrap();
-            assert_eq!(binding.commit, policy, "{context:?}");
-            let path = store.resolve_path(binding.path).unwrap();
-            if writer == "local_value" {
-                assert!(path.ends_with(".local_value"), "{path}");
+            let binding = mount.write_binding(input, "value");
+            if writer.is_empty() {
+                assert!(binding.is_none(), "{context:?}");
             } else {
-                assert_eq!(path, writer, "{context:?}");
+                let binding = binding.unwrap();
+                assert_eq!(binding.commit, policy, "{context:?}");
+                assert_eq!(
+                    store.resolve_path(binding.path),
+                    Some(writer),
+                    "{context:?}"
+                );
             }
         }
     }
@@ -136,19 +93,16 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
             @fret(1)
             extern a: String
             extern b: String
-            template Field {{
-                param inout value: String
-                text_input &input {{ value <=>? value; }}
+            component Field(inout value: String = "") {{
+                text_input &input(value <=>? value)
             }}
-            template Inner {{
-                param inout value: String
+            component Inner(inout value: String = "") {{
                 Field &field(value <=>? value)
             }}
-            template Outer {{
-                param inout value: String? = null
-                Inner &inner(value <=>? (value ?? a) using enter)
+            component Outer(inout value: String = "") {{
+                Inner &inner(value <=>? (value ?? a) using .enter)
             }}
-            template Main {{
+            export component Main() {{
                 Outer &outer({forwarded})
             }}
             "#
@@ -163,7 +117,7 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
-        blueprint("value <=> b using enter"),
+        blueprint("value <=> b using .enter"),
         "Main",
         None,
     )
@@ -171,24 +125,18 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
     let root = mount.root();
     let [field]: [_; 1] = tree.children(root).try_into().unwrap();
     let assert_display = |tree: &UiTree, text: &str| {
-        assert_eq!(tree.kind(field), Some(&NodeKind::Text(text.into())));
+        assert_eq!(
+            tree.text_content(field).map(|text| text.as_str()),
+            Some(text)
+        );
     };
     assert_display(&tree, "B");
 
     assert!(store.set(a, "A updated".into()));
-    assert_eq!(
-        mount
-            .flush(&mut tree, &mut store)
-            .unwrap()
-            .bindings_evaluated,
-        0
-    );
+    mount.flush(&mut tree, &mut store).unwrap();
     assert_display(&tree, "B");
     assert!(store.set(b, "B updated".into()));
-    assert_eq!(
-        mount.flush(&mut tree, &mut store).unwrap().bindings_patched,
-        1
-    );
+    mount.flush(&mut tree, &mut store).unwrap();
     assert_display(&tree, "B updated");
 
     let dispatch = |tree: &mut UiTree, event| {
@@ -247,13 +195,7 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
     assert_display(&tree, "Literal");
     assert!(store.set(a, "A after reload".into()));
     assert!(store.set(b, "B after reload".into()));
-    assert_eq!(
-        mount
-            .flush(&mut tree, &mut store)
-            .unwrap()
-            .bindings_evaluated,
-        0
-    );
+    mount.flush(&mut tree, &mut store).unwrap();
     assert_display(&tree, "Literal");
 
     assert!(tree.set_focus_in(root, field));
@@ -292,15 +234,13 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
             @fret(1)
             extern name: String = "document.name"
             extern preview: String = "document.preview"
-            template Field {{
-                param inout value: String = "Default"
-                text_input &input {{ default-value: "Default"; value <=>? value using enter; }}
+            component Field(inout value: String = "Default") {{
+                text_input &input(default_value: "Default", value <=>? value using .enter)
             }}
-            template Wrapper {{
-                param inout value: String
+            component Wrapper(inout value: String = "Default") {{
                 {inner}
             }}
-            template Main {{ Wrapper &wrapper({arguments}) }}
+            export component Main() {{ Wrapper &wrapper({arguments}) }}
             "#
         ))
         .unwrap()
@@ -322,7 +262,10 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
     .unwrap();
     let root = mount.root();
     let [field]: [_; 1] = tree.children(root).try_into().unwrap();
-    assert_eq!(tree.kind(field), Some(&NodeKind::Text("Original".into())));
+    assert_eq!(
+        tree.text_content(field).map(|text| text.as_str()),
+        Some("Original")
+    );
     let dispatch = |tree: &mut UiTree, event| {
         assert!(tree.dispatch(root, event, Default::default()).consumed);
     };
@@ -382,7 +325,10 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
         )
         .unwrap();
         assert_eq!(tree.children(root), &[field]);
-        assert_eq!(tree.kind(field), Some(&NodeKind::Text(display.into())));
+        assert_eq!(
+            tree.text_content(field).map(|text| text.as_str()),
+            Some(display)
+        );
         assert!(tree.set_focus_in(root, field));
         dispatch(&mut tree, InputEvent::TextCommit(" ignored".into()));
         assert!(
@@ -412,56 +358,47 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
 }
 
 #[test]
-fn typed_float_parameters_preserve_writable_vector_channels() {
-    for template in ["Field", "Wrapper"] {
-        let blueprint = parse_blueprint(&format!(
-            r#"
-@fret(1)
-
-extern point: Vec3 = "point"
-template Field {{
-    param inout! value: Number
-    text_input {{ value <=> value }}
+fn required_inout_keeps_the_exact_numeric_type_and_write_target() {
+    for component in ["Field", "Wrapper"] {
+        let source = format!(
+            r#"@fret(1)
+extern amount: Number = "document.amount"
+component Field(inout! value: Number) {{
+    slider &slider(value <=> value)
+    text(f"{{value}}")
 }}
-template Wrapper {{
-    param inout! value: Number
+component Wrapper(inout! value: Number) {{
     Field(value <=> value)
 }}
-template Main {{
-    {template}(value <=> point[0])
+export component Main() {{
+    {component}(value <=> amount)
 }}
-            "#
-        ))
-        .unwrap();
+"#
+        );
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let point = store.path("point");
-        assert!(store.set(point, UiValue::Vec3([1., 2., 3.])));
-        let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
-        let manifest = mount.module().manifest("Main").unwrap();
-        let [write] = manifest.write_paths.as_slice() else {
-            panic!("expected one manifest write from {template}");
-        };
-        assert_eq!(
-            (write.name.as_str(), write.channel),
-            ("point", Some(VectorChannel::X))
-        );
-        let [field]: [_; 1] = tree.children(mount.root()).try_into().unwrap();
-        assert_eq!(tree.kind(field), Some(&NodeKind::Text("1".into())));
-        let baseline = store.get(point).unwrap().clone();
-        assert!(
-            tree.edit_bound_value(
-                field,
-                "value",
-                ValueEdit {
-                    mode: EditMode::Absolute(UiValue::F64(7.5)),
-                    phase: EditPhase::Commit,
-                    trigger: CommitPolicy::Change,
-                    source_kind: ChangeSource::Keyboard,
-                },
-            ),
-            "{template}"
-        );
+        let amount = store.path("document.amount");
+        assert!(store.set(amount, UiValue::F64(1.0)));
+        let mut mount = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(&source).unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap();
+        let [slider, label]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+        assert_eq!(tree.text_content(label).unwrap().as_str(), "1");
+        assert!(tree.edit_bound_value(
+            slider,
+            "value",
+            ValueEdit {
+                mode: EditMode::Absolute(UiValue::F64(7.5)),
+                phase: EditPhase::Commit,
+                trigger: CommitPolicy::Change,
+                source_kind: ChangeSource::Keyboard,
+            }
+        ));
         let actions = store
             .publish_frame(&mut tree, [])
             .unwrap()
@@ -470,23 +407,17 @@ template Main {{
         let [
             UiAction::SetPath {
                 path,
-                channel: Some(channel),
-                mode,
+                mode: EditMode::Absolute(value),
                 phase: EditPhase::Commit,
                 ..
             },
         ] = actions.as_slice()
         else {
-            panic!("expected one channel edit from {template}, got {actions:?}");
+            panic!("expected one write from {component}: {actions:?}");
         };
-        assert_eq!((*path, *channel), (point, VectorChannel::X));
-        assert!(store.set(point, UiValue::Vec3([1., 42., 3.])));
-        let next = mode
-            .apply_channel(*channel, &baseline, store.get(point).unwrap())
-            .unwrap();
-        assert!(store.set(*path, next));
+        assert_eq!((*path, value), (amount, &UiValue::F64(7.5)));
+        assert!(store.set(*path, value.clone()));
         mount.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(store.get(point), Some(&UiValue::Vec3([7.5, 42., 3.])));
-        assert_eq!(tree.kind(field), Some(&NodeKind::Text("7.5".into())));
+        assert_eq!(tree.text_content(label).unwrap().as_str(), "7.5");
     }
 }

@@ -1,101 +1,90 @@
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use fret_core::{
-    ActiveInputDevice, ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, InputEvent,
-    NodeId, NodeKind, SeatId, UiAction, UiTree, ValueEdit,
+    ActiveInputDevice, ChangeReason, ChangeSource, CommitPolicy, CoreEditProposal, EditMode,
+    EditPhase, EventKind, FocusMode, InputEvent, NodeId, NodeKind, SeatId, TransactionId, UiAction,
+    UiTree, WriterAuthority,
+    behaviors::ControllerGlyphFamily,
+    layout::{Direction, DisplayMode, ViewportMetrics},
 };
 use fret_data::expr::VectorChannel;
+use fret_data::frame::SettlementOutcome;
+use fret_data::i18n::{InputPrompt, L10nRequest, Localizer};
+use fret_data::omega::{OmegaBundle, OmegaMountOptions};
 use fret_data::patch::{
-    MountOptions, MountedBlueprint, VirtualRowPool, mount_blueprint, patch_blueprint,
+    CompiledModule, MountOptions, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowSize,
+    patch_blueprint,
 };
-use fret_data::{
-    ActionPermission, BlueprintDraft, DataStore, MountId, SandboxLimit, SandboxPolicy, UiValue,
-    ValidationKind, parse_blueprint,
-};
+use fret_data::{DataStore, PathOrigin, SurfaceEnvironment, UiValue, ValueKey, parse_blueprint};
 
-fn compiled(source: &str) -> std::sync::Arc<fret_data::patch::CompiledModule> {
+fn compiled(source: &str) -> Arc<CompiledModule> {
     parse_blueprint(source).unwrap().compile(&[]).unwrap()
 }
 
-fn find(tree: &UiTree, root: NodeId, key: &str) -> NodeId {
-    let mut work = vec![root];
-    while let Some(node) = work.pop() {
-        if tree.key(node) == Some(key) {
-            return node;
-        }
-        work.extend(tree.children(node));
-    }
-    panic!("missing {key}");
-}
-
-fn record(fields: &[(&str, UiValue)]) -> UiValue {
-    UiValue::from(BTreeMap::from_iter(
-        fields
-            .iter()
-            .map(|(name, value)| ((*name).into(), value.clone())),
-    ))
-}
-
-fn row(key: i64) -> UiValue {
-    record(&[
-        ("id", key.into()),
-        ("children", vec![record(&[("id", 7_i64.into())])].into()),
-    ])
+fn text(tree: &UiTree, node: NodeId) -> &str {
+    tree.text_content(node).unwrap().as_str()
 }
 
 #[test]
 fn hierarchical_instances_migrate_by_typed_ancestry_and_retire_on_destroy() {
-    let source = r#"
-        @fret(1)
-
-        template Child {
-            state draft: String = "new"
-            text &draft {
-                key: "draft"
-                value: draft
-            }
-        }
-        template Parent {
-            param items: List<Value> = fallback
-            box &parent {
-                for child in (items) key (child.id) {
-                    Child &child()
-                }
-            }
-        }
-        template Main {
-            for row in (rows) key (row.id) {
-                Parent &parent(items: row.children)
-            }
-        }
-    "#;
+    let source = r#"@fret(1)
+extern readonly rows: List<Int>
+component Child(id: Int) {
+    state draft: String = "new"
+    row {
+        text(f"{draft}")
+        button { on click => set draft = f"edited {id}" }
+    }
+}
+component Parent(id: Int, items: List<Int> = [7]) {
+    col {
+        for child in items key child { Child &child(id: id) }
+    }
+}
+export component Main() {
+    col &rows {
+        for id in rows key id { Parent &parent(id: id) }
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let rows = store.path("rows");
-    assert!(store.set(rows, vec![row(1), row(2)].into()));
-    let mut mount = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
-    let current = |tree: &UiTree, mount: &MountedBlueprint| {
-        tree.children(mount.root())
+    assert!(store.set(rows, vec![1_i64.into(), 2_i64.into()].into()));
+    let mut mount = compiled(source)
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let container = mount.named_node("rows").unwrap();
+    let drafts = |tree: &UiTree| {
+        tree.children(container)
             .iter()
-            .map(|&parent| mount.instance(find(tree, parent, "draft")).unwrap())
+            .map(|&parent| {
+                let child = tree.children(parent)[0];
+                let [label, button] = tree.children(child) else {
+                    panic!("missing editor")
+                };
+                (*label, *button)
+            })
             .collect::<Vec<_>>()
     };
-    let original = current(&tree, &mount);
+    let original = drafts(&tree);
+    assert_eq!(original.len(), 2);
     assert_ne!(original[0], original[1]);
-    let retired_path = mount.local_path(original[0], "draft").unwrap();
-    assert!(mount.set_local(&mut store, original[0], "draft", "first".into()));
-    assert!(mount.set_local(&mut store, original[1], "draft", "second".into()));
-    assert!(store.set(rows, vec![row(2), row(1)].into()));
+    for &(label, button) in &original {
+        assert_eq!(text(&tree, label), "new");
+        assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+    }
+    store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    assert_eq!(text(&tree, original[0].0), "edited 1");
+    assert_eq!(text(&tree, original[1].0), "edited 2");
+
+    assert!(store.set(rows, vec![2_i64.into(), 1_i64.into()].into()));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(current(&tree, &mount), [original[1], original[0]]);
-    let moved = format!("// Insert lines before every declaration.\n\n{source}");
+    assert_eq!(drafts(&tree), [original[1], original[0]]);
+    let moved = source.replace(
+        "extern readonly rows",
+        "// Insert a line before the declarations.\nextern readonly rows",
+    );
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -103,41 +92,29 @@ fn hierarchical_instances_migrate_by_typed_ancestry_and_retire_on_destroy() {
         parse_blueprint(&moved).unwrap(),
     )
     .unwrap();
-    assert_eq!(current(&tree, &mount), [original[1], original[0]]);
-    let bad = moved.replace("text &draft", "if (1) { box }\n            text &draft");
-    assert!(
-        patch_blueprint(
-            &mut tree,
-            &mut store,
-            &mut mount,
-            parse_blueprint(&bad).unwrap()
-        )
-        .is_err()
+    assert_eq!(drafts(&tree), [original[1], original[0]]);
+    let invalid = moved.replace(
+        "text(f\"{draft}\")",
+        "if 1 { row }\n        text(f\"{draft}\")",
     );
-    assert_eq!(
-        mount.get_local(&store, original[0], "draft"),
-        Some(&"first".into())
-    );
-    assert_eq!(
-        mount.get_local(&store, original[1], "draft"),
-        Some(&"second".into())
-    );
-    assert!(store.set(rows, vec![row(2)].into()));
+    assert!(parse_blueprint(&invalid).is_err());
+    assert_eq!(text(&tree, original[0].0), "edited 1");
+    assert_eq!(text(&tree, original[1].0), "edited 2");
+
+    assert!(store.set(rows, vec![2_i64.into()].into()));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(mount.local_path(original[0], "draft"), None);
-    assert_eq!(store.get(retired_path), None);
-    assert!(!mount.set_local(&mut store, original[0], "draft", "zombie".into()));
-    assert!(store.set(rows, vec![row(2), row(1)].into()));
+    assert!(tree.kind(original[0].0).is_none());
+    assert!(!tree.trigger(original[0].1, &EventKind::Click, ChangeSource::Mouse));
+    assert!(store.set(rows, vec![2_i64.into(), 1_i64.into()].into()));
     mount.flush(&mut tree, &mut store).unwrap();
-    let revived = current(&tree, &mount);
+    let revived = drafts(&tree);
     assert_eq!(revived[0], original[1]);
     assert_ne!(revived[1], original[0]);
-    assert_eq!(
-        mount.get_local(&store, revived[1], "draft"),
-        Some(&"new".into())
-    );
-    let revised = moved.replace("draft: String = \"new\"", "draft: Int = 3");
-    let previous = mount.local_path(revived[0], "draft").unwrap();
+    assert_eq!(text(&tree, revived[1].0), "new");
+
+    let revised = moved
+        .replace("draft: String = \"new\"", "draft: Int = 3")
+        .replace("set draft = f\"edited {id}\"", "set draft = id");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -145,133 +122,100 @@ fn hierarchical_instances_migrate_by_typed_ancestry_and_retire_on_destroy() {
         parse_blueprint(&revised).unwrap(),
     )
     .unwrap();
-    assert_eq!(current(&tree, &mount), revived);
-    assert_eq!(
-        mount.get_local(&store, revived[0], "draft"),
-        Some(&3_i64.into())
-    );
-    assert_eq!(store.get(previous), None);
+    assert_eq!(drafts(&tree), revived);
+    assert!(revived.iter().all(|&(label, _)| text(&tree, label) == "3"));
 }
 
 #[test]
 fn a_slot_reused_for_a_different_row_does_not_resurrect_instance_state() {
-    let source = r#"
-        @fret(1)
-
-        template Shell {
-            box {
-                slot body @key("body")
-            }
-        }
-        template Draft {
-            state draft: Int = 1
-            text &draft {
-                key: "draft"
-                value: draft
-            }
-        }
-        template Main {
-            Shell &shell() {
-                slot body {
-                    for row in (rows) key (row.id) {
-                        Draft &editor()
-                    }
-                }
-            }
-        }
-    "#;
+    let source = r#"@fret(1)
+extern readonly rows: List<Int>
+component Shell() { col &body { slot body } }
+component Draft() {
+    state draft: Int = 1
+    row {
+        text(f"{draft}")
+        button { on click => set draft = 9 }
+    }
+}
+export component Main() {
+    Shell &shell() {
+        fill body { for row in rows key row { Draft &editor() } }
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let rows = store.path("rows");
-    assert!(store.set(rows, vec![row(1)].into()));
+    assert!(store.set(rows, vec![1_i64.into()].into()));
     let mut mount = compiled(source)
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
-    let current = |tree: &UiTree, mount: &MountedBlueprint| {
-        mount.instance(find(tree, mount.root(), "draft")).unwrap()
-    };
-    let first = current(&tree, &mount);
-    assert!(mount.set_local(&mut store, first, "draft", 9_i64.into()));
-    for row_key in [2, 1] {
-        assert!(store.set(rows, vec![row(row_key)].into()));
-        mount.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(mount.get_local(&store, first, "draft"), None);
-        let editor = current(&tree, &mount);
-        assert_ne!(editor, first);
-        assert_eq!(
-            mount.get_local(&store, editor, "draft"),
-            Some(&1_i64.into())
-        );
-        assert!(mount.set_local(&mut store, editor, "draft", 11_i64.into()));
+    let shell = mount.named_node("shell").unwrap();
+    let mut retired = None;
+    for key in [1_i64, 2, 1] {
+        if let Some(retired) = retired {
+            assert!(store.set(rows, vec![key.into()].into()));
+            mount.flush(&mut tree, &mut store).unwrap();
+            assert!(!tree.trigger(retired, &EventKind::Click, ChangeSource::Mouse));
+        }
+        let editor = tree.children(shell)[0];
+        let [label, button] = tree.children(editor) else {
+            panic!("missing editor")
+        };
+        let (label, button) = (*label, *button);
+        assert_eq!(text(&tree, label), "1");
+        assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+        store.publish_frame(&mut tree, [&mut mount]).unwrap();
+        assert_eq!(text(&tree, label), "9");
+        retired = Some(button);
     }
 }
 
-const EVENTS: &str = r#"
-    @fret(1)
-
-    extern host_left: Int = "host.left"
-    extern host_right: Int = "host.right"
-    extern host_action: String? = "host.action"
-    template Form {
-        param inout! left: Int
-        param inout! right: Int
-        param save: String? = null
-        state clicks: Int = 0
-        button &save {
-            key: "save"
-            value: "Save"
-            on click => {
-                set clicks = clicks + 1
-                emit write_intent(left, clicks)
-                emit write_intent(right, clicks + 10)
-                emit (save)(clicks)
-            }
-        }
-    }
-    template Main {
-        Form &form(left <=> host_left, right <=> host_right, save: host_action)
-    }
-"#;
-
 #[test]
 fn blocks_stage_local_values_and_supply_one_undo_transaction_for_each_click() {
+    let module = compiled(
+        r#"@fret(1)
+action save(Int)
+extern host_left: Int = "host.left"
+extern host_right: Int = "host.right"
+component Form(inout! left: Int, inout! right: Int) {
+    state clicks: Int = 0
+    button &save {
+        on click => {
+            set clicks = clicks + 1
+            emit write_intent(left, clicks)
+            emit write_intent(right, clicks + 10)
+            emit save(clicks)
+        }
+    }
+}
+export component Main() { Form &save(left <=> host_left, right <=> host_right) }
+"#,
+    );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let [left, right, action] =
-        ["host.left", "host.right", "host.action"].map(|name| store.path(name));
+    let [left, right] = ["host.left", "host.right"].map(|name| store.path(name));
     assert!(store.set(left, 0_i64.into()));
     assert!(store.set(right, 0_i64.into()));
-    assert!(store.set(action, "save".into()));
-    let module = compiled(EVENTS);
     let manifest = module.manifest("Main").unwrap();
-    assert!(
-        manifest
-            .write_paths
-            .iter()
-            .any(|entry| entry.name == "host.left")
-    );
-    assert!(
-        manifest
-            .write_paths
-            .iter()
-            .any(|entry| entry.name == "host.right")
-    );
-    assert!(
-        manifest
-            .read_paths
-            .iter()
-            .any(|entry| entry.name == "clicks" && entry.instance_local)
-    );
-    let mount = module
+    for name in ["host.left", "host.right"] {
+        assert!(manifest.write_paths.iter().any(|entry| entry.name == name));
+    }
+    let mut mount = module
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
-    let save = find(&tree, mount.root(), "save");
+    let save = mount.named_node("save").unwrap();
     let seat = SeatId(4);
-    assert!(tree.set_focus_for_seat(mount.root(), seat, save));
-    for count in [1, 2] {
-        for _ in 0..count {
+    let root = mount.root();
+    let expected_surface = tree.surface_origin(root);
+    tree.set_control_focus_mode(save, Some(FocusMode::All));
+    assert!(tree.set_focus_for_seat(root, seat, save));
+    let mut previous_tx = None;
+    for expected_clicks in [&[1_i64][..], &[2, 3][..]] {
+        for _ in expected_clicks {
             let _ = tree.dispatch(
-                mount.root(),
+                root,
                 InputEvent::Confirm {
                     seat,
                     device: ActiveInputDevice::Gamepad,
@@ -279,17 +223,16 @@ fn blocks_stage_local_values_and_supply_one_undo_transaction_for_each_click() {
                 Default::default(),
             );
         }
-        let actions = store
-            .publish_frame(&mut tree, [])
+        let actions: Vec<_> = store
+            .publish_frame(&mut tree, [&mut mount])
             .unwrap()
             .into_actions()
-            .collect::<Vec<_>>();
-        assert_eq!(actions.len(), count * 3);
-        let mut undo = Vec::<(fret_core::TransactionId, Vec<(fret_data::PathId, UiValue)>)>::new();
-        let (blocks, remainder) = actions.as_chunks::<3>();
-        assert!(remainder.is_empty());
-        for (i, block) in blocks.iter().enumerate() {
-            let expected = if count == 1 { 1 } else { 2 + i as i64 };
+            .collect();
+        assert_eq!(actions.len(), expected_clicks.len() * 3, "{actions:?}");
+        assert_eq!(store.get(left), Some(&0_i64.into()));
+        assert_eq!(store.get(right), Some(&0_i64.into()));
+        let mut undo = Vec::new();
+        for (block, &expected) in actions.as_chunks::<3>().0.iter().zip(expected_clicks) {
             let [
                 UiAction::SetPath {
                     path: a,
@@ -297,51 +240,52 @@ fn blocks_stage_local_values_and_supply_one_undo_transaction_for_each_click() {
                     surface,
                     seat: origin,
                     mode: EditMode::Absolute(UiValue::I64(x)),
+                    phase: EditPhase::Commit,
                     ..
                 },
                 UiAction::SetPath {
                     path: b,
                     tx: second,
+                    surface: rhs_surface,
+                    seat: rhs_seat,
                     mode: EditMode::Absolute(UiValue::I64(y)),
+                    phase: EditPhase::Commit,
                     ..
                 },
                 UiAction::Trigger {
+                    action,
                     tx,
+                    seat: trigger_seat,
+                    surface: trigger_surface,
                     payload: Some(UiValue::I64(arg)),
                     ..
                 },
             ] = block
             else {
-                panic!("{block:?}");
+                panic!("{block:?}")
             };
             assert_eq!(
-                (*a, *b, *surface, *origin, *x, *y, *arg),
-                (
-                    left,
-                    right,
-                    tree.surface_origin(mount.root()),
-                    seat,
-                    expected,
-                    expected + 10,
-                    expected
-                )
+                (*a, *b, *x, *y, *arg),
+                (left, right, expected, expected + 10, expected)
             );
-            assert_eq!(first, second);
-            assert_eq!(first, tx);
-            for (path, next, tx) in [(*a, *x, first), (*b, *y, second)] {
-                if undo.last().is_none_or(|(active, _)| active != tx) {
-                    undo.push((*tx, Vec::new()));
-                }
-                let before = store.get(path).unwrap().clone();
-                undo.last_mut().unwrap().1.push((path, before));
-                assert!(store.set(path, next.into()));
-            }
+            assert_eq!((*first, *second), (*tx, *tx));
+            assert_eq!((*origin, *rhs_seat, *trigger_seat), (seat, seat, seat));
+            assert_eq!(
+                (*surface, *rhs_surface, *trigger_surface),
+                (expected_surface, expected_surface, expected_surface)
+            );
+            assert_ne!(Some(*tx), previous_tx.replace(*tx));
+            assert_eq!(store.action_interner().resolve(*action), Some("save"));
+            undo.push([
+                store.get(left).unwrap().clone(),
+                store.get(right).unwrap().clone(),
+            ]);
+            assert!(store.set(left, (*x).into()));
+            assert!(store.set(right, (*y).into()));
         }
-        assert_eq!(undo.len(), count);
-        for (_, edits) in undo.into_iter().rev() {
-            for (path, before) in edits.into_iter().rev() {
-                assert!(store.set(path, before));
-            }
+        for [a, b] in undo.into_iter().rev() {
+            assert!(store.set(right, b));
+            assert!(store.set(left, a));
         }
     }
     assert_eq!(store.get(left), Some(&0_i64.into()));
@@ -349,226 +293,154 @@ fn blocks_stage_local_values_and_supply_one_undo_transaction_for_each_click() {
 }
 
 #[test]
-fn trailing_denial_and_confirmation_leave_the_entire_block_unpublished() {
+fn only_bound_static_actions_reach_the_host() {
+    let bundle = OmegaBundle::compile_single_module(
+        r#"@fret(1)
+action save(Int) = "editor.save"
+export component Main() { button &save { on click => emit save(7) } }
+"#,
+    )
+    .unwrap();
+    for granted in [false, true] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let actions = if granted { &["editor.save"][..] } else { &[] };
+        let mut mount = bundle
+            .mount(
+                "Main",
+                &mut tree,
+                &mut store,
+                OmegaMountOptions {
+                    actions,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let save = mount.named_node("save").unwrap();
+        assert!(tree.trigger(save, &EventKind::Click, ChangeSource::Mouse));
+        mount.flush(&mut tree, &mut store).unwrap();
+        let batch = store.publish_frame(&mut tree, []).unwrap();
+        assert!(batch.confirmations.is_empty());
+        let actions: Vec<_> = batch.into_actions().collect();
+        if granted {
+            assert!(
+                matches!(actions.as_slice(), [UiAction::Trigger { source, action, payload: Some(UiValue::I64(7)), .. }]
+                if *source == save && store.action_interner().resolve(*action) == Some("editor.save")),
+                "{actions:?}"
+            );
+        } else {
+            assert!(actions.is_empty(), "{actions:?}");
+        }
+    }
+}
+
+#[test]
+fn virtual_row_handlers_keep_state_and_payloads_with_their_own_occupants() {
+    let program = compiled(
+        r#"@fret(1)
+action increment(Int)
+extern readonly rows: VirtualAdapter<Int>
+component Row(start: Int) {
+    state clicks: Int = start
+    row {
+        text(f"{clicks}")
+        button { on click => { set clicks = clicks + 1; emit increment(clicks) } }
+    }
+}
+export component Main() {
+    scroll_view &viewport(w: 100px, h: 36px) {
+        for value, _ in @virtual(rows, extent: 18px, capacity: 2) { Row(start: value) }
+    }
+}
+"#,
+    );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let namespace = MountId("mod.editor".into());
-    let mut policy = SandboxPolicy::for_mount(namespace.clone());
-    for field in ["host.left", "host.right"] {
-        policy.allow_read(field);
-        policy.allow_write(field);
-    }
-    policy.allow_read("host.action");
-    policy.allow_action(
-        "mod.editor.save",
-        ActionPermission {
-            confirmation: Some("Save?".into()),
-        },
-    );
-    let action = store.path("host.action");
-    assert!(store.set(action, "blocked".into()));
-    let draft = BlueprintDraft::new(parse_blueprint(EVENTS).unwrap());
-    let mut mount = draft
-        .mount(
+    let snapshot = VirtualAdapterSnapshot::new(
+        1,
+        1,
+        vec![
+            (ValueKey::U64(1), 10_i64.into()),
+            (ValueKey::U64(2), 20_i64.into()),
+        ],
+        0..2,
+        VirtualRowSize::Fixed(18.0),
+    )
+    .unwrap();
+    let mut adapters = VirtualAdapters::default();
+    adapters.insert("rows", snapshot).unwrap();
+    let mut mount = program
+        .mount_with_virtual_adapters(
             &mut tree,
             &mut store,
             "Main",
-            Some(namespace.clone()),
-            &policy,
+            MountOptions::default(),
+            adapters,
         )
         .unwrap();
-    let button = find(&tree, mount.root(), "save");
-    let local = mount
-        .local_path(mount.instance(button).unwrap(), "clicks")
-        .unwrap();
-    let revision = store.revision(local);
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-    let blocked = store.publish_frame(&mut tree, [&mut mount]).unwrap();
-    assert!(blocked.actions.is_empty() && blocked.confirmations.is_empty());
-    assert!(tree.pending_actions().is_empty());
-    assert_eq!(store.revision(local), revision);
-    assert!(store.set(action, "save".into()));
-    for (approved, expected_actions) in [(false, 0), (true, 3)] {
-        assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-        let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
-        assert!(batch.actions.is_empty());
-        let [request] = batch.confirmations.try_into().unwrap();
-        assert_eq!(request.actions()[0].1, "Save?");
-        assert_eq!(store.revision(local), revision);
-        assert!(store.resolve_confirmation(&tree, request, approved));
-        let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
-        assert_eq!(batch.actions.len(), expected_actions);
-        assert!(batch.confirmations.is_empty());
-    }
-    assert_eq!(store.get(local), Some(&1_i64.into()));
-
-    policy.limits.max_event_ops = 3;
-    let errors = draft
-        .mount(
-            &mut UiTree::new(),
-            &mut DataStore::new(),
-            "Main",
-            Some(namespace),
-            &policy,
-        )
-        .unwrap_err();
+    let viewport = mount.named_node("viewport").unwrap();
+    let [first, second] = tree.children(viewport) else {
+        panic!("expected two visible rows")
+    };
+    let [first_label, first_button] = tree.children(*first) else {
+        panic!("missing first row")
+    };
+    let (first_label, first_button, second_label) =
+        (*first_label, *first_button, tree.children(*second)[0]);
     assert_eq!(
-        errors[0].kind,
-        ValidationKind::Limit(SandboxLimit::EventOps)
+        (text(&tree, first_label), text(&tree, second_label)),
+        ("10", "20")
     );
-}
-
-#[test]
-fn sandboxed_pool_handlers_write_their_own_slot_and_use_the_module_action_grant() {
-    let blueprint = BlueprintDraft::new(
-        parse_blueprint(
-            r#"@fret(1)
-            action increment(Int)
-            template Main { box { key: "rows" } }
-            template Row {
-                state clicks: Int = 0
-                button {
-                    on click => {
-                        set clicks = clicks + 1
-                        emit increment(clicks)
-                    }
-                }
-            }"#,
-        )
-        .unwrap(),
-    );
-    let namespace = MountId("mod.counter".into());
-    let mut policy = SandboxPolicy::for_mount(namespace.clone());
-    policy.allow_action("mod.counter.increment", ActionPermission::default());
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mount = blueprint
-        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
-        .unwrap();
-    let rows = find(&tree, mount.root(), "rows");
-    let mut pool = VirtualRowPool::new(mount.module().clone(), "Row", 2, ["clicks"]);
-    pool.reconcile(
-        &mut tree,
-        &mut store,
-        rows,
-        [(1, &[10.into()][..]), (2, &[20.into()][..])],
-    )
-    .unwrap();
-
-    let button = tree.children(pool.row_mount(&1).unwrap().root())[0];
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-    let actions = store
-        .publish_frame(&mut tree, [])
+    assert!(tree.trigger(first_button, &EventKind::Click, ChangeSource::Mouse));
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mount])
         .unwrap()
         .into_actions()
-        .collect::<Vec<_>>();
-    assert!(matches!(
-        actions.as_slice(),
-        [UiAction::Trigger { action, payload: Some(UiValue::I64(11)), .. }]
-            if store.action_interner().resolve(*action) == Some("mod.counter.increment")
-    ));
-    assert_eq!(
-        store.get(pool.row_path(&1, "clicks").unwrap()),
-        Some(&11.into())
+        .collect();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { action, payload: Some(UiValue::I64(11)), .. }]
+        if store.action_interner().resolve(*action) == Some("increment")),
+        "{actions:?}"
     );
     assert_eq!(
-        store.get(pool.row_path(&2, "clicks").unwrap()),
-        Some(&20.into())
+        (text(&tree, first_label), text(&tree, second_label)),
+        ("11", "20")
     );
-}
-
-#[test]
-fn frame_publication_releases_a_confirmable_handler_only_after_approval() {
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let namespace = MountId("mod.editor".into());
-    let mut policy = SandboxPolicy::for_mount(namespace.clone());
-    for field in ["host.left", "host.right"] {
-        policy.allow_read(field);
-        policy.allow_write(field);
-    }
-    policy.allow_read("host.action");
-    policy.allow_action(
-        "mod.editor.save",
-        ActionPermission {
-            confirmation: Some("Save?".into()),
-        },
-    );
-    let action = store.path("host.action");
-    assert!(store.set(action, "save".into()));
-    let draft = BlueprintDraft::new(parse_blueprint(EVENTS).unwrap());
-    let mut mount = draft
-        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
-        .unwrap();
-    let button = find(&tree, mount.root(), "save");
-    let clicks = mount
-        .local_path(mount.instance(button).unwrap(), "clicks")
-        .unwrap();
-
-    for allow in [false, true] {
-        assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-        let mut batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
-        assert!(batch.actions.is_empty());
-        assert_eq!(store.get(clicks), Some(&0_i64.into()));
-        let request = batch.confirmations.pop().unwrap();
-        assert!(batch.confirmations.is_empty());
-        assert_eq!(request.event().source, button);
-        assert_eq!(request.actions()[0].1, "Save?");
-        assert!(store.resolve_confirmation(&tree, request, allow));
-        let settled = store.publish_frame(&mut tree, [&mut mount]).unwrap();
-        assert!(settled.confirmations.is_empty());
-        assert_eq!(settled.actions.len(), if allow { 3 } else { 0 });
-        assert_eq!(store.get(clicks), Some(&i64::from(allow).into()));
-    }
 }
 
 #[test]
 fn projected_writes_validate_the_staged_row_before_publishing() {
-    let source = r#"
-        @fret(1)
-
-        action save(Value) = "save"
-        state count: Int = 0
-        state rows: List<Value> = seed
-        template Main {
-            for row in (rows) key (row.id) {
-                button &save {
-                    key: "save"
-                    value: "Save"
-                    on click => {
-                        set count = count + 1
-                        set row.details = replacement
-                        emit save(row.details.name)
-                        set row.details.name = "after"
-                        set row.details.name = "after"
-                        emit save(row.details.name)
-                    }
-                }
-            }
+    let source = r#"@fret(1)
+struct Details { name: String }
+struct Row { details: Details }
+extern readonly index: Int
+extern readonly replacement: String
+action save(String)
+export component Main() {
+    state rows: List<Row> = [{ details: { name: "original" } }]
+    out name: String = rows[0].details.name
+    button &save {
+        on click => {
+            set rows[index].details = { name: replacement }
+            emit save(rows[index].details.name)
+            set rows[index].details.name = "after"
+            set rows[index].details.name = "after"
+            emit save(rows[index].details.name)
         }
-    "#;
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let seed = store.path("seed");
+    let index = store.path("index");
     let replacement = store.path("replacement");
-    let details = |name: &str| record(&[("name", name.into())]);
-    let rows = |name: &str| {
-        UiValue::from(vec![record(&[
-            ("id", 1_i64.into()),
-            ("details", details(name)),
-        ])])
-    };
-    assert!(store.set(seed, rows("original")));
+    assert!(store.set(index, 1_i64.into()));
+    assert!(store.set(replacement, "middle".into()));
     let mut mount = compiled(source)
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
-    let save = find(&tree, mount.root(), "save");
-    let count = store
-        .find_path(&mount.namespace().qualify("count"))
-        .unwrap();
-    let local_rows = store.find_path(&mount.namespace().qualify("rows")).unwrap();
-    let revision = store.value_revision();
-
+    let save = mount.named_node("save").unwrap();
+    assert_eq!(mount.output("name"), Some(&"original".into()));
     assert!(tree.trigger(save, &EventKind::Click, ChangeSource::Mouse));
     assert!(
         store
@@ -577,82 +449,79 @@ fn projected_writes_validate_the_staged_row_before_publishing() {
             .actions
             .is_empty()
     );
-    assert_eq!(store.value_revision(), revision);
-    assert_eq!(store.get(count), Some(&0_i64.into()));
-    assert_eq!(store.get(local_rows), Some(&rows("original")));
+    assert_eq!(mount.output("name"), Some(&"original".into()));
 
-    assert!(store.set(replacement, details("middle")));
-    let previous = store.revision(local_rows).unwrap();
+    assert!(store.set(index, 0_i64.into()));
     assert!(tree.trigger(save, &EventKind::Click, ChangeSource::Mouse));
-    let actions = store
+    let actions: Vec<_> = store
         .publish_frame(&mut tree, [&mut mount])
         .unwrap()
         .into_actions()
-        .collect::<Vec<_>>();
+        .collect();
     let [
         UiAction::Trigger {
             payload: Some(first),
+            tx,
             ..
         },
         UiAction::Trigger {
             payload: Some(second),
+            tx: other,
             ..
         },
     ] = actions.as_slice()
     else {
-        panic!("expected both staged reads, got {actions:?}");
+        panic!("expected both staged reads, got {actions:?}")
     };
+    assert_eq!(tx, other);
     assert_eq!(
         (first.as_str(), second.as_str()),
         (Some("middle"), Some("after"))
     );
-    assert_eq!(store.get(count), Some(&1_i64.into()));
-    assert_eq!(store.get(local_rows), Some(&rows("after")));
-    assert_eq!(store.revision(local_rows), Some(previous + 1));
+    assert_eq!(mount.output("name"), Some(&"after".into()));
 }
 
 #[test]
 fn authored_events_read_queued_controls_and_recompute_staged_dependencies_in_order() {
-    let source = r#"
-        @fret(1)
-
-        action after(Int)
-        action before(Int)
-        state base: Int = 1
-        computed twice: Int = base * 2
-        computed derived: Int = twice + 1
-        template Main {
-            button &add {
-                key: "add"
-                on click => {
-                    emit before(derived)
-                    set base = base + 1
-                    emit after(derived)
-                }
-            }
+    let source = r#"@fret(1)
+action before(String)
+action after(String)
+export component Main() {
+    state base: String = "start"
+    computed twice: String = f"{base}/{base}"
+    computed derived: String = f"[{twice}]"
+    out result: String = derived
+    text_input &edit(value <=> base)
+    button &add {
+        on click => {
+            emit before(derived)
+            set base = f"{base}!"
+            emit after(derived)
         }
-    "#;
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = compiled(source)
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
-    let add = find(&tree, mount.root(), "add");
-    let base = store.find_path(&mount.namespace().qualify("base")).unwrap();
-    let derived = store
-        .find_path(&mount.namespace().qualify("derived"))
-        .unwrap();
-    let revision = store.revision(derived);
+    let editor = mount.named_node("edit").unwrap();
+    let add = mount.named_node("add").unwrap();
     let marker = store.action_interner_mut().intern("marker");
-    for value in [10_i64, 20, 30] {
-        tree.emit_path_edit(
-            add,
-            base,
-            EditMode::Absolute(value.into()),
-            EditPhase::Commit,
-            ChangeSource::Keyboard,
-        );
-        if value != 30 {
+    assert_eq!(mount.output("result"), Some(&"[start/start]".into()));
+    for value in ["first", "second", "last"] {
+        assert!(tree.edit_bound_value(
+            editor,
+            "value",
+            fret_core::ValueEdit {
+                mode: EditMode::Absolute(value.into()),
+                phase: EditPhase::Commit,
+                trigger: CommitPolicy::Change,
+                source_kind: ChangeSource::Keyboard,
+            }
+        ));
+        if value != "last" {
             assert!(tree.trigger(add, &EventKind::Click, ChangeSource::Mouse));
             tree.emit_trigger(
                 add,
@@ -663,188 +532,193 @@ fn authored_events_read_queued_controls_and_recompute_staged_dependencies_in_ord
             );
         }
     }
-
     let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
     let samples: Vec<_> = batch
         .actions
         .iter()
-        .map(|action| {
+        .map(|event| {
             let UiAction::Trigger {
                 action,
-                payload: Some(UiValue::I64(value)),
+                payload: Some(value),
                 ..
-            } = &action.action
+            } = &event.action
             else {
-                panic!("{action:?}")
+                panic!("{event:?}")
             };
-            (store.action_interner().resolve(*action).unwrap(), *value)
+            (
+                store.action_interner().resolve(*action).unwrap(),
+                value.as_str().unwrap(),
+            )
         })
         .collect();
     assert_eq!(
         samples,
         [
-            ("before", 21),
-            ("after", 23),
-            ("marker", 10),
-            ("before", 41),
-            ("after", 43),
-            ("marker", 20)
+            ("before", "[first/first]"),
+            ("after", "[first!/first!]"),
+            ("marker", "first"),
+            ("before", "[second/second]"),
+            ("after", "[second!/second!]"),
+            ("marker", "second"),
         ]
     );
-    assert_eq!(store.get(base), Some(&30_i64.into()));
-    assert!(store.revision(derived) > revision);
-    assert_eq!(store.get(derived), Some(&61_i64.into()));
+    assert_eq!(mount.output("result"), Some(&"[last/last]".into()));
 }
 
 #[test]
-fn authored_handlers_observe_only_complete_mounted_local_groups() {
-    use fret_core::{ChangeReason, CoreEditProposal, TransactionId, WriterAuthority};
-    use fret_data::frame::SettlementOutcome;
-
-    let program = compiled(
-        r#"@fret(1)
-        action observe(Bool)
-        state old: Bool = true
-        state next: Bool = false
-        computed one_selected: Bool = old != next
-        template Main {
-            box {
-                box { key: "old" }
-                box { key: "next" }
-                box { key: "observer"; on click => emit observe(one_selected) }
-            }
-        }"#,
+fn host_intents_preserve_the_base_path_and_leave_readback_to_the_host() {
+    let source = r#"@fret(1)
+struct Position { x: Int; y: Int; z: Int }
+extern position: Position = "host.position"
+extern readonly flat: Int = "host.position.x"
+action save()
+export component Main() {
+    text &x(f"{position.x}")
+    text &flat(f"{flat}")
+    button &edit {
+        on click => {
+            emit write_intent(position.x, 7)
+            emit save()
+        }
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("host.position");
+    let flat = store.path("host.position.x");
+    let position = UiValue::from(
+        [
+            ("x", 1_i64.into()),
+            ("y", 2_i64.into()),
+            ("z", 3_i64.into()),
+        ]
+        .into_iter()
+        .map(|(name, value): (&str, UiValue)| (name.into(), value))
+        .collect::<std::collections::BTreeMap<_, _>>(),
     );
+    assert!(store.set(path, position.clone()));
+    assert!(store.set(flat, 99_i64.into()));
+    let module = compiled(source);
+    let writes = module.manifest("Main").unwrap().write_paths;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].name, "host.position");
+    let mut mount = module
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let edit = mount.named_node("edit").unwrap();
+    assert!(tree.trigger(edit, &EventKind::Click, ChangeSource::Mouse));
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect();
+    let [
+        UiAction::SetPath {
+            path: target,
+            mode: EditMode::Absolute(value),
+            phase: EditPhase::Commit,
+            tx: edit_tx,
+            ..
+        },
+        UiAction::Trigger {
+            action,
+            tx: action_tx,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(*target, path);
+    assert_eq!(edit_tx, action_tx);
+    assert_eq!(store.action_interner().resolve(*action), Some("save"));
+    assert_eq!(store.get(path), Some(&position));
+    assert_eq!(store.get(flat), Some(&99_i64.into()));
+    let fields = value.as_object().unwrap();
+    assert_eq!(fields.get("x"), Some(&7_i64.into()));
+    assert_eq!(fields.get("y"), Some(&2_i64.into()));
+    assert_eq!(fields.get("z"), Some(&3_i64.into()));
+    assert!(store.set(path, value.clone()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(text(&tree, mount.named_node("x").unwrap()), "7");
+    assert_eq!(text(&tree, mount.named_node("flat").unwrap()), "99");
+}
+
+#[test]
+fn local_edit_groups_apply_together_or_retire_with_a_peer() {
     for retire in [false, true] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let mut mount = program
-            .mount(&mut tree, &mut store, "Main", MountOptions::default())
-            .unwrap();
-        let root = mount.root();
-        let [old, next, observer] = ["old", "next", "observer"].map(|key| find(&tree, root, key));
+        let root = tree.spawn(NodeKind::Box, Default::default());
+        let [old, next] = std::array::from_fn(|_| {
+            let node = tree.spawn(NodeKind::Box, Default::default());
+            tree.append_child(root, node).unwrap();
+            node
+        });
         let [old_path, next_path] =
-            ["old", "next"].map(|name| store.find_path(&mount.namespace().qualify(name)).unwrap());
+            ["old", "next"].map(|name| store.path_with_origin(name, PathOrigin::Local));
+        assert!(store.set(old_path, true.into()));
+        assert!(store.set(next_path, false.into()));
         let tx = TransactionId::allocate();
-        let queue = |tree: &mut UiTree, node, path, phase, value| {
+        for (node, path, before) in [(old, old_path, true), (next, next_path, false)] {
             let occupant = tree.occupant_id(node).unwrap();
-            let mut proposal = CoreEditProposal::absolute(
-                tx,
-                phase,
-                UiValue::Bool(value),
-                ChangeReason::TriggerToggle,
-                SeatId::PRIMARY,
-                tree.surface_origin(root),
-            )
-            .with_occupant(occupant);
-            proposal.writer = Some(WriterAuthority::MountedLocalPath(path));
-            proposal.address_revision = store.revision(path);
-            assert!(tree.queue_path_proposal(
-                occupant,
-                path,
-                None,
-                ChangeSource::Keyboard,
-                proposal,
-                phase == EditPhase::Commit
-            ));
-        };
-        queue(&mut tree, old, old_path, EditPhase::Begin, true);
-        queue(&mut tree, old, old_path, EditPhase::Commit, false);
-        assert!(tree.trigger(observer, &EventKind::Click, ChangeSource::Keyboard));
-        queue(&mut tree, next, next_path, EditPhase::Begin, false);
-        queue(&mut tree, next, next_path, EditPhase::Commit, true);
-        assert!(tree.trigger(observer, &EventKind::Click, ChangeSource::Keyboard));
+            for (phase, value) in [(EditPhase::Begin, before), (EditPhase::Commit, !before)] {
+                let mut proposal = CoreEditProposal::absolute(
+                    tx,
+                    phase,
+                    value.into(),
+                    ChangeReason::TriggerToggle,
+                    SeatId::PRIMARY,
+                    tree.surface_origin(root),
+                )
+                .with_occupant(occupant);
+                proposal.writer = Some(WriterAuthority::MountedLocalPath(path));
+                proposal.address_revision = store.revision(path);
+                assert!(tree.queue_path_proposal(
+                    occupant,
+                    path,
+                    None,
+                    ChangeSource::Keyboard,
+                    proposal,
+                    phase == EditPhase::Commit
+                ));
+            }
+        }
         if retire {
             assert!(tree.retire_occupant(next).is_some());
         }
-
-        let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
-        assert_eq!(batch.actions.len(), 2);
-        assert!(batch.actions.iter().all(|event| matches!(
-            &event.action,
-            UiAction::Trigger {
-                payload: Some(UiValue::Bool(true)),
-                ..
-            }
-        )));
+        let batch = store.publish_frame(&mut tree, []).unwrap();
+        assert!(batch.actions.is_empty());
         assert_eq!(store.get(old_path), Some(&UiValue::Bool(retire)));
         assert_eq!(store.get(next_path), Some(&UiValue::Bool(!retire)));
         if retire {
             let [survivor] = batch.settlements.as_slice() else {
-                panic!("expected one surviving receipt, got {batch:?}");
+                panic!("expected one receipt, got {batch:?}")
             };
             assert_eq!(survivor.occupant.node, old);
             assert_eq!(survivor.outcome, SettlementOutcome::Retired);
         } else {
             assert_eq!(batch.settlements.len(), 2);
-            assert!(batch.settlements.iter().all(|receipt| {
-                receipt.tx == tx && matches!(receipt.outcome, SettlementOutcome::Applied { .. })
-            }));
+            assert!(batch.settlements.iter().all(|receipt| receipt.tx == tx
+                && matches!(receipt.outcome, SettlementOutcome::Applied { .. })));
         }
     }
 }
 
 #[test]
-fn flat_keys_and_vector_channels_share_a_manifest_and_merge_only_the_edited_axis() {
-    let source = r#"
-        @fret(1)
-
-        extern model_pos: Vec3 = "model.pos"
-        extern model_pos_x: Int = "model.pos.x"
-        template Main {
-            text &flat {
-                key: "flat"
-                value: model_pos_x
-            }
-            text &channel {
-                key: "channel"
-                value: model_pos[0]
-            }
-            text_input &edit {
-                key: "edit"
-                value <=> model_pos.y
-            }
-        }
-    "#;
-    let module = compiled(source);
-    let manifest = module.manifest("Main").unwrap();
-    assert!(
-        manifest
-            .read_paths
-            .iter()
-            .any(|path| path.name == "model.pos.x" && path.channel.is_none())
-    );
-    assert!(
-        manifest
-            .read_paths
-            .iter()
-            .any(|path| path.name == "model.pos" && path.channel == Some(VectorChannel::X))
-    );
-    assert!(
-        manifest
-            .write_paths
-            .iter()
-            .any(|path| path.name == "model.pos" && path.channel == Some(VectorChannel::Y))
-    );
+fn vector_channel_edits_merge_only_the_edited_axis_in_the_host_store() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let [pos, flat] = ["model.pos", "model.pos.x"].map(|name| store.path(name));
+    let pos = store.path("model.pos");
+    let flat = store.path("model.pos.y");
     assert!(store.set(pos, UiValue::Vec3([1., 2., 3.])));
     assert!(store.set(flat, 99_i64.into()));
-    let mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    assert_eq!(
-        tree.kind(find(&tree, mount.root(), "flat")),
-        Some(&NodeKind::Text("99".into()))
-    );
-    assert_eq!(
-        tree.kind(find(&tree, mount.root(), "channel")),
-        Some(&NodeKind::Text("1".into()))
-    );
-    let node = find(&tree, mount.root(), "edit");
-    let mut baseline = UiValue::Null;
-    let mut transaction = None;
+    let root = tree.spawn(NodeKind::Box, Default::default());
+    let occupant = tree.occupant_id(root).unwrap();
+    let tx = TransactionId::allocate();
+    let channel = VectorChannel::Y;
+    let baseline = store.get(pos).unwrap().clone();
     for (phase, value) in [
         (EditPhase::Begin, 2.),
         (EditPhase::Live, 7.),
@@ -853,387 +727,346 @@ fn flat_keys_and_vector_channels_share_a_manifest_and_merge_only_the_edited_axis
         if phase == EditPhase::Cancel {
             assert!(store.set(pos, UiValue::Vec3([42., 7., 3.])));
         }
-        assert!(tree.edit_bound_value(
-            node,
-            "value",
-            ValueEdit {
-                mode: EditMode::Absolute(UiValue::F64(value)),
-                phase,
-                trigger: CommitPolicy::Change,
-                source_kind: ChangeSource::Mouse
-            }
+        let proposal = CoreEditProposal::absolute(
+            tx,
+            phase,
+            UiValue::F64(value),
+            ChangeReason::Drag,
+            SeatId::PRIMARY,
+            tree.surface_origin(root),
+        )
+        .with_occupant(occupant);
+        assert!(tree.queue_path_proposal(
+            occupant,
+            pos,
+            Some(channel),
+            ChangeSource::Mouse,
+            proposal,
+            false
         ));
-        let actions = store
+        let actions: Vec<_> = store
             .publish_frame(&mut tree, [])
             .unwrap()
             .into_actions()
-            .collect::<Vec<_>>();
+            .collect();
         let [
             UiAction::SetPath {
                 path,
-                channel: Some(channel),
+                channel: Some(axis),
                 phase: actual,
-                tx,
+                tx: origin,
                 mode,
                 ..
             },
         ] = actions.as_slice()
         else {
-            panic!("{actions:?}");
+            panic!("{actions:?}")
         };
-        assert_eq!((*path, *channel, *actual), (pos, VectorChannel::Y, phase));
-        assert_eq!(*tx, *transaction.get_or_insert(*tx));
-        let latest = store.get(pos).unwrap();
-        match phase {
-            EditPhase::Begin => baseline = latest.clone(),
-            EditPhase::Live => {
-                let next = mode.apply_channel(*channel, &baseline, latest).unwrap();
-                assert!(store.set(pos, next));
-            }
-            EditPhase::Cancel => {
-                let next = channel
-                    .merge(latest, &channel.project(&baseline).unwrap())
-                    .unwrap();
-                assert!(store.set(pos, next));
-            }
-            _ => unreachable!(),
-        }
+        assert_eq!((*path, *axis, *actual, *origin), (pos, channel, phase, tx));
+        let current = store.get(pos).unwrap();
+        let next = match phase {
+            EditPhase::Begin => continue,
+            EditPhase::Live => mode.apply_channel(channel, &baseline, current).unwrap(),
+            EditPhase::Cancel => channel
+                .merge(current, &channel.project(&baseline).unwrap())
+                .unwrap(),
+            EditPhase::Commit => unreachable!(),
+        };
+        assert!(store.set(pos, next));
+        assert_eq!(store.get(flat), Some(&99_i64.into()));
     }
     assert_eq!(store.get(pos), Some(&UiValue::Vec3([42., 2., 3.])));
 }
 
 #[test]
-fn vector_write_intent_uses_the_base_permission_and_rejects_a_followup_host_read() {
+fn readonly_inout_keeps_its_projection_and_writable_inout_routes_to_the_host() {
+    let program = compiled(
+        r#"@fret(1)
+extern title: String = "host.title"
+component Edit(inout value: String = "local") {
+    row {
+        text &label(value)
+        text &field(value <=>? value using .enter)
+        button &save { on click => emit write_intent(value, "after") }
+    }
+}
+export component Main() {
+    Edit &controlled(value <=> title)
+    Edit &readonly(value: "fixed")
+}
+"#,
+    );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = r#"
-        @fret(1)
-
-        action save() = "save"
-        extern host_position: Vec3 = "host.position"
-        extern host_position_x: Int = "host.position.x"
-        template Edit {
-            param inout! position: Vec3
-            button &edit {
-                key: "edit"
-                on click => {
-                    emit write_intent(position[0], 7)
-                    emit save()
-                }
-            }
-        }
-        template Main {
-            Edit(position <=> host_position)
-        }
-    "#;
-    let namespace = MountId("mod.editor".into());
-    let mut policy = SandboxPolicy::for_mount(namespace.clone());
-    policy.allow_read("host.position");
-    policy.allow_read("host.position.x");
-    policy.allow_write("host.position");
-    policy.allow_action("mod.editor.save", ActionPermission::default());
-    let path = store.path("host.position");
-    assert!(store.set(path, UiValue::Vec3([1., 2., 3.])));
-    let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
-    let mut mount = draft
-        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+    let title = store.path("host.title");
+    assert!(store.set(title, "before".into()));
+    let mut mount = program
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
-    let button = find(&tree, mount.root(), "edit");
-    let writes = mount.module().manifest("Main").unwrap().write_paths;
-    assert!(
-        writes
-            .iter()
-            .any(|entry| entry.name == "host.position" && entry.channel == Some(VectorChannel::X))
+    let [controlled, readonly] =
+        ["controlled", "readonly"].map(|handle| mount.named_node(handle).unwrap());
+    let children = |tree: &UiTree, parent| {
+        let [label, field, button] = tree.children(parent) else {
+            panic!("missing form")
+        };
+        (*label, *field, *button)
+    };
+    let (label, field, button) = children(&tree, controlled);
+    let (fixed, readonly_field, readonly_button) = children(&tree, readonly);
+    assert_eq!(
+        (text(&tree, label), text(&tree, fixed)),
+        ("before", "fixed")
     );
-    assert!(!writes.iter().any(|entry| entry.name == "host.position.x"));
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-    let actions = store
-        .publish_frame(&mut tree, [])
-        .unwrap()
-        .into_actions()
-        .collect::<Vec<_>>();
-    assert!(
-        matches!(actions.as_slice(), [UiAction::SetPath { path: base, channel: Some(VectorChannel::X), phase: EditPhase::Commit,
-        mode: EditMode::Absolute(UiValue::I64(7)), .. }, UiAction::Trigger { .. }] if *base == path)
-    );
-    let conflicting = source
-        .replace("action save()", "action save(Number)")
-        .replace("emit save()", "emit save(position.y)");
-    let error = patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mount,
-        parse_blueprint(&conflicting).unwrap(),
-    )
-    .unwrap_err();
-    assert!(error.message.contains("reads a host path after writing it"));
-    assert_eq!(find(&tree, mount.root(), "edit"), button);
+    let binding = mount.write_binding(field, "value").unwrap();
+    assert_eq!((binding.path, binding.commit), (title, CommitPolicy::Enter));
+    assert!(mount.write_binding(readonly_field, "value").is_none());
+    assert!(tree.trigger(readonly_button, &EventKind::Click, ChangeSource::Mouse));
     assert!(
         store
-            .publish_frame(&mut tree, [])
+            .publish_frame(&mut tree, [&mut mount])
             .unwrap()
             .actions
             .is_empty()
     );
-    assert_eq!(store.get(path), Some(&UiValue::Vec3([1., 2., 3.])));
+
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect();
+    let [
+        UiAction::SetPath {
+            path,
+            channel: None,
+            mode: EditMode::Absolute(value),
+            phase: EditPhase::Commit,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(*path, title);
+    assert_eq!(value.as_str(), Some("after"));
+    assert_eq!(store.get(title), Some(&"before".into()));
+    assert_eq!(text(&tree, label), "before");
+    assert!(store.set(title, value.clone()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!((text(&tree, label), text(&tree, fixed)), ("after", "fixed"));
 }
 
 #[test]
-fn trigger_payload_distinguishes_omission_explicit_null_and_null_target() {
+fn trigger_payload_distinguishes_omission_explicit_null_and_full_width_integer() {
+    let source = r#"@fret(1)
+action save(String?)
+action save_counter(u64)
+action save_without_payload()
+extern readonly payload: String? = "host.payload"
+export component Main() {
+    button &absent { on click => emit save_without_payload() }
+    button &literal { on click => emit save(null) }
+    button &dynamic { on click => emit save(payload) }
+    button &value { on click => emit save_counter(18446744073709551615u64) }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let payload = store.path("host.payload");
-    let target = store.path("host.action");
     assert!(store.set(payload, "before".into()));
     assert!(store.set(payload, UiValue::Null));
-    assert!(store.set(target, "save".into()));
-    assert!(store.set(target, UiValue::Null));
-    let source = r#"
-        @fret(1)
-
-        action save(Value?)
-        action save_without_payload()
-        extern host_payload: String? = "host.payload"
-        extern host_action: String? = "host.action"
-        template Main {
-            button &absent {
-                key: "absent"
-                on click => emit save_without_payload()
-            }
-            button &literal {
-                key: "literal"
-                on click => emit save(null)
-            }
-            button &dynamic {
-                key: "dynamic"
-                on click => emit save(host_payload)
-            }
-            button &value {
-                key: "value"
-                on click => emit save(18446744073709551615u64)
-            }
-            button &no_target {
-                key: "no_target"
-                on click => emit (host_action)(null)
-            }
-            button &emit_absent {
-                key: "emit_absent"
-                on click => {
-                    emit save_without_payload()
-                }
-            }
-            button &emit_literal {
-                key: "emit_literal"
-                on click => {
-                    emit save(null)
-                }
-            }
-            button &emit_dynamic {
-                key: "emit_dynamic"
-                on click => {
-                    emit save(host_payload)
-                }
-            }
-            button &emit_value {
-                key: "emit_value"
-                on click => {
-                    emit save(18446744073709551615u64)
-                }
-            }
-            button &emit_no_target {
-                key: "emit_no_target"
-                on click => {
-                    emit (host_action)(null)
-                }
-            }
-        }
-    "#;
-    let mount = compiled(source)
+    let mut mount = compiled(source)
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
-    for (id, expected) in [
-        ("absent", None),
-        ("literal", Some(UiValue::Null)),
-        ("dynamic", Some(UiValue::Null)),
-        ("value", Some(UiValue::U64(u64::MAX))),
-        ("emit_absent", None),
-        ("emit_literal", Some(UiValue::Null)),
-        ("emit_dynamic", Some(UiValue::Null)),
-        ("emit_value", Some(UiValue::U64(u64::MAX))),
+    for (handle, expected_action, expected_payload) in [
+        ("absent", "save_without_payload", None),
+        ("literal", "save", Some(UiValue::Null)),
+        ("dynamic", "save", Some(UiValue::Null)),
+        ("value", "save_counter", Some(UiValue::U64(u64::MAX))),
     ] {
-        let node = find(&tree, mount.root(), id);
-        let _ = tree.trigger(node, &EventKind::Click, ChangeSource::Programmatic);
+        let node = mount.named_node(handle).unwrap();
+        assert!(tree.trigger(node, &EventKind::Click, ChangeSource::Programmatic));
+        let actions: Vec<_> = store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .into_actions()
+            .collect();
         assert!(
-            matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { payload, .. }] if payload == &expected),
-            "{id}"
-        );
-    }
-    for id in ["no_target", "emit_no_target"] {
-        let node = find(&tree, mount.root(), id);
-        let _ = tree.trigger(node, &EventKind::Click, ChangeSource::Programmatic);
-        assert!(
-            store
-                .publish_frame(&mut tree, [])
-                .unwrap()
-                .actions
-                .is_empty(),
-            "{id}"
+            matches!(actions.as_slice(), [UiAction::Trigger { action, payload, .. }]
+            if store.action_interner().resolve(*action) == Some(expected_action) && payload == &expected_payload),
+            "{handle}: {actions:?}"
         );
     }
 }
 
+const INPUT_SEATS: &str = r#"@fret(1)
+action save()
+export component Main() {
+    col &primary { button &primary_save { on click => emit save() } }
+    col &player @input_seat(.player) { button &player_save { on click => emit save() } }
+    rich_text &primary_prompt(input_prompt(save))
+    rich_text &player_prompt(input_prompt(save, seat: .player))
+}
+"#;
+
+struct Prompts;
+
+impl Localizer for Prompts {
+    fn revision(&self) -> u64 {
+        0
+    }
+
+    fn locale(&self) -> &str {
+        "en"
+    }
+
+    fn direction(&self) -> Direction {
+        Direction::Ltr
+    }
+
+    fn format(&self, _: &L10nRequest<'_>, _: &mut String) -> bool {
+        false
+    }
+
+    fn input_prompt(&self, action: &str, family: &str, _: bool) -> Option<InputPrompt> {
+        assert_eq!(action, "save");
+        Some(InputPrompt {
+            width: 16.0,
+            height: 16.0,
+            alt: family.into(),
+        })
+    }
+}
+
 #[test]
-fn event_input_reads_originating_seat_while_presentation_roles_remain_scoped() {
+fn event_provenance_uses_the_originating_seat_while_presentation_roles_remain_scoped() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = r#"
-        @fret(1)
-
-        action save(Value) = "save"
-        template Main {
-            text &primary {
-                key: "primary"
-                value: $(input.device)
-            }
-            text &player {
-                key: "player"
-                value: $(input.player.device)
-            }
-            button &shorthand {
-                key: "shorthand"
-                on click => emit save($(input.device))
-            }
-            button &block {
-                key: "block"
-                on click => {
-                    emit save($(input.device))
-                }
-            }
-        }
-    "#;
-    let module = compiled(source);
-    assert!(
-        module
-            .mount(&mut tree, &mut store, "Main", MountOptions::default())
-            .is_err()
-    );
-    let mut mount = module
+    let seat = SeatId(1);
+    store.set_localizer(Some(Box::new(Prompts)));
+    let program = compiled(INPUT_SEATS);
+    let mut mount = program
         .mount(
             &mut tree,
             &mut store,
             "Main",
             MountOptions {
-                input_roles: vec![("player".into(), SeatId(1))],
+                input_roles: vec![("player".into(), seat)],
                 ..Default::default()
             },
         )
         .unwrap();
     let root = mount.root();
-    let _ = tree.dispatch(
-        root,
-        InputEvent::Confirm {
-            seat: SeatId::PRIMARY,
-            device: ActiveInputDevice::Keyboard,
-        },
-        Default::default(),
+    let [primary, player] =
+        ["primary_save", "player_save"].map(|handle| mount.named_node(handle).unwrap());
+    assert_eq!(
+        mount.input_seat(&tree, &store, primary),
+        Some(SeatId::PRIMARY)
     );
+    assert_eq!(mount.input_seat(&tree, &store, player), Some(seat));
+    let [primary_prompt, player_prompt] =
+        ["primary_prompt", "player_prompt"].map(|handle| mount.named_node(handle).unwrap());
     let _ = tree.dispatch(
         root,
         InputEvent::Confirm {
-            seat: SeatId(1),
+            seat,
             device: ActiveInputDevice::Gamepad,
         },
         Default::default(),
     );
+    tree.set_controller_glyph_family_for_seat(seat, ControllerGlyphFamily::Xbox);
     mount.flush(&mut tree, &mut store).unwrap();
-    let primary = find(&tree, root, "primary");
-    let player = find(&tree, root, "player");
-    assert_eq!(tree.kind(primary), Some(&NodeKind::Text("keyboard".into())));
-    assert_eq!(tree.kind(player), Some(&NodeKind::Text("gamepad".into())));
-    for id in ["shorthand", "block"] {
-        let node = find(&tree, root, id);
-        assert!(tree.set_focus_for_seat(root, SeatId(1), node));
+    let label = |tree: &UiTree, node| tree.semantic_node(node).unwrap().label.unwrap();
+    assert_eq!(label(&tree, primary_prompt).as_str(), "kbm");
+    assert_eq!(label(&tree, player_prompt).as_str(), "xbox");
+    for button in [primary, player] {
+        tree.set_control_focus_mode(button, Some(FocusMode::All));
+        assert!(tree.set_focus_for_seat(root, seat, button));
         let _ = tree.dispatch(
             root,
             InputEvent::Confirm {
-                seat: SeatId(1),
+                seat,
                 device: ActiveInputDevice::Gamepad,
             },
             Default::default(),
         );
+        let actions: Vec<_> = store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .into_actions()
+            .collect();
         assert!(
-            matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { payload: Some(value), seat: SeatId(1), .. }] if value.as_str() == Some("gamepad")),
-            "{id}"
+            matches!(actions.as_slice(), [UiAction::Trigger { source, seat: origin, source_kind: ChangeSource::Gamepad, .. }]
+            if *source == button && *origin == seat),
+            "{actions:?}"
         );
     }
     mount
         .set_input_role(&tree, &mut store, "player", SeatId::PRIMARY)
         .unwrap();
-    assert!(
-        mount
-            .flush(&mut tree, &mut store)
-            .unwrap()
-            .bindings_evaluated
-            >= 1
+    assert_eq!(
+        mount.input_seat(&tree, &store, player),
+        Some(SeatId::PRIMARY)
     );
-    assert_eq!(tree.kind(primary), Some(&NodeKind::Text("keyboard".into())));
-    assert_eq!(tree.kind(player), Some(&NodeKind::Text("keyboard".into())));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(label(&tree, primary_prompt).as_str(), "kbm");
+    assert_eq!(label(&tree, player_prompt).as_str(), "kbm");
     assert!(store.find_path("$input.device").is_none());
 }
 
 #[test]
-fn input_surface_transfer_reuses_nodes_and_refreshes_derived_conditions() {
+fn input_surface_transfer_keeps_nodes_and_releases_the_presentation_on_unmount() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let surface = tree.spawn(NodeKind::Box, Default::default());
-    let program = compiled(
-        r#"
-        @fret(1)
-
-        computed gamepad: Value = $(input.device) == "gamepad"
-        template Main {
-            text &device {
-                key: "device"
-                value: $(input.device)
-            }
-            if (gamepad) {
-                text &gamepad {
-                    value: "pad"
-                }
-            }
-        }
-    "#,
-    );
-    let mut mount = program
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let root = mount.root();
-    let label = find(&tree, root, "device");
-    for (root, device) in [
-        (root, ActiveInputDevice::Keyboard),
-        (surface, ActiveInputDevice::Gamepad),
-    ] {
-        let _ = tree.dispatch(
-            root,
-            InputEvent::Confirm {
-                seat: SeatId::PRIMARY,
-                device,
-            },
-            Default::default(),
-        );
+    let mut mount = compiled(
+        r#"@fret(1)
+export component Main() {
+    computed coarse: Bool = $env.pointer_coarse
+    col &content @input_seat(.player) {
+        text &device(coarse ? "coarse" : "fine")
+        if coarse { text("touch") }
     }
+}
+"#,
+    )
+    .mount(
+        &mut tree,
+        &mut store,
+        "Main",
+        MountOptions {
+            input_roles: vec![("player".into(), SeatId(1))],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let root = mount.root();
+    let content = mount.named_node("content").unwrap();
+    let device = mount.named_node("device").unwrap();
+    let &[retained_device, touch] = tree.children(content) else {
+        panic!("expected the device label and retained touch branch")
+    };
+    assert_eq!(retained_device, device);
+    let mut environment = SurfaceEnvironment::new(ViewportMetrics::new([200.0, 100.0]), 96.0, 1.0);
+    store.set_surface_environment(&tree, root, environment);
+    environment.pointer_coarse = true;
+    store.set_surface_environment(&tree, surface, environment);
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("keyboard".into())));
-    mount
-        .set_presentation_surface(&mut tree, &mut store, surface)
-        .unwrap();
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("gamepad".into())));
-    assert_eq!(tree.children(root).len(), 2);
-    mount
-        .set_presentation_surface(&mut tree, &mut store, root)
-        .unwrap();
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("keyboard".into())));
-    assert_eq!(tree.children(root), &[label]);
+    assert_eq!(text(&tree, device), "fine");
+    assert_eq!(tree.style(touch).unwrap().display_mode, DisplayMode::None);
+    for (surface, label, display) in [
+        (surface, "coarse", DisplayMode::Auto),
+        (root, "fine", DisplayMode::None),
+    ] {
+        mount
+            .set_presentation_surface(&mut tree, &mut store, surface)
+            .unwrap();
+        assert_eq!(mount.named_node("device"), Some(device));
+        assert_eq!(mount.input_seat(&tree, &store, content), Some(SeatId(1)));
+        assert_eq!(text(&tree, device), label);
+        assert_eq!(tree.children(content), [device, touch]);
+        assert_eq!(tree.style(touch).unwrap().display_mode, display);
+    }
     mount.unmount(&mut tree, &mut store);
     assert!(
         mount
@@ -1256,26 +1089,9 @@ fn input_surface_transfer_reuses_nodes_and_refreshes_derived_conditions() {
 fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let program = compiled(
-        r#"
-        @fret(1)
-
-        action save(Value) = "save"
-        template Main {
-            text &device {
-                key: "device"
-                value: $(input.player.device)
-            }
-            button &save {
-                key: "save"
-                on click => emit save($(input.player.device))
-            }
-        }
-    "#,
-    );
-    let first = SeatId(1);
-    let second = SeatId(2);
-    let mut mount = program
+    store.set_localizer(Some(Box::new(Prompts)));
+    let (first, second) = (SeatId(1), SeatId(2));
+    let mut mount = compiled(INPUT_SEATS)
         .mount(
             &mut tree,
             &mut store,
@@ -1286,23 +1102,8 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
             },
         )
         .unwrap();
-    let root = mount.root();
-    let button = find(&tree, root, "save");
-    let device = find(&tree, root, "device");
-    let observe = |tree: &mut UiTree, seat| {
-        let _ = tree.dispatch(
-            root,
-            InputEvent::Confirm {
-                seat,
-                device: ActiveInputDevice::Gamepad,
-            },
-            Default::default(),
-        );
-    };
-    observe(&mut tree, first);
-    observe(&mut tree, second);
-    mount.flush(&mut tree, &mut store).unwrap();
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    let button = mount.named_node("player_save").unwrap();
+    assert!(tree.trigger_for_seat(button, &EventKind::Click, ChangeSource::Gamepad, first));
     mount
         .set_input_role(&tree, &mut store, "player", second)
         .unwrap();
@@ -1313,10 +1114,16 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
             .actions
             .is_empty()
     );
-    assert_eq!(tree.kind(device), Some(&NodeKind::Text("gamepad".into())));
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    assert!(tree.trigger_for_seat(button, &EventKind::Click, ChangeSource::Gamepad, second));
     tree.disconnect_gamepad_seat(second);
-    observe(&mut tree, second);
+    let _ = tree.dispatch(
+        mount.root(),
+        InputEvent::Confirm {
+            seat: second,
+            device: ActiveInputDevice::Gamepad,
+        },
+        Default::default(),
+    );
     assert!(
         store
             .publish_frame(&mut tree, [&mut mount])
@@ -1324,10 +1131,16 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
             .actions
             .is_empty()
     );
-    assert_eq!(tree.kind(device), Some(&NodeKind::Text("gamepad".into())));
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    assert!(tree.trigger_for_seat(button, &EventKind::Click, ChangeSource::Gamepad, second));
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect();
     assert!(
-        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("gamepad"))
+        matches!(actions.as_slice(), [UiAction::Trigger { action, seat, .. }]
+        if store.action_interner().resolve(*action) == Some("save") && *seat == second),
+        "{actions:?}"
     );
 }
 
@@ -1335,130 +1148,75 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
 fn inactive_branch_input_roles_are_checked_at_mount_and_reload() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = r#"
-@fret(1)
-
-template Main {
-    if (false) {
-        text {
-            value: $(input.missing.device)
-        }
-    }
+    let source = r#"@fret(1)
+export component Main() {
+    text &live("live")
+    if false { row @input_seat(.missing) }
 }
 "#;
+    let error = compiled(source)
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap_err();
     assert!(
-        compiled(source)
-            .mount(&mut tree, &mut store, "Main", MountOptions::default())
-            .is_err()
+        error.to_string().contains("unknown input seat role"),
+        "{error}"
     );
-    let mut mount = compiled(
-        r#"@fret(1)
-template Main { text { value: "live" } }"#,
-    )
-    .mount(&mut tree, &mut store, "Main", MountOptions::default())
-    .unwrap();
-    let live = tree.children(mount.root())[0];
-    assert!(
-        patch_blueprint(
-            &mut tree,
-            &mut store,
-            &mut mount,
-            parse_blueprint(source).unwrap()
-        )
-        .is_err()
-    );
-    assert_eq!(tree.kind(live), Some(&NodeKind::Text("live".into())));
-
-    let themed = compiled(
-        r#"
-        @fret(1)
-
-        theme gamepad {
-            style (text) {
-                opacity: $(input.hud.device) == "gamepad" ? 1 : 0.5
-            }
-        }
-        template Main {
-            text {
-                value: "ready"
-            }
-        }
-    "#,
-    );
-    assert!(
-        themed
-            .mount(&mut tree, &mut store, "Main", MountOptions::default())
-            .is_err()
-    );
-    let options = MountOptions {
-        input_roles: vec![("hud".into(), SeatId::PRIMARY)],
-        ..MountOptions::default()
-    };
-    themed
-        .mount(&mut tree, &mut store, "Main", options)
+    let mut mount = compiled("@fret(1)\nexport component Main() { text &live(\"live\") }")
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
+    let live = mount.named_node("live").unwrap();
+    let error = patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(source).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("unknown input seat role"),
+        "{error}"
+    );
+    assert_eq!(mount.named_node("live"), Some(live));
+    assert_eq!(text(&tree, live), "live");
 }
 
 #[test]
-fn failed_shorthand_argument_suppresses_dispatch_but_explicit_null_dispatches() {
+fn a_faulted_action_argument_is_dropped_while_explicit_null_dispatches() {
+    let source = r#"@fret(1)
+action save(Number?)
+extern readonly divisor: Int
+export component Main() {
+    button &fault { on click => emit save(1 / divisor) }
+    button &literal { on click => emit save(null) }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let argument = store.path("argument");
-    assert!(store.set(argument, "short".into()));
-    let mut policy = SandboxPolicy::for_mount(MountId("mod.editor".into()));
-    policy.allow_read("argument");
-    policy.allow_action("mod.editor.save", ActionPermission::default());
-    policy.limits.max_string_bytes = 32;
-    let draft = BlueprintDraft::new(
-        parse_blueprint(
-            r#"
-            @fret(1)
-
-            extern argument: String?
-            action save(Value?)
-            template Main {
-                button &save {
-                    key: "save"
-                    on click => emit save(argument)
-                }
-            }
-            "#,
-        )
-        .unwrap(),
-    );
-    let mut mount = draft
-        .mount(
-            &mut tree,
-            &mut store,
-            "Main",
-            Some(MountId("mod.editor".into())),
-            &policy,
-        )
+    let divisor = store.path("divisor");
+    assert!(store.set(divisor, 0_i64.into()));
+    let mut mount = compiled(source)
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
-    let button = find(&tree, mount.root(), "save");
-    assert!(store.set(argument, "x".repeat(33).as_str().into()));
-    mount.flush(&mut tree, &mut store).unwrap();
-    let _ = tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic);
-    assert!(
-        store
-            .publish_frame(&mut tree, [])
-            .unwrap()
-            .actions
-            .is_empty()
-    );
-    assert!(store.set(argument, UiValue::Null));
-    mount.flush(&mut tree, &mut store).unwrap();
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    assert!(matches!(
-        store
-            .publish_frame(&mut tree, [])
-            .unwrap()
+    for (handle, expected) in [("fault", vec![]), ("literal", vec![Some(UiValue::Null)])] {
+        assert!(tree.trigger(
+            mount.named_node(handle).unwrap(),
+            &EventKind::Click,
+            ChangeSource::Programmatic
+        ));
+        let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+        let payloads: Vec<_> = batch
             .into_actions()
-            .collect::<Vec<_>>()
-            .as_slice(),
-        [UiAction::Trigger {
-            payload: Some(UiValue::Null),
-            ..
-        }]
-    ));
+            .map(|action| {
+                let UiAction::Trigger {
+                    action, payload, ..
+                } = action
+                else {
+                    panic!("{action:?}")
+                };
+                assert_eq!(store.action_interner().resolve(action), Some("save"));
+                payload
+            })
+            .collect();
+        assert_eq!(payloads, expected, "{handle}");
+    }
 }

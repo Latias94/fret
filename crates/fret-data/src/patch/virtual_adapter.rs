@@ -276,12 +276,12 @@ fn stable_key(key: &ValueKey) -> bool {
 
 /// A mount's host-injected virtual input. Increment the revision when either the data or window
 /// changes. A different provider or an attachment after removal uses a new generation.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct VirtualAdapters {
     entries: FxHashMap<SmolStr, AdapterEntry>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct AdapterEntry {
     revision: VirtualRevision,
     snapshot: Option<VirtualAdapterSnapshot>,
@@ -787,8 +787,11 @@ impl CompiledModule {
 mod tests {
     use super::window::{VirtualAxisSize, VirtualAxisWindow, VirtualKeyOracle, VirtualRevision};
     use super::*;
-    use crate::patch::{CustomTagSpec, MountOptions};
-    use crate::{DataStore, parse_blueprint};
+    use crate::patch::{
+        CustomTagSpec, MountOptions,
+        test_support::{BlueprintFixture, annotation, node, prop, px, template},
+    };
+    use crate::{BlueprintNode, DataStore, UiBlueprint};
     use fret_core::{NodeKind, UiTree};
 
     #[test]
@@ -933,18 +936,88 @@ mod tests {
         .unwrap()
     }
 
+    fn grid_viewport(
+        fixture: &BlueprintFixture,
+        sized: bool,
+        cell: BlueprintNode,
+    ) -> BlueprintNode {
+        let mut policy = vec![
+            prop("key", "viewport"),
+            prop("@virtual-adapter", "grid"),
+            prop("@virtual-frozen-rows", 1_u64),
+            prop("@virtual-frozen-cols", 1_u64),
+        ];
+        if sized {
+            policy.extend([
+                prop("width", px(25.0)),
+                prop("height", px(25.0)),
+                prop("pointer-filter", "ignore-self"),
+            ]);
+        }
+        let cells = fixture.typed(
+            node(
+                "virtual-for",
+                [
+                    prop("item", "cell"),
+                    prop("@index", "index"),
+                    prop("@virtual-adapter", "grid"),
+                    prop("rows", 2_u64),
+                    prop("cols", 2_u64),
+                ],
+                [cell],
+            ),
+            "Int",
+        );
+        node("grid_viewport", policy, [cells])
+    }
+
+    fn bounded_viewport(
+        fixture: &BlueprintFixture,
+        grid: bool,
+        row: BlueprintNode,
+    ) -> BlueprintNode {
+        let mut budget = vec![prop("item", "row"), prop("@virtual-adapter", "bounded")];
+        if grid {
+            budget.extend([prop("rows", 1_u64), prop("cols", 1_u64)]);
+        } else {
+            budget.push(prop("capacity", 1_u64));
+        }
+        let rows = fixture.typed(node("virtual-for", budget, [row]), "WritableRow");
+        node(
+            "bounded_viewport",
+            [prop("@virtual-adapter", "bounded"), prop("key", "viewport")],
+            [rows],
+        )
+    }
+
     #[test]
     fn grid_mount_uses_ordered_business_keys_and_frozen_regions() {
-        let program = parse_blueprint(r#"@fret(1)
-        template Main {
-            grid_viewport @virtual(adapter: "grid", frozen-rows: 1, frozen-cols: 1) {
-                key: "viewport"
-                for cell, index @virtual(adapter: "grid", rows: 2, cols: 2) {
-                    text(f"{index}:{cell.row_key}/{cell.col_key}:{cell.row_index}/{cell.col_index}:{cell.region}:{cell.value}");
-                }
-            }
-        }
-        "#).unwrap().compile(&[CustomTagSpec::new("grid_viewport", &[]).with_authoring_descriptor(grid_descriptor)]).unwrap();
+        use crate::expr::{CompiledExpr, tests::interpolate};
+        let fixture = BlueprintFixture::default();
+        let separator = |text: &str| CompiledExpr::literal(text.into());
+        let value = interpolate([
+            fixture.path("index"),
+            separator(":"),
+            fixture.path("cell.row_key"),
+            separator("/"),
+            fixture.path("cell.col_key"),
+            separator(":"),
+            fixture.path("cell.row_index"),
+            separator("/"),
+            fixture.path("cell.col_index"),
+            separator(":"),
+            fixture.path("cell.region"),
+            separator(":"),
+            fixture.path("cell.value"),
+        ]);
+        let text = node("text", [fixture.expression(Some("value"), value)], []);
+        let viewport = grid_viewport(&fixture, false, text);
+        let program = fixture
+            .finish([template("Main", [viewport])])
+            .compile(&[
+                CustomTagSpec::new("grid_viewport", &[]).with_authoring_descriptor(grid_descriptor)
+            ])
+            .unwrap();
         let mut adapters = VirtualAdapters::default();
         adapters.insert("grid", grid(1, 2..3, false)).unwrap();
         let mut tree = UiTree::new();
@@ -1052,20 +1125,13 @@ mod tests {
             input::{ChangeSource, DragKindId, DragPayload, DropZone, SurfaceOrigin},
         };
 
-        let program = parse_blueprint(
-            r#"@fret(1)
-            template Main {
-                bounded_viewport @virtual(adapter: "bounded") {
-                    key: "viewport"
-                    for row @virtual(adapter: "bounded", capacity: 1) { box; }
-                }
-            }"#,
-        )
-        .unwrap()
-        .compile(&[
-            CustomTagSpec::new("bounded_viewport", &[]).with_authoring_descriptor(rows_descriptor)
-        ])
-        .unwrap();
+        let fixture = BlueprintFixture::default();
+        let viewport = bounded_viewport(&fixture, false, node("box", [], []));
+        let program = fixture
+            .finish([template("Main", [viewport])])
+            .compile(&[CustomTagSpec::new("bounded_viewport", &[])
+                .with_authoring_descriptor(rows_descriptor)])
+            .unwrap();
         let mount = || {
             let mut tree = UiTree::new();
             let mut store = DataStore::new();
@@ -1162,31 +1228,24 @@ mod tests {
         use fret_core::{NodeId, layout::ViewportMetrics, text::TextLayoutCache};
         use fret_render::Rect;
 
-        let program = parse_blueprint(
-            r#"@fret(1)
-            template Main {
-                grid_viewport @virtual(adapter: "grid", frozen-rows: 1, frozen-cols: 1) {
-                    key: "viewport"
-                    width: 25px
-                    height: 25px
-                    pointer-filter: "ignore-self"
-                    for cell @virtual(adapter: "grid", rows: 2, cols: 2) {
-                        box {
-                            inset: 5px
-                            margin: 3px
-                            width: 4px
-                            height: 4px
-                        }
-                    }
-                }
-            }
-            "#,
-        )
-        .unwrap()
-        .compile(&[
-            CustomTagSpec::new("grid_viewport", &[]).with_authoring_descriptor(grid_descriptor)
-        ])
-        .unwrap();
+        let fixture = BlueprintFixture::default();
+        let cell = node(
+            "box",
+            [
+                prop("inset", px(5.0)),
+                prop("margin", px(3.0)),
+                prop("width", px(4.0)),
+                prop("height", px(4.0)),
+            ],
+            [],
+        );
+        let viewport = grid_viewport(&fixture, true, cell);
+        let program = fixture
+            .finish([template("Main", [viewport])])
+            .compile(&[
+                CustomTagSpec::new("grid_viewport", &[]).with_authoring_descriptor(grid_descriptor)
+            ])
+            .unwrap();
         let snapshot = |revision, column_offset| {
             grid(revision, 2..3, false)
                 .with_grid_geometry([25.0, 25.0], [(1, -8.0)], [(2, column_offset)])
@@ -1360,23 +1419,17 @@ mod tests {
             UiAction,
             input::{ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent, ValueEdit},
         };
-        let program = parse_blueprint(
-            r#"@fret(1)
-        template Main {
-            bounded_viewport @virtual(adapter: "bounded") {
-                key: "viewport"
-                for row @virtual(adapter: "bounded", capacity: 1) {
-                    text_input { value <=> row.label using enter; }
-                }
-            }
-        }
-        "#,
-        )
-        .unwrap()
-        .compile(&[
-            CustomTagSpec::new("bounded_viewport", &[]).with_authoring_descriptor(rows_descriptor)
-        ])
-        .unwrap();
+        let fixture = BlueprintFixture::default();
+        let value = annotation(
+            fixture.write("bind:value", "row.label", fixture.path("row.label")),
+            "enter",
+        );
+        let viewport = bounded_viewport(&fixture, false, node("text_input", [value], []));
+        let program = fixture
+            .finish([template("Main", [viewport])])
+            .compile(&[CustomTagSpec::new("bounded_viewport", &[])
+                .with_authoring_descriptor(rows_descriptor)])
+            .unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let a = store.path("rows.a.label");
@@ -1529,26 +1582,16 @@ mod tests {
             input::{ChangeSource, CommitPolicy, EditMode, EditPhase, ValueEdit},
             value::VectorChannel,
         };
-        let row_source = r#"@fret(1)
-        template Main {
-            bounded_viewport @virtual(adapter: "bounded") {
-                key: "viewport"
-                for row @virtual(adapter: "bounded", capacity: 1) {
-                    text_input { value <=> row.x; }
-                }
-            }
-        }
-        "#;
-        let cell_source = row_source
-            .replace("capacity: 1", "rows: 1, cols: 1")
-            .replace("row.x", "row.value.x");
-        let (source, descriptor) = if grid {
-            (cell_source.as_str(), vector_cells_descriptor as fn() -> _)
+        let (path, descriptor) = if grid {
+            ("row.value.x", vector_cells_descriptor as fn() -> _)
         } else {
-            (row_source, vector_rows_descriptor as fn() -> _)
+            ("row.x", vector_rows_descriptor as fn() -> _)
         };
-        let program = parse_blueprint(source)
-            .unwrap()
+        let fixture = BlueprintFixture::default();
+        let value = fixture.write("bind:value", path, fixture.path(path));
+        let viewport = bounded_viewport(&fixture, grid, node("text_input", [value], []));
+        let program = fixture
+            .finish([template("Main", [viewport])])
             .compile(&[
                 CustomTagSpec::new("bounded_viewport", &[]).with_authoring_descriptor(descriptor)
             ])
@@ -1669,28 +1712,31 @@ mod tests {
 
     #[test]
     fn bounded_nested_loop_checks_actual_length_before_recycle() {
-        let source = r#"@fret(1)
-        struct Item { id: RowKey; label: String }
-        extern readonly items: List<Item> = "host.items"
-        template Main {
-            bounded_viewport @virtual(adapter: "bounded") {
-                key: "viewport"
-                for row @virtual(adapter: "bounded", capacity: 1) {
-                    audit_control {
-                        for item in (items) key (item.id) @bounded(max: 2) { text(item.label); }
-                    }
-                }
+        let source = |bounded| -> UiBlueprint {
+            let fixture = BlueprintFixture::default();
+            let mut loop_entries = vec![
+                fixture.read("in", "host.items"),
+                prop("item", "item"),
+                prop("key", "id"),
+            ];
+            if bounded {
+                loop_entries.push(prop("@bounded-max", 2_u64));
             }
-        }
-        "#;
+            let nested = node(
+                "for",
+                loop_entries,
+                [node("text", [fixture.read("value", "item.label")], [])],
+            );
+            let viewport = bounded_viewport(&fixture, false, node("audit_control", [], [nested]));
+            fixture.finish([template("Main", [viewport])])
+        };
         let tags = [
             CustomTagSpec::new("bounded_viewport", &[]).with_authoring_descriptor(rows_descriptor),
             CustomTagSpec::new("audit_control", &[]).with_authoring_descriptor(reset_control),
         ];
-        let program = parse_blueprint(source).unwrap().compile(&tags).unwrap();
+        let program = source(true).compile(&tags).unwrap();
         assert!(
-            parse_blueprint(&source.replace(" @bounded(max: 2)", ""))
-                .unwrap()
+            source(false)
                 .compile(&tags)
                 .unwrap_err()
                 .message
@@ -1698,8 +1744,7 @@ mod tests {
         );
         let no_reset = [tags[0], CustomTagSpec::new("audit_control", &[])];
         assert!(
-            parse_blueprint(source)
-                .unwrap()
+            source(true)
                 .compile(&no_reset)
                 .unwrap_err()
                 .message

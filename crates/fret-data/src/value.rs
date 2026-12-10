@@ -7,8 +7,6 @@ pub use fret_core::value::{PathId, UiValue};
 use fret_render::{Color, TextureId};
 use rustc_hash::FxHashMap;
 use smol_str::{SmolStr, format_smolstr};
-#[cfg(feature = "source")]
-use std::borrow::Cow;
 use std::{
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -20,24 +18,6 @@ const LOCALE_REV_NAME: &str = "$locale.rev";
 const TEMPORARY_PATH: u32 = 1 << 31;
 pub(crate) const INPUT_DEVICE_PATH: &str = "ui.input.device";
 pub(crate) const REDUCED_MOTION_PATH: &str = "$env.reduced-motion";
-
-/// Removes separators between ASCII digits, leaving numeric syntax and units to the caller.
-#[cfg(feature = "source")]
-pub(crate) fn normalize_numeric(text: &str) -> Option<Cow<'_, str>> {
-    let bytes = text.as_bytes();
-    if !bytes.contains(&b'_') {
-        return Some(Cow::Borrowed(text));
-    }
-    if bytes.first() == Some(&b'_')
-        || bytes.last() == Some(&b'_')
-        || bytes.windows(3).any(|window| {
-            window[1] == b'_' && !(window[0].is_ascii_digit() && window[2].is_ascii_digit())
-        })
-    {
-        return None;
-    }
-    Some(Cow::Owned(text.replace('_', "")))
-}
 
 accessors! {
     pub(crate) fn value_at(values: ValueSlots<'_>, path: PathId) -> &UiValue =

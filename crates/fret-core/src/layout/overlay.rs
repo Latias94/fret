@@ -93,6 +93,18 @@ impl UiTree {
         layer: Layer,
         anchor: Option<AnchorPlacementSpec>,
     ) -> Result<(), TreeError> {
+        self.open_omega_portal_for_seat(host, layer, anchor, SeatId::PRIMARY)
+    }
+
+    /// Opens an overlay portal owned by a specific input seat so seat retirement
+    /// closes only that seat's layers.
+    pub fn open_omega_portal_for_seat(
+        &mut self,
+        host: PortalHost,
+        layer: Layer,
+        anchor: Option<AnchorPlacementSpec>,
+        seat: SeatId,
+    ) -> Result<(), TreeError> {
         let root = layer.root;
         let overlay = Overlay {
             panel: host.panel(),
@@ -100,7 +112,7 @@ impl UiTree {
         };
         self.validate_overlay(root, overlay)?;
         // Use the existing layer lifecycle, paint order, focus routing, and clip host.
-        self.open_portal(host, layer, None, None, SeatId::PRIMARY)?;
+        self.open_portal(host, layer, None, None, seat)?;
         self.set_anchor_placement(root, anchor)
     }
 
@@ -168,10 +180,11 @@ impl UiTree {
     }
 
     pub(crate) fn has_anchored_omega_portal(&self, root: NodeId) -> bool {
-        self.layout
-            .overlays
-            .get(root)
-            .is_some_and(|overlay| overlay.anchor.is_some())
+        self.omega_anchor_target(root).is_some()
+    }
+
+    pub(crate) fn omega_anchor_target(&self, root: NodeId) -> Option<NodeId> {
+        Some(self.layout.overlays.get(root)?.anchor?.target)
     }
 
     pub(crate) fn omega_anchor_is_live(&self, root: NodeId) -> bool {

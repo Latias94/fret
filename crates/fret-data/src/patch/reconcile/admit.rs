@@ -17,12 +17,12 @@ impl MountedBlueprint {
         } = flags;
         self.ensure_root(tree)?;
         let reset_state = matches!(mode, ApplyMode::Reset);
-        let (initial, initial_parent, inherited_rtl, pool) = match mode {
-            ApplyMode::Mount(initial) => (Some(initial), None, None, None),
-            ApplyMode::PoolMount(parent, rtl, seed) => {
-                (Some(InitialMount::default()), parent, rtl, Some(seed))
+        let (initial, initial_parent, pool) = match mode {
+            ApplyMode::Mount(initial) => (Some(initial), None, None),
+            ApplyMode::PoolMount(parent, seed) => {
+                (Some(InitialMount::default()), parent, Some(seed))
             }
-            _ => (None, None, None, None),
+            _ => (None, None, None),
         };
         let current_program = Arc::clone(&self.program);
         let program = replacement
@@ -70,7 +70,7 @@ impl MountedBlueprint {
                             self.program.type_tables.authored_span(node.span),
                             crate::patch::ReloadEvidence {
                                 key: tree.key(id).map(SmolStr::new),
-                                handle: node.style.selector_id.clone(),
+                                handle: node.style.handle.clone(),
                                 instance: node.owner,
                                 ordinal: node.identity.ordinal,
                             },
@@ -79,46 +79,8 @@ impl MountedBlueprint {
                 })
                 .collect()
         });
-        if !self.nodes.is_empty()
-            && program.sandbox.is_none()
-            && self.program.sandbox.is_none()
-            && !program.style_links()
-            && !self.program.style_links()
-            && program.choreography.is_empty()
-            && self.program.choreography.is_empty()
-            && !self.virtual_dirty
-            && !store
-                .mount_changes(self.token)
-                .is_some_and(|changes| changes.structural_dirty)
-        {
-            let theme_only = themes.is_some()
-                && replacement.is_none()
-                && program.sites.is_none()
-                && !store.has_structural_reads(self.token)
-                && store.mount_sources_mut(self.token).scoped_tokens.is_empty();
-            if !preflight_presence
-                && program.rtl_rules == self.program.rtl_rules
-                && sites.is_empty()
-                && (reload.compatible_spans().is_some() || theme_only)
-                && !self.nodes.iter().any(|(id, node)| {
-                    self.is_live_node(id)
-                        && crate::patch::validation::has_private_geometry(program, store, node)
-                })
-            {
-                return self.prepare_styles(
-                    tree,
-                    store,
-                    replacement.map(|(program, _)| program),
-                    themes,
-                    reload,
-                    #[cfg(feature = "hot-reload")]
-                    prior,
-                );
-            }
-        }
         let namespace = &self.namespace;
         let next_themes = themes.as_deref().unwrap_or(&self.themes);
-        let names = self.themes.iter().chain(next_themes).map(SmolStr::as_str);
         let completed_deferred = self
             .deferred_presence
             .iter()
@@ -128,8 +90,7 @@ impl MountedBlueprint {
             let style_rebuild = replacement.is_some()
                 || program.sandbox.is_some()
                 || store.has_structural_reads(self.token)
-                || !sources.scoped_tokens.is_empty()
-                || program.rules(names).next().is_some();
+                || !sources.scoped_tokens.is_empty();
             if let Some(initial) = &initial {
                 if let Some(environment) = initial.environment {
                     store.set_surface_environment(tree, self.surface, environment);
@@ -156,16 +117,6 @@ impl MountedBlueprint {
                 (self.tree, self.surface),
             );
             expansion.virtual_adapters = Some(&self.virtual_adapters);
-            if program.rtl_rules {
-                let fallback = expansion
-                    .store
-                    .locale_direction()
-                    .unwrap_or_else(|| tree.root_direction());
-                let root = initial_parent
-                    .or_else(|| (self.root != NodeId::default()).then_some(self.root));
-                expansion.rtl = inherited_rtl
-                    .unwrap_or_else(|| style::inherited_rtl(tree, root, fallback.is_rtl()));
-            }
             let no_writes = FxHashSet::default();
             let writes = if reset_state {
                 expansion.state_defaults = StateDefaults::Reset;
@@ -241,18 +192,13 @@ impl MountedBlueprint {
                 let nodes =
                     DesiredForest(expansion.root_children(root, template, &self.template, pool)?);
                 let roots = &nodes.0;
-                admission::verify_expanded_container_axes(program, sites, roots, next_themes)?;
+                admission::verify_expanded_container_axes(program, sites, roots)?;
                 crate::patch::validation::validate_candidate_parts(program, roots)?;
-                cascade::validate_visual_subscribers(
-                    program,
-                    roots,
-                    semantics::VisualLink::source,
-                )?;
+                validate_visual_subscribers(program, roots)?;
                 crate::patch::validation::validate_effect_ownership(
                     program,
                     expansion.store,
                     roots,
-                    next_themes,
                 )?;
                 crate::patch::portal::validate_candidate(roots)?;
                 self.preflight_virtual_owners(tree)?;
@@ -303,8 +249,7 @@ impl MountedBlueprint {
                     retired_tokens.dedup();
                 }
                 derived += expansion.finish_theme_tokens(&retired_tokens)?;
-                let (gpu, overlays) =
-                    admission::preflight_gpu(program, roots, next_themes, retained)?;
+                let (gpu, overlays) = admission::preflight_gpu(program, roots, retained)?;
                 if let Some(sandbox) = &program.sandbox {
                     self.preflight_overlays(tree, sandbox.policy.limits.max_overlays, overlays)?;
                 }
@@ -381,7 +326,7 @@ impl MountedBlueprint {
             derived,
             notifications,
             closing_layers,
-            plan: ApplyPlan::Reconcile(PreparedReconcile {
+            plan: PreparedReconcile {
                 reset_state,
                 initial: initial.is_some(),
                 initial_parent,
@@ -392,117 +337,58 @@ impl MountedBlueprint {
                 retained,
                 definitions,
                 tokens,
-            }),
+            },
         })
     }
 }
 
-impl MountedBlueprint {
-    pub(super) fn prepare_styles(
-        &self,
-        tree: &UiTree,
-        store: &mut DataStore,
-        replacement: Option<Arc<CompiledModule>>,
-        themes: Option<ThemeStack>,
-        reload: ReloadPlan,
-        #[cfg(feature = "hot-reload")] prior: Option<ReloadEvidenceMap>,
-    ) -> Checked<PreparedApply> {
-        let program = replacement.as_ref().unwrap_or(&self.program);
-        let next_themes = themes.as_deref().unwrap_or(&self.themes);
-        let sources = std::mem::take(store.mount_sources_mut(self.token));
-        let result = store.prepare_mount(self.token, |store| {
-            stage_projections(program, tree, store, self.token, self.surface);
-            store.sync_mount_input(tree);
-            store.sync_localizer();
-            let tokens =
-                program.install_tokens(next_themes, store, &self.namespace, &sources.tokens)?;
-            let mut derived = store.settle(None)?;
-            let mut expansion = Expansion::new(
-                program,
-                store,
-                &self.namespace,
-                next_themes,
-                (self.tree, self.surface),
-            );
-            let mut changed = Vec::new();
-            for (id, node) in &self.nodes {
-                if self.exit_paint.contains(&id) {
-                    continue;
-                }
-                let mut next = node.style.clone();
-                selector_state(
-                    program,
-                    expansion.store,
-                    &node.props,
-                    (node.max_string_bytes, Some((tree.id(), id))),
-                    &mut next,
-                );
-                let mut rules = expansion.style_properties(
-                    &node.tag,
-                    node.span.file_id,
-                    &next,
-                    Some((tree, id)),
-                )?;
-                rules.keep_attached(&node.rules, &node.tag, &next, Some((tree, id)));
-                {
-                    crate::patch::validation::validate_private_geometry(
-                        program,
-                        expansion.store,
-                        node,
-                        rules.props.iter(),
-                    )?;
-                }
-                if node.style != next
-                    || node.rules != rules
-                    || node
-                        .rules
-                        .props
-                        .iter()
-                        .map(|rule| rule.2)
-                        .ne(rules.props.iter().map(|rule| rule.2))
-                {
-                    changed.push((id, next, rules));
-                }
-            }
-            let part_changes = changed
-                .iter()
-                .filter_map(|(id, style, _)| {
-                    (self.nodes[*id].style.part != style.part).then_some((*id, &style.part))
-                })
-                .map(|(id, part)| (id, part.clone()))
-                .collect();
-            crate::patch::validation::validate_part_changes(
-                program,
-                tree,
-                &self.nodes,
-                &self.exit_paint,
-                &part_changes,
-            )?;
-            derived += expansion.finish_theme_tokens(&[])?;
-            Ok((
-                PreparedStyles {
-                    changed,
-                    tokens,
-                    scoped_tokens: expansion.scoped_tokens,
-                },
-                derived,
-            ))
-        });
-        *store.mount_sources_mut(self.token) = sources;
-        let ((plan, derived), notifications) = result?;
-        Ok(PreparedApply {
-            replacement,
-            container_sites: None,
-            themes,
-            reload,
-            #[cfg(feature = "hot-reload")]
-            prior,
-            derived,
-            notifications,
-            closing_layers: SmallVec::new(),
-            plan: ApplyPlan::Styles(plan),
-        })
+/// Checks the expanded links of a restricted candidate before publication.
+pub(super) fn validate_visual_subscribers(
+    program: &CompiledModule,
+    roots: &[Desired],
+) -> Checked<()> {
+    if program.sandbox.is_none() {
+        return Ok(());
     }
+
+    // LinkIndex resolves a name only when it has one member in the same scope.
+    let mut sources = FxHashMap::<_, Option<(&Desired, usize)>>::default();
+    let mut targets = Vec::new();
+    let mut levels = SmallVec::<[_; 16]>::new();
+    levels.push(roots.iter());
+    while let Some(level) = levels.last_mut() {
+        let Some(candidate) = level.next() else {
+            levels.pop();
+            continue;
+        };
+        if let Some(name) = candidate.node.style.handle.as_deref() {
+            sources
+                .entry((candidate.link_scope, name))
+                .and_modify(|source| *source = None)
+                .or_insert(Some((candidate, 0)));
+        }
+        if let Some(link) = &candidate.visual {
+            targets.push((candidate, link.source()));
+        }
+        if !candidate.children.is_empty() {
+            levels.push(candidate.children.iter());
+        }
+    }
+
+    for (target, name) in targets {
+        let Some(Some((source, count))) = sources.get_mut(&(target.link_scope, name)) else {
+            continue;
+        };
+        if std::ptr::eq(*source, target) {
+            continue;
+        }
+        let span = target.node.span;
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| invalid(span, "visual subscriber count overflow"))?;
+        program.check_limit(crate::SandboxLimit::VisualSubscribers, *count, span)?;
+    }
+    Ok(())
 }
 
 impl MountedBlueprint {

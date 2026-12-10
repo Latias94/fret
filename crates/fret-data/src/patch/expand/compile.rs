@@ -1,8 +1,6 @@
 //! Scoped traversal of executable declarations and template content.
 
 use super::*;
-#[cfg(feature = "source")]
-use crate::expr::{ExprOptions, PathAccess};
 use crate::patch::manifest::ManifestBody;
 use fret_core::layout::CalcLengths;
 
@@ -91,14 +89,7 @@ impl CompiledModule {
     ) -> Checked<()> {
         if !matches!(
             node.tag.as_str(),
-            "import"
-                | "@enum"
-                | "@struct"
-                | "@style-facts"
-                | "@alias"
-                | "@const"
-                | "@fn"
-                | "@context"
+            "import" | "@enum" | "@struct" | "@alias" | "@const" | "@fn" | "@context"
         ) {
             let mut body = std::mem::take(&mut self.manifest.bodies[index]);
             if matches!(node.tag.as_str(), "keymap" | "key-context") {
@@ -173,7 +164,7 @@ impl CompiledModule {
     fn compile_entry_for(
         &mut self,
         entry: &Entry,
-        #[cfg_attr(not(feature = "source"), allow(unused_variables))] scope: &CompileScope<'_>,
+        _scope: &CompileScope<'_>,
         rich_consumer: bool,
     ) -> Checked<()> {
         if let Token(name) = &entry.value {
@@ -181,167 +172,11 @@ impl CompiledModule {
             self.symbols.intern(name);
         } else if let Some((mode, text)) = Self::expression_key(entry) {
             let key = (mode, text.clone(), entry.span);
-            if !self.expressions.contains_key(&key) {
-                entry.span.ensure(
-                    !self.portable_expressions,
-                    "missing verified expression program",
-                )?;
-                #[cfg(not(feature = "source"))]
-                return Err(invalid(entry.span, "missing verified expression program").into());
-                #[cfg(feature = "source")]
-                {
-                    let source = &self.source;
-                    let local = &self.local;
-                    let path_kinds = &self.path_kinds;
-                    let extern_declarations = &self.externs;
-                    let file = entry.span.file_id;
-                    let known = |name: &str| {
-                        let head = path_head(name);
-                        if let Some((_, row)) = scope.loops.iter().rfind(|(item, _)| *item == head)
-                        {
-                            let kind =
-                                row.text("item-type")
-                                    .and_then(ValueKind::named)
-                                    .or_else(|| {
-                                        row.entries
-                                            .iter()
-                                            .any(|entry| entry.field().starts_with("field:"))
-                                            .then_some(ValueKind::Object)
-                                    })?;
-                            let field = name.strip_prefix(head)?.trim_start_matches('.');
-                            return crate::patch::validation::loop_path_kind(row, kind, field);
-                        }
-                        scope.kinds.get(name).copied().or_else(|| {
-                            if let Some(name) =
-                                source.local_name(file, name, |key| local.contains(key))
-                            {
-                                return path_kinds.get(name.as_ref()).copied();
-                            }
-                            if local.contains(name) {
-                                return extern_declarations
-                                    .get(name)
-                                    .map(|(contract, _)| contract.kind);
-                            }
-                            path_kinds.get(name).copied()
-                        })
-                    };
-                    let mut prompt_actions = FxHashMap::default();
-                    let expr = {
-                        let extern_aliases = &self.extern_aliases;
-                        let file = entry.span.file_id;
-                        let lookup = |name: &str| extern_aliases.get(&(file, SmolStr::new(name)));
-                        let declared = |name: &str| {
-                            if let Some(kind) = scope.kinds.get(name) {
-                                return (*kind != ValueKind::Null)
-                                    .then(|| ExprType::new(*kind, scope.nullable.contains(name)));
-                            }
-                            if let Some((contract, _)) =
-                                self.externs.get(lookup(name).map_or(name, SmolStr::as_str))
-                            {
-                                return Some(ExprType::new(contract.kind, contract.nullable));
-                            }
-                            if let Some(local) = self
-                                .source
-                                .local_name(file, name, |key| self.local.contains(key))
-                                && let Some(definition) = self
-                                    .definitions
-                                    .iter()
-                                    .find(|definition| definition.name == local.as_ref())
-                                && let Some(kind) = definition.kind
-                            {
-                                return Some(ExprType::new(kind.kind, kind.nullable));
-                            }
-                            known(name)
-                                .filter(|kind| *kind != ValueKind::Null)
-                                .map(|kind| ExprType::new(kind, false))
-                        };
-                        let mut options = ExprOptions {
-                            localization: self.source.localization.get(&file).map(Arc::as_ref),
-                            ..ExprOptions::default()
-                        };
-                        if let Some(sandbox) = &self.sandbox {
-                            options.max_filter_items = sandbox.policy.limits.max_for_items;
-                            options.max_filter_bytes = sandbox.policy.limits.max_string_bytes;
-                        }
-                        self.type_tables
-                            .compile_entry(
-                                entry,
-                                |path| {
-                                    if let Some(name) = path.strip_prefix("@prompt-action:") {
-                                        if let Some(action) =
-                                            source.declarations("action").find(|action| {
-                                                action.span.file_id == file
-                                                    && action.arg(0).is_some_and(|id| {
-                                                        id.annotation
-                                                            .as_deref()
-                                                            .or_else(|| id.as_str())
-                                                            == Some(name)
-                                                    })
-                                            })
-                                        {
-                                            let id = self.symbols.intern(path);
-                                            prompt_actions
-                                                .insert(id, action.name().expect("indexed action"));
-                                            return Ok(PathAccess::whole(id));
-                                        }
-                                        return Err(crate::expr::PathAccessError::InvalidPath);
-                                    }
-                                    if matches!(mode, ExprMode::Value)
-                                        && (path.starts_with('@')
-                                            || path.starts_with('&')
-                                            || path.starts_with('$'))
-                                    {
-                                        return Ok(PathAccess::whole(self.symbols.intern(path)));
-                                    }
-                                    Ok(PathAccess::resolve(path, |name| {
-                                        known(name).or_else(|| {
-                                            lookup(name).and_then(|canonical| known(canonical))
-                                        })
-                                    })?
-                                    .map_base(|name| {
-                                        self.symbols.intern(
-                                            if known(name).is_some() || scope.locals.contains(&name)
-                                            {
-                                                name
-                                            } else {
-                                                lookup(name).map_or(name, SmolStr::as_str)
-                                            },
-                                        )
-                                    }))
-                                },
-                                declared,
-                                options,
-                                &scope.locals,
-                            )?
-                            .expect("expression syntax")
-                    };
-                    let expr = if prompt_actions.is_empty() {
-                        expr
-                    } else {
-                        expr.substitute(&mut |path| {
-                            prompt_actions
-                                .get(&path)
-                                .map_or(Expr::Direct(path), |action| {
-                                    Expr::literal(UiValue::from(*action))
-                                })
-                        })
-                    };
-                    if self.sandbox.is_some() {
-                        self.check_limit(
-                            SandboxLimit::ExprOps,
-                            expr.op_count(&mut |_| 1),
-                            entry.span,
-                        )?;
-                    }
-                    self.expressions.insert(key.clone(), expr);
-                }
-            }
+            let expr = entry.need(
+                self.expressions.get(&key),
+                "a runtime declaration requires a compiled expression",
+            )?;
             if !rich_consumer {
-                let expr = &self.expressions[&key];
-                entry.span.ensure(
-                    !expr.uses_structured_rich_text(),
-                    "structured rich text requires a rich_text consumer",
-                )?;
                 let mut inline = false;
                 expr.visit_localizations(|call| inline |= call.inline_count != 0);
                 entry

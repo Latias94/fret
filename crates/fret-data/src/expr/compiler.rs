@@ -1,31 +1,18 @@
-use super::{CompiledExpr, EvalError, PathId, Program, UiValue, ValueKind, ops::ExprOp::*};
+use super::{UiValue, ValueKind, ops::ExprOp::Eq};
 use UiValue::Bool;
 use fret_core::layout::Length;
 use smol_str::SmolStr;
 use std::sync::Arc;
 
-#[cfg(feature = "source")]
-mod source;
-#[cfg(feature = "source")]
-pub(crate) use source::{
-    LinkContext, decode_string, leaf_literal, parse_body, query_path,
-    requires_concrete_intrinsic_args, validate_expression_fragment,
-};
-
-pub(super) const MAX_COLLECTION_ITEMS: usize = 1024;
-
 mod intrinsic;
 mod pattern;
-#[cfg(feature = "source")]
-pub(crate) use intrinsic::valid_track_bound;
 pub(crate) use intrinsic::{encode_grid_tracks, valid_calc_length, valid_track_text};
-pub(super) use pattern::PortablePattern;
 pub use pattern::{
     CasePayload, EnumCase, MatchDomain, PatternBinding, PatternCase, PatternSelection, PatternType,
     ProductSelection, TypedPattern,
 };
 
-pub(super) use intrinsic::{ColorSpace, Intrinsic};
+pub(super) use intrinsic::Intrinsic;
 
 /// The value kind and nullability of a declared expression input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,11 +63,6 @@ impl ExprType {
         }
     }
 
-    #[cfg(feature = "source")]
-    pub(super) fn allows_auto(self) -> bool {
-        self.length_domain != LengthDomain::Length
-    }
-
     pub(super) fn is_auto(self) -> bool {
         self.length_domain == LengthDomain::Auto
     }
@@ -107,15 +89,6 @@ impl ExprType {
             (left, right) if left == right => Some(Self { nullable, ..self }),
             _ => None,
         }
-    }
-
-    #[cfg(feature = "source")]
-    fn accepts(self, actual: Self) -> bool {
-        self.nullable && actual.kind == ValueKind::Null
-            || self.kind == actual.kind
-                && (self.nullable || !actual.nullable)
-                && (self.length_domain == actual.length_domain
-                    || self.length_domain == LengthDomain::Size)
     }
 }
 
@@ -171,86 +144,4 @@ fn pattern_matches(pattern: &UiValue, scrutinee: &UiValue) -> bool {
         Eq.evaluate(&[pattern.clone(), scrutinee.clone()]),
         Bool(true)
     )
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct MatchTable {
-    pub(super) program: Program<Box<[TypedPattern]>>,
-    pub(super) arity: usize,
-    // An inner None is a linked type without a single storage kind.
-    pub(super) result: Option<Option<ExprType>>,
-}
-
-impl MatchTable {
-    pub(super) fn comparison_count(&self) -> usize {
-        self.program
-            .names
-            .iter()
-            .map(TypedPattern::comparison_count)
-            .sum()
-    }
-
-    pub(super) fn branches(&self) -> impl Iterator<Item = &CompiledExpr> {
-        self.program.ops.iter().filter_map(|op| match op {
-            Nested(expr) => Some(expr.as_ref()),
-            _ => None,
-        })
-    }
-
-    pub(super) fn select<'a, 'v>(
-        &'a self,
-        scrutinees: &'v [UiValue],
-    ) -> Result<(&'a CompiledExpr, ProductSelection<'a, 'v>), EvalError> {
-        self.program
-            .names
-            .iter()
-            .zip(self.branches())
-            .find_map(|(pattern, branch)| Some((branch, pattern.select_product(scrutinees)?)))
-            .ok_or(EvalError::InvalidOperand)
-    }
-
-    pub(super) fn substitute(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> Self {
-        let branches = self
-            .branches()
-            .map(|branch| Nested(Arc::new(branch.substitute(map))))
-            .collect();
-        Self {
-            program: Program::pack(branches, self.program.names.clone(), false),
-            arity: self.arity,
-            result: self.result,
-        }
-    }
-
-    pub(super) fn result_type(
-        &self,
-        declared_type: &mut impl FnMut(PathId) -> Option<ExprType>,
-        strict: bool,
-        inputs: &[Option<ExprType>],
-        outer: &[Option<ExprType>],
-    ) -> Option<ExprType> {
-        if let Some(result) = self.result {
-            return result;
-        }
-        let mut branches =
-            self.program
-                .names
-                .iter()
-                .zip(self.branches())
-                .map(|(pattern, branch)| {
-                    let mut locals = smallvec::SmallVec::<[_; 8]>::from_slice(outer);
-                    for slot in 0..pattern.bindings().len() {
-                        let mut columns = pattern.direct_captures(slot);
-                        let ty = columns
-                            .next()
-                            .and_then(|column| inputs.get(column).copied().flatten());
-                        let ty = ty.filter(|ty| {
-                            columns.all(|column| inputs.get(column) == Some(&Some(*ty)))
-                        });
-                        locals.push(ty);
-                    }
-                    branch.infer_type_in(declared_type, strict, &locals)
-                });
-        let first = branches.next()??;
-        branches.try_fold(first, |result, branch| result.unify(branch?))
-    }
 }

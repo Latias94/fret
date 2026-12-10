@@ -38,6 +38,41 @@ pub const TAINT_OUTER_SECRET: u8 = 0b10;
 pub const SLOT_TYPE_TAG_DISCRETE_ENUM: u8 = 11;
 pub const IMPORTED_TOKEN_SLOT_DESC_LEN: usize = 24;
 
+/// Hashes a unit enum's nominal name and ordered variant names for the token ABI.
+pub fn discrete_enum_abi_hash<'a>(
+    name: &str,
+    variants: impl Iterator<Item = &'a str> + Clone,
+) -> Option<u64> {
+    use crate::blake3::Blake3Hasher;
+
+    let mut hasher = Blake3Hasher::new();
+    let write_name = |hasher: &mut Blake3Hasher, name: &str| -> Option<()> {
+        if name.is_empty() {
+            return None;
+        }
+        hasher.update(&u32::try_from(name.len()).ok()?.to_le_bytes());
+        hasher.update(name.as_bytes());
+        Some(())
+    };
+    let count = u16::try_from(variants.clone().count()).ok()?;
+    if count == 0 {
+        return None;
+    }
+    hasher.update(&[0, 0xfe, NominalTypeKind::Enum as u8]);
+    write_name(&mut hasher, name)?;
+    hasher.update(&u32::from(count).to_le_bytes());
+    for variant in variants {
+        write_name(&mut hasher, variant)?;
+        hasher.update(&[1]);
+    }
+    for _ in 0..count {
+        // Unit variants use a non-null Bool lane in the nominal type table.
+        hasher.update(&[0, 0, 0]);
+    }
+    let [a, b, c, d, e, f, g, h, ..] = hasher.finalize();
+    Some(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
+}
+
 #[inline]
 pub const fn is_valid_builtin_base(base_ty: u16) -> bool {
     base_ty < BUILTIN_TYPE_LIMIT && base_ty != TY_NULL_BASE_ID

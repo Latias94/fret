@@ -437,6 +437,7 @@ impl ThemeScopeEntry {
 pub struct ThemeScopePool {
     entries: Vec<ThemeScopeSlot>,
     free: Option<ThemeScopeId>,
+    free_count: usize,
 }
 
 #[derive(Debug)]
@@ -449,6 +450,45 @@ enum ThemeScopeSlot {
 }
 
 impl ThemeScopePool {
+    pub(crate) fn reserve_replacement(
+        &mut self,
+        count: usize,
+        released_host: impl Fn(ThemeScopeId) -> bool,
+        released_refs: impl Fn(ThemeScopeId) -> u32,
+    ) -> bool {
+        const CAPACITY: usize = u16::MAX as usize + 1;
+        let available = CAPACITY - self.entries.len() + self.free_count;
+        let mut reclaimed = 0;
+        if count > available {
+            // Surviving holders keep their scopes and every parent scope live.
+            let mut kept = vec![false; self.entries.len()];
+            for (index, slot) in self.entries.iter().enumerate() {
+                let ThemeScopeSlot::Live { active_refs, .. } = slot else {
+                    continue;
+                };
+                let id = ThemeScopeId(index as u16);
+                if released_host(id) && *active_refs <= released_refs(id) {
+                    continue;
+                }
+                let mut current = Some(id);
+                while let Some(id) = current {
+                    let seen = &mut kept[usize::from(id.0)];
+                    if core::mem::replace(seen, true) {
+                        break;
+                    }
+                    current = self.get(id).and_then(|entry| entry.parent);
+                }
+            }
+            reclaimed =
+                self.entries.len() - self.free_count - kept.into_iter().filter(|v| *v).count();
+        }
+        count <= available + reclaimed
+            && self
+                .entries
+                .try_reserve(count.saturating_sub(self.free_count + reclaimed))
+                .is_ok()
+    }
+
     /// Adds a scope with a live parent, or a root scope with no parent.
     /// Returns `None` on an unknown parent, index exhaustion, or allocation failure.
     pub fn insert(&mut self, entry: ThemeScopeEntry) -> Option<ThemeScopeId> {
@@ -464,6 +504,7 @@ impl ThemeScopePool {
                 return None;
             };
             self.free = next;
+            self.free_count -= 1;
             *slot = ThemeScopeSlot::Live {
                 entry,
                 active_refs: 0,
@@ -595,6 +636,7 @@ impl ThemeScopePool {
         }
         *self.entries.get_mut(usize::from(id.0))? = ThemeScopeSlot::Free(self.free);
         self.free = Some(id);
+        self.free_count += 1;
         Some(entry)
     }
 }

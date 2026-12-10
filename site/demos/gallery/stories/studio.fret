@@ -70,7 +70,7 @@ component CameraSection(inout! open: Bool) wraps headless::Collapsible {
             as export part trigger: Skin<Paint> {
             text(open ? "Camera ▾" : "Camera ▸", selectable: false)
         }
-        frame(w: .fill, pad: 10dp, bg: $studio.panel, radius: 6dp, display: open ? .auto : .none)
+        col(w: .fill, pad: 10dp, gap: 8dp, bg: $studio.panel, radius: 6dp, display: open ? .auto : .none)
             as export part content: Skin<Paint> {
             slot
         }

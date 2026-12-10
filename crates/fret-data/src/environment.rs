@@ -5,7 +5,7 @@ use fret_core::{
     layout::{Length, ViewportMetrics},
 };
 
-use crate::{UiValue, expr::ExprType};
+use crate::UiValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// The host's preferred palette for the presenting surface.
@@ -203,29 +203,4 @@ impl SurfaceEnvironment {
             ),
         ]
     }
-}
-
-pub(crate) fn system_type(name: &str) -> Option<ExprType> {
-    use crate::ValueKind::*;
-
-    let kind = match name {
-        "$env.vw" | "$env.vh" | "$env.safe-top" | "$env.safe-right" | "$env.safe-bottom"
-        | "$env.safe-left" | "$env.dpi" | "$env.scale" | "$env.font-scale"
-        | "$env.hdr-headroom" => F64,
-        "$env.safe-area" => Vec4,
-        "$env.bp" | "$locale.dir" | "$locale.tag" | "ui.input.device" => Str,
-        "$locale.rev" => I64,
-        "$env.keyboard-inset-bottom" => Length,
-        "$env.high-contrast"
-        | "$env.reduced-transparency"
-        | "$env.reduced-motion"
-        | "$env.pointer-coarse" => Bool,
-        "$env.color-scheme" => return Some(ExprType::new(Str, true)),
-        input => match input.strip_prefix("$input.")?.rsplit('.').next()? {
-            "device" | "glyph-family" => Str,
-            "engaged" => Bool,
-            _ => return None,
-        },
-    };
-    Some(ExprType::new(kind, false))
 }

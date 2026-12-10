@@ -20,7 +20,7 @@ use super::{
 use crate::typecheck::{
     expr::{LENGTH_PERCENT, length_parts, scalar, text},
     resources::Resources,
-    tokens::{IMPORTED_SCHEMA_ID, TEXT_STYLE_TAG},
+    tokens::{IMPORTED_SCHEMA_ID, TEXT_STYLE_TAG, TokenTables},
     types::base,
 };
 

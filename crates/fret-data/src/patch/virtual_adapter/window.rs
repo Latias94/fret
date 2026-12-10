@@ -320,18 +320,18 @@ struct PersistedKeys {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(in crate::patch) struct WindowBudget {
-    pub(in crate::patch) rows: usize,
-    pub(in crate::patch) columns: Option<usize>,
-    pub(in crate::patch) cells: usize,
-    pub(in crate::patch) frozen_rows: usize,
-    pub(in crate::patch) frozen_columns: usize,
-    pub(in crate::patch) overscan: usize,
+pub(crate) struct WindowBudget {
+    pub(crate) rows: usize,
+    pub(crate) columns: Option<usize>,
+    pub(crate) cells: usize,
+    pub(crate) frozen_rows: usize,
+    pub(crate) frozen_columns: usize,
+    pub(crate) overscan: usize,
 }
 
-pub(in crate::patch) struct AdmittedWindow {
-    pub(in crate::patch) rows: Vec<(usize, ValueKey)>,
-    pub(in crate::patch) columns: Option<Vec<(usize, ValueKey)>>,
+pub(crate) struct AdmittedWindow {
+    pub(crate) rows: Vec<(usize, ValueKey)>,
+    pub(crate) columns: Option<Vec<(usize, ValueKey)>>,
 }
 
 impl AdmittedWindow {
@@ -350,12 +350,12 @@ struct SnapshotAdmission {
 
 /// Admission results for the staged adapters in one candidate pass.
 #[derive(Default)]
-pub(in crate::patch) struct VirtualAdmission<'a> {
+pub(crate) struct VirtualAdmission<'a> {
     snapshots: FxHashMap<(&'a str, VirtualRevision), SnapshotAdmission>,
 }
 
 impl<'a> VirtualAdmission<'a> {
-    pub(in crate::patch) fn admit(
+    pub(crate) fn admit(
         &mut self,
         adapter: &'a str,
         snapshot: &VirtualAdapterSnapshot,

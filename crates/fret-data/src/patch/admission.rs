@@ -1,16 +1,11 @@
-use fret_core::behaviors::MotionProperty;
 use fret_core::layout::Length;
 use fret_core::{NodeId, NodeStyle, UiTree};
 use fret_render::{ClipShape, DrawCmd, DrawList};
 use smallvec::SmallVec;
-use smol_str::SmolStr;
 
-use super::{
-    CompiledModule, ContainerAxisProof, Desired, Entry, Property, PropertyValue, canonical_property,
-};
+use super::{CompiledModule, ContainerAxisProof, Desired, Entry, Property, PropertyValue};
 use crate::blueprint::{BlueprintNode, PropExpr, UiBlueprint, invalid};
 use crate::expr::{CompiledExpr, EvalFault, SelfMetric};
-use crate::motion::Effect;
 use crate::sandbox::{
     Checked, GpuAdmissionLimits, GpuAdmissionResource as Resource, GpuSurfaceBounds, SandboxLimit,
     ValidationIssue, ValidationKind, issue,
@@ -41,7 +36,7 @@ impl ContainerAxisProof {
     }
 }
 
-/// Proves authored sites and independently checks the layout reads in decoded IR.
+/// Checks independent layout reads in the retained declarations.
 pub(super) fn verify_container_axes(program: &CompiledModule, source: &UiBlueprint) -> Checked<()> {
     let mut pending = SmallVec::<[_; 16]>::new();
     let mut ancestors = SmallVec::<[&BlueprintNode; 16]>::new();
@@ -58,12 +53,11 @@ pub(super) fn verify_container_axes(program: &CompiledModule, source: &UiBluepri
             }
             let requested = requested_axes(node)?;
             if requested != 0
-                || program.portable_expressions
-                    && node.entries.iter().any(|entry| {
-                        program
-                            .expression(entry)
-                            .is_some_and(|expr| expr.self_metrics() != 0)
-                    })
+                || node.entries.iter().any(|entry| {
+                    program
+                        .expression(entry)
+                        .is_some_and(|expr| expr.self_metrics() != 0)
+                })
             {
                 if !is_layout_element(program, node) {
                     return Err(invalid(
@@ -145,12 +139,11 @@ pub(super) fn container_sites(program: &CompiledModule) -> rustc_hash::FxHashMap
     sites
 }
 
-/// Rechecks the actual layout parents, forwarded properties and instance/part cascade.
+/// Rechecks the actual layout parents and forwarded properties.
 pub(super) fn verify_expanded_container_axes(
     program: &CompiledModule,
     sites: &rustc_hash::FxHashMap<SourceSpan, u8>,
     roots: &[Desired],
-    themes: &[SmolStr],
 ) -> Checked<()> {
     if sites.is_empty() {
         return Ok(());
@@ -168,7 +161,7 @@ pub(super) fn verify_expanded_container_axes(
         if axis.is_none() && desired.children.is_empty() {
             continue;
         }
-        let props = ContainerProperties::expanded(program, node, themes);
+        let props = ContainerProperties::expanded(program, node);
         if let Some(&axis) = axis {
             props.check(program, &node.tag, node.span, parent, axis)?;
         }
@@ -191,10 +184,9 @@ pub(super) fn private_text_geometry(
     program: &CompiledModule,
     item: &Desired,
     ancestors: &[&Desired],
-    themes: &[SmolStr],
     local_text: bool,
 ) -> PrivateTextGeometry {
-    let props = ContainerProperties::expanded(program, &item.node, themes);
+    let props = ContainerProperties::expanded(program, &item.node);
     if !props.keeps_geometry_inline(program, item)
         || local_text
             && !props.fixed("secret", |value| {
@@ -213,7 +205,7 @@ pub(super) fn private_text_geometry(
 
     let mut parent = ParentAllocation::SURFACE;
     for ancestor in ancestors {
-        let props = ContainerProperties::expanded(program, &ancestor.node, themes);
+        let props = ContainerProperties::expanded(program, &ancestor.node);
         if !props.keeps_geometry_inline(program, ancestor) {
             return PrivateTextGeometry::Unproved;
         }
@@ -308,9 +300,7 @@ impl<'a> ContainerValue<'a> {
 }
 
 struct ContainerProperties<'a> {
-    // Retain the guaranteed declarations and every possible override.
     baseline: SmallVec<[(&'a str, ContainerValue<'a>); 12]>,
-    alternatives: SmallVec<[(&'a str, ContainerValue<'a>); 8]>,
     default_auto_gutters: u8,
 }
 
@@ -325,118 +315,21 @@ impl<'a> ContainerProperties<'a> {
             });
         Self {
             baseline: SmallVec::new(),
-            alternatives: SmallVec::new(),
             default_auto_gutters,
         }
     }
 
     fn source(program: &'a CompiledModule, node: &'a BlueprintNode) -> Self {
         let inline = super::expand::element_declarations(node, (), &[], &[], false);
-        let fixed_class = |name: &str| {
-            inline
-                .iter()
-                .any(|(field, _, entry, ())| declares_class(field, entry.literal().as_ref(), name))
-        };
-        let stable = |text: &str| {
-            always_matches(
-                text,
-                &node.tag,
-                super::expand::selector_key(node, &inline),
-                fixed_class,
-            )
-        };
         let mut props = Self::new(program, &node.tag);
-        let shared = program
-            .base
-            .sheet
-            .rules
-            .iter()
-            .map(|rule| (false, rule))
-            .chain(
-                program
-                    .themes
-                    .values()
-                    .flat_map(|theme| theme.sheet.rules.iter().map(|rule| (true, rule))),
-            );
-        for (theme, rule) in shared {
-            if rule.visible_in(program, node.span.file_id, theme)
-                && rule.selector.could_match(node, &inline)
-            {
-                props.add_rule(
-                    program,
-                    &node.tag,
-                    rule,
-                    !theme && stable(&rule.selector_text),
-                );
-            }
-        }
-        for rule in node
-            .children
-            .iter()
-            .filter_map(|child| program.attached_styles.get(child.span))
-        {
-            if rule.selector.could_match(node, &inline) {
-                props.add_rule(program, &node.tag, rule, stable(&rule.selector_text));
-            }
-        }
         for (name, _, entry, ()) in inline {
             props.add_inline(name, ContainerValue::entry(program, entry));
         }
         props
     }
 
-    fn expanded(
-        program: &'a CompiledModule,
-        node: &'a super::MountedNode,
-        themes: &'a [SmolStr],
-    ) -> Self {
+    fn expanded(program: &'a CompiledModule, node: &'a super::MountedNode) -> Self {
         let mut props = Self::new(program, &node.tag);
-        let stable = |text: &str| {
-            always_matches(
-                text,
-                &node.tag,
-                node.style.selector_id.as_deref(),
-                |class| {
-                    node.props.iter().any(|Property(name, property, span)| {
-                        declares_class(
-                            name,
-                            ContainerValue::property(property, span.unwrap_or(node.span)).constant,
-                            class,
-                        )
-                    })
-                },
-            )
-        };
-        for (index, Property(name, property, span)) in node.rules.props.iter().enumerate() {
-            if matches!(property, PropertyValue::Declaration(..)) {
-                continue;
-            }
-            let (selector, _, _) = node.rules.provenance(index);
-            let guaranteed = node.rules.applies(index) && selector.is_some_and(|text| stable(text));
-            props.add_style(
-                name,
-                ContainerValue::property(property, span.unwrap_or(node.span)),
-                guaranteed,
-            );
-        }
-        for rule in program.admission_style_rules(node, themes) {
-            for (decl, effect) in &rule.properties {
-                if effect.is_none()
-                    && let Some(entry) = decl.arg(0)
-                    && !node
-                        .rules
-                        .props
-                        .iter()
-                        .any(|property| property.2 == Some(decl.span))
-                {
-                    props.add_style(
-                        canonical_property(&node.tag, &decl.tag),
-                        ContainerValue::entry(program, entry),
-                        false,
-                    );
-                }
-            }
-        }
         for Property(name, property, span) in &node.props {
             if !matches!(property, PropertyValue::Declaration(..)) {
                 props.add_inline(
@@ -448,38 +341,9 @@ impl<'a> ContainerProperties<'a> {
         props
     }
 
-    fn add_rule(
-        &mut self,
-        program: &'a CompiledModule,
-        tag: &str,
-        rule: &'a super::style::Rule,
-        guaranteed: bool,
-    ) {
-        for (decl, effect) in &rule.properties {
-            if effect.is_none()
-                && let Some(entry) = decl.arg(0)
-            {
-                self.add_style(
-                    canonical_property(tag, &decl.tag),
-                    ContainerValue::entry(program, entry),
-                    guaranteed,
-                );
-            }
-        }
-    }
-
-    fn add_style(&mut self, name: &'a str, value: ContainerValue<'a>, guaranteed: bool) {
-        if guaranteed && self.baseline(name).is_none() {
-            self.baseline.push((name, value));
-        } else {
-            self.alternatives.push((name, value));
-        }
-    }
-
     fn add_inline(&mut self, name: &'a str, value: ContainerValue<'a>) {
         if name != "class" {
             self.baseline.retain(|(property, _)| *property != name);
-            self.alternatives.retain(|(property, _)| *property != name);
         }
         self.baseline.push((name, value));
     }
@@ -491,7 +355,7 @@ impl<'a> ContainerProperties<'a> {
     }
 
     fn entries(&self) -> impl Iterator<Item = (&'a str, ContainerValue<'a>)> + '_ {
-        self.baseline.iter().chain(&self.alternatives).copied()
+        self.baseline.iter().copied()
     }
 
     fn all(&self, property: &str, check: impl Fn(ContainerValue<'a>) -> bool) -> bool {
@@ -535,8 +399,6 @@ impl<'a> ContainerProperties<'a> {
                 .into_iter()
                 .all(|name| self.all(name, |value| value.constant == Some(&UiValue::Null)))
             && self.entries().all(|(name, value)| {
-                // A rule reached through a future class or selector may have unbound
-                // source reads. Admission has to know their privacy before containment.
                 value.reads & CONTENT_METRICS == 0
                     && !(value.unresolved_reads
                         && super::validation::private_geometry_property(
@@ -732,48 +594,6 @@ impl<'a> ContainerProperties<'a> {
     }
 }
 
-fn declares_class(field: &str, value: Option<&UiValue>, class: &str) -> bool {
-    match field {
-        "class" | "@caller-class" => value
-            .and_then(UiValue::as_str)
-            .is_some_and(|classes| classes.split_ascii_whitespace().any(|name| name == class)),
-        _ => field.strip_prefix("class:") == Some(class) && value == Some(&UiValue::Bool(true)),
-    }
-}
-
-// Only unconditional single-node selectors can supply a guaranteed declaration. A rule that
-// can come and go still participates as a possible override.
-fn always_matches(
-    text: &str,
-    tag: &str,
-    id: Option<&str>,
-    fixed_class: impl Fn(&str) -> bool,
-) -> bool {
-    if !text
-        .chars()
-        .all(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '#' | '*' | '-' | '_'))
-    {
-        return false;
-    }
-    let head = text.split(['.', '#']).next().unwrap_or_default();
-    if !matches!(head, "" | "*") && head != tag {
-        return false;
-    }
-    let mut suffix = &text[head.len()..];
-    while let Some(kind) = suffix.as_bytes().first() {
-        let name = suffix[1..].split(['.', '#']).next().unwrap_or_default();
-        if !match kind {
-            b'.' => fixed_class(name),
-            b'#' => id == Some(name),
-            _ => false,
-        } {
-            return false;
-        }
-        suffix = &suffix[1 + name.len()..];
-    }
-    true
-}
-
 const AXIS_SIZES: [(u8, &str, &str, &str, [&str; 2]); 2] = [
     (
         INLINE_METRIC,
@@ -874,7 +694,6 @@ fn fixed_tracks(name: &str, value: Option<&UiValue>) -> bool {
 fn layout_response(program: &CompiledModule, tag: &str, prop: &str) -> bool {
     use crate::schema::PropertyEffect::{Layout, Match};
     prop.starts_with("class:")
-        || prop.starts_with("@fact:")
         || prop == "clip-children"
         || crate::schema::resolve_property_effects(tag, prop, program.custom_tags())
             .is_some_and(|effects| effects.contains(&Layout) || effects.contains(&Match))
@@ -904,50 +723,134 @@ fn input_axes_affected(prop: &str) -> u8 {
 #[cfg(test)]
 mod container_tests {
     use super::*;
-    use crate::{parse_blueprint, patch::MountOptions};
+    use crate::{
+        expr::{
+            CompiledExpr, SelfMetric,
+            tests::{at_least, interpolate, metric, sum},
+        },
+        patch::{
+            MountOptions,
+            test_support::{BlueprintFixture, annotation, arg, node, percent, prop, px, template},
+        },
+    };
     use fret_core::layout::{LayoutPass, ViewportMetrics};
+
+    fn width_grid(fixture: &BlueprintFixture, min_width: f64) -> crate::BlueprintEntry {
+        let tracks = CompiledExpr::select(
+            at_least(metric(SelfMetric::Width), min_width),
+            CompiledExpr::literal("1fr 1fr".into()),
+            CompiledExpr::literal("1fr".into()),
+        );
+        fixture.expression(Some("grid-template-columns"), tracks)
+    }
+
+    fn inline(
+        fixture: &BlueprintFixture,
+        entries: impl IntoIterator<Item = crate::BlueprintEntry>,
+    ) -> BlueprintNode {
+        let mut props = vec![
+            prop("@container-axis", "inline"),
+            width_grid(fixture, 100.0),
+        ];
+        props.extend(entries);
+        node("box", props, [])
+    }
 
     #[test]
     fn verifies_independent_container_axes_and_rejects_feedback() {
-        let compile = |body: &str| {
-            parse_blueprint(&format!("@fret(1)\ntemplate Main {{ {body} }}"))
-                .unwrap()
-                .compile(&[])
+        let compile = |make: &dyn Fn(&BlueprintFixture) -> BlueprintNode| {
+            let fixture = BlueprintFixture::default();
+            let root = make(&fixture);
+            fixture.finish([template("Main", [root])]).compile(&[])
         };
-        let grid = r#"grid-template-columns: $(self.width) > 100 ? "1fr 1fr" : "1fr";"#;
-        let inline = |props: &str| format!("box @container(axis: inline) {{ {props} {grid} }}");
-        assert!(compile(&inline("width: 180px;")).is_ok());
+        assert!(compile(&|fixture| inline(fixture, [prop("width", px(180.0))])).is_ok());
         assert!(
-            compile(r#"box @container(axis: block) { height: 180px; width: $(self.height); }"#)
-                .is_ok()
+            compile(&|fixture| node(
+                "box",
+                [
+                    prop("@container-axis", "block"),
+                    prop("height", px(180.0)),
+                    fixture.expression(Some("width"), metric(SelfMetric::Height)),
+                ],
+                []
+            ))
+            .is_ok()
         );
         for props in [
-            "",
-            "width: \"min-content\";",
-            "width: 180px; min-width: \"max-content\";",
-            "width: 180px; aspect-ratio: \"2 / 1\";",
-            "width: $(self.width) + 1;",
+            vec![],
+            vec![prop("width", "min-content")],
+            vec![prop("width", px(180.0)), prop("min-width", "max-content")],
+            vec![prop("width", px(180.0)), prop("aspect-ratio", "2 / 1")],
         ] {
-            let err = compile(&inline(props)).unwrap_err();
-            assert!(err.to_string().contains("@container"), "{err}");
+            let error = compile(&|fixture| inline(fixture, props.clone())).unwrap_err();
+            assert!(error.to_string().contains("@container"), "{error}");
         }
-        let panel = inline("width: 100%; min-width: 0px;");
-        assert!(compile(&format!("box {{ width: 210px; {panel} }}")).is_ok());
-        assert!(compile(&format!("box {{ width: \"max-content\"; {panel} }}")).is_err());
+        let error = compile(&|fixture| {
+            let width = sum(
+                metric(SelfMetric::Width),
+                CompiledExpr::literal(1_i64.into()),
+            );
+            inline(fixture, [fixture.expression(Some("width"), width)])
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("@container"), "{error}");
+        let panel = |fixture: &BlueprintFixture| {
+            inline(
+                fixture,
+                [prop("width", percent(100.0)), prop("min-width", px(0.0))],
+            )
+        };
+        for (props, valid) in [
+            (vec![prop("width", px(210.0))], true),
+            (vec![prop("width", "max-content")], false),
+            (
+                vec![
+                    prop("width", px(210.0)),
+                    prop("display", "grid"),
+                    prop("grid-template-columns", "1fr"),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    prop("width", px(210.0)),
+                    prop("display", "grid"),
+                    prop("grid-template-columns", "minmax(0px, 1fr)"),
+                    prop("grid-auto-columns", "100px"),
+                ],
+                true,
+            ),
+        ] {
+            assert_eq!(
+                compile(&|fixture| node("box", props.clone(), [panel(fixture)])).is_ok(),
+                valid
+            );
+        }
+        for fixed in [false, true] {
+            assert_eq!(
+                compile(&|fixture| {
+                    let mut props = vec![prop("width", px(180.0))];
+                    if fixed {
+                        props.push(prop("flex-shrink", 0_i64));
+                    }
+                    node(
+                        "box",
+                        [prop("width", px(100.0)), prop("flex-direction", "row")],
+                        [inline(fixture, props)],
+                    )
+                })
+                .is_ok(),
+                fixed
+            );
+        }
         assert!(
-            compile(&format!(
-                "grid {{ width: 210px; grid-template-columns: \"1fr\"; {panel} }}"
-            ))
-            .is_err()
-        );
-        assert!(compile(&format!("grid {{ width: 210px; grid-template-columns: \"minmax(0px, 1fr)\"; grid-auto-columns: \"100px\"; {panel} }}")).is_ok());
-        let shrinking = inline("width: 180px;");
-        assert!(compile(&format!("row {{ width: 100px; {shrinking} }}")).is_err());
-        let fixed = inline("width: 180px; flex-shrink: 0;");
-        assert!(compile(&format!("row {{ width: 100px; {fixed} }}")).is_ok());
-        assert!(
-            compile(&inline(
-                "width: 180px; height: 80px; min-height: $(self.content-height); "
+            compile(&|fixture| inline(
+                fixture,
+                [
+                    prop("width", px(180.0)),
+                    prop("height", px(80.0)),
+                    fixture.expression(Some("min-height"), metric(SelfMetric::ContentHeight)),
+                ]
             ))
             .is_err()
         );
@@ -955,39 +858,55 @@ mod container_tests {
 
     #[test]
     fn expanded_allocation_rechecks_forwarding_and_the_callers_parent() {
-        let source = |parent, width| {
-            format!(
-                r#"@fret(1)
-            template Panel {{
-                forward root: Props<Layout>
-                box @container(axis: inline) ...root {{
-                    key: "panel"; width: 100%; min-width: 0px;
-                    grid-template-columns: $(self.width) >= 80px ? "1fr 1fr" : "1fr";
-                }}
-            }}
-            template Main {{
-                col {{ width: {parent};
-                    Panel() {{ root {{ width: {width}; }} }}
-                }}
-            }}"#
-            )
-        };
-        let compile = |parent, width| {
-            parse_blueprint(&source(parent, width))
-                .unwrap()
+        let compile = |parent: UiValue, width: UiValue| {
+            let fixture = BlueprintFixture::default();
+            let panel = node(
+                "template",
+                [arg("Panel"), prop("@props-pack", "Layout")],
+                [node(
+                    "box",
+                    [
+                        prop("@container-axis", "inline"),
+                        arg("...rest"),
+                        prop("key", "panel"),
+                        prop("width", percent(100.0)),
+                        prop("min-width", px(0.0)),
+                        width_grid(&fixture, 80.0),
+                    ],
+                    [],
+                )],
+            );
+            let call = node(
+                "use",
+                [
+                    arg("Panel"),
+                    annotation(prop("width", width), "@args-pack:"),
+                ],
+                [],
+            );
+            let root = node(
+                "box",
+                [prop("width", parent), prop("flex-direction", "column")],
+                [call],
+            );
+            fixture
+                .finish([panel, template("Main", [root])])
                 .compile(&[])
                 .unwrap()
         };
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        for (parent, width) in [("180px", "\"min-content\""), ("\"max-content\"", "100%")] {
+        for (parent, width) in [
+            (px(180.0), "min-content".into()),
+            ("max-content".into(), percent(100.0)),
+        ] {
             let rejected = compile(parent, width)
                 .mount(&mut tree, &mut store, "Main", MountOptions::default())
                 .unwrap_err();
             assert!(rejected.message.contains("@container"), "{rejected}");
             assert!(tree.is_empty());
         }
-        let mount = compile("180px", "100%")
+        let mount = compile(px(180.0), percent(100.0))
             .mount(&mut tree, &mut store, "Main", MountOptions::default())
             .unwrap();
         assert!(tree.find_by_key(mount.root(), "panel").is_some());
@@ -1000,19 +919,19 @@ mod container_tests {
             [super::super::CustomTagSpec::new("scroller", &[])
                 .with_default_overflow(Visible, Auto)];
         let compile = |mode: &str| {
-            parse_blueprint(&format!(
-                r#"@fret(1)
-            template Main {{
-                scroller {{ width: 210px; scroll-mode: "{mode}";
-                    box @container(axis: inline) {{
-                        width: 100%; min-width: 0px;
-                        grid-template-columns: $(self.width) > 100 ? "1fr 1fr" : "1fr";
-                    }}
-                }}
-            }}"#
-            ))
-            .unwrap()
-            .compile(&tags)
+            let fixture = BlueprintFixture::default();
+            let child = inline(
+                &fixture,
+                [prop("width", percent(100.0)), prop("min-width", px(0.0))],
+            );
+            let scroller = node(
+                "scroller",
+                [prop("width", px(210.0)), prop("scroll-mode", mode)],
+                [child],
+            );
+            fixture
+                .finish([template("Main", [scroller])])
+                .compile(&tags)
         };
         assert!(
             compile("auto")
@@ -1025,17 +944,22 @@ mod container_tests {
 
     #[test]
     fn measured_text_consumes_a_second_axis_without_rearming_the_first() {
-        let module = parse_blueprint(
-            r#"@fret(1)
-            template Main {
-                text @container(axis: inline) {
-                    key: "label"; width: 180px; height: $(self.width); value: f"{$(self.height)}";
-                }
-            }"#,
-        )
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+        let fixture = BlueprintFixture::default();
+        let text = node(
+            "text",
+            [
+                prop("@container-axis", "inline"),
+                prop("key", "label"),
+                prop("width", px(180.0)),
+                fixture.expression(Some("height"), metric(SelfMetric::Width)),
+                fixture.expression(Some("value"), interpolate([metric(SelfMetric::Height)])),
+            ],
+            [],
+        );
+        let module = fixture
+            .finish([template("Main", [text])])
+            .compile(&[])
+            .unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut mount = module
@@ -1049,8 +973,8 @@ mod container_tests {
         }
         assert_eq!(tree.layout_metrics(label)[..2], [180.0, 180.0]);
         assert_eq!(
-            tree.kind(label),
-            Some(&fret_core::NodeKind::Text("180".into()))
+            tree.text_content(label).map(|text| text.as_str()),
+            Some("180")
         );
         assert!(!tree.needs_layout(&pass()));
     }
@@ -1182,7 +1106,6 @@ impl GpuAdmissionBudget {
 pub(super) fn preflight_gpu(
     program: &CompiledModule,
     roots: &[Desired],
-    themes: &[SmolStr],
     retained: GpuAdmissionBudget,
 ) -> Checked<(GpuAdmissionBudget, usize)> {
     let Some(sandbox) = program.sandbox.as_ref().filter(|_| true) else {
@@ -1206,40 +1129,8 @@ pub(super) fn preflight_gpu(
         let node = &desired.node;
         span = node.span;
         let mut visual = VisualDemand::default();
-        for property in node
-            .rules
-            .props
-            .iter()
-            .chain(&node.props)
-            .chain(&node.active)
-        {
+        for property in node.props.iter().chain(&node.active) {
             visual.consider(property, span)?;
-        }
-        for rule in program.admission_style_rules(node, themes) {
-            for (decl, effect) in &rule.properties {
-                if node
-                    .rules
-                    .props
-                    .iter()
-                    .any(|prop| prop.2 == Some(decl.span))
-                {
-                    continue;
-                }
-                if let Some(effect) = effect {
-                    visual.consider_effect(effect);
-                } else if let Some(entry) = decl.arg(0) {
-                    let value = match &entry.value {
-                        PropExpr::Literal(value) => Some(value),
-                        _ => None,
-                    };
-                    visual.consider_value(
-                        canonical_property(&node.tag, &decl.tag),
-                        value,
-                        program.expression(entry),
-                        decl.span,
-                    )?;
-                }
-            }
         }
         // Host attachment paint is reserved separately, including any isolation
         // or clipping that the attachment induces in its authored owner.
@@ -1343,22 +1234,9 @@ impl VisualDemand {
             PropertyValue::Bound(BindingExpr::Expr(expression)) => {
                 (None, Some(expression.as_ref()))
             }
-            PropertyValue::Declaration(_, effect) => {
-                self.consider_effect(effect);
-                return Ok(());
-            }
+            PropertyValue::Declaration(..) => return Ok(()),
         };
         self.consider_value(name, value, expression, source.unwrap_or(fallback))
-    }
-
-    fn consider_effect(&mut self, effect: &Effect) {
-        self.faded |= match effect {
-            Effect::Transition(MotionProperty::Opacity, _) => true,
-            Effect::Animation(_, Some(timeline)) | Effect::Exit(Some(timeline)) => {
-                timeline.affects_opacity()
-            }
-            _ => false,
-        };
     }
 
     fn consider_value(

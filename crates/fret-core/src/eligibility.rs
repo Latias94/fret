@@ -11,6 +11,7 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 pub struct NodeEligibility {
     presentation: Flags,
+    aria_hidden: bool,
     pointer_filter: PointerFilter,
     exiting: bool,
     tooltip: bool,
@@ -31,6 +32,7 @@ impl NodeEligibility {
 
     pub(crate) fn is_interaction_branch(self) -> bool {
         self.is_painted()
+            && !self.aria_hidden
             && !self.exiting
             && !self.tooltip
             && (!self.is_disabled() || self.focus_when_disabled)
@@ -106,7 +108,10 @@ impl NodeEligibility {
 
     pub(crate) fn semantic_flags(self) -> Flags {
         let mut flags = self.presentation;
-        flags.set(Flags::HIDDEN, self.exiting || !self.is_painted());
+        flags.set(
+            Flags::HIDDEN,
+            self.exiting || self.aria_hidden || !self.is_painted(),
+        );
         flags
     }
 }
@@ -128,9 +133,7 @@ impl UiTree {
             .authored_semantics(id)
             .map_or(Flags::empty(), |node| node.flags);
         let style = self.styles.flags.get(id);
-        if style.is_none_or(|style| style.display() == Display::None || style.aria_hidden())
-            || self.layers.is_closed(id)
-        {
+        if style.is_none_or(|style| style.display() == Display::None) || self.layers.is_closed(id) {
             presentation.insert(Flags::HIDDEN);
         }
         let state = self.pseudo_state(id);
@@ -138,6 +141,7 @@ impl UiTree {
         presentation.set(Flags::READ_ONLY, state.contains(PseudoState::READ_ONLY));
         NodeEligibility {
             presentation,
+            aria_hidden: style.is_some_and(|style| style.aria_hidden()),
             pointer_filter: style.map_or(PointerFilter::IgnoreTree, |style| style.pointer_filter),
             exiting: state.contains(PseudoState::EXITING)
                 || self.is_exiting_snapshot(id)

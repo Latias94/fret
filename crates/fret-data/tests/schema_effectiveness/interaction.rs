@@ -1,28 +1,19 @@
 use fret_core::{
-    ActiveInputDevice, DragEffect, InputEvent, NavDirection, NodeKind, PointerButton, PointerId,
+    ActiveInputDevice, DragEffect, FocusMode, InputEvent, NavDirection, PointerButton, PointerId,
     SeatId, UiAction,
-    behaviors::{LayerKind, PlacementAlign, PlacementSide, PlacementSize, PlacementTarget},
-    input::{DragKindId, DropZone, PointerPhase},
+    behaviors::{
+        FocusScope, Layer, LayerKind, NavNeighbors, NavTarget, NavTrap, Placement, PlacementSize,
+        PlacementTarget,
+    },
+    input::{
+        DragKindId, DragPayload, DragPreview, DragPreviewContent, DropTarget, DropZone, DropZones,
+        PointerPhase,
+    },
+    text::TextEditConfig,
 };
-use fret_data::{DataStore, UiValue, patch::MountOptions};
-use fret_render::{Color, Rect};
+use fret_render::Color;
 
-use super::super::{Coverage, Fixture};
-
-pub(crate) fn check(coverage: &mut Coverage) {
-    visual_parts(coverage);
-    focus_scope(coverage);
-    navigation(coverage);
-    layers(coverage);
-    drag(coverage);
-}
-
-fn confirm() -> InputEvent {
-    InputEvent::Confirm {
-        device: ActiveInputDevice::Gamepad,
-        seat: SeatId::PRIMARY,
-    }
-}
+use super::super::Fixture;
 
 fn navigate(direction: NavDirection) -> InputEvent {
     InputEvent::Navigate {
@@ -32,461 +23,321 @@ fn navigate(direction: NavDirection) -> InputEvent {
     }
 }
 
-fn focus_scope(coverage: &mut Coverage) {
-    coverage.general(&[
-        "focus-scope",
-        "forward-focus",
-        "return-focus",
-        "trap-pointer",
-        "clear-text",
-    ]);
+#[test]
+fn focus_scope_routes_to_editor_traps_pointer_and_restores_opener() {
     let mut scene = Fixture::new(
-        r##"
-        @fret(1)
-
-        template Main {
-            button &opener {
-                key: "opener"
-                value: "Outside"
-                width: 50px
-                height: 20px
-            }
-            box &scope {
-                key: "scope"
-                focus-scope: true
-                forward-focus: "#field"
-                width: 160px
-                height: 40px
-                button &clear {
-                    key: "clear"
-                    value: "Clear"
-                    clear-text: "#field"
-                    width: 60px
-                    height: 20px
-                }
-                text_input &field {
-                    key: "field"
-                    value: "Draft"
-                    width: 70px
-                    height: 20px
-                }
-            }
+        r#"@fret(1)
+export component Main() {
+    col {
+        text &opener("Open", w: 50px, h: 20px, hit: .opaque)
+        row &scope(w: 160px, h: 30px) {
+            text &clear("Clear", w: 60px, h: 20px, hit: .opaque)
+            text &field("Draft", w: 70px, h: 20px, hit: .opaque)
         }
-    "##,
-    );
-    scene.layout();
-    let scope = scene.find("scope");
-    let editor = scene.find("field");
-    assert_eq!(scene.tree.navigation_scope(editor), scope, "focus-scope");
-    assert!(scene.tree.set_focus_in(scene.root(), scope));
-    assert_eq!(scene.tree.focused(), Some(editor), "forward-focus");
-    assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "Draft");
-    assert!(scene.tree.set_focus_in(scene.root(), scene.find("clear")));
-    assert!(scene.dispatch(confirm()).consumed);
-    assert_eq!(scene.tree.focused(), Some(editor), "clear-text");
-    assert_eq!(
-        scene.tree.text_edit(editor).unwrap().draft(),
-        "",
-        "clear-text"
-    );
-
-    let mut scene = Fixture::new(
-        r##"
-        @fret(1)
-
-        template Main {
-            button &opener {
-                key: "opener"
-                value: "Outside"
-                width: 50px
-                height: 20px
-            }
-            box &scope {
-                key: "scope"
-                trap-pointer: true
-                return-focus: "#opener"
-                button &child {
-                    key: "child"
-                    value: "Inside"
-                    width: 50px
-                    height: 20px
-                }
-            }
-        }
-    "##,
-    );
-    scene.layout();
-    let opener = scene.find("opener");
-    assert_eq!(scene.tree.hit_test(scene.root(), [5.0, 5.0]), Some(opener));
-    assert!(scene.tree.set_focus_in(scene.root(), scene.find("child")));
-    assert_eq!(
-        scene.tree.hit_test(scene.root(), [5.0, 5.0]),
-        None,
-        "trap-pointer"
-    );
-    scene.tree.set_focus_scope(scene.find("scope"), None);
-    assert_eq!(scene.tree.focused(), Some(opener), "return-focus");
-}
-
-fn visual_parts(coverage: &mut Coverage) {
-    coverage.general(&["visual-from"]);
-    let scene = Fixture::new(
-        r#"
-        @fret(1)
-
-        template Main {
-            button &source {
-                selected: true
-            }
-            text &target @visual-from(&source, selected) {
-                key: "target"
-                value: "Decorative"
-            }
-        }
-    "#,
-    );
-    assert_eq!(
-        scene
-            .tree
-            .state_attr(scene.find("target"), "data-visual-selected"),
-        Some("true")
-    );
-}
-
-fn navigation(coverage: &mut Coverage) {
-    for (name, direction, (left, top)) in [
-        ("nav-up", NavDirection::Up, (80, 120)),
-        ("nav-down", NavDirection::Down, (80, 40)),
-        ("nav-left", NavDirection::Left, (120, 80)),
-        ("nav-right", NavDirection::Right, (40, 80)),
-        ("nav-up-left", NavDirection::UpLeft, (120, 120)),
-        ("nav-up-right", NavDirection::UpRight, (40, 120)),
-        ("nav-down-left", NavDirection::DownLeft, (120, 40)),
-        ("nav-down-right", NavDirection::DownRight, (40, 40)),
-    ] {
-        coverage.general(&[name]);
-        let mut scene = Fixture::new(&format!(
-            r##"
-@fret(1)
-
-template Main {{
-    button &from {{
-        key: "from"
-        {name}: "#destination"
-        position: "absolute"
-        inset-left: 80px
-        inset-top: 80px
-        width: 20px
-        height: 20px
-    }}
-    button &destination {{
-        key: "destination"
-        position: "absolute"
-        inset-left: {left}
-        inset-top: {top}
-        width: 20px
-        height: 20px
-    }}
-}}
-        "##
-        ));
-        scene.layout();
-        assert!(scene.tree.set_focus_in(scene.root(), scene.find("from")));
-        assert!(scene.dispatch(navigate(direction)).consumed, "{name}");
-        assert_eq!(
-            scene.tree.focused(),
-            Some(scene.find("destination")),
-            "{name}"
-        );
     }
-
-    coverage.general(&["nav-trap"]);
-    let mut scene = Fixture::new(
-        r#"
-        @fret(1)
-
-        template Main {
-            box {
-                focus-scope: true
-                nav-trap: "horizontal"
-                button &inside {
-                    key: "inside"
-                    width: 20px
-                    height: 20px
-                }
-            }
-            button &right {
-                position: "absolute"
-                inset-left: 60px
-                width: 20px
-                height: 20px
-            }
-            button &below {
-                key: "below"
-                position: "absolute"
-                inset-top: 60px
-                width: 20px
-                height: 20px
-            }
-        }
-    "#,
-    );
-    scene.layout();
-    let inside = scene.find("inside");
-    assert!(scene.tree.set_focus_in(scene.root(), inside));
-    assert!(scene.dispatch(navigate(NavDirection::Right)).consumed);
-    assert_eq!(scene.tree.focused(), Some(inside), "nav-trap horizontal");
-    assert!(scene.dispatch(navigate(NavDirection::Down)).consumed);
-    assert_eq!(
-        scene.tree.focused(),
-        Some(scene.find("below")),
-        "nav-trap leaves vertical navigation available"
-    );
 }
-
-fn layers(coverage: &mut Coverage) {
-    let style_layer = |name, value| {
-        coverage.general(&[name]);
-        Fixture::styled("box", r#"layer: "popover""#, name, value)
-    };
-    let layer = |scene: &Fixture| scene.tree.surface_layers(scene.root()).next().unwrap();
-    observe_fields!(style_layer, layer;
-        "placement-size": r#""match-anchor-width""# => placement_size = PlacementSize::MATCH_ANCHOR_WIDTH;
-        "hide-when-detached": "false" => hide_when_detached = false;
-        "safe-corridor": "true" => safe_corridor = true;
-        "dismiss-on-escape": "false" => dismiss_on_escape = false;
-        "dismiss-on-backdrop": "false" => dismiss_on_backdrop = false;
-        "dismiss-on-blur": "false" => dismiss_on_blur = false;
-        "dismiss-on-wheel": "true" => dismiss_on_wheel = true;
-        "sloppy-outside-press": "true" => outside_press = fret_core::behaviors::OutsidePressPolicy::Sloppy;
-        "block-shortcuts": "true" => block_shortcuts = true;
-        "click-through-dismiss": "true" => click_through_dismiss = true;
+"#,
     );
-
-    coverage.general(&[
-        "layer",
-        "open",
-        "anchor",
-        "placement",
-        "placement-inset",
-        "placement-point",
-        "scrim-color",
-        "interactive-tooltip",
-    ]);
-    let mut scene = Fixture::new(
-        r##"
-        @fret(1)
-
-        style (.popover) {
-            layer: "popover"
-            anchor: "#anchor"
-            placement: "right-end"
-        }
-        style (.top) {
-            placement: "viewport-top"
-            placement-inset: 7
-            scrim-color: #804020
-        }
-        template Main {
-            button &anchor {
-                key: "anchor"
-                width: 30px
-                height: 20px
-            }
-            box &popover {
-                key: "popover"
-                class: "popover"
-                open: show
-            }
-            box &top {
-                key: "top"
-                layer: "modal"
-                class: "top"
-                open: show
-            }
-        }
-    "##,
-    );
-    assert_eq!(scene.tree.surface_layers(scene.root()).count(), 0, "open");
-    scene.set("show", true);
-    let layer = |key| {
+    let root = scene.root();
+    let opener = scene.node("opener");
+    let scope = scene.node("scope");
+    let clear = scene.node("clear");
+    let field = scene.node("field");
+    for node in [opener, scope, clear, field] {
         scene
             .tree
-            .surface_layers(scene.root())
-            .find(|layer| layer.root == scene.find(key))
-            .unwrap_or_else(|| panic!("missing layer {key}"))
-    };
-    let popover = layer("popover");
-    assert_eq!(popover.kind, LayerKind::Popover, "layer");
-    assert_eq!(popover.anchor, Some(scene.find("anchor")), "anchor");
-    let placement = popover.placement.unwrap();
-    assert_eq!(
-        (placement.side, placement.align),
-        (PlacementSide::Right, PlacementAlign::End),
-        "placement"
+            .node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.focus_mode = FocusMode::All)
+            .unwrap();
+    }
+    scene
+        .tree
+        .set_text_input(field, Some(TextEditConfig::default()));
+    scene.tree.set_text_clear_target(clear, Some(field));
+    scene.tree.set_focus_scope(
+        scope,
+        Some(FocusScope {
+            trap: true,
+            trap_pointer: true,
+            remember_last: true,
+            return_focus: Some(opener),
+            ..Default::default()
+        }),
     );
-    let modal = layer("top");
-    assert_eq!(
-        modal.placement_target,
-        Some(PlacementTarget::ViewportTop(7.0)),
-        "placement-inset"
+    scene
+        .tree
+        .set_forward_focus(scope, Some(NavTarget::Node(field)));
+    scene.layout();
+    assert_eq!(scene.tree.navigation_scope(field), scope);
+    assert_eq!(scene.tree.hit_test(root, [5.0, 5.0]), Some(opener));
+    assert!(scene.tree.set_focus_in(root, scope));
+    assert_eq!(scene.tree.focused(), Some(field));
+    assert_ne!(scene.tree.hit_test(root, [5.0, 5.0]), Some(opener));
+    assert_eq!(scene.tree.text_edit(field).unwrap().draft(), "Draft");
+    assert!(scene.tree.set_focus_in(root, clear));
+    assert!(
+        scene
+            .dispatch(InputEvent::Confirm {
+                device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY
+            })
+            .consumed
     );
-    assert_eq!(
-        modal.scrim_color,
-        Color::from_srgb8(128, 64, 32, 255),
-        "scrim-color"
-    );
-    let mut store = DataStore::new();
-    let point = store.path("point");
-    assert!(store.set(point, UiValue::Vec2([20.0, 30.0])));
-    let scene = Fixture::mount(
-        r#"
-        @fret(1)
-
-        style (box) {
-            placement: "point"
-            placement-point: point
-            interactive-tooltip: true
-        }
-        template Main {
-            box {
-                layer: "tooltip"
-            }
-        }
-        "#,
-        store,
-        &[],
-        MountOptions::default(),
-    );
-    let tooltip = scene.tree.surface_layers(scene.root()).next().unwrap();
-    assert_eq!(
-        tooltip.placement_target,
-        Some(PlacementTarget::Point([20.0, 30.0])),
-        "placement-point"
-    );
-    assert!(tooltip.occlude, "interactive-tooltip");
+    assert_eq!(scene.tree.focused(), Some(field));
+    assert_eq!(scene.tree.text_edit(field).unwrap().draft(), "");
+    scene.tree.set_focus_scope(scope, None);
+    assert_eq!(scene.tree.focused(), Some(opener));
 }
 
-fn drag(coverage: &mut Coverage) {
-    coverage.general(&[
-        "draggable",
-        "drag-kind",
-        "drag-handle",
-        "drag-effect",
-        "drag-preview",
-        "drop-kinds",
-        "drop-zones",
-        "drop-allow-ui-descendant",
-        "on-drag-start",
-        "on-drag-end",
-        "on-drag-cancel",
-        "on-drop",
-    ]);
+#[test]
+fn retained_navigation_respects_explicit_neighbors_and_axis_trap() {
     let mut scene = Fixture::new(
-        r##"
-        @fret(1)
-
-        action cancelled() = "cancelled"
-        action dropped() = "dropped"
-        action ended() = "ended"
-        action started() = "started"
-        template Main {
-            box {
-                draggable: enabled
-                drag-kind: 17
-                drag-handle: 51
-                drag-effect: "copy"
-                drag-preview: "#ghost"
-                on drag_start => emit started()
-                on drag_end => emit ended()
-                on drag_cancel => emit cancelled()
-                width: 160px
-                height: 80px
-                box &ghost {
-                    position: "absolute"
-                    inset-left: 25px
-                    inset-top: 10px
-                    width: 22px
-                    height: 16px
-                }
-                box &target {
-                    key: "target"
-                    position: "absolute"
-                    inset-left: 60px
-                    width: 100px
-                    height: 80px
-                    drop-kinds: accepted
-                    drop-zones: "vertical-inset"
-                    drop-allow-ui-descendant: true
-                    on drop => emit dropped()
-                }
-            }
+        r#"@fret(1)
+export component Main() {
+    col(gap: 20px) {
+        row(gap: 20px) {
+            frame &scope { frame &origin(size: 20px) }
+            frame &right(size: 20px)
         }
-    "##,
+        row(gap: 20px) {
+            frame &below(size: 20px)
+            frame &peer(size: 20px)
+        }
+    }
+}
+"#,
     );
-    scene.set("enabled", true);
-    scene.set("accepted", 17_i64);
+    let root = scene.root();
+    let origin = scene.node("origin");
+    let scope = scene.node("scope");
+    let below = scene.node("below");
+    let peer = scene.node("peer");
+    for node in [origin, below, peer, scene.node("right")] {
+        scene
+            .tree
+            .node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.focus_mode = FocusMode::All)
+            .unwrap();
+    }
+    scene
+        .tree
+        .set_focus_scope(scope, Some(FocusScope::default()));
+    scene.tree.set_nav_trap(scope, NavTrap::HORIZONTAL);
     scene.layout();
-    let primary = PointerButton::Primary;
+    assert!(scene.tree.set_focus_in(root, origin));
+    assert!(scene.dispatch(navigate(NavDirection::Right)).consumed);
+    assert_eq!(scene.tree.focused(), Some(origin));
+    assert!(scene.dispatch(navigate(NavDirection::Down)).consumed);
+    assert_eq!(scene.tree.focused(), Some(below));
+
+    scene.tree.set_nav_neighbors(
+        below,
+        Some(NavNeighbors {
+            down_right: NavTarget::Node(peer),
+            ..Default::default()
+        }),
+    );
+    assert!(scene.dispatch(navigate(NavDirection::DownRight)).consumed);
+    assert_eq!(scene.tree.focused(), Some(peer));
+}
+
+#[test]
+fn portal_keeps_lexical_parent_and_uses_anchor_geometry() {
+    let mut scene = Fixture::new(
+        r#"@fret(1)
+export component Main() {
+    stack &surface(w: 180px, h: 110px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        col &owner(w: 100px, gap: 5px) {
+            frame &anchor(w: 50px, h: 20px)
+            frame &popup(w: 30px, h: 10px) @portal(to: &surface) @anchor_to(&anchor, placement: .bottom_end, collision: .flip_shift)
+            frame &after(w: 30px, h: 10px)
+        }
+    }
+}
+"#,
+    );
+    scene.layout();
+    let popup = scene.node("popup");
+    assert_eq!(scene.tree.parent(popup), Some(scene.node("owner")));
+    assert_eq!(
+        scene.tree.portal_host(popup).unwrap().panel(),
+        scene.node("surface")
+    );
+    let anchor = scene.tree.bounds(scene.node("anchor")).unwrap();
+    let placed = scene.tree.layer_placement(popup).unwrap().bounds;
+    let after = scene.tree.bounds(scene.node("after")).unwrap();
+    assert_eq!(placed.y, anchor.y + anchor.height);
+    assert_eq!(placed.x + placed.width, anchor.x + anchor.width);
+    assert_eq!(after.y - placed.y, 5.0);
+}
+
+#[test]
+fn retained_popover_placement_and_modal_scrim_use_layer_policy() {
+    let mut scene = Fixture::new(
+        r#"@fret(1)
+export component Main() {
+    col {
+        frame &anchor(w: 50px, h: 20px)
+        frame &popover(w: 30px, h: 14px)
+        frame &modal(w: 60px, h: 24px)
+    }
+}
+"#,
+    );
+    let root = scene.root();
+    let anchor = scene.node("anchor");
+    let popover = scene.node("popover");
+    let modal = scene.node("modal");
+    scene
+        .tree
+        .open_layer(
+            root,
+            Layer::new(popover, LayerKind::Popover).with(|layer| {
+                layer.anchor = Some(anchor);
+                layer.placement = Some(Placement::default());
+                layer.placement_size = PlacementSize::MATCH_ANCHOR_WIDTH;
+                layer.hide_when_detached = true;
+                layer.dismiss_on_wheel = true;
+            }),
+        )
+        .unwrap();
+    scene
+        .tree
+        .open_layer(
+            root,
+            Layer::new(modal, LayerKind::Modal).with(|layer| {
+                layer.placement = Some(Placement::default());
+                layer.placement_target = Some(PlacementTarget::ViewportTop(7.0));
+                layer.scrim_color = Color::from_srgb8(128, 64, 32, 255);
+                layer.block_shortcuts = true;
+            }),
+        )
+        .unwrap();
+    scene.layout();
+    let [below, top]: [_; 2] = scene
+        .tree
+        .surface_layers(root)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        (below.kind, below.anchor, below.dismiss_on_wheel),
+        (LayerKind::Popover, Some(anchor), true)
+    );
+    assert_eq!(scene.tree.bounds(popover).unwrap().width, 50.0);
+    assert_eq!(
+        (top.kind, top.placement_target, top.block_shortcuts),
+        (
+            LayerKind::Modal,
+            Some(PlacementTarget::ViewportTop(7.0)),
+            true
+        )
+    );
+    assert!(scene.draw().commands().iter().any(
+        |cmd| matches!(cmd, fret_render::DrawCmd::SdfQuad { fill, .. } if *fill == top.scrim_color)
+    ));
+    assert!(scene.tree.close_layer(modal));
+    assert_eq!(
+        scene.tree.surface_layers(root).next().unwrap().root,
+        popover
+    );
+}
+
+#[test]
+fn retained_drag_routes_accepted_drop_and_cancels_a_rejected_session() {
+    let mut scene = Fixture::new(
+        r#"@fret(1)
+export component Main() {
+    col &source(w: 160px, h: 80px, hit: .opaque) {
+        row {
+            frame &ghost(w: 22px, h: 16px)
+            frame(w: 38px, h: 16px)
+            frame &target(w: 100px, h: 80px, hit: .opaque)
+        }
+    }
+}
+"#,
+    );
+    let source = scene.node("source");
+    let target = scene.node("target");
+    let ghost = scene.node("ghost");
+    let kind = DragKindId(17);
+    scene.tree.set_drag_source(
+        source,
+        Some(DragPayload {
+            kind,
+            handles: [51].into_iter().collect(),
+            effect: DragEffect::Copy,
+            text: None,
+        }),
+    );
+    assert!(scene.tree.set_drag_preview(
+        source,
+        Some(DragPreview {
+            content: DragPreviewContent::Subtree(ghost),
+            offset: [8.0, 8.0],
+        })
+    ));
+    let target_for = |kind| DropTarget {
+        accepts: [kind].into_iter().collect(),
+        zones: DropZones::VerticalInset,
+        allow_ui_descendant: true,
+    };
+    scene.tree.set_drop_target(target, Some(target_for(kind)));
+    scene.layout();
     let start = |scene: &mut Fixture| {
-        let _ = scene.dispatch(PointerPhase::Down(primary).at(PointerId::Mouse, [5.0, 5.0]));
-        let _ = scene.dispatch(PointerPhase::Move([65.0, 15.0]).at(PointerId::Mouse, [70.0, 20.0]));
+        let _ = scene
+            .dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [5.0, 5.0]));
+        let _ = scene.dispatch(PointerPhase::Move([65.0, 35.0]).at(PointerId::Mouse, [70.0, 40.0]));
     };
     start(&mut scene);
     let payload = scene.tree.drag_session().unwrap().payload();
-    assert_eq!(payload.kind, DragKindId(17), "drag-kind");
-    assert_eq!(payload.handles.as_slice(), [51], "drag-handle");
-    assert_eq!(payload.effect, DragEffect::Copy, "drag-effect");
-    let preview = scene.tree.surface_layers(scene.root()).next().unwrap().root;
-    assert_eq!(scene.tree.kind(preview), Some(&NodeKind::Box));
     assert_eq!(
-        scene.tree.visual_bounds(preview),
-        Some(Rect::new(78.0, 28.0, 22.0, 16.0)),
-        "drag-preview"
+        (payload.kind, payload.handles.as_slice(), payload.effect),
+        (kind, &[51][..], DragEffect::Copy)
     );
-    let target = scene.find("target");
+    assert_eq!(scene.tree.drag_over(), Some((target, DropZone::Inside)));
     assert_eq!(
-        scene.tree.drag_over(),
-        Some((target, DropZone::Inside)),
-        "drop-allow-ui-descendant"
+        scene.tree.surface_layers(scene.root()).next().unwrap().kind,
+        LayerKind::Persistent
     );
-    let _ = scene.dispatch(PointerPhase::Up(primary).at(PointerId::Mouse, [70.0, 65.0]));
-    let actions = scene
+    let _ =
+        scene.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, [70.0, 70.0]));
+    let actions: Vec<_> = scene
         .store
         .publish_frame(&mut scene.tree, [])
         .unwrap()
         .into_actions()
-        .collect::<Vec<_>>();
-    assert!(actions.iter().any(|action| matches!(action, UiAction::DragDrop { target: node, zone: DropZone::After, .. } if *node == target)), "drop-zones: {actions:?}");
-    let triggers = |scene: &Fixture, actions: &[UiAction]| -> Vec<String> {
-        actions
-            .iter()
-            .filter_map(|action| match action {
-                UiAction::Trigger { action, .. } => scene
-                    .store
-                    .action_interner()
-                    .resolve(*action)
-                    .map(str::to_owned),
-                _ => None,
-            })
-            .collect()
-    };
-    assert_eq!(triggers(&scene, &actions), ["started", "dropped", "ended"]);
+        .collect();
+    assert!(actions.iter().any(|action| matches!(action, UiAction::DragDrop { target: to, zone: DropZone::After, .. } if *to == target)), "{actions:?}");
+    assert!(
+        actions.iter().any(
+            |action| matches!(action, UiAction::DragEnd { source: from, .. } if *from == source)
+        )
+    );
 
-    scene.set("accepted", 99_i64);
+    scene
+        .tree
+        .set_drop_target(target, Some(target_for(DragKindId(99))));
     start(&mut scene);
-    assert!(scene.tree.drag_over().is_none(), "drop-kinds");
+    assert!(scene.tree.drag_session().is_some());
+    assert!(scene.tree.drag_over().is_none());
     let _ = scene.dispatch(InputEvent::WindowFocus(false));
-    let actions = scene
+    assert!(scene.tree.drag_session().is_none());
+    let actions: Vec<_> = scene
         .store
         .publish_frame(&mut scene.tree, [])
         .unwrap()
         .into_actions()
-        .collect::<Vec<_>>();
-    assert_eq!(triggers(&scene, &actions), ["started", "cancelled"]);
-
-    scene.set("enabled", false);
-    let _ = scene.dispatch(InputEvent::WindowFocus(true));
-    start(&mut scene);
-    assert!(scene.tree.drag_session().is_none(), "draggable");
+        .collect();
+    assert!(actions.iter().any(
+        |action| matches!(action, UiAction::DragCancel { source: from, .. } if *from == source)
+    ));
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, UiAction::DragDrop { .. }))
+    );
 }

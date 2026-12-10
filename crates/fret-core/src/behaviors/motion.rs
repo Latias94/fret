@@ -1313,8 +1313,28 @@ impl AnimationPlayer {
         if let Some(exit) = self.exit.as_ref().filter(|exit| exit.rate < 0.0) {
             exit.samples(&mut compose);
         }
-        for timeline in self.timelines.iter().filter_map(AnimationSlot::playing) {
-            timeline.samples(&mut compose);
+        for slot in &self.timelines {
+            if let Some(timeline) = slot.playing() {
+                timeline.samples(&mut compose);
+            } else if let AnimationRegistration::Entrance(entrance) = &slot.registration
+                && entrance.pending_origin.is_some()
+                && matches!(
+                    entrance.animation.fill,
+                    AnimationFill::Backwards | AnimationFill::Both
+                )
+            {
+                let animation = &entrance.animation;
+                let at = animation.direction.progress(0.0, 0.0);
+                let timing = TransitionSpec {
+                    duration: animation.duration,
+                    curve: animation.curve,
+                };
+                for track in &animation.tracks {
+                    if let Some(value) = track.sample(at, timing, None) {
+                        track.property.channels(value, &mut compose);
+                    }
+                }
+            }
         }
         if let Some(exit) = self.exit.as_ref().filter(|exit| exit.rate >= 0.0) {
             exit.samples(&mut compose);
@@ -2378,6 +2398,14 @@ impl UiTree {
     /// Leaves the current native animation samples in place for a visually retiring node.
     pub fn freeze_motion_samples(&mut self, id: NodeId) {
         self.with_node_motion(id, |_, node| node.frozen = true);
+    }
+
+    /// Resumes native animation sampling when a retained exit reopens.
+    pub fn resume_motion_samples(&mut self, id: NodeId) {
+        self.with_node_motion(id, |tree, node| {
+            node.frozen = false;
+            node.update_player(tree, id);
+        });
     }
 
     /// Drops recycled motion samples and completion routes. Presence keeps its own exit state.

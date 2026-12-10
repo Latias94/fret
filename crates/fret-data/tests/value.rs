@@ -132,53 +132,58 @@ fn unsigned_wire_values_and_keys_round_trip_without_narrowing() {
 }
 
 #[test]
-fn keyed_rows_reuse_exact_unsigned_identities_after_reorder() {
-    use fret_core::{NodeKind, UiTree};
-    use fret_data::{parse_blueprint, patch::mount_blueprint};
+fn keyed_rows_reuse_exact_unsigned_identities_after_reload_reorders_them() {
+    use fret_core::UiTree;
+    use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+
+    let bundle = OmegaBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly rows: List<u64>
+export component Main() {
+    col &table {
+        for row in rows key row { text(f"ID: {row}") }
+    }
+}
+"#,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let rows = store.path("rows");
     let values = [u64::MAX, u64::MAX - 1, i64::MAX as u64 + 1].map(UiValue::U64);
     assert!(store.set(rows, values.to_vec().into()));
-    let source = r#"
-@fret(1)
-
-template Main {
-    for row in (rows) key (row.self) {
-        text {
-            value: f"ID: {row}"
-        }
-    }
-}
-"#;
-    let mut mount = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
-    let root = mount.root();
-    let original = tree.children(root).to_vec();
-    for (id, value) in original.iter().zip(&values) {
+    let paths = [rows];
+    let options = OmegaMountOptions {
+        extern_paths: &paths,
+        ..Default::default()
+    };
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let table = mount.named_node("table").unwrap();
+    let original = tree.children(table).to_vec();
+    assert_eq!(original.len(), values.len());
+    for (&node, value) in original.iter().zip(&values) {
         assert_eq!(
-            tree.kind(*id),
-            Some(&NodeKind::Text(format!("ID: {value}").into()))
+            tree.text_content(node).unwrap().as_str(),
+            format!("ID: {value}")
         );
     }
     assert!(store.set(rows, values.into_iter().rev().collect::<Vec<_>>().into()));
-    mount.flush(&mut tree, &mut store).unwrap();
+    mount
+        .reload(&bundle, "Main", &mut tree, &mut store, options)
+        .unwrap();
     assert_eq!(
-        tree.children(root),
+        tree.children(table),
         original.into_iter().rev().collect::<Vec<_>>()
     );
 }
 
 #[test]
-fn direct_text_retains_all_unsigned_digits() {
-    use fret_core::{NodeKind, UiTree};
+fn formatted_text_retains_all_unsigned_digits_through_ingress() {
+    use fret_core::UiTree;
     use fret_data::{parse_blueprint, patch::mount_blueprint};
+
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let count = store.key::<u64>("count");
@@ -188,22 +193,54 @@ fn direct_text_retains_all_unsigned_digits() {
         &mut store,
         parse_blueprint(
             r#"@fret(1)
-template Main { text { value: count } }"#,
+extern readonly count: u64
+export component Main() { text &label(f"{count}") }
+"#,
         )
         .unwrap(),
         "Main",
         None,
     )
     .unwrap();
-    let label = tree.children(mount.root())[0];
+    let label = mount.named_node("label").unwrap();
     assert_eq!(
-        tree.kind(label),
-        Some(&NodeKind::Text(u64::MAX.to_string().into()))
+        tree.text_content(label).unwrap().as_str(),
+        u64::MAX.to_string()
     );
     assert!(store.set_typed(count, u64::MAX - 1));
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(
-        tree.kind(label),
-        Some(&NodeKind::Text((u64::MAX - 1).to_string().into()))
+        tree.text_content(label).unwrap().as_str(),
+        (u64::MAX - 1).to_string()
     );
+}
+
+#[test]
+fn eager_loop_position_keeps_its_own_binding_when_the_item_is_discarded() {
+    use fret_core::UiTree;
+    use fret_data::omega::OmegaBundle;
+
+    let bundle = OmegaBundle::compile_single_module(
+        r#"@fret(1)
+const labels: List<String> = ["alpha", "beta"]
+export component Main() {
+    col &table {
+        for _, position in labels key position { text(f"{position}") }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = bundle
+        .mount("Main", &mut tree, &mut store, Default::default())
+        .unwrap();
+    let table = mount.named_node("table").unwrap();
+    let labels: Vec<_> = tree
+        .children(table)
+        .iter()
+        .map(|&node| tree.text_content(node).unwrap().as_str())
+        .collect();
+    assert_eq!(labels, ["0", "1"]);
 }

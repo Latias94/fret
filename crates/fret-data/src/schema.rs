@@ -923,11 +923,6 @@ pub fn property_aliases<'a>(
     .filter(move |&alias| alias != canonical && canonical_property(tag, alias) == canonical)
 }
 
-/// Attribute predicates on a style selector, including variant selectors such as `[variant='outline']`.
-pub fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
-    crate::patch::selector_variants(selector)
-}
-
 pub(crate) fn replacement_for(name: &str) -> Option<&'static str> {
     match name {
         "pointer-events" | "input-shield" => Some("pointer-filter"),

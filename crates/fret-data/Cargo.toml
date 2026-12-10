@@ -19,13 +19,15 @@ workspace = true
 
 [features]
 default = ["source", "hot-reload"]
-source = ["dep:fret-syntax"]
+source = ["dep:fret-syntax", "dep:fret-compiler"]
 hot-reload = ["source"]
 atlas = ["dep:serde_json"]
 complex-scripts = ["fret-core/complex-scripts"]
 
 [dependencies]
 fret-core = { workspace = true }
+fret-compiler = { workspace = true, optional = true }
+fret-loader = { workspace = true }
 fret-render = { workspace = true }
 fret-syntax = { workspace = true, optional = true }
 rustc-hash = { workspace = true }

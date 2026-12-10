@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
+use fret_compiler::{CompileOptions, MemoryPackageFs};
 use fret_core::behaviors::ControllerGlyphFamily;
 use fret_core::{
-    ActiveInputDevice, DirtyFlags, InputEvent, NodeKind, NodeStyle, SeatId, UiTree,
-    layout::Direction,
+    ActiveInputDevice, DirtyFlags, InputEvent, NodeKind, SeatId, UiTree, layout::Direction,
 };
-use fret_data::i18n::{InputPrompt, L10nRequest, LocalizedPart, Localizer};
-use fret_data::patch::{EnvironmentScope, MountOptions};
-use fret_data::{DataStore, parse_blueprint};
-use smol_str::SmolStr;
+use fret_data::DataStore;
+use fret_data::i18n::{InputPrompt, L10nRequest, Localizer};
+use fret_data::omega::{OmegaBundle, OmegaMountOptions};
 
 struct Prompts;
 
@@ -29,22 +28,6 @@ impl Localizer for Prompts {
         false
     }
 
-    fn format_inline(
-        &self,
-        _: &L10nRequest<'_>,
-        _: &[SmolStr],
-        parts: &mut Vec<LocalizedPart>,
-    ) -> bool {
-        parts.extend([
-            LocalizedPart::Text("按 ".into()),
-            LocalizedPart::Inline("modifier".into()),
-            LocalizedPart::Text(" + ".into()),
-            LocalizedPart::Inline("cast".into()),
-            LocalizedPart::Text(" 施放".into()),
-        ]);
-        true
-    }
-
     fn input_prompt(&self, action: &str, family: &str, _: bool) -> Option<InputPrompt> {
         let alt = match (action, family) {
             ("hud.modifier", "xbox") => "LB",
@@ -63,23 +46,39 @@ impl Localizer for Prompts {
 
 #[test]
 fn translated_combo_keeps_inline_geometry_and_updates_semantic_reading_order() {
-    let blueprint = parse_blueprint(r##"@fret(1)
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text("fret.toml", "[package]\nname = 'hud'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[i18n]\ncanonical = 'locales/zh-CN.ftl'\n");
+    fs.insert_text(
+        "locales/zh-CN.ftl",
+        r#"hud-combo = 按 <span data-l10n-name="modifier"/> + <span data-l10n-name="cast"/> 施放
+"#,
+    );
+    fs.insert_text("src/main.fret", r#"@fret(1)
 action modifier() = "hud.modifier"
 action cast() = "hud.cast"
-template Main {
-    rich_text(t("hud.combo", inline: { cast: input_prompt(cast), modifier: input_prompt(modifier) })) {
-        key: "combo"
-    }
-    rich_text(rich_spans([span("施放", link: "glossary.cast", underline: true)])) {
-        key: "glossary"
-    }
+export component Main() {
+    rich_text &combo(t("hud-combo", inline: { cast: input_prompt(cast, seat: .pilot), modifier: input_prompt(modifier, seat: .pilot) }))
+    rich_text &glossary(rich([span("施放", weight: 700)]))
 }
-"##).unwrap().compile(&[]).unwrap();
+"#);
+    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     let mut tree = UiTree::new();
-    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let seat = SeatId::PRIMARY;
+    let mut store = DataStore::new();
+    store.set_localizer(Some(Box::new(Prompts)));
+    let seat = SeatId(1);
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            OmegaMountOptions {
+                input_roles: &[("pilot".into(), seat)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let _ = tree.dispatch(
-        surface,
+        mount.root(),
         InputEvent::Confirm {
             seat,
             device: ActiveInputDevice::Gamepad,
@@ -87,20 +86,8 @@ template Main {
         Default::default(),
     );
     tree.set_controller_glyph_family_for_seat(seat, ControllerGlyphFamily::Xbox);
-    let mut store = DataStore::new();
-    store.set_localizer(Some(Box::new(Prompts)));
-    let mut mount = blueprint
-        .mount(
-            &mut tree,
-            &mut store,
-            "Main",
-            MountOptions {
-                environment: EnvironmentScope::Shared(surface),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let node = tree.find_by_key(mount.root(), "combo").unwrap();
+    mount.flush(&mut tree, &mut store).unwrap();
+    let node = mount.named_node("combo").unwrap();
     let Some(NodeKind::RichText(before)) = tree.kind(node) else {
         panic!("missing prompt")
     };
@@ -126,9 +113,12 @@ template Main {
         tree.semantic_node(node).unwrap().label.as_deref(),
         Some("按 L1 + 叉键 施放")
     );
-    let glossary = tree.find_by_key(mount.root(), "glossary").unwrap();
+    let glossary = mount.named_node("glossary").unwrap();
     let Some(NodeKind::RichText(rich)) = tree.kind(glossary) else {
         panic!("missing glossary")
     };
-    assert_eq!(rich.spans[0].link_id.as_deref(), Some("glossary.cast"));
+    assert_eq!(
+        rich.spans[0].weight,
+        Some(fret_core::text::FontWeight::new(700.0))
+    );
 }

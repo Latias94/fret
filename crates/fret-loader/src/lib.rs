@@ -10,6 +10,7 @@
 
 pub mod admission;
 pub mod blake3;
+mod choreography;
 pub mod container;
 pub mod error;
 pub mod expr_dag;
@@ -19,6 +20,7 @@ pub mod type_table;
 
 pub use admission::*;
 pub use blake3::*;
+pub use choreography::resolve_choreography;
 pub use container::*;
 pub use error::*;
 pub use expr_dag::*;

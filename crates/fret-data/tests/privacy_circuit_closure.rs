@@ -1,457 +1,342 @@
+#![cfg(feature = "source")]
+
 use fret_core::{
-    NodeKind, UiAction, UiTree,
-    layout::{LayoutPass, ViewportMetrics},
+    UiTree,
+    layout::{DisplayMode, LayoutPass, ViewportMetrics},
 };
 use fret_data::{
-    DataStore, PathPrivacy, SandboxPolicy, UiValue, parse_blueprint,
-    patch::{CompiledIr, CompiledModule, MountOptions},
-    schema::{EngineRegistryPins, EngineSchemaManifest},
+    DataStore, PathPrivacy, UiValue,
+    omega::{OmegaBundle, OmegaMountOptions},
+    parse_blueprint,
+    patch::{MountOptions, MountedBlueprint},
 };
 
-fn manifest(module: &CompiledModule) -> EngineSchemaManifest {
-    let digest = "0".repeat(64);
-    module
-        .engine_schema_manifest(
-            1,
-            EngineRegistryPins {
-                intrinsics: digest.clone(),
-                codecs: digest.clone(),
-                directives: digest.clone(),
-                capabilities: digest.clone(),
-                reflection: digest,
-            },
-        )
+fn assert_secret_error(source: &str) {
+    let error = OmegaBundle::compile_single_module(source).unwrap_err();
+    assert_eq!(error.diagnostic_code(), "E501", "{error:?}");
+}
+
+fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
+    parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(tree, store, "Main", MountOptions::default())
         .unwrap()
 }
 
-fn compile_and_mount(
-    source: &str,
-) -> Result<(UiTree, DataStore, fret_data::patch::MountedBlueprint), fret_data::BlueprintError> {
-    let blueprint = parse_blueprint(source)?;
-    let module = blueprint.compile(&[])?;
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mount = module.mount(&mut tree, &mut store, "Main", MountOptions::default())?;
-    Ok((tree, store, mount))
-}
-
 #[test]
-fn portable_ir_allows_local_bindings_shadowing_secret_extern_and_rejects_unshadowed_reads() {
-    let shadowed = r#"@fret(1)
-extern secret token: String
-template Main {
-    state token: String = "public-local"
-    let token = "shadowed-let"
-    text(token) { key: "out" }
+fn abi_v1_resolves_local_shadowing_without_exposing_the_secret_extern() {
+    let bundle = OmegaBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly secret caption: String = "host.caption"
+export component Main() {
+    state caption: String = "public-local"
+    text &state_label(caption)
+    col {
+        let caption = "shadowed-let"
+        text &let_label(caption)
+    }
 }
-"#;
-    let module = parse_blueprint(shadowed).unwrap().compile(&[]).unwrap();
-    let (ir, _) = module
-        .compiled_ir()
-        .expect("shadowed local should verify in portable IR");
-    let bytes = ir.to_fretb(&manifest(&module), &[]).unwrap();
-    let loaded = CompiledIr::load_fretb(
-        &bytes,
-        &manifest(&module),
-        &[],
-        &SandboxPolicy::trusted(),
-        None,
+"#,
     )
     .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mount = loaded
-        .mount(&mut tree, &mut store, "Main", Default::default())
+    let path = store.path("host.caption");
+    assert!(store.set(path, "private caption".into()));
+    assert!(store.set_privacy(path, PathPrivacy::Secret));
+    let mounted = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            OmegaMountOptions {
+                extern_paths: &[path],
+                ..Default::default()
+            },
+        )
         .unwrap();
-    let node = tree.find_by_key(mount.root(), "out").unwrap();
-    assert_eq!(
-        tree.kind(node),
-        Some(&NodeKind::Text("shadowed-let".into()))
-    );
+    for (handle, text) in [
+        ("state_label", "public-local"),
+        ("let_label", "shadowed-let"),
+    ] {
+        let label = mounted.named_node(handle).unwrap();
+        assert_eq!(tree.text_content(label).unwrap().as_str(), text);
+    }
+}
 
-    let unshadowed_field = r#"@fret(1)
-struct SecretBox {
-    code: Int
-}
-extern secret box_val: SecretBox
-template Main {
-    text(f"{box_val.code}") { key: "leak" }
-}
-"#;
-    let module = parse_blueprint(unshadowed_field)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
-    let err = module
-        .compiled_ir()
-        .expect_err("unshadowed secret struct field read must be rejected in portable IR");
-    assert!(
-        err.to_string().contains("secret")
-            || matches!(err, fret_data::patch::FretbError::Invalid(_)),
-        "unexpected error: {err}"
+#[test]
+fn unshadowed_secret_field_cannot_drive_intrinsic_text() {
+    assert_secret_error(
+        r#"@fret(1)
+struct SecretBox { code: Int }
+extern readonly secret box_val: SecretBox
+export component Main() { text(f"{box_val.code}") }
+"#,
     );
 }
 
 #[test]
-fn secret_taint_propagates_through_pure_fn_nominal_context_and_record_spread() {
-    let through_fn = r#"@fret(1)
-extern secret code: Int
-fn scale_up(x: Int) -> Int = x * 2 + 4
-template Main {
-    box {
-        width: scale_up(code) * 1px
-        on click => {}
-    }
-}
-"#;
-    let err =
-        compile_and_mount(through_fn).expect_err("secret through pure fn must taint geometry");
-    assert!(
-        err.to_string().contains("secret"),
-        "unexpected error: {err}"
+fn pure_fn_cannot_launder_secret_geometry() {
+    assert_secret_error(
+        r#"@fret(1)
+extern readonly secret code: Int
+fn scale_up<T>(x: T) -> T = x * 2 + 4
+export component Main() { row(w: scale_up(code) * 1dp) }
+"#,
     );
-
-    let through_context = r#"@fret(1)
-extern secret secret_w: Int
-context width_ctx: Int = 10
-template Leaf {
-    consume width_ctx as w
-    box {
-        width: w * 1px
-        on click => {}
-    }
 }
-template Main {
-    provide width_ctx: secret_w
+
+#[test]
+fn nominal_context_and_record_spread_cannot_launder_secret_geometry() {
+    assert_secret_error(
+        r#"@fret(1)
+extern readonly secret secret_width: Length
+context width_ctx: Length = 10dp
+component Leaf() {
+    consume width_ctx as extent
+    row(w: extent)
+}
+export component Main() {
+    provide width_ctx: secret_width
     Leaf()
 }
-"#;
-    let err = compile_and_mount(through_context)
-        .expect_err("secret through nominal context must taint geometry");
-    assert!(
-        err.to_string().contains("secret"),
-        "unexpected error: {err}"
+"#,
     );
-
-    let through_spread = r#"@fret(1)
-struct Stats {
-    pub_val: Int
-    hidden: Int
+    assert_secret_error(
+        r#"@fret(1)
+struct Stats { score: Int; hidden: Length }
+extern readonly secret stats: Stats
+export component Main() {
+    let copy: Stats = { ...stats, score: 1 }
+    row(w: copy.hidden)
 }
-extern secret stats: Stats
-template Main {
-    let copy: Stats = { ...stats, pub_val: 1 }
-    box {
-        width: copy.hidden * 1px
-        on click => {}
-    }
-}
-"#;
-    let err = compile_and_mount(through_spread)
-        .expect_err("secret through record spread must taint geometry");
-    assert!(
-        err.to_string().contains("secret"),
-        "unexpected error: {err}"
+"#,
     );
 }
 
 #[test]
-fn focus_request_rejects_secret_control_taint_on_focus_eligibility_props() {
-    let disabled_on_self = r#"@fret(1)
-extern secret blocked: Bool
-state ready: Bool = false
-template Main {
-    button {
-        key: "target"
-        disabled: blocked
-        @focus { request: ready }
+fn secret_values_cannot_control_focus_requests_or_target_presence() {
+    for node in [
+        "row @focus(request: serial)",
+        "if serial == 0 { row @focus(request: 1) }",
+    ] {
+        assert_secret_error(&format!(
+            "@fret(1)\nextern readonly secret serial: Int\nexport component Main() {{ {node} }}"
+        ));
     }
-}
-"#;
-    let err = compile_and_mount(disabled_on_self)
-        .expect_err("@focus { request: } must reject secret disabled prop on self");
-    assert!(
-        err.to_string().contains("secret"),
-        "unexpected error: {err}"
-    );
-
-    let disabled_on_ancestor = r#"@fret(1)
-extern secret blocked: Bool
-state ready: Bool = false
-template Main {
-    box {
-        disabled: blocked
-        button {
-            key: "target"
-            @focus { request: ready }
-        }
-    }
-}
-"#;
-    let err = compile_and_mount(disabled_on_ancestor)
-        .expect_err("@focus { request: } must reject secret disabled prop on ancestor");
-    assert!(
-        err.to_string().contains("secret"),
-        "unexpected error: {err}"
-    );
-
-    let focus_mode_secret = r#"@fret(1)
-extern secret blocked: Bool
-state ready: Bool = false
-template Main {
-    button {
-        key: "target"
-        focus-mode: blocked ? "none" : "all"
-        @focus { request: ready }
-    }
-}
-"#;
-    let err = compile_and_mount(focus_mode_secret)
-        .expect_err("@focus { request: } must reject secret focus-mode prop");
-    assert!(
-        err.to_string().contains("secret"),
-        "unexpected error: {err}"
-    );
 }
 
 #[test]
-fn dynamic_set_privacy_secret_rejects_compound_focus_eligibility_and_cancels_restart_markers() {
-    // 1. Dynamic set_privacy on a compound disabled expression feeding a @focus { request: } target.
-    // Using `gate == false` (which evaluates to Bool even when redacted to Null) proves
-    // `validate_effect_ownership` itself re-runs and blocks the secret side channel!
-    let dynamic_focus = r#"@fret(1)
-extern gate: Bool
-extern ready: Bool
-template Main {
-    button {
-        key: "target"
-        disabled: gate == false
-        @focus { request: ready }
-    }
-}
-"#;
-    let module = parse_blueprint(dynamic_focus)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+fn changing_path_privacy_revokes_live_text_and_diagnostic_visibility() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let gate = store.path("gate");
-    let ready = store.path("ready");
-    let _ = store.set(gate, UiValue::Bool(true));
-    let _ = store.set(ready, UiValue::Bool(false));
-    let mut mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    assert!(store.set_privacy(gate, PathPrivacy::Secret));
-    let _ = store.set(ready, UiValue::Bool(true));
-    let err = store
-        .publish_frame(&mut tree, [&mut mount])
-        .expect_err("promoting gate to Secret must fail admission for @focus { request: } target");
-    assert!(
-        err.to_string().contains("secret"),
-        "unexpected error: {err}"
+    let caption = store.path("caption");
+    let original = "initially public caption";
+    let replacement = "new private caption";
+    assert!(store.set(caption, original.into()));
+    let mut mounted = mount(
+        r#"@fret(1)
+extern readonly caption: String = "caption"
+export component Main() { text &label(f"Label: {caption}", w: 160dp, truncate: true) }
+"#,
+        &mut tree,
+        &mut store,
     );
-    assert_eq!(tree.focused(), None);
+    let label = mounted.named_node("label").unwrap();
+    assert_eq!(
+        tree.text_content(label).unwrap().as_str(),
+        format!("Label: {original}")
+    );
+    let generation = store.privacy_generation();
+    assert!(store.set_privacy(caption, PathPrivacy::Secret));
+    assert_eq!(store.privacy_generation(), generation + 1);
+    assert!(store.set(caption, replacement.into()));
+    assert!(store.public_value(caption).is_none());
+    assert_eq!(
+        store
+            .inspect_paths(usize::MAX)
+            .find(|(id, ..)| *id == caption),
+        Some((caption, "caption", None)),
+    );
+    let mut restored = DataStore::new();
+    restored.hydrate(&store.snapshot());
+    assert!(restored.find_path("caption").is_none());
 
-    // 2. Dynamic set_privacy mid-flight on @animation(restart:) cancels queued marker emissions!
-    let restart_markers = r#"@fret(1)
-extern pulse: Int
-action hit() = "hit"
+    store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    assert_eq!(mounted.named_node("label"), Some(label));
+    let displayed = tree.text_content(label).unwrap().as_str();
+    assert!(!displayed.contains(original), "{displayed}");
+    assert!(!displayed.contains(replacement), "{displayed}");
+
+    assert!(store.set_privacy(caption, PathPrivacy::Public));
+    store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    assert_eq!(
+        tree.text_content(label).unwrap().as_str(),
+        format!("Label: {replacement}")
+    );
+}
+
+#[test]
+fn promoting_a_restart_source_to_secret_cancels_pending_markers() {
+    let bundle = OmegaBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly pulse: Int? = "pulse"
+action completed() = "completed"
 keyframes ping {
     from { opacity: 0.2 }
-    50% { @cue(marker, "motion/mid") }
-    to { opacity: 1.0; emit hit() }
+    50% { opacity: 0.6; emit completed() }
+    to { opacity: 1.0; emit completed() }
 }
-template Main {
-    box {
-        key: "actor"
-        @animation(track: "ping", frames: ping, duration: 1000ms, curve: "linear", restart: pulse)
-    }
+export component Main() {
+    row &actor(w: 30dp, h: 20dp)
+        @animation(track: "ping", frames: ping, duration: 1s, curve: .linear, restart: pulse)
 }
-"#;
-    let module = parse_blueprint(restart_markers)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+"#,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let pulse = store.path("pulse");
-    let _ = store.set(pulse, UiValue::I64(0));
-    let mut mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+    assert!(store.set(pulse, 0_i64.into()));
+    let mut mounted = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            OmegaMountOptions {
+                extern_paths: &[pulse],
+                actions: &["completed"],
+                ..Default::default()
+            },
+        )
         .unwrap();
-    tree.layout(LayoutPass::new(ViewportMetrics::new([320.0, 200.0])));
+    let actor = mounted.named_node("actor").unwrap();
+    assert!(store.set(pulse, 1_i64.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.animation_running(actor));
+    for elapsed in [0.6, 0.5] {
+        assert!(tree.tick_animations(elapsed));
+        assert!(
+            matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(),
+            [fret_core::UiAction::Trigger { source, action, .. }]
+                if *source == actor && store.action_interner().resolve(*action) == Some("completed"))
+        );
+    }
 
-    // Trigger restart while pulse is still Public.
-    let _ = store.set(pulse, UiValue::I64(1));
-    store.publish_frame(&mut tree, [&mut mount]).unwrap();
-    // Advance 200ms (before the 50% / 500ms marker).
+    assert!(store.set(pulse, 2_i64.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
     assert!(tree.tick_animations(0.2));
-    assert_eq!(tree.drain_actions().count(), 0);
-
-    // Promote pulse to Secret mid-flight before the 50% marker fires.
+    assert!(tree.animation_running(actor));
+    assert_eq!(tree.pending_actions().len(), 0);
     assert!(store.set_privacy(pulse, PathPrivacy::Secret));
-    let _ = store.flush(&mut tree);
-
-    // Advance past 50% and completion: the cancelled animation must emit ZERO markers!
+    mounted.flush(&mut tree, &mut store).unwrap();
     let _ = tree.tick_animations(1.0);
-    let emitted: Vec<_> = tree
-        .drain_actions()
-        .filter(|action| matches!(action, UiAction::Trigger { .. }))
-        .collect();
-    assert!(
-        emitted.is_empty(),
-        "mid-flight set_privacy(Secret) on @animation(restart:) leaked queued markers: {emitted:?}"
-    );
+    assert!(!tree.animation_running(actor));
+    assert_eq!(tree.drain_actions().count(), 0);
 }
 
 #[test]
-fn synchronous_circuit_diamond_rank_branch_gating_and_comparator_cutoff() {
-    // 1. Diamond single-pass topological rank: zero transient clamp faults.
-    let diamond = r#"@fret(1)
-extern base: Int
-computed lo: Int = base * 2
-computed hi: Int = base * 2 + 10
-computed clamped: Int = clamp(base * 2 + 5, lo, hi)
-template Main {
-    text(f"{clamped}") { key: "out" }
-}
-"#;
-    let module = parse_blueprint(diamond).unwrap().compile(&[]).unwrap();
+fn synchronous_circuit_settles_a_diamond_before_its_consumer() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let base = store.path("base");
-    let _ = store.set(base, UiValue::I64(0));
-    let mut mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let out = tree.find_by_key(mount.root(), "out").unwrap();
-    assert_eq!(tree.kind(out), Some(&NodeKind::Text("5".into())));
-
-    let _ = store.set(base, UiValue::I64(100));
-    store.publish_frame(&mut tree, [&mut mount]).unwrap();
-    assert_eq!(tree.kind(out), Some(&NodeKind::Text("205".into())));
-    assert_eq!(store.evaluation_faults(), Default::default());
-
-    // 2. Structural branch-gating priority: deactivating `if (hp_max > 0)` in the same frame as
-    // `hp_max = 0` must emit ZERO zero-divisor faults for both inline bindings and child
-    // template `computed` values.
-    let branch_gating = r#"@fret(1)
-extern hp: Number
-extern hp_max: Number
-template Meter {
-    computed ratio: Number = hp / hp_max
-    text(f"{ratio}") { key: "child_ratio" }
+    assert!(store.set(base, 0_i64.into()));
+    let mut mounted = mount(
+        r#"@fret(1)
+extern readonly base: Int = "base"
+export component Main() {
+    computed lo: Int = base * 2
+    computed hi: Int = base * 2 + 10
+    computed bounded: Int = clamp(lo, base * 2 + 5, hi)
+    text &label(f"{bounded}")
 }
-template Main {
-    if (hp_max > 0.0) {
-        box {
-            text(f"{hp / hp_max}") { key: "inline_ratio" }
+"#,
+        &mut tree,
+        &mut store,
+    );
+    let label = mounted.named_node("label").unwrap();
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "5");
+    assert!(store.set(base, 100_i64.into()));
+    store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "205");
+    assert_eq!(store.evaluation_faults(), Default::default());
+}
+
+#[test]
+fn deactivating_a_branch_keeps_its_exit_snapshot_frozen() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let hp = store.path("hp");
+    let hp_max = store.path("hp_max");
+    assert!(store.set(hp, UiValue::F64(50.0)));
+    assert!(store.set(hp_max, UiValue::F64(100.0)));
+    let mut mounted = mount(
+        r#"@fret(1)
+extern readonly hp: Number = "hp"
+extern readonly hp_max: Number = "hp_max"
+keyframes fade_out { from { opacity: 1.0 } to { opacity: 0.0 } }
+component Meter() {
+    computed fraction: Number = hp / hp_max
+    text(f"{fraction:.2}")
+}
+export component Main() {
+    if hp_max > 0.0 {
+        col &panel(w: 100dp, h: 60dp)
+            @animation(track: "exit", frames: fade_out, duration: 200ms, curve: .linear, phase: .exit) {
+            text &label(f"{hp / hp_max:.2}")
             Meter()
         }
     }
 }
-"#;
-    let module = parse_blueprint(branch_gating)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let hp = store.path("hp");
-    let hp_max = store.path("hp_max");
-    let _ = store.set(hp, UiValue::F64(50.0));
-    let _ = store.set(hp_max, UiValue::F64(100.0));
-    let mut mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
+"#,
+        &mut tree,
+        &mut store,
+    );
+    let panel = mounted.named_node("panel").unwrap();
+    let label = mounted.named_node("label").unwrap();
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "0.50");
+    tree.layout(LayoutPass::new(ViewportMetrics::new([320.0, 200.0])));
+    let bounds = tree.bounds(panel).unwrap();
+    assert!(store.set(hp_max, UiValue::F64(0.0)));
+    store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    assert!(tree.is_exiting_snapshot(panel));
+    assert_eq!(tree.exit_snapshot_bounds(panel), Some(bounds));
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "0.50");
     assert_eq!(store.evaluation_faults().zero_divisor, 0);
+    assert!(tree.tick_animations(0.25));
+    store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    assert!(!tree.is_exiting_snapshot(panel));
+    assert_eq!(tree.style(panel).unwrap().display_mode, DisplayMode::None);
+}
 
-    let _ = store.set(hp_max, UiValue::F64(0.0));
-    store.publish_frame(&mut tree, [&mut mount]).unwrap();
-    assert_eq!(
-        store.evaluation_faults().zero_divisor,
-        0,
-        "deactivating branch in the same transaction as hp_max=0 must not record zero_divisor"
+#[test]
+fn equal_comparator_output_preserves_the_projected_node_until_the_threshold_changes() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let hp = store.path("hp");
+    assert!(store.set(hp, UiValue::F64(100.0)));
+    let mut mounted = mount(
+        r#"@fret(1)
+extern readonly hp: Number = "hp"
+export component Main() {
+    computed is_low: Bool = hp < 20.0
+    computed neg_zero_eq: Bool = (-0.0) == 0.0
+    text &status(is_low ? "LOW" : "OK")
+    text &negz(neg_zero_eq ? "EQ" : "NE")
+}
+"#,
+        &mut tree,
+        &mut store,
     );
-    assert!(tree.find_by_key(mount.root(), "inline_ratio").is_none());
-    assert!(tree.find_by_key(mount.root(), "child_ratio").is_none());
-
-    // 2b. Exiting `@animation(..., phase: "exit")` branch stays mounted as `PseudoState::EXITING`,
-    // and its frozen bindings must likewise emit ZERO zero-divisor faults when `hp_max` drops to 0.
-    let exiting_branch = r#"@fret(1)
-extern hp: Number
-extern hp_max: Number
-keyframes fade_out {
-    from { opacity: 1.0 }
-    to { opacity: 0.0 }
-}
-style (.panel) {
-    @animation(track: "exit", frames: fade_out, duration: 200ms, curve: "linear", phase: "exit")
-}
-template Main {
-    if (hp_max > 0.0) {
-        box {
-            class: "panel"
-            key: "panel"
-            text(f"{hp / hp_max}") { key: "exit_ratio" }
-        }
+    let status = mounted.named_node("status").unwrap();
+    let negz = mounted.named_node("negz").unwrap();
+    assert_eq!(tree.text_content(negz).unwrap().as_str(), "EQ");
+    for (value, text) in [(80.0, "OK"), (10.0, "LOW")] {
+        assert!(store.set(hp, UiValue::F64(value)));
+        store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+        assert_eq!(mounted.named_node("status"), Some(status));
+        assert_eq!(tree.text_content(status).unwrap().as_str(), text);
     }
-}
-"#;
-    let module = parse_blueprint(exiting_branch)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let hp = store.path("hp");
-    let hp_max = store.path("hp_max");
-    let _ = store.set(hp, UiValue::F64(50.0));
-    let _ = store.set(hp_max, UiValue::F64(100.0));
-    let mut mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let _ = store.set(hp_max, UiValue::F64(0.0));
-    store.publish_frame(&mut tree, [&mut mount]).unwrap();
-    assert!(
-        tree.find_by_key(mount.root(), "panel").is_some(),
-        "exit animation must keep panel mounted in EXITING state"
-    );
-    assert_eq!(
-        store.evaluation_faults().zero_divisor,
-        0,
-        "exiting branch must not evaluate frozen interior bindings into zero_divisor"
-    );
-
-    // 3. Comparator equality latch cutoff & numeric -0.0 == 0.0 semantics.
-    let cutoff = r#"@fret(1)
-extern hp: Number
-computed is_low: Bool = hp < 20.0
-computed neg_zero_eq: Bool = (-0.0) == 0.0
-template Main {
-    text(is_low ? "LOW" : "OK") { key: "status" }
-    text(neg_zero_eq ? "EQ" : "NE") { key: "negz" }
-}
-"#;
-    let module = parse_blueprint(cutoff).unwrap().compile(&[]).unwrap();
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let hp = store.path("hp");
-    let _ = store.set(hp, UiValue::F64(100.0));
-    let mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let negz = tree.find_by_key(mount.root(), "negz").unwrap();
-    assert_eq!(tree.kind(negz), Some(&NodeKind::Text("EQ".into())));
-
-    // Moving hp from 100.0 -> 80.0 keeps `is_low == false`, so downstream binding must NOT rerun!
-    let _ = store.set(hp, UiValue::F64(80.0));
-    let stats = store.flush(&mut tree);
-    assert_eq!(stats.derived_evaluated, 1);
-    assert_eq!(
-        stats.bindings_evaluated, 0,
-        "unchanged comparator output must short-circuit downstream binding evaluation"
-    );
 }

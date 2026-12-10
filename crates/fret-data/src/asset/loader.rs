@@ -1,17 +1,21 @@
-use std::{fmt, sync::Arc};
+use std::{cell::RefCell, fmt, sync::Arc};
 
+use fret_compiler::{CompileOptions, PackageFs};
 use fret_syntax::ParseLimits;
 use rustc_hash::FxHashMap;
 
-use super::{AssetProvider, AssetUri, LoadOutcome, load, visibility::SymbolKind};
+use super::{
+    AssetDependency, AssetProvider, AssetStatus, AssetUri, ImportProjection, LoadOutcome,
+    poll_asset,
+};
 use crate::SandboxPolicy;
 use crate::blueprint::{
-    BlueprintError, BlueprintNode, SourceSpan, SourceStore, UiBlueprint, invalid,
+    BlueprintError, BlueprintNode, SourceSnapshot, SourceSpan, SourceStore, UiBlueprint, invalid,
+    source_compile::{document_manifest, finish_compilation, source_metadata},
 };
 use crate::expr::LocalizationProfile;
 use crate::patch::CustomTagSpec;
 use crate::sandbox::intersect_parse_limits;
-use crate::schema::builtin_tag;
 
 /// Reusable options for loading a source graph and its subsequent revisions.
 #[derive(Clone, Default)]
@@ -189,9 +193,17 @@ impl LoadProvenance {
         });
         let mut outcome = load(provider, uri, sources, policies, limits)?;
         if let LoadOutcome::Ready(blueprint) = &mut outcome {
-            validate_scopes(blueprint, &self.config.custom_tags)?;
+            for component in blueprint.declarations("component") {
+                let name = component.name()?;
+                if self.config.custom_tags.iter().any(|tag| tag.tag == name) {
+                    return Err(blueprint.attach_error_source(invalid(
+                        component.span,
+                        format!("component `{name}` collides with a registered tag"),
+                    )));
+                }
+            }
             self.config.apply_localization(blueprint);
-            blueprint.load_config = self.clone();
+            blueprint.load_config = Arc::new(self.clone());
         }
         Ok(outcome)
     }
@@ -215,7 +227,7 @@ impl PartialEq for LoadProvenance {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct SourcePolicies<'a> {
+struct SourcePolicies<'a> {
     initial: Option<&'a SandboxPolicy>,
     mount: Option<&'a SandboxPolicy>,
 }
@@ -225,11 +237,7 @@ impl<'a> SourcePolicies<'a> {
         [self.initial, self.mount].into_iter().flatten()
     }
 
-    pub(super) fn check_asset(
-        self,
-        uri: &AssetUri,
-        span: SourceSpan,
-    ) -> Result<(), BlueprintError> {
+    fn check_asset(self, uri: &AssetUri, span: SourceSpan) -> Result<(), BlueprintError> {
         for policy in self.iter() {
             policy.check_asset(uri.as_str(), span)?;
         }
@@ -237,78 +245,188 @@ impl<'a> SourcePolicies<'a> {
     }
 }
 
-fn validate_scopes(
-    blueprint: &UiBlueprint,
-    custom_tags: &[CustomTagSpec],
-) -> Result<(), BlueprintError> {
-    validate_library_layers(blueprint)?;
-    for scope in &*blueprint.module_scopes {
-        for (name, symbol) in scope.bindings(SymbolKind::Template) {
-            if builtin_tag(name).is_some()
-                || matches!(name.as_str(), "row" | "col" | "grid" | "spacer")
-                || custom_tags.iter().any(|tag| tag.tag == name.as_str())
-            {
-                return Err(blueprint.attach_error_source(invalid(
-                    symbol.span,
-                    format!("template `{name}` collides with a registered tag"),
-                )));
-            }
+fn load(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    sources: &mut SourceStore,
+    policies: SourcePolicies<'_>,
+    limits: ParseLimits,
+) -> Result<LoadOutcome, BlueprintError> {
+    let roots = provider.package_roots().clone();
+    let uri = roots
+        .canonicalize(uri)
+        .map_err(|error| invalid(SourceSpan::default(), format!("{uri}: {error}")))?;
+    let relative = uri
+        .scheme_path()
+        .and_then(|path| path.split_once('/').map(|(_, relative)| relative))
+        .or_else(|| uri.scheme_path())
+        .unwrap_or_else(|| uri.rel_path());
+    let prefix = &uri.as_str()[..uri.as_str().len() - relative.len()];
+    let entry = format!("src/{relative}");
+    sources.prune();
+    let fs = ProviderPackage {
+        prefix,
+        manifest: document_manifest(&entry),
+        policies,
+        limits,
+        state: RefCell::new(ProviderReads {
+            provider,
+            sources,
+            files: FxHashMap::default(),
+            ready: Vec::new(),
+            pending: Vec::new(),
+            error: None,
+        }),
+    };
+    let output = fret_compiler::compile_package(&fs, "", None, &CompileOptions::default());
+    let ProviderReads {
+        files,
+        ready,
+        pending,
+        error,
+        ..
+    } = fs.state.into_inner();
+    let compilation = finish_compilation(output, |path| {
+        let file = ready.get((*files.get(path)?)?)?;
+        Some((file.dependency.file_id, &file.snapshot))
+    });
+    if let Some(mut error) = error {
+        if error.diagnostics.is_empty()
+            && let Err(compiler_error) = compilation
+            && let Some(mut import) = compiler_error.diagnostics.into_iter().next()
+        {
+            error.span = import.span;
+            import.message.clone_from(&error.message);
+            error.diagnostics.push(import);
         }
+        return Err(error);
     }
-    Ok(())
+    if !pending.is_empty() {
+        return Ok(LoadOutcome::Pending {
+            uris: pending,
+            dependencies: ready.into_iter().map(|file| file.dependency).collect(),
+        });
+    }
+    let mut compilation = compilation?;
+    let mut blueprint = UiBlueprint {
+        package_roots: roots,
+        ..UiBlueprint::default()
+    };
+    for file in ready {
+        blueprint.dependencies.push(file.dependency);
+        blueprint.source_snapshots.push(file.snapshot);
+        blueprint.declarations.extend(file.declarations);
+    }
+    compilation.declarations = blueprint.declarations.as_slice().into();
+    blueprint.compilation = Some(Arc::new(compilation));
+    Ok(LoadOutcome::Ready(blueprint))
 }
 
-fn validate_library_layers(blueprint: &UiBlueprint) -> Result<(), BlueprintError> {
-    let libraries = blueprint
-        .dependencies
-        .iter()
-        .filter(|file| {
-            file.uri
-                .package_id()
-                .is_some_and(|package| blueprint.package_roots.is_library(package))
+struct ProviderPackage<'a, 'policy> {
+    prefix: &'a str,
+    manifest: String,
+    policies: SourcePolicies<'policy>,
+    limits: ParseLimits,
+    state: RefCell<ProviderReads<'a>>,
+}
+
+struct ProviderReads<'a> {
+    provider: &'a mut dyn AssetProvider,
+    sources: &'a mut SourceStore,
+    files: FxHashMap<String, Option<usize>>,
+    ready: Vec<ReadySource>,
+    pending: Vec<AssetUri>,
+    error: Option<BlueprintError>,
+}
+
+struct ReadySource {
+    dependency: AssetDependency,
+    snapshot: Arc<SourceSnapshot>,
+    declarations: Vec<BlueprintNode>,
+}
+
+impl PackageFs for ProviderPackage<'_, '_> {
+    fn list_dir(&self, dir: &str) -> Option<Vec<String>> {
+        dir.is_empty().then(|| {
+            vec![
+                fret_compiler::MANIFEST_FILENAME.to_owned(),
+                "src".to_owned(),
+            ]
         })
-        .collect::<Vec<_>>();
-    if libraries.is_empty() {
-        return Ok(());
     }
 
-    let mut overrides = vec![Vec::new(); blueprint.dependencies.len()];
-    let mut themes = FxHashMap::default();
-    for node in &blueprint.declarations {
-        if node.tag == "theme" {
-            if let Some(rule) = node.children.iter().find_map(first_override) {
-                themes.insert(node.span, rule.span);
+    fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        if path == fret_compiler::MANIFEST_FILENAME {
+            return Some(self.manifest.as_bytes().to_vec());
+        }
+        let name = path.strip_prefix("src/")?.strip_suffix(".fret")?;
+        let mut state = self.state.borrow_mut();
+        if let Some(index) = state.files.get(path) {
+            return Some(state.ready.get((*index)?)?.snapshot.bytes().to_vec());
+        }
+        if state.error.is_some() {
+            return None;
+        }
+        let result = self.read_source(&mut state, name);
+        let index = match result {
+            Ok(index) => index,
+            Err(error) => {
+                state.error = Some(error);
+                None
             }
-        } else if let Some(rule) = first_override(node) {
-            overrides[rule.span.file_id as usize].push(rule);
-        }
-    }
-    for file in libraries {
-        let Some(scope) = blueprint.module_scope(file.file_id) else {
-            continue;
         };
-        let sheet_rule = scope
-            .exported_sheet_owners()
-            .flat_map(|owner| overrides[owner as usize].iter())
-            .find(|rule| scope.exports_rule(rule.span.file_id, rule.visibility()))
-            .map(|rule| rule.span);
-        let theme_rule = scope
-            .exported_themes()
-            .find_map(|theme| themes.get(&theme).copied());
-        if let Some(span) = sheet_rule.or(theme_rule) {
-            return Err(blueprint.attach_error_source(invalid(
-                span,
-                "library packages cannot export styles in the `overrides` layer",
-            )));
-        }
+        state.files.insert(path.to_owned(), index);
+        Some(state.ready.get(index?)?.snapshot.bytes().to_vec())
     }
-    Ok(())
 }
 
-fn first_override(node: &BlueprintNode) -> Option<&BlueprintNode> {
-    match node.tag.as_str() {
-        "style" if node.text("layer") == Some("overrides") => Some(node),
-        "layer" => node.children.iter().find_map(first_override),
-        _ => None,
+impl ProviderPackage<'_, '_> {
+    fn read_source(
+        &self,
+        state: &mut ProviderReads<'_>,
+        name: &str,
+    ) -> Result<Option<usize>, BlueprintError> {
+        const MAX_SOURCE_FILES: usize = 256;
+        let span = SourceSpan::default();
+        if state.files.len() >= MAX_SOURCE_FILES {
+            return Err(invalid(span, "source file limit exceeded"));
+        }
+        let uri = state
+            .provider
+            .package_roots()
+            .resolve(&format!("{}{name}.fret", self.prefix))
+            .map_err(|error| invalid(span, error.to_string()))?;
+        self.policies.check_asset(&uri, span)?;
+        match poll_asset(state.provider, &uri) {
+            AssetStatus::Ready { bytes, rev } => {
+                let index = state.ready.len();
+                let file_id = index as u32;
+                let snapshot = state.sources.retain_revision(&uri, rev, bytes);
+                let declarations = source_metadata(&snapshot, file_id, self.limits)?;
+                state.ready.push(ReadySource {
+                    dependency: AssetDependency {
+                        uri,
+                        rev,
+                        file_id,
+                        namespace: Default::default(),
+                        projection: ImportProjection {
+                            activation: None,
+                            imports: Vec::new(),
+                        },
+                    },
+                    snapshot,
+                    declarations,
+                });
+                Ok(Some(index))
+            }
+            AssetStatus::Pending => {
+                state.pending.push(uri);
+                Ok(None)
+            }
+            AssetStatus::NotFound => {
+                Err(invalid(span, format!("source module `{uri}` is missing")))
+            }
+            AssetStatus::Error(message) => Err(invalid(span, format!("{uri}: {message}"))),
+        }
     }
 }

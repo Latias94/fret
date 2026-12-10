@@ -170,10 +170,6 @@ impl EvaluationFaultCounts {
         };
         *count = count.saturating_add(1);
     }
-
-    fn record_delay_domain(&mut self) {
-        self.animation_delay_out_of_range = self.animation_delay_out_of_range.saturating_add(1);
-    }
 }
 
 pub(crate) fn eval_issue(
@@ -275,6 +271,7 @@ data_records! {
         pub kind: ValueKind, pub read_only: bool, pub secret: bool,
         pub codec: Option<crate::action_wire::WireCodec>, pub nullable: bool,
         pub linked: Option<crate::lowering::types::LinkedType>,
+        pub omega: Option<crate::omega::ExternType>,
     }
     /// Work performed during one call to [`DataStore::flush`].
     [Default, Clone, Copy, PartialEq, Eq] pub struct FlushStats {
@@ -377,6 +374,10 @@ struct RowProjection {
 pub(crate) struct StagedWrites(FxHashMap<PathId, UiValue>);
 
 impl StagedWrites {
+    pub(crate) fn get(&self, path: PathId) -> Option<&UiValue> {
+        self.0.get(&path)
+    }
+
     pub(crate) fn capture(&mut self, path: PathId, value: UiValue) {
         self.0.insert(path, value);
     }
@@ -501,10 +502,8 @@ type BindingInput<E = BindingExpr> = (SmolStr, E, Option<UiValue>);
 type Readers = SmallVec<[(BindingId, usize); 2]>;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum BindingEffect {
-    Focus(Option<SmolStr>),
-    Restart,
-    Delay(f64),
+pub(crate) struct BindingEffect {
+    pub(crate) seat_role: Option<SmolStr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -660,6 +659,44 @@ impl InputProfilePaths {
 
 type LocalAddress = (PathId, Option<VectorChannel>);
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ValueField {
+    pub(crate) ordinal: usize,
+    pub(crate) name: Option<SmolStr>,
+}
+
+impl ValueField {
+    fn get<'a>(&self, value: &'a UiValue) -> Option<&'a UiValue> {
+        match value {
+            UiValue::List(values) => values.get(self.ordinal),
+            UiValue::Object(values) => values.get(self.name.as_deref()?),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn replace(
+        fields: &[Self],
+        mut value: UiValue,
+        replacement: UiValue,
+    ) -> Option<UiValue> {
+        let mut destination = &mut value;
+        for field in fields {
+            destination = match destination {
+                UiValue::List(values) => Arc::make_mut(values).get_mut(field.ordinal)?,
+                UiValue::Object(values) => Arc::make_mut(values).get_mut(field.name.as_deref()?)?,
+                _ => return None,
+            };
+        }
+        *destination = replacement;
+        Some(value)
+    }
+}
+
+struct ValueLens {
+    base: PathId,
+    fields: SmallVec<[ValueField; 2]>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LocalEditOwner {
     tree: TreeId,
@@ -721,7 +758,7 @@ impl BindingReaders {
 }
 impl Binding {
     fn is_focus_request(&self) -> bool {
-        matches!(self.effect.as_deref(), Some(BindingEffect::Focus(_)))
+        self.effect.is_some()
     }
 
     fn layout_focus(&self) -> bool {
@@ -745,15 +782,7 @@ impl Binding {
             return None;
         }
         match state.eval_binding(&self.expr, scratch, self.previous.as_ref(), inputs) {
-            Ok(value) => {
-                if let Some(BindingEffect::Delay(limit)) = self.effect.as_deref()
-                    && !matches!(&value, UiValue::F64(ms) if (0.0..=*limit).contains(ms))
-                {
-                    faults.record_delay_domain();
-                    return None;
-                }
-                Some(value)
-            }
+            Ok(value) => Some(value),
             Err(EvalError::Arithmetic(fault)) => {
                 faults.record(fault);
                 None
@@ -1069,6 +1098,7 @@ pub struct DataStore {
     surface_env: BTreeMap<(TreeId, NodeId), PublishedSurfaceEnvironment>,
     surface_removals: FxHashMap<TreeId, SurfaceRemovals>,
     local_edits: FxHashMap<LocalAddress, LocalEdit>,
+    value_lenses: FxHashMap<PathId, ValueLens>,
     pub(crate) published_begins: FxHashMap<(TreeId, TransactionId), SmallVec<[PublishedAction; 2]>>,
     pub(crate) confirmation_decisions: Vec<(ConfirmationRequest, bool)>,
     pub(crate) deferred_frame_actions: FxHashMap<TreeId, crate::patch::events::StagedActions>,
@@ -1092,6 +1122,7 @@ pub struct DataStore {
     row_watches: FxHashMap<PathId, FxHashSet<MountToken>>,
     dropped_mounts: Arc<DroppedMounts>,
     pub(crate) choreography: crate::patch::choreography::Store,
+    pub(crate) omega_choreography: crate::omega::mount::choreography::Store,
 }
 impl Default for DataStore {
     accessors! {
@@ -1099,12 +1130,13 @@ impl Default for DataStore {
             id: StoreId(next_id()), value_revision: 0, privacy_generation: 0, evaluation_faults: EvaluationFaultCounts::default(), trees: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
             formatted: String::new(), parked_readers: ParkedReaders::default(), projection_work: SmallVec::new(), ingress: None, attributions: None,
             journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), mount_roots: FxHashMap::default(), watches: FxHashMap::default(),
-            row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
+            row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(), value_lenses: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
             published_begins: FxHashMap::default(), confirmation_decisions: Vec::new(),
             deferred_frame_actions: FxHashMap::default(),
             local_receipts: FxHashMap::default(),
             choreography: Default::default(),
+            omega_choreography: Default::default(),
             materials: Default::default(), material_sources: FxHashMap::default(), material_paint_revisions: FxHashMap::default(),
             gpu_device_limits: None, gpu_surface_limits: FxHashMap::default(),
             state: StoreState {
@@ -1141,7 +1173,7 @@ impl DataStore {
         }
     }
 
-    /// Gates derived field state before it is exposed to selectors or public semantics.
+    /// Gates derived field state before it is exposed to controls or public semantics.
     pub fn allows_derived_field_attr(
         &self,
         tree: &UiTree,
@@ -1399,6 +1431,8 @@ impl DataStore {
         }
         // A drained cue queue can accept pending markers at the existing time sample.
         self.advance_choreography(tree);
+        self.omega_choreography
+            .advance(tree, &self.state.actions, self.privacy_generation);
     }
 
     fn advance_choreography(&mut self, tree: &mut UiTree) {
@@ -1572,42 +1606,24 @@ impl DataStore {
         *faults = faults.saturating_add(count);
     }
 
-    pub(crate) fn motion_binding_value(
+    pub(crate) fn queue_focus_request(
         &mut self,
         tree: &UiTree,
         node: NodeId,
-        read: &EffectRead,
-        max_bytes: usize,
-    ) -> Option<&UiValue> {
-        let TreeSubscriptions { nodes, subs, .. } = self.trees.get_mut(&tree.id())?;
-        let &id = nodes
-            .get(node)?
-            .bindings
-            .iter()
-            .find(|&&id| subs.bindings[id].prop == read.name)?;
-        let binding = &mut subs.bindings[id];
-        if binding
-            .pending
-            .take()
-            .is_some_and(|pending| pending != Unchanged)
-            || binding.privacy_generation != self.privacy_generation
-        {
-            let metrics = subs
-                .layout
-                .get(&binding.owner)
-                .and_then(|samples| samples.get(node))
-                .map_or_else(NodeMetrics::default, |sample| sample.read(tree, node));
-            if let Some(value) = binding.read_effect(
-                &self.state,
-                &mut self.scratch,
-                &mut self.evaluation_faults,
-                self.privacy_generation,
-                (max_bytes, metrics),
-            ) {
-                binding.previous = Some(value);
-            }
+        request: crate::patch::FocusRequest,
+    ) {
+        self.trees
+            .entry(tree.id())
+            .or_insert_with(|| TreeSubscriptions::new(tree))
+            .subs
+            .focus_requests
+            .insert(node, request);
+    }
+
+    pub(crate) fn cancel_focus_request(&mut self, tree: TreeId, node: NodeId) {
+        if let Some(bindings) = self.trees.get_mut(&tree) {
+            bindings.subs.focus_requests.remove(&node);
         }
-        binding.previous.as_ref()
     }
 
     pub(crate) fn settle_focus_requests(
@@ -1833,6 +1849,38 @@ impl DataStore {
         Some(self.mount_input_role(token, name)?.binding.seat())
     }
 
+    #[cfg(feature = "source")]
+    pub(crate) fn mount_input_roles(&self, token: MountToken) -> Vec<(SmolStr, SeatId)> {
+        self.mounts
+            .get(&token)
+            .and_then(|mount| mount.input.as_ref())
+            .into_iter()
+            .flat_map(|input| &input.roles)
+            .map(|role| (role.name.clone(), role.binding.seat()))
+            .collect()
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn mount_input_role_stamps(&self, token: MountToken) -> Vec<(SmolStr, SeatId, u64)> {
+        self.mounts
+            .get(&token)
+            .and_then(|mount| mount.input.as_ref())
+            .into_iter()
+            .flat_map(|input| &input.roles)
+            .map(|role| (role.name.clone(), role.binding.seat(), role.seat_generation))
+            .collect()
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn mount_presentation_seat_stamp(&self, token: MountToken) -> (SeatId, u64) {
+        self.mounts
+            .get(&token)
+            .and_then(|mount| mount.input.as_ref())
+            .map_or((SeatId::PRIMARY, 0), |input| {
+                (input.seat, input.seat_generation)
+            })
+    }
+
     pub(crate) fn live_mount_input_role_seat(
         &self,
         tree: &UiTree,
@@ -1880,6 +1928,29 @@ impl DataStore {
                 .then_some(input.seat),
             None => Some(SeatId::PRIMARY),
         }
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn mount_presentation_surface(&self, token: MountToken) -> Option<NodeId> {
+        Some(self.mounts.get(&token)?.input.as_ref()?.surface)
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn omega_input_route(
+        &self,
+        token: MountToken,
+        role: Option<&str>,
+    ) -> Option<AuthoredInputRoute> {
+        let input = self.mounts.get(&token)?.input.as_ref()?;
+        Some(AuthoredInputRoute {
+            surface_generation: input.surface_generation.clone(),
+            origin_seat: true,
+            roles: role
+                .and_then(|name| self.mount_input_role(token, name))
+                .map(|role| role.binding.clone())
+                .into_iter()
+                .collect(),
+        })
     }
 
     pub(crate) fn effect_seat(
@@ -2363,13 +2434,9 @@ impl DataStore {
                             mount.changes.privacy_dirty = true;
                         }
                     }
-                    if privacy == PathPrivacy::Secret {
-                        if binding.is_focus_request() {
-                            tree.subs.focus_requests.remove(&binding.node);
-                        }
-                        if binding.effect.is_some() {
-                            binding.enqueue(id, &mut tree.subs.work, Forced);
-                        }
+                    if privacy == PathPrivacy::Secret && binding.is_focus_request() {
+                        tree.subs.focus_requests.remove(&binding.node);
+                        binding.enqueue(id, &mut tree.subs.work, Forced);
                     }
                 }
             }
@@ -2395,11 +2462,15 @@ impl DataStore {
         pub fn is_host_source(&self, path: PathId) -> bool = self.origin(path) == Some(Host) && self.is_writable(path);
         /// Reads the value through the trusted host API.
         pub fn get(&self, path: PathId) -> Option<&UiValue> = {
+            if let Some(lens) = self.value_lenses.get(&path) {
+                return lens.fields.iter().try_fold(self.public_value(lens.base)?, |value, field| field.get(value));
+            }
             let index = self.state.interner.index(path)?;
             Some(self.state.paths[index].secret.as_ref().unwrap_or_else(|| &self.state.values[index]))
         };
         /// Reads a path through the same privacy boundary as a declarative binding.
         pub fn public_value(&self, path: PathId) -> Option<&UiValue> = {
+            if self.value_lenses.contains_key(&path) { return self.get(path); }
             let index = self.state.interner.index(path)?;
             self.state.paths[index].secret.is_none().then(|| &self.state.values[index])
         };
@@ -2408,7 +2479,7 @@ impl DataStore {
             Some(_) => PathPrivacy::Secret, None => PathPrivacy::Public,
         });
         /// Returns the revision of the value at a live path.
-        pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(path)?.revision);
+        pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(self.value_lenses.get(&path).map_or(path, |lens| lens.base))?.revision);
         fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(self.state.interner.index(path)?);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
         pub(crate) fn is_local_state(&self, path: PathId) -> bool =
@@ -2423,6 +2494,9 @@ impl DataStore {
                     path = row.list;
                 } else if let Some((base, _)) = self.vector_projection(path) {
                     path = base;
+                } else if let Some(lens) = self.value_lenses.get(&path) {
+                    if self.get(path).is_none() { return false; }
+                    path = lens.base;
                 } else {
                     return true;
                 }
@@ -2440,13 +2514,6 @@ impl DataStore {
                 let owner = tree.nodes.get(node)?.owner;
                 Some(tree.subs.layout.get(&owner)?.get(node)?.metrics)
             }).unwrap_or_default()
-        };
-        pub(crate) fn published_layout_binding(&self, tree: TreeId, node: NodeId, name: &str, expr: &BindingExpr) -> Option<&UiValue> = {
-            let tree = self.trees.get(&tree)?;
-            tree.nodes.get(node)?.bindings.iter().find_map(|&id| {
-                let binding = &tree.subs.bindings[id];
-                (binding.prop == name && binding.expr == *expr).then_some(binding.previous.as_ref()).flatten()
-            })
         };
         pub(crate) fn last_good_binding(&self, (tree, node, name): (TreeId, NodeId, &str), expr: &BindingExpr) -> Option<&UiValue> = {
             if expr.dependencies().any(|path| self.is_diagnostic_redacted(path)) { return None; }
@@ -2521,8 +2588,14 @@ impl DataStore {
         };
         pub(crate) fn local_type(&self, path: PathId) -> Option<&crate::lowering::types::LinkedType> =
             self.slot(path)?.local_type.as_ref();
-        pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
-            self.prepare_write_value(path, Cow::Borrowed(value)).is_ok();
+        pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool = {
+            if let Some(lens) = self.value_lenses.get(&path) {
+                return self.public_value(lens.base)
+                    .and_then(|base| ValueField::replace(&lens.fields, base.clone(), value.clone()))
+                    .is_some_and(|value| self.can_set_value(lens.base, &value));
+            }
+            self.prepare_write_value(path, Cow::Borrowed(value)).is_ok()
+        };
         pub(crate) fn path_kind(&self, path: PathId) -> Option<ValueKind> = {
             let index = self.state.interner.index(path)?;
             let slot = &self.state.paths[index];
@@ -2569,7 +2642,7 @@ impl DataStore {
             if let Some((_, refs)) = external { *refs -= 1; if *refs == 0 { *external = None; } }
         };
         fn accepts(&self, path: PathId, kind: ValueKind) -> bool = self.slot(path).is_some_and(|slot|
-            slot.extern_refs.as_ref().is_none_or(|(contract, _)| contract.linked.as_ref().map_or_else(|| contract.kind == kind || contract.nullable && kind == ValueKind::Null, |linked| linked.accepts_kind(kind)))
+            slot.extern_refs.as_ref().is_none_or(|(contract, _)| contract.accepts_kind(kind))
                 && slot.local_type.as_ref().map_or_else(|| slot.local_kind.is_none_or(|local| local.accepts(kind)), |ty| ty.accepts_kind(kind)));
         fn extern_codec(&self, path: PathId) -> Option<crate::action_wire::WireCodec> =
             self.slot(path)?.extern_refs.as_ref()?.0.codec;
@@ -2591,6 +2664,50 @@ impl DataStore {
             self.init_path_slot(id, index, PathState { origin, ..PathState::default() }, Null);
             id
         };
+    }
+
+    pub(crate) fn can_bind_omega_extern(
+        &self,
+        path: PathId,
+        contract: &Extern,
+        replacing: bool,
+    ) -> bool {
+        self.slot(path).is_some_and(|slot| {
+            slot.origin == Host
+                && slot.computed.is_none()
+                && slot
+                    .extern_refs
+                    .as_ref()
+                    .is_none_or(|(active, count)| *active == *contract || replacing && *count == 1)
+                && self
+                    .get(path)
+                    .is_some_and(|value| !slot.initialized || contract.accepts_value(value))
+        })
+    }
+
+    pub(crate) fn retain_omega_extern(
+        &mut self,
+        token: MountToken,
+        path: PathId,
+        contract: Extern,
+    ) {
+        self.touch(path);
+        let index = self
+            .state
+            .interner
+            .index(path)
+            .expect("admitted extern path");
+        self.state.paths[index]
+            .extern_refs
+            .get_or_insert((contract, 0))
+            .1 += 1;
+        self.mounts
+            .get_mut(&token)
+            .expect("active mount")
+            .sources
+            .definitions
+            .externs
+            .push(path);
     }
 
     fn prepare_write_value<'a>(
@@ -2867,6 +2984,15 @@ impl DataStore {
         loop {
             if !self.writable_slot(path) {
                 return Err(ReadOnly);
+            }
+            if let Some(lens) = self.value_lenses.get(&path) {
+                let current = self
+                    .staged_value(staged, lens.base)
+                    .ok_or(InvalidProjection)?;
+                value =
+                    ValueField::replace(&lens.fields, current, value).ok_or(InvalidProjection)?;
+                path = lens.base;
+                continue;
             }
             value = self
                 .prepare_write_value(path, Cow::Owned(value))?
@@ -3200,6 +3326,7 @@ impl DataStore {
     }
 
     fn remove_path_slot(&mut self, path: PathId) {
+        self.value_lenses.remove(&path);
         self.state.topology.remove(&path);
         let index = self.state.interner.remove(path, true);
         self.state.paths[index] = PathState::default();
@@ -3281,6 +3408,15 @@ impl DataStore {
     pub fn set(&mut self, path: PathId, value: UiValue) -> bool = self.set_from(path, value, None);
     fn set_from(&mut self, mut path: PathId, mut value: UiValue, source: Option<(WriteSource, Option<TransactionId>)>) -> bool = {
         self.reap_dropped_mounts();
+        if let Some(lens) = self.value_lenses.get(&path) {
+            if !self.is_writable(path) { return false; }
+            let Some(merged) = self.public_value(lens.base)
+                .and_then(|base| ValueField::replace(&lens.fields, base.clone(), value)) else {
+                return false;
+            };
+            path = lens.base;
+            value = merged;
+        }
         while let Some((base, channel)) = self.vector_projection(path) {
             if !self.writable_slot(path) { return false; }
             let Some(merged) = self.get(base).and_then(|current| channel.merge(current, &value)) else {
@@ -3478,7 +3614,8 @@ impl DataStore {
         fn touch(&mut self, path: PathId) -> () = {
             if let Some(journal) = &mut self.journal { journal.save(&self.state, path); }
         };
-        pub(crate) fn transaction<T>(&mut self, mount: MountToken, operation: impl FnOnce(&mut Self) -> Checked<T>) -> Checked<T> = {
+        #[cfg(test)]
+        fn transaction<T>(&mut self, mount: MountToken, operation: impl FnOnce(&mut Self) -> Checked<T>) -> Checked<T> = {
             let (value, notifications) = self.prepare_mount(mount, operation)?;
             for (path, (old, changed)) in notifications {
                 self.notify(path, Some(&old), changed);
@@ -3581,6 +3718,8 @@ impl DataStore {
         };
         /// Returns the current localizer, if one is installed.
         pub fn localizer(&self) -> Option<&dyn Localizer> = self.state.localizer.as_deref();
+        pub(crate) fn catalog_locale(&self) -> Option<&str> = self.localizer().map(Localizer::locale)
+            .or_else(|| self.state.environment.system_locale.as_ref().map(|(_, tag)| tag.as_str()));
         /// Returns the injected localizer for host catalog updates.
         pub fn localizer_mut(&mut self) -> Option<&mut (dyn Localizer + 'static)> = self.state.localizer.as_deref_mut();
         /// Removes and returns the current localizer.
@@ -4131,25 +4270,22 @@ impl DataStore {
         );
     }
 
-    /// Schedules fresh effect observations for a recycled node. Returns whether motion needs refresh.
-    pub(crate) fn rebase_effect_bindings(&mut self, tree: TreeId, node: NodeId) -> bool {
+    /// Schedules fresh focus observations for a recycled node.
+    pub(crate) fn rebase_effect_bindings(&mut self, tree: TreeId, node: NodeId) {
         let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get_mut(&tree) else {
-            return false;
+            return;
         };
         subs.focus_requests.remove(&node);
-        let mut motion = false;
         let Some(links) = nodes.get(node) else {
-            return false;
+            return;
         };
         for &id in &links.bindings {
             let binding = &mut subs.bindings[id];
             if binding.effect.is_some() {
                 binding.previous = None;
                 binding.enqueue(id, &mut subs.work, Forced);
-                motion |= !binding.is_focus_request();
             }
         }
-        motion
     }
 
     fn replace_node_bindings<E: Into<BindingExpr>>(
@@ -4372,7 +4508,10 @@ impl DataStore {
             let closing = self.batch.as_ref().map_or(&[][..], |batch| &batch.closing_layers);
             let Some(bindings) = self.trees.get_mut(&tree.id()) else { return (stats, false) };
             bindings.prune(tree);
-            if bindings.nodes.is_empty() { self.trees.remove(&tree.id()); return (stats, false); }
+            if bindings.nodes.is_empty() {
+                if bindings.subs.focus_requests.is_empty() { self.trees.remove(&tree.id()); }
+                return (stats, false);
+            }
             let TreeSubscriptions { nodes, subs, .. } = bindings;
             subs.settle_selection(self.state.value_slots());
             subs.poll_layout(tree, nodes, owner);
@@ -4428,52 +4567,22 @@ impl DataStore {
                         subs.layout.get(&binding.owner).and_then(|samples| samples.get(binding.node))
                             .map_or_else(NodeMetrics::default, |sample| sample.metrics)
                     } else { NodeMetrics::default() };
-                    if binding.effect.is_some() {
+                    if let Some(BindingEffect { seat_role }) = binding.effect.as_deref() {
+                        let seat = self.mounts.get(&binding.owner)
+                            .and_then(|mount| mount.effect_seat(tree, seat_role.as_deref()));
                         if let Some(value) = binding.read_effect(
                             &self.state, &mut self.scratch, &mut self.evaluation_faults,
                             self.privacy_generation, (max_bytes, metrics),
                         ) {
-                            if let Some(mount) = self.mounts.get_mut(&binding.owner) {
-                                match binding.effect.as_deref() {
-                                    Some(BindingEffect::Focus(role)) => {
-                                        if crate::motion::impulse_fired(binding.previous.as_ref(), Some(&value))
-                                            && let Some(seat) = mount.effect_seat(tree, role.as_deref())
-                                            && let Some(request) = crate::patch::FocusRequest::capture(tree, binding.node, seat)
-                                        {
-                                            subs.focus_requests.insert(binding.node, request);
-                                        }
-                                    }
-                                    _ if binding.previous.as_ref() != Some(&value) => {
-                                        mount.changes.queue_motion(binding.node, layout_feedback);
-                                    }
-                                    _ => {}
-                                }
+                            if crate::motion::impulse_fired(binding.previous.as_ref(), Some(&value))
+                                && let Some(seat) = seat
+                                && let Some(request) = crate::patch::FocusRequest::capture(tree, binding.node, seat)
+                            {
+                                subs.focus_requests.insert(binding.node, request);
                             }
                             binding.previous = Some(value);
                         } else if binding.expr.dependencies().any(|path| self.state.is_redacted(path)) {
-                            match binding.effect.as_deref() {
-                                Some(BindingEffect::Focus(_)) => {
-                                    subs.focus_requests.remove(&binding.node);
-                                }
-                                Some(BindingEffect::Restart) => {
-                                    let track = binding
-                                        .prop
-                                        .strip_prefix("@motion:restart:")
-                                        .filter(|track| !track.is_empty());
-                                    let (source, seat) = tree.motion_origin();
-                                    tree.set_animation_track_for_seat(
-                                        binding.node,
-                                        track,
-                                        None,
-                                        source,
-                                        seat,
-                                    );
-                                    if let Some(mount) = self.mounts.get_mut(&binding.owner) {
-                                        mount.changes.queue_motion(binding.node, layout_feedback);
-                                    }
-                                }
-                                _ => {}
-                            }
+                            subs.focus_requests.remove(&binding.node);
                         }
                         return false;
                     }
@@ -4526,8 +4635,8 @@ impl DataStore {
                     }
                     let was_hidden = matches!(binding.prop.as_str(), "display" | "aria-hidden")
                         && !tree.eligibility(binding.node).is_painted();
-                    let patch = |tree: &mut UiTree| mount.as_deref()
-                        .and_then(|mount| mount.changes.patch_style_binding(tree, binding.node, &binding.prop, &value))
+                    let patch = |tree: &mut UiTree| crate::asset::patch_texture_resource_binding(tree, binding.node, &binding.prop, &value)
+                        .or_else(|| mount.as_deref().and_then(|mount| mount.changes.patch_style_binding(tree, binding.node, &binding.prop, &value)))
                         .unwrap_or_else(|| tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value)));
                     let patched = if layout_feedback { tree.with_layout_feedback(patch) } else { patch(tree) };
                     stats.bindings_patched += usize::from(patched);
@@ -4738,6 +4847,27 @@ impl DataStore {
             _ => {}
         }
         if host {
+            let (base, mode) = if let Some(lens) = self.value_lenses.get(&path) {
+                let proposal = self
+                    .public_value(path)
+                    .and_then(|current| mode.apply_to(current))
+                    .and_then(|value| {
+                        ValueField::replace(
+                            &lens.fields,
+                            self.public_value(lens.base)?.clone(),
+                            value,
+                        )
+                    })
+                    .filter(|value| self.can_set_value(lens.base, value));
+                let mode = match proposal {
+                    Some(value) => EditMode::Absolute(value),
+                    None if phase == EditPhase::Cancel => mode,
+                    None => return (None, (phase == EditPhase::Commit).then_some(Rejected)),
+                };
+                (lens.base, mode)
+            } else {
+                (base, mode)
+            };
             return (
                 Some(UiAction::SetPath {
                     source,
@@ -4953,6 +5083,7 @@ impl DataStore {
     /// Releases a retired tree's mounts, subscriptions, and pending binding work.
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
+        self.omega_choreography.remove_tree(tree);
         self.material_paint_revisions.remove(&tree);
         self.choreography_wakes
             .retain(|(owner, _), _| *owner != tree);
@@ -5043,6 +5174,12 @@ impl DataStore {
         self.mount_roots.insert((mount.tree, root), token);
     }
 
+    pub(crate) fn retain_published_mount(&mut self, token: MountToken) {
+        if let Some(batch) = &mut self.batch {
+            batch.new_mounts.remove(&token);
+        }
+    }
+
     pub(crate) fn mount_at_root(&self, tree: TreeId, root: NodeId) -> Option<MountToken> {
         self.mount_roots.get(&(tree, root)).copied()
     }
@@ -5060,12 +5197,55 @@ impl DataStore {
             .insert(node, host_container);
     }
 
-    pub(crate) fn untrack_mount_node(&mut self, token: MountToken, node: NodeId) {
+    pub(crate) fn allocate_omega_state(&mut self, token: MountToken, value: UiValue) -> PathId {
+        let (path, index) = self.state.interner.insert_anonymous();
+        self.init_path_slot(
+            path,
+            index,
+            PathState {
+                origin: Local,
+                initialized: true,
+                ..Default::default()
+            },
+            value,
+        );
+        self.mounts
+            .get_mut(&token)
+            .expect("active event scope")
+            .owned_paths
+            .insert(path);
+        path
+    }
+
+    pub(crate) fn allocate_value_lens(
+        &mut self,
+        token: MountToken,
+        base: PathId,
+        fields: SmallVec<[ValueField; 2]>,
+    ) -> Option<PathId> {
+        let origin = self.origin(base)?;
+        let (path, index) = self.state.interner.insert_anonymous();
+        self.init_path_slot(
+            path,
+            index,
+            PathState {
+                origin,
+                ..Default::default()
+            },
+            Null,
+        );
+        self.value_lenses.insert(path, ValueLens { base, fields });
+        self.mounts.get_mut(&token)?.owned_paths.insert(path);
+        Some(path)
+    }
+
+    pub(crate) fn untrack_mount_node(&mut self, token: MountToken, node: NodeId) -> bool {
         self.mounts
             .get_mut(&token)
             .expect("active mount")
             .tracked_nodes
-            .remove(node);
+            .remove(node)
+            .unwrap_or(false)
     }
 
     pub(crate) fn take_tracked_mount_nodes(
@@ -5148,6 +5328,19 @@ impl DataStore {
         if delta != crate::patch::MountDelta::default() {
             self.retired_deltas.insert(token, delta);
         }
+    }
+
+    pub(crate) fn retire_removed_mount(&mut self, tree: &UiTree, root: NodeId, token: MountToken) {
+        debug_assert!(tree.kind(root).is_none());
+        let nodes = self.take_tracked_mount_nodes(token);
+        let changes = self.mount_changes_mut(token);
+        for (node, host_container) in nodes {
+            changes.remove(node, host_container);
+        }
+        self.preserve_unmount_edits(tree, token);
+        let mut changes = self.remove_mount(token).expect("registered mount root");
+        self.record_retired_delta(token, changes.take_delta());
+        self.remove_surface_environment(tree.id(), root);
     }
 
     pub(crate) fn take_retired_delta(
@@ -5536,23 +5729,20 @@ fn binding_can_run(
 ) -> bool {
     let prop = binding.prop.as_str();
     let changes = mounts.get(&binding.owner).map(|mount| &mount.changes);
-    // These bindings can change the visibility or matching selectors of their own node.
+    // These bindings can change the visibility or controller eligibility of their node.
     let reveals_self = matches!(
         prop,
         "display"
             | "aria-hidden"
             | "layer"
-            | "class"
-            | "@caller-class"
+            | "part"
             | "disabled"
             | "read-only"
             | "checked"
             | "selected"
             | "aria-invalid"
             | "aria-expanded"
-    ) || binding.is_presence
-        || prop.starts_with("class:")
-        || changes.is_some_and(|changes| changes.drives_selector(prop));
+    ) || binding.is_presence;
     let mut current = Some(binding.node);
     while let Some(node) = current {
         let at_target = node == binding.node;
@@ -5961,7 +6151,20 @@ fn collect_row_fields(
 }
 
 impl Extern {
+    fn accepts_kind(&self, kind: ValueKind) -> bool {
+        if let Some(omega) = &self.omega {
+            return omega.accepts_kind(kind);
+        }
+        self.linked.as_ref().map_or_else(
+            || self.kind == kind || self.nullable && kind == ValueKind::Null,
+            |linked| linked.accepts_kind(kind),
+        )
+    }
+
     pub(crate) fn accepts_value(&self, value: &UiValue) -> bool {
+        if let Some(omega) = &self.omega {
+            return omega.accepts_value(value);
+        }
         self.linked.as_ref().map_or_else(
             || self.kind == crate::expr::value_kind(value) || self.nullable && *value == Null,
             |linked| linked.accepts(value),
@@ -5982,7 +6185,13 @@ fn decode_extern(codec: crate::action_wire::WireCodec, value: &UiValue) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{blueprint::parse_blueprint, patch::mount_blueprint};
+    use crate::{
+        expr::tests::equal,
+        patch::{
+            mount_blueprint,
+            test_support::{BlueprintFixture, node, template},
+        },
+    };
 
     #[test]
     fn deep_row_projection_pushdown_writeback_and_rollback_fit_a_debug_thread() {
@@ -6081,8 +6290,12 @@ mod tests {
         let mut left = UiTree::new();
         let mut right = UiTree::new();
         let visible = store.path("visible");
-        let source =
-            || parse_blueprint("@fret(1)\ntemplate Main { if (visible == true) { box } }").unwrap();
+        let source = || {
+            let fixture = BlueprintFixture::default();
+            let condition = fixture.expression(None, equal(fixture.path("visible"), true));
+            let branch = node("if", [condition], [node("box", [], [])]);
+            fixture.finish([template("Main", [branch])])
+        };
         let a = mount_blueprint(&mut left, &mut store, source(), "Main", None).unwrap();
         let b = mount_blueprint(&mut right, &mut store, source(), "Main", None).unwrap();
         assert!(store.trees.is_empty());

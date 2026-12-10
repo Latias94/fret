@@ -328,10 +328,15 @@ impl<'a> ActionWireSchema<'a> {
             .find(|node| node.name().ok() == Some(action))
             .ok_or(ActionWireError::UnknownAction)?;
         let graph = module.type_graph();
+        let payload = graph.declaration_type(declaration.span);
+        #[cfg(feature = "source")]
+        if let Some(descriptor) = module.action_descriptor(action)
+            && (descriptor.flags != 0 || (descriptor.payload_layout_hash != 0 && payload.is_none()))
+        {
+            return Err(ActionWireError::InvalidValue);
+        }
         Ok(Self {
-            payload: graph
-                .declaration_type(declaration.span)
-                .map(|id| ValueSchema::new(graph, id)),
+            payload: payload.map(|id| ValueSchema::new(graph, id)),
             codec: declaration.text("@codec").and_then(WireCodec::named),
         })
     }
@@ -476,10 +481,24 @@ pub enum ActionWireError {
 }
 
 impl CompiledModule {
+    /// Looks up the compiler's ABI descriptor for a named Route Ω host action.
+    #[cfg(feature = "source")]
+    pub fn action_descriptor(&self, name: &str) -> Option<fret_loader::ActionDesc> {
+        let bus = self.omega_bundle()?.host_bus()?;
+        let hash = fret_loader::blake3_64(name.as_bytes());
+        (0..bus.header.action_count as usize)
+            .find_map(|index| bus.action(index).filter(|action| action.key_hash == hash))
+    }
+
     /// Fingerprints the linked `extern` and `action` wire contracts for host bindings.
     /// Includes nested types, write authority, privacy and codecs. Source spans,
     /// declaration order, and presentation do not participate.
     pub fn host_schema_hash(&self) -> u64 {
+        #[cfg(feature = "source")]
+        if let Some(bundle) = self.omega_bundle() {
+            let hash = bundle.header().binding_hash;
+            return u64::from_le_bytes(hash[..8].try_into().expect("eight hash bytes"));
+        }
         let declarations = ["extern", "action"]
             .into_iter()
             .flat_map(|tag| self.documents().declarations(tag))
@@ -1101,12 +1120,17 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::patch::test_support::{BlueprintFixture, arg, node, prop};
 
-    fn module(declarations: &str) -> Arc<CompiledModule> {
-        crate::parse_blueprint(&format!("@fret(1)\n{declarations}\ntemplate Main {{}}"))
-            .unwrap()
-            .compile(&[])
-            .unwrap()
+    fn module(types: Vec<crate::BlueprintNode>, actions: &[(&str, &str)]) -> Arc<CompiledModule> {
+        let fixture = BlueprintFixture::default();
+        let mut declarations = types;
+        declarations.extend(
+            actions
+                .iter()
+                .map(|&(name, ty)| fixture.typed(node("action", [arg(name)], []), ty)),
+        );
+        fixture.finish(declarations).compile(&[]).unwrap()
     }
 
     fn object<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
@@ -1152,8 +1176,8 @@ mod tests {
     #[test]
     fn typed_maps_keep_business_keys_even_when_the_object_looks_like_an_unsigned_tag() {
         let module = module(
-            r#"action text_map(Map<String>) = "host.text"
-action int_map(Map<Int>) = "host.int""#,
+            vec![],
+            &[("host.text", "Map<String>"), ("host.int", "Map<Int>")],
         );
         for (action, payload, json) in [
             (
@@ -1211,10 +1235,20 @@ action int_map(Map<Int>) = "host.int""#,
 
     #[test]
     fn linked_wire_schema_reaches_maps_inside_records_lists_and_enum_payloads() {
+        let member = |name, ty| node("@member", [arg(name), prop("@type", ty)], []);
         let module = module(
-            "export struct Data { counts: Map<u64?>; metadata: Map<Value>; }\n\
-             export enum Update { Delta(List<Data>) }\n\
-             action update(Update)",
+            vec![
+                node(
+                    "@struct",
+                    [arg("Data")],
+                    [
+                        member("counts", "Map<u64?>"),
+                        member("metadata", "Map<Value>"),
+                    ],
+                ),
+                node("@enum", [arg("Update")], [member("Delta", "List<Data>")]),
+            ],
+            &[("update", "Update")],
         );
         let json = r#"{"action":"update","payload":{"value":{"Delta":[{"counts":{"$u64":{"$u64":"18446744073709551615"},"missing":null},"metadata":{"$u64":"01","dynamic":{"$u64":"0"}}}]}}}"#;
         let envelope = ActionWireEnvelope::from_json_with_schema(json, &module).unwrap();
@@ -1242,7 +1276,7 @@ action int_map(Map<Int>) = "host.int""#,
 
     #[test]
     fn only_canonical_unsigned_wrappers_are_valid_in_dynamic_and_unsigned_positions() {
-        let module = module("action dynamic(Value)\naction unsigned(u64?)");
+        let module = module(vec![], &[("dynamic", "Value"), ("unsigned", "u64?")]);
         for wrapped in [
             r#"{"$u64":"01"}"#,
             r#"{"$u64":"+1"}"#,

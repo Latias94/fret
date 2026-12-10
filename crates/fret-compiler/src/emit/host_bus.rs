@@ -24,6 +24,7 @@ use crate::blake3::{blake3_64, blake3_128_domain};
 pub(crate) struct HostBus {
     pub(crate) externs: BTreeMap<String, ExternSlotDesc>,
     pub(crate) actions: BTreeMap<String, ActionDesc>,
+    pub(crate) action_types: BTreeMap<String, u16>,
     pub(crate) control_wraps: BTreeMap<String, ControlWrapDesc>,
     pub(crate) materials: BTreeMap<String, MaterialParamLayout>,
     pub(crate) entry_ports: BTreeMap<(String, String), EntryPortDesc>,

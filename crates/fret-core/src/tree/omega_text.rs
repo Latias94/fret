@@ -14,9 +14,10 @@ use super::KindColumn;
 pub(super) struct OmegaTextLeaf {
     payload: TextLeafPayload,
     has_options: bool,
+    effects: OmegaTextEffects,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct OmegaTextEffects {
     pub(crate) stroke: Option<TextStroke>,
     pub(crate) shadow: Option<TextShadow>,
@@ -50,7 +51,7 @@ impl KindColumn {
         if leaf.payload.cached_text.retained().is_none() {
             return false;
         }
-        if leaf.has_options {
+        if leaf.has_options || !leaf.effects.is_empty() {
             leaf.payload.cached_text = Default::default();
         } else {
             self.omega_text.remove(id);
@@ -181,22 +182,50 @@ impl UiTree {
         Some(&self.kinds.omega_text.get(id)?.payload)
     }
 
+    /// Publishes evaluated leaf paint expressions without changing shaping metrics.
+    pub fn set_node_text_paints(
+        &mut self,
+        id: NodeId,
+        stroke: Option<TextStroke>,
+        shadow: Option<TextShadow>,
+    ) {
+        if self.text_content(id).is_none() || self.is_exiting_snapshot(id) {
+            return;
+        }
+        let effects = OmegaTextEffects { stroke, shadow };
+        if effects.is_empty() && !self.kinds.omega_text.contains_key(id) {
+            return;
+        }
+        if let Some(entry) = self.kinds.omega_text.entry(id) {
+            let leaf = entry.or_default();
+            if leaf.effects != effects {
+                leaf.effects = effects;
+                self.mark_dirty(id, DirtyFlags::PAINT);
+            }
+        }
+    }
+
     pub(super) fn resolve_omega_leaf_effects(&self, id: NodeId) -> OmegaTextEffects {
-        let Some(leaf) = self.node_text_leaf_payload(id) else {
+        let Some(leaf) = self.kinds.omega_text.get(id) else {
             return OmegaTextEffects::default();
         };
+        let raw = &leaf.payload;
         let resolve = |ink| {
             self.resolve_omega_ink(id, ink)
                 .unwrap_or(Color::TRANSPARENT)
         };
         OmegaTextEffects {
-            stroke: leaf.text_outline.map(|outline| TextStroke {
-                width: outline.width,
-                color: resolve(outline.color),
+            stroke: leaf.effects.stroke.or_else(|| {
+                raw.text_outline.map(|outline| TextStroke {
+                    width: outline.width,
+                    color: resolve(outline.color),
+                })
             }),
-            shadow: leaf.text_shadow.map(|shadow| TextShadow {
-                offset: shadow.offset,
-                color: resolve(shadow.color),
+            shadow: leaf.effects.shadow.or_else(|| {
+                raw.text_shadow.map(|shadow| TextShadow {
+                    offset: shadow.offset,
+                    color: resolve(shadow.color),
+                })
             }),
         }
     }

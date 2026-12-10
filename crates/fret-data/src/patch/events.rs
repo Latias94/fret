@@ -18,6 +18,7 @@ use crate::frame::{
     AuthoredEdit, ConfirmationRequest, EditSettlement, PublishedAction, SettlementOutcome,
 };
 use crate::lowering::types::LinkedType;
+use crate::omega::mount::events::Route as OmegaRoute;
 use crate::sandbox::{Checked, SandboxLimit};
 use crate::store::{DataStore, MountToken, StagedEvalError, StagedWrites, next_id};
 use crate::{BlueprintEntry, BlueprintNode, PathId, PathOrigin, PathPrivacy, SourceSpan};
@@ -89,32 +90,64 @@ impl EventRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        parse_blueprint,
-        patch::{CustomTagSpec, MountOptions},
+    use crate::patch::{
+        CustomTagSpec, MountOptions,
+        test_support::{BlueprintFixture, annotation, arg, node, prop, template},
     };
     use fret_core::{ChangeReason, ChangeSource, SeatId};
 
     #[test]
     fn authored_edits_keep_the_skin_record_and_share_the_intent_transaction() {
         let tag = CustomTagSpec::new("axis_edit", &[]).with_value_events(&[("change", "Sample")]);
-        let program = parse_blueprint(
-            r#"@fret(1)
-            struct Sample { channel: Int; value: Number; }
-            extern host_value: Number
-            action changed(Sample)
-            template Main {
-                axis_edit { key: "editor";
-                    on change(sample) => {
-                        emit write_intent(host_value, sample.value)
-                        emit changed(sample)
-                    }
-                }
-            }"#,
-        )
-        .unwrap()
-        .compile(&[tag])
-        .unwrap();
+        let fixture = BlueprintFixture::default();
+        let sample = node(
+            "@struct",
+            [arg("Sample")],
+            [
+                node("@member", [arg("channel"), prop("@type", "Int")], []),
+                node("@member", [arg("value"), prop("@type", "Number")], []),
+            ],
+        );
+        let emit = fixture.typed(
+            node(
+                "emit",
+                [
+                    annotation(arg("changed"), "@emit-bare"),
+                    fixture.read("arg", "sample"),
+                ],
+                [],
+            ),
+            "Sample",
+        );
+        let write = node(
+            "write-intent",
+            [
+                fixture.target("host_value"),
+                fixture.expression(None, fixture.path("sample").project("value")),
+            ],
+            [],
+        );
+        let handler = fixture.typed(
+            node(
+                "on",
+                [arg("change"), prop("@event-binder", "sample")],
+                [write, emit],
+            ),
+            "Sample",
+        );
+        let action = fixture.typed(node("action", [arg("changed")], []), "Sample");
+        let program = fixture
+            .finish([
+                sample,
+                node("extern", [arg("host_value"), arg("float")], []),
+                action,
+                template(
+                    "Main",
+                    [node("axis_edit", [prop("key", "editor")], [handler])],
+                ),
+            ])
+            .compile(&[tag])
+            .unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let path = store.path("host_value");
@@ -445,8 +478,9 @@ pub(super) fn target(node: &BlueprintNode) -> Parsed<BlueprintEntry> {
 #[derive(Debug)]
 pub(crate) struct RegisteredEvents {
     pub mount: MountToken,
-    program: Arc<CompiledModule>,
+    program: Option<Arc<CompiledModule>>,
     handlers: Vec<(u64, Arc<Handler>)>,
+    omega: Vec<(u64, Arc<OmegaRoute>)>,
     retired_epoch: Option<u64>,
     submit_permits: Vec<Weak<SubmitPermit>>,
 }
@@ -864,7 +898,12 @@ impl DataStore {
                     .iter()
                     .map(|(_, handler)| handler.as_ref())
             };
-            if Arc::ptr_eq(&previous.program, program) && existing().eq(handlers.iter()) {
+            if previous
+                .program
+                .as_ref()
+                .is_some_and(|prior| Arc::ptr_eq(prior, program))
+                && existing().eq(handlers.iter())
+            {
                 return false;
             }
             if mode == RouteInstall::Restyle
@@ -874,7 +913,7 @@ impl DataStore {
                         .iter()
                         .map(|handler| (&handler.event, &handler.action_target)))
             {
-                previous.program = Arc::clone(program);
+                previous.program = Some(Arc::clone(program));
                 for ((_, old), updated) in previous.handlers.iter_mut().zip(handlers) {
                     *old = Arc::new(updated);
                 }
@@ -901,8 +940,9 @@ impl DataStore {
             key,
             RegisteredEvents {
                 mount,
-                program: program.clone(),
+                program: Some(program.clone()),
                 handlers,
+                omega: Vec::new(),
                 retired_epoch: None,
                 submit_permits: Vec::new(),
             },
@@ -910,12 +950,68 @@ impl DataStore {
         true
     }
 
-    pub(super) fn retire_node_events(&mut self, tree: &mut UiTree, node: NodeId) -> bool {
+    pub(crate) fn install_omega_events(
+        &mut self,
+        tree: &mut UiTree,
+        node: NodeId,
+        mount: MountToken,
+        lifetime: &Arc<()>,
+        routes: impl Iterator<Item = OmegaRoute>,
+    ) {
+        let omega: Vec<_> = routes.map(|route| (next_id(), Arc::new(route))).collect();
+        let ids: SmallVec<[_; 1]> = omega
+            .iter()
+            .map(|(id, route)| (route.kind().clone(), *id))
+            .collect();
+        tree.set_scoped_authored_event_handlers(
+            node,
+            &ids,
+            Arc::downgrade(lifetime),
+            SmallVec::new(),
+        );
+        self.events.insert(
+            (tree.id(), node),
+            RegisteredEvents {
+                mount,
+                program: None,
+                handlers: Vec::new(),
+                omega,
+                retired_epoch: None,
+                submit_permits: Vec::new(),
+            },
+        );
+    }
+
+    pub(crate) fn retire_node_events(&mut self, tree: &mut UiTree, node: NodeId) -> bool {
         if self.events.remove(&(tree.id(), node)).is_none() {
             return false;
         }
         tree.set_authored_event_handlers(node, &[], Default::default());
         true
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn bind_omega_event_input(
+        &self,
+        tree: &mut UiTree,
+        node: NodeId,
+        input_mount: MountToken,
+        role: Option<&str>,
+        lifetime: &Arc<()>,
+    ) {
+        let Some(events) = self.events.get(&(tree.id(), node)) else {
+            return;
+        };
+        let Some(route) = self.omega_input_route(input_mount, role) else {
+            return;
+        };
+        let ids: SmallVec<[_; 1]> = events
+            .omega
+            .iter()
+            .map(|(id, handler)| (handler.kind().clone(), *id))
+            .collect();
+        let input = ids.iter().map(|(_, id)| (*id, route.clone())).collect();
+        tree.set_scoped_authored_event_handlers(node, &ids, Arc::downgrade(lifetime), input);
     }
 
     pub(super) fn retain_exit_handlers(
@@ -950,7 +1046,7 @@ impl DataStore {
     pub(super) fn has_node_handlers(&self, tree: fret_core::TreeId, node: NodeId) -> bool {
         self.events
             .get(&(tree, node))
-            .is_some_and(|routes| !routes.handlers.is_empty())
+            .is_some_and(|routes| !(routes.handlers.is_empty() && routes.omega.is_empty()))
     }
 
     /// Whether a mounted event has a deliverable operation after template forwarding.
@@ -958,10 +1054,11 @@ impl DataStore {
         tree.authored_handler(node, event)
             .is_some_and(|generation| {
                 self.events.get(&(tree.id(), node)).is_some_and(|routes| {
-                    routes.handlers.iter().any(|(id, handler)| {
-                        *id == generation
-                            && handler.blocks.iter().flatten().any(Operation::delivers)
-                    })
+                    routes.omega.iter().any(|(id, _)| *id == generation)
+                        || routes.handlers.iter().any(|(id, handler)| {
+                            *id == generation
+                                && handler.blocks.iter().flatten().any(Operation::delivers)
+                        })
                 })
             })
     }
@@ -1447,27 +1544,43 @@ impl DataStore {
                 return;
             }
         }
-        let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) else {
-            return;
-        };
-        let handler = Arc::clone(handler);
-        let program = Arc::clone(&routes.program);
         let mount = routes.mount;
         let edit = event.edit_proposal();
-        let prepared = self.with_event_action_checkpoint(|store| {
-            Prepared::evaluate(
-                store,
-                tree,
-                &program,
-                (&handler.blocks, handler.action_target.as_ref()),
-                event,
-                mount,
-            )
-        });
+        let prepared = if let Some((_, route)) =
+            routes.omega.iter().find(|(id, _)| *id == event.handler)
+        {
+            route
+                .prepare(tree, self, event)
+                .map(|(locals, actions)| Prepared {
+                    locals,
+                    actions,
+                    confirmations: SmallVec::new(),
+                })
+        } else {
+            let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler)
+            else {
+                return;
+            };
+            let Some(program) = routes.program.clone() else {
+                return;
+            };
+            let handler = Arc::clone(handler);
+            self.with_event_action_checkpoint(|store| {
+                Prepared::evaluate(
+                    store,
+                    tree,
+                    &program,
+                    (&handler.blocks, handler.action_target.as_ref()),
+                    event,
+                    mount,
+                )
+            })
+            .ok()
+        };
         let first_action = staged.actions.len();
         let first_settlement = staged.settlements.len();
         let mut readback = None;
-        if let Ok(prepared) = prepared {
+        if let Some(prepared) = prepared {
             if !prepared.confirmations.is_empty()
                 && approved.is_none_or(|request| request.actions != prepared.confirmations)
             {

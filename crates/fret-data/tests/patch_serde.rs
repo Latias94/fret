@@ -1,44 +1,45 @@
 use fret_data::{
-    BlueprintEntry, NodeAddress, PatchOp, PropExpr, SourceSpan, UiValue, asset::AssetRef,
-    blueprint::parse_blueprint_with_file_id,
+    BlueprintEntry, BlueprintNode, NodeAddress, PatchOp, PropExpr, SourceSpan, UiValue,
+    asset::AssetRef,
 };
 
 #[test]
 fn every_patch_op_round_trips_in_json_and_bincode() {
-    let source = parse_blueprint_with_file_id(
-        r#"
-        @fret(1)
-
-        style (.card) {
-            bg: #123456
-            width: 50%
-        }
-        template Main {
-            box &card {
-                sprite {
-                    texture: "../art/card.png"
-                }
-                text {
-                    value: f"Card {host.title}"
-                }
-                text {
-                    value: host.title
-                }
-                text {
-                    color: $(accent)
-                }
-                text {
-                    value: t("card.title")
-                }
-            }
-        }
-        "#,
-        17,
-    )
-    .unwrap();
-    let style = source.declarations[0].clone();
-    let node = source.declarations[1].children[0].clone();
-    let span = node.span;
+    let span = SourceSpan {
+        file_id: 17,
+        start: 12,
+        len: 4,
+    };
+    let entry = |name: &str, value| BlueprintEntry {
+        name: Some(name.into()),
+        value,
+        annotation: None,
+        span,
+    };
+    let node = BlueprintNode {
+        tag: "text".into(),
+        entries: [
+            entry("value", PropExpr::Expression(r#"f"Card {title}""#.into())),
+            entry("color", PropExpr::Token("$Palette.accent".into())),
+            entry(
+                "font",
+                PropExpr::Asset(AssetRef::new("../art/card.ttf").unwrap()),
+            ),
+        ]
+        .into(),
+        children: Vec::new(),
+        span,
+        exported: false,
+        has_block: false,
+    };
+    let style = BlueprintNode {
+        tag: "skin".into(),
+        entries: [entry("opacity", PropExpr::Literal(0.5.into()))].into(),
+        children: Vec::new(),
+        span,
+        exported: false,
+        has_block: true,
+    };
     let data = UiValue::Object(std::sync::Arc::new(std::collections::BTreeMap::from([(
         "values".into(),
         UiValue::List([UiValue::Bool(true), UiValue::Vec3([1.0, 2.0, 3.0])].into()),
@@ -50,12 +51,7 @@ fn every_patch_op_round_trips_in_json_and_bincode() {
         },
         PatchOp::UpdateProps {
             target: NodeAddress::SourceSpan(span),
-            props: vec![BlueprintEntry {
-                name: Some("width".into()),
-                value: PropExpr::Literal(UiValue::I64(70)),
-                annotation: Some("px".into()),
-                span: SourceSpan { len: 2, ..span },
-            }],
+            props: vec![entry("w", PropExpr::Expression("70px".into()))],
         },
         PatchOp::RemoveNode {
             target: NodeAddress::Key("card".into()),
@@ -67,7 +63,7 @@ fn every_patch_op_round_trips_in_json_and_bincode() {
         },
         PatchOp::SetComputed {
             path: "card.enabled".into(),
-            expression: "card.state != null".into(),
+            expression: "card_state != null".into(),
         },
     ];
     for op in ops {

@@ -1,35 +1,40 @@
-use fret_core::behaviors::{PortalClip, PortalModal};
-use fret_core::layout::{LayoutPass, RootSizing, ViewportMetrics};
-use fret_core::{ActionId, ChangeSource, EventKind, SeatId, UiAction, UiTree, UiValue};
-use fret_data::patch::{
-    CustomTagSpec, MountOptions, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
+#![cfg(feature = "source")]
+
+use fret_core::{
+    ActionId, ChangeSource, EventKind, NodeKind, SeatId, UiAction, UiTree, UiValue,
+    behaviors::{Layer, LayerKind, PortalClip, PortalModal},
+    layout::{LayoutPass, RootSizing, ViewportMetrics},
 };
-use fret_data::schema::{ControlPortSpec, DirectiveDescriptor, PortKind, PortPhase, TagDescriptor};
-use fret_data::{DataStore, parse_blueprint};
+#[cfg(feature = "hot-reload")]
+use fret_data::patch::patch_blueprint;
+use fret_data::{
+    DataStore, parse_blueprint,
+    patch::{MountOptions, mount_blueprint},
+};
 use fret_render::Rect;
 
 const PANEL: &str = r#"@fret(1)
-template Main {
-    box &panel @portal-host(modal: local, space: local, clip: panel) {
-        key: "panel"
-        width: 100px
-        height: 70px
-        box &canvas { key: "canvas"; width: 90px; height: 60px; }
+export component Main() {
+    stack &panel(w: 100px, h: 70px, anchor: .top_start)
+        @portal_host(modal: .local, space: .local, clip: .panel) {
+        frame &canvas(w: 90px, h: 60px, anchor: .top_start)
     }
-    box &plain @portal(to: &panel) { key: "plain"; width: 10px; height: 10px; }
-    box &overlay @portal(to: &panel) @anchor-to("canvas-hit") {
-        key: "overlay"
-        width: 15px
-        height: 10px
-    }
+    frame &plain(w: 10px, h: 10px) @portal(to: &panel)
+    frame &overlay(w: 15px, h: 10px)
 }
 "#;
+
+fn layout(tree: &mut UiTree, root: fret_core::NodeId) {
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([200.0, 150.0])).for_root(root, RootSizing::Surface),
+    );
+}
 
 #[test]
 fn local_portal_and_registered_domain_hit_publish_on_the_mount_surface() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = mount_blueprint(
+    let mount = mount_blueprint(
         &mut tree,
         &mut store,
         parse_blueprint(PANEL).unwrap(),
@@ -38,29 +43,32 @@ fn local_portal_and_registered_domain_hit_publish_on_the_mount_surface() {
     )
     .unwrap();
     let root = mount.root();
-    let layout = |tree: &mut UiTree| {
-        tree.layout(
-            LayoutPass::new(ViewportMetrics::new([200.0, 150.0]))
-                .for_root(root, RootSizing::Surface),
-        );
-    };
-    let panel = tree.find_by_key(root, "panel").unwrap();
-    let canvas = tree.find_by_key(root, "canvas").unwrap();
-    let plain = tree.find_by_key(root, "plain").unwrap();
-    let overlay = tree.find_by_key(root, "overlay").unwrap();
+    let panel = mount.named_node("panel").unwrap();
+    let canvas = mount.named_node("canvas").unwrap();
+    let plain = mount.named_node("plain").unwrap();
+    let overlay = mount.named_node("overlay").unwrap();
+    layout(&mut tree, root);
     assert_eq!(tree.layer_surface(plain), Some(root));
+    assert_eq!(tree.portal_host(plain).unwrap().panel(), panel);
     assert_eq!(tree.layer_surface(overlay), None);
-    layout(&mut tree);
+
     let host = tree
         .capture_portal_host(root, panel, PortalClip::Panel, PortalModal::Local)
         .unwrap();
     let anchor = Rect::new(20.0, 12.0, 10.0, 8.0);
-    let hit = tree
+    let registration = tree
         .register_domain_hit(host, canvas, UiValue::U64(u64::MAX), 3, anchor)
         .unwrap();
-    mount.set_portal_domain_hit("canvas-hit", Some(hit.hit()));
-    mount.flush(&mut tree, &mut store).unwrap();
-    layout(&mut tree);
+    let hit = registration.hit();
+    tree.open_portal(
+        host,
+        Layer::new(overlay, LayerKind::Popover),
+        None,
+        Some(&hit),
+        SeatId::PRIMARY,
+    )
+    .unwrap();
+    layout(&mut tree, root);
     assert_eq!(tree.layer_surface(overlay), Some(root));
     assert_eq!(tree.parent(overlay), Some(root));
     assert_eq!(
@@ -69,11 +77,15 @@ fn local_portal_and_registered_domain_hit_publish_on_the_mount_surface() {
     );
     let context = tree
         .layer_command_context(overlay, SeatId::PRIMARY)
-        .unwrap();
+        .unwrap()
+        .clone();
     assert_eq!(context.target(), canvas);
     assert_eq!(context.domain_hit().unwrap().panel_rect(), Some(anchor));
-    drop(hit);
-    layout(&mut tree);
+
+    drop(registration);
+    layout(&mut tree, root);
+    assert!(!hit.is_live(&tree));
+    assert!(!context.is_valid_in(&tree));
     assert_eq!(tree.layer_surface(overlay), None);
     assert_eq!(tree.layer_surface(plain), Some(root));
 }
@@ -82,28 +94,19 @@ fn local_portal_and_registered_domain_hit_publish_on_the_mount_surface() {
 fn domain_opener_captures_the_presentation_seat_and_reopens_on_rebind() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let opening_seat = SeatId(1);
-    let next_seat = SeatId(2);
-    let source = PANEL.replace("key: \"overlay\"", "key: \"overlay\"; layer: \"modal\"");
-    let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
-    let mut mount = module
-        .mount(
-            &mut tree,
-            &mut store,
-            "Main",
-            MountOptions {
-                presentation_seat: opening_seat,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(PANEL).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
     let root = mount.root();
-    tree.layout(
-        LayoutPass::new(ViewportMetrics::new([200.0, 150.0])).for_root(root, RootSizing::Surface),
-    );
-    let panel = tree.find_by_key(root, "panel").unwrap();
-    let canvas = tree.find_by_key(root, "canvas").unwrap();
-    let overlay = tree.find_by_key(root, "overlay").unwrap();
+    layout(&mut tree, root);
+    let panel = mount.named_node("panel").unwrap();
+    let canvas = mount.named_node("canvas").unwrap();
+    let overlay = mount.named_node("overlay").unwrap();
     let host = tree
         .capture_portal_host(root, panel, PortalClip::Panel, PortalModal::Local)
         .unwrap();
@@ -112,8 +115,11 @@ fn domain_opener_captures_the_presentation_seat_and_reopens_on_rebind() {
     let registration = tree
         .register_domain_hit(host, canvas, key.clone(), 3, anchor)
         .unwrap();
-    mount.set_portal_domain_hit("canvas-hit", Some(registration.hit()));
-    mount.flush(&mut tree, &mut store).unwrap();
+    let hit = registration.hit();
+    let [opening_seat, next_seat] = [SeatId(1), SeatId(2)];
+    let layer = || Layer::new(overlay, LayerKind::Modal);
+    tree.open_portal(host, layer(), None, Some(&hit), opening_seat)
+        .unwrap();
     let opening = tree
         .layer_command_context(overlay, opening_seat)
         .unwrap()
@@ -135,7 +141,7 @@ fn domain_opener_captures_the_presentation_seat_and_reopens_on_rebind() {
         overlay,
         &EventKind::Click,
         ChangeSource::Programmatic,
-        opening_seat,
+        opening_seat
     ));
     let Some(UiAction::Trigger {
         seat,
@@ -148,10 +154,9 @@ fn domain_opener_captures_the_presentation_seat_and_reopens_on_rebind() {
     assert_eq!(seat, opening_seat);
     assert_eq!(selected, opening);
 
-    mount
-        .set_presentation_seat(&tree, &mut store, next_seat)
+    assert!(tree.close_layer(overlay));
+    tree.open_portal(host, layer(), None, Some(&hit), next_seat)
         .unwrap();
-    mount.flush(&mut tree, &mut store).unwrap();
     assert!(!opening.is_valid_in(&tree));
     assert!(tree.layer_command_context(overlay, opening_seat).is_none());
     let rebound = tree
@@ -172,39 +177,109 @@ fn domain_opener_captures_the_presentation_seat_and_reopens_on_rebind() {
 }
 
 #[test]
-fn candidate_rejects_non_hosts_and_distinguishes_the_two_cycles() {
-    for (body, expected) in [
-        (
-            "box &panel; box @portal(to: &panel);",
-            "must declare @portal-host",
-        ),
-        (
-            "box &outer @portal(to: &panel) { box &panel @portal-host(space: local, clip: panel, modal: local); }",
-            "cyclic portal presentation parents",
-        ),
-        (
-            "box &panel @portal-host(space: local, clip: panel, modal: local); box &a @portal(to: &panel) @anchor-to(&b); box &b @portal(to: &panel) @anchor-to(&a);",
-            "cyclic portal logical openers",
-        ),
+fn portal_admission_rejects_non_hosts_and_presentation_cycles() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    for body in [
+        "frame &panel; frame @portal(to: &panel)",
+        "stack &outer @portal(to: &panel) { stack &panel @portal_host(space: .local, clip: .panel, modal: .local) }",
     ] {
-        let source = format!("@fret(1)\ntemplate Main {{ {body} }}");
-        let mut tree = UiTree::new();
-        let mut store = DataStore::new();
-        let error = mount_blueprint(
-            &mut tree,
-            &mut store,
-            parse_blueprint(&source).unwrap(),
-            "Main",
-            None,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains(expected), "{error}");
+        let source = format!("@fret(1)\nexport component Main() {{ {body} }}");
+        let error = parse_blueprint(&source)
+            .and_then(|blueprint| mount_blueprint(&mut tree, &mut store, blueprint, "Main", None))
+            .unwrap_err();
+        assert!(error.message.starts_with("E310"), "{error}");
         assert!(tree.is_empty());
     }
 }
 
 #[test]
-fn invalid_reload_preserves_the_opening_and_removing_a_parked_portal_restores_layout() {
+fn portal_admission_rejects_logical_opener_cycles() {
+    let source = r#"@fret(1)
+export component Main() {
+    stack &panel @portal_host(space: .local, clip: .panel, modal: .local)
+    frame &a @portal(to: &panel) @anchor_to(&b)
+    frame &b @portal(to: &panel) @anchor_to(&a)
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let error = parse_blueprint(source)
+        .and_then(|blueprint| mount_blueprint(&mut tree, &mut store, blueprint, "Main", None))
+        .unwrap_err();
+    assert!(error.message.starts_with("E310"), "{error}");
+    assert!(tree.is_empty());
+}
+
+#[cfg(feature = "hot-reload")]
+#[test]
+fn invalid_reload_preserves_the_opening_and_removing_the_portal_restores_layout() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let inline = "frame &overlay(w: 15px, h: 10px)";
+    let source = PANEL.replace(
+        inline,
+        &format!("{inline} @portal(to: &panel) @anchor_to(&canvas, placement: .bottom_start)"),
+    );
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(&source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let panel = mount.named_node("panel").unwrap();
+    let plain = mount.named_node("plain").unwrap();
+    let overlay = mount.named_node("overlay").unwrap();
+    layout(&mut tree, root);
+    let prior = tree.layer_placement(overlay).unwrap().bounds;
+    let occupant = tree.occupant_id(overlay).unwrap();
+    assert_eq!(
+        prior.y,
+        tree.bounds(mount.named_node("canvas").unwrap())
+            .unwrap()
+            .height
+    );
+
+    // The candidate compiles, but cannot bind the live public path as a secret extern.
+    let status = store.path("status");
+    assert!(store.set(status, "public".into()));
+    let invalid = source.replace(
+        "export component",
+        "extern readonly secret status: String = \"status\"\nexport component",
+    );
+    let error = patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&invalid).unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.message.starts_with("E501"), "{error}");
+    assert!(occupant.is_live_in(&tree));
+    assert_eq!(tree.layer_surface(overlay), Some(root));
+    assert_eq!(tree.layer_placement(overlay).unwrap().bounds, prior);
+    assert_eq!(tree.portal_host(overlay).unwrap().panel(), panel);
+
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(PANEL).unwrap(),
+    )
+    .unwrap();
+    layout(&mut tree, root);
+    assert_eq!(mount.named_node("overlay"), Some(overlay));
+    assert!(tree.is_available(overlay));
+    assert_eq!(tree.layer_surface(overlay), None);
+    assert_eq!(tree.local_bounds(overlay).unwrap().width, 15.0);
+    assert_eq!(tree.layer_surface(plain), Some(root));
+}
+
+#[test]
+fn host_can_park_and_reopen_the_same_retained_portal() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = mount_blueprint(
@@ -216,123 +291,51 @@ fn invalid_reload_preserves_the_opening_and_removing_a_parked_portal_restores_la
     )
     .unwrap();
     let root = mount.root();
-    let plain = tree.find_by_key(root, "plain").unwrap();
-    let overlay = tree.find_by_key(root, "overlay").unwrap();
-    let invalid = PANEL.replace("@portal(to: &panel)", "@portal(to: &plain)");
-    let error = patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mount,
-        parse_blueprint(&invalid).unwrap(),
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("must declare @portal-host"));
-    assert_eq!(tree.layer_surface(plain), Some(root));
-    assert_eq!(tree.layer_surface(overlay), None);
-
-    let inline = PANEL.replace("@portal(to: &panel) @anchor-to(\"canvas-hit\")", "");
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mount,
-        parse_blueprint(&inline).unwrap(),
-    )
-    .unwrap();
-    tree.layout(
-        LayoutPass::new(ViewportMetrics::new([200.0, 150.0])).for_root(root, RootSizing::Surface),
-    );
-    assert_eq!(tree.find_by_key(root, "overlay"), Some(overlay));
-    assert!(tree.is_available(overlay));
-    assert_eq!(tree.local_bounds(overlay).unwrap().width, 15.0);
-    assert_eq!(tree.layer_surface(plain), Some(root));
-}
-
-const PRESENCE: ControlPortSpec = ControlPortSpec {
-    name: "open",
-    kind: PortKind::Bool,
-    phase: PortPhase::Presence,
-    default_prop: Some("default-open"),
-    request_action: Some("open_change"),
-};
-const PORTAL_PANEL: CustomTagSpec = CustomTagSpec::new("portal_panel", &[])
-    .with_properties(&PRESENCE.value_properties())
-    .with_control_metadata(&[PRESENCE], &[])
-    .with_value_events(&[("open_change", "Bool")]);
-
-fn portal_panel_descriptor() -> TagDescriptor {
-    let mut descriptor = PORTAL_PANEL.descriptor("test", 1, "portal-panel");
-    descriptor.directives.push(DirectiveDescriptor {
-        key: "portal".into(),
-        payload: "NodeRef".into(),
-        owners: ["root".into()].into(),
-        capabilities: Default::default(),
-        dependencies: Default::default(),
-    });
-    descriptor
-}
-
-#[test]
-fn descriptor_presence_parks_and_reopens_the_same_portal_without_a_layer_property() {
-    let source = r#"@fret(1)
-template Main {
-    state shown: Bool = false
-    box &panel @portal-host(space: local, clip: panel, modal: local);
-    portal_panel &overlay @portal(to: &panel) { key: "overlay"; open: shown; }
-}
-"#;
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mut mount = mount_blueprint_with_tags(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        None,
-        &[PORTAL_PANEL.with_authoring_descriptor(portal_panel_descriptor)],
-    )
-    .unwrap();
-    let root = mount.root();
-    let overlay = tree.find_by_key(root, "overlay").unwrap();
-    assert_eq!(tree.layer_surface(overlay), None);
-    for (shown, surface) in [(true, Some(root)), (false, None), (true, Some(root))] {
-        assert!(mount.set_local(&mut store, mount.root_instance(), "shown", shown.into()));
+    let panel = mount.named_node("panel").unwrap();
+    let overlay = mount.named_node("overlay").unwrap();
+    layout(&mut tree, root);
+    let host = tree
+        .capture_portal_host(root, panel, PortalClip::Panel, PortalModal::Local)
+        .unwrap();
+    assert!(matches!(tree.kind(overlay), Some(NodeKind::Box)));
+    for _ in 0..2 {
+        tree.park_layer(overlay).unwrap();
+        assert_eq!(tree.layer_surface(overlay), None);
+        tree.open_portal(
+            host,
+            Layer::new(overlay, LayerKind::Persistent),
+            None,
+            None,
+            SeatId::PRIMARY,
+        )
+        .unwrap();
         mount.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(tree.layer_surface(overlay), surface);
+        assert_eq!(tree.layer_surface(overlay), Some(root));
+        assert_eq!(mount.named_node("overlay"), Some(overlay));
     }
 }
 
 #[test]
 fn dual_seat_local_modal_portal_isolates_and_blocks_stale_reopen_after_retirement() {
     let source = r#"@fret(1)
-template Main {
-    state open_p1: Bool = true
-    state open_p2: Bool = true
-    row {
-        width: 400px
-        height: 200px
-        box &pane1 @portal-host(space: local, clip: panel, modal: local) {
-            key: "pane1"
-            width: 200px
-            height: 200px
-            box &modal1 @portal(to: &pane1) {
-                key: "modal1"
-                width: 200px
-                height: 200px
-                layer: "modal"
-                open: open_p1
-            }
+extern open_p1: Bool = "open_p1"
+extern open_p2: Bool = "open_p2"
+
+component LocalModalPane(open: Bool) wraps headless::Dialog {
+    frame &pane(w: 200px, h: 200px)
+        @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &modal(w: 200px, h: 200px, visible: open) as part content
+            @portal(to: &pane)
+    }
+}
+
+export component Main() {
+    row(w: 400px, h: 200px) {
+        frame &p1_host(w: 200px, h: 200px) {
+            LocalModalPane(open: open_p1)
         }
-        box &pane2 @input-seat(p2) @portal-host(space: local, clip: panel, modal: local) {
-            key: "pane2"
-            width: 200px
-            height: 200px
-            box &modal2 @portal(to: &pane2) {
-                key: "modal2"
-                width: 200px
-                height: 200px
-                layer: "modal"
-                open: open_p2
-            }
+        frame &p2_host(w: 200px, h: 200px) @input_seat(.p2) {
+            LocalModalPane(open: open_p2)
         }
     }
 }
@@ -341,6 +344,10 @@ template Main {
     let p2 = SeatId(2);
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
+    let open_p1 = store.path("open_p1");
+    let open_p2 = store.path("open_p2");
+    assert!(store.set(open_p1, true.into()));
+    assert!(store.set(open_p2, true.into()));
     let options = MountOptions {
         presentation_seat: p1,
         input_roles: vec![("p2".into(), p2)],
@@ -353,8 +360,20 @@ template Main {
         .mount(&mut tree, &mut store, "Main", options)
         .unwrap();
     let root = mount.root();
-    let modal1 = tree.find_by_key(root, "modal1").unwrap();
-    let modal2 = tree.find_by_key(root, "modal2").unwrap();
+    let p1_host = mount.named_node("p1_host").unwrap();
+    let p2_host = mount.named_node("p2_host").unwrap();
+    let modal_in = |host: fret_core::NodeId| {
+        let mut stack = vec![host];
+        while let Some(id) = stack.pop() {
+            if tree.layer_surface(id) == Some(root) {
+                return id;
+            }
+            stack.extend_from_slice(tree.children(id));
+        }
+        panic!("expected open local modal under {host:?}");
+    };
+    let modal1 = modal_in(p1_host);
+    let modal2 = modal_in(p2_host);
     assert_eq!(mount.input_seat(&tree, &store, modal1), Some(p1));
     assert_eq!(mount.input_seat(&tree, &store, modal2), Some(p2));
     assert_eq!(tree.layer_surface(modal1), Some(root));
@@ -377,10 +396,10 @@ template Main {
     assert_eq!(tree.layer_surface(modal2), None);
 
     // Clearing open_p2 to false and opening again starts a fresh session for the new P2 generation.
-    assert!(mount.set_local(&mut store, mount.root_instance(), "open_p2", false.into()));
+    assert!(store.set(open_p2, false.into()));
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.layer_surface(modal2), None);
-    assert!(mount.set_local(&mut store, mount.root_instance(), "open_p2", true.into()));
+    assert!(store.set(open_p2, true.into()));
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.layer_surface(modal1), Some(root));
     assert_eq!(tree.layer_surface(modal2), Some(root));

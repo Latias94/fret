@@ -1,7 +1,7 @@
 use fret_core::{NodeId, TreeId, UiTree};
 use thiserror::Error;
 
-use super::{BindingExpr, DataStore, EvalScratch, PathState, Refresh, StagedWrites};
+use super::{DataStore, PathState, StagedWrites};
 use crate::value::{PathId, PathOrigin, UiValue, ValueKind};
 
 /// A diagnostic view of the last published value and direct graph edges of one store path.
@@ -297,52 +297,5 @@ impl DataStore {
         path: PathId,
     ) -> impl Iterator<Item = PathId> + '_ {
         self.state.privacy_dependencies(path)
-    }
-
-    pub(crate) fn diagnostic_binding_value(
-        &self,
-        tree: TreeId,
-        node: NodeId,
-        expr: &BindingExpr,
-        limit: Option<usize>,
-    ) -> Option<UiValue> {
-        if expr
-            .dependencies()
-            .any(|path| self.is_diagnostic_redacted(path))
-        {
-            return None;
-        }
-        self.state
-            .eval_binding(
-                expr,
-                &mut EvalScratch::default(),
-                None,
-                (limit.unwrap_or(usize::MAX), self.layout_sample(tree, node)),
-            )
-            .ok()
-    }
-
-    pub(crate) fn diagnostic_binding_pending(
-        &self,
-        tree: TreeId,
-        node: NodeId,
-        property: &str,
-    ) -> bool {
-        let Some(partition) = self.trees.get(&tree) else {
-            return false;
-        };
-        partition
-            .nodes
-            .get(node)
-            .into_iter()
-            .flat_map(|node| &node.bindings)
-            .any(|&id| {
-                let binding = &partition.subs.bindings[id];
-                binding.prop == property
-                    && (!matches!(binding.pending, None | Some(Refresh::Unchanged))
-                        || binding.selector.as_ref().is_some_and(|(path, _)| {
-                            partition.subs.selected_before.contains_key(path)
-                        }))
-            })
     }
 }

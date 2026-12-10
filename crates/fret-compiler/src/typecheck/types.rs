@@ -287,13 +287,40 @@ pub(crate) struct Types {
     entries: Vec<Nominal>,
     interned: BTreeMap<TypeKey, Ty>,
     aliases: BTreeMap<TypeKey, Ty>,
-    active: BTreeSet<TypeKey>,
+    active: BTreeSet<(usize, u32)>,
 }
 
 impl Types {
     pub(crate) fn get(&self, ty: Ty) -> Option<&Nominal> {
         self.entries
             .get(usize::from(base(ty).checked_sub(FIRST_NOMINAL_TYPE_ID)?))
+    }
+
+    pub(crate) fn host_types(
+        &self,
+        encoded: &EncodedTypes,
+        actions: &BTreeMap<String, Ty>,
+    ) -> Result<crate::HostTypes, LoadError> {
+        let id = |ty| encoded.id(ty).ok_or(LoadError::InvalidHeaderOrDigest);
+        let mut result = crate::HostTypes::default();
+        for (&local, entry) in encoded.ids.iter().zip(&self.entries) {
+            let members = entry.members.iter().enumerate().map(|(index, (name, ty))| {
+                let unit = u16::try_from(index).is_ok_and(|index| entry.units.contains(&index));
+                Ok((name.clone(), if unit { None } else { Some(id(*ty)?) }))
+            });
+            result.nominal.insert(
+                local,
+                crate::HostType {
+                    kind: entry.kind,
+                    name: entry.name.clone(),
+                    members: members.collect::<Result<_, LoadError>>()?,
+                },
+            );
+        }
+        for (name, &ty) in actions {
+            result.actions.insert(name.clone(), id(ty)?);
+        }
+        Ok(result)
     }
 
     fn intern(&mut self, key: TypeKey, nominal: Nominal) -> Result<Ty, TypeError> {
@@ -558,12 +585,13 @@ impl Types {
         }
         // Exact recursive nominals reserve an id before resolving their fields. A
         // changing specialization must still terminate within the source depth budget.
-        if self.active.len() >= 128 || !self.active.insert(key.clone()) {
+        let declaration = (module, node.range().start);
+        if self.active.len() >= 128 || !self.active.insert(declaration) {
             return Err(TypeError::Cycle);
         }
         let subst = names.into_iter().zip(args.iter().copied()).collect();
         let result = self.define(program, module, node, &key, &subst, args);
-        self.active.remove(&key);
+        self.active.remove(&declaration);
         result
     }
 

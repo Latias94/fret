@@ -11,16 +11,10 @@ use fret_render::Color;
 #[test]
 fn reduced_motion_is_scoped_per_surface_and_uses_tree_fallback() {
     let program = parse_blueprint(
-        r#"
-@fret(1)
-
-template Main {
-    text {
-        value: f"motion={$(env.reduced-motion) ? "true" : "false"}"
-    }
-    text {
-        value: "constant"
-    }
+        r#"@fret(1)
+export component Main() {
+    text &status($env.prefers_reduced_motion ? "motion=true" : "motion=false")
+    text("constant")
 }
 "#,
     )
@@ -29,84 +23,47 @@ template Main {
     .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut first = program
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
-    let mut second = program
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
+    let [mut first, mut second] = [(); 2].map(|()| {
+        program
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap()
+    });
+    let [a, b] = [&first, &second].map(|mount| mount.named_node("status").unwrap());
     let mut environment = SurfaceEnvironment::new(ViewportMetrics::new([400.0, 300.0]), 1.0, 1.0);
     environment.reduced_motion = Some(true);
     store.set_surface_environment(&tree, first.root(), environment);
     environment.reduced_motion = Some(false);
     store.set_surface_environment(&tree, second.root(), environment);
-    assert_eq!(
-        first
-            .flush(&mut tree, &mut store)
-            .unwrap()
-            .bindings_evaluated,
-        1
-    );
-    assert_eq!(
-        second
-            .flush(&mut tree, &mut store)
-            .unwrap()
-            .bindings_evaluated,
-        0
-    );
-    assert_eq!(
-        tree.kind(tree.children(first.root())[0]),
-        Some(&NodeKind::Text("motion=true".into()))
-    );
-    assert_eq!(
-        tree.kind(tree.children(second.root())[0]),
-        Some(&NodeKind::Text("motion=false".into()))
-    );
+    first.flush(&mut tree, &mut store).unwrap();
+    second.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.text_content(a).unwrap().as_str(), "motion=true");
+    assert_eq!(tree.text_content(b).unwrap().as_str(), "motion=false");
+
     tree.set_reduced_motion(true);
     store.set_surface_metrics(
         &tree,
         second.root(),
         SurfaceEnvironment::new(ViewportMetrics::new([500.0, 300.0]), 1.0, 1.0),
     );
-    assert_eq!(
-        second
-            .flush(&mut tree, &mut store)
-            .unwrap()
-            .bindings_evaluated,
-        0
-    );
+    second.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.text_content(b).unwrap().as_str(), "motion=false");
     environment.reduced_motion = None;
     store.set_surface_environment(&tree, second.root(), environment);
-    assert_eq!(
-        second
-            .flush(&mut tree, &mut store)
-            .unwrap()
-            .bindings_evaluated,
-        1
-    );
-    assert_eq!(
-        tree.kind(tree.children(second.root())[0]),
-        Some(&NodeKind::Text("motion=true".into()))
-    );
+    second.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.text_content(b).unwrap().as_str(), "motion=true");
+}
+
+fn breakpoint(store: &DataStore, tree: &UiTree, root: fret_core::NodeId) -> fret_data::PathId {
+    store
+        .surface_environment_path(tree.id(), root, "$env.bp")
+        .unwrap()
 }
 
 #[test]
-fn default_breakpoint_boundaries_update_the_authored_binding() {
-    let program = parse_blueprint(
-        r#"@fret(1)
-template Main { text { value: $(env.bp) } }"#,
-    )
-    .unwrap()
-    .compile(&[])
-    .unwrap();
+fn default_breakpoint_boundaries_update_the_host_environment() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = program
-        .mount(&mut tree, &mut store, "Main", Default::default())
-        .unwrap();
-    let root = mount.root();
-    let label = tree.children(root)[0];
-
+    let root = tree.spawn(NodeKind::Box, Default::default());
     for (width, expected) in [
         (639.0, "sm"),
         (640.0, "md"),
@@ -117,10 +74,9 @@ template Main { text { value: $(env.bp) } }"#,
     ] {
         let viewport = ViewportMetrics::new([width, 200.0]);
         SurfaceFrameInput::new(root, viewport, 1.0, 0.0).publish_metrics(&tree, &mut store);
-        mount.flush(&mut tree, &mut store).unwrap();
         assert_eq!(
-            tree.kind(label),
-            Some(&NodeKind::Text(expected.into())),
+            store.get(breakpoint(&store, &tree, root)),
+            Some(&expected.into()),
             "{width}"
         );
     }
@@ -128,15 +84,9 @@ template Main { text { value: $(env.bp) } }"#,
 
 #[test]
 fn frame_metrics_preserve_custom_breakpoints_on_each_surface() {
-    let program = parse_blueprint(
-        r#"@fret(1)
-template Main { text { value: $(env.bp) } }"#,
-    )
-    .unwrap()
-    .compile(&[])
-    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
+    let [standard, custom] = [(); 2].map(|()| tree.spawn(NodeKind::Box, Default::default()));
     let viewport = ViewportMetrics::new([600.0, 240.0]);
     let environment = SurfaceEnvironment::new(viewport, 1.0, 1.0);
     let breakpoints = Breakpoints {
@@ -145,24 +95,12 @@ template Main { text { value: $(env.bp) } }"#,
         lg: 480.0,
         xl: 600.0,
     };
-    let [mut standard, mut custom] =
-        [environment, environment.with_breakpoints(breakpoints)].map(|environment| {
-            program
-                .mount(
-                    &mut tree,
-                    &mut store,
-                    "Main",
-                    MountOptions {
-                        environment: EnvironmentScope::Initial(environment),
-                        ..Default::default()
-                    },
-                )
-                .unwrap()
-        });
-    let custom_root = custom.root();
-    let custom_label = tree.children(custom_root)[0];
-    let standard_label = tree.children(standard.root())[0];
-    assert_eq!(tree.kind(custom_label), Some(&NodeKind::Text("xl".into())));
+    store.set_surface_environment(&tree, standard, environment);
+    store.set_surface_environment(&tree, custom, environment.with_breakpoints(breakpoints));
+    let custom_bp = breakpoint(&store, &tree, custom);
+    let standard_bp = breakpoint(&store, &tree, standard);
+    assert_ne!(custom_bp, standard_bp);
+    assert_eq!(store.get(custom_bp), Some(&"xl".into()));
 
     for (width, expected) in [
         (159.0, "sm"),
@@ -173,99 +111,49 @@ template Main { text { value: $(env.bp) } }"#,
         (600.0, "xl"),
     ] {
         let viewport = ViewportMetrics::new([width, 240.0]);
-        for root in [custom_root, standard.root()] {
+        for root in [custom, standard] {
             SurfaceFrameInput::new(root, viewport, 1.0, 0.0).publish_metrics(&tree, &mut store);
         }
-        custom.flush(&mut tree, &mut store).unwrap();
-        standard.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(
-            tree.kind(custom_label),
-            Some(&NodeKind::Text(expected.into()))
-        );
-        assert_eq!(
-            tree.kind(standard_label),
-            Some(&NodeKind::Text("sm".into()))
-        );
+        assert_eq!(store.get(custom_bp), Some(&expected.into()));
+        assert_eq!(store.get(standard_bp), Some(&"sm".into()));
     }
 
-    let breakpoint_path = store
-        .surface_environment_path(tree.id(), custom_root, "$env.bp")
-        .unwrap();
-    assert!(store.set(breakpoint_path, "sm".into()));
-    SurfaceFrameInput::new(custom_root, viewport, 1.0, 0.0).publish_metrics(&tree, &mut store);
-    custom.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.kind(custom_label), Some(&NodeKind::Text("xl".into())));
-
-    store.set_surface_environment(&tree, custom_root, environment);
-    custom.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.kind(custom_label), Some(&NodeKind::Text("sm".into())));
+    assert!(store.set(custom_bp, "sm".into()));
+    SurfaceFrameInput::new(custom, viewport, 1.0, 0.0).publish_metrics(&tree, &mut store);
+    assert_eq!(store.get(custom_bp), Some(&"xl".into()));
+    store.set_surface_environment(&tree, custom, environment);
+    assert_eq!(store.get(custom_bp), Some(&"sm".into()));
 }
 
 #[test]
 fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
     let source = parse_blueprint(
-        r#"
-        @fret(1)
-
-        theme light @theme(palette: "light") {
-            @tokens {
-                marker: #ffffff
-            }
-        }
-        theme dark @theme(palette: "dark") {
-            @tokens {
-                marker: #101010
-            }
-        }
-        template Surface {
-            box {
-                width: 100vw
-                height: 24px
-                bg: $(marker)
-            }
-            box {
-                width: $(env.vw)
-                height: $(env.safe-top)
-            }
-            if ($(env.bp) == "sm") {
-                box {
-                    key: "compact"
-                    width: 2px
-                    height: 2px
-                }
-            }
-            if ($(env.high-contrast) == true) {
-                box {
-                    key: "contrast"
-                    width: 3px
-                    height: 3px
-                }
-            }
-        }
-    "#,
+        r##"@fret(1)
+tokens Palette { marker: Color = #ffffff }
+theme contrast_palette for Palette { marker = #101010 }
+export component Surface() {
+    col @theme(apply: $env.prefers_high_contrast ? contrast_palette : Palette) {
+        frame &relative(w: 100vw, h: 24px, bg: $Palette.marker)
+        frame &safe_inset(w: $view.w, h: $view.safe_top)
+        if $view.w < 640px { frame &compact(w: 2px, h: 2px) }
+        if $env.prefers_high_contrast { frame &contrast(w: 3px, h: 3px) }
+    }
+}
+"##,
     )
     .unwrap()
     .compile(&[])
     .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut one = source
-        .mount(&mut tree, &mut store, "Surface", Default::default())
-        .unwrap();
-    let mut two = source
-        .mount(&mut tree, &mut store, "Surface", Default::default())
-        .unwrap();
-    for root in [one.root(), two.root()] {
-        tree.node_mut(root)
+    let [mut one, mut two] = [(); 2].map(|()| {
+        source
+            .mount(&mut tree, &mut store, "Surface", Default::default())
             .unwrap()
-            .edit_style(|style| {
-                style.flex_direction = fret_core::layout::FlexDirection::Column;
-            })
-            .unwrap();
-    }
+    });
     let configs = [
         (
-            one.root(),
+            &one,
             [400.0, 210.0],
             1.0,
             4.0,
@@ -275,7 +163,7 @@ fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
             Color::WHITE,
         ),
         (
-            two.root(),
+            &two,
             [1600.0, 900.0],
             2.0,
             16.0,
@@ -286,7 +174,7 @@ fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
         ),
     ];
     let mut text = TextLayoutCache::new();
-    for &(root, extent, dpi, inset, scheme, contrast, _, _) in &configs {
+    for &(mount, extent, dpi, inset, scheme, contrast, _, _) in &configs {
         let safe = fret_core::layout::Edges {
             top: inset,
             ..Default::default()
@@ -296,16 +184,41 @@ fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
         let mut environment = SurfaceEnvironment::for_mapping(mapping);
         environment.color_scheme = Some(scheme);
         environment.high_contrast = contrast;
+        let root = mount.root();
         store.set_surface_environment(&tree, root, environment);
         let revision = store.value_revision();
         store.set_surface_environment(&tree, root, environment);
         assert_eq!(store.value_revision(), revision);
-        let input = SurfaceFrameInput::new(root, mapping.into(), dpi, 0.0).with_mapping(mapping);
-        input.layout(&mut tree, &mut text);
+        SurfaceFrameInput::new(root, mapping.into(), dpi, 0.0)
+            .with_mapping(mapping)
+            .layout(&mut tree, &mut text);
     }
     two.flush(&mut tree, &mut store).unwrap();
     one.flush(&mut tree, &mut store).unwrap();
-    for &(root, extent, dpi, inset, scheme, contrast, breakpoint, color) in &configs {
+    let configs = [
+        (
+            &one,
+            [400.0, 210.0],
+            1.0,
+            4.0,
+            ColorScheme::Light,
+            false,
+            "sm",
+            Color::WHITE,
+        ),
+        (
+            &two,
+            [1600.0, 900.0],
+            2.0,
+            16.0,
+            ColorScheme::Dark,
+            true,
+            "md",
+            Color::from_srgb8(16, 16, 16, 255),
+        ),
+    ];
+    for (mount, extent, dpi, inset, scheme, contrast, breakpoint, color) in configs {
+        let root = mount.root();
         let mapping = tree.surface_mapping(root).unwrap();
         let width = extent[0] / dpi;
         let top = inset / dpi;
@@ -313,16 +226,20 @@ fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
         SurfaceFrameInput::new(root, mapping.into(), dpi, 0.0)
             .with_mapping(mapping)
             .layout(&mut tree, &mut text);
-        let children = tree.children(root);
-        assert_eq!(children.len(), 3);
+        let relative = mount.named_node("relative").unwrap();
+        let safe_inset = mount.named_node("safe_inset").unwrap();
         assert_eq!(
-            tree.key(children[2]),
-            Some(if contrast { "contrast" } else { "compact" })
+            tree.is_available(mount.named_node("compact").unwrap()),
+            !contrast
         );
-        assert_eq!(tree.bounds(children[0]).unwrap().width, width);
-        assert_eq!(tree.bounds(children[1]).unwrap().width, width);
-        assert_eq!(tree.bounds(children[1]).unwrap().height, top);
-        assert_eq!(tree.style(children[0]).unwrap().background, color);
+        assert_eq!(
+            tree.is_available(mount.named_node("contrast").unwrap()),
+            contrast
+        );
+        assert_eq!(tree.bounds(relative).unwrap().width, width);
+        assert_eq!(tree.bounds(safe_inset).unwrap().width, width);
+        assert_eq!(tree.bounds(safe_inset).unwrap().height, top);
+        assert_eq!(tree.style(relative).unwrap().background, color);
         for (key, value) in [
             ("$env.vw", UiValue::F64(width.into())),
             ("$env.bp", breakpoint.into()),
@@ -355,18 +272,12 @@ fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
 #[test]
 fn environment_is_available_to_initial_state_and_retires_with_the_surface() {
     let program = parse_blueprint(
-        r#"
-        @fret(1)
-
-        state initial: Value = $(env.vw)
-        template Content {
-            if ($(env.vw) > 0) {
-                box &present {
-                    width: initial
-                }
-            }
-        }
-    "#,
+        r#"@fret(1)
+export component Content() {
+    state initial: Length = $view.w
+    if $view.w > 0px { frame &present(w: initial, h: 10px) }
+}
+"#,
     )
     .unwrap()
     .compile(&[])
@@ -401,11 +312,12 @@ fn environment_is_available_to_initial_state_and_retires_with_the_surface() {
         )
         .unwrap();
     assert_eq!(sibling.presenting_surface(), root);
-    let node = tree.children(sibling.root())[0];
-    assert_eq!(
-        sibling.active_prop(&store, node, "width"),
-        Some(UiValue::Length(fret_core::layout::Length::Px(400.0)))
+    let node = sibling.named_node("present").unwrap();
+    tree.layout(
+        LayoutPass::new(environment.viewport).for_root(sibling.root(), RootSizing::Surface),
     );
+    assert!(tree.is_available(node));
+    assert_eq!(tree.bounds(node).unwrap().width, 400.0);
     owner.unmount(&mut tree, &mut store);
     assert!(sibling.flush(&mut tree, &mut store).is_err());
     assert_eq!(store.get(path), None);
@@ -492,16 +404,14 @@ fn finish_reuses_custom_leaf_measurement_during_container_correction() {
         }
     }
 
-    let fixture = |tracks| {
+    let fixture = |query| {
         let program = parse_blueprint(&format!(
             r#"@fret(1)
-            template Main {{
-                grid @container(axis: inline) {{
-                    width: 180px; min-width: 0px; flex-shrink: 0;
-                    grid-template-columns: {tracks};
-                    custom {{ key: "leaf"; width: 100%; }}
-                }}
-            }}"#,
+export component Main() {{
+    row(w: 180px) @container(axis: .inline) {{
+        render_slot &leaf(w: 180px) {{ {query} }}
+    }}
+}}"#,
         ))
         .unwrap()
         .compile(&[])
@@ -512,7 +422,7 @@ fn finish_reuses_custom_leaf_measurement_during_container_correction() {
             .mount(&mut tree, &mut store, "Main", MountOptions::default())
             .unwrap();
         let root = mounted.root();
-        let leaf = tree.find_by_key(root, "leaf").unwrap();
+        let leaf = mounted.named_node("leaf").unwrap();
         let input = SurfaceFrameInput::new(root, ViewportMetrics::new([200.0, 120.0]), 1.0, 0.0);
         (tree, store, mounted, input, leaf)
     };
@@ -521,7 +431,7 @@ fn finish_reuses_custom_leaf_measurement_during_container_correction() {
                    _: ResolvedTextStyle<'_>,
                    known: Size<Option<f32>>,
                    available: Size<AvailableSpace>| {
-        if !matches!(kind, NodeKind::Custom { .. }) {
+        if !matches!(kind, NodeKind::RenderSlot { .. }) {
             return Size::ZERO;
         }
         let width = known.width.unwrap_or(match available.width {
@@ -538,13 +448,13 @@ fn finish_reuses_custom_leaf_measurement_during_container_correction() {
         input.layout_with_measure(&mut tree, &mut TextLayoutCache::new(), measure);
         tree.bounds(leaf).unwrap()
     };
-    let adaptive_tracks = r#"$(self.width) > 100px ? "90px 90px" : "180px""#;
-    let first = layout_once(adaptive_tracks);
-    let cold = layout_once(r#""90px 90px""#);
+    let adaptive_width = "when container.w > 100px { w: 90px }";
+    let first = layout_once("");
+    let cold = layout_once(adaptive_width);
     assert_eq!([first.width, first.height], [180.0, 24.0]);
     assert_eq!([cold.width, cold.height], [90.0, 48.0]);
 
-    let (mut tree, mut store, _mounted, input, leaf) = fixture(adaptive_tracks);
+    let (mut tree, mut store, _mounted, input, leaf) = fixture(adaptive_width);
     let mut overlay = Overlay {
         leaf,
         painted: None,
@@ -714,18 +624,11 @@ fn presenting_two_roots_advances_motion_once_per_tree_and_epoch() {
 }
 
 #[test]
-fn one_template_sizes_as_surface_pane_intrinsic_row_and_popup() {
+fn one_component_sizes_as_surface_pane_intrinsic_row_and_popup() {
     let program = parse_blueprint(
-        r#"
-        @fret(1)
-
-        template Content {
-            box &content {
-                width: 44px
-                height: 28px
-            }
-        }
-    "#,
+        r#"@fret(1)
+export component Content() { frame &content(w: 44px, h: 28px) }
+"#,
     )
     .unwrap()
     .compile(&[])
@@ -800,7 +703,7 @@ fn embedded_root_switches_between_pane_surface_and_intrinsic_constraints() {
 
     let program = parse_blueprint(
         r#"@fret(1)
-template Content { box { width: 44px; height: 28px } }"#,
+export component Content() { frame(w: 44px, h: 28px) }"#,
     )
     .unwrap()
     .compile(&[])

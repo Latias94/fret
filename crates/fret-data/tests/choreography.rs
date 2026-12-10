@@ -1,63 +1,94 @@
+use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::{
-    ChangeSource, EventKind, NodeId, SeatId, UiTree, layout::ViewportMetrics, paint::PaintCache,
-    text::TextLayoutCache,
+    ChangeSource, EventKind, NodeId, SeatId, UiAction, UiTree, layout::ViewportMetrics,
+    paint::PaintCache, text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore,
+    DataStore, PathId, UiValue,
     frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
-    parse_blueprint,
-    patch::{MountOptions, MountedBlueprint, patch_blueprint},
+    omega::{MountedOmegaBundle, OmegaBundle, OmegaMountOptions},
 };
+use fret_loader::MountProfile;
 use fret_render::DrawList;
 
 const SOURCE: &str = r#"@fret(1)
 export enum Mode { First, Second, Third }
-state mode: Mode = First
-state admitted: Bool = true
-action outgoing_click()
-keyframes glow { from { translate-x: 0px } to { translate-x: 80px } }
+extern readonly mode: Mode = "mode"
+extern readonly admitted: Bool = "admitted"
+action outgoing_click() = "outgoing_click"
+action started() = "started"
+action finished() = "finished"
+keyframes glow { from { x: 0px } to { x: 80px } }
 keyframes outgoing { from { opacity: 1 } to { opacity: 0 } }
 keyframes incoming { from { opacity: 0 } to { opacity: 1 } }
 keyframes interruption { from { opacity: 1 } to { opacity: 0.25 } }
-style (.glow) {
-    @animation(track: "glow", frames: glow, duration: 1000ms, curve: "linear", iterations: "infinite")
-}
-template Main {
+export component Main() {
     choreography flow(mode) {
-        from First -> Second {
-            handoff: wait-exit
-            &old { play outgoing duration: 200ms curve: "linear" phase: exit }
-            &new { play incoming duration: 400ms curve: "linear" }
+        from .First -> .Second {
+            handoff: .wait_exit
+            &old { play outgoing duration: 200ms curve: .linear phase: .exit }
+            &new { play incoming duration: 400ms curve: .linear }
             cue("motion/arrival") at 0ms
             cue("motion/late") at 350ms
         }
-        from Second -> Third {
-            &new { play interruption duration: 200ms curve: "linear" }
+        from .Second -> .Third {
+            &new { play interruption duration: 200ms curve: .linear }
             cue("motion/interruption") at 0ms
         }
     }
-    row {
-        width: 240px
-        height: 50px
-        if (mode == "First") @key("old-branch") {
-            button &old { key: "old"; width: 100px; height: 40px; class: "glow"; on click => emit outgoing_click(); }
+    row &surface(w: 240px, h: 50px) {
+        if mode == .First {
+            button &old(w: 100px, h: 40px) @animation(frames: glow, track: "glow", duration: 1s, curve: .linear, iterations: .infinite) {
+                on press => emit outgoing_click()
+            }
         }
-        if (mode != "First") @key("new-branch") {
-            button &new { key: "new"; width: 80px; height: 40px; opacity: 0.25; }
-            if (admitted) { box { key: "guard"; } }
+        if mode != .First {
+            button &new(w: 80px, h: 40px, opacity: 0.25)
+            if admitted { frame &guard }
         }
-        box &steady { key: "steady"; width: 30px; height: 40px; class: "glow"; }
+        frame &steady(w: 30px, h: 40px)
+            @animation(frames: glow, track: "glow", duration: 1s, curve: .linear, iterations: .infinite)
     }
 }
 "#;
 
+fn package(source: &str) -> OmegaBundle {
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text("fret.toml", "[package]\nname = 'motion_app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'main.fret'\n[assets]\ninclude = ['assets/motion/*.wav']\n");
+    fs.insert_text("main.fret", source);
+    for (sample, name) in ["arrival", "late", "interruption", "unrelated"]
+        .into_iter()
+        .enumerate()
+    {
+        // Mono 16-bit PCM with one sample. Distinct samples give each cue its own asset ID.
+        let mut wave = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0".to_vec();
+        wave.extend((sample as i16).to_le_bytes());
+        fs.insert_bytes(format!("assets/motion/{name}.wav"), wave);
+    }
+    let output = compile_package(&fs, "", None, &CompileOptions::default());
+    let bytes = output
+        .fretb
+        .unwrap_or_else(|| panic!("{:#?}", output.diagnostics));
+    OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap()
+}
+
 struct Harness {
     tree: UiTree,
     store: DataStore,
-    mount: MountedBlueprint,
+    mount: MountedOmegaBundle,
+    mode: PathId,
+    admitted: PathId,
     text: TextLayoutCache,
     paint: PaintCache,
     draw: DrawList,
+}
+
+fn options(paths: &[PathId]) -> OmegaMountOptions<'_> {
+    OmegaMountOptions {
+        extern_paths: paths,
+        actions: &["outgoing_click", "started", "finished"],
+        ..Default::default()
+    }
 }
 
 impl Harness {
@@ -65,16 +96,19 @@ impl Harness {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         tree.set_cue_capacity(16);
-        let mount = parse_blueprint(source)
-            .unwrap()
-            .compile(&[])
-            .unwrap()
-            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        let mode = store.path("mode");
+        let admitted = store.path("admitted");
+        assert!(store.set(mode, UiValue::U64(0)));
+        assert!(store.set(admitted, UiValue::Bool(true)));
+        let mount = package(source)
+            .mount("Main", &mut tree, &mut store, options(&[mode, admitted]))
             .unwrap();
         Self {
             tree,
             store,
             mount,
+            mode,
+            admitted,
             text: TextLayoutCache::new(),
             paint: PaintCache::new(),
             draw: DrawList::new(),
@@ -82,24 +116,29 @@ impl Harness {
     }
 
     fn mode(&mut self, mode: &str) {
-        let path = self
-            .store
-            .find_path(&self.mount.namespace().qualify("mode"))
-            .unwrap();
-        assert!(self.store.set(path, mode.into()));
+        let ordinal = match mode {
+            "First" => 0,
+            "Second" => 1,
+            "Third" => 2,
+            _ => panic!("unknown Mode {mode}"),
+        };
+        let _ = self.store.set(self.mode, UiValue::U64(ordinal));
     }
 
     fn reload(&mut self, source: &str) {
-        patch_blueprint(
-            &mut self.tree,
-            &mut self.store,
-            &mut self.mount,
-            parse_blueprint(source).unwrap(),
-        )
-        .unwrap();
+        self.mount
+            .reload(
+                &package(source),
+                "Main",
+                &mut self.tree,
+                &mut self.store,
+                options(&[self.mode, self.admitted]),
+            )
+            .unwrap();
     }
 
     fn frame(&mut self, epoch: u64, dt: f32) -> SurfaceFrameResult {
+        self.mount.flush(&mut self.tree, &mut self.store).unwrap();
         let input = SurfaceFrameInput::new(
             self.mount.root(),
             ViewportMetrics::new([240.0, 50.0]),
@@ -114,14 +153,16 @@ impl Harness {
             paint_cache: &mut self.paint,
             draw_list: &mut self.draw,
         }
-        .step(input, [&mut self.mount], |_| {})
-        .unwrap()
+        .finish(input, |input, tree, text| {
+            input.layout(tree, text);
+            None
+        })
     }
 
-    fn node(&self, key: &str) -> NodeId {
-        self.tree
-            .find_by_key(self.mount.root(), key)
-            .unwrap_or_else(|| panic!("missing retained key {key}"))
+    fn node(&self, handle: &str) -> NodeId {
+        self.mount
+            .named_node(handle)
+            .unwrap_or_else(|| panic!("missing retained handle {handle}"))
     }
 
     fn opacity(&self, node: NodeId) -> f32 {
@@ -135,7 +176,10 @@ fn wait_exit_releases_on_the_finite_clock_despite_authored_infinite_animation() 
     let old = ui.node("old");
     let steady = ui.node("steady");
     ui.frame(1, 0.05);
-    let old_bounds = ui.tree.local_bounds(old).unwrap();
+    let old_bounds = ui
+        .tree
+        .bounds(old)
+        .expect("the outgoing node must occupy its initial layout slot");
     let old_transform = ui.tree.transform(old).unwrap();
     assert!(ui.tree.animation_running(old));
     assert!(ui.tree.drain_cues().next().is_none());
@@ -146,7 +190,7 @@ fn wait_exit_releases_on_the_finite_clock_despite_authored_infinite_animation() 
         .with_cue_origin(origin, |tree| ui.mount.flush(tree, &mut ui.store))
         .unwrap();
     let new = ui.node("new");
-    assert!(!ui.mount.is_live_node(old));
+    assert!(ui.tree.is_exiting_snapshot(old));
     assert!(
         !ui.tree
             .trigger(old, &EventKind::Click, ChangeSource::Programmatic)
@@ -154,8 +198,8 @@ fn wait_exit_releases_on_the_finite_clock_despite_authored_infinite_animation() 
     assert_eq!(ui.opacity(new), 0.0);
 
     assert!(ui.frame(2, 0.125).motion_busy);
-    assert_eq!(ui.tree.local_bounds(old), Some(old_bounds));
-    assert_eq!(ui.tree.local_bounds(new).unwrap().x, old_bounds.x);
+    assert_eq!(ui.tree.bounds(old), Some(old_bounds));
+    assert_eq!(ui.tree.bounds(new).unwrap().x, old_bounds.x);
     assert_eq!(ui.tree.transform(old), Some(old_transform));
     assert!(ui.tree.animation_running(steady));
     assert!(ui.tree.drain_cues().next().is_none());
@@ -186,7 +230,7 @@ fn wait_exit_releases_on_the_finite_clock_despite_authored_infinite_animation() 
 #[test]
 fn wait_exit_with_only_an_infinite_animation_opens_at_commit() {
     let source = SOURCE.replace(
-        r#"&old { play outgoing duration: 200ms curve: "linear" phase: exit }"#,
+        r#"&old { play outgoing duration: 200ms curve: .linear phase: .exit }"#,
         "",
     );
     let mut ui = Harness::new(&source);
@@ -196,7 +240,11 @@ fn wait_exit_with_only_an_infinite_animation_opens_at_commit() {
     assert!(ui.tree.animation_running(old));
     ui.mode("Second");
     ui.mount.flush(&mut ui.tree, &mut ui.store).unwrap();
-    assert!(ui.tree.kind(old).is_none());
+    assert!(!ui.tree.is_exiting_snapshot(old));
+    assert_eq!(
+        ui.tree.style(old).unwrap().display_mode,
+        fret_core::layout::DisplayMode::None,
+    );
     assert!(ui.tree.animation_running(steady));
     assert_eq!(
         ui.tree.drain_cues().next().unwrap().cue.0.as_str(),
@@ -209,8 +257,8 @@ fn wait_exit_with_only_an_infinite_animation_opens_at_commit() {
 #[test]
 fn an_enum_expression_observes_the_selected_case_without_retriggering() {
     for expression in [
-        r#"(mode == "First") ? Mode::First : Mode::Second"#,
-        "match (mode) { First => Mode::First, Second | Third => Mode::Second }",
+        r#"(mode == .First) ? Mode::First : Mode::Second"#,
+        "match mode { .First => Mode::First, .Second | .Third => Mode::Second }",
     ] {
         let source = SOURCE.replace("flow(mode)", &format!("flow({expression})"));
         let mut ui = Harness::new(&source);
@@ -256,10 +304,10 @@ fn interrupt_blends_from_live_sample_and_reduced_motion_settles() {
 #[test]
 fn overlap_keeps_the_outgoing_pose_only_for_its_finite_lease() {
     let source = SOURCE
-        .replace("handoff: wait-exit", "handoff: overlap(300ms)")
+        .replace("handoff: .wait_exit", "handoff: .overlap(300ms)")
         .replace(
-            "duration: 200ms curve: \"linear\" phase: exit",
-            "duration: 100ms curve: \"linear\" phase: exit",
+            "duration: 200ms curve: .linear phase: .exit",
+            "duration: 100ms curve: .linear phase: .exit",
         );
     let mut ui = Harness::new(&source);
     ui.frame(1, 0.0);
@@ -277,14 +325,8 @@ fn overlap_keeps_the_outgoing_pose_only_for_its_finite_lease() {
 }
 
 #[test]
-fn failed_structure_preserves_the_running_epoch_and_its_pending_cue() {
-    let source = SOURCE
-        .replace(
-            "state admitted: Bool = true",
-            "state divisor: Int = 1\nstate numerator: Int = 1",
-        )
-        .replace("if (admitted)", "if (numerator / divisor > 0)");
-    let mut ui = Harness::new(&source);
+fn failed_reload_preserves_the_running_epoch_and_its_pending_cue() {
+    let mut ui = Harness::new(SOURCE);
     ui.frame(1, 0.0);
     ui.mode("Second");
     ui.frame(2, 0.3);
@@ -293,19 +335,21 @@ fn failed_structure_preserves_the_running_epoch_and_its_pending_cue() {
     assert!((0.24..0.26).contains(&sampled));
     ui.tree.drain_cues().for_each(drop);
 
-    let divisor = ui
-        .store
-        .find_path(&ui.mount.namespace().qualify("divisor"))
-        .unwrap();
-    ui.mode("Third");
-    assert!(ui.store.set(divisor, 0.into()));
-    let error = ui.mount.flush(&mut ui.tree, &mut ui.store).unwrap_err();
-    assert!(error.to_string().contains("zero"), "{error}");
+    let replacement = package(&SOURCE.replace("component Main()", "component Other()"));
+    let error = ui
+        .mount
+        .reload(
+            &replacement,
+            "Main",
+            &mut ui.tree,
+            &mut ui.store,
+            options(&[ui.mode, ui.admitted]),
+        )
+        .unwrap_err();
+    assert_eq!(error.diagnostic_code(), "E408");
     assert_eq!(ui.opacity(new), sampled);
     assert!(ui.tree.drain_cues().next().is_none());
 
-    ui.mode("Second");
-    assert!(ui.store.set(divisor, 1.into()));
     ui.frame(3, 0.26);
     assert!((0.89..0.91).contains(&ui.opacity(new)));
     assert_eq!(
@@ -319,25 +363,28 @@ fn unrelated_reload_preserves_the_running_handoff_and_its_pending_markers() {
     let source = SOURCE
         .replace(
             "keyframes outgoing { from { opacity: 1 } to { opacity: 0 } }",
-            r#"keyframes outgoing { from { opacity: 1; @cue(marker, "motion/start") } to { opacity: 0 } }"#,
+            r#"keyframes outgoing { from { opacity: 1; emit started() } to { opacity: 0 } }"#,
         )
         .replace(
             "keyframes incoming { from { opacity: 0 } to { opacity: 1 } }",
-            r#"keyframes incoming { from { opacity: 0 } to { opacity: 1; @cue(marker, "motion/finish") } }"#,
+            r#"keyframes incoming { from { opacity: 0 } to { opacity: 1; emit finished() } }"#,
         );
     let mut ui = Harness::new(&source);
     ui.frame(1, 0.0);
     let old = ui.node("old");
-    let old_bounds = ui.tree.local_bounds(old).unwrap();
+    let old_bounds = ui
+        .tree
+        .bounds(old)
+        .expect("the outgoing node must occupy its initial layout slot");
     ui.mode("Second");
     let origin = (ChangeSource::Gamepad, SeatId(3));
     ui.tree
         .with_cue_origin(origin, |tree| ui.mount.flush(tree, &mut ui.store))
         .unwrap();
-    let start: Vec<_> = ui.tree.drain_cues().collect();
-    assert_eq!(start.len(), 1);
-    assert_eq!(start[0].cue.0, "motion/start");
-    assert_eq!(start[0].source, old);
+    assert!(
+        matches!(ui.tree.drain_actions().next(), Some(UiAction::Trigger { source, action, source_kind, seat, .. })
+        if source == old && ui.store.action_interner().resolve(action) == Some("started") && (source_kind, seat) == origin)
+    );
     ui.frame(2, 0.125);
     let new = ui.node("new");
     let exit_sample = ui.opacity(old);
@@ -345,17 +392,17 @@ fn unrelated_reload_preserves_the_running_handoff_and_its_pending_markers() {
     assert!(ui.tree.drain_cues().next().is_none());
 
     let revised = source.replace(
-        "from First -> Second {",
-        r#"from Third -> First {
-            &steady { transition opacity duration: 80ms curve: "linear" }
+        "from .First -> .Second {",
+        r#"from .Third -> .First {
+            &steady { transition .opacity duration: 80ms curve: .linear }
             cue("motion/unrelated") at 0ms
         }
-        from First -> Second {"#,
+        from .First -> .Second {"#,
     );
     ui.reload(&revised);
     assert_eq!(ui.node("new"), new);
-    assert_eq!(ui.tree.local_bounds(old), Some(old_bounds));
-    assert!(!ui.mount.is_live_node(old));
+    assert_eq!(ui.tree.bounds(old), Some(old_bounds));
+    assert!(ui.tree.is_exiting_snapshot(old));
     assert_eq!(ui.opacity(old), exit_sample);
     assert_eq!(ui.opacity(new), 0.0);
     assert!(ui.tree.drain_cues().next().is_none());
@@ -371,11 +418,13 @@ fn unrelated_reload_preserves_the_running_handoff_and_its_pending_markers() {
     ui.frame(4, 0.4);
     assert_eq!(ui.opacity(new), 0.25);
     let cues: Vec<_> = ui.tree.drain_cues().collect();
-    assert_eq!(cues.len(), 2);
+    assert_eq!(cues.len(), 1);
     assert_eq!(cues[0].cue.0, "motion/late");
-    assert_eq!(cues[1].cue.0, "motion/finish");
-    assert_eq!(cues[1].source, new);
-    assert!(cues.iter().all(|cue| (cue.source_kind, cue.seat) == origin));
+    assert_eq!((cues[0].source_kind, cues[0].seat), origin);
+    assert!(
+        matches!(ui.tree.drain_actions().next(), Some(UiAction::Trigger { source, action, source_kind, seat, .. })
+        if source == new && ui.store.action_interner().resolve(action) == Some("finished") && (source_kind, seat) == origin)
+    );
     ui.frame(5, 0.2);
     assert!(ui.tree.drain_cues().next().is_none());
 }
@@ -386,10 +435,10 @@ fn reload_retires_changed_choreography_declarations_and_edges() {
         ("choreography flow(mode)", "choreography renamed(mode)"),
         (
             "flow(mode)",
-            r#"flow((mode == "Third") ? Mode::Third : Mode::Second)"#,
+            r#"flow((mode == .Third) ? Mode::Third : Mode::Second)"#,
         ),
-        ("from First -> Second", "from Third -> Second"),
-        ("handoff: wait-exit", "handoff: overlap(100ms)"),
+        ("from .First -> .Second", "from .Third -> .Second"),
+        ("handoff: .wait_exit", "handoff: .overlap(100ms)"),
         ("cue(\"motion/late\") at 350ms", ""),
         (
             "keyframes incoming { from { opacity: 0 } to { opacity: 1 } }",
@@ -421,8 +470,8 @@ fn reload_retires_changed_choreography_declarations_and_edges() {
 
 #[test]
 fn reload_retires_playback_when_the_linked_site_gets_a_new_occupant() {
-    let source = SOURCE.replace("button &new {", "button &new @key(\"incoming-site\") {");
-    let mut ui = Harness::new(&source);
+    let source = SOURCE;
+    let mut ui = Harness::new(source);
     ui.frame(1, 0.0);
     let old = ui.node("old");
     ui.mode("Second");
@@ -430,7 +479,7 @@ fn reload_retires_playback_when_the_linked_site_gets_a_new_occupant() {
     let new = ui.node("new");
     assert!(ui.tree.kind(old).is_some());
 
-    ui.reload(&source.replace("key: \"new\"", "key: \"replacement\""));
+    ui.reload(&source.replace("&new", "&replacement"));
     assert_ne!(ui.node("replacement"), new);
     assert!(ui.tree.kind(new).is_none());
     assert!(ui.tree.kind(old).is_none());
@@ -439,21 +488,23 @@ fn reload_retires_playback_when_the_linked_site_gets_a_new_occupant() {
 }
 
 #[test]
-fn reload_retires_playback_for_a_replaced_template_instance() {
+fn reload_retires_playback_for_a_replaced_component_instance() {
     let source = SOURCE.replace(
-        "template Main {",
-        "template Main { Panel &panel() }\ntemplate Panel {",
+        "export component Main() {",
+        "export component Main() { Panel &panel() }\ncomponent Panel() {",
     );
     let mut ui = Harness::new(&source);
     ui.frame(1, 0.0);
-    let old = ui.node("old");
+    let panel = ui.node("panel");
+    let old = ui.tree.children(panel)[0];
     ui.mode("Second");
     ui.frame(2, 0.125);
-    let new = ui.node("new");
-    assert!(ui.tree.kind(old).is_some());
+    let new = ui.tree.children(panel)[1];
+    assert!(ui.tree.is_exiting_snapshot(old));
 
     ui.reload(&source.replace("Panel &panel()", "Panel &replacement()"));
-    assert_ne!(ui.node("new"), new);
+    let replacement = ui.node("replacement");
+    assert_ne!(ui.tree.children(replacement)[1], new);
     assert!(ui.tree.kind(old).is_none());
     ui.frame(3, 0.6);
     assert!(ui.tree.drain_cues().next().is_none());
@@ -462,7 +513,7 @@ fn reload_retires_playback_for_a_replaced_template_instance() {
 #[test]
 fn a_reopened_site_seeds_its_new_generation_from_the_retiring_pose() {
     let source = SOURCE
-        .replace("from Second -> Third", "from Second -> First")
+        .replace("from .Second -> .Third", "from .Second -> .First")
         .replace("&new { play interruption", "&old { play interruption");
     let mut ui = Harness::new(&source);
     ui.frame(1, 0.0);
@@ -474,8 +525,8 @@ fn a_reopened_site_seeds_its_new_generation_from_the_retiring_pose() {
     ui.mode("First");
     ui.mount.flush(&mut ui.tree, &mut ui.store).unwrap();
     let reopened = ui.node("old");
-    assert_ne!(reopened, old);
-    assert!(ui.tree.kind(old).is_none());
+    assert_eq!(reopened, old);
+    assert!(!ui.tree.is_exiting_snapshot(old));
     assert_eq!(ui.opacity(reopened), interrupted);
     let cues: Vec<_> = ui.tree.drain_cues().map(|cue| cue.cue.0).collect();
     assert_eq!(cues, ["motion/interruption"]);
@@ -508,11 +559,8 @@ fn a_saturated_cue_queue_retries_the_crossing_once() {
 #[test]
 fn unrelated_reload_preserves_a_queued_crossing_after_the_exit_lease_ends() {
     let source = SOURCE.replace(
-        "keyframes outgoing { from { opacity: 1 } to { opacity: 0 } }",
-        r#"keyframes outgoing {
-            from { opacity: 1; @cue(marker, "motion/start") }
-            to { opacity: 0; @cue(marker, "motion/exit") }
-        }"#,
+        "cue(\"motion/late\") at 350ms",
+        "cue(\"motion/late\") at 0ms",
     );
     let mut ui = Harness::new(&source);
     ui.tree.set_cue_capacity(1);
@@ -522,20 +570,20 @@ fn unrelated_reload_preserves_a_queued_crossing_after_the_exit_lease_ends() {
     ui.frame(2, 0.21);
     assert!(ui.tree.kind(old).is_none());
 
-    ui.reload(&source.replace("width: 30px", "width: 32px"));
-    let start: Vec<_> = ui.tree.drain_cues().map(|cue| cue.cue.0).collect();
-    assert_eq!(start, ["motion/start"]);
+    ui.reload(&source.replace("w: 30px", "w: 32px"));
+    assert!(
+        ui.tree
+            .drain_cues()
+            .map(|cue| cue.cue.0)
+            .eq(["motion/arrival"])
+    );
     ui.frame(2, 0.0);
-    let retried: Vec<_> = ui.tree.drain_cues().collect();
-    assert_eq!(retried.len(), 1);
-    assert_eq!(retried[0].cue.0, "motion/exit");
-    assert_eq!(retried[0].source, old);
-    ui.frame(2, 0.0);
-    let arrival: Vec<_> = ui.tree.drain_cues().map(|cue| cue.cue.0).collect();
-    assert_eq!(arrival, ["motion/arrival"]);
+    assert!(
+        ui.tree
+            .drain_cues()
+            .map(|cue| cue.cue.0)
+            .eq(["motion/late"])
+    );
     ui.frame(3, 0.5);
-    let late: Vec<_> = ui.tree.drain_cues().map(|cue| cue.cue.0).collect();
-    assert_eq!(late, ["motion/late"]);
-    ui.frame(4, 0.1);
     assert!(ui.tree.drain_cues().next().is_none());
 }

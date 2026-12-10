@@ -27,10 +27,7 @@ impl PreparedPoolSlot {
     }
 
     pub(in crate::patch) fn attach_to(&mut self, parent: NodeId) {
-        let super::ApplyPlan::Reconcile(plan) = &mut self.0.plan else {
-            unreachable!("initial row slot must reconcile children");
-        };
-        plan.initial_parent = Some(parent);
+        self.0.plan.initial_parent = Some(parent);
     }
 
     pub(in crate::patch) fn row_template(&self) -> RowTemplateCandidate<'_> {
@@ -157,16 +154,14 @@ pub(in crate::patch) fn pool_reload_spans(
 }
 
 impl MountedBlueprint {
-    pub(in crate::patch) fn has_pending_pool_selectors(&self, tree: &UiTree) -> bool {
-        tree.has_pending_selector_changes(|node| self.nodes.contains_key(*node))
-    }
-
-    pub(in crate::patch) fn flush_admitted_pool_selectors(
+    pub(in crate::patch) fn flush_pool_projections(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
     ) {
-        if self.has_pending_pool_selectors(tree) {
+        if store.mount_changes(self.token).is_some_and(|changes| {
+            !changes.configuration.is_empty() || !changes.semantics.is_empty()
+        }) {
             self.flush_changes(tree, store, 0);
         }
     }
@@ -187,6 +182,10 @@ impl MountedBlueprint {
         surface: NodeId,
         themes: &ThemeStack,
     ) -> Result<Self, VirtualRowPoolError> {
+        #[cfg(feature = "source")]
+        if program.omega.is_some() {
+            return Err(VirtualRowPoolError::DynamicTemplate);
+        }
         let (mut mount, _) = super::init_compiled_mount(
             tree,
             store,
@@ -209,7 +208,7 @@ impl MountedBlueprint {
         tree: &mut UiTree,
         store: &mut DataStore,
         container: Option<NodeId>,
-        inherited_rtl: Option<bool>,
+        _inherited_rtl: Option<bool>,
         seed: &mut InitialRowSeed<'_>,
     ) -> Result<(PreparedPoolSlot, Box<[RowDefault]>), VirtualRowPoolError> {
         let plan = self.prepare_apply(
@@ -217,7 +216,7 @@ impl MountedBlueprint {
             store,
             Some((Arc::clone(&self.program), &FxHashSet::default())),
             None,
-            ApplyMode::PoolMount(container, inherited_rtl, seed),
+            ApplyMode::PoolMount(container, seed),
             super::PrepareFlags::default(),
         );
         let plan = match plan {
@@ -229,14 +228,13 @@ impl MountedBlueprint {
                     .unwrap_or_else(|| self.source().attach_error_source(error.into()).into()));
             }
         };
-        let (desired, definitions) = match &plan.plan {
-            super::ApplyPlan::Reconcile(plan) => {
-                plan.desired.as_ref().zip(plan.definitions.as_ref())
-            }
-            super::ApplyPlan::Styles(_) => None,
-        }
-        .filter(|(tree, _)| tree.watched.is_empty() && tree.watched_rows.is_empty())
-        .ok_or(VirtualRowPoolError::DynamicTemplate)?;
+        let (desired, definitions) = plan
+            .plan
+            .desired
+            .as_ref()
+            .zip(plan.plan.definitions.as_ref())
+            .filter(|(tree, _)| tree.watched.is_empty() && tree.watched_rows.is_empty())
+            .ok_or(VirtualRowPoolError::DynamicTemplate)?;
         let mut defaults = definitions
             .state
             .iter()
@@ -282,8 +280,7 @@ impl MountedBlueprint {
                 },
             )
             .map_err(|error| self.source().attach_error_source(error.into()))?;
-        if let super::ApplyPlan::Reconcile(plan) = &plan.plan
-            && let Some(desired) = &plan.desired
+        if let Some(desired) = &plan.plan.desired
             && (!desired.watched.is_empty() || !desired.watched_rows.is_empty())
         {
             return Err(VirtualRowPoolError::DynamicTemplate);
@@ -362,18 +359,12 @@ impl MountedBlueprint {
         tree: &UiTree,
         plan: &PreparedApply,
     ) -> Result<(), VirtualRowPoolError> {
-        let compatible = match &plan.plan {
-            super::ApplyPlan::Styles(plan) => plan
-                .changed
-                .iter()
-                .all(|(id, state, _)| self.nodes[*id].style.part == state.part),
-            super::ApplyPlan::Reconcile(plan) => plan.desired.as_ref().is_none_or(|desired| {
-                desired.watched.is_empty()
-                    && desired.watched_rows.is_empty()
-                    && self.instances.retired(&desired.instances).next().is_none()
-                    && self.compatible_pool_children(tree, &desired.nodes.0)
-            }),
-        };
+        let compatible = plan.plan.desired.as_ref().is_none_or(|desired| {
+            desired.watched.is_empty()
+                && desired.watched_rows.is_empty()
+                && self.instances.retired(&desired.instances).next().is_none()
+                && self.compatible_pool_children(tree, &desired.nodes.0)
+        });
         compatible
             .then_some(())
             .ok_or(VirtualRowPoolError::IncompatibleTemplate)
@@ -423,13 +414,8 @@ impl MountedBlueprint {
     }
 
     pub(in crate::patch) fn rebase_pool_effects(&mut self, store: &mut DataStore) {
-        for (id, node) in &mut self.nodes {
-            if store.rebase_effect_bindings(self.tree, id) {
-                if let Some(effects) = &mut node.effects {
-                    effects.reset_restart_observations();
-                }
-                store.mount_changes_mut(self.token).queue_motion(id, false);
-            }
+        for id in self.nodes.keys() {
+            store.rebase_effect_bindings(self.tree, id);
         }
     }
 }

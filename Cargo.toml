@@ -59,6 +59,7 @@ winit = "0.31.0-beta.4"
 
 fret-syntax = { version = "0.2.0", path = "crates/fret-syntax" }
 fret-loader = { version = "0.2.0", path = "crates/fret-loader" }
+fret-compiler = { version = "0.2.0", path = "crates/fret-compiler" }
 fret-render = { version = "0.2.0", path = "crates/fret-render" }
 fret-core = { version = "0.2.0", path = "crates/fret-core" }
 fret-cpu = { version = "0.2.0", path = "crates/fret-cpu" }

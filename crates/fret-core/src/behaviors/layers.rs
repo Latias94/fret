@@ -2138,6 +2138,7 @@ impl UiTree {
                             .flatten(),
                         self.scope_layer_parent(entry.layer.root),
                         self.portal_parent(entry.layer.root),
+                        self.omega_anchor_target(entry.layer.root),
                         Some(entry.surface),
                     ]
                     .into_iter()
@@ -2187,6 +2188,7 @@ impl UiTree {
                 ([
                     opener_bound.then_some(layer.anchor).flatten(),
                     opener_bound.then(|| layer.placement_anchor()).flatten(),
+                    self.omega_anchor_target(layer.root),
                     self.scope_layer_parent(layer.root),
                     opener_bound
                         .then(|| {

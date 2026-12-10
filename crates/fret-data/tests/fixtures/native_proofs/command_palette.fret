@@ -1,147 +1,88 @@
 @fret(1)
-import "button.fret"
-import "field.fret"
-import "overlay_motion.fret"
-import "@fret-ui/icons/index.fret" as icons
 
-layer components {
-    style (.app-command-palette) { min-width: 0px; flex-direction: "column"; align-items: "stretch"; gap: $(space.sm); }
-    style (.app-command-panel.app-overlay-surface) { gap: $(space.sm); padding: $(space.lg); }
-    style (.app-command-panel.embedded) { box-shadow: $(shadow.control); }
-    style (.app-command-header) { flex-shrink: 0; align-items: "center"; justify-content: "space-between"; gap: $(space.sm); }
-    style (.app-command-results) { min-height: 0px; flex-direction: "column"; gap: $(space.xs) / 2; overscroll-behavior: "contain"; }
-    style (.app-command-empty) { padding: $(space.sm); color: $(text.secondary); font-family: $(font.ui); font-size: $(font.size-sm); }
+export enum PalettePresentation { Embedded, Modal }
 
-    export style (.app-command-result) {
-        width: 100%; min-height: $(control.row-height); flex-shrink: 0;
-        padding: $(space.xs); padding-start: $(space.sm); padding-end: $(space.sm);
-        gap: $(space.sm); align-items: "center"; justify-content: "space-between";
-        radius: $(radius.sm); color: $(text.primary); font-family: $(font.ui); font-size: $(font.size-md);
-        text-align: "start"; text-box-trim: "cap-alphabetic"; cursor: "pointer";
-        @transition(bg, 80ms, "ease-out");
-    }
-    export style (.app-command-result:hover:not(:disabled)) { bg: $(surface.hover); }
-    export style (.app-command-result:focus-visible) { bg: $(surface.hover); ring-color: $(border.focus); ring-width: 2px; ring-offset: 1px; }
-    export style (.app-command-result[data-active="true"]) { bg: $(surface.hover); }
-    export style (.app-command-result:active:not(:disabled)) { bg: $(surface.pressed); @transition(bg, 0ms, "linear"); }
-    export style (.app-command-result:disabled) { color: $(text.disabled); cursor: "auto"; }
-    style (.app-command-result-label) {
-        min-width: 0px; color: $(text.primary); font-family: $(font.ui); font-size: $(font.size-md);
-        text-box-trim: "cap-alphabetic"; overflow-wrap: "anywhere"; pointer-filter: "ignore-tree";
-    }
-    style (.app-command-result-shortcut) {
-        flex-shrink: 0; color: $(text.secondary); font-family: $(font.mono); font-features: "liga=0, calt=0";
-        font-size: $(font.size-sm); text-box-trim: "cap-alphabetic"; pointer-filter: "ignore-tree";
-    }
-    style (.app-command-result-label:disabled) { color: $(text.disabled); }
-    style (.app-command-result-shortcut:disabled) { color: $(text.disabled); }
+export struct CommandItem {
+    id: RowKey
+    label: String
+    shortcut: String = ""
+    disabled: Bool = false
 }
 
-template AppRegisteredCommand {
-    box @part(option) {
-        class: "app-command-result"
-        text @part(option-label) { class: "app-command-result-label"; }
-        text @part(shortcut) { class: "app-command-result-shortcut"; }
-    }
+tokens CommandTokens as command {
+    surface: Color = #583734
+    hover: Color = #67403a
+    pressed: Color = #4b2d36
+    ink: Color = #f4e2cf
+    muted: Color = #bfaba1
 }
 
-export template CommandPalette {
-    param inout query: String? = null
-    param items: List<Value>? = null
-    param inout open: Bool? = null
-    param presentation: String = "modal"
-    param title: String = "Command palette"
-    param trigger_label: String = "Open command palette"
-    param close_label: String = "Close"
-    param search_label: String = "Search commands"
-    param empty_label: String = "No matching commands"
-    param results_height: Length = 96px
-    param on_open: Action? = null
-    param on_dismiss: Action? = null
-    param on_select: Action? = null
-    forward root: Props<Layout, Paint, A11y>
-    state local_query: String = ""
-    computed search_query: String = connected(query) || query != null ? (query ?? "") : local_query
-    @tokens {
-        command-palette.matches: filter_contains(items, "label", search_query)
-    }
+skin SearchField {
+    h: 30dp
+    pad_x: 8dp
+    radius: 4dp
+    bg: #37242b
+    color: $command.ink
+}
 
-    command_palette &command_palette @part(root) ...root { key: "command_palette";  open <=>? open;
-        class: "app-command-palette"; query: search_query; presentation: presentation; placement-inset: $(space.xl);
-        authored-results: items != null || has_slot("results")
-        scrim-color: $(scrim.modal)
-        backdrop-blur: presentation != "embedded" && !$(env.high-contrast) && !$(env.reduced-transparency) ? $(overlay.blur) : 0px
+skin CommandOption {
+    w: .fill
+    h: 30dp
+    pad_x: 8dp
+    radius: 4dp
+    when .hover && !.disabled { bg: $command.hover }
+    when .pressed && !.disabled { bg: $command.pressed }
+}
 
-        if (presentation != "embedded" || has_slot("trigger")) {
-            box &command_palette_anchor @part(anchor) { key: "command_palette_anchor";
-                slot trigger {
-                    button &command_palette_trigger @part(trigger) { key: "command_palette_trigger";
-                        class: "app-button app-button-text"; aria-label: trigger_label;
-                        on click => emit on_open();
-                        icons::Icon(path: $(icons::icon.search), size: 14px) { root {
-                            color: $(text.secondary); pointer-filter: "ignore-tree";
-                        } }
-                        text { class: "app-button-text"; value: trigger_label; pointer-filter: "ignore-tree"; }
-                    }
-                }
+export component CommandPalette(
+    items: List<CommandItem>,
+    inout query: String = "",
+    inout open: Bool = false,
+    presentation: PalettePresentation = .Modal,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::CommandPalette {
+    event select(id: RowKey)
+    event dismiss()
+
+    col &command_palette(w: 416dp, gap: 8dp, ...root) {
+        if presentation == .Modal {
+            row &command_palette_trigger(h: 44dp, hit: .opaque, a11y_label: "Open command palette") as part trigger {
+                on press => emit write_intent(open, true)
+                slot trigger { text("Open command palette") }
             }
         }
-        box &command_palette_panel @class(embedded, presentation == "embedded") @part(content) @class(app-overlay-motion, presentation != "embedded") { key: "command_palette_panel";
-            class: "app-overlay-surface app-command-panel"
-            width: presentation == "embedded" ? 100% : min(416px, $(env.vw) - 2 * $(space.lg))
-            role: presentation == "embedded" ? "box" : "dialog"
-            labelled-by: &command_palette_title
-            on dismiss => emit on_dismiss()
-            box &command_palette_header @part(header) { key: "command_palette_header";
-                class: "app-command-header"
-                text &command_palette_title @part(title) { key: "command_palette_title";  class: "app-overlay-title"; value: title; }
-                if (on_dismiss != null) {
-                    button &command_palette_close @part(close) { key: "command_palette_close";
-                        class: "app-button app-button-text"; label: close_label;
-                        on click => emit on_dismiss();
+        if open {
+            col &command_palette_panel(w: .fill, pad: 16dp, gap: 8dp, radius: 6dp, bg: $command.surface) as part content {
+                row(align_x: .space_between, align_y: .center) {
+                    text("Command palette", color: $command.ink)
+                    row(h: 44dp, hit: .opaque, a11y_label: "Close command palette") as part close {
+                        on press => emit self::dismiss()
+                        text("Close", color: $command.ink)
                     }
                 }
-            }
-            text &command_palette_search_label @part(search-label) { key: "command_palette_search_label";  class: "app-field-label"; value: search_label; }
-            if (connected(query) || query != null) {
-                text_input &command_palette_search @part(input) { key: "command_palette_search";  value <=>? query using change;
-                    class: "app-input-group app-field-control"; labelled-by: &command_palette_search_label; autofocus: true;
-                }
-            } else {
-                text_input &command_palette_search @part(input) { key: "command_palette_search";
-                    class: "app-input-group app-field-control"; labelled-by: &command_palette_search_label;
-                    value <=> local_query using change; autofocus: true;
-                }
-            }
-            scroll_view &command_palette_results @part(results) { key: "command_palette_results";
-                class: "app-command-results"; height: results_height;
-                if (!has_slot("results") || items != null) {
-                    text &command_palette_empty @part(empty) { key: "command_palette_empty";
-                        class: "app-command-empty"; role: "status"; aria-live: "polite"; value: empty_label;
-                    }
-                }
-                slot results(search_query: search_query, matches: $(command-palette.matches), search_label_ref: &command_palette_search_label) {
-                    for item in (items) key (item.id) {
-                        button &command_palette_item @part(option) { key: "command_palette_item";
-                            item-key: item.id; class: "app-command-result"; aria-label: item.label; disabled: item.disabled == true;
-                            on click => emit on_select(item.id);
-                            text &command_palette_item_label @part(option-label) { key: "command_palette_item_label";  class: "app-command-result-label"; value: item.label; }
-                            if (item.shortcut != null && item.shortcut != "") {
-                                text &command_palette_item_shortcut { key: "command_palette_item_shortcut";  class: "app-command-result-shortcut"; value: item.shortcut; }
+                text &command_palette_search(value <=>? query using .change, w: .fill, skin: SearchField, a11y_label: "Search commands") as part input
+                scroll_view &command_palette_results(w: .fill, h: 96dp, axis: .y, gap: 2dp) as part results {
+                    slot results(search_query: query) {
+                        if len(items) == 0 { text("No matching commands", color: $command.muted) }
+                        for item in items key item.id {
+                            row &command_palette_item(
+                                skin: CommandOption,
+                                align_x: .space_between,
+                                align_y: .center,
+                                a11y_label: item.label,
+                                disabled: item.disabled,
+                            ) as part option {
+                                on press => emit self::select(id: item.id)
+                                text &command_palette_item_label(item.label, color: $command.ink) as part option_label
+                                if item.shortcut != "" {
+                                    text &command_palette_item_shortcut(item.shortcut, color: $command.muted) as part shortcut
+                                }
                             }
                         }
                     }
-                    if (items == null) {
-                        AppRegisteredCommand &command_slot_1
-                        AppRegisteredCommand &command_slot_2
-                        AppRegisteredCommand &command_slot_3
-                        AppRegisteredCommand &command_slot_4
-                        AppRegisteredCommand &command_slot_5
-                        AppRegisteredCommand &command_slot_6
-                    }
                 }
+                slot footer
             }
-            slot footer
         }
     }
 }

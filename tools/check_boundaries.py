@@ -65,7 +65,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-render": set(),
     "fret-core": {"fret-render"},
     "fret-cpu": {"fret-render"},
-    "fret-data": {"fret-core", "fret-render", "fret-syntax"},
+    "fret-data": {"fret-core", "fret-render", "fret-loader", "fret-syntax", "fret-compiler"},
     "fret-base": {"fret-core", "fret-data", "fret-render"},
     "fret-canvas": {"fret-render", "fret-core"},
     "fret-inspector": {"fret-base", "fret-canvas", "fret-core", "fret-data", "fret-render"},

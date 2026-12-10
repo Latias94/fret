@@ -33,7 +33,7 @@ impl<'tree, 'mount> TreeMounts<'tree, 'mount> {
 }
 
 impl PreparedApply {
-    fn layout_only() -> Self {
+    pub(super) fn layout_only() -> Self {
         Self {
             replacement: None,
             container_sites: None,
@@ -44,7 +44,7 @@ impl PreparedApply {
             derived: 0,
             notifications: FxHashMap::default(),
             closing_layers: SmallVec::new(),
-            plan: ApplyPlan::Reconcile(PreparedReconcile {
+            plan: PreparedReconcile {
                 reset_state: false,
                 initial: false,
                 initial_parent: None,
@@ -55,7 +55,7 @@ impl PreparedApply {
                 retained: GpuAdmissionBudget::default(),
                 definitions: None,
                 tokens: None,
-            }),
+            },
         }
     }
 }
@@ -253,6 +253,11 @@ impl DataStore {
             store.reject_publication_for(groups.iter_mut().map(|group| &mut *group.tree));
             return Err(error.into());
         }
+        #[cfg(feature = "source")]
+        if let Err(error) = store.reload_omega_replacement(groups, batch) {
+            store.reject_publication_for(groups.iter_mut().map(|group| &mut *group.tree));
+            return Err(error.into());
+        }
         store.start_atomic_publish([]);
         for group in &mut *groups {
             if direct {
@@ -283,12 +288,8 @@ impl DataStore {
                     }
                 }
                 store.flush(tree);
-                if batch.metrics.is_none() && store.settle_focus_requests(tree, None) {
-                    for mount in mounts {
-                        if !mount.retired && store.mount_changes(mount.token).is_some() {
-                            mount.refresh_selectors(tree, &mut store);
-                        }
-                    }
+                if batch.metrics.is_none() {
+                    store.settle_focus_requests(tree, None);
                 }
             });
         }
@@ -307,6 +308,25 @@ impl DataStore {
             group.tree.flush_observer_invalidations();
         }
         Ok(published)
+    }
+
+    #[cfg(feature = "source")]
+    fn reload_omega_replacement(
+        &mut self,
+        groups: &mut [TreeMounts<'_, '_>],
+        batch: &MountBatch,
+    ) -> Checked<()> {
+        if let Some((token, program)) = &batch.replacement {
+            for group in groups {
+                if let Some(mount) = group.mounts.iter_mut().find(|mount| mount.token == *token) {
+                    if mount.omega.is_some() && self.mount_changes(*token).is_some() {
+                        mount.reload_omega(group.tree, self, program)?;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn publish_tree_mounts(
@@ -584,7 +604,15 @@ impl DataStore {
         let writes = FxHashSet::default();
         let force_reconcile = controllers.pending(tree, self, mount);
         let revision = self.staged_revision();
-        let applied = if batch.replacement.is_none()
+        #[cfg(feature = "source")]
+        let omega = mount.omega.is_some();
+        #[cfg(not(feature = "source"))]
+        let omega = false;
+        let applied = if omega {
+            let mut plan = PreparedApply::layout_only();
+            plan.replacement = program.cloned();
+            Ok(plan)
+        } else if batch.replacement.is_none()
             && !force_reconcile
             && themes.is_none()
             && mount.can_flush_layout_directly(tree, self)
@@ -615,8 +643,7 @@ impl DataStore {
         let output_revision = self.staged_revision();
         let mut controller_inputs = FxHashSet::default();
         if let Ok(prepared) = &mut result
-            && let ApplyPlan::Reconcile(plan) = &mut prepared.plan
-            && let Some(desired) = &mut plan.desired
+            && let Some(desired) = &mut prepared.plan.desired
         {
             let mut outputs = SmallVec::new();
             let mut overrides = FxHashMap::default();

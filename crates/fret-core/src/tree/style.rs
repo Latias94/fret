@@ -1431,7 +1431,7 @@ fn read_cursor(value: &UiValue) -> Option<Option<CursorIcon>> {
     if *value == UiValue::Null || value.as_str() == Some("auto") {
         return Some(None);
     }
-    Some(Some(CursorIcon::from_css_name(value.as_str()?)?))
+    Some(Some(CursorIcon::from_name(value.as_str()?)?))
 }
 
 enum LayoutEdge {

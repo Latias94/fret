@@ -1250,10 +1250,8 @@ fn check_handles(
     repeated: &[(u32, u32)],
     diagnostics: &mut Vec<CompilerDiagnostic>,
 ) {
-    if repeated.is_empty() {
-        return;
-    }
     let mut declarations = BTreeMap::<String, Vec<Option<(u32, u32)>>>::new();
+    let mut siblings = BTreeSet::new();
     let mut uses = Vec::new();
     for reference in component.syntax().descendants().filter_map(ast::Ref::cast) {
         let Some(name) = reference.name().map(|name| name.text().to_owned()) else {
@@ -1270,6 +1268,17 @@ fn check_handles(
                 .copied()
                 .filter(|(start, end)| range.start >= *start && range.end <= *end)
                 .min_by_key(|(start, end)| end - start);
+            let parent = reference.syntax().parent().and_then(|node| node.parent());
+            let boundary = std::iter::successors(parent, |node| node.parent())
+                .find(|node| matches!(node.kind(), K::Node | K::FillSlot | K::ForNode | K::Slot));
+            if !siblings.insert((name.clone(), boundary.map(|node| node.range().start))) {
+                source.error(
+                    diagnostics,
+                    "E202",
+                    reference.syntax(),
+                    format!("duplicate sibling handle `&{name}`"),
+                );
+            }
             declarations.entry(name).or_default().push(scope);
         } else {
             uses.push((name, reference));
@@ -1277,6 +1286,15 @@ fn check_handles(
     }
     for (name, reference) in uses {
         let range = reference.syntax().range();
+        if !declarations.contains_key(&name) {
+            source.error(
+                diagnostics,
+                "E202",
+                reference.syntax(),
+                format!("unknown NodeRef `&{name}`"),
+            );
+            continue;
+        }
         if let Some(scopes) = declarations.get(&name)
             && !scopes.iter().any(|scope| {
                 scope.is_none_or(|(start, end)| range.start >= start && range.end <= end)
@@ -1688,6 +1706,18 @@ fn directive_caps(
                 );
             }
             let caps = info.map_or(0, |frame| frame.caps);
+            let variant = |name| named_argument(directive, name).as_ref().and_then(dot);
+            if named_argument(directive, "restart").is_some()
+                && (variant("phase").as_deref() == Some("exit")
+                    || variant("iterations").as_deref() == Some("infinite"))
+            {
+                source.error(
+                    diagnostics,
+                    "E212",
+                    directive.syntax(),
+                    "animation restart requires finite non-exit playback",
+                );
+            }
             if named_argument(directive, "phase")
                 .as_ref()
                 .and_then(dot)
@@ -2381,7 +2411,12 @@ impl ComponentCheck<'_, '_> {
         if let Some(callee) = callee {
             if styles_root {
                 root_style(self.source, node, callee, caps, self.diagnostics);
-            } else if callee.roots != Cardinality::ONE && directives(node).next().is_some() {
+            } else if callee.roots != Cardinality::ONE
+                && (directives(node).next().is_some()
+                    || node
+                        .items()
+                        .any(|item| item.syntax().kind() == K::CommandContext))
+            {
                 self.source.error(
                     self.diagnostics,
                     "E412",
@@ -2562,6 +2597,19 @@ impl ComponentCheck<'_, '_> {
 
         let roots = flow.one(body.syntax());
         let verified_root = self.verify_root(component, body.syntax(), root_caps.is_some(), roots);
+        if let Some(caps) = root_caps
+            && let Some(root) = body
+                .syntax()
+                .children()
+                .filter_map(ast::Node::cast)
+                .find(|node| Some(node.syntax().range().start) == verified_root)
+            && let Some(callee) = self
+                .source
+                .component(&root)
+                .and_then(|site| self.components.get(&site))
+        {
+            root_style(self.source, &root, callee, caps, self.diagnostics);
+        }
         let mut flow_items = body.syntax().children().filter(flow_item);
         let root_slot = flow_items
             .next()
@@ -2570,6 +2618,17 @@ impl ComponentCheck<'_, '_> {
             .map(|slot| key(slot.key()).unwrap_or_default());
         let mut parts = BTreeMap::new();
         for node in body.syntax().descendants().filter_map(ast::Node::cast) {
+            if node.name().map(name).as_deref() == Some("frame")
+                && let Some(body) = node.body()
+                && flow.one(body.syntax()).max > 1
+            {
+                self.source.error(
+                    self.diagnostics,
+                    "E301",
+                    body.syntax(),
+                    "frame accepts at most one flow child",
+                );
+            }
             let callee = self
                 .source
                 .component(&node)
