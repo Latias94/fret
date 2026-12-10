@@ -44,6 +44,7 @@ DOC_SECTIONS = (
         ("Frozen `@fret(1)` EBNF quick reference", "ebnf-quickref.md"),
         ("Layout & DSL best practices", "best-practices.md"),
         ("The `.fret` language specification", "fret-language-spec.md"),
+        ("Package and binary ABI specification", "fret-pkg-abi-spec.md"),
         ("Authoring recipes", "recipes.md"),
         ("Design system", "design-system.md"),
         ("Component craft standards", "component-craft-standards.md"),
@@ -59,7 +60,7 @@ DOC_SECTIONS = (
     ("Verification and roadmap", (
         ("Testing `.fret` contracts", "testing.md"),
         ("Implementation plans", "plans/README.md"),
-        ("Official site and live WASM showcase plan", "plans/20-official-site-and-live-wasm-showcase.md"),
+        ("Fret v1 cutover plan", "plans/23-fret-v1-cutover.md"),
         ("Future roadmap", "roadmap.md"),
     )),
 )

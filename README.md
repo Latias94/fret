@@ -37,7 +37,7 @@ The Fret stack is **MIT OR Apache-2.0**, so you can ship it in closed-source con
 | Tier | Contract |
 | --- | --- |
 | **Tier 1 · Frozen** | The `@fret(1)` syntax envelope, the `.fretb` zero-trust verification contract, and the C99 `DrawList` packet POD layout in `fret.h` for ABI version 1. |
-| **Tier 2 · `0.x` Evolving** | Rust host ergonomics in `fret-host`, components in `@fret-ui/studio`, and integration APIs in `fret-graph` and `fret-bevy`. |
+| **Tier 2 · `0.x` Evolving** | Rust host ergonomics in `fret-host`, Studio registry components, and integration APIs in `fret-graph` and `fret-bevy`. |
 
 ---
 
@@ -61,7 +61,7 @@ Declarative diagonal masks, opening glass-shatter choreography, sprite-masked sw
 
 ### Studio — 3D / GPU Workbench
 
-The `editor` example pairs `@fret-ui/studio` with a live 3D viewport. Provides split panes, tabs, and floating panels via `dockspace`, a virtualized outliner and 100,000-row log console, reflected multi-selection editing with transactional Undo, interactive 1D curve and gradient ramp editors, and on-demand DevTools.
+The `editor` example pairs the Studio registry with a live 3D viewport. It provides split panes, tabs, and floating panels via `dockspace`, a virtualized outliner and 100,000-row log console, reflected multi-selection editing with transactional Undo, interactive 1D curve and gradient ramp editors, and on-demand DevTools.
 
 ![Studio 3D and GPU workbench showcase](docs/media/studio_workbench_showcase.gif)
 
@@ -76,33 +76,73 @@ The `editor` example pairs `@fret-ui/studio` with a live 3D viewport. Provides s
   - **Retained memory:** `<= 8.35 MB` pre-layout (`8.32 MB` measured) and `<= 8.60 MB` post-layout (`8.49 MB` measured) for 10,000 authored nodes on 64-bit in a compact SoA `UiTree`.
   - **Warmed hot path:** `0 B` heap allocations and `0 B` GPU instance/atlas uploads on settled or no-op frames after warmup.
   - **Compact shared ABI:** `DrawCmd <= 64 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`, `GpuClip == 112 B`; `fret-wgpu` stays capped at 5 built-in WGSL files.
-  - **Bounded complexity:** `O(1)` single-node style cascade matching (no ancestor/sibling combinators or `:has()` invalidation storms) and `O(W)` 1D/2D windowed virtualization with frozen headers.
-- **Undo-ready host transactions & multi-selection (progressive complexity):** Local UI state stays a one-liner (`open <=> options_open`). When edits cross into your authoritative host model or a multi-select inspector — whether in a 3D editor, CAD/design tool, DAW, or workbench — native `Begin / Live / Commit / Cancel` edit leases and 4-state `Consensus<T>` (`Same`, `SameNull`, `Mixed`, `Unavailable`) keep your Undo stack as the single source of truth. Pairs with linear HDR & OKLCH colors, multi-seat gamepad/KBM routing (`@input-seat`), and translator-ordered inline controller glyphs (`rich_text` + `input_prompt` via Parley `InlineBox`).
+  - **Bounded complexity:** `O(1)` single-node skin predicates and `O(W)` 1D/2D windowed virtualization with frozen headers.
+- **Undo-ready host transactions & multi-selection (progressive complexity):** Local UI state stays a one-liner (`open <=> options_open`). When edits cross into your authoritative host model or a multi-select inspector — whether in a 3D editor, CAD/design tool, DAW, or workbench — native `Begin / Live / Commit / Cancel` edit leases and 4-state `Consensus<T>` (`Same`, `SameNull`, `Mixed`, `Unavailable`) keep your Undo stack as the single source of truth. Pairs with linear HDR & OKLCH colors, multi-seat gamepad/KBM routing (`@input_seat(.hud)`), and translator-ordered inline controller glyphs (`rich_text` + `input_prompt` via Parley `InlineBox`).
 - **Safe, stateful hot-reload & zero-trust `.fretb` mounting:** Declarative `@fret(1)` assets link statically without a script VM or closures, computing an auditable **Survivor Map** (`PatchImpactReport`) that preserves focus, scroll anchors, edit drafts, and active IME preedit across structural edits (with atomic rollback on failure). Production builds can mount span-free `.fretb` binaries with **zero source parsing and zero `fret-syntax` dependency**, re-verifying types, write routes, `Secret` data/geometry taint, and physical `GpuAdmissionLimits` (offscreen megapixels, backdrop blurs, isolated layers) under active host grants before publishing a frame.
 
 ---
 
 ## Quick Taste: `.fret` + Rust Host
 
-**1. Author structure, typed contracts, and single-node styling in `hud.fret`:**
+**1. Author the HUD in `src/hud.fret`.** Set it as the entry in your app's `fret.toml`. The cast button wraps a headless controller and exposes a paint part for reskinning. [Package specification](docs/fret-pkg-abi-spec.md)
 
 ```fret
 @fret(1)
-extern mana: Int = "player.mana"
+
+extern readonly mana: Int = "player.mana"
 action cast(u64) = "hud.cast"
 
-style (.cast-btn) {
-    padding-inline: 14px
-    bg: oklch(0.55, 0.18, 250deg)
-    :hover:not(:disabled) { bg: oklch(0.65, 0.20, 250deg) }
+export tokens HudTokens as hud {
+    button: Color = #244986
+    hover: Color = #2e5da6
+    focus: Color = #a6caff
 }
 
-export template SkillBar {
-    base_button &trigger {
-        class: "cast-btn"
-        disabled: mana < 25
-        on press => emit cast(1u64)
-        text(f"Cast Rift ({mana} MP)")
+export theme high_contrast for HudTokens {
+    button = #000
+    hover = #292929
+    focus = #ffdf6b
+}
+
+skin CastButtonSkin {
+    h: clamp(44dp, .fit, 72dp)
+    pad_x: 14dp
+    radius: 6dp
+    bg: $hud.button
+    color: #fff
+    when .hover && !.disabled { bg: $hud.hover }
+    when .focus_visible {
+        outline: { width: 2dp, color: $hud.focus }
+    }
+    when .disabled { opacity: 0.5 }
+}
+
+component CastButton(label: String, disabled: Bool)
+wraps headless::Button {
+    event press()
+
+    row(
+        skin: CastButtonSkin,
+        disabled: disabled,
+        align_y: .center,
+        a11y_label: label,
+    ) as export part trigger: Skin<Paint> {
+        text(label, selectable: false)
+    }
+}
+
+export component SkillBar() {
+    row @theme(
+        apply: $env.prefers_high_contrast ?
+            high_contrast : HudTokens,
+    ) {
+        CastButton &rift(
+            label: f"Cast Rift ({mana} MP)",
+            disabled: mana < 25,
+        ) {
+            export part cast_trigger = trigger
+            on press => emit cast(1u64)
+        }
     }
 }
 ```
@@ -162,7 +202,7 @@ No. `fret-host` is an optional shell. Engines embed `fret-core` + `fret-data` + 
 
 ## Native Desktop & Software Rendering
 
-Use `@fret-ui/app` with `fret-host` for launchers, settings and account dialogs, crash reporters, and companion utilities — sharing the exact same `.fret` authoring model, bindings, and headless controls as the HUD and Studio workbench. Enable `fret-host`'s `backend-cpu` feature to rasterize through `softbuffer` on native desktop or Canvas2D on the web (`HostBackend::Auto` falls back to Canvas2D if WebGPU is unavailable).
+Use the App registry with `fret-host` for launchers, settings and account dialogs, crash reporters, and companion utilities. The App registry shares the binding model and headless controls used by the HUD and Studio workbench. Enable `fret-host`'s `backend-cpu` feature to rasterize through `softbuffer` on native desktop or Canvas2D on the web (`HostBackend::Auto` falls back to Canvas2D if WebGPU is unavailable).
 
 [App and Studio registries](registries/README.md) | [Software backend](crates/fret-cpu/README.md) | [CPU host setup](crates/fret-host/README.md#software-rendering)
 
@@ -181,8 +221,9 @@ The root workspace enforces `unsafe_code = "forbid"`. The standalone C ABI crate
 | **Backends & A11y** | `fret-wgpu`, `fret-cpu`, `fret-a11y` | Caller-owned `wgpu` pass integration (optional `vello`), pure-Rust dirty-rect software rasterizer, incremental `AccessKit` projection. |
 | **Optional Shell** | `fret-host` | Standalone `winit` desktop windowing, native accessibility, multi-MIME clipboard, Airspace Firewall, and live hot-reload watcher. |
 | **External Bridges** | `fret-ffi`, `fret-bevy` | C99 packet recording for non-`wgpu` engines, and shared-device `wgpu` integration for Bevy. |
-| **Tooling & Kits** | `fret-syntax`, `fret-lsp`, `fret-bindgen`, `fret-cli`, `fret-test` | Lossless CST parser, IDE language server, static Rust codegen, formatter, conformance CLI, and stateful/golden harness. |
-| **Open Registries** | `@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons` | Production `.fret` skin packages for desktop apps and high-density 3D studio workbenches. |
+| **Language & ABI** | `fret-syntax`, `fret-compiler`, `fret-loader` | Lossless `@fret(1)` parsing, formatting, type checking, package compilation, and binary verification. |
+| **Tooling & Kits** | `fret-lsp`, `fret-bindgen`, `fret-cli`, `fret-test` | IDE language server, static Rust codegen, conformance CLI, and stateful/golden harness. |
+| **Open Registries** | App, Studio, Icons | `.fret` skins for desktop apps and dense 3D workbenches, plus shared icons. |
 
 ---
 

@@ -1,44 +1,48 @@
 @fret(1)
+extern readonly trace_rows: VirtualAdapter<String> = "demo.trace_rows"
 
-extern readonly trace_top: Length = "demo.trace_top"
-
-style (.trace) {
-    height: 26px
-    width: 100%
-    padding-inline: 8px
-    align-items: "center"
-    radius: 4px
-    :hover { bg: #2b425b }
+export tokens TraceTokens as trace {
+    surface: Color = #0e1c2a
+    viewport: Color = #132639
+    hover: Color = #2b425b
+    ink: Color = #dcf1ff
+    muted: Color = #a7c4db
 }
 
-export template Demo {
-    col &terminal {
-        key: "terminal"
-        height: 100%
-        padding: 16px
-        gap: 8px
-        bg: #0e1c2a
-        text("Event trace") { color: #f0f7f8; font-size: 23px; font-weight: 700 }
-        text("10,000 rows · @virtual 32-slot bounded pool") { color: #a7c4db; font-size: 12px }
-        scroll_view &viewport {
-            key: "trace-viewport"
-            flex-grow: 1
-            min-height: 0px
-            width: 100%
-            scroll-axis: "vertical"
-            bg: #132639
-            radius: 6px
-            padding: 6px
-            col &track {
-                key: "trace-track"
-                width: 100%
-                height: 260000px
-                padding-top: trace_top
-                for entry @virtual(adapter: "trace_rows", capacity: 32, overscan: 2) {
-                    row {
-                        class: "trace"
-                        text(entry) { color: #dcf1ff; font-family: "JetBrains Mono"; font-size: 12px }
-                    }
+skin TraceRow {
+    pad_x: 8dp
+    radius: 4dp
+    when .hover && !.disabled { bg: $trace.hover }
+}
+
+export component Demo() {
+    col &terminal(
+        w: .fill,
+        h: .fill,
+        pad: 16dp,
+        gap: 8dp,
+        bg: $trace.surface,
+        color: $trace.ink,
+        line_height: 1.4x,
+    ) {
+        text("Event trace", font_size: 1.4375rem, font_weight: 700, selectable: false)
+        text(
+            "10,000 rows · 32-slot virtual window",
+            font_size: 0.75rem,
+            color: $trace.muted,
+            selectable: false,
+        )
+        scroll_view &viewport(
+            w: .fill,
+            h: 1fr,
+            axis: .y,
+            pad: 6dp,
+            bg: $trace.viewport,
+            radius: 6dp,
+        ) {
+            for entry in @virtual(trace_rows, extent: 26dp, capacity: 32, overscan: 2) {
+                row(w: .fill, h: 26dp, align_y: .center, skin: TraceRow) {
+                    text(entry, w: 1fr, truncate: true, selectable: true)
                 }
             }
         }

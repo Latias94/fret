@@ -1,35 +1,126 @@
 @fret(1)
+@story("studio")
 
-import "@fret-ui/studio/components/inspector_section.fret"
-import "@fret-ui/studio/components/scrub_number.fret"
-import "@fret-ui/studio/components/status_bar.fret"
-import "@fret-ui/studio/components/tool_strip.fret"
-import "@fret-ui/studio/themes/dark.fret"
+export tokens InspectorTokens as studio {
+    surface: Color = #171e29
+    panel: Color = #212c3b
+    control: Color = #29364a
+    hover: Color = #364961
+    active: Color = #344f73
+    border: Color = #64768d
+    ink: Color = #ebf0f8
+    muted: Color = #adbdd3
+    focus: Color = #9ac7ff
+}
 
-theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" }
-theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" }
-theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high_contrast.fret" }
+export theme light for InspectorTokens {
+    surface = #ecf0f5
+    panel = #dce4ee
+    control = #f9fbff
+    hover = #d4e2f4
+    active = #bbd4f3
+    border = #5b718b
+    ink = #17273a
+    muted = #405977
+    focus = #195ca4
+}
 
-state expanded: Bool = true
-state depth: Number = 12.0
-state zoom: Number = 1.0
-state tool: RowKey = "move"
+export theme high_contrast for InspectorTokens {
+    surface = #000
+    panel = #000
+    control = #000
+    hover = #2c2c2c
+    active = #303b51
+    border = #fff
+    ink = #fff
+    muted = #fff
+    focus = #ffdf6b
+}
 
-export template Demo {
-    col &studio_story {
-        key: "studio-story"
-        height: 100%
-        padding: $(space.xl)
-        gap: $(space.md)
-        bg: $(surface.base)
-        text("Scene inspector") { color: $(text.primary); font-family: $(font.ui); font-size: 24px; font-weight: 650 }
-        StatusBar &status_bar(label: "Scene · Orbital Relay", metric: f"Depth {depth}")
-        ToolStrip &tools(tools: [{ id: "move", label: "Move" }, { id: "frame", label: "Frame" }], active_key: tool) {
-            on activate(next) => set tool = next
+struct Tool {
+    id: RowKey
+    label: String
+}
+
+const tools: List<Tool> = [{ id: 1u64, label: "Move" }, { id: 2u64, label: "Frame" }]
+
+skin InspectorControl(selected: Bool = false) {
+    h: clamp(44dp, .fit, 72dp)
+    pad_x: 10dp
+    bg: $studio.control
+    border: { width: 1px, color: $studio.border }
+    radius: 4dp
+    when .hover && !.disabled && !selected { bg: $studio.hover }
+    when selected { bg: $studio.active }
+    when .focus_visible { outline: { width: 2dp, color: $studio.focus } }
+}
+
+component ToolButton(label: String, selected: Bool) wraps headless::Button {
+    event press()
+
+    row(skin: InspectorControl(selected: selected), align_y: .center, a11y_label: label)
+        as export part trigger: Skin<Paint> {
+        text(label, selectable: false)
+    }
+}
+
+component CameraSection(inout! open: Bool) wraps headless::Collapsible {
+    col(w: .fill, gap: 8dp) {
+        row(w: .fill, skin: InspectorControl, align_y: .center, a11y_label: "Camera")
+            as export part trigger: Skin<Paint> {
+            text(open ? "Camera ▾" : "Camera ▸", selectable: false)
         }
-        InspectorSection &camera(label: "Camera", expanded <=> expanded) {
-            ScrubNumber &depth_field(label: "Depth", target <=> depth)
-            ScrubNumber &zoom_field(label: "Zoom", target <=> zoom)
+        frame(w: .fill, pad: 10dp, bg: $studio.panel, radius: 6dp, display: open ? .auto : .none)
+            as export part content: Skin<Paint> {
+            slot
+        }
+    }
+}
+
+component ScrubValue(label: String, inout! value: Number) wraps headless::ScrubNumber {
+    row(w: .fill, skin: InspectorControl, align_y: .center, a11y_label: label)
+        as export part field: Skin<Paint> {
+        text(f"{value:.2}", direction: .ltr, selectable: false)
+    }
+}
+
+export component Demo(is_light: Bool = false) {
+    state expanded: Bool = true
+    state depth: Number = 12.0
+    state zoom: Number = 1.0
+    state active_tool: RowKey = 1u64
+
+    col &inspector(
+        w: .fill,
+        h: .fill,
+        pad: 16dp,
+        gap: 10dp,
+        bg: $studio.surface,
+        color: $studio.ink,
+        line_height: 1.4x,
+    )
+        @theme(
+            apply: $env.prefers_high_contrast ? high_contrast : is_light ? light : InspectorTokens,
+        ) {
+        text("Scene inspector", font_size: 1.5rem, font_weight: 650, selectable: false)
+        row(w: .fill, pad: 8dp, gap: 8dp, align_y: .center, bg: $studio.panel, radius: 4dp) {
+            text("Scene · Orbital Relay", w: 1fr, truncate: true, selectable: false)
+            text(f"Depth {depth:.2}", color: $studio.muted, selectable: true)
+        }
+        flow &tools(dir: .row, wrap: true, gap: 6dp) {
+            for tool in tools key tool.id {
+                ToolButton &tool_button(label: tool.label, selected: tool.id == active_tool) {
+                    on press => set active_tool = tool.id
+                }
+            }
+        }
+        CameraSection &camera(open <=> expanded) {
+            grid(w: .fill, cols: [.fit, 1fr], gap: 8dp, align_y: .center) {
+                text("Depth", color: $studio.muted, selectable: false)
+                ScrubValue &depth_field(label: "Depth", value <=> depth)
+                text("Zoom", color: $studio.muted, selectable: false)
+                ScrubValue &zoom_field(label: "Zoom", value <=> zoom)
+            }
         }
     }
 }
