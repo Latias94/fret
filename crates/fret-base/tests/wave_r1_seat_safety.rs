@@ -553,3 +553,86 @@ fn first_frame_after_seat_retirement_clears_capture_and_pick_projections() {
     assert_eq!(ui.tree.state_attr(slot, "data-picked"), None);
     assert_eq!(ui.tree.state_attr(trigger, "data-capturing"), None);
 }
+
+#[test]
+fn input_capture_binds_secondary_gamepad_button_isolated_from_primary() {
+    let mut ui = Ui::mount(
+        r#"@fret(1)
+        extern binding: String
+        template Main {
+            input_capture {
+                key: "capture"
+                value <=> binding
+                button @part(trigger) { key: "trigger"; width: 100px; height: 32px }
+            }
+        }
+        "#,
+        &[("binding", "Unset".into())],
+    );
+    let trigger = ui.node("trigger");
+    let id = ui.control("capture");
+    assert!(
+        ui.tree
+            .set_focus_for_seat(ui.mount.root(), SECONDARY, trigger)
+    );
+    assert!(ui.dispatch(confirm(SECONDARY)).consumed);
+    assert!(ui.runtime.input_capture_is_armed(id));
+
+    // PRIMARY gamepad button must not disarm or commit SECONDARY's capture.
+    let primary_resp = ui.dispatch(InputEvent::GamepadButton {
+        seat: SeatId::PRIMARY,
+        button: KeyCode::GamepadNorth,
+        pressed: true,
+        repeat: false,
+    });
+    assert!(!primary_resp.consumed);
+    assert!(ui.runtime.input_capture_is_armed(id));
+    assert!(ui.actions().is_empty());
+
+    // SECONDARY release and repeat are swallowed without committing.
+    assert!(
+        ui.dispatch(InputEvent::GamepadButton {
+            seat: SECONDARY,
+            button: KeyCode::GamepadWest,
+            pressed: false,
+            repeat: false,
+        })
+        .consumed
+    );
+    assert!(
+        ui.dispatch(InputEvent::GamepadButton {
+            seat: SECONDARY,
+            button: KeyCode::GamepadWest,
+            pressed: true,
+            repeat: true,
+        })
+        .consumed
+    );
+    assert!(ui.runtime.input_capture_is_armed(id));
+    assert!(ui.actions().is_empty());
+
+    // Fresh SECONDARY press commits "Gamepad(West)" on SECONDARY.
+    let secondary_resp = ui.dispatch(InputEvent::GamepadButton {
+        seat: SECONDARY,
+        button: KeyCode::GamepadWest,
+        pressed: true,
+        repeat: false,
+    });
+    assert!(secondary_resp.consumed);
+    assert_eq!(secondary_resp.seat, SECONDARY);
+    assert!(!ui.runtime.input_capture_is_armed(id));
+    let actions = ui.actions();
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            UiAction::SetPath {
+                phase: EditPhase::Commit,
+                seat,
+                source_kind: ChangeSource::Gamepad,
+                mode: EditMode::Absolute(UiValue::Str(binding)),
+                ..
+            } if *seat == SECONDARY && binding.as_ref() == "Gamepad(West)"
+        )),
+        "expected Gamepad(West) commit on SECONDARY, got {actions:?}"
+    );
+}

@@ -942,8 +942,19 @@ fn state_conflicts<'a>(
             {
                 for next in &next_poses {
                     let Some(state) = prior.positive.iter().find_map(|atom| {
-                        Selector::indicator_label(atom)
-                            .filter(|_| !next.requires(std::slice::from_ref(atom)))
+                        let label = Selector::indicator_label(atom)?;
+                        if next.requires(std::slice::from_ref(atom)) {
+                            return None;
+                        }
+                        if matches!(label, ":selected" | ":checked")
+                            && (next.state("focus-visible")
+                                || next.state("disabled")
+                                || next.state("drag-over")
+                                || (label == ":checked" && next.state("indeterminate")))
+                        {
+                            return None;
+                        }
+                        Some(label)
                     }) else {
                         continue;
                     };

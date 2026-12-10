@@ -436,7 +436,14 @@ fn current_indicator_conflicts_are_reported_only_for_coexisting_interactive_rule
         (":focus-visible", ":active:focus-visible", 0),
         (":selected", ":hover", 1),
         (":selected", ":hover:not(:selected)", 0),
+        (":selected", ":focus-visible", 0),
+        (":selected", ":disabled", 0),
+        (":selected", ":drag-over", 0),
         (":checked", ":hover", 1),
+        (":checked", ":active", 1),
+        (":checked", ":focus-visible", 0),
+        (":checked", ":disabled", 0),
+        (":checked", ":indeterminate:active", 0),
     ] {
         count(
             &format!(

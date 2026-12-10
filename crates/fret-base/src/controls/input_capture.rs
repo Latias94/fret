@@ -270,6 +270,25 @@ impl InputCapture {
                 Self::commit_binding(runtime, tree, store, id, target, label, pointer.source());
                 true
             }
+            InputEvent::GamepadButton {
+                button,
+                pressed: true,
+                repeat: false,
+                ..
+            } if button.is_gamepad() => {
+                let label = format_gamepad_button(button);
+                Self::commit_binding(
+                    runtime,
+                    tree,
+                    store,
+                    id,
+                    target,
+                    label,
+                    ChangeSource::Gamepad,
+                );
+                true
+            }
+            InputEvent::GamepadButton { button, .. } if button.is_gamepad() => true,
             InputEvent::GamepadAxis {
                 axis: axis @ (GamepadAxis::L2 | GamepadAxis::R2),
                 value,
@@ -549,6 +568,24 @@ fn format_key_chord(stroke: &fret_core::input::KeyStroke, allow_modifiers: bool)
         other => out.push_str(&format!("{other:?}")),
     }
     SmolStr::new(out)
+}
+
+fn format_gamepad_button(button: &KeyCode) -> SmolStr {
+    SmolStr::new_inline(match button {
+        KeyCode::GamepadSouth => "Gamepad(South)",
+        KeyCode::GamepadEast => "Gamepad(East)",
+        KeyCode::GamepadWest => "Gamepad(West)",
+        KeyCode::GamepadNorth => "Gamepad(North)",
+        KeyCode::GamepadL1 => "Gamepad(L1)",
+        KeyCode::GamepadR1 => "Gamepad(R1)",
+        KeyCode::GamepadL2 => "Gamepad(L2)",
+        KeyCode::GamepadR2 => "Gamepad(R2)",
+        KeyCode::GamepadStart => "Gamepad(Start)",
+        KeyCode::GamepadSelect => "Gamepad(Select)",
+        KeyCode::GamepadL3 => "Gamepad(L3)",
+        KeyCode::GamepadR3 => "Gamepad(R3)",
+        _ => "Gamepad(Button)",
+    })
 }
 
 fn format_pointer_button(button: PointerButton) -> SmolStr {

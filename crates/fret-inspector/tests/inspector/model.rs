@@ -78,6 +78,9 @@ impl StudioInspector {
                 }
             "#[..]),
             ("@fret-ui/studio/components/workbench_inspector.fret", &include_bytes!("../../../../registries/fret-ui-studio/components/workbench_inspector.fret")[..]),
+            ("@fret-ui/studio/components/workbench_color_picker.fret", &include_bytes!("../../../../registries/fret-ui-studio/components/workbench_color_picker.fret")[..]),
+            ("@fret-ui/studio/components/color_picker_popover.fret", &include_bytes!("../../../../registries/fret-ui-studio/components/color_picker_popover.fret")[..]),
+            ("@fret-ui/studio/components/scrub_number.fret", &include_bytes!("../../../../registries/fret-ui-studio/components/scrub_number.fret")[..]),
             ("@fret-ui/studio/components/property_row.fret", &include_bytes!("../../../../registries/fret-ui-studio/components/property_row.fret")[..]),
             ("@fret-ui/studio/themes/dark.fret", &include_bytes!("../../../../registries/fret-ui-studio/themes/dark.fret")[..]),
             ("@fret-ui/icons/index.fret", &include_bytes!("../../../../registries/fret-ui-icons/index.fret")[..]),
