@@ -7,7 +7,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, PathPrivacy, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_render::Color;
 
@@ -15,7 +15,7 @@ use super::super::Fixture;
 
 #[test]
 fn skin_theme_and_conditions_refresh_existing_parts() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r##"@fret(1)
 extern readonly active: Bool = "active"
 tokens Palette { surface: Color = #000000 }
@@ -41,7 +41,7 @@ export component Main() {
     let mut scene = Fixture::mount(
         &bundle,
         store,
-        OmegaMountOptions {
+        BundleMountOptions {
             extern_paths: &[active],
             ..Default::default()
         },
@@ -76,7 +76,7 @@ export component Main() {
 
 #[test]
 fn secret_text_redacts_semantics_but_keeps_public_relations() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 extern readonly pin: Secret<String> = "pin"
 export component Main() {
@@ -96,7 +96,7 @@ export component Main() {
     let mut scene = Fixture::mount(
         &bundle,
         store,
-        OmegaMountOptions {
+        BundleMountOptions {
             extern_paths: &[pin],
             ..Default::default()
         },
@@ -215,7 +215,7 @@ export component Main() { frame &entry(w: 40px, h: 20px) }
 
 #[test]
 fn authored_enter_policy_commits_a_real_text_draft_to_the_host() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 extern draft: String = "editor.draft"
 export component Main() { text &editor(value <=> draft using .enter, w: 100px, h: 22px) }
@@ -228,7 +228,7 @@ export component Main() { text &editor(value <=> draft using .enter, w: 100px, h
     let mut scene = Fixture::mount(
         &bundle,
         store,
-        OmegaMountOptions {
+        BundleMountOptions {
             extern_paths: &[path],
             ..Default::default()
         },
@@ -275,7 +275,7 @@ export component Main() { text &editor(value <=> draft using .enter, w: 100px, h
 
 #[test]
 fn action_payload_and_cue_reach_separate_runtime_queues() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 action save(value: String) = "editor.save"
 export component Main() {
@@ -287,7 +287,7 @@ export component Main() {
     let mut scene = Fixture::mount(
         &bundle,
         DataStore::new(),
-        OmegaMountOptions {
+        BundleMountOptions {
             actions: &["editor.save"],
             ..Default::default()
         },

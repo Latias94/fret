@@ -6,7 +6,7 @@ use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::{NodeKind, UiTree};
 use fret_data::{
     DataStore, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_loader::MountProfile;
 use support::{evaluate, output_blueprint};
@@ -42,7 +42,7 @@ fn pure_declarations_preserve_nominal_types_and_check_arguments() {
         "fn take(x: Bool) -> Bool = x\nfn wrong() -> Bool = take(abs(true))",
         "component Panel(angle: Angle = 5ms) { row }",
     ] {
-        let result = OmegaBundle::compile_single_module(&format!(
+        let result = FretBundle::compile_single_module(&format!(
             "@fret(1)\n{source}\nexport component Main() {{ row }}"
         ));
         assert!(result.is_err(), "{source}");
@@ -62,7 +62,7 @@ fn pure_and_alias_cycles_and_ambient_reads_are_link_errors() {
         ("fn f() -> Bool = $env.reduced_motion", "E"),
     ] {
         let source = format!("@fret(1)\n{declarations}\nexport component Main() {{ row }}");
-        let error = OmegaBundle::compile_single_module(&source).unwrap_err();
+        let error = FretBundle::compile_single_module(&source).unwrap_err();
         assert!(
             error.diagnostic_code().starts_with(error_code),
             "{source}: {error}"
@@ -142,7 +142,7 @@ export component Main() { text &scaled(f"{n * 2 + bias}") }
     assert_eq!(&source[start as usize..end as usize], "bias");
     let bytes = output.fretb.unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("Pass the offset"));
-    let bundle = OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap();
+    let bundle = FretBundle::from_fretb(&bytes, &MountProfile::default()).unwrap();
     let mut store = DataStore::new();
     let n = store.path("n");
     assert!(store.set(n, 9.into()));
@@ -152,7 +152,7 @@ export component Main() { text &scaled(f"{n * 2 + bias}") }
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[n],
                 ..Default::default()
             },
@@ -168,7 +168,7 @@ export component Main() { text &scaled(f"{n * 2 + bias}") }
 
 #[test]
 fn rich_spans_keep_captures_and_alias_types() {
-    let bundle = OmegaBundle::compile_single_module(r#"@fret(1)
+    let bundle = FretBundle::compile_single_module(r#"@fret(1)
 enum Payload { Text(String) }
 enum Message { Data(Payload), Missing }
 type Incoming = Message

@@ -28,7 +28,7 @@ use taffy::{
 
 use super::cache::{LayoutCache, NO_SLOT, Pool, normalize_available};
 use super::grid::GridStyleRef;
-use super::omega_node::{
+use super::node::{
     BorderBoxConstraints, sanitize_input, sanitize_output, sanitize_overflow, solver_length,
 };
 use super::query::ContainerQueries;
@@ -37,7 +37,7 @@ use super::{CalcLengths, Direction, Display, ScrollMode, ViewportMetrics, calc, 
 use super::{RootSizing, UnitFlags};
 use crate::{
     NodeId, NodeKind,
-    omega::{AxisSizing, ContainerTopology, OmegaNodeFlags, single_cell_track},
+    runtime::{AxisSizing, ContainerTopology, LayoutNodeFlags, single_cell_track},
     semantics::{A11yChange, A11yChanges},
     tree::{
         DenseColumn, KindColumn, release_column,
@@ -372,7 +372,7 @@ impl ResolvedStyles {
             return 0.0;
         };
         calcs.get(node).map_or(0.0, |calcs| {
-            super::omega_node::solver_length(calcs.resolve(id, viewport, basis), non_negative)
+            super::node::solver_length(calcs.resolve(id, viewport, basis), non_negative)
         })
     }
 
@@ -1071,7 +1071,7 @@ impl Solve<'_> {
             || !self
                 .split
                 .flags(node, &self.nodes[node])
-                .contains(OmegaNodeFlags::HAS_DIRECT_SPLIT_LEAD)
+                .contains(LayoutNodeFlags::HAS_DIRECT_SPLIT_LEAD)
         {
             return;
         }
@@ -1146,7 +1146,7 @@ impl Solve<'_> {
         self.split.set_sizing_lead(
             self.nodes,
             node,
-            self.authored.omega_axes(node, self.queries.value(node))[0]
+            self.authored.axis_sizing(node, self.queries.value(node))[0]
                 == Some(AxisSizing::SplitLead),
         );
         let before = self.split.contribution(node, &entry);
@@ -1179,7 +1179,7 @@ impl Solve<'_> {
             changed = true;
             self.project_query_style(node);
             for &child in solver_children(self.children, self.flattened, node) {
-                if self.authored.omega_axes(child, self.queries.value(child)) != [None; 2]
+                if self.authored.axis_sizing(child, self.queries.value(child)) != [None; 2]
                     && self.project_query_style(child)
                 {
                     self.caches.clear(child, &mut self.nodes[child]);
@@ -1218,14 +1218,14 @@ impl Solve<'_> {
         axes
     }
 
-    fn omega_dimensions(
+    fn resolve_axis_dimensions(
         &self,
         node: NodeId,
         style: &Style,
         constraints: &BorderBoxConstraints,
         input: &mut LayoutInput,
     ) -> ([bool; 2], [bool; 2], [bool; 2]) {
-        let sizing = self.authored.omega_axes(node, self.queries.value(node));
+        let sizing = self.authored.axis_sizing(node, self.queries.value(node));
         let parent = self.box_parent(node);
         let parent_axes = self.parent_supplies(node, parent);
         let main = parent
@@ -1655,7 +1655,7 @@ impl LayoutPartialTree for Solve<'_> {
         let calc = |handle, basis| self.resolve_calc_value(handle, basis);
         let mut constraints = BorderBoxConstraints::resolve(style, input, calc);
         let (axes, parent_axes, derived) =
-            self.omega_dimensions(node, style, &constraints, &mut input);
+            self.resolve_axis_dimensions(node, style, &constraints, &mut input);
         if visible && self.queries.is_host(node) {
             let known = [input.known_dimensions.width, input.known_dimensions.height];
             let available = [input.available_space.width, input.available_space.height]
@@ -1696,7 +1696,7 @@ impl LayoutPartialTree for Solve<'_> {
             Some(ContainerTopology::Stack | ContainerTopology::Frame)
         )
         .then(|| {
-            let sizing = self.authored.omega_axes(node, self.queries.value(node));
+            let sizing = self.authored.axis_sizing(node, self.queries.value(node));
             let fallback = [style.size.width, style.size.height].map(|dim| {
                 dim.into_option().map_or(AxisSizing::Auto, |n| {
                     AxisSizing::Fixed(super::Length::Px(n))

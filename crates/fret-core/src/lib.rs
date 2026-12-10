@@ -15,10 +15,10 @@ mod lifecycle;
 #[path = "behaviors/motion/api.rs"]
 mod motion_api;
 pub mod observe;
-pub mod omega;
 pub mod paint;
 mod removals;
 mod resource;
+pub mod runtime;
 pub mod semantics;
 mod spatial;
 mod state;

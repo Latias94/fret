@@ -4,10 +4,9 @@ use fret_core::{
     behaviors::{Layer, LayerKind},
 };
 use fret_data::{
-    DataStore, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
-    parse_blueprint,
+    DataStore, UiValue, parse_blueprint,
     patch::{MountOptions, patch_blueprint},
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_loader::MountProfile;
 
@@ -137,7 +136,7 @@ export component Main() {
 
 #[test]
 fn source_and_abi_v1_focus_policies_install_real_focus_scopes() {
-    let source = OmegaBundle::compile_single_module(FOCUS).unwrap();
+    let source = FretBundle::compile_single_module(FOCUS).unwrap();
     let mut fs = MemoryPackageFs::new();
     fs.insert_text(
         "fret.toml",
@@ -149,7 +148,7 @@ fn source_and_abi_v1_focus_policies_install_real_focus_scopes() {
         .fretb
         .unwrap_or_else(|| panic!("{:#?}", output.diagnostics));
     assert!(bytes.starts_with(&fret_loader::FRETB_MAGIC));
-    let abi = OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap();
+    let abi = FretBundle::from_fretb(&bytes, &MountProfile::default()).unwrap();
 
     for program in [source, abi] {
         let mut tree = UiTree::new();
@@ -161,7 +160,7 @@ fn source_and_abi_v1_focus_policies_install_real_focus_scopes() {
                 "Main",
                 &mut tree,
                 &mut store,
-                OmegaMountOptions {
+                BundleMountOptions {
                     extern_paths: &[extra],
                     ..Default::default()
                 },

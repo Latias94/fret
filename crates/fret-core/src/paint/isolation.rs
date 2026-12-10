@@ -289,7 +289,7 @@ fn text_footprint(tree: &UiTree, id: NodeId, bounds: Rect) -> Option<Rect> {
         return None;
     }
     let authored = tree.text_style(id);
-    let effects = tree.omega_text_effects(id);
+    let effects = tree.text_effects(id);
     let mut footprint = (tree.node_foreground(id).a > 0.0
         || matches!(text, crate::text::TextContent::Rich(_)))
     .then_some(bounds);

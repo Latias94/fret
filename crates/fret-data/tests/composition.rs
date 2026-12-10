@@ -8,18 +8,17 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue,
-    omega::{MountedOmegaBundle, OmegaBundle, OmegaLoadError, OmegaMountOptions},
+    runtime::{BundleError, BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_loader::{EntryPortKind, NominalTypeKind, blake3_64, blake3_128};
 use fret_render::{Color, TextureId};
 
-fn bundle(source: &str) -> OmegaBundle {
-    OmegaBundle::compile_single_module(source).unwrap_or_else(|error| panic!("{error:#?}"))
+fn bundle(source: &str) -> FretBundle {
+    FretBundle::compile_single_module(source).unwrap_or_else(|error| panic!("{error:#?}"))
 }
 
 fn assert_error(source: &str, code: &str, at: &str) {
-    let Err(OmegaLoadError::Compile(diagnostics)) = OmegaBundle::compile_single_module(source)
-    else {
+    let Err(BundleError::Compile(diagnostics)) = FretBundle::compile_single_module(source) else {
         panic!("expected a source diagnostic: {source}");
     };
     assert!(
@@ -38,7 +37,7 @@ fn text(tree: &UiTree, node: fret_core::NodeId) -> &str {
     tree.text_content(node).unwrap().as_str()
 }
 
-fn output<'a>(mount: &'a MountedOmegaBundle, name: &str) -> &'a UiValue {
+fn output<'a>(mount: &'a MountedBundle, name: &str) -> &'a UiValue {
     let port = mount
         .entry_ports()
         .iter()
@@ -87,7 +86,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[outlined, item],
                 actions: &["submit", "rename"],
                 ..Default::default()
@@ -153,16 +152,16 @@ export component Main() {
 const RING: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4H20V20H4Z M8 8H16V16H8Z" fill-rule="evenodd"/></svg>"#;
 const LINE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="5 8 20 10"><path d="M5 8H25 M5 18H25" stroke="black" fill="none" stroke-width="2" stroke-linecap="square" stroke-linejoin="bevel"/></svg>"#;
 
-fn icon_bundle(source: &str) -> OmegaBundle {
+fn icon_bundle(source: &str) -> FretBundle {
     let mut fs = MemoryPackageFs::new();
     fs.insert_text("fret.toml", "[package]\nname = 'icons'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[assets]\ninclude = ['assets/*.svg']\n");
     fs.insert_text("src/main.fret", source);
     fs.insert_text("assets/ring.svg", RING);
     fs.insert_text("assets/line.svg", LINE);
-    OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap()
+    FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap()
 }
 
-fn icon_id(bundle: &OmegaBundle, path: &str, svg: &str) -> u32 {
+fn icon_id(bundle: &FretBundle, path: &str, svg: &str) -> u32 {
     let id = (0..bundle.asset_count())
         .find(|&id| bundle.string(bundle.asset(id).unwrap().path_id) == Some(path))
         .unwrap();
@@ -200,7 +199,7 @@ export component Main() {
     assert!(store.set(use_line, false.into()));
     assert!(store.set(alpha, 0.5.into()));
     let paths = [use_line, alpha];
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         extern_paths: &paths,
         textures: &textures,
         ..Default::default()
@@ -209,7 +208,7 @@ export component Main() {
         .mount("Main", &mut tree, &mut store, options)
         .unwrap();
     let glyph = mount.named_node("glyph").unwrap();
-    let inspect = |tree: &UiTree, mount: &MountedOmegaBundle, id: u32, texture, opacity| {
+    let inspect = |tree: &UiTree, mount: &MountedBundle, id: u32, texture, opacity| {
         assert_eq!(mount.named_node("glyph"), Some(glyph));
         assert_eq!(output(mount, "selected"), &UiValue::U64(u64::from(id)));
         assert_eq!(tree.style(glyph).unwrap().opacity, opacity);
@@ -259,7 +258,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[glyph],
                 textures: &textures,
                 ..Default::default()
@@ -336,7 +335,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[caller],
                 ..Default::default()
             },
@@ -462,7 +461,7 @@ export component Main() wraps headless::AlertDialog {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[open, message],
                 ..Default::default()
             },
@@ -561,7 +560,7 @@ export component Main() {{
                 "Main",
                 &mut tree,
                 &mut store,
-                OmegaMountOptions {
+                BundleMountOptions {
                     extern_paths: &[visible, message],
                     ..Default::default()
                 },
@@ -642,7 +641,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[rows],
                 record_fields: fields,
                 ..Default::default()

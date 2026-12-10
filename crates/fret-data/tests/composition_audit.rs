@@ -5,16 +5,15 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue,
-    omega::{OmegaBundle, OmegaLoadError, OmegaMountOptions},
+    runtime::{BundleError, BundleMountOptions, FretBundle},
 };
 
-fn bundle(source: &str) -> OmegaBundle {
-    OmegaBundle::compile_single_module(source).unwrap_or_else(|error| panic!("{error:#?}"))
+fn bundle(source: &str) -> FretBundle {
+    FretBundle::compile_single_module(source).unwrap_or_else(|error| panic!("{error:#?}"))
 }
 
 fn assert_error(source: &str, code: &str) {
-    let Err(OmegaLoadError::Compile(diagnostics)) = OmegaBundle::compile_single_module(source)
-    else {
+    let Err(BundleError::Compile(diagnostics)) = FretBundle::compile_single_module(source) else {
         panic!("expected a source diagnostic for {source}");
     };
     assert!(
@@ -121,7 +120,7 @@ export component Main() {
     let mut store = DataStore::new();
     let shown = store.path("shown");
     assert!(store.set(shown, false.into()));
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         extern_paths: &[shown],
         ..Default::default()
     };
@@ -187,7 +186,7 @@ export component Main() { Receiver &receiver() { fill body { Projected() } } }
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[shown],
                 ..Default::default()
             },
@@ -247,7 +246,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 actions: &["activate"],
                 ..Default::default()
             },
@@ -419,7 +418,7 @@ export component Main() { Wrapper &editor(value <=> target using .enter) }
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[target],
                 ..Default::default()
             },
@@ -473,7 +472,7 @@ component Receiver(inout! value: Number?) { slider(value <=> value) }
         "Main",
         &mut tree,
         &mut store,
-        OmegaMountOptions {
+        BundleMountOptions {
             extern_paths: &[target],
             ..Default::default()
         },

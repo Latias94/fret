@@ -2,7 +2,7 @@
 
 use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::UiTree;
-use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+use fret_data::runtime::{BundleMountOptions, FretBundle};
 use fret_data::{DataStore, parse_blueprint};
 use fret_render::Color;
 
@@ -36,11 +36,11 @@ export component Card(label: String) { text(label) }
     let bytes = output
         .fretb
         .unwrap_or_else(|| panic!("{:#?}", output.diagnostics));
-    let bundle = OmegaBundle::from_fretb(&bytes, &Default::default()).unwrap();
+    let bundle = FretBundle::from_fretb(&bytes, &Default::default()).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = bundle
-        .mount("Main", &mut tree, &mut store, OmegaMountOptions::default())
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
         .unwrap();
     let content = mount.named_node("content").unwrap();
     assert_eq!(tree.children(content).len(), 1);
@@ -99,7 +99,7 @@ export component Main() {
 export import { Panel, Colors, accent, reveal } from "./presentation.fret"
 "#,
     );
-    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = bundle
@@ -158,7 +158,7 @@ export import { Panel } from "./presentation.fret"
 "#;
     fs.insert_text("src/left.fret", same);
     fs.insert_text("src/right.fret", same);
-    OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
 
     fs.insert_text(
         "src/right.fret",

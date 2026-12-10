@@ -826,7 +826,7 @@ pub(crate) fn registered_types(tags: &[CustomTagSpec]) -> Parsed<Arc<TypeGraph>>
 }
 
 #[cfg(feature = "source")]
-pub(crate) fn omega_types(
+pub(crate) fn bundle_types(
     tags: &[CustomTagSpec],
     source: &crate::UiBlueprint,
     host: &fret_compiler::HostTypes,

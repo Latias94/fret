@@ -1183,7 +1183,7 @@ fn edit(
         PatchOp::UpsertStyle { style } => {
             return Err(invalid(
                 style.span,
-                "Route Ω style edits require recompiling the source document",
+                "Style edits require recompiling the source document",
             )
             .into());
         }

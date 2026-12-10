@@ -8,9 +8,11 @@ use taffy::style::{CalcHandle, Overflow};
 use taffy::{LayoutInput, MaybeResolve, ResolveOrZero};
 
 use super::Direction;
-use super::omega_node::BorderBoxConstraints;
+use super::node::BorderBoxConstraints;
 use super::solve::{LayoutFlags, LayoutNode, LayoutNodes};
-use crate::omega::{OmegaNodeFlags, SplitCachePool, SplitScopeConfig, SplitScopeFrame, css_clamp};
+use crate::runtime::{
+    LayoutNodeFlags, SplitCachePool, SplitScopeConfig, SplitScopeFrame, css_clamp,
+};
 use crate::tree::{DenseColumn, NodeId, release_column};
 use taffy::geometry::Rect as Edges;
 
@@ -78,19 +80,19 @@ impl SplitState {
         self.nodes.is_empty()
     }
 
-    pub(super) fn flags(&self, id: NodeId, layout: &LayoutNode) -> OmegaNodeFlags {
+    pub(super) fn flags(&self, id: NodeId, layout: &LayoutNode) -> LayoutNodeFlags {
         let Some(node) = self.nodes.get(id) else {
-            return OmegaNodeFlags::empty();
+            return LayoutNodeFlags::empty();
         };
-        let mut flags = OmegaNodeFlags::empty();
-        flags.set(OmegaNodeFlags::IS_SPLIT_SCOPE_ROOT, node.scope.is_some());
-        flags.set(OmegaNodeFlags::IS_SPLIT_LEAD, node.is_lead());
+        let mut flags = LayoutNodeFlags::empty();
+        flags.set(LayoutNodeFlags::IS_SPLIT_SCOPE_ROOT, node.scope.is_some());
+        flags.set(LayoutNodeFlags::IS_SPLIT_LEAD, node.is_lead());
         flags.set(
-            OmegaNodeFlags::SUBTREE_HAS_SPLIT_LEAD,
+            LayoutNodeFlags::SUBTREE_HAS_SPLIT_LEAD,
             node.children.subtree != 0,
         );
         flags.set(
-            OmegaNodeFlags::HAS_DIRECT_SPLIT_LEAD,
+            LayoutNodeFlags::HAS_DIRECT_SPLIT_LEAD,
             !layout.contents && node.children.direct != 0,
         );
         flags

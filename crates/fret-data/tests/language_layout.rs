@@ -192,7 +192,7 @@ export component Main() {
 #[test]
 fn image_fit_cascades_into_the_packaged_texture_draw() {
     use fret_compiler::{CompileOptions, MemoryPackageFs};
-    use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+    use fret_data::runtime::{BundleMountOptions, FretBundle};
 
     let mut fs = MemoryPackageFs::new();
     fs.insert_text(
@@ -216,7 +216,7 @@ export component Main() {
         "assets/panel.png",
         include_bytes!("../../../kits/fret-test/tests/goldens/tile.png").to_vec(),
     );
-    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     let texture = TextureId(4);
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
@@ -227,7 +227,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[cropped],
                 textures: &[(bundle.asset(0).unwrap().digest, texture)],
                 ..Default::default()

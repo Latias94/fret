@@ -7,7 +7,7 @@ use fret_core::{
 };
 use fret_data::DataStore;
 use fret_data::i18n::{InputPrompt, L10nRequest, Localizer};
-use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+use fret_data::runtime::{BundleMountOptions, FretBundle};
 
 struct Prompts;
 
@@ -61,7 +61,7 @@ export component Main() {
     rich_text &glossary(rich([span("施放", weight: 700)]))
 }
 "#);
-    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     store.set_localizer(Some(Box::new(Prompts)));
@@ -71,7 +71,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 input_roles: &[("pilot".into(), seat)],
                 ..Default::default()
             },

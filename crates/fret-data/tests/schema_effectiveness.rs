@@ -7,29 +7,29 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue,
-    omega::{MountedOmegaBundle, OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_render::DrawList;
 
 struct Fixture {
     tree: UiTree,
     store: DataStore,
-    mount: MountedOmegaBundle,
+    mount: MountedBundle,
 }
 
 impl Fixture {
     #[track_caller]
     fn new(source: &str) -> Self {
         Self::mount(
-            &OmegaBundle::compile_single_module(source)
+            &FretBundle::compile_single_module(source)
                 .unwrap_or_else(|error| panic!("{error}\n{source}")),
             DataStore::new(),
-            OmegaMountOptions::default(),
+            BundleMountOptions::default(),
         )
     }
 
     #[track_caller]
-    fn mount(bundle: &OmegaBundle, mut store: DataStore, options: OmegaMountOptions<'_>) -> Self {
+    fn mount(bundle: &FretBundle, mut store: DataStore, options: BundleMountOptions<'_>) -> Self {
         let mut tree = UiTree::new();
         let mount = bundle
             .mount("Main", &mut tree, &mut store, options)
@@ -90,7 +90,7 @@ mod schema_effectiveness {
 
 #[test]
 fn frame_rejects_multiple_flow_children() {
-    let error = OmegaBundle::compile_single_module(
+    let error = FretBundle::compile_single_module(
         r#"@fret(1)
 export component Main() { frame { text("a"); text("b") } }
 "#,
@@ -108,7 +108,7 @@ fn invalid_sizes_and_directives_are_rejected_before_mount() {
         ("row @unregistered()", "E108"),
     ] {
         let source = format!("@fret(1)\nexport component Main() {{ {body} }}");
-        let error = OmegaBundle::compile_single_module(&source)
+        let error = FretBundle::compile_single_module(&source)
             .expect_err(&format!("accepted invalid source {body}"));
         assert_eq!(error.diagnostic_code(), code, "{source}\n{error}");
     }

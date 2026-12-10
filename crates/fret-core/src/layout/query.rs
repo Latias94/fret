@@ -294,8 +294,8 @@ impl UiTree {
                 {
                     return Err(TreeError::InvalidContainerQuery);
                 }
-                layout.w = layout.w.map(super::omega_node::sanitize);
-                layout.h = layout.h.map(super::omega_node::sanitize);
+                layout.w = layout.w.map(super::node::sanitize);
+                layout.h = layout.h.map(super::node::sanitize);
             }
             // Mount-time sorting retains author order for updates on the same subscriber.
             let preorder_key = |target| {

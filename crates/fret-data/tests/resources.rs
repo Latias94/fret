@@ -7,7 +7,7 @@ use fret_data::asset::{
     AssetBytes, AssetProvider, AssetRef, AssetStatus, AssetUri, CompositeAssetProvider,
     LoadOutcome, MemoryAssetProvider, load_blueprint_with_policy, poll_asset,
 };
-use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+use fret_data::runtime::{BundleMountOptions, FretBundle};
 use fret_data::{DataStore, MountProfile, ResourceStatus, SandboxPolicy, TextureResolution};
 use fret_loader::blake3_128;
 use fret_render::{Color, DrawCmd, DrawList, TextureId, UvRect};
@@ -44,7 +44,7 @@ export component Main() {
 }
 "#;
     let fs = image_package(source);
-    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     assert_eq!(bundle.asset_count(), 1);
     let asset = bundle.asset(0).unwrap();
     assert_eq!(asset.kind, 2);
@@ -54,7 +54,7 @@ export component Main() {
     for wrong in [r#"row(src: "assets/hero.png")"#, "image(123)"] {
         let fs = image_package(&format!("@fret(1)\nexport component Main() {{ {wrong} }}"));
         let error =
-            OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap_err();
+            FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap_err();
         assert!(error.diagnostic_code().starts_with("E20"), "{error:?}");
     }
 }
@@ -74,7 +74,7 @@ export component Main() { Card(); image("assets/hero.png") }
 export component Card() { row(bg_image: { src: "assets/next.png" }) }
 "#,
     );
-    let bundle = OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     let mut assets: Vec<_> = (0..bundle.asset_count())
         .map(|id| {
             let asset = bundle.asset(id).unwrap();
@@ -425,9 +425,9 @@ fn image_reload_uses_only_the_current_declared_digest_and_keeps_identity() {
 export component Main() { image &thumbnail("assets/hero.png", w: 20px, h: 20px) }
 "#;
     let prior =
-        OmegaBundle::compile_package(&image_package(SOURCE), "", None, &CompileOptions::default())
+        FretBundle::compile_package(&image_package(SOURCE), "", None, &CompileOptions::default())
             .unwrap();
-    let next = OmegaBundle::compile_package(
+    let next = FretBundle::compile_package(
         &image_package(&SOURCE.replace("hero.png", "next.png")),
         "",
         None,
@@ -438,7 +438,7 @@ export component Main() { image &thumbnail("assets/hero.png", w: 20px, h: 20px) 
     let replacement = [(blake3_128(NEXT_IMAGE), TextureId(14))];
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         textures: &hero,
         ..Default::default()
     };
@@ -467,7 +467,7 @@ export component Main() { image &thumbnail("assets/hero.png", w: 20px, h: 20px) 
     extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
     assert!(list.commands().is_empty());
 
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         textures: &replacement,
         ..Default::default()
     };

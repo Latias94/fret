@@ -518,8 +518,8 @@ mod reload_config {
         asset::AssetLoaderConfig,
         expr::{CatalogSignature, LocalizationProfile},
         hot_reload::{LiveBlueprint, ReloadError, ReloadOutcome},
-        omega::{OmegaBundle, OmegaMountOptions},
         patch::{MountedBlueprint, mount_blueprint},
+        runtime::{BundleMountOptions, FretBundle},
     };
 
     const ENTRY: &str = "ui/main.fret";
@@ -667,7 +667,7 @@ mod reload_config {
             .load(&AssetUri::new(ENTRY).unwrap())
     }
 
-    fn localized_package(entry: &str) -> OmegaBundle {
+    fn localized_package(entry: &str) -> FretBundle {
         let mut fs = MemoryPackageFs::new();
         fs.insert_text(
             "fret.toml",
@@ -698,7 +698,7 @@ export component Part() { text(t("part")) }
 export component Extra() { text(t("extra")) }
 "#,
         );
-        OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap()
+        FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap()
     }
 
     #[test]
@@ -718,7 +718,7 @@ export component Main() { text &entry(t("entry")); captions::Part(); ExtraCaptio
 "#,
         );
         let (mut tree, mut store) = (UiTree::new(), DataStore::new());
-        let options = OmegaMountOptions::default();
+        let options = BundleMountOptions::default();
         let mut mount = initial
             .mount("Main", &mut tree, &mut store, options)
             .unwrap();

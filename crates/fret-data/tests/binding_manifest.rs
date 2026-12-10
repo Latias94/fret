@@ -1,22 +1,22 @@
 use fret_core::{ChangeSource, CommitPolicy, EditMode, EditPhase, UiAction, UiTree, ValueEdit};
 use fret_data::{
     DataStore, PathOrigin, UiValue,
-    omega::{MountedOmegaBundle, OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_loader::{EXTERN_FLAG_READONLY, EntryPortKind, ExternSlotDesc, blake3_64};
 
-fn bundle(source: &str) -> OmegaBundle {
-    OmegaBundle::compile_single_module(source).unwrap_or_else(|error| panic!("{error:#?}"))
+fn bundle(source: &str) -> FretBundle {
+    FretBundle::compile_single_module(source).unwrap_or_else(|error| panic!("{error:#?}"))
 }
 
-fn externs(bundle: &OmegaBundle) -> Vec<ExternSlotDesc> {
+fn externs(bundle: &FretBundle) -> Vec<ExternSlotDesc> {
     let bus = bundle.host_bus().unwrap();
     (0..bus.header.extern_count as usize)
         .map(|index| bus.extern_slot(index).unwrap())
         .collect()
 }
 
-fn assert_externs(bundle: &OmegaBundle, expected: &[(&str, u16)]) {
+fn assert_externs(bundle: &FretBundle, expected: &[(&str, u16)]) {
     let actual: Vec<_> = externs(bundle)
         .iter()
         .map(|desc| (desc.key_hash, desc.flags))
@@ -28,7 +28,7 @@ fn assert_externs(bundle: &OmegaBundle, expected: &[(&str, u16)]) {
     assert_eq!(actual, expected);
 }
 
-fn output<'a>(mount: &'a MountedOmegaBundle, name: &str) -> &'a UiValue {
+fn output<'a>(mount: &'a MountedBundle, name: &str) -> &'a UiValue {
     let port = mount
         .entry_ports()
         .iter()
@@ -85,7 +85,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &paths,
                 ..Default::default()
             },
@@ -132,7 +132,7 @@ export component Main() { Wrapper &fields(value <=> caller) }
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[caller, nested],
                 ..Default::default()
             },
@@ -204,7 +204,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &paths,
                 ..Default::default()
             },
@@ -276,7 +276,7 @@ export component Main() {
     assert!(store.set(name, "Original".into()));
     assert!(store.set(visible, false.into()));
     let paths = [name, visible];
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         extern_paths: &paths,
         ..Default::default()
     };
@@ -388,7 +388,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[position, scalar_x],
                 ..Default::default()
             },
@@ -446,7 +446,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[title],
                 ..Default::default()
             },

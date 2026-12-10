@@ -3,8 +3,8 @@ use fret_core::{ChangeSource, CommitPolicy, EditMode, EditPhase, UiTree, ValueEd
 use fret_data::{
     BlueprintDraft, DataStore, MountId, PathPrivacy, SandboxPolicy,
     asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint_with_policy},
-    omega::{MountedOmegaBundle, OmegaArchive, OmegaBundle, OmegaMountOptions},
     parse_blueprint,
+    runtime::{BundleMountOptions, FretBundle, ModArchive, MountedBundle},
 };
 use fret_loader::{BundleRole, MountProfile};
 
@@ -44,25 +44,21 @@ fn compile_mod(source: &str) -> CompileOutput {
     )
 }
 
-fn archive(source: &str, profile: &MountProfile) -> OmegaArchive {
+fn archive(source: &str, profile: &MountProfile) -> ModArchive {
     let output = compile_mod(source);
     let bytes = output
         .fretpak
         .unwrap_or_else(|| panic!("{:#?}", output.diagnostics));
-    OmegaArchive::from_fretpak(&bytes, profile).unwrap()
+    ModArchive::from_fretpak(&bytes, profile).unwrap()
 }
 
-fn mount_host(
-    tree: &mut UiTree,
-    store: &mut DataStore,
-    profile: MountProfile,
-) -> MountedOmegaBundle {
+fn mount_host(tree: &mut UiTree, store: &mut DataStore, profile: MountProfile) -> MountedBundle {
     let title = store.path("host.title");
     let secret = store.path("host.secret");
     assert!(store.set(title, "Trusted HUD".into()));
     assert!(store.set(secret, "Private profile".into()));
     assert!(store.set_privacy(secret, PathPrivacy::Secret));
-    let bundle = OmegaBundle::compile_package(
+    let bundle = FretBundle::compile_package(
         &package("", ">=1.0, <2.0"),
         "host",
         None,
@@ -74,7 +70,7 @@ fn mount_host(
             "Main",
             tree,
             store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 package: Some("host"),
                 extern_paths: &[title, secret],
                 actions: &["host.save"],
@@ -214,12 +210,12 @@ fn mod_profile_rechecks_compositing_before_publishing() {
     let bytes = output
         .fretpak
         .unwrap_or_else(|| panic!("{:?}", output.diagnostics));
-    let candidate = OmegaArchive::from_fretpak(&bytes, &generous).unwrap();
+    let candidate = ModArchive::from_fretpak(&bytes, &generous).unwrap();
     let tight = MountProfile {
         max_mod_blur_radius_dp: 8.0,
         ..generous
     };
-    assert!(OmegaArchive::from_fretpak(&bytes, &tight).is_err());
+    assert!(ModArchive::from_fretpak(&bytes, &tight).is_err());
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut host = mount_host(&mut tree, &mut store, tight);

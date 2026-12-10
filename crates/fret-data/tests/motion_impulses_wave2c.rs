@@ -7,9 +7,9 @@ use fret_core::{
 use fret_data::{
     DataStore, UiValue,
     frame::{SurfaceFrame, SurfaceFrameInput},
-    omega::{OmegaBundle, OmegaMountOptions},
     parse_blueprint,
     patch::{MountOptions, MountedBlueprint, patch_blueprint},
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_loader::MountProfile;
 
@@ -105,11 +105,11 @@ fn choreography_reports_duplicate_empty_and_ambiguous_coverage() {
         "from * -> .B {}\nfrom .A -> * {}",
     ] {
         assert!(
-            OmegaBundle::compile_single_module(&choreography(edges)).is_err(),
+            FretBundle::compile_single_module(&choreography(edges)).is_err(),
             "compiled invalid edge coverage {edges}"
         );
     }
-    OmegaBundle::compile_single_module(&choreography("from .A -> * {}\nfrom * -> .A {}")).unwrap();
+    FretBundle::compile_single_module(&choreography("from .A -> * {}\nfrom * -> .A {}")).unwrap();
 }
 
 fn imported_motion(frames: &str) -> fret_compiler::CompileOutput {
@@ -148,11 +148,11 @@ fn animations_link_local_and_imported_keyframes_through_abi_v1() {
         let bytes = output
             .fretb
             .unwrap_or_else(|| panic!("{:#?}", output.diagnostics));
-        let bundle = OmegaBundle::from_fretb(&bytes, &MountProfile::default()).unwrap();
+        let bundle = FretBundle::from_fretb(&bytes, &MountProfile::default()).unwrap();
         let mut store = DataStore::new();
         let mut tree = UiTree::new();
         let mount = bundle
-            .mount("Main", &mut tree, &mut store, OmegaMountOptions::default())
+            .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
             .unwrap();
         let panel = mount.named_node("panel").unwrap();
         assert_eq!(opacity(&tree, panel), 0.0);
@@ -400,7 +400,7 @@ fn restart_rejects_non_discrete_literals_infinite_iterations_and_exit_phase() {
     ] {
         let source = PULSE.replace("restart: sequence", input);
         assert!(
-            OmegaBundle::compile_single_module(&source).is_err(),
+            FretBundle::compile_single_module(&source).is_err(),
             "compiled {input}"
         );
     }
@@ -420,7 +420,7 @@ export component Main(sequence: {ty}) {{ row {directive} }}
 "#
             );
             assert!(
-                OmegaBundle::compile_single_module(&source).is_err(),
+                FretBundle::compile_single_module(&source).is_err(),
                 "compiled {directive} with {ty}"
             );
         }
@@ -428,7 +428,7 @@ export component Main(sequence: {ty}) {{ row {directive} }}
     for input in ["started", "(started)", "{ made_up: 1 }"] {
         let source = PULSE.replace("restart: sequence", &format!("restart: {input}"));
         assert!(
-            OmegaBundle::compile_single_module(&source).is_err(),
+            FretBundle::compile_single_module(&source).is_err(),
             "compiled {input}"
         );
     }
@@ -447,13 +447,13 @@ export component Main() {
 "#;
     for input in ["1.5", "spacing", "idx", "100ms / 10ms"] {
         assert!(
-            OmegaBundle::compile_single_module(&source.replace("INPUT", input)).is_err(),
+            FretBundle::compile_single_module(&source.replace("INPUT", input)).is_err(),
             "compiled {input}"
         );
     }
     for input in ["idx * 30ms", "spacing ?? 0ms", "300ms / 2"] {
         let candidate = source.replace("INPUT", input);
-        OmegaBundle::compile_single_module(&candidate)
+        FretBundle::compile_single_module(&candidate)
             .unwrap_or_else(|error| panic!("{input}: {error}"));
     }
 }
@@ -811,13 +811,13 @@ fn retiring_a_seat_discards_queued_and_future_focus_requests_for_its_old_route()
     let sequence = store.path("sequence");
     assert!(store.set(sequence, 0_i64.into()));
     let seat = SeatId(2);
-    let mut mount = OmegaBundle::compile_single_module(FOCUS)
+    let mut mount = FretBundle::compile_single_module(FOCUS)
         .unwrap()
         .mount(
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 presentation_seat: seat,
                 extern_paths: &[sequence],
                 ..Default::default()
@@ -865,7 +865,7 @@ fn secret_expressions_cannot_drive_either_impulse() {
             "extern readonly sequence",
             "extern readonly secret sequence",
         );
-        let error = OmegaBundle::compile_single_module(&source).unwrap_err();
+        let error = FretBundle::compile_single_module(&source).unwrap_err();
         assert_eq!(error.diagnostic_code(), "E501", "{error}");
     }
 }

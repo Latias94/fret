@@ -1,4 +1,4 @@
-//! Route Ω portal roots are laid out after their host and placed from settled geometry.
+//! Portal overlay roots are laid out after their host and placed from settled geometry.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use fret_render::{Homography2d, Rect};
@@ -10,7 +10,7 @@ use crate::behaviors::{
     Layer, PlacedLayer, Placement, PlacementAdjustments, PlacementAlign, PlacementSide,
     PlacementTarget, PortalHost, compute_placement,
 };
-use crate::omega::finite_or_zero;
+use crate::runtime::finite_or_zero;
 use crate::tree::{LayerProjection, release_column};
 use crate::{NodeId, SeatId, TreeError, UiTree};
 
@@ -85,20 +85,20 @@ impl Overlays {
 }
 
 impl UiTree {
-    /// Opens a Route Ω overlay on a portal host. Its available space comes from the panel's
+    /// Opens an overlay on a portal host. Its available space comes from the panel's
     /// content box. An unanchored overlay starts at the panel's logical start and top edges.
-    pub fn open_omega_portal(
+    pub fn open_portal_overlay(
         &mut self,
         host: PortalHost,
         layer: Layer,
         anchor: Option<AnchorPlacementSpec>,
     ) -> Result<(), TreeError> {
-        self.open_omega_portal_for_seat(host, layer, anchor, SeatId::PRIMARY)
+        self.open_portal_overlay_for_seat(host, layer, anchor, SeatId::PRIMARY)
     }
 
     /// Opens an overlay portal owned by a specific input seat so seat retirement
     /// closes only that seat's layers.
-    pub fn open_omega_portal_for_seat(
+    pub fn open_portal_overlay_for_seat(
         &mut self,
         host: PortalHost,
         layer: Layer,
@@ -127,7 +127,7 @@ impl UiTree {
         if let Some(anchor) = &mut anchor {
             anchor.offset = anchor
                 .offset
-                .map(|value| super::omega_node::solver_length(value, false));
+                .map(|value| super::node::solver_length(value, false));
         }
         let overlay = Overlay { panel, anchor };
         self.validate_overlay(root, overlay)?;
@@ -175,19 +175,19 @@ impl UiTree {
         Ok(())
     }
 
-    pub(crate) fn has_omega_portal(&self, root: NodeId) -> bool {
+    pub(crate) fn has_portal_overlay(&self, root: NodeId) -> bool {
         self.layout.overlays.get(root).is_some()
     }
 
-    pub(crate) fn has_anchored_omega_portal(&self, root: NodeId) -> bool {
-        self.omega_anchor_target(root).is_some()
+    pub(crate) fn has_anchored_portal_overlay(&self, root: NodeId) -> bool {
+        self.portal_anchor_target(root).is_some()
     }
 
-    pub(crate) fn omega_anchor_target(&self, root: NodeId) -> Option<NodeId> {
+    pub(crate) fn portal_anchor_target(&self, root: NodeId) -> Option<NodeId> {
         Some(self.layout.overlays.get(root)?.anchor?.target)
     }
 
-    pub(crate) fn omega_anchor_is_live(&self, root: NodeId) -> bool {
+    pub(crate) fn portal_anchor_is_live(&self, root: NodeId) -> bool {
         self.layout
             .overlays
             .get(root)
@@ -200,11 +200,11 @@ impl UiTree {
             })
     }
 
-    pub(crate) fn forget_omega_portal(&mut self, root: NodeId) {
+    pub(crate) fn forget_portal_overlay(&mut self, root: NodeId) {
         self.layout.overlays.remove(root);
     }
 
-    pub(super) fn place_omega_portal(
+    pub(super) fn place_portal_overlay(
         &mut self,
         root: NodeId,
         overlay: Overlay,

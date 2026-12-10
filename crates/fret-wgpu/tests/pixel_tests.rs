@@ -14,8 +14,8 @@ mod glyph_effects;
 mod glyph_weight;
 #[path = "support/layers.rs"]
 mod layers;
-#[path = "support/omega_paint.rs"]
-mod omega_paint;
+#[path = "support/paint_slots.rs"]
+mod paint_slots;
 #[path = "support/production_ratchets.rs"]
 mod production_ratchets;
 #[path = "support/projective_clipping.rs"]

@@ -146,10 +146,12 @@ impl GridTrack {
     pub(super) fn resolve(
         &self,
         context: LengthContext<'_>,
-        omega: bool,
+        explicit_grid: bool,
     ) -> GridTemplateComponent<String> {
         match self {
-            Self::Single(track) => GridTemplateComponent::Single(track.resolve(context, omega)),
+            Self::Single(track) => {
+                GridTemplateComponent::Single(track.resolve(context, explicit_grid))
+            }
             Self::Repeat {
                 count,
                 tracks,
@@ -162,7 +164,7 @@ impl GridTrack {
                 },
                 tracks: tracks
                     .iter()
-                    .map(|track| track.resolve(context, omega))
+                    .map(|track| track.resolve(context, explicit_grid))
                     .collect(),
                 line_names: if line_names.len() == tracks.len() + 1 {
                     line_names.clone()
@@ -197,7 +199,7 @@ impl GridTrack {
 }
 
 impl TrackSize {
-    fn omega_min(self) -> GridMin {
+    fn explicit_grid_min(self) -> GridMin {
         match (self.min, self.max) {
             (GridMin::Length(Length::Auto), GridMax::Fraction(_)) => {
                 GridMin::Length(Length::Px(0.0))
@@ -206,10 +208,18 @@ impl TrackSize {
         }
     }
 
-    pub(super) fn resolve(self, context: LengthContext<'_>, omega: bool) -> TrackSizingFunction {
+    pub(super) fn resolve(
+        self,
+        context: LengthContext<'_>,
+        explicit_grid: bool,
+    ) -> TrackSizingFunction {
         use GridMax as Max;
         use GridMin as Min;
-        let min = match if omega { self.omega_min() } else { self.min } {
+        let min = match if explicit_grid {
+            self.explicit_grid_min()
+        } else {
+            self.min
+        } {
             Min::Length(value) => MinTrackSizingFunction::from(value.dimension(context)),
             Min::MinContent => MinTrackSizingFunction::min_content(),
             Min::MaxContent => MinTrackSizingFunction::max_content(),
@@ -217,7 +227,7 @@ impl TrackSize {
         let max = match self.max {
             Max::Length(value) => MaxTrackSizingFunction::from(value.dimension(context)),
             Max::Fraction(value) => {
-                MaxTrackSizingFunction::fr(super::omega_node::solver_length(value, true))
+                MaxTrackSizingFunction::fr(super::node::solver_length(value, true))
             }
             Max::MinContent => MaxTrackSizingFunction::min_content(),
             Max::MaxContent => MaxTrackSizingFunction::max_content(),
@@ -244,7 +254,7 @@ impl TrackSize {
     }
 }
 
-pub(super) fn omega_grid_tracks(tracks: &[GridTrack]) -> impl Iterator<Item = &GridTrack> {
+pub(super) fn bounded_grid_tracks(tracks: &[GridTrack]) -> impl Iterator<Item = &GridTrack> {
     let mut remaining = 64_usize;
     tracks.iter().map_while(move |track| {
         remaining = remaining.checked_sub(track.explicit_track_count()?)?;
@@ -474,7 +484,7 @@ const fn solver_cell_track(track: TrackSize) -> [GridTemplateComponent<String>; 
 pub(super) fn cell_template(
     track: &'static [TrackSize],
 ) -> &'static [GridTemplateComponent<String>] {
-    use crate::omega::{
+    use crate::runtime::{
         AUTO_TRACK_SLICE, CLAMPED_FIT_TRACK_SLICE, FR1_TRACK_SLICE, MINMAX_ZERO_FR1_TRACK_SLICE,
     };
     const HUG: &[GridTemplateComponent<String>] = &solver_cell_track(AUTO_TRACK_SLICE[0]);
@@ -652,67 +662,66 @@ pub(super) fn supplied_axes(
     let Some(grid) = styles.grid_style(parent) else {
         return [false; 2];
     };
-    let definite =
-        |tracks: &[GridTrack], placement: Option<&Line<GridPlacement<String>>>| {
-            let line = |line: &GridPlacement<String>| match line {
-                GridPlacement::Line(index) if *index > 0 => Some(*index as usize - 1),
-                _ => None,
-            };
-            let span = |length| usize::from(length).max(1);
-            let bounds = match placement {
-                None
-                | Some(Line {
-                    start: GridPlacement::Auto,
-                    end: GridPlacement::Auto,
-                }) if auto_fits => None,
-                Some(placement) => Some(match (line(&placement.start), line(&placement.end)) {
-                    (Some(start), Some(end)) => {
-                        (start.min(end), start.max(end).max(start.min(end) + 1))
-                    }
-                    (Some(start), None) => (
-                        start,
-                        start
-                            + match placement.end {
-                                GridPlacement::Span(n) => span(n),
-                                _ => 1,
-                            },
-                    ),
-                    (None, Some(end)) => {
-                        let span = match placement.start {
+    let definite = |tracks: &[GridTrack], placement: Option<&Line<GridPlacement<String>>>| {
+        let line = |line: &GridPlacement<String>| match line {
+            GridPlacement::Line(index) if *index > 0 => Some(*index as usize - 1),
+            _ => None,
+        };
+        let span = |length| usize::from(length).max(1);
+        let bounds = match placement {
+            None
+            | Some(Line {
+                start: GridPlacement::Auto,
+                end: GridPlacement::Auto,
+            }) if auto_fits => None,
+            Some(placement) => Some(match (line(&placement.start), line(&placement.end)) {
+                (Some(start), Some(end)) => {
+                    (start.min(end), start.max(end).max(start.min(end) + 1))
+                }
+                (Some(start), None) => (
+                    start,
+                    start
+                        + match placement.end {
                             GridPlacement::Span(n) => span(n),
                             _ => 1,
-                        };
-                        let Some(start) = end.checked_sub(span) else {
-                            return false;
-                        };
-                        (start, end)
-                    }
-                    _ => return false,
-                }),
-                None => return false,
+                        },
+                ),
+                (None, Some(end)) => {
+                    let span = match placement.start {
+                        GridPlacement::Span(n) => span(n),
+                        _ => 1,
+                    };
+                    let Some(start) = end.checked_sub(span) else {
+                        return false;
+                    };
+                    (start, end)
+                }
+                _ => return false,
+            }),
+            None => return false,
+        };
+        let (start, end) = bounds.unwrap_or((0, usize::MAX));
+        let is_length = |length: Length| {
+            !matches!(
+                length,
+                Length::Auto | Length::MinContent | Length::MaxContent
+            )
+        };
+        let mut offset = 0;
+        for entry in bounded_grid_tracks(tracks) {
+            let (sizes, count) = match entry {
+                GridTrack::Single(size) => (core::slice::from_ref(size), 1),
+                GridTrack::Repeat {
+                    tracks,
+                    count: RepetitionCount::Count(count),
+                    ..
+                } => (tracks.as_slice(), usize::from(*count)),
+                GridTrack::Repeat { .. } => return false,
             };
-            let (start, end) = bounds.unwrap_or((0, usize::MAX));
-            let is_length = |length: Length| {
-                !matches!(
-                    length,
-                    Length::Auto | Length::MinContent | Length::MaxContent
-                )
-            };
-            let mut offset = 0;
-            for entry in omega_grid_tracks(tracks) {
-                let (sizes, count) = match entry {
-                    GridTrack::Single(size) => (core::slice::from_ref(size), 1),
-                    GridTrack::Repeat {
-                        tracks,
-                        count: RepetitionCount::Count(count),
-                        ..
-                    } => (tracks.as_slice(), usize::from(*count)),
-                    GridTrack::Repeat { .. } => return false,
-                };
-                let limit = offset + sizes.len() * count;
-                if !(start.max(offset)..end.min(limit)).all(|index| {
+            let limit = offset + sizes.len() * count;
+            if !(start.max(offset)..end.min(limit)).all(|index| {
                     sizes.get((index - offset) % sizes.len()).is_some_and(|track| {
-                    matches!(track.omega_min(), GridMin::Length(length) if is_length(length))
+                    matches!(track.explicit_grid_min(), GridMin::Length(length) if is_length(length))
                         && match track.max {
                             GridMax::Length(length) => is_length(length),
                             GridMax::Fraction(_) => true,
@@ -722,13 +731,13 @@ pub(super) fn supplied_axes(
                 }) {
                     return false;
                 }
-                if limit >= end {
-                    return true;
-                }
-                offset = limit;
+            if limit >= end {
+                return true;
             }
-            bounds.is_none() && offset > 0
-        };
+            offset = limit;
+        }
+        bounds.is_none() && offset > 0
+    };
     [
         axes[0] && definite(&grid.grid_template_columns, styles.grid_column(child)),
         axes[1] && definite(&grid.grid_template_rows, styles.grid_row(child)),

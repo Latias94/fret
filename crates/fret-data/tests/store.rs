@@ -1295,7 +1295,7 @@ fn inspection_writes_keep_the_inferred_kind_and_computed_values_read_only() {
 }
 
 #[test]
-fn inspection_writes_publish_typed_lengths_to_route_omega() {
+fn inspection_writes_publish_typed_lengths_to_mounted_bundle() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let width = store.path("width");

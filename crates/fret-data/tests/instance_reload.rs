@@ -71,7 +71,7 @@ export component Main() {
 
 #[test]
 fn visual_from_rejects_skin_attachments_and_non_handle_targets() {
-    use fret_data::omega::OmegaBundle;
+    use fret_data::runtime::FretBundle;
 
     let invalid = [
         r#"@fret(1)
@@ -85,7 +85,7 @@ export component Main() { row @visual_from(source, .selected) }
     ];
     for source in invalid {
         assert!(
-            OmegaBundle::compile_single_module(source).is_err(),
+            FretBundle::compile_single_module(source).is_err(),
             "{source}"
         );
     }

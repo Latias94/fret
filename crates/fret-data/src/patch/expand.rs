@@ -153,8 +153,8 @@ impl Node {
 
 impl CompiledModule {
     #[cfg(feature = "source")]
-    pub(crate) fn omega_bundle(&self) -> Option<&crate::omega::OmegaBundle> {
-        self.omega.as_ref()
+    pub(crate) fn bundle(&self) -> Option<&crate::runtime::FretBundle> {
+        self.bundle.as_ref()
     }
 
     fn index_declarations(&mut self, source: &UiBlueprint, validate: bool) -> Result<()> {
@@ -257,7 +257,7 @@ impl CompiledModule {
 
     pub(super) fn entry_template_name(&self, name: &str) -> Option<&str> {
         #[cfg(feature = "source")]
-        if self.omega.is_some() {
+        if self.bundle.is_some() {
             let root = self
                 .source
                 .compilation
@@ -316,19 +316,22 @@ impl CompiledModule {
             )?;
             Span::default().ensure(
                 sandbox.is_none(),
-                "Route Ω App source mounting cannot enforce a blueprint sandbox policy",
+                "An App bundle mount cannot enforce a blueprint sandbox policy",
             )?;
-            let omega = crate::omega::OmegaBundle::from_fretb(
+            let bundle = crate::runtime::FretBundle::from_fretb(
                 &compilation.bytes,
                 &fret_loader::MountProfile::default(),
             )
             .map_err(|error| invalid(Span::default(), error.to_string()))?;
-            let type_tables =
-                crate::lowering::types::omega_types(custom_tags, &source, &compilation.host_types)?;
+            let type_tables = crate::lowering::types::bundle_types(
+                custom_tags,
+                &source,
+                &compilation.host_types,
+            )?;
             return Ok(Self {
                 source,
                 custom_tags: custom_tags.to_vec(),
-                omega: Some(omega),
+                bundle: Some(bundle),
                 type_tables,
                 ..Self::default()
             });
@@ -464,7 +467,7 @@ impl CompiledModule {
                             .and_then(crate::action_wire::WireCodec::named),
                         nullable: node.prop("@nullable").is_some(),
                         linked: program.type_tables.get(node.span),
-                        omega: None,
+                        bundle_type: None,
                     };
                     let previous = program.externs.get(node.name()?);
                     node.span.ensure(

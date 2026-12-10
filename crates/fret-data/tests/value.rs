@@ -134,9 +134,9 @@ fn unsigned_wire_values_and_keys_round_trip_without_narrowing() {
 #[test]
 fn keyed_rows_reuse_exact_unsigned_identities_after_reload_reorders_them() {
     use fret_core::UiTree;
-    use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+    use fret_data::runtime::{BundleMountOptions, FretBundle};
 
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 extern readonly rows: List<u64>
 export component Main() {
@@ -153,7 +153,7 @@ export component Main() {
     let values = [u64::MAX, u64::MAX - 1, i64::MAX as u64 + 1].map(UiValue::U64);
     assert!(store.set(rows, values.to_vec().into()));
     let paths = [rows];
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         extern_paths: &paths,
         ..Default::default()
     };
@@ -218,9 +218,9 @@ export component Main() { text &label(f"{count}") }
 #[test]
 fn eager_loop_position_keeps_its_own_binding_when_the_item_is_discarded() {
     use fret_core::UiTree;
-    use fret_data::omega::OmegaBundle;
+    use fret_data::runtime::FretBundle;
 
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 const labels: List<String> = ["alpha", "beta"]
 export component Main() {

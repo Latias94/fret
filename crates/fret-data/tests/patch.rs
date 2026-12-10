@@ -77,7 +77,7 @@ state pending: Int = 7; export component Main() { text("replacement") }"#,
 fn material_parameter_layouts_and_render_slots_share_one_compiled_bundle() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let bundle = fret_data::omega::OmegaBundle::compile_single_module(
+    let bundle = fret_data::runtime::FretBundle::compile_single_module(
         r#"@fret(1)
 export component Main() {
     frame @material("mesh_one", params: { vertices: 48 })
@@ -1324,7 +1324,7 @@ export component Main() {
     assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
 }
 
-fn localized_bundle(source: &str, english: &str, arabic: &str) -> fret_data::omega::OmegaBundle {
+fn localized_bundle(source: &str, english: &str, arabic: &str) -> fret_data::runtime::FretBundle {
     use fret_compiler::{CompileOptions, MemoryPackageFs};
     let mut fs = MemoryPackageFs::new();
     fs.insert_text(
@@ -1343,7 +1343,7 @@ locales = ["ar"]
     fs.insert_text("main.fret", source);
     fs.insert_text("locales/en.ftl", english);
     fs.insert_text("locales/ar.ftl", arabic);
-    fret_data::omega::OmegaBundle::compile_package(&fs, "", None, &CompileOptions::default())
+    fret_data::runtime::FretBundle::compile_package(&fs, "", None, &CompileOptions::default())
         .unwrap()
 }
 
@@ -1380,7 +1380,7 @@ export component Main() { text(f"[{t("title", args: {label: label})}]") }
             "Main",
             &mut tree,
             &mut store,
-            fret_data::omega::OmegaMountOptions {
+            fret_data::runtime::BundleMountOptions {
                 extern_paths: &[label],
                 ..Default::default()
             },
@@ -1612,7 +1612,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            fret_data::omega::OmegaMountOptions {
+            fret_data::runtime::BundleMountOptions {
                 extern_paths: &[contrast.id()],
                 ..Default::default()
             },

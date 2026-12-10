@@ -1,6 +1,6 @@
 use fret_core::{ChangeSource, EventKind, UiAction, UiTree};
 use fret_data::blueprint::{BlueprintManifest, parse_blueprint, parse_blueprint_with_file_id};
-use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+use fret_data::runtime::{BundleMountOptions, FretBundle};
 use fret_data::{DataStore, UiValue};
 
 fn action_names(manifest: &BlueprintManifest) -> Vec<&str> {
@@ -375,7 +375,7 @@ export component Main() { if false { Form() } }
     assert!(manifest.write_paths.is_empty());
     let module = blueprint.compile(&[]).unwrap();
     let descriptor = module.action_descriptor("editor.save").unwrap();
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     for admitted in [false, true] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -387,7 +387,7 @@ export component Main() { if false { Form() } }
                 "Main",
                 &mut tree,
                 &mut store,
-                OmegaMountOptions {
+                BundleMountOptions {
                     extern_paths: &[caption],
                     actions,
                     ..Default::default()

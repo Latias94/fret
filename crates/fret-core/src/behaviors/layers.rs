@@ -1274,7 +1274,7 @@ impl UiTree {
             ..
         } = self.layers.open.remove(index);
         self.layers.portals.remove(&root);
-        self.forget_omega_portal(root);
+        self.forget_portal_overlay(root);
         if let Some(scope) = self
             .layer_mount(root)
             .and_then(|owner| self.layers.mounts.get_mut(&owner))
@@ -2138,7 +2138,7 @@ impl UiTree {
                             .flatten(),
                         self.scope_layer_parent(entry.layer.root),
                         self.portal_parent(entry.layer.root),
-                        self.omega_anchor_target(entry.layer.root),
+                        self.portal_anchor_target(entry.layer.root),
                         Some(entry.surface),
                     ]
                     .into_iter()
@@ -2188,7 +2188,7 @@ impl UiTree {
                 ([
                     opener_bound.then_some(layer.anchor).flatten(),
                     opener_bound.then(|| layer.placement_anchor()).flatten(),
-                    self.omega_anchor_target(layer.root),
+                    self.portal_anchor_target(layer.root),
                     self.scope_layer_parent(layer.root),
                     opener_bound
                         .then(|| {

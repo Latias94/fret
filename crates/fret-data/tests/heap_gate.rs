@@ -258,7 +258,7 @@ fn mounted_authored_tree_heap() {
     let full_after_layout = tree_after_layout + retained_outside_tree;
     assert!(tree_before_layout > 0 && tree_after_layout > 0);
     println!(
-        "Omega 10,000-node heap: tree_before={tree_before_layout}, tree_after={tree_after_layout}, mounted={mounted_release_bytes}, store={store_release_bytes}, module={module_release_bytes}, full_before={full_before_layout}, full_after={full_after_layout}"
+        "10,000-node bundle heap: tree_before={tree_before_layout}, tree_after={tree_after_layout}, mounted={mounted_release_bytes}, store={store_release_bytes}, module={module_release_bytes}, full_before={full_before_layout}, full_after={full_after_layout}"
     );
     if cfg!(target_pointer_width = "64") {
         // The full-mount budgets allow less than 8 B/node above the arm64 macOS

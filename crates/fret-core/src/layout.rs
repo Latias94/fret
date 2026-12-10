@@ -15,9 +15,9 @@ use taffy::style::{CalcHandle, Contain, Dimension, LengthPercentage, LengthPerce
 use taffy::{AvailableSpace as SolverSpace, FlexDirection as SolverFlexDirection};
 use taffy::{MaybeResolve, compute_leaf_layout, compute_root_layout};
 
-pub use crate::omega::{AxisSizing, ContainerTopology, DisplayMode, LayoutAxis};
-use crate::omega::{
-    OmegaNodeFlags, SplitScopeConfig, finalize_child_placement, finite_non_negative,
+pub use crate::runtime::{AxisSizing, ContainerTopology, DisplayMode, LayoutAxis};
+use crate::runtime::{
+    LayoutNodeFlags, SplitScopeConfig, finalize_child_placement, finite_non_negative,
     project_axis_to_taffy,
 };
 use crate::semantics::{A11yChanges, SemanticsNode, SemanticsRole};
@@ -26,8 +26,8 @@ use crate::text::{
     TextStyle, TextVerticalAlign,
 };
 use crate::tree::{
-    DirtyFlags, KindColumn, NodeId, NodeKind, NodeLinks, UiTree, accessors,
-    omega_theme::OmegaTheme, records, release_column, style::StyleColumns,
+    DirtyFlags, KindColumn, NodeId, NodeKind, NodeLinks, UiTree, accessors, records,
+    release_column, style::StyleColumns, theme_scope::ThemeScopes,
 };
 use crate::{
     OccupantId, SurfaceMapping,
@@ -133,9 +133,9 @@ mod geometry;
 mod grid;
 pub(crate) use grid::{parse_auto_tracks, parse_grid_placement, parse_grid_tracks};
 pub mod logical_axis;
-mod omega_node;
-use omega_node::ParentPlacement;
-pub(crate) use omega_node::SizingSlots;
+mod node;
+use node::ParentPlacement;
+pub(crate) use node::SizingSlots;
 mod query;
 use query::ContainerQueries;
 pub use query::{
@@ -415,14 +415,14 @@ impl RootSizing {
                         Dimension::auto()
                     }
                 },
-                |px| Dimension::length(omega_node::solver_length(px, true)),
+                |px| Dimension::length(node::solver_length(px, true)),
             )
         });
         let resolve_limit = |limit: LengthPercentageAuto, available: Option<f32>| {
             limit
                 .maybe_resolve(available, &calc)
                 .map_or_else(LengthPercentageAuto::auto, |px| {
-                    LengthPercentageAuto::length(omega_node::solver_length(px, true))
+                    LengthPercentageAuto::length(node::solver_length(px, true))
                 })
         };
         style.min_size = style.min_size.zip_map(basis, resolve_limit);
@@ -617,7 +617,7 @@ impl UiTree {
             styles: &self.styles,
             lexical: (&self.links, &self.child_lists),
             text_units: |id| {
-                text_relative_units(id, &self.text_styles, &self.omega_theme, &self.links)
+                text_relative_units(id, &self.text_styles, &self.theme_scopes, &self.links)
             },
             viewport: metrics,
             scope: &scope,
@@ -830,7 +830,7 @@ impl Length {
         if !self.is_finite() {
             return automatic;
         }
-        let clamp = |value: f32| omega_node::solver_length(value, non_negative);
+        let clamp = |value: f32| node::solver_length(value, non_negative);
         let LengthContext {
             viewport: view,
             direction,
@@ -918,7 +918,7 @@ impl StyleColumns {
         fret_render::BorderWidths(widths.map(|width| width.unwrap_or(uniform)))
     }
 
-    fn omega_axes(&self, id: NodeId, query: ContainerQueryLayout) -> [Option<AxisSizing>; 2] {
+    fn axis_sizing(&self, id: NodeId, query: ContainerQueryLayout) -> [Option<AxisSizing>; 2] {
         let axes = self.sizing.get(id);
         let axes = [query.w.or(axes[0]), query.h.or(axes[1])];
         if self.flags[id].topology.is_none() && axes == [None; 2] {
@@ -938,7 +938,7 @@ impl StyleColumns {
         self.aspect_ratio(id)
             .copied()
             .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
-            .map(|ratio| ratio.clamp(omega_node::LIMIT.recip(), omega_node::LIMIT))
+            .map(|ratio| ratio.clamp(node::LIMIT.recip(), node::LIMIT))
     }
 
     fn flex_axis(&self, id: NodeId, query: ContainerQueryLayout) -> FlexDirection {
@@ -1053,10 +1053,10 @@ impl StyleColumns {
             topology,
             Some(ContainerTopology::Frame | ContainerTopology::Stack)
         );
-        let omega_grid = topology == Some(ContainerTopology::Grid);
+        let explicit_grid = topology == Some(ContainerTopology::Grid);
         let tracks = |tracks: &[GridTrack]| {
-            if omega_grid {
-                grid::omega_grid_tracks(tracks)
+            if explicit_grid {
+                grid::bounded_grid_tracks(tracks)
                     .map(|track| track.resolve(context, true))
                     .collect()
             } else {
@@ -1069,7 +1069,7 @@ impl StyleColumns {
         let auto_tracks = |tracks: &[TrackSize]| {
             tracks
                 .iter()
-                .map(|track| track.resolve(context, omega_grid))
+                .map(|track| track.resolve(context, explicit_grid))
                 .collect()
         };
         let grid = if cell { None } else { self.grid_style(id) };
@@ -1085,8 +1085,8 @@ impl StyleColumns {
         let [left, right, top, bottom] = self
             .layout_border(id, direction)
             .0
-            .map(|px| omega_node::solver_length(px, true));
-        let axes = self.omega_axes(id, query);
+            .map(|px| node::solver_length(px, true));
+        let axes = self.axis_sizing(id, query);
         let ratio = self.layout_aspect_ratio(id);
         let ratio_axis = [0, 1].map(|axis| {
             ratio.is_some()
@@ -1099,7 +1099,7 @@ impl StyleColumns {
             min_size,
             max_size,
             // Flex and grid read the child's ratio before calling compute_child_layout.
-            // For a Route Ω derived axis, let that callback supply its clamped size.
+            // Let that callback supply the clamped size of an aspect-ratio-derived axis.
             aspect_ratio: ratio.filter(|_| !ratio_axis.contains(&true)),
             contain,
             display: match flags.display_for_query(query.display) {
@@ -1120,8 +1120,8 @@ impl StyleColumns {
                     }
                 })
                 .to_taffy(),
-            flex_grow: omega_node::solver_length(layout.flex_grow, true),
-            flex_shrink: omega_node::solver_length(
+            flex_grow: node::solver_length(layout.flex_grow, true),
+            flex_shrink: node::solver_length(
                 if layout.flex_shrink.is_finite() {
                     layout.flex_shrink
                 } else {
@@ -1258,7 +1258,7 @@ impl StyleColumns {
                 }
             }
         }
-        style.flex_grow = omega_node::solver_length(style.flex_grow, true);
+        style.flex_grow = node::solver_length(style.flex_grow, true);
         if let Some(place) = parent.topology.and_then(|topology| {
             finalize_child_placement(
                 topology,
@@ -1339,7 +1339,7 @@ struct LeafSources<'a> {
     kinds: &'a KindColumn,
     links: &'a SlotMap<NodeId, NodeLinks>,
     styles: &'a SparseSecondaryMap<NodeId, TextStyle>,
-    theme: &'a OmegaTheme,
+    theme: &'a ThemeScopes,
     alignment: &'a SparseSecondaryMap<NodeId, TextVerticalAlign>,
     edits: &'a SparseSecondaryMap<NodeId, TextEditState>,
     semantics: &'a SparseSecondaryMap<NodeId, SemanticsNode>,
@@ -1409,7 +1409,7 @@ impl LeafSources<'_> {
                 })
             });
             first_line = line;
-            size.map(|extent| omega_node::solver_length(extent, true))
+            size.map(|extent| node::solver_length(extent, true))
         };
         let mut output = compute_leaf_layout(input, style, calc, intrinsic);
         if self.baselines
@@ -1883,7 +1883,8 @@ impl LayoutState {
                 self.split.set_sizing_lead(
                     &self.nodes,
                     id,
-                    styles.omega_axes(id, self.queries.value(id))[0] == Some(AxisSizing::SplitLead),
+                    styles.axis_sizing(id, self.queries.value(id))[0]
+                        == Some(AxisSizing::SplitLead),
                 );
             }
             let entry = &mut self.nodes[id];
@@ -2030,7 +2031,7 @@ impl LayoutState {
         if direction_changed {
             self.direction_revision = self.direction_revision.wrapping_add(1);
         }
-        if styles.has_omega_layout() || !self.parent_placements.is_empty() {
+        if styles.has_topology_or_axis_sizing() || !self.parent_placements.is_empty() {
             stack.extend(pending.iter().filter_map(|(&node, work)| {
                 (work.style && scope.includes(nodes, node)).then_some(node)
             }));
@@ -2053,7 +2054,8 @@ impl LayoutState {
                         if styles.flags[child].display() != Display::None
                             && (placement.is_cell()
                                 || old.is_some_and(ParentPlacement::is_cell)
-                                || styles.omega_axes(child, self.queries.value(child)) != [None; 2])
+                                || styles.axis_sizing(child, self.queries.value(child))
+                                    != [None; 2])
                         {
                             pending.entry(child).or_default().style = true;
                         }
@@ -2269,7 +2271,7 @@ impl LayoutState {
 }
 
 impl UiTree {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn resolved_layout_direction_for_surface(&self, surface: Option<NodeId>) -> Direction {
         surface
             .and_then(|id| self.layout.surfaces.get(id))
@@ -2301,11 +2303,11 @@ impl UiTree {
         Ok(())
     }
 
-    pub(crate) fn layout_split_flags(&self, id: NodeId) -> OmegaNodeFlags {
+    pub(crate) fn layout_split_flags(&self, id: NodeId) -> LayoutNodeFlags {
         self.layout
             .nodes
             .get(id)
-            .map_or_else(OmegaNodeFlags::empty, |entry| {
+            .map_or_else(LayoutNodeFlags::empty, |entry| {
                 self.layout.split.flags(id, entry)
             })
     }
@@ -2436,10 +2438,10 @@ impl UiTree {
             .unwrap_or_else(|| ViewportMetrics::new([0.0; 2]));
         viewport.root_font_size = font_size;
         let style = self
-            .omega_theme
+            .theme_scopes
             .resolve_text_style(id, &self.links, viewport, style);
         let style = self.kinds.resolve_text_leaf(id, style);
-        let style = self.resolve_omega_text_paint(id, style);
+        let style = self.resolve_text_paint(id, style);
         (bounds, style)
     }
 
@@ -2979,7 +2981,7 @@ fn text_leaf_measure<'a>(
 fn text_relative_units(
     id: NodeId,
     authored: &SparseSecondaryMap<NodeId, TextStyle>,
-    theme: &OmegaTheme,
+    theme: &ThemeScopes,
     links: &SlotMap<NodeId, NodeLinks>,
 ) -> UnitFlags {
     let [rem, viewport] = theme.text_relative_lengths(id, links);
@@ -3006,7 +3008,7 @@ fn check_leaf_measurements(
         kinds: &tree.kinds,
         links: &tree.links,
         styles: &tree.text_styles,
-        theme: &tree.omega_theme,
+        theme: &tree.theme_scopes,
         alignment: &tree.text_alignments,
         edits: &tree.text_edits,
         semantics: &tree.semantics,
@@ -3060,8 +3062,8 @@ fn layout_surface(
         tree.reap_portals();
         let [width, height] = metrics.size;
         let view = Rect::new(0.0, 0.0, width, height);
-        visit_omega_overlays(tree, scope, |tree, root, overlay| {
-            if tree.place_omega_portal(root, overlay, view).is_none() {
+        visit_portal_overlays(tree, scope, |tree, root, overlay| {
+            if tree.place_portal_overlay(root, overlay, view).is_none() {
                 tree.clear_overlay_placement(root);
             }
         });
@@ -3092,7 +3094,9 @@ fn layout_surface(
     let resize = layout.sync(LayoutSyncArgs {
         styles: &tree.styles,
         lexical: (&tree.links, &tree.child_lists),
-        text_units: |id| text_relative_units(id, &tree.text_styles, &tree.omega_theme, &tree.links),
+        text_units: |id| {
+            text_relative_units(id, &tree.text_styles, &tree.theme_scopes, &tree.links)
+        },
         viewport: metrics,
         scope,
         previous,
@@ -3111,7 +3115,7 @@ fn layout_surface(
     let mut enclosing_roots = smallvec::SmallVec::<[NodeId; 4]>::new();
     for &root in &candidates {
         let nodes = &tree.layout.nodes;
-        if tree.has_omega_portal(root)
+        if tree.has_portal_overlay(root)
             || !scope.includes(nodes, root)
             || has_enclosing_solve(nodes, root, &candidates)
         {
@@ -3268,7 +3272,7 @@ fn layout_overlays(
 ) -> (bool, bool) {
     let mut solved = false;
     let mut changed = false;
-    visit_omega_overlays(tree, scope, |tree, root, overlay| {
+    visit_portal_overlays(tree, scope, |tree, root, overlay| {
         let Some(inner) = tree.local_content_bounds(overlay.panel) else {
             return;
         };
@@ -3288,14 +3292,14 @@ fn layout_overlays(
             changed = true;
             tree.invalidate_affines();
         }
-        if tree.place_omega_portal(root, overlay, view).is_none() {
+        if tree.place_portal_overlay(root, overlay, view).is_none() {
             tree.clear_overlay_placement(root);
         }
     });
     (solved, changed)
 }
 
-fn visit_omega_overlays(
+fn visit_portal_overlays(
     tree: &mut UiTree,
     scope: &LayoutScope,
     mut visit: impl FnMut(&mut UiTree, NodeId, overlay::Overlay),
@@ -3379,7 +3383,7 @@ fn solve_layout_root(
         kinds: &tree.kinds,
         links: &tree.links,
         styles: &tree.text_styles,
-        theme: &tree.omega_theme,
+        theme: &tree.theme_scopes,
         alignment: &tree.text_alignments,
         edits: &tree.text_edits,
         semantics: &tree.semantics,
@@ -3425,8 +3429,7 @@ fn solve_layout_root(
         (RootSizing::Surface, None) => (viewport.map(SolverSpace::Definite), None),
     };
     if let Some(inner) = overlay {
-        available =
-            inner.map(|value| SolverSpace::Definite(omega_node::solver_length(value, true)));
+        available = inner.map(|value| SolverSpace::Definite(node::solver_length(value, true)));
     }
     if parent.is_none() && resolved.set_split_width(root, nodes[root].style, None) {
         caches.clear(root, &mut nodes[root]);
@@ -3442,9 +3445,7 @@ fn solve_layout_root(
     }
     let contained = caches.contained.get(root).copied();
     let available = available.map(|axis| match axis {
-        SolverSpace::Definite(value) => {
-            SolverSpace::Definite(omega_node::solver_length(value, true))
-        }
+        SolverSpace::Definite(value) => SolverSpace::Definite(node::solver_length(value, true)),
         axis => axis,
     });
     let mut gutter_changes = FxHashMap::default();

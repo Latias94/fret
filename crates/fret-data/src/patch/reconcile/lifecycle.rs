@@ -28,18 +28,18 @@ impl MountedBlueprint {
             };
         }
         #[cfg(feature = "source")]
-        if self.omega.is_some() {
+        if self.mounted_bundle.is_some() {
             let stats = tree.defer_observer_invalidations(|tree| {
                 let derived = store.evaluate_derived(tree);
                 let stats = self.flush_changes(tree, store, derived);
-                self.refresh_omega(tree, store);
+                self.refresh_bundle(tree, store);
                 store.settle_focus_requests(tree, Some(tree.interaction_root(self.root)));
                 stats
             });
             tree.flush_observer_invalidations();
             return self
-                .omega_projection_error()
-                .map_or(Ok(stats), |error| Err(self.omega_error(error)));
+                .bundle_projection_error()
+                .map_or(Ok(stats), |error| Err(self.bundle_error(error)));
         }
         let themes = self.next_theme_stack(
             &self.program,
@@ -95,9 +95,9 @@ impl MountedBlueprint {
     pub(super) fn retire_handle(&mut self, tree: &mut UiTree) {
         #[cfg(feature = "source")]
         {
-            self.omega = None;
-            self.omega_nodes.clear();
-            self.omega_projection_error = None;
+            self.mounted_bundle = None;
+            self.bundle_nodes.clear();
+            self.bundle_projection_error = None;
         }
         self.decorators.clear();
         let root = std::mem::take(&mut self.root);

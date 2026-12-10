@@ -135,17 +135,17 @@ fn read_delta(bytes: &mut impl Iterator<Item = u8>) -> Option<u32> {
     None
 }
 
-/// Compiles a self-contained `@fret(1)` document using the Route Ω compiler.
+/// Compiles a self-contained `@fret(1)` document using `fret-compiler`.
 pub fn parse_blueprint(source: &str) -> Parsed<UiBlueprint> {
     parse_blueprint_document(source, 0)
 }
 
-/// Compiles a Route Ω document and assigns its diagnostics to `file_id`.
+/// Compiles an `@fret(1)` document and assigns its diagnostics to `file_id`.
 pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlueprint> {
     parse_blueprint_document(source, file_id)
 }
 
-/// Compiles a Route Ω document and retains the authored component names and byte spans.
+/// Compiles an `@fret(1)` document and retains the authored component names and byte spans.
 pub fn parse_blueprint_document(source: &str, file_id: u32) -> Parsed<UiBlueprint> {
     const ENTRY: &str = "src/blueprint.fret";
     let snapshot = Arc::new(SourceSnapshot::anonymous(source));
@@ -224,7 +224,7 @@ pub(crate) fn finish_compilation<'a>(
     let bytes = output.fretb.ok_or_else(|| {
         invalid(
             SourceSpan::default(),
-            "compiler did not emit a Route Ω App bundle",
+            "compiler did not emit an ABI v1 App bundle",
         )
     })?;
     Ok(SourceCompilation {
@@ -268,7 +268,10 @@ pub(crate) fn source_metadata(
     }
     let root = parse.root();
     let Some(module) = ast::Module::cast(root) else {
-        return Err(invalid(SourceSpan::default(), "expected a Route Ω module"));
+        return Err(invalid(
+            SourceSpan::default(),
+            "expected an @fret(1) module",
+        ));
     };
     let mut declarations = Vec::new();
     for item in module.items() {
@@ -489,7 +492,7 @@ export component Main() { text &label(title) }
         );
         assert!(store.set(title, "Updated".into()));
         store.flush_mounts(&mut tree, [&mut mounted]).unwrap();
-        assert!(mounted.omega_projection_error().is_none());
+        assert!(mounted.bundle_projection_error().is_none());
         assert_eq!(
             tree.text_content(label).map(|text| text.as_str()),
             Some("Updated")

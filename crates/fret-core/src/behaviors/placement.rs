@@ -370,7 +370,7 @@ impl UiTree {
 
     // Select the side using the initial size once, then constrain a single final solve.
     pub(crate) fn layer_fit(&self, root: NodeId) -> Option<LayerFit> {
-        if self.has_omega_portal(root) {
+        if self.has_portal_overlay(root) {
             return None;
         }
         let entry = self.layers.open_layer(root)?;

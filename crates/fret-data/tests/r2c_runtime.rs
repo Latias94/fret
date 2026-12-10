@@ -6,7 +6,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, PathPrivacy, SurfaceEnvironment, UiValue,
-    omega::{OmegaBundle, OmegaMountOptions},
+    runtime::{BundleMountOptions, FretBundle},
 };
 
 #[test]
@@ -23,7 +23,7 @@ export component Main() {
     }
 }
 "#;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let divisor = store.path("divisor");
@@ -35,7 +35,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[divisor, opened],
                 ..Default::default()
             },
@@ -68,14 +68,14 @@ fn secret_inputs_cannot_control_operations_or_public_presence() {
         let source = format!(
             "@fret(1)\nextern readonly hidden: Secret<Bool>\nstate published: Bool = false\naction publish()\nexport component Main() {{ {body} }}"
         );
-        let error = OmegaBundle::compile_single_module(&source).unwrap_err();
+        let error = FretBundle::compile_single_module(&source).unwrap_err();
         assert_eq!(error.diagnostic_code(), "E501", "{body}: {error}");
     }
 }
 
 #[test]
 fn hdr_colors_keep_linear_channels_and_live_surface_headroom() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r#"@fret(1)
 export component Main() { row &light(bg: linear_rgba(2.0 * $env.hdr_headroom, 0.5, 1.0, 1.0)) }
 "#,
@@ -102,12 +102,12 @@ fn rejected_reload_does_not_reacquire_a_retired_host_node_or_restore_public_read
 extern readonly caption: String
 export component Main() { col &panel { text &label(caption) } }
 "#;
-    let initial = OmegaBundle::compile_single_module(source).unwrap();
+    let initial = FretBundle::compile_single_module(source).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let caption = store.path("caption");
     assert!(store.set(caption, "visible".into()));
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         extern_paths: &[caption],
         ..Default::default()
     };

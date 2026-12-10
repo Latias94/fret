@@ -588,7 +588,7 @@ impl CompiledModule {
             ));
         }
         #[cfg(feature = "source")]
-        if self.omega.is_some() {
+        if self.bundle.is_some() {
             let mut manifest = self.document_manifest();
             let root = self
                 .source
@@ -612,7 +612,7 @@ impl CompiledModule {
 
     #[cfg(feature = "source")]
     pub(super) fn document_manifest(&self) -> BlueprintManifest {
-        if self.omega.is_some() {
+        if self.bundle.is_some() {
             return crate::blueprint::source_compile::document_capabilities(&self.source);
         }
         let root = self.templates.get("Main").and_then(Template::index);
@@ -625,7 +625,7 @@ impl CompiledModule {
     /// Describes every compiled template, its default invocation, and all global declarations.
     pub fn manifest_all(&self) -> Result<BlueprintManifest, crate::BlueprintError> {
         #[cfg(feature = "source")]
-        if self.omega.is_some() {
+        if self.bundle.is_some() {
             return Ok(self.document_manifest());
         }
         Ok(self.describe(0..self.manifest.bodies.len(), ManifestScope::Document))

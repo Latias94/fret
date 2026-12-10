@@ -407,15 +407,15 @@ macro_rules! parse_enum {
 
 pub(crate) use parse_enum;
 
+mod exit;
 mod mod_runtime;
 mod node;
-mod omega_exit;
-mod omega_paint;
-mod omega_text;
-pub(crate) mod omega_theme;
+mod paint_slots;
+mod text_scratch;
+pub(crate) mod theme_scope;
 pub use mod_runtime::{ModFrameDiagnostic, ModFrameUsage, ModRuntimeId};
-pub use omega_paint::ThemedBackground;
-pub use omega_theme::{ThemeLayoutProperty, ThemeMetricValue, ThemeScopeDiff};
+pub use paint_slots::ThemedBackground;
+pub use theme_scope::{ThemeLayoutProperty, ThemeMetricValue, ThemeScopeDiff};
 pub(crate) mod style;
 pub use node::NodeMut;
 use style::StyleColumns;
@@ -545,7 +545,7 @@ fn slot_index(id: NodeId) -> usize {
 pub(crate) struct KindColumn {
     indices: DenseColumn<u32>,
     payloads: Vec<(NodeId, NodeKind)>,
-    omega_text: SparseSecondaryMap<NodeId, omega_text::OmegaTextLeaf>,
+    text_leaves: SparseSecondaryMap<NodeId, text_scratch::TextLeaf>,
 }
 
 impl KindColumn {
@@ -572,7 +572,7 @@ impl KindColumn {
     }
 
     fn remove(&mut self, id: NodeId) {
-        self.omega_text.remove(id);
+        self.text_leaves.remove(id);
         if let Some(row) = self.row(id) {
             self.indices[id] = u32::MAX;
             self.payloads.swap_remove(row);
@@ -737,15 +737,15 @@ tree_columns! {
         pub(crate) control_semantic_feedback: SparseSecondaryMap<NodeId, crate::semantics::SemanticFeedback>,
         control_display: SparseSecondaryMap<NodeId, Display>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
-        omega_backgrounds: SparseSecondaryMap<NodeId, ThemedBackground>,
-        omega_frozen_backgrounds: SparseSecondaryMap<NodeId, omega_paint::FrozenBackground>,
+        themed_backgrounds: SparseSecondaryMap<NodeId, ThemedBackground>,
+        frozen_backgrounds: SparseSecondaryMap<NodeId, paint_slots::FrozenBackground>,
     }
     sets { pub(crate) pseudo_dirty, pub(crate) state_attr_dirty, pub(crate) finished_editing, pub(crate) text_effect_nodes, anim_frame_requests, }
     fields {
         pub(crate) links: SlotMap<NodeId, NodeLinks>,
-        frame_scratch: crate::omega::FrameScratchBytes,
-        pub(crate) omega_theme: omega_theme::OmegaTheme,
-        exit_snapshots: omega_exit::ExitSnapshots,
+        frame_scratch: crate::runtime::FrameScratchBytes,
+        pub(crate) theme_scopes: theme_scope::ThemeScopes,
+        exit_snapshots: exit::ExitSnapshots,
         dirty: DenseColumn<(Dirty, u32)>,
         dirty_queue: Vec<NodeId>,
         pub(crate) state_attr_names: crate::state::StateAttrNames,
@@ -770,7 +770,7 @@ tree_columns! {
         pub(crate) occupants: OccupantTable,
         pub(crate) dirty_visuals: bool,
         mod_runtime: mod_runtime::ModRuntime,
-        omega_paint: omega_paint::OmegaPaint,
+        paint_slots: paint_slots::PaintSlots,
     }
     groups {
         pub(crate) styles: StyleColumns,
@@ -1190,7 +1190,7 @@ impl UiTree {
         self.invalidate_affines();
         self.state_parent_changed(child, state_parent);
         self.children_changed(old.into_iter().chain(parent));
-        self.refresh_omega_theme_subtree(child);
+        self.refresh_theme_subtree_if_used(child);
         self.mark_dirty(child, Dirty::ALL);
         let masked = |id| self.text_presentation(id).is_masked();
         if !self.semantics.is_empty() && old.is_some_and(masked) != parent.is_some_and(masked) {
@@ -1246,7 +1246,7 @@ impl UiTree {
             self.motion.remove(curr);
             self.invalidate_exit(curr);
             self.forget_exit_presentation(curr);
-            self.remove_omega_theme_node(curr);
+            self.remove_node_theme(curr);
             self.stop_scroll_motion(curr);
             self.layout.remove(curr);
             self.spatial.remove(curr);
@@ -1506,7 +1506,7 @@ impl UiTree {
                 }
             }
             if was_text && !is_text {
-                self.kinds.omega_text.remove(id);
+                self.kinds.text_leaves.remove(id);
             }
             let mut flags = PAINT_A11Y;
             flags.set(Dirty::LAYOUT, was_text || is_text);
@@ -1599,7 +1599,7 @@ impl UiTree {
     pub(crate) fn publish_query_display(
         &mut self,
         id: NodeId,
-        display: Option<crate::omega::DisplayMode>,
+        display: Option<crate::runtime::DisplayMode>,
     ) {
         if self.kind(id).is_none() || self.is_exiting_snapshot(id) {
             return;

@@ -1,6 +1,6 @@
 use fret_core::layout::{AxisSizing, LayoutPass, Length, ViewportMetrics};
 use fret_core::{NodeId, UiTree};
-use fret_data::omega::{OmegaBundle, OmegaMountOptions};
+use fret_data::runtime::{BundleMountOptions, FretBundle};
 use fret_data::{DataStore, SurfaceEnvironment, UiValue};
 use fret_render::Color;
 
@@ -14,7 +14,7 @@ const GREEN: Color = Color::from_linear(0.0, 1.0, 0.0, 1.0);
 
 #[test]
 fn contrast_alias_resolves_after_inherited_theme_overrides() {
-    let bundle = OmegaBundle::compile_single_module(r##"@fret(1)
+    let bundle = FretBundle::compile_single_module(r##"@fret(1)
 tokens Palette {
     accent: Color = #000000
     paint: Color = #ffffff
@@ -37,7 +37,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[cool],
                 ..Default::default()
             },
@@ -62,7 +62,7 @@ export component Main() {
 
 #[test]
 fn state_initializers_read_tokens_in_their_component_entry_scope() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r##"@fret(1)
 tokens Palette { ink: Color = #000000 }
 theme warm for Palette { ink = #ff0000 }
@@ -94,7 +94,7 @@ export component Main() {
 
 #[test]
 fn switching_sibling_themes_updates_only_their_lexical_readers() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r##"@fret(1)
 tokens Palette { accent: Color = #000000 }
 theme warm for Palette { accent = #ff0000 }
@@ -124,7 +124,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &paths,
                 ..Default::default()
             },
@@ -157,7 +157,7 @@ export component Main() {
 
 #[test]
 fn portals_and_slots_follow_lexical_themes_across_mount_parents() {
-    let bundle = OmegaBundle::compile_single_module(r##"@fret(1)
+    let bundle = FretBundle::compile_single_module(r##"@fret(1)
 tokens Palette { accent: Color = #000000; span: Length = 36px }
 theme caller for Palette { accent = #ff0000; span = 28px }
 theme callee for Palette extends caller { accent = #00ff00 }
@@ -192,7 +192,7 @@ export component Main() {
             "Main",
             &mut tree,
             &mut store,
-            OmegaMountOptions {
+            BundleMountOptions {
                 extern_paths: &[highlight],
                 ..Default::default()
             },
@@ -239,7 +239,7 @@ export component Main() {
 
 #[test]
 fn contrast_and_view_scale_stay_surface_local_with_explicit_density() {
-    let bundle = OmegaBundle::compile_single_module(
+    let bundle = FretBundle::compile_single_module(
         r##"@fret(1)
 tokens Palette { ink: Color = #202020 }
 theme contrast for Palette { ink = #ffffff }
@@ -269,7 +269,7 @@ export component Dense() { col @theme(apply: compact) { Controls() } }
                     entry,
                     &mut tree,
                     &mut store,
-                    OmegaMountOptions {
+                    BundleMountOptions {
                         environment: Some(environment(scale, high_contrast)),
                         ..Default::default()
                     },
@@ -327,7 +327,7 @@ export component Main() {
     }
 }
 "##;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let (mut tree, mut store) = (UiTree::new(), DataStore::new());
     let rows = store.path("rows");
     let row = |id: i64, bright: bool| UiValue::List([id.into(), bright.into()].into());
@@ -335,7 +335,7 @@ export component Main() {
         assert!(store.set(rows, UiValue::List(values.into())));
     };
     populate(&mut store, vec![row(1, false), row(2, true)]);
-    let options = OmegaMountOptions {
+    let options = BundleMountOptions {
         extern_paths: &[rows],
         ..Default::default()
     };
@@ -351,7 +351,7 @@ export component Main() {
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.children(list), [second, first]);
     let revised =
-        OmegaBundle::compile_single_module(&format!("// Leading source text.\n{source}")).unwrap();
+        FretBundle::compile_single_module(&format!("// Leading source text.\n{source}")).unwrap();
     mount
         .reload(&revised, "Main", &mut tree, &mut store, options)
         .unwrap();
@@ -383,9 +383,9 @@ export component Main() {
     col @theme(apply: parent) { row &swatch(bg: $Palette.accent) @theme(apply: local) }
 }
 "##;
-    let bundle = OmegaBundle::compile_single_module(source).unwrap();
+    let bundle = FretBundle::compile_single_module(source).unwrap();
     let (mut tree, mut store) = (UiTree::new(), DataStore::new());
-    let options = OmegaMountOptions::default();
+    let options = BundleMountOptions::default();
     let mut mount = bundle
         .mount("Main", &mut tree, &mut store, options)
         .unwrap();
@@ -393,12 +393,12 @@ export component Main() {
     assert_eq!(background(&tree, swatch), Color::BLACK);
 
     let cyclic = source.replace("accent = #000000", "accent = $Palette.accent");
-    let error = OmegaBundle::compile_single_module(&cyclic).unwrap_err();
+    let error = FretBundle::compile_single_module(&cyclic).unwrap_err();
     assert!(error.to_string().contains("cycl"), "{error:?}");
     assert_eq!(background(&tree, swatch), Color::BLACK);
 
     let revised =
-        OmegaBundle::compile_single_module(&source.replace(" @theme(apply: local)", "")).unwrap();
+        FretBundle::compile_single_module(&source.replace(" @theme(apply: local)", "")).unwrap();
     mount
         .reload(&revised, "Main", &mut tree, &mut store, options)
         .unwrap();

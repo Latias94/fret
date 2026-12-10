@@ -41,10 +41,10 @@ impl LengthContext<'_> {
         if expr.percent {
             LengthPercentage::calc(CalcHandle::from_bits(
                 (u64::from(node_index(node)) << 32)
-                    | u64::from(crate::omega::encode_calc_handle(id.0, non_negative)),
+                    | u64::from(crate::runtime::encode_calc_handle(id.0, non_negative)),
             ))
         } else {
-            LengthPercentage::length(super::omega_node::solver_length(
+            LengthPercentage::length(super::node::solver_length(
                 expr.resolve(self.viewport, 0.0),
                 non_negative,
             ))
@@ -58,7 +58,7 @@ pub(super) fn node_index(node: NodeId) -> u32 {
 
 pub(super) fn decode(handle: CalcHandle) -> Option<(u32, CalcId, bool)> {
     let bits = handle.to_bits();
-    let (non_negative, index) = crate::omega::decode_calc_handle(bits as u32)?;
+    let (non_negative, index) = crate::runtime::decode_calc_handle(bits as u32)?;
     Some(((bits >> 32) as u32, CalcId(index as u32), non_negative))
 }
 
@@ -183,7 +183,7 @@ impl CalcLengths {
             index
         } else {
             let index = self.0.len();
-            if index > crate::omega::CALC_POOL_INDEX_MASK as usize {
+            if index > crate::runtime::CALC_POOL_INDEX_MASK as usize {
                 return None;
             }
             self.0.push(Some(Arc::new(expr)));

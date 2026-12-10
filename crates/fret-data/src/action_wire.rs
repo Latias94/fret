@@ -481,10 +481,10 @@ pub enum ActionWireError {
 }
 
 impl CompiledModule {
-    /// Looks up the compiler's ABI descriptor for a named Route Ω host action.
+    /// Looks up the compiler's ABI descriptor for a named host action.
     #[cfg(feature = "source")]
     pub fn action_descriptor(&self, name: &str) -> Option<fret_loader::ActionDesc> {
-        let bus = self.omega_bundle()?.host_bus()?;
+        let bus = self.bundle()?.host_bus()?;
         let hash = fret_loader::blake3_64(name.as_bytes());
         (0..bus.header.action_count as usize)
             .find_map(|index| bus.action(index).filter(|action| action.key_hash == hash))
@@ -495,7 +495,7 @@ impl CompiledModule {
     /// declaration order, and presentation do not participate.
     pub fn host_schema_hash(&self) -> u64 {
         #[cfg(feature = "source")]
-        if let Some(bundle) = self.omega_bundle() {
+        if let Some(bundle) = self.bundle() {
             let hash = bundle.header().binding_hash;
             return u64::from_le_bytes(hash[..8].try_into().expect("eight hash bytes"));
         }
