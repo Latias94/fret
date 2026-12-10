@@ -1,0 +1,42 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { ActionPromptChip } from "./combat_vitals.fret"
+
+export enum PromptDevice { Keyboard, Gamepad }
+
+export struct PromptBinding {
+    id: RowKey
+    action_label: String
+    keyboard: String
+    gamepad: String
+}
+
+export component PromptLegend(
+    prompts: List<PromptBinding> = [],
+    label: String = "Controls",
+    device: PromptDevice = .Keyboard,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    flow &legend(
+        dir: .row,
+        wrap: true,
+        w: .fill,
+        distribute: .center,
+        gap: $GameTokens.space_sm * $GameViewportTokens.scale,
+        pad: $GameTokens.space_xs * $GameViewportTokens.scale,
+        hit: .none,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint> {
+        for prompt in prompts key prompt.id {
+            let glyph = device == .Gamepad ? prompt.gamepad : prompt.keyboard
+            if glyph != "" {
+                ActionPromptChip(glyph: glyph, action_label: prompt.action_label)
+            }
+        }
+    }
+}

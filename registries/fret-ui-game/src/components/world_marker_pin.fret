@@ -1,0 +1,42 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudTypography } from "./primitives.fret"
+
+import { Faction, faction_ink } from "./scoreboard.fret"
+
+export component WorldMarkerPin(
+    label: String = "Objective",
+    distance: String = "",
+    faction: Faction = .Neutral,
+    offscreen: Bool = false,
+    occluded: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    col &pin(
+        skin: HudTypography,
+        pad_x: $GameTokens.space_sm * $GameViewportTokens.scale,
+        pad_y: $GameTokens.space_xs * $GameViewportTokens.scale,
+        gap: 2dp * $GameViewportTokens.scale,
+        align_x: .center,
+        bg: $GameTokens.panel,
+        border: {
+            width: $GameTokens.outline_width,
+            color: offscreen ? $GameTokens.accent : faction_ink(faction),
+        },
+        radius: $GameTokens.radius,
+        opacity: occluded ? 0.4 : 1.0,
+        hit: .none,
+        role: .group,
+        a11y_label: distance == "" ? label : f"{label} {distance}",
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        text(label, truncate: true, font_weight: 600, selectable: false)
+        if distance != "" {
+            text(distance, color: $GameTokens.muted, font_numeric: .tabular, selectable: false)
+                as export part distance: Skin<Paint, Typography>
+        }
+    }
+}

@@ -1,0 +1,88 @@
+@fret(1)
+import { GameTokens, GameViewportTokens, HudActionSkin } from "@fret_ui/game"
+
+export struct TransferSlotItem {
+    id: RowKey;
+    label: String
+}
+
+export struct TransferIntent {
+    from: RowKey;
+    to: RowKey
+}
+
+skin TransferSlotSkin {
+    ...HudActionSkin
+    bg: $GameTokens.panel
+    when .dragging {
+        bg: $GameTokens.band
+        border_color: $GameTokens.accent
+    }
+    when .drop_target { outline: { width: $GameTokens.focus_width, color: $GameTokens.accent } }
+}
+
+component TransferGrid(
+    enabled: Bool,
+    wrap: Bool,
+    label: String,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    event pickup(RowKey)
+    event transfer(from: RowKey, to: RowKey)
+    event cancel(RowKey)
+
+    flow(
+        dir: .row,
+        enabled: enabled,
+        wrap: wrap,
+        gap: $GameTokens.space_sm * $GameViewportTokens.scale,
+        role: .grid,
+        a11y_label: label,
+        ...root,
+    ) {
+        slot {}
+    }
+}
+
+export component InventoryTransfer(
+    slots: List<TransferSlotItem> = [],
+    enabled: Bool = true,
+    wrap: Bool = true,
+    label: String = "Inventory",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::SlotTransfer {
+    event transfer(TransferIntent)
+    event pickup(RowKey)
+    event cancel(RowKey)
+
+    TransferGrid &transfer(enabled: enabled, wrap: wrap, label: label, ...root)
+        as export part root: Skin<Paint> {
+        on pickup(source) => emit self::pickup(source)
+        on transfer(from: source, to: destination) => emit self::transfer(
+            { from: source, to: destination },
+        )
+        on cancel(source) => emit self::cancel(source)
+        fill {
+            for item in slots key item.id {
+                frame(
+                    w: 72dp * $GameViewportTokens.scale,
+                    h: 64dp * $GameViewportTokens.scale,
+                    skin: TransferSlotSkin,
+                    role: .gridcell,
+                    a11y_label: item.label,
+                    disabled: !enabled,
+                    item_key: item.id,
+                ) as export part slot: Skin<Paint, Typography, Motion> {
+                    text(
+                        item.label,
+                        w: .fill,
+                        truncate: true,
+                        text_align: .center,
+                        selectable: false,
+                        a11y: .decorative,
+                    )
+                }
+            }
+        }
+    }
+}

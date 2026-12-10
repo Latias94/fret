@@ -1,0 +1,50 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens, desktop } from "../themes/desktop.fret"
+
+import { handheld } from "../themes/handheld.fret"
+
+import { hud_high_contrast } from "../themes/high_contrast.fret"
+
+import { tv } from "../themes/tv.fret"
+
+export enum HudSafeBand { Title, Action }
+
+export enum HudViewport { Desktop, Handheld, Tv }
+
+export component HudSafeFrame(
+    band: HudSafeBand = .Action,
+    viewport: HudViewport? = null,
+    high_contrast: Bool = $env.prefers_high_contrast,
+    label: String = "HUD safe area",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    stack &safe_frame(
+        w: .fill,
+        h: .fill,
+        overflow: .clip,
+        hit: .passthrough,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    )
+        @theme(
+            apply: [
+                viewport == HudViewport::Desktop ? desktop : viewport == HudViewport::Handheld ? handheld : viewport == HudViewport::Tv ? tv : null,
+                high_contrast ? hud_high_contrast : null,
+            ],
+        )
+        as export part root: Skin<Paint> {
+        let inset = band == .Title ? $GameViewportTokens.title_inset : $GameViewportTokens.action_inset
+        let safe_size = pct(100.0 - 200.0 * inset)
+        stack &safe_inner(
+            size: safe_size,
+            anchor: .center,
+            hit: .passthrough,
+            color: $GameTokens.ink,
+        ) as export part content: Skin<Paint, Typography> {
+            slot content {}
+        }
+    }
+}

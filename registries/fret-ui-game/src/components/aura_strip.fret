@@ -1,0 +1,84 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudTypography } from "./primitives.fret"
+
+export enum AuraPolarity { Buff, Debuff }
+
+export struct AuraEffect {
+    id: RowKey
+    label: String
+    polarity: AuraPolarity = .Buff
+    stacks: Int = 1
+    remaining_seconds: Number? = null
+    expiring: Bool = false
+}
+
+export component AuraStrip(
+    effects: List<AuraEffect> = [],
+    label: String = "Active effects",
+    buff_label: String = "Buff",
+    debuff_label: String = "Debuff",
+    expiring_label: String = "Expiring",
+    expired_label: String = "Expired",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    flow &auras(
+        dir: .row,
+        wrap: true,
+        gap: $GameTokens.space_xs * $GameViewportTokens.scale,
+        skin: HudTypography,
+        hit: .none,
+        role: .list,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        for aura in effects key aura.id {
+            let debuff = aura.polarity == .Debuff
+            let remaining = max(0.0, aura.remaining_seconds ?? 0.0)
+            let expired = aura.remaining_seconds != null && remaining == 0.0
+            let expiring = aura.remaining_seconds != null && !expired && aura.expiring
+            let ink = expired ? $GameTokens.muted : debuff ? $GameTokens.signal.danger : $GameTokens.resource.health
+            let status = expired ? expired_label : expiring ? expiring_label : ""
+            let time_hint = aura.remaining_seconds == null ? "" : f", {remaining:.1} seconds remaining"
+            let status_hint = status == "" ? "" : f", {status}"
+            row &badge(
+                wrap: true,
+                align_y: .center,
+                gap: $GameTokens.space_xs * $GameViewportTokens.scale,
+                pad_x: $GameTokens.space_sm * $GameViewportTokens.scale,
+                pad_y: $GameTokens.space_xs * $GameViewportTokens.scale,
+                bg: expired ? $GameTokens.track : $GameTokens.panel,
+                border: {
+                    width: $GameTokens.outline_width,
+                    color: expiring ? $GameTokens.signal.warning : ink,
+                },
+                radius: $GameTokens.radius,
+                role: .listitem,
+                a11y_label: f"{debuff ? debuff_label : buff_label}: {aura.label}, {aura.stacks} {aura.stacks == 1 ? "stack" : "stacks"}{time_hint}{status_hint}",
+            ) as export part badge: Skin<Paint, Typography, Motion> {
+                text(
+                    debuff ? "−" : "+",
+                    color: ink,
+                    font_weight: 700,
+                    selectable: false,
+                    a11y: .decorative,
+                )
+                text(aura.label, truncate: true, selectable: false)
+                if aura.stacks > 1 {
+                    text(f"×{aura.stacks}", color: ink, font_numeric: .tabular, selectable: false)
+                }
+                if aura.remaining_seconds != null {
+                    text(
+                        expired ? expired_label : expiring ? f"{remaining:.1} s · {expiring_label}" : f"{remaining:.1} s",
+                        color: expiring ? $GameTokens.signal.warning : $GameTokens.muted,
+                        font_numeric: .tabular,
+                        selectable: false,
+                    )
+                }
+            }
+        }
+    }
+}

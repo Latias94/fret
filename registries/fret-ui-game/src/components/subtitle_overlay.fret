@@ -1,0 +1,38 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudPanelSkin } from "./primitives.fret"
+
+export component SubtitleOverlay(
+    speaker: String = "",
+    caption: String = "",
+    label: String = "Subtitles",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    col &subtitles(
+        skin: HudPanelSkin,
+        w: clamp(0dp, 100%, 640dp * $GameViewportTokens.scale),
+        gap: 2dp * $GameViewportTokens.scale,
+        bg: $GameTokens.scrim,
+        display: caption == "" ? .none : .auto,
+        hit: .none,
+        role: .group,
+        a11y_label: label,
+        text_align: .center,
+        overflow_wrap: .anywhere,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        if speaker != "" {
+            text(speaker, w: .fill, color: $GameTokens.accent, font_weight: 700, selectable: false)
+                as export part speaker: Skin<Paint, Typography>
+        }
+        text(
+            caption,
+            w: .fill,
+            font_size: $GameTokens.title_size * $GameViewportTokens.scale,
+            selectable: false,
+        ) as export part caption: Skin<Paint, Typography>
+    }
+}

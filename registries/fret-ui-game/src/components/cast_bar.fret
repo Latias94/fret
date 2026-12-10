@@ -1,0 +1,85 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudFill, HudLabel, HudPanelSkin } from "./primitives.fret"
+
+export struct CastTick {
+    id: RowKey
+    fraction: Number
+}
+
+export enum CastStatus { Casting, Interrupted, Failed, Completed }
+
+export component CastBar(
+    spell: String = "Casting",
+    progress: Number = 0.0,
+    remaining_seconds: Number = 0.0,
+    interruptible: Bool = true,
+    channel_ticks: List<CastTick> = [],
+    interruptible_label: String = "Interruptible",
+    shielded_label: String = "Shielded",
+    status: CastStatus = .Casting,
+    interrupted_label: String = "Interrupted",
+    failed_label: String = "Failed",
+    completed_label: String = "Completed",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    let casting = status == .Casting
+    let fraction = status == .Completed ? 1.0 : clamp(0.0, progress, 1.0)
+    let state_label = match status {
+        .Casting => interruptible ? interruptible_label : shielded_label,
+        .Interrupted => interrupted_label,
+        .Failed => failed_label,
+        .Completed => completed_label,
+    }
+    let ink = match status {
+        .Casting => interruptible ? $GameTokens.accent : $GameTokens.resource.shield,
+        .Interrupted => $GameTokens.signal.warning,
+        .Failed => $GameTokens.signal.danger,
+        .Completed => $GameTokens.resource.health,
+    }
+    let remaining = f"{max(0.0, remaining_seconds):.1} s"
+    col &cast(
+        skin: HudPanelSkin,
+        w: clamp(0dp, 100%, 360dp * $GameViewportTokens.scale),
+        hit: .none,
+        role: casting ? .progressbar : .status,
+        a11y_label: casting ? f"{spell}, {state_label}, {remaining}" : f"{spell}, {state_label}",
+        aria_valuenow: casting ? fraction * 100.0 : null,
+        aria_live: casting ? .off : .polite,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        row(w: .fill, align_x: .between, align_y: .baseline, gap: $GameTokens.space_sm) {
+            HudLabel(label: spell, w: 1fr, font_weight: 700)
+            if casting {
+                HudLabel(label: remaining, font_numeric: .tabular)
+            }
+        }
+        stack &track(
+            w: .fill,
+            h: 10dp * $GameViewportTokens.scale,
+            bg: $GameTokens.track,
+            overflow: .clip,
+            a11y: .decorative,
+        ) as export part track: Skin<Paint> {
+            HudFill(fraction: fraction, ink: ink) as export part fill_ink = ink: Skin<Paint>
+            if casting {
+                for tick in channel_ticks key tick.id {
+                    if tick.fraction > 0.0 && tick.fraction < 1.0 {
+                        frame(
+                            w: 3dp,
+                            h: .fill,
+                            anchor: .top_start,
+                            offset_x: (100% - 3dp) * tick.fraction,
+                            bg: $GameTokens.ink,
+                            border: { width: 1dp, color: $GameTokens.curtain },
+                        )
+                    }
+                }
+            }
+        }
+        HudLabel(label: state_label, color: ink)
+    }
+}

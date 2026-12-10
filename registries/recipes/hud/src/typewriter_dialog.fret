@@ -1,0 +1,56 @@
+@fret(1)
+import {
+    GameTokens,
+    GameViewportTokens,
+    HudActionSkin,
+    HudPanelSkin,
+    hud_fade_in,
+    hud_fade_out,
+} from "@fret_ui/game"
+
+export component TypewriterDialog(
+    speaker: String = "",
+    line: String = "",
+    speed: Number = 35.0,
+    paused: Bool = false,
+    advance_label: String = "Continue",
+    skip_label: String = "Skip",
+    revealing: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::Typewriter {
+    event complete()
+    event advance()
+    let prompt = revealing && !$env.prefers_reduced_motion ? skip_label : advance_label
+
+    col &dialog(
+        skin: HudPanelSkin,
+        w: clamp(0dp, 100%, 560dp * $GameViewportTokens.scale),
+        text: line,
+        speed: speed,
+        paused: paused,
+        reduced_motion: $env.prefers_reduced_motion,
+        a11y_label: speaker == "" ? "Dialogue" : speaker,
+        ...root,
+    )
+        @animation(frames: hud_fade_in, track: "arrival", duration: 160ms, phase: .enter)
+        @animation(
+            frames: hud_fade_out,
+            track: "departure",
+            duration: 120ms,
+            curve: .ease_in,
+            phase: .exit,
+        )
+        as export part root: Skin<Paint, Typography, Motion> {
+        on complete => emit self::complete()
+        on advance => emit self::advance()
+        if speaker != "" {
+            text(speaker, color: $GameTokens.accent, font_weight: 700, selectable: false)
+        }
+        text(line, w: .fill, max_lines: 4, overflow_wrap: .anywhere, selectable: false)
+            as export part text: Skin<Paint, Typography>
+        row &advance(skin: HudActionSkin, role: .button, a11y_label: prompt)
+            as export part advance: Skin<Paint, Typography, Motion> {
+            text(prompt, selectable: false, a11y: .decorative)
+        }
+    }
+}

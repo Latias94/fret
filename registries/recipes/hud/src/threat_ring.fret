@@ -1,0 +1,58 @@
+@fret(1)
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
+
+const threat_slots: List<Int> = [0, 1, 2, 3, 4, 5, 6, 7]
+
+export struct ThreatDirection {
+    id: RowKey;
+    angle: Angle;
+    severity: Number = 1.0
+}
+
+export component ThreatRing(
+    threats: List<ThreatDirection> = [],
+    show_guide: Bool = false,
+    label: String = "Incoming threats",
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::GameThreatRing {
+    stack &ring(
+        key: "hud-threat-ring",
+        size: 112dp * $GameViewportTokens.scale,
+        hit: .none,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint> {
+        if show_guide {
+            frame(
+                size: 88dp * $GameViewportTokens.scale,
+                anchor: .center,
+                border: { width: $GameTokens.outline_width, color: $GameTokens.outline },
+                radius: 999dp,
+                a11y: .decorative,
+            ) as export part guide: Skin<Paint>
+        }
+        for index in threat_slots key index {
+            let threat: ThreatDirection? = index < len(threats) ? threats[index] : null
+            frame(
+                item_key: index,
+                size: .fill,
+                transform: { rotate: threat?.angle ?? 0deg },
+                opacity: clamp(0.0, threat?.severity ?? 0.0, 1.0),
+                hit: .none,
+                a11y: .decorative,
+            ) as export part slot: Skin<Paint, Motion> {
+                text(
+                    "▲",
+                    font_size: 22dp * $GameViewportTokens.scale,
+                    anchor: .top,
+                    color: $GameTokens.signal.danger,
+                    selectable: false,
+                    a11y: .decorative,
+                )
+            }
+        }
+    }
+}

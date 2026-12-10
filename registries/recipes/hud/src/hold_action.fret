@@ -1,0 +1,52 @@
+@fret(1)
+import { GameTokens, GameViewportTokens, HudActionSkin, HudProgress } from "@fret_ui/game"
+
+/// Feed progress and readiness from the hold controller's projection.
+export component HoldAction(
+    label: String = "Hold to Confirm",
+    hold_ms: Int = 600,
+    decay_rate: Number = 1.5,
+    hold_key: String? = null,
+    progress: Number? = null,
+    ready: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::HoldButton {
+    event press()
+    let prompt = ready ? "Confirm again" : label
+
+    col &hold(
+        w: clamp(120dp * $GameViewportTokens.scale, .fit, .unbounded),
+        hold_ms: hold_ms,
+        decay_rate: decay_rate,
+        hold_key: hold_key,
+        gap: $GameTokens.space_xs,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        on press => emit self::press()
+        row &trigger(
+            skin: HudActionSkin,
+            w: clamp(120dp * $GameViewportTokens.scale, .fit, .unbounded),
+            align_x: .center,
+            align_y: .center,
+            role: .button,
+            selected: ready,
+            a11y_label: ready ? f"{prompt}. {label}" : label,
+        ) as export part trigger: Skin<Paint, Typography, Motion> {
+            text(
+                prompt,
+                truncate: true,
+                text_align: .center,
+                font_weight: 600,
+                selectable: false,
+                a11y: .decorative,
+            )
+        }
+        HudProgress(
+            label: label,
+            progress: progress ?? 0.0,
+            ink: $GameTokens.accent,
+            h: 4dp * $GameViewportTokens.scale,
+        ) as export part progress = track: Skin<Paint>
+    }
+}

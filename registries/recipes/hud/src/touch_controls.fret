@@ -1,0 +1,82 @@
+@fret(1)
+import { GameTokens, GameViewportTokens, HudButton } from "@fret_ui/game"
+
+export struct TouchAction {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+}
+
+/// Register the host's VirtualStick against the stick part at the themed radius.
+export component TouchControls(
+    label: String = "Touch controls",
+    stick_label: String = "Move",
+    actions: List<TouchAction> = [],
+    radius: Number = 52.0,
+    stick_x: Number = 0.0,
+    stick_y: Number = 0.0,
+    sprinting: Bool = false,
+    stick_held: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    event activate(RowKey)
+
+    let zone_radius = max(24.0, radius) * $GameViewportTokens.scale
+    let travel = max(
+        0.0,
+        zone_radius - 17.0 * $GameViewportTokens.scale - $GameTokens.outline_width / 1dp,
+    )
+    row &controls(
+        w: .fill,
+        wrap: true,
+        align_x: .between,
+        align_y: .center,
+        gap: $GameTokens.space_sm,
+        hit: .passthrough,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        stack &stick(
+            size: 2.0 * zone_radius * 1dp,
+            radius: zone_radius * 1dp,
+            bg: stick_held ? $GameTokens.local_row : $GameTokens.panel,
+            border: {
+                width: $GameTokens.outline_width,
+                color: sprinting ? $GameTokens.signal.warning : stick_held ? $GameTokens.accent : $GameTokens.outline,
+            },
+            hit: .opaque,
+            role: .group,
+            a11y_label: stick_label,
+        ) as export part stick: Skin<Paint, Motion> {
+            frame &thumb(
+                size: 34dp * $GameViewportTokens.scale,
+                anchor: .center,
+                radius: 999dp,
+                bg: stick_held ? $GameTokens.accent : $GameTokens.local_row,
+                border: {
+                    width: $GameTokens.outline_width,
+                    color: sprinting ? $GameTokens.signal.warning : $GameTokens.accent,
+                },
+                transform: {
+                    x: clamp(-1.0, stick_x, 1.0) * travel * 1dp,
+                    y: clamp(-1.0, stick_y, 1.0) * travel * 1dp,
+                },
+                hit: .none,
+                a11y: .decorative,
+            ) as export part thumb: Skin<Paint, Motion>
+        }
+        row(wrap: true, gap: $GameTokens.space_xs, hit: .passthrough) {
+            for item in actions key item.id {
+                HudButton(
+                    label: item.label,
+                    w: clamp(52dp * $GameViewportTokens.scale, .fit, .unbounded),
+                    h: clamp(48dp * $GameViewportTokens.scale, .fit, .unbounded),
+                    disabled: item.disabled,
+                ) as export part action = trigger: Skin<Paint, Typography, Motion> {
+                    on press => emit self::activate(item.id)
+                }
+            }
+        }
+    }
+}
