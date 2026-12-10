@@ -1,4 +1,4 @@
-//! White-box probes for the pinned Taffy solver. Uses the same low-level traits as Fret.
+//! White-box probes for the encapsulated Taffy 0.16 solver. Uses the same low-level traits as Fret.
 
 use std::{cell::RefCell, num::NonZeroU32};
 

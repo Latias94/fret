@@ -85,12 +85,29 @@ class BoundaryReportTests(unittest.TestCase):
             except subprocess.CalledProcessError as error:
                 return subprocess.CompletedProcess(command, error.returncode, "", error.stderr)
 
+        default_root_workspace = {
+            "dependencies": {
+                "taffy": {
+                    "version": "0.16",
+                    "default-features": False,
+                    "features": ["std", "flexbox", "grid", "calc"],
+                }
+            }
+        }
+
         def read_manifest(path):
             relative = path.relative_to(check_boundaries.ROOT).as_posix()
-            return manifests.get(relative, {
+            if relative in manifests:
+                return manifests[relative]
+            if relative == "Cargo.toml":
+                return {
+                    "workspace": default_root_workspace,
+                    "lints": {"rust": {"unsafe_code": "forbid"}},
+                }
+            return {
                 "workspace": {},
                 "lints": {"rust": {"unsafe_code": "forbid"}},
-            })
+            }
 
         stdout, stderr = StringIO(), StringIO()
         with (
@@ -206,8 +223,9 @@ class BoundaryReportTests(unittest.TestCase):
 
     def test_chrono_is_rejected_in_aliased_patches_and_unused_lock_entries(self):
         patch_table = {"patch": {"crates-io": {"calendar": {"package": "chrono", "path": "vendor/calendar"}}}}
+        taffy_table = {"dependencies": {"taffy": {"version": "0.16", "default-features": False, "features": ["std", "flexbox", "grid", "calc"]}}}
         status, _, stderr, _ = self.report(manifests={
-            "Cargo.toml": {"workspace": {}, **patch_table},
+            "Cargo.toml": {"workspace": taffy_table, **patch_table},
             "kits/fret-grid/Cargo.toml": {"lints": {"rust": {"unsafe_code": "forbid"}}, **patch_table},
             "kits/Cargo.lock": {"patch": {"unused": [{"name": "chrono"}]}},
         })
@@ -265,7 +283,9 @@ class BoundaryReportTests(unittest.TestCase):
                 {"name": "layout", "rename": "dockspace", "kind": "dev"},
                 {"name": "layout", "rename": "fret-dock", "kind": "dev"},
             ]},
-            manifests={"Cargo.toml": {"workspace": {}, "patch": {"crates-io": {
+            manifests={"Cargo.toml": {
+                "workspace": {"dependencies": {"taffy": {"version": "0.16", "default-features": False, "features": ["std", "flexbox", "grid", "calc"]}}},
+                "patch": {"crates-io": {
                 "chrono": {"package": "calendar", "path": "vendor/calendar"},
             }}}},
         )
@@ -488,6 +508,97 @@ class BoundaryReportTests(unittest.TestCase):
         self.assertIn("WGSL manifest", stdout)
         self.assertIn("[FAILED]", stdout)
         self.assertIn("unregistered .wgsl files ['src/shaders/glyph.wgsl']", stderr)
+
+    def test_taffy_encapsulation_manifest_and_source_edge_cases(self):
+        good_root = {
+            "workspace": {
+                "dependencies": {
+                    "taffy": {
+                        "version": "0.16",
+                        "default-features": False,
+                        "features": ["std", "flexbox", "grid", "calc"],
+                    }
+                }
+            }
+        }
+        # Clean root + comments/plain identifiers/cfg(test) items pass.
+        clean_errors = []
+        check_boundaries.check_taffy_encapsulation(
+            good_root,
+            {
+                check_boundaries.ROOT / "crates" / "fret-core" / "src" / "lib.rs": (
+                    "// pub use taffy::style::Direction;\n"
+                    "pub(crate) use taffy::style::Direction as TaffyDir;\n"
+                ),
+                check_boundaries.ROOT / "crates" / "fret-data" / "src" / "ok.rs": (
+                    "#[cfg(test)]\nmod tests { use taffy::style::Direction; }\n"
+                    "fn taffy() -> usize { 1 }\n"
+                ),
+            },
+            clean_errors,
+            core_manifest={"dependencies": {"taffy": {"workspace": True, "features": ["content_size"]}}},
+        )
+        self.assertEqual(clean_errors, [])
+
+        # Missing taffy, exact pins (including spaced/compound), string shorthand, default-features, and forbidden features.
+        for label, root, core, expected_sub in (
+            ("missing", {"workspace": {}}, None, "normal semver requirement"),
+            ("exact_pin", {"workspace": {"dependencies": {"taffy": {"version": "=0.16.1", "default-features": False}}}}, None, "not an exact '=' pin"),
+            ("spaced_exact", {"workspace": {"dependencies": {"taffy": {"version": " =0.16.1", "default-features": False}}}}, None, "not an exact '=' pin"),
+            ("compound_exact", {"workspace": {"dependencies": {"taffy": {"version": ">=0.16, =0.16.1", "default-features": False}}}}, None, "not an exact '=' pin"),
+            ("string_shorthand", {"workspace": {"dependencies": {"taffy": "0.16"}}}, None, "default-features = false"),
+            ("default_features_true", {"workspace": {"dependencies": {"taffy": {"version": "0.16", "default-features": True}}}}, None, "default-features = false"),
+            ("root_taffy_tree", {"workspace": {"dependencies": {"taffy": {"version": "0.16", "default-features": False, "features": ["taffy_tree"]}}}}, None, "taffy_tree"),
+            ("root_block_layout", {"workspace": {"dependencies": {"taffy": {"version": "0.16", "default-features": False, "features": ["block_layout"]}}}}, None, "block_layout"),
+            ("member_forbidden", good_root, {"dependencies": {"taffy": {"workspace": True, "features": ["block_layout"]}}}, "crates/fret-core/Cargo.toml"),
+            ("member_string", good_root, {"dependencies": {"taffy": "=0.16.1"}}, "not use an exact '=' pin"),
+            ("member_target_alias", good_root, {"target": {"cfg(unix)": {"dependencies": {"layout_eng": {"package": "taffy", "version": "0.16", "default-features": False, "features": ["taffy_tree"]}}}}}, "taffy_tree"),
+        ):
+            with self.subTest(case=label):
+                errs = []
+                check_boundaries.check_taffy_encapsulation(root, {}, errs, core_manifest=core)
+                self.assertTrue(any(expected_sub in e for e in errs), f"{label}: {errs}")
+
+        # Direct non-dev taffy dependency in another crate (including alias/target) is rejected.
+        other_errs = []
+        check_boundaries.check_taffy_encapsulation(
+            good_root,
+            {},
+            other_errs,
+            other_manifests={
+                "crates/fret-data/Cargo.toml": {
+                    "target": {"cfg(all())": {"dependencies": {"solver": {"package": "taffy", "version": "0.16"}}}}
+                }
+            },
+        )
+        self.assertEqual(len(other_errs), 1, other_errs)
+        self.assertIn("direct taffy dependency is allowed only inside crates/fret-core", other_errs[0])
+
+        # Grouped Direction & non-Direction re-exports, extern fn under #[cfg(all(test))], grouped `use {taffy as solver};`, and production usage after #[cfg(test)].
+        src_errs = []
+        check_boundaries.check_taffy_encapsulation(
+            good_root,
+            {
+                check_boundaries.ROOT / "crates" / "fret-core" / "src" / "layout.rs": (
+                    "#[cfg(all(test))]\nextern \"C\" fn helper() {}\n"
+                    "pub use taffy::style::{Direction, Display};\n"
+                    "pub use taffy::Layout;\n"
+                ),
+                check_boundaries.ROOT / "ffi" / "fret-ffi" / "src" / "leak.rs": (
+                    "#[cfg(test)]\nmod t {}\n"
+                    "pub fn leak() { let _ = taffy::style::Direction::Ltr; }\n"
+                ),
+                check_boundaries.ROOT / "crates" / "fret-data" / "src" / "grouped.rs": (
+                    "use {taffy as solver};\n"
+                ),
+            },
+            src_errs,
+        )
+        self.assertEqual(len(src_errs), 4, src_errs)
+        self.assertTrue(any("do not re-export taffy::style::Direction" in e for e in src_errs))
+        self.assertTrue(any("do not publicly re-export taffy items from fret-core" in e for e in src_errs))
+        self.assertTrue(any("ffi/fret-ffi/src/leak.rs:3: taffy must remain encapsulated" in e for e in src_errs))
+        self.assertTrue(any("crates/fret-data/src/grouped.rs:1: taffy must remain encapsulated" in e for e in src_errs))
 
 
 if __name__ == "__main__":

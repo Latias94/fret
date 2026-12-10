@@ -50,7 +50,7 @@ slotmap = "1"
 smallvec = "1"
 smol_str = "0.3"
 swash = { version = "0.2", default-features = false, features = ["std"] }
-taffy = { version = "=0.16.1", default-features = false, features = ["std", "flexbox", "grid", "calc"] }
+taffy = { version = "0.16", default-features = false, features = ["std", "flexbox", "grid", "calc"] }
 thiserror = "2"
 toml = "1.2"
 ttf-noto-sans = "0.1"

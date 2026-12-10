@@ -127,16 +127,7 @@ impl Checker<'_> {
             ast::Expr::Index(index) => self.index_expr(site, env, &index)?,
             ast::Expr::Prefix(prefix) => self.prefix(site, env, &prefix, want)?,
             ast::Expr::Binary(binary) => self.binary_expr(site, env, &binary, want)?,
-            ast::Expr::Ternary(ternary) => {
-                let mut args = ternary.operands();
-                let condition_ast = args.next()?;
-                let condition = self.condition(site, env, condition_ast.clone())?;
-                let yes_env = narrowed(env, &condition_ast, true);
-                let no_env = narrowed(env, &condition_ast, false);
-                let yes = self.contextual_expr(site, &yes_env, args.next()?, want)?;
-                let no = self.contextual_expr(site, &no_env, args.next()?, want)?;
-                self.merge(site, &syntax, condition, yes, no)?
-            }
+            ast::Expr::Ternary(ternary) => self.ternary_expr(site, env, &ternary, want)?,
             ast::Expr::Format(format) => self.format(site, env, &format)?,
             ast::Expr::Record(record) => self.record(site, env, &record, want, false)?,
             ast::Expr::Tuple(tuple) => {
@@ -154,7 +145,7 @@ impl Checker<'_> {
             }
             ast::Expr::List(list) => self.list(site, env, &list, want)?,
             ast::Expr::Call(call) => self.call(site, env, &call, want)?,
-            ast::Expr::Match(m) => self.match_expression(site, env, &m)?,
+            ast::Expr::Match(m) => self.match_expression(site, env, &m, want)?,
             ast::Expr::Handle(h) => {
                 if self.role == PackageRole::Mod || !site.host_allowed() {
                     self.error(
@@ -178,6 +169,23 @@ impl Checker<'_> {
         }
     }
 
+    fn ternary_expr(
+        &mut self,
+        site: Site,
+        env: &Env,
+        ternary: &ast::TernaryExpr,
+        want: Option<Ty>,
+    ) -> Option<Expr> {
+        let mut args = ternary.operands();
+        let condition_ast = args.next()?;
+        let condition = self.condition(site, env, condition_ast.clone())?;
+        let yes_env = narrowed(env, &condition_ast, true);
+        let no_env = narrowed(env, &condition_ast, false);
+        let yes = self.contextual_expr(site, &yes_env, args.next()?, want)?;
+        let no = self.contextual_expr(site, &no_env, args.next()?, want)?;
+        self.merge(site, ternary.syntax(), condition, yes, no)
+    }
+
     fn contextual_expr(
         &mut self,
         site: Site,
@@ -188,6 +196,10 @@ impl Checker<'_> {
         match expr {
             ast::Expr::Literal(lit) => self.literal(site, &lit, hint),
             ast::Expr::DotEnum(dot) => self.dot(site, env, &dot, hint),
+            ast::Expr::List(list) => self.list(site, env, &list, hint),
+            ast::Expr::Group(group) => self.contextual_expr(site, env, group.expression()?, hint),
+            ast::Expr::Ternary(ternary) => self.ternary_expr(site, env, &ternary, hint),
+            ast::Expr::Match(m) => self.match_expression(site, env, &m, hint),
             expr => self.expr(site, env, expr, None),
         }
     }
@@ -1432,18 +1444,18 @@ impl Checker<'_> {
         restrict: bool,
     ) -> Option<Expr> {
         let node = ast.syntax().clone();
-        let hint = hint.or_else(|| property_type(n)).or_else(|| {
-            if matches!(n, "cols" | "rows") && matches!(&ast, ast::Expr::List(_)) {
-                let result = self.checked.types.list(TY_TRACK_SIZE_ID);
-                self.type_result(result, site, &node)
-            } else {
-                None
-            }
-        });
+        let hint = hint.or_else(|| property_type(n));
         // Check the taint of the assembled value as well as its leaves. This
         // includes composite style sinks such as transform and background image.
         let value = match ast {
-            ast::Expr::Record(record) => self.record(site, env, &record, hint, restrict)?,
+            ast::Expr::Record(record) => {
+                let value = self.record(site, env, &record, hint, restrict)?;
+                if let Some(expected) = hint {
+                    self.assign(site, &node, value, expected)?
+                } else {
+                    value
+                }
+            }
             ast => self.expr(site, env, ast, hint)?,
         };
         if restrict && !self.public(site, &node, &value, n, true) {
@@ -2391,7 +2403,13 @@ impl Checker<'_> {
         }
     }
 
-    fn match_expression(&mut self, site: Site, env: &Env, m: &ast::MatchExpr) -> Option<Expr> {
+    fn match_expression(
+        &mut self,
+        site: Site,
+        env: &Env,
+        m: &ast::MatchExpr,
+        want: Option<Ty>,
+    ) -> Option<Expr> {
         let scrutinee = self.expr(site, env, m.scrutinee()?, None)?;
         if !self.public(site, m.syntax(), &scrutinee, "a match scrutinee", false) {
             return None;
@@ -2402,7 +2420,7 @@ impl Checker<'_> {
             let mut inner = env.clone();
             let pattern = arm.pattern()?;
             let (condition, typed) = self.pattern(site, &mut inner, &pattern, &scrutinee)?;
-            let value = self.expr(site, &inner, arm.value()?, None)?;
+            let value = self.contextual_expr(site, &inner, arm.value()?, want)?;
             patterns.push((pattern, typed));
             values.push((condition, value));
         }

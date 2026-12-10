@@ -12,20 +12,19 @@ python3 tools/check_boundaries.py
 python3 tools/check_docs.py
 ```
 
-- Match [CI](.github/workflows/ci.yml) gates across all three workspaces: `cargo fmt --check` (root, `kits/Cargo.toml`, `fuzz/Cargo.toml`), Clippy (`-D warnings`), `wasm32-unknown-unknown`, `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`, and `python3 -m unittest tools/test_check_boundaries.py` when changing boundary rules (pass `CARGO_NET_OFFLINE=true` for offline `tools/check_boundaries.py`).
-- **Fix Once, Ratchet Forever.** Lock systemic authoring, styling, layout, ABI, or boundary fixes into a matching `fret check` lint, `fret fmt --check` rule, `fret semver-check` gate, `fret preview --check` oracle, `check_boundaries.py` check, or `fret-test` matrix case in the same change.
+- Match [CI](.github/workflows/ci.yml) gates: `cargo fmt --check` and Clippy (`-D warnings`) across all three workspaces (root, `kits/Cargo.toml`, `fuzz/Cargo.toml`), root `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`, `wasm32-unknown-unknown` package checks, and `python3 -m unittest tools/test_check_boundaries.py` (set `CARGO_NET_OFFLINE=true` offline).
+- **Fix Once, Ratchet Forever.** Lock systemic authoring, styling, layout, control-protocol, ABI, or boundary fixes into a matching `fret check` lint, `fret fmt --check` rule, `fret semver-check` gate, `fret preview --check` oracle, `check_boundaries.py` check, or `fret-test` matrix case in the same change.
 - Mirror every add, edit, or delete across `registries/{fret-ui-app,fret-ui-studio,fret-ui-icons,fret-ui-game,recipes/hud,stories}` byte-for-byte into `kits/fret-ui-assets/assets/`, then run `cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --test parity`.
-- For layout or Taffy changes, run `cargo test -p fret-core --test taffy_invariants_canary`; for rendering or skin changes, run [CI](.github/workflows/ci.yml)'s real-GPU `gpu-goldens` checks (`cargo test --locked -p fret-wgpu --test pixel_tests`, `cargo test --locked --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test pixel_goldens`, plus `wave5c_upload_scroll` and `wave6_plan15a`), inspect rendered PNGs and diffs visually, and verify heap, allocation, and ABI budgets.
+- For rendering, layout, or skin changes, run the real-GPU tests in [CI](.github/workflows/ci.yml)'s `gpu-goldens` job (`pixel_tests`, `vello_layer`, `pixel_goldens`, and renderer upload/atlas/shader regressions), inspect rendered PNGs and diffs visually, and verify heap, allocation, and ABI budgets.
 - Consolidate mount and reload options into typed config structs consumed via exhaustive destructuring on reload/rebuild paths, and cover every security or budget tightening helper with monotonicity tests.
 
 ## Boundaries
 
 - Inject time and assets into hostless and renderer crates; keep ambient clocks, filesystem I/O, windows, event loops, and native accessibility adapters in the host.
-- Keep one `@fret(1)` v1 pipeline (`fret-syntax` -> `fret-compiler` -> zero-`unsafe` `fret-loader` `.fretb`/`.fretpak` verification -> `fret-data`), one headless control contract (`CONTROL_TAGS` / `BaseRuntime`), and one `DrawList` ABI for CPU and GPU; reload assets in place using canonical `v1` names without legacy or cross-version compatibility forks.
-- Enforce `#![forbid(unsafe_code)]` and zero panics across core runtime, compiler, and binary loader paths (guard untrusted inputs and non-finite floats explicitly). Mutate retained SoA state in place with `0 B` global heap allocation on warmed steady-state frames (reuse scratch arenas / `StrRef` rather than per-node `HashMap`/`String` or whole-tree scans).
-- Enforce the two-level `Secret<T>` firewall end to end: prevent outer-secret values from driving control flow, public actions/writes, Mod packages, or intrinsic text-layout geometry.
-- Keep interaction in headless controllers; express visual styling via pure-static `skin` + single-node `O(1)` `when` predicates, `as export part` capability masks, and `@theme` scopes over read-only visual projections; route domain engines and stylized shaders through host extension seams.
-- Encapsulate `taffy = "=0.16.1"` strictly inside `fret-core` (minimal features, no `taffy_tree` or `block_layout`); expose zero `taffy::*` types in public Rust, C++, or FFI APIs (use `fret_core::Direction`).
+- Keep one `@fret(1)` v1 pipeline (`fret-syntax` -> `fret-compiler` -> `fret-loader` -> `fret-data`), one headless control contract (`CONTROL_TAGS` / `BaseRuntime`), and one `DrawList` ABI for CPU and GPU; reload assets in place on canonical `v1` names without legacy or cross-version compatibility forks.
+- Mutate retained state in place without cloning unchanged subtrees, whole-tree validation scans, or steady-state per-frame heap allocations.
+- Keep interaction in headless controllers; express visual styling via pure-static `skin` + single-node `O(1)` `when` predicates, `as export part` masks, and `@theme` scopes over read-only visual projections; route domain engines and stylized shaders through host extension seams.
+- Keep layout-engine internals (`taffy`) encapsulated inside `fret-core` with zero public API leakage (expose `fret_core::Direction`).
 - Keep datetime libraries out of `crates/` and `chrono` out of all Fret workspaces (`crates/`, `kits/`, `fuzz/`); reserve `jiff` (`default-features = false`) for civil dates in `kits/fret-datetime`.
 - Treat `repo-ref/` as read-only reference material outside the Cargo dependency graph.
 

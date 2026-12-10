@@ -11,10 +11,10 @@
 1. **Pragmatic Performance Tiering**:
    - **Hard Invariants**: `#![forbid(unsafe_code)]`, zero runtime panics, zero `NaN`/`±Inf` entering Taffy or `DrawList`, hot-column SoA + pooled indices (never per-node `HashMap`/`String`/pointer forests), single-pass layout, `O(1)` single-node style matching, two-level `Secret` firewall, zero-trust `.fretb` verification, and **zero global allocator calls (`malloc`/`free`) on warmed steady-state frames** (dynamic strings write via `core::fmt::Write` into reused `UiTree.frame_scratch_bytes` and pass `8 B` `Copy` `StrRef` handles; cold mount / peak growth / long text buffer growth may allocate normally).
    - **Benchmark-Guided Anti-Regression Guardrails**: `<= 8.35 MB / 8.60 MB` retained tree memory and `~200 KiB` Fret v1 delta act as structural anti-regression guardrails—not micro-bit-packing dogma. Prefer clean lossless `f32` SoA columns where clarity and precision beat bit-packing unless L2/L3 benchmarks prove a win.
-2. **Taffy Encapsulation & 6-Probe White-Box Canary Suite**:
+2. **Taffy Decoupling, Encapsulation & 6-Probe Canary Suite**:
    - Zero `taffy::*` re-exports in public host APIs (`ViewportMetrics.direction` uses `fret_core::Direction { Ltr = 0, Rtl = 1 }`).
-   - Exact version pin `taffy = "=0.16.1"` with `default-features = false, features = ["std", "flexbox", "grid", "calc"]`.
-   - Dedicated `crates/fret-core/tests/taffy_invariants_canary.rs` verifying all 6 white-box assumptions in `< 50 ms` on every CI run.
+   - Normal semver requirement `taffy = "0.16"` (no exact `=` pin in library `Cargo.toml`) with `default-features = false, features = ["std", "flexbox", "grid", "calc"]`.
+   - Dedicated `crates/fret-core/tests/taffy_invariants_canary.rs` verifying internal bridge assumptions in the native CI test matrix.
    - Enforced mechanically by `check_taffy_encapsulation` in `tools/check_boundaries.py`.
 3. **Zero Legacy Tech Debt & Version Unification**:
    - Remove legacy CSS-like selector/cascade authoring (`layer base`, `style (.cls:hover)`, `@style-facts`, `$(token)`, multi-slot `min-width`/`width`/`max-width`, `flex-direction`) instead of maintaining dual models.
@@ -55,7 +55,7 @@ flowchart TD
 - **Wave 1A (`34de5a11`)**: `crates/fret-syntax` — complete `@fret(1)` lexer, lossless typed CST (148 EBNF defs, all 17 directives, 9 LL(2) points, incremental `delimiter_depth`, 3 production exemplars).
 - **Wave 1B (`8e400e93`, `9f57e89a`)**: `crates/fret-loader` — zero-`unsafe`, zero-panic, zero-ambient-I/O `.fretb`/`.fretpak` verifier covering `0x01..=0x0E`, `0x0A` 5-table `HostBusBindings`, `0x04` non-recursive `TypeTable`, all 32 `0x0D` opcodes, and adversarial regression tests.
 - **Wave 2A (`9c6f79b9`)**: `crates/fret-compiler` foundation — pure-Rust zero-panic `blake3.rs` (cross-verified 0 B..100 KiB against official C reference), hostless `PackageFs`, `fret.toml` (`E601`/`E603`/`E604`/`E507`/`E608`/`E609`), Cargo-style `[lints]`/`[workspace.lints]` + priority/`forbid`, manifest health lints, and `fret-syntax` bridge.
-- **Wave 3A (`abfec441`, `f00da320`)**: `crates/fret-core runtime` kernel, exact `taffy = "=0.16.1"` pin, zero-leakage `fret_core::Direction`, 6-probe `taffy_invariants_canary.rs`, `allocation_counter == 0` 120Hz test, and `check_taffy_encapsulation` ratchet.
+- **Wave 3A (`abfec441`, `f00da320`, relaxed to `0.16` in follow-up)**: `crates/fret-core` runtime kernel, `taffy` encapsulation (later relaxed from initial `=0.16.1` pin to normal `0.16` semver + stripped features), zero-leakage `fret_core::Direction`, 6-probe `taffy_invariants_canary.rs`, `allocation_counter == 0` 120Hz test, and `check_taffy_encapsulation` ratchet.
 - **Wave 3B (`6e4be994`)**: `crates/fret-render::PaintPayloadBuffer` (`GpuGradientPayload` 176 B, `GpuBgImagePayload` 48 B, dual-`@theme` cache, interleaved slot reuse, HDR premultiply, `f64`-safe nine-slice clamping).
 
 ### Active & Upcoming Waves
@@ -77,7 +77,7 @@ flowchart TD
 #### Wave 3D — `crates/fret-core` Fret v1 Layout Solver Cutover (`solve.rs` & `NodeStyle`)
 - **Clean break — delete legacy CSS-style layout assumptions** (`flex-direction`, competing `min-width`/`width`/`max-width` three-slot sizing, unguarded `aspect-ratio` reverse inflation).
 - Wire the full Fret v1 layout specification (`docs/fret-language-spec.md` §§2, 3.1, 7.2) directly into `crates/fret-core/src/layout/solve.rs` and `crates/fret-core/src/tree/style.rs`:
-  1. Six unique container topologies (`row` / `col` / `flow` / `grid` / `stack` / `frame`) + `DisplayMode(.auto | .none | .contents)` projected onto Taffy 0.16.1 + 4 static 1×1 Grid track slices (`AUTO`, `CLAMPED_FIT`, `FR1`, `MINMAX_ZERO_FR1`);
+  1. Six unique container topologies (`row` / `col` / `flow` / `grid` / `stack` / `frame`) + `DisplayMode(.auto | .none | .contents)` projected onto Taffy 0.16 + 4 static 1×1 Grid track slices (`AUTO`, `CLAMPED_FIT`, `FR1`, `MINMAX_ZERO_FR1`);
   2. Single-slot `AxisSizing` algebra (`fit`/`fill`/`fr`/`%`/`clamp(min, val, max)`/`calc`) with strict `Extrinsic` vs `Intrinsic` `available_space` contract;
   3. `compute_child_layout` hooks: `pre_resolve_direct_split_lead_children` (`split_scope` effective-parent pre-pass writeback + `IS_SPLIT_SCOPE_ROOT` 9-slot anti-ghosting), `derive_aspect_ratio_known_dimensions` (dual-axis lock), `resolve_definite_border_box`, and `finalize_child_placement` (RTL subtree `Direction` propagation & `inset.right` sign);
   4. Single-pass `@portal` / `@anchor_to` overlay plane (8-anchor flip & viewport clamping) and `@container` preorder query invalidation;

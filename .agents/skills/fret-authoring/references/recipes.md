@@ -142,22 +142,27 @@ export component ChargeHud() {
             color: #b0f1ec,
         )
 
+        // Production interactive HUD hold-to-confirm controls bind a `wraps headless::*` controller
+        // for hold progress, cancellation, and keyboard/gamepad activation; this minimal recipe triggers on press.
         frame &trigger(pad_x: 12dp, pad_y: 8dp, a11y_label: "Charge shield") as export part trigger_frame: Skin<Paint, Motion> {
             on press => {
                 set charge_state = .Ready
                 emit charge()
             }
-            rich_text(rich([span("Hold ", color: #ffffff), span("to charge", color: #b0f1ec)]))
+            rich_text(rich([span("Tap ", color: #ffffff), span("to charge", color: #b0f1ec)]))
         }
     }
 }
 ```
 
-## Verify a Package
+## Verify a Module or Package
 
 ```sh
-fret fmt --check
-fret check --deny-warnings
-fret build
-fret preview --entry ChargeHud --check --backend cpu --size 640x320 --format json --out hud.png
+# Frozen @fret(1) compile / format / .fretb verification (active today via fret-compiler):
+cargo test -p fret-compiler --test skill_examples
+
+# CLI / preview commands (Wave 4 cuts `fret fmt`, `fret check`, `fret build`, and `fret preview` over to fret-compiler):
+fret fmt src/hud.fret --check
+fret check src/hud.fret --deny-warnings
+fret preview src/hud.fret --entry ChargeHud --check --backend cpu --size 640x320 --format json --out hud.png
 ```

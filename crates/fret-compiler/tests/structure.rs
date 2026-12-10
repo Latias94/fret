@@ -543,3 +543,111 @@ fn mod_motion_uses_loader_limits_and_counts_distinct_concurrent_tracks() {
         &format!("{prefix}@mod override Host {{ part card {{\n{exclusive}}} }}\n"),
     ));
 }
+
+#[test]
+fn grid_track_list_hints_stay_scoped_to_grid_and_style_rules() {
+    clean(&app(r#"enum Density { Compact, Regular, Wide }
+
+struct TableMeta {
+    id: Int
+}
+
+component GridFrame(...root: Props<Layout>) {
+    grid(...root) {
+        slot
+    }
+}
+
+component OuterGrid(...root: Props<Layout>) {
+    GridFrame(...root) {
+        slot
+    }
+}
+
+component CountsDisplay(cols: List<Int>) {
+    text(f"{len(cols)}")
+}
+
+export component ScopedGridHints(
+    wide: Bool = true,
+    compact: Bool = false,
+    density: Density = .Regular,
+    meta: TableMeta,
+    adapter: VirtualAdapter<Int>,
+) {
+    let edited = ({ ...meta, cols: [1, 2], rows: [3, 4] })
+    col(w: 320dp, h: 240dp) {
+        CountsDisplay(cols: [1, 2, 3])
+        OuterGrid(cols: [120dp, 1fr], rows: ([40dp, .fit])) {
+            text(f"{len(edited.cols)}")
+        }
+        grid(cols: compact ? [80dp, 1fr] : wide ? [140dp, 1fr] : [1fr]) {
+            when wide {
+                cols: [100dp, 1fr]
+            }
+            text("nested ternary")
+        }
+        grid(cols: match density {
+            .Compact => [80dp, 1fr],
+            .Regular => [120dp, 1fr],
+            .Wide => [160dp, 1fr],
+        }) {
+            text("match arms")
+        }
+        scroll_view(w: 200dp, h: 120dp, axis: .both) {
+            for cell, _idx in @virtual(adapter, row_extent: 24dp, col_extent: 48dp, rows: 8, cols: 4) {
+                text(f"{cell}")
+            }
+        }
+    }
+}
+"#));
+
+    contains(
+        &app(r#"export component BadGrid(counts: List<Int>) {
+    grid(cols: counts) {
+        text("bad")
+    }
+}
+"#),
+        "E205",
+    );
+
+    contains(
+        &app(r#"export component BadGridRecord() {
+    grid(cols: { a: 1 }) {
+        text("bad")
+    }
+}
+"#),
+        "E205",
+    );
+
+    contains(
+        &app(
+            r#"export component BadVirtual(adapter: VirtualAdapter<Int>) {
+    scroll_view(w: 200dp, h: 120dp, axis: .both) {
+        for cell, _idx in @virtual(adapter, row_extent: 24dp, col_extent: 48dp, rows: []) {
+            text(f"{cell}")
+        }
+    }
+}
+"#,
+        ),
+        "E205",
+    );
+
+    contains(
+        &app(
+            r#"export component BadVirtualRecord(adapter: VirtualAdapter<Int>) {
+    scroll_view(w: 200dp, h: 120dp, axis: .both) {
+        for cell, _idx in @virtual(adapter, row_extent: 24dp, col_extent: 48dp, rows: { a: 1 }) {
+            text(f"{cell}")
+        }
+    }
+}
+"#,
+        ),
+        "E205",
+    );
+}

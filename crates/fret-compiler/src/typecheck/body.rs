@@ -692,7 +692,12 @@ impl Checker<'_> {
                         && let (Some(n), Some(value)) = (prop.key(), prop.value())
                     {
                         let n = key(&n);
-                        if let Some(value) = self.property(site, env, &n, value, None, true) {
+                        let expected = if matches!(n.as_str(), "cols" | "rows") {
+                            self.track_list_ty(site, prop.syntax())
+                        } else {
+                            None
+                        };
+                        if let Some(value) = self.property(site, env, &n, value, expected, true) {
                             self.emit_value(site, prop.syntax(), &n, value, None);
                         }
                     }
@@ -1076,7 +1081,11 @@ impl Checker<'_> {
                         })
                     }
                 } else if let Some(e) = ast_value {
-                    let expected = if matches!(&e, ast::Expr::Literal(_)) {
+                    let expected = if (n == "grid" || callee.is_some())
+                        && matches!(k.as_str(), "cols" | "rows")
+                    {
+                        self.track_list_ty(site, actual.syntax())
+                    } else if matches!(&e, ast::Expr::Literal(_)) {
                         secret_sink.or(expected_asset)
                     } else {
                         expected_asset
@@ -1279,6 +1288,11 @@ impl Checker<'_> {
             "a writable channel must match the exact declared type",
         );
         false
+    }
+
+    fn track_list_ty(&mut self, site: Site, node: &SyntaxNode) -> Option<Ty> {
+        let result = self.checked.types.list(TY_TRACK_SIZE_ID);
+        self.type_result(result, site, node)
     }
 
     fn property(
@@ -1830,7 +1844,13 @@ impl Checker<'_> {
                 let v = if k == "when" {
                     self.condition(site, env, e)
                 } else {
-                    self.property(site, env, &k, e, property_type(&k), true)
+                    let expected = match k.as_str() {
+                        "rows" | "cols" | "capacity" | "overscan" | "frozen_rows"
+                        | "frozen_cols" => Some(TY_INT_ID),
+                        "extent" | "row_extent" | "col_extent" => Some(TY_LENGTH_ID),
+                        _ => property_type(&k),
+                    };
+                    self.property(site, env, &k, e, expected, true)
                 };
                 if let Some(v) = v {
                     self.emit_value(site, option.syntax(), &k, v, None);

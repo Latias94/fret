@@ -734,10 +734,17 @@ def self_test() -> int:
         failed = True
     taffy_errors: list[str] = []
     check_taffy_encapsulation(
-        {"workspace": {"dependencies": {"taffy": {"version": "0.16", "default-features": True, "features": ["taffy_tree"]}}}},
+        {"workspace": {"dependencies": {"taffy": {"version": ">=0.16, =0.16.1", "default-features": True, "features": ["taffy_tree"]}}}},
         {
-            ROOT / "crates" / "fret-core" / "src" / "layout.rs": "pub use taffy::style::Direction;\n",
-            ROOT / "crates" / "fret-data" / "src" / "bad.rs": "fn f() { let _ = taffy::style::Direction::Ltr; }\n",
+            ROOT / "crates" / "fret-core" / "src" / "layout.rs": (
+                "// pub use taffy::style::Direction;\n"
+                "pub use taffy::{Direction, Layout};\n"
+            ),
+            ROOT / "crates" / "fret-data" / "src" / "bad.rs": (
+                "#[cfg(test)]\nmod tests { fn ok() {} }\n"
+                "fn taffy() {}\n"
+                "fn f() { let _ = taffy::style::Direction::Ltr; }\n"
+            ),
         },
         taffy_errors,
     )
@@ -775,37 +782,217 @@ def check_base_seat_hygiene(sources: dict[Path, str], errors: list[str]) -> None
                 errors.append(f"{report_path}:{line}: {message}")
 
 
-def check_taffy_encapsulation(root_manifest: dict, sources: dict[Path, str], errors: list[str]) -> None:
-    """Ratchet: exact taffy pin without unused features, zero external taffy:: leakage, and no Direction re-export."""
-    taffy_dep = root_manifest.get("workspace", {}).get("dependencies", {}).get("taffy")
-    version = taffy_dep if isinstance(taffy_dep, str) else taffy_dep.get("version", "") if isinstance(taffy_dep, dict) else ""
-    if not version.startswith("="):
-        errors.append(
-            f"Cargo.toml: taffy must use an exact version pin (e.g. '=0.16.1'), got {version!r}"
+def _taffy_version_has_exact_pin(version: str) -> bool:
+    return any(part.strip().startswith("=") for part in version.split(","))
+
+
+def _iter_taffy_dep_specs(manifest: dict):
+    """Yield every dependency spec targeting `taffy` across normal, dev, build, and target tables."""
+    dep_sections = [
+        ("dependencies", manifest.get("dependencies")),
+        ("dev-dependencies", manifest.get("dev-dependencies")),
+        ("build-dependencies", manifest.get("build-dependencies")),
+    ]
+    targets = manifest.get("target")
+    if isinstance(targets, dict):
+        for cfg_key, table in targets.items():
+            if isinstance(table, dict):
+                for section_name in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    dep_sections.append((f"target.{cfg_key}.{section_name}", table.get(section_name)))
+    for section_label, section in dep_sections:
+        if not isinstance(section, dict):
+            continue
+        for dep_key, spec in section.items():
+            pkg = spec.get("package", dep_key) if isinstance(spec, dict) else dep_key
+            if pkg == "taffy":
+                yield section_label, dep_key, spec
+
+
+def _scan_taffy_production_violations(source: str, is_fret_core: bool) -> list[tuple[int, str]]:
+    """Token-aware, cfg(test)-aware scan for taffy leakage without comment/string false positives."""
+    if "taffy" not in source:
+        return []
+    lexed = list(rust_tokens(source))
+    tokens = [token for token, _ in lexed]
+    groups = rust_groups(tokens)
+    violations: list[tuple[int, str]] = []
+
+    def attributes(index: int, marker: list[str]) -> tuple[int, bool]:
+        test_only = False
+        while tokens[index:index + len(marker)] == marker:
+            bracket = index + len(marker) - 1
+            end = groups.get(bracket)
+            if end is None:
+                break
+            attr = tokens[bracket + 1:end]
+            test_only |= attr == ["test"] or (
+                attr[:2] == ["cfg", "("] and production_cfg(attr[2:-1]) is False
+            )
+            index = end + 1
+        return index, test_only
+
+    def skip_item(index: int, end: int) -> int:
+        # Only `use`, `static`, `let`, `extern crate`, and value `const` are semicolon-terminated
+        # even if they contain braces; `extern "C" fn ... {}` and `extern "C" { ... }` end at `}`.
+        semicolon_item = (
+            tokens[index] in {"use", "static", "let"}
+            or (tokens[index] == "extern" and tokens[index + 1:index + 2] == ["crate"])
+            or (tokens[index] == "const" and tokens[index + 1:index + 2] not in (["fn"], ["unsafe"]))
         )
-    if isinstance(taffy_dep, dict):
+        while index < end and tokens[index] not in {";", ","}:
+            if index in groups:
+                if tokens[index] == "{" and not semicolon_item:
+                    return groups[index] + 1
+                index = groups[index]
+            index += 1
+        return index + 1
+
+    def scan(start: int, end: int, test_only: bool = False) -> None:
+        index, inner_test = attributes(start, ["#", "!", "["])
+        test_only |= inner_test
+        while index < end:
+            index, item_test = attributes(index, ["#", "["])
+            if index >= end:
+                break
+            head = index
+            vis_is_pub = False
+            if tokens[head] == "pub":
+                vis_is_pub = True
+                head += 1
+                if tokens[head:head + 1] == ["("]:
+                    # pub(crate) / pub(super) / pub(in ...) are not public API exports.
+                    vis_is_pub = False
+                    head = groups[head] + 1
+            if head + 2 < end and tokens[head] == "mod" and tokens[head + 2] == "{" and (head + 2) in groups:
+                scan(head + 3, groups[head + 2], test_only or item_test)
+                index = groups[head + 2] + 1
+                continue
+            if item_test:
+                index = skip_item(head, end)
+                continue
+            if test_only:
+                index += 1
+                continue
+            if is_fret_core:
+                if vis_is_pub and head < end and tokens[head] == "use":
+                    semi = head + 1
+                    while semi < end and tokens[semi] != ";":
+                        semi = groups.get(semi, semi) + 1
+                    use_tokens = tokens[head + 1:semi]
+                    if "taffy" in use_tokens:
+                        msg = (
+                            "do not re-export taffy::style::Direction; use fret_core::Direction"
+                            if "Direction" in use_tokens
+                            else "do not publicly re-export taffy items from fret-core"
+                        )
+                        violations.append((lexed[index][1], msg))
+                    index = min(semi + 1, end)
+                    continue
+            else:
+                if head < end and tokens[head] == "use":
+                    semi = head + 1
+                    while semi < end and tokens[semi] != ";":
+                        semi = groups.get(semi, semi) + 1
+                    use_tokens = tokens[head + 1:semi]
+                    if "taffy" in use_tokens:
+                        violations.append((
+                            lexed[index][1],
+                            "taffy must remain encapsulated inside crates/fret-core",
+                        ))
+                        return
+                    index = min(semi + 1, end)
+                    continue
+                token = tokens[index]
+                next_tok = tokens[index + 1] if index + 1 < end else ""
+                prev_tok = tokens[index - 1] if index > 0 else ""
+                if token == "taffy" and (next_tok == "::" or prev_tok == "crate"):
+                    violations.append((
+                        lexed[index][1],
+                        "taffy must remain encapsulated inside crates/fret-core",
+                    ))
+                    return
+            index += 1
+
+    scan(0, len(tokens))
+    if not violations:
+        return []
+    newlines = [match.start() for match in re.finditer("\n", source)]
+    return [(bisect_right(newlines, offset) + 1, msg) for offset, msg in violations]
+
+
+def check_taffy_encapsulation(
+    root_manifest: dict,
+    sources: dict[Path, str],
+    errors: list[str],
+    core_manifest: dict | None = None,
+    other_manifests: dict[str, dict] | None = None,
+) -> None:
+    """Ratchet: keep taffy encapsulated inside fret-core with no '=' exact pin, no unused features, and zero external taffy:: leakage."""
+    taffy_dep = root_manifest.get("workspace", {}).get("dependencies", {}).get("taffy")
+    if isinstance(taffy_dep, str):
+        errors.append(
+            "Cargo.toml: taffy must be declared as a table with default-features = false (shorthand enables default features)"
+        )
+        version = taffy_dep
+    elif isinstance(taffy_dep, dict):
+        version = taffy_dep.get("version", "")
         if taffy_dep.get("default-features", True):
             errors.append("Cargo.toml: taffy must set default-features = false")
         forbidden_features = sorted(set(taffy_dep.get("features", [])) & {"taffy_tree", "block_layout"})
         if forbidden_features:
             errors.append(f"Cargo.toml: taffy must exclude unused features {forbidden_features}")
+    else:
+        version = ""
+    if not version or _taffy_version_has_exact_pin(version):
+        errors.append(
+            f"Cargo.toml: taffy must use a normal semver requirement (not an exact '=' pin), got {version!r}"
+        )
+
+    if core_manifest is not None:
+        for section, dep_key, spec in _iter_taffy_dep_specs(core_manifest):
+            if isinstance(spec, str):
+                errors.append(
+                    f"crates/fret-core/Cargo.toml ({section}.{dep_key}): taffy must inherit workspace or set default-features = false"
+                )
+                if _taffy_version_has_exact_pin(spec):
+                    errors.append(
+                        f"crates/fret-core/Cargo.toml ({section}.{dep_key}): taffy must not use an exact '=' pin, got {spec!r}"
+                    )
+            elif isinstance(spec, dict):
+                if not spec.get("workspace", False) and spec.get("default-features", True):
+                    errors.append(
+                        f"crates/fret-core/Cargo.toml ({section}.{dep_key}): taffy must set default-features = false"
+                    )
+                if spec.get("workspace", False) and spec.get("default-features") is True:
+                    errors.append(
+                        f"crates/fret-core/Cargo.toml ({section}.{dep_key}): taffy must not re-enable default-features"
+                    )
+                core_ver = spec.get("version", "")
+                if core_ver and _taffy_version_has_exact_pin(core_ver):
+                    errors.append(
+                        f"crates/fret-core/Cargo.toml ({section}.{dep_key}): taffy must not use an exact '=' pin, got {core_ver!r}"
+                    )
+                core_forbidden = sorted(set(spec.get("features", [])) & {"taffy_tree", "block_layout"})
+                if core_forbidden:
+                    errors.append(
+                        f"crates/fret-core/Cargo.toml ({section}.{dep_key}): taffy must exclude unused features {core_forbidden}"
+                    )
+
+    if other_manifests is not None:
+        for rel_path, manifest in sorted(other_manifests.items()):
+            for section, dep_key, _ in _iter_taffy_dep_specs(manifest):
+                if section.endswith("dev-dependencies"):
+                    continue
+                errors.append(
+                    f"{rel_path} ({section}.{dep_key}): direct taffy dependency is allowed only inside crates/fret-core"
+                )
 
     core_src = (ROOT / "crates" / "fret-core" / "src").resolve()
-    direction_reexport = re.compile(r"\bpub\s+use\s+taffy::(?:style::)?Direction\b")
     for path in sorted(sources):
         resolved = path.resolve()
-        prod = sources[path].split("#[cfg(test)]", 1)[0]
         report_path = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else str(path)
-        if resolved.is_relative_to(core_src):
-            for match in direction_reexport.finditer(prod):
-                line = prod.count("\n", 0, match.start()) + 1
-                errors.append(f"{report_path}:{line}: do not re-export taffy::style::Direction; use fret_core::Direction")
-        else:
-            for token, offset in rust_tokens(prod):
-                if token == "taffy":
-                    line = prod.count("\n", 0, offset) + 1
-                    errors.append(f"{report_path}:{line}: taffy must remain encapsulated inside crates/fret-core")
-                    break
+        for line, message in _scan_taffy_production_violations(sources[path], resolved.is_relative_to(core_src)):
+            errors.append(f"{report_path}:{line}: {message}")
 
 
 def main() -> int:
@@ -843,12 +1030,27 @@ def main() -> int:
     check_base_seat_hygiene({path: path.read_text(encoding="utf-8") for path in base.rglob("*.rs")}, errors)
     taffy_sources = {
         path: path.read_text(encoding="utf-8")
-        for base_dir in (ROOT / "crates", ROOT / "kits")
+        for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges")
+        if base_dir.is_dir()
         for crate_dir in base_dir.iterdir()
         if (crate_dir / "src").is_dir()
         for path in (crate_dir / "src").rglob("*.rs")
     }
-    check_taffy_encapsulation(read_manifest(ROOT / "Cargo.toml"), taffy_sources, errors)
+    other_manifests = {
+        manifest_path.relative_to(ROOT).as_posix(): read_manifest(manifest_path)
+        for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges")
+        if base_dir.is_dir()
+        for crate_dir in base_dir.iterdir()
+        for manifest_path in (crate_dir / "Cargo.toml",)
+        if manifest_path.is_file() and manifest_path.relative_to(ROOT).as_posix() != "crates/fret-core/Cargo.toml"
+    }
+    check_taffy_encapsulation(
+        read_manifest(ROOT / "Cargo.toml"),
+        taffy_sources,
+        errors,
+        core_manifest=read_manifest(ROOT / "crates" / "fret-core" / "Cargo.toml"),
+        other_manifests=other_manifests,
+    )
 
     # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0002 / ADR-0022)
     wgpu_root = ROOT / "crates" / "fret-wgpu"
