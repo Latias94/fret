@@ -106,6 +106,21 @@ component InspectorCheckbox(label: String, value: Bool?, disabled: Bool, reason:
     }
 }
 
+skin InspectorOptionSkin(high_contrast: Bool) {
+    ...StudioSelectionSkin
+    when high_contrast {
+        border_width: 0px
+        border_start_width: 4px
+        border_color: #0000
+        when .active {
+            bg: $StudioTokens.surface.hover
+            border_width: 0px
+            border_color: $StudioTokens.border.focus
+            when .selected { bg: $StudioTokens.accent.subtle }
+        }
+    }
+}
+
 component InspectorChoiceField(
     label: String,
     value: RowKey?,
@@ -138,7 +153,7 @@ component InspectorChoiceField(
                 row(
                     w: 1fr,
                     align_y: .center,
-                    skin: StudioSelectionSkin,
+                    skin: InspectorOptionSkin(high_contrast: $env.prefers_high_contrast),
                     item_key: choice.id,
                     a11y_label: choice.label,
                 ) as part option {

@@ -29,6 +29,7 @@ component ChatInput(inout! value: String, label: String, placeholder: String) wr
     frame &input(
         w: 1fr,
         skin: ChatInputSkin,
+        value <=> value,
         role: .textbox,
         a11y_label: label,
         placeholder: placeholder,
@@ -79,6 +80,7 @@ export component ChatOverlay(
                 axis: .y,
                 w: .fill,
                 h: clamp(0dp, .fit, 132dp),
+                focusable: open,
                 gap: $GameTokens.space_xs,
                 role: .list,
                 a11y_label: label,
@@ -86,8 +88,15 @@ export component ChatOverlay(
                 when $GameViewportTokens.scale != 1.0 {
                     h: clamp(0dp, .fit, 132dp * $GameViewportTokens.scale)
                 }
+                when .focus_visible {
+                    outline: {
+                        width: $GameTokens.focus_width,
+                        color: $GameTokens.accent,
+                        offset: -$GameTokens.focus_width,
+                    }
+                }
                 for entry in messages key entry.id {
-                    row(w: .fill, role: .listitem, gap: $GameTokens.space_xs) {
+                    row(w: .fill, h: .fit, role: .listitem, gap: $GameTokens.space_xs) {
                         if entry.author != "" {
                             HudLabel(
                                 label: entry.author,

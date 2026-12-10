@@ -1,17 +1,23 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use fret_a11y::accesskit::{Action, Role, Toggled};
 use fret_core::{
     EditMode, EditPhase, KeyCode, NavDirection, NodeKind, PointerId, PseudoState, SeatId, UiAction,
-    input::CommandDescriptor, layout::Direction, semantics::SemanticsRole,
+    input::CommandDescriptor,
+    layout::{Direction, ViewportMetrics},
+    semantics::SemanticsRole,
 };
-use fret_data::UiValue;
+use fret_data::{SurfaceEnvironment, UiValue};
+use fret_render::Color;
 use fret_test::FretTester;
 
 use super::{
     AccessFrame, center, click, down, keyed, labelled_role, mount, move_to, press, replace_text,
     tick, up,
 };
+
+#[path = "../zag_matrix_game_hud/paint_probe.rs"]
+mod paint_probe;
 
 fn commit(ui: &mut FretTester, path: &str) -> UiAction {
     let path = ui.store.path(path);
@@ -124,6 +130,186 @@ fn painted_text(ui: &FretTester, value: &str) -> Option<fret_core::NodeId> {
         ui.tree.is_painted(node)
             && matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == value)
     })
+}
+
+#[test]
+fn narrow_log_console_reflows_the_same_selectable_message_at_double_text_scale() {
+    let mut ui = mount(
+        r#"import "@fret-ui/studio/components/log_console.fret""#,
+        r#"
+LogConsole(label: "Build log", count: "1 entry", view_height: 190, rows: [
+    { id: "mesh", time: "12:34:56.789", level: "success", message: "Mesh imported", repeats: 1234,
+      detail: "Assets / Environment / Dock" },
+]) { root { width: 320px } }
+"#,
+        &[],
+    );
+    let message = keyed(&ui, "message");
+    let time = keyed(&ui, "time");
+    let repeat = keyed(&ui, "repeats");
+    let severity = painted_text(&ui, "Success").unwrap();
+    let panel = ui
+        .tree
+        .visual_bounds(ui.tree.parent(keyed(&ui, "header")).unwrap())
+        .unwrap();
+    assert!((panel.width - 320.0).abs() <= 0.5);
+
+    for scale in [1.0, 2.0] {
+        apply_preferences(&mut ui, scale, false);
+        let message_bounds = ui.tree.visual_bounds(message).unwrap();
+        let time_bounds = ui.tree.visual_bounds(time).unwrap();
+        assert!(message_bounds.width >= 64.0, "{message_bounds:?}");
+        assert_eq!(message_bounds.y > time_bounds.y + 1.0, scale == 2.0);
+        assert_eq!(keyed(&ui, "message"), message);
+        paint_probe::assert_full_ink(
+            &mut ui,
+            &[
+                (time, "12:34:56.789"),
+                (severity, "Success"),
+                (message, "Mesh imported"),
+                (repeat, "×1234"),
+            ],
+            scale,
+        );
+    }
+    #[cfg(feature = "cpu-golden")]
+    paint_probe::capture(&mut ui, "log-console-320px-2x.png");
+    let bounds = ui.tree.visual_bounds(message).unwrap();
+    let start = [bounds.x + 1.0, bounds.y + bounds.height * 0.5];
+    let end = [bounds.x + bounds.width - 1.0, start[1]];
+    down(&mut ui, start);
+    move_to(&mut ui, start, end);
+    up(&mut ui, end);
+    tick(&mut ui);
+    assert_eq!(ui.tree.copy_selection(ui.root()), Some("Mesh imported"));
+    assert!(ui.take_output().actions.is_empty());
+}
+
+fn apply_preferences(ui: &mut FretTester, scale: f32, high_contrast: bool) {
+    let mut environment =
+        SurfaceEnvironment::new(ViewportMetrics::new(super::SIZE.into()), 96.0, 1.0)
+            .with_font_scale(scale);
+    environment.high_contrast = high_contrast;
+    ui.store
+        .set_surface_environment(&ui.tree, ui.root(), environment);
+    ui.set_viewport(environment.viewport);
+    tick(ui);
+}
+
+fn inspector_row() -> UiValue {
+    fn object<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
+        UiValue::Object(Arc::new(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect(),
+        ))
+    }
+    let choices = ["Simple", "Detailed"].map(|key| object([("id", key.into())]));
+    object([
+        ("id", "quality".into()),
+        ("label", "Quality".into()),
+        ("channels", UiValue::List([].into())),
+        (
+            "scalar",
+            object([
+                ("id", "quality/scalar".into()),
+                ("kind", "enum".into()),
+                ("number", "SameNull".into()),
+                ("boolean", "SameNull".into()),
+                ("text", object([("Same", "Simple".into())])),
+                ("choices", UiValue::List(choices.into())),
+                ("editable", true.into()),
+                ("driven", false.into()),
+                ("read_only_reason", UiValue::Null),
+            ]),
+        ),
+    ])
+}
+
+#[test]
+fn workbench_high_contrast_active_marker_does_not_replace_the_committed_selection() {
+    let mut ui = mount(
+        r#"
+import "@fret-ui/studio/components/workbench_inspector.fret"
+action edit_property(InspectorEditRequest)
+"#,
+        r#"
+PropertyInspector(model: { document: 1u64, targets: [1u64] }, edit_request: edit_property) {
+    root { width: 320px; height: 260px }
+}
+"#,
+        &[],
+    );
+    apply_preferences(&mut ui, 1.0, true);
+    let inspector = keyed(&ui, "property-inspector");
+    ui.with_mount(|_, store, _, mounted| {
+        assert!(mounted.publish_typed_controller_output(
+            store,
+            inspector,
+            "rows",
+            &UiValue::List([inspector_row()].into()),
+        ));
+    })
+    .unwrap();
+    tick(&mut ui);
+    let trigger = labelled_role(&ui, "Quality", Some(SemanticsRole::ComboBox));
+    assert!(ui.tree.set_focus_in(ui.root(), trigger));
+    press(&mut ui, KeyCode::Enter);
+    ui.pump_until_settled().unwrap();
+    let [simple, detailed] =
+        ["Simple", "Detailed"].map(|label| labelled_role(&ui, label, Some(SemanticsRole::Option)));
+    press(&mut ui, KeyCode::Home);
+    let both = ui.tree.style(simple).unwrap();
+    let selection = both.decoration.unwrap();
+    assert!(
+        selection
+            .shadows
+            .iter()
+            .any(|shadow| shadow.inset && shadow.spread > 0.0)
+    );
+    assert!(both.border_color.a > 0.0);
+    press(&mut ui, KeyCode::Arrow(NavDirection::Down));
+    let access = AccessFrame::read(&ui);
+    let owner = ui.tree.focused().unwrap();
+    assert_eq!(
+        access.node(owner).active_descendant(),
+        Some(access.id(detailed))
+    );
+    assert_eq!(access.node(simple).is_selected(), Some(true));
+    assert_eq!(access.node(detailed).is_selected(), Some(false));
+    let selected = ui.tree.style(simple).unwrap();
+    let active = ui.tree.style(detailed).unwrap();
+    assert_eq!(selected.decoration.unwrap().shadows, selection.shadows);
+    assert_eq!(selected.border_color.a, 0.0);
+    assert!(
+        active
+            .decoration
+            .is_none_or(|decoration| decoration.shadows.is_empty())
+    );
+    assert!(
+        ui.tree
+            .inspect_paint_border_widths(detailed)
+            .unwrap()
+            .0
+            .iter()
+            .any(|width| *width >= 4.0)
+    );
+    let panel = ui
+        .tree
+        .style(ui.tree.parent(detailed).unwrap())
+        .unwrap()
+        .background;
+    let luminance = |color: Color| color.r * 0.2126 + color.g * 0.7152 + color.b * 0.0722;
+    assert_eq!(active.border_color.a, 1.0);
+    assert!((luminance(active.border_color) + 0.05) / (luminance(panel) + 0.05) >= 3.0);
+    assert!(ui.take_output().actions.is_empty());
+    #[cfg(feature = "cpu-golden")]
+    paint_probe::capture(&mut ui, "workbench-inspector-hc-active-vs-selected.png");
+    press(&mut ui, KeyCode::Escape);
+    ui.pump_until_settled().unwrap();
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    assert!(ui.take_output().actions.is_empty());
 }
 
 #[test]

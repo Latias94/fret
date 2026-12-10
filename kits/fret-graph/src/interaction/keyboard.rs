@@ -10,7 +10,7 @@ use super::{
     world_to_screen,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct KeyboardOwner {
     pub(super) device: InputDeviceId,
     pub(super) seat: SeatId,
@@ -47,6 +47,16 @@ impl GraphController {
         validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
+        if matches!(key, KeyCode::Enter | KeyCode::NumpadEnter) {
+            let held = (owner, key.clone());
+            if !pressed {
+                self.held_wire_keys.remove(&held);
+                return Ok(false);
+            }
+            if !self.held_wire_keys.insert(held) {
+                return Ok(false);
+            }
+        }
         if self
             .keyboard
             .as_ref()
@@ -55,6 +65,14 @@ impl GraphController {
             return Ok(false);
         }
         if pressed && *key == KeyCode::Escape {
+            if self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.owner.seat != owner.seat)
+                || self.view.captured_pointer().is_some() && self.pan_owner.seat != owner.seat
+            {
+                return Ok(false);
+            }
             return self.cancel(None, sink);
         }
         if let Some(KeyboardEdit::Nudge { .. }) = self.keyboard {
@@ -70,7 +88,7 @@ impl GraphController {
                     let Some(KeyboardEdit::Connect { gesture, .. }) = self.keyboard.take() else {
                         return Ok(false);
                     };
-                    Self::finish_connection(gesture.edit, sink)?;
+                    self.finish_connection(gesture.edit, validator, sink)?;
                     Ok(true)
                 }
                 _ => Ok(false),
@@ -80,14 +98,14 @@ impl GraphController {
             return Ok(false);
         }
         match key {
-            KeyCode::Tab => Ok(self.cycle_node(modifiers.shift)),
+            KeyCode::Tab => Ok(self.cycle_node(owner.seat, modifiers.shift)),
             KeyCode::Arrow(_) => self.nudge(owner, key, modifiers, true, sink),
             KeyCode::Delete | KeyCode::Backspace => self.remove_selection(sink),
             KeyCode::Character(label) if label.eq_ignore_ascii_case("f") => {
                 Ok(self.frame(modifiers.shift))
             }
             KeyCode::Character(label) if matches!(label.as_str(), "[" | "]") => {
-                Ok(self.cycle_source_port(label == "["))
+                Ok(self.cycle_source_port(owner.seat, label == "["))
             }
             KeyCode::Enter | KeyCode::NumpadEnter => self.start_keyboard_wire(owner, sink),
             _ => Ok(false),
@@ -113,8 +131,8 @@ impl GraphController {
         }
     }
 
-    fn cycle_node(&mut self, back: bool) -> bool {
-        let current = self.active_node().map(|node| node.id);
+    fn cycle_node(&mut self, seat: SeatId, back: bool) -> bool {
+        let current = self.active_node_for_seat(seat).map(|node| node.id);
         let nodes = || {
             self.snapshot
                 .nodes()
@@ -135,8 +153,8 @@ impl GraphController {
         };
         let (id, rect) = (node.id, node_rect(node));
         self.selection
-            .click(&self.snapshot, GraphSelectId::Node(id), false);
-        self.keyboard_port = None;
+            .click(seat, &self.snapshot, GraphSelectId::Node(id), false);
+        self.keyboard_ports.remove(&seat);
         self.reveal(rect);
         true
     }
@@ -256,10 +274,9 @@ impl GraphController {
             .iter()
             .filter_map(|key| match key {
                 GraphSelectId::Node(node)
-                    if self
-                        .snapshot
-                        .node(node)
-                        .is_some_and(|node| !node.flags.locked) =>
+                    if self.snapshot.node(node).is_some_and(|node| {
+                        !node.flags.locked && node_visible(&self.snapshot, node)
+                    }) =>
                 {
                     Some(node)
                 }
@@ -271,7 +288,8 @@ impl GraphController {
             .snapshot
             .edges()
             .filter(|edge| {
-                self.selection.contains(GraphSelectId::Edge(edge.id))
+                (self.selection.contains(GraphSelectId::Edge(edge.id))
+                    && self.geometry.wire(edge.id).is_some())
                     || nodes.binary_search(&edge.from_node).is_ok()
                     || nodes.binary_search(&edge.to_node).is_ok()
             })
@@ -284,28 +302,30 @@ impl GraphController {
         Ok(true)
     }
 
-    fn source_node(&self) -> Option<&crate::GraphNode> {
+    fn source_node(&self, seat: SeatId) -> Option<&crate::GraphNode> {
         let has_ports = |node: &&GraphNode| !node.collapsed && !node.ports.is_empty();
-        self.active_node().filter(has_ports).or_else(|| {
-            self.selection
-                .iter()
-                .filter_map(|key| match key {
-                    GraphSelectId::Node(id) => self.snapshot.node(id),
-                    _ => None,
-                })
-                .filter(has_ports)
-                .filter(|node| node_visible(&self.snapshot, node))
-                .min_by_key(|node| node.id)
-        })
+        self.active_node_for_seat(seat)
+            .filter(has_ports)
+            .or_else(|| {
+                self.selection
+                    .iter()
+                    .filter_map(|key| match key {
+                        GraphSelectId::Node(id) => self.snapshot.node(id),
+                        _ => None,
+                    })
+                    .filter(has_ports)
+                    .filter(|node| node_visible(&self.snapshot, node))
+                    .min_by_key(|node| node.id)
+            })
     }
 
-    fn cycle_source_port(&mut self, back: bool) -> bool {
-        let Some(node) = self.source_node() else {
+    fn cycle_source_port(&mut self, seat: SeatId, back: bool) -> bool {
+        let Some(node) = self.source_node(seat) else {
             return false;
         };
         let len = node.ports.len();
         let focused = self
-            .keyboard_port
+            .focused_port_for_seat(seat)
             .filter(|port| port.node == node.id)
             .and_then(|focused| node.ports.iter().position(|port| port.key == focused.port));
         let index = if back {
@@ -315,7 +335,8 @@ impl GraphController {
         } else {
             focused.map_or(0, |index| (index + 1) % len)
         };
-        self.keyboard_port = Some(PortRef::new(node.id, node.ports[index].key));
+        self.keyboard_ports
+            .insert(seat, PortRef::new(node.id, node.ports[index].key));
         true
     }
 
@@ -324,11 +345,11 @@ impl GraphController {
         owner: KeyboardOwner,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
-        let Some(node) = self.source_node() else {
+        let Some(node) = self.source_node(owner.seat) else {
             return Ok(false);
         };
         let port = self
-            .keyboard_port
+            .focused_port_for_seat(owner.seat)
             .filter(|focused| focused.node == node.id)
             .and_then(|focused| self.snapshot.port(focused))
             .or_else(|| {
@@ -348,7 +369,7 @@ impl GraphController {
         let Some(gesture) = self.start_connection(position, start, sink)? else {
             return Ok(false);
         };
-        self.keyboard_port = Some(fixed);
+        self.keyboard_ports.insert(owner.seat, fixed);
         self.keyboard = Some(KeyboardEdit::Connect {
             owner,
             gesture: Box::new(gesture),

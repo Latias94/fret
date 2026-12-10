@@ -22,13 +22,17 @@ component StatNumber(
 ) {
     text(
         readout,
-        w: clamp(0dp, 24%, 76dp * $GameViewportTokens.scale),
+        w: $view.text_a11y_scale > 1.0 ? clamp(
+            0dp,
+            26%,
+            max(76dp, 4rem) * $GameViewportTokens.scale,
+        ) : clamp(0dp, 24%, 76dp * $GameViewportTokens.scale),
         role: header ? .columnheader : .cell,
         color: ink,
         font_weight: strong ? 700 : 500,
         font_numeric: .tabular,
         text_align: .end,
-        truncate: true,
+        overflow_wrap: .anywhere,
         selectable: false,
     )
 }
@@ -43,14 +47,21 @@ export component StatDiffCard(
 ) {
     col &comparison(
         skin: HudPanelSkin,
-        w: clamp(0dp, 100%, 368dp * $GameViewportTokens.scale),
+        w: clamp(0dp, 100%, max(368dp, 18rem) * $GameViewportTokens.scale),
         hit: .none,
         role: .table,
         a11y_label: label,
         ...root,
     ) as export part root: Skin<Paint, Typography, Motion> {
-        HudLabel(label: label, heading: true, role: .heading)
-        row(w: .fill, gap: $GameTokens.space_xs, align_y: .baseline, role: .row) {
+        HudLabel(
+            label: label,
+            heading: true,
+            role: .heading,
+            w: .fill,
+            truncate: $view.text_a11y_scale <= 1.0,
+            overflow_wrap: .anywhere,
+        )
+        row(w: 100%, gap: $GameTokens.space_xs, align_y: .baseline, role: .row) {
             spacer(1fr)
             StatNumber(readout: equipped_label, header: true, ink: $GameTokens.muted)
             StatNumber(readout: candidate_label, header: true, ink: $GameTokens.muted)
@@ -61,7 +72,7 @@ export component StatDiffCard(
             let improvement = stat.lower_is_better ? -delta : delta
             let ink = improvement == 0.0 ? $GameTokens.muted : improvement > 0.0 ? $GameTokens.resource.health : $GameTokens.signal.danger
             row &stat_row(
-                w: .fill,
+                w: 100%,
                 gap: $GameTokens.space_xs,
                 align_y: .baseline,
                 role: .row,
@@ -69,7 +80,13 @@ export component StatDiffCard(
                 border_color: $GameTokens.track,
                 pad_top: $GameTokens.space_xs,
             ) as export part stat_row: Skin<Paint, Typography> {
-                HudLabel(label: stat.label, w: 1fr, role: .cell)
+                HudLabel(
+                    label: stat.label,
+                    w: 1fr,
+                    role: .cell,
+                    truncate: false,
+                    overflow_wrap: .anywhere,
+                )
                 StatNumber(readout: f"{stat.equipped}{stat.unit}")
                 StatNumber(readout: f"{stat.candidate}{stat.unit}")
                 StatNumber(

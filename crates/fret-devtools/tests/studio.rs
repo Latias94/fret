@@ -111,7 +111,7 @@ entry = "src/main.fret"
     let details = mount
         .live_nodes()
         .find(|&node| {
-            mount.part(node) == Some("table")
+            mount.part(node) == Some("accessibility_details")
                 && tree
                     .semantic_node(node)
                     .is_some_and(|semantic| semantic.label.as_deref() == Some("Accessibility"))

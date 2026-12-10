@@ -2,8 +2,8 @@ use crate::fixture::find_by_key;
 
 use fret_base::{BaseRuntime, ControlId, EditKey, RowKey, TreeRow, WriteOutcome, WriteRejection};
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, PointerId,
-    PseudoState, UiAction, UiTree,
+    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
+    PointerId, PseudoState, UiAction, UiTree,
     input::{GestureSpec, InputDeviceId, InputOrigin, PointerButton},
     layout::{LayoutPass, ViewportMetrics},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
@@ -299,6 +299,86 @@ fn radial_default_commits_on_release() {
     assert!(ui.actions().is_empty());
     ui.up(east);
     ui.assert_radial_commit("east");
+}
+
+#[test]
+fn radial_arrows_step_through_diagonals_and_skip_disabled_sectors() {
+    let sectors = ["e", "se", "s", "sw", "w", "nw", "n", "ne"];
+    let items = sectors
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let disabled = if index == 2 { "disabled: blocked" } else { "" };
+            format!("frame(key: \"{key}\", item_key: \"{key}\", w: 24px, h: 24px, {disabled}) as export part item")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = format!(
+        r#"@fret(1)
+        extern blocked: Bool
+        extern choice: String?
+        export component Main() {{
+            radial_menu(key: "control", value <=> choice, w: 200px, h: 200px) {{
+                {items}
+            }}
+        }}"#
+    );
+    for blocked in [false, true] {
+        let mut store = DataStore::new();
+        let blocked_path = store.path("blocked");
+        assert!(store.set(blocked_path, blocked.into()));
+        let choice = store.path("choice");
+        let mut ui = Ui::mount(&source, store);
+        let root = ui.mount.root();
+        let dial = ui.control_node();
+        assert!(ui.tree.set_focus_in(root, dial));
+        let active = |ui: &Ui| ui.tree.semantic_node(dial).unwrap().active_descendant;
+        let expected = sectors.into_iter().filter(|&key| !blocked || key != "s");
+        for (key, direction) in expected.zip(
+            [NavDirection::Right, NavDirection::Down]
+                .into_iter()
+                .cycle(),
+        ) {
+            ui.dispatch(crate::common::key_down(KeyCode::Arrow(direction)));
+            assert_eq!(
+                active(&ui),
+                find_by_key(&ui.tree, &ui.store, &ui.mount, root, key),
+                "sector {key}"
+            );
+            assert_eq!(ui.tree.focused(), Some(dial));
+        }
+        for (direction, key) in [
+            (NavDirection::Right, "e"),
+            (NavDirection::Up, "ne"),
+            (NavDirection::Left, "n"),
+        ] {
+            ui.dispatch(crate::common::key_down(KeyCode::Arrow(direction)));
+            assert_eq!(
+                active(&ui),
+                find_by_key(&ui.tree, &ui.store, &ui.mount, root, key)
+            );
+        }
+        assert!(ui.actions().is_empty());
+        ui.dispatch(crate::common::key_down(KeyCode::Escape));
+        assert_eq!(active(&ui), None);
+        assert!(ui.actions().is_empty());
+
+        ui.dispatch(crate::common::key_down(KeyCode::Arrow(NavDirection::Left)));
+        assert_eq!(
+            active(&ui),
+            find_by_key(&ui.tree, &ui.store, &ui.mount, root, "ne")
+        );
+        ui.dispatch(crate::common::key_down(KeyCode::Enter));
+        assert_eq!(active(&ui), None);
+        let actions = ui.actions();
+        assert!(
+            matches!(actions.as_slice(), [
+            UiAction::SetPath { tx: begin, phase: EditPhase::Begin, .. },
+            UiAction::SetPath { path, tx, phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::Str(value)), source_kind: ChangeSource::Keyboard, .. },
+        ] if begin == tx && *path == choice && value.as_ref() == "ne"),
+            "{actions:?}"
+        );
+    }
 }
 
 #[test]

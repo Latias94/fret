@@ -154,6 +154,7 @@ export component Gallery(
     state focal_length: Number? = 50.0
     state keyed: Bool = true
     state tint: Color = #80ACDE
+    state preview_open: Bool = false
 
     col(
         w: 1fr,
@@ -347,7 +348,9 @@ export component Gallery(
                                         }
                                     }
                                 }
-                                PreviewInspector()
+                                PreviewInspector(open <=> preview_open) {
+                                    on open => set preview_open = true
+                                }
                             }
                         }
                         AssetGrid(assets: scene_assets)

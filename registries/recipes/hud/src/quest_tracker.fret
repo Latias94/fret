@@ -8,7 +8,7 @@ import {
     HudProgress,
 } from "@fret_ui/game"
 
-import { HudCueProfile, HudCueTokens } from "./cue_profiles.fret"
+export import { HudCueProfile, HudCueTokens, HudFeedback, accessible } from "./cue_profiles.fret"
 
 export struct QuestObjective {
     id: RowKey
@@ -33,6 +33,7 @@ export component QuestTracker(
     show_track: Bool = false,
     completion_announcement: String = "",
     cue: HudCueProfile? = null,
+    feedback: HudFeedback? = null,
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
     event toggle(RowKey)
@@ -86,6 +87,8 @@ export component QuestTracker(
                             label: quest.tracked ? tracked_label : track_label,
                             selected: quest.tracked,
                             accessible_label: f"{track_label}: {quest.label}",
+                            cue_asset: feedback?.asset,
+                            cue_haptic: feedback?.haptic ?? "light",
                             color: cue == HudCueProfile::Click && quest.tracked ? $HudCueTokens.click : $GameTokens.ink,
                         ) as export part track = trigger: Skin<Paint, Typography, Motion> {
                             on press => emit self::track(quest.id)

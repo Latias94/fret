@@ -162,7 +162,7 @@ fn common_property(name: &str) -> bool {
         // Paint, compositing and transforms.
         | "skin" | "bg" | "bg_image" | "outline" | "opacity" | "pixel_snap" | "tint" | "visible"
         | "border" | "border_start" | "border_end" | "border_top" | "border_bottom"
-        | "border_color" | "border_width" | "border_x_width" | "border_y_width"
+        | "border_color" | "border_style" | "border_width" | "border_x_width" | "border_y_width"
         | "border_start_width" | "border_end_width"
         | "border_left_width" | "border_right_width" | "border_top_width" | "border_bottom_width"
         | "border_start_color" | "border_end_color" | "border_left_color" | "border_right_color"
@@ -183,6 +183,7 @@ fn common_property(name: &str) -> bool {
         | "aria_current" | "aria_roledescription"
         | "hit" | "cursor" | "focusable" | "focus_mode" | "autofocus" | "stop_propagation"
         | "touch_action" | "disabled" | "read_only" | "readonly" | "key" | "item_key" | "test_id" | "label" | "placeholder"
+        | "inspector_row"
         | "open" | "selected" | "checked" | "closable" | "dirty" | "expanded"
         | "layer" | "dismiss_on_escape" | "dismiss_on_backdrop" | "dismiss_on_blur" | "dismiss_on_wheel"
         | "draggable" | "drag_kind" | "drag_handle" | "drag_effect" | "drag_preview"
@@ -316,6 +317,17 @@ impl Controller {
             (Tabs, "selection_fallback") => Keyword(&["adjacent", "recent"]),
             (Tabs, "keep_lifecycle") => Keyword(&["keep", "release", "destroy"]),
             (Tabs, "indicator_space") => Keyword(&["layout", "transformed"]),
+            (Button | RadialMenu, "cue_asset") => Exact(TY_ASSET_CUE_ID),
+            (Button | RadialMenu, "cue_haptic") => Keyword(&[
+                "none",
+                "light",
+                "medium",
+                "heavy",
+                "selection",
+                "success",
+                "warning",
+                "error",
+            ]),
             (Overlay, "side") => Keyword(&["top", "right", "bottom", "left"]),
             (Overlay, "align") => Keyword(&["start", "center", "end"]),
             (ToastViewport, "swipe_direction") => Keyword(&["left", "right", "up", "down"]),

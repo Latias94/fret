@@ -263,8 +263,7 @@ component MenuEntry(item: MenuItem, selected: RowKey?, close_on_select: Bool?) {
 
 component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography, Motion, A11y>) wraps headless::Menu {
     row &host(w: 100%, ...root, item_key: item.id, disabled: item.disabled)
-        as export part entry: Skin<Paint, Typography>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        as export part entry: Skin<Paint, Typography> {
         row &trigger(
             skin: MenuEntrySkin,
             align_y: .center,
@@ -292,10 +291,7 @@ component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography,
             overscroll: .contain,
             focusable: false,
             a11y_label: item.label,
-        )
-            as export part content: Skin<Paint, Typography>
-            @portal(to: &host)
-            @anchor_to(&trigger, placement: .end_start, collision: .flip_shift) {
+        ) as export part content: Skin<Paint, Typography> {
             slot items
         }
     }
@@ -482,9 +478,7 @@ export component Menu(
     event select(RowKey)
     event check_request(MenuCheckRequest)
     event dismiss()
-    col &host(w: .fit, ...root, open <=>? open)
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
+    col &host(w: .fit, ...root, open <=>? open) as export part root: Skin<Paint> {
         row &trigger(w: .fit, skin: AppControl, align_y: .center, a11y_label: trigger_label)
             as export part trigger: Skin<Paint, Typography> {
             when .open && !.disabled { bg: $AppTokens.accent.subtle }
@@ -507,10 +501,7 @@ export component Menu(
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             pad: $AppTokens.space.xs,
             a11y_label: title == "" ? trigger_label : title,
-        )
-            as export part content: Skin<Paint, Typography>
-            @portal(to: &host)
-            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+        ) as export part content: Skin<Paint, Typography> {
             on dismiss => emit self::dismiss()
             if title != "" {
                 text(
@@ -546,9 +537,7 @@ export component ContextMenu(
     event check_request(MenuCheckRequest)
     event dismiss()
     state open: Bool = false
-    col &host(w: .fit, ...root, open <=> open, a11y_label: label)
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
+    col &host(w: .fit, ...root, open <=> open, a11y_label: label) as export part root: Skin<Paint> {
         row(skin: AppControl, a11y_label: label) as export part trigger: Skin<Paint, Typography> {
             slot {
                 text(label, selectable: false)
@@ -563,7 +552,7 @@ export component ContextMenu(
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             pad: $AppTokens.space.xs,
             a11y_label: label,
-        ) as export part content: Skin<Paint, Typography> @portal(to: &host) {
+        ) as export part content: Skin<Paint, Typography> {
             on dismiss => emit self::dismiss()
             slot items {
                 MenuItems(items: items, selected: selected, close_on_select: close_on_select) {

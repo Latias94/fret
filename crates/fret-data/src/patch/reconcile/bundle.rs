@@ -157,6 +157,41 @@ impl HostTypeView<'_> {
 }
 
 impl MountedBlueprint {
+    /// Resolves the verified cue asset and optional haptic configured on a headless control.
+    pub fn authored_cue(
+        &self,
+        store: &DataStore,
+        node: NodeId,
+    ) -> Option<fret_core::input::CueSpec> {
+        use fret_core::input::{CueSpec, HapticKind};
+
+        let mount = self.mounted_bundle.as_ref()?;
+        let asset = mount.active_property(store, node, "cue_asset")?.as_u64()?;
+        let cue = self.program.bundle()?.cue_id(u32::try_from(asset).ok()?)?;
+        let haptic = mount.active_property(store, node, "cue_haptic");
+        let haptic = [
+            ("light", HapticKind::Light),
+            ("medium", HapticKind::Medium),
+            ("heavy", HapticKind::Heavy),
+            ("selection", HapticKind::Selection),
+            ("success", HapticKind::Success),
+            ("warning", HapticKind::Warning),
+            ("error", HapticKind::Error),
+        ]
+        .into_iter()
+        .find_map(|(name, kind)| {
+            let value = haptic?;
+            (value.as_str() == Some(name) || value.as_u64() == Some(blake3_64(name.as_bytes())))
+                .then_some(kind)
+        })
+        .unwrap_or_default();
+        Some(CueSpec {
+            cue,
+            haptic,
+            param: None,
+        })
+    }
+
     pub(super) fn apply_bundle(
         &mut self,
         tree: &mut UiTree,

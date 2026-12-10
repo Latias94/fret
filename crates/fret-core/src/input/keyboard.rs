@@ -544,21 +544,41 @@ impl UiTree {
         let cancel = matches!(event, Cancel { .. })
             || matches!(&event,
             KeyDown { stroke, repeat: false } if stroke.key == Escape && !stroke.modifiers.shortcut());
-        let activate = |tree: &mut Self| {
-            target.is_some_and(|id| {
-                let point = tree.center(id);
-                let handled = tree.activate(root, path, source, seat, point, None)
-                    | path
-                        .iter()
-                        .any(|&id| tree.emit_cue(id, CueTrigger::Confirm, source, seat, point));
-                if TRACE
-                    && handled
-                    && let Some(owner) = tree.input.activation
-                {
-                    tree.trace_handler(owner);
-                }
-                handled
-            })
+        let activate = |tree: &mut Self, allow_menu_opener: bool| {
+            let mut opener_path = InputPath::new();
+            let (id, path) = if let Some(id) = target {
+                (id, path.as_slice())
+            } else {
+                let Some(opener) = scope
+                    .filter(|_| allow_menu_opener && tree.focused_for_seat(seat).is_none())
+                    .filter(|&scope| {
+                        tree.layers().layer(scope).is_some_and(|layer| {
+                            layer.kind == LayerKind::Menu && layer.toggle_opener
+                        })
+                    })
+                    .and_then(|scope| tree.layer_logical_opener(scope))
+                    .map(|opener| opener.node)
+                    .filter(|&id| {
+                        tree.can_interact_for_seat(root, seat, id, Interaction::Activate)
+                    })
+                else {
+                    return false;
+                };
+                tree.route(root, opener, &mut opener_path);
+                (opener, opener_path.as_slice())
+            };
+            let point = tree.center(id);
+            let handled = tree.activate(root, path, source, seat, point, None)
+                | path
+                    .iter()
+                    .any(|&id| tree.emit_cue(id, CueTrigger::Confirm, source, seat, point));
+            if TRACE
+                && handled
+                && let Some(owner) = tree.input.activation
+            {
+                tree.trace_handler(owner);
+            }
+            handled
         };
         let ime_input = matches!(event, ImePreedit { .. })
             || matches!(event, TextCommit(_))
@@ -699,7 +719,7 @@ impl UiTree {
                 if let Some(id) = target {
                     self.dismiss_tooltip_on_activation(root, id);
                 }
-                let consumed = activate(self);
+                let consumed = activate(self, false);
                 if consumed && device == ActiveInputDevice::Gamepad {
                     self.set_gamepad_engaged_for_seat(seat, true);
                 }
@@ -838,12 +858,12 @@ impl UiTree {
                                     && self.scroll_key::<TRACE>(path, &stroke)
                         }
                         (Space, true, None) if !repeat => {
-                            activate(self) || self.scroll_key::<TRACE>(path, &stroke)
+                            activate(self, false) || self.scroll_key::<TRACE>(path, &stroke)
                         }
                         (Enter | KeyCode::NumpadEnter | KeyCode::GamepadSouth, true, None)
                             if !repeat =>
                         {
-                            activate(self)
+                            activate(self, !stroke.key.is_gamepad())
                         }
                         _ => {
                             let handled =

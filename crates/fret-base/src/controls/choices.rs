@@ -114,7 +114,11 @@ pub(crate) const BUTTON: ControlSpec = ControlSpec {
     parts: &BUTTON_PARTS,
     ports: &[action_port(PRESS)],
     schema_parts: &schema_parts(BUTTON_PARTS),
-    properties: &[LOADING],
+    properties: &[
+        LOADING,
+        PropSpec::new("cue-asset", PropType::Asset),
+        PropSpec::new("cue-haptic", PropType::Text),
+    ],
     projections: &[
         project(None, Role::Button, P::empty(), BUTTON_STATUS),
         project(Some(TRIGGER), Role::Button, P::empty(), BUTTON_STATUS),
@@ -592,6 +596,10 @@ impl Hold {
 }
 
 impl Choices {
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
     pub(crate) fn new(kind: ControlKind) -> Self {
         Self {
             kind,

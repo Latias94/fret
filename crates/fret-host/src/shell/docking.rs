@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     time::Instant,
 };
 
@@ -10,7 +10,7 @@ use dockspace::{
     TabDecl, TabKey, UnknownKeyPolicy,
 };
 use fret_core::{
-    PointerId,
+    PointerButton, PointerId,
     input::InputDeviceId,
     text::{ResolvedTextStyle, TextLayoutCache},
 };
@@ -21,8 +21,8 @@ use fret_dockspace::{
 use fret_render::{DrawList, SurfaceMapping};
 
 use super::{
-    CloseDecision, HostApp, HostError, HostSession, HostWindowId, SurfaceId, input::PhysicalPress,
-    window::sample_accessibility_scroll,
+    CloseDecision, HostApp, HostError, HostSession, HostWindowId, SurfaceId, Surfaces,
+    input::PhysicalPress, window::sample_accessibility_scroll,
 };
 
 #[path = "native_dock.rs"]
@@ -30,6 +30,38 @@ pub(super) mod native_dock;
 
 pub(super) const DOCK_SURFACE: DockSurfaceId = DockSurfaceId::new(1);
 pub(super) type DockContact = (InputDeviceId, PointerId);
+
+pub(super) struct DockPaneCapture {
+    pub(super) pane: PaneCapture,
+    primary: bool,
+    middle: bool,
+}
+
+impl DockPaneCapture {
+    fn new(pane: PaneCapture, button: PointerButton) -> Self {
+        Self {
+            pane,
+            primary: button == PointerButton::Primary,
+            middle: button == PointerButton::Middle,
+        }
+    }
+
+    pub(super) fn owns(&self, button: PointerButton) -> bool {
+        match button {
+            PointerButton::Primary => self.primary,
+            PointerButton::Middle => self.middle,
+            _ => false,
+        }
+    }
+
+    fn set_pressed(&mut self, button: PointerButton, pressed: bool) {
+        match button {
+            PointerButton::Primary => self.primary = pressed,
+            PointerButton::Middle => self.middle = pressed,
+            _ => {}
+        }
+    }
+}
 
 pub(super) fn dock_metrics() -> StaticMetrics {
     StaticMetrics::with_min_pane_size(
@@ -48,9 +80,9 @@ fn policy() -> DockPolicy {
 
 fn first_item_in_node(node: &DockNode, exclude: Option<ItemId>) -> Option<ItemId> {
     match node {
-        DockNode::Pane(item) => (*item != exclude.unwrap_or(ItemId::new(0))).then_some(*item),
+        DockNode::Pane(item) => (Some(*item) != exclude).then_some(*item),
         DockNode::Tabs { tabs, .. } => tabs.iter().find_map(|tab| match tab {
-            TabDecl::Item(item) => (*item != exclude.unwrap_or(ItemId::new(0))).then_some(*item),
+            TabDecl::Item(item) => (Some(*item) != exclude).then_some(*item),
             TabDecl::Layout { node, .. } => first_item_in_node(node, exclude),
         }),
         DockNode::Split { children, .. } => children
@@ -75,7 +107,7 @@ pub(super) struct DockContainer {
     pub(super) epoch: u64,
     pub(super) swallowed_release: HashSet<DockContact>,
     pub(super) hovered: HashMap<DockContact, ItemId>,
-    pub(super) captures: HashMap<DockContact, PaneCapture>,
+    pub(super) captures: HashMap<DockContact, DockPaneCapture>,
     pub(super) dock_presses: HashSet<DockContact>,
     pub(super) middle_presses: HashSet<DockContact>,
     pub(super) physical_presses: HashMap<DockContact, PhysicalPress>,
@@ -170,7 +202,7 @@ impl DockContainer {
         self.items
             .get(&surface)
             .copied()
-            .unwrap_or(ItemId::new(surface.0))
+            .unwrap_or_else(|| ItemId::new(surface.0))
     }
 
     pub(super) fn surface(&self, item: ItemId) -> SurfaceId {
@@ -184,7 +216,7 @@ impl DockContainer {
         if self.keys.is_some() {
             self.items.get(&surface).copied()
         } else {
-            Some(ItemId::new(surface.0))
+            ItemId::try_new(surface.0)
         }
     }
 
@@ -194,6 +226,87 @@ impl DockContainer {
             return None;
         }
         self.presented.as_ref()?.surface.placement(item)
+    }
+
+    pub(super) fn presented_focus_request(&self) -> Option<SurfaceId> {
+        let surface = self.surface(self.pending_focus?);
+        self.placement(surface).map(|_| surface)
+    }
+
+    pub(super) fn published_chrome_action(
+        &self,
+        node: accesskit::NodeId,
+    ) -> Option<DockChromeAction> {
+        if !self.presented.as_ref()?.surface.matches(&self.dock) {
+            return None;
+        }
+        self.a11y.chrome_action(node)
+    }
+
+    pub(super) fn published_pane(
+        &self,
+        tree: accesskit::TreeId,
+        surfaces: &Surfaces,
+    ) -> Option<SurfaceId> {
+        self.a11y.panes.keys().copied().find(|surface| {
+            self.placement(*surface).is_some()
+                && surfaces
+                    .get(surface)
+                    .is_some_and(|(ui, _)| ui.tree_id == tree)
+        })
+    }
+
+    pub(super) fn update_pane_capture(
+        &mut self,
+        contact: DockContact,
+        item: ItemId,
+        local: [f32; 2],
+        pressed: Option<PointerButton>,
+    ) {
+        let placement = || self.presented.as_ref()?.surface.placement(item);
+        match self.captures.entry(contact) {
+            Entry::Occupied(mut entry) => {
+                let capture = entry.get_mut();
+                if let Some(placement) = placement() {
+                    capture.pane.placement = placement;
+                }
+                capture.pane.local = local;
+                if let Some(button) = pressed {
+                    capture.set_pressed(button, true);
+                }
+            }
+            Entry::Vacant(entry) => {
+                if let Some(button @ (PointerButton::Primary | PointerButton::Middle)) = pressed
+                    && let Some(placement) = placement()
+                {
+                    entry.insert(DockPaneCapture::new(
+                        PaneCapture { placement, local },
+                        button,
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(super) fn release_pane_capture(
+        &mut self,
+        contact: DockContact,
+        button: Option<PointerButton>,
+    ) -> Option<PaneCapture> {
+        if let Some(button) = button {
+            let capture = self.captures.get_mut(&contact)?;
+            if !capture.owns(button) {
+                return None;
+            }
+            let pane = capture.pane;
+            capture.set_pressed(button, false);
+            if !capture.primary && !capture.middle {
+                self.captures.remove(&contact);
+            }
+            Some(pane)
+        } else {
+            self.captures.remove(&contact).map(|capture| capture.pane)
+        }
     }
 
     pub(super) fn mouse_pane_hit(&self, point: [f32; 2]) -> Option<(SurfaceId, [f32; 2])> {
@@ -649,6 +762,16 @@ impl DockAccessibility {
 
     pub(super) fn chrome_action(&self, node: accesskit::NodeId) -> Option<DockChromeAction> {
         self.chrome_actions.get(&node).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn published_chrome_node(
+        &self,
+        action: DockChromeAction,
+    ) -> Option<accesskit::NodeId> {
+        self.chrome_actions
+            .iter()
+            .find_map(|(&node, &published)| (published == action).then_some(node))
     }
 
     #[cfg(test)]

@@ -17,7 +17,7 @@ pub struct ColumnDropSlot {
 pub(super) struct PointerGesture {
     device: InputDeviceId,
     pointer: PointerId,
-    seat: SeatId,
+    seat: SeatStamp,
     owner: OccupantId,
     start: [f32; 2],
     point: [f32; 2],
@@ -184,12 +184,21 @@ impl MountedTable {
         ));
     }
 
-    pub(super) fn refresh_gesture_window(&mut self, tree: &mut UiTree, window: &TableWindow) {
-        let viewport = MarqueeViewport::from(window);
-        let changed = self.gesture_viewport.as_ref() != Some(&viewport)
-            || self.gesture_columns != window.columns;
+    pub(super) fn refresh_gesture_window(
+        &mut self,
+        tree: &mut UiTree,
+        window: &TableWindow,
+        columns: &[VisibleColumn],
+    ) {
+        let mut viewport = MarqueeViewport::from(window);
+        viewport.direction = self.table.direction;
+        let changed =
+            self.gesture_viewport.as_ref() != Some(&viewport) || self.gesture_columns != columns;
         self.gesture_viewport = Some(viewport);
-        self.gesture_columns.clone_from(&window.columns);
+        if changed {
+            self.gesture_columns.clear();
+            self.gesture_columns.extend_from_slice(columns);
+        }
         if let Some(mut gesture) = self.gesture.take() {
             if !self.gesture_current(tree, &gesture) || (gesture.active && !gesture.captured(tree))
             {
@@ -210,19 +219,20 @@ impl MountedTable {
         response: &mut InputResponse,
     ) -> bool {
         if let Some(mut gesture) = self.gesture.take() {
-            let owns_pointer = response.pointer_device == gesture.device && !response.suppressed;
+            let owns_seat = response.seat == gesture.seat.seat && !response.suppressed;
+            let owns_pointer = owns_seat && response.pointer_device == gesture.device;
             let up = owns_pointer
                 && matches!(*event, InputEvent::PointerUp { id, button: PointerButton::Primary, .. } if id == gesture.pointer);
             let cancelled = (owns_pointer
                 && matches!(*event, InputEvent::PointerCancel { id } if id == gesture.pointer))
-                || response.seat == gesture.seat
+                || owns_seat
                     && (matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape)
                         || matches!(event, InputEvent::Cancel { .. }))
                 || matches!(event, InputEvent::WindowFocus(false));
             if cancelled || !self.gesture_current(tree, &gesture) {
                 let active = gesture.active;
                 self.end_pointer_gesture(tree, gesture, false);
-                response.consumed |= active;
+                response.consumed |= active && cancelled;
                 return active;
             }
             if up {
@@ -242,8 +252,9 @@ impl MountedTable {
                 return false;
             }
             if gesture.active && !gesture.captured(tree) {
+                response.consumed |= owns_pointer
+                    && matches!(*event, InputEvent::PointerMove { id, .. } if id == gesture.pointer);
                 self.end_pointer_gesture(tree, gesture, false);
-                response.consumed = true;
                 return true;
             }
             if let InputEvent::PointerMove { id, point, .. } = *event
@@ -321,7 +332,7 @@ impl MountedTable {
         self.gesture = Some(PointerGesture {
             device: response.pointer_device,
             pointer: id,
-            seat: response.seat,
+            seat: tree.seat_stamp(response.seat),
             owner,
             start: point,
             point,
@@ -334,6 +345,8 @@ impl MountedTable {
 
     fn gesture_current(&self, tree: &UiTree, gesture: &PointerGesture) -> bool {
         if gesture.revision != self.table.geometry_revision
+            || !tree.is_seat_stamp_live(gesture.seat)
+            || tree.pointer_device_seat(gesture.device) != gesture.seat.seat
             || !gesture.owner.is_live_in(tree)
             || !tree.window_has_focus(tree.interaction_root(gesture.owner.node))
         {
@@ -397,7 +410,8 @@ impl MountedTable {
                     return;
                 };
                 rect.end = viewport.content_point(point);
-                let access = self.interaction(tree, tree.interaction_root(self.root), gesture.seat);
+                let seat = gesture.seat.seat;
+                let access = self.interaction(tree, tree.interaction_root(self.root), seat);
                 let (rows, cells, disabled_rows, disabled_cells) = (
                     &self.rows,
                     &self.cells,
@@ -405,7 +419,7 @@ impl MountedTable {
                     &self.disabled_cells,
                 );
                 self.table.preview_marquee_with(
-                    gesture.seat,
+                    seat,
                     *rect,
                     |key| {
                         access.allows(
@@ -436,17 +450,41 @@ impl MountedTable {
             .gesture_columns
             .iter()
             .filter(|column| column.pin == pin && column.visible);
-        let mut last = visible.next()?;
+        let rtl = pin == ColumnPin::None && viewport.direction.is_rtl();
+        let mut next = || {
+            if rtl {
+                visible.next_back()
+            } else {
+                visible.next()
+            }
+        };
+        let mut last = next()?;
         let (target, zone, edge) = loop {
             let start = last.x.max(clip.start);
             let end = (last.x + last.width).min(clip.end);
             if x < (start + end) * 0.5 {
-                break (last, DropZone::Before, start);
+                break (
+                    last,
+                    if rtl {
+                        DropZone::After
+                    } else {
+                        DropZone::Before
+                    },
+                    start,
+                );
             }
-            if let Some(next) = visible.next() {
-                last = next;
+            if let Some(column) = next() {
+                last = column;
             } else {
-                break (last, DropZone::After, end);
+                break (
+                    last,
+                    if rtl {
+                        DropZone::Before
+                    } else {
+                        DropZone::After
+                    },
+                    end,
+                );
             }
         };
         let movement = TableColumnMove {
@@ -523,9 +561,9 @@ impl MountedTable {
                 }
                 GestureKind::Marquee(rect) => {
                     if commit {
-                        self.table.finish_marquee(gesture.seat, rect.target);
+                        self.table.finish_marquee(gesture.seat.seat, rect.target);
                     } else {
-                        self.table.cancel_marquee(gesture.seat, rect.target);
+                        self.table.cancel_marquee(gesture.seat.seat, rect.target);
                     }
                 }
             }

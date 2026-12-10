@@ -1,14 +1,22 @@
 @fret(1)
-
 action apply_draft() = "fret.devtools.apply-draft"
+
 action filter_events(String) = "fret.devtools.filter-events"
+
 action hard_reset_state() = "fret.devtools.hard-reset-state"
+
 action pause_events() = "fret.devtools.pause-events"
+
 action pick() = "fret.devtools.pick"
+
 action select_element() = "fret.devtools.select-element"
+
 action select_path(Int) = "fret.devtools.select-path"
+
 action toggle_branch() = "fret.devtools.toggle-branch"
+
 action toggle_pseudo(String) = "fret.devtools.toggle-pseudo"
+
 action select_view(String) = "fret.devtools.view"
 
 tokens Palette {
@@ -23,17 +31,47 @@ theme night for Palette {
     gpu = #83d697
 }
 
-theme day for Palette { outline = #712453 }
-theme contrast for Palette { outline = #ffffff }
+theme day for Palette {
+    outline = #712453
+}
 
-struct Elements { can_reset_state: Bool }
-struct Property { property: String }
-struct StyleView { properties: List<Property> }
-struct StorePath { id: Int; name: String }
-struct StoreView { rows: List<StorePath> }
-struct EventRow { id: Int; kind: String }
-struct EventsView { rows: List<EventRow> }
-struct PerfView { available: Bool }
+theme contrast for Palette {
+    outline = #ffffff
+}
+
+struct Elements {
+    can_reset_state: Bool
+}
+
+struct Property {
+    property: String
+}
+
+struct StyleView {
+    properties: List<Property>
+}
+
+struct StorePath {
+    id: Int;
+    name: String
+}
+
+struct StoreView {
+    rows: List<StorePath>
+}
+
+struct EventRow {
+    id: Int;
+    kind: String
+}
+
+struct EventsView {
+    rows: List<EventRow>
+}
+
+struct PerfView {
+    available: Bool
+}
 
 export component Observatory() {
     state view: String = "elements"
@@ -82,7 +120,11 @@ export component Observatory() {
                 }
             }
             col as part elements {
-                text_input &search_nodes(value <=> element_query using .change, a11y_label: "Find nodes", h: 20dp)
+                text_input &search_nodes(
+                    value <=> element_query using .change,
+                    a11y_label: "Find nodes",
+                    h: 20dp,
+                )
                 button &pick(h: 20dp, a11y_label: "Pick a node") {
                     on click => emit pick()
                     text("Pick")
@@ -95,7 +137,9 @@ export component Observatory() {
                     on click => emit hard_reset_state()
                     text("Hard Reset State")
                 }
-                host_slot &visible_rows(key: "visible_rows", axis: .y, w: 220dp, h: 80dp) as part element_rows
+                scroll_view &visible_rows(key: "visible_rows", w: 220dp, h: 80dp, axis: .y) {
+                    host_slot(key: "element_rows", w: .fill, h: .fit) as part element_rows
+                }
             }
             col as part style {
                 for property in style?.properties ?? [] key property.property {
@@ -103,14 +147,22 @@ export component Observatory() {
                 }
             }
             col as part store {
-                text_input &search_paths(value <=> store_query using .change, a11y_label: "Find paths", h: 20dp)
+                text_input &search_paths(
+                    value <=> store_query using .change,
+                    a11y_label: "Find paths",
+                    h: 20dp,
+                )
                 for path in store_model?.rows ?? [] key path.id {
                     button(h: 20dp) {
                         on click => emit select_path(path.id)
                         text(path.name)
                     }
                 }
-                text_input &draft(value <=> store_draft using .change, a11y_label: "Proposed value", h: 20dp)
+                text_input &draft(
+                    value <=> store_draft using .change,
+                    a11y_label: "Proposed value",
+                    h: 20dp,
+                )
                 button &apply(h: 20dp) {
                     on click => emit apply_draft()
                     text("Apply")
@@ -130,7 +182,9 @@ export component Observatory() {
                 }
             }
             col as part perf {
-                text &timing_status((perf?.available ?? false) ? "Timing available" : "Timing unavailable")
+                text &timing_status(
+                    (perf?.available ?? false) ? "Timing available" : "Timing unavailable",
+                )
                 frame(w: 180dp, h: 72dp) as part perf_plot
             }
         }
@@ -149,7 +203,7 @@ export component HierarchyRow() {
                 on click => emit toggle_branch()
                 text(expanded ? "-" : "+")
             }
-            button &inspect(w: 1fr, h: 20dp, a11y_selected: selected) {
+            button &inspect(w: 1fr, h: 20dp, selected: selected) {
                 on click => emit select_element()
                 text(label)
             }

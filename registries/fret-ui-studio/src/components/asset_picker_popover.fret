@@ -101,15 +101,20 @@ export component AssetPickerPopover(
     event clear()
     event search(query: String)
 
-    col(w: 1fr, ...root, open <=>? open) {
-        row(
+    col &host(w: 1fr, ...root, open <=>? open, delegate_open: true)
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        row &trigger(
             w: 1fr,
             align_y: .center,
             skin: StudioButtonSkin,
             aria_expanded: open,
             a11y_label: f"Choose {label}",
         ) as export part trigger: Skin<Paint> {
-            on press => emit self::open()
+            on click => {
+                if !open {
+                    emit self::open()
+                }
+            }
             slot trigger {
                 Icon(glyph: $Icons.folder, size: 14dp, a11y: .decorative)
                 text(
@@ -126,7 +131,10 @@ export component AssetPickerPopover(
             skin: StudioPopupSkin,
             a11y_label: f"Choose {label}",
             key: "asset-picker-panel",
-        ) as export part content: Skin<Paint> {
+        )
+            as export part content: Skin<Paint>
+            @portal(to: &host)
+            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
             on dismiss => emit self::dismiss()
             row(w: 1fr, gap: $StudioTokens.space.sm, align_y: .center) {
                 text_input(
@@ -135,6 +143,7 @@ export component AssetPickerPopover(
                     value <=>? query using .change,
                     a11y_label: "Search assets",
                     placeholder: "Search assets…",
+                    autofocus: true,
                 ) as export part search: Skin<Paint, Typography> {
                     on change => emit self::search(query)
                 }

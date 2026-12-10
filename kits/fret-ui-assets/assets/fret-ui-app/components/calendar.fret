@@ -85,7 +85,11 @@ style (.app-calendar-nav) {
     }
     :disabled {
         cursor: "auto"
-        opacity: 0.6
+        let high_contrast = $(env.high-contrast) == true || $(border.strong) == $(text.primary)
+        opacity: high_contrast ? 1 : 0.6
+        border-width: high_contrast ? 1 : 0
+        border-color: $(border.default)
+        border-style: "dashed"
     }
 }
 style (.app-calendar-weekdays, .app-calendar-week) {

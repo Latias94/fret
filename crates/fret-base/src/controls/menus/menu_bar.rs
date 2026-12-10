@@ -99,9 +99,9 @@ impl BaseRuntime {
                 return Some(menu_key_response(tree, seat));
             }
             if let Some(target) = self.menu_items(bar).into_iter().find(|&node| {
-                self.part_owner(node).is_none_or(|owner| {
-                    owner.part != TRIGGER || self.menu_trigger_enabled(tree, owner.control, node)
-                }) && tree.can_interact_for_seat(surface, seat, node, Interaction::Focus)
+                self.menu_trigger_owner(tree, node)
+                    .is_none_or(|id| self.menu_trigger_enabled(tree, id, node))
+                    && tree.can_interact_for_seat(surface, seat, node, Interaction::Focus)
             }) && tree.set_focus_for_seat(surface, seat, target)
             {
                 self.menu_key_entries.insert(
@@ -239,7 +239,8 @@ impl BaseRuntime {
                     }
                 };
                 if !eligible
-                    || self.controls[id].part(TRIGGER) != Some(trigger)
+                    || self.menu_trigger(id) != Some(trigger)
+                    || !self.menu_trigger_enabled(input.tree, id, trigger)
                     || !input.tree.can_interact_for_seat(
                         input.surface,
                         input.seat,
@@ -369,7 +370,7 @@ impl BaseRuntime {
             point: None,
         };
         if let Some(id) = previous {
-            if self.controls[id].part(TRIGGER) == Some(next) {
+            if self.menu_trigger(id) == Some(next) {
                 return;
             }
             self.close_for_menu_switch(input.tree, input.store, id, switch, None);
@@ -432,7 +433,7 @@ impl BaseRuntime {
             }
             MenuSwitchScope::Group { previous, next } => {
                 self.same_menu_group(tree, previous, next)
-                    && self.controls[next].part(TRIGGER) == Some(trigger)
+                    && self.menu_trigger(next) == Some(trigger)
                     && self.controls[next].writable()
             }
         };
@@ -445,17 +446,13 @@ impl BaseRuntime {
             return;
         }
         if open
-            && let Some(owner) = self.part_owner(trigger)
-            && matches!(
-                self.controls[owner.control].spec.kind,
-                ControlKind::Menu | ControlKind::ContextMenu
-            )
-            && self.menu_trigger_enabled(tree, owner.control, trigger)
+            && let Some(id) = self.menu_trigger_owner(tree, trigger)
+            && self.menu_trigger_enabled(tree, id, trigger)
         {
             self.open_menu(
                 tree,
                 store,
-                owner.control,
+                id,
                 MenuIntent {
                     surface,
                     target: trigger,

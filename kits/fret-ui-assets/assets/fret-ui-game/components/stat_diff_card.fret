@@ -4,11 +4,13 @@ import "@fret-ui/game/tokens.fret"
 import "primitives.fret"
 
 style (.game-stat-card) {
-    width: 368px * $(view.scale)
+    width: max(368px, 18rem) * $(view.scale)
     bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
     pointer-filter: "ignore-tree"
 }
 style (.game-stat-row) {
+    width: 100%
+    min-width: 0px
     align-items: "baseline"
     gap: $(hud.space-xs) * $(view.scale)
     padding-y: $(hud.space-xs) * $(view.scale)
@@ -20,12 +22,12 @@ style (.game-stat-name) {
     flex-grow: 1
 }
 style (.game-stat-value) {
-    width: 76px * $(view.scale)
-    max-width: 24%
+    width: $(env.font-scale) > 1 ? 26% : 76px * $(view.scale)
+    max-width: $(env.font-scale) > 1 ? max(76px, 4rem) * $(view.scale) : 24%
     min-width: 0px
     text-align: "end"
-    white-space: "nowrap"
-    text-overflow: "ellipsis"
+    wrap: true
+    overflow-wrap: "anywhere"
     font-family: $(hud.font)
     font-size: $(hud.label-size) * $(view.scale)
     font-variant-numeric: "tabular"
@@ -65,7 +67,13 @@ export template StatDiffCard {
         class: "game-panel game-stat-card"
         role: "table"
         aria-label: label
-        HudLabel(label: label, heading: true) { root { role: "heading" } }
+        HudLabel(label: label, heading: true) {
+            root {
+                role: "heading"
+                wrap: $(env.font-scale) > 1
+                overflow-wrap: "anywhere"
+            }
+        }
         row {
             class: "game-stat-row"
             role: "row"
@@ -83,7 +91,9 @@ export template StatDiffCard {
                 key: stat.id
                 class: "game-stat-row"
                 role: "row"
-                HudLabel(label: stat.label) { root { flex-basis: 0px; flex-grow: 1; role: "cell" } }
+                HudLabel(label: stat.label) {
+                    root { flex-basis: 0px; flex-grow: 1; wrap: true; text-overflow: "clip"; overflow-wrap: "anywhere"; role: "cell" }
+                }
                 StatNumber(readout: f"{stat.equipped}{unit}")
                 StatNumber(readout: f"{stat.candidate}{unit}")
                 StatNumber(readout: f"{delta > 0 ? "+" : ""}{delta}{unit}", ink: ink, strong: true)

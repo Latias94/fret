@@ -17,12 +17,23 @@ fn mount_base(
     fret_data::patch::MountedBlueprint,
     BaseRuntime,
 ) {
+    mount_base_with_store(source, DataStore::new())
+}
+
+fn mount_base_with_store(
+    source: &str,
+    mut store: DataStore,
+) -> (
+    UiTree,
+    DataStore,
+    fret_data::patch::MountedBlueprint,
+    BaseRuntime,
+) {
     let program = parse_blueprint(source)
         .unwrap()
         .compile(CONTROL_TAGS)
         .unwrap();
     let mut tree = UiTree::new();
-    let mut store = DataStore::new();
     let mounted = program
         .mount(
             &mut tree,
@@ -53,6 +64,183 @@ fn send(
     event: InputEvent,
 ) -> InputResponse {
     runtime.dispatch(tree, store, root, event, DispatchOptions::default())
+}
+
+#[test]
+fn typewriter_requires_a_confirmed_click_on_the_advance_button_or_body() {
+    let source = r#"@fret(1)
+    action revealed()
+    action continued()
+    export component Main() wraps headless::Typewriter {
+        col(w: 260px, h: 240px, text: "A message", paused: true) {
+            on complete => emit revealed()
+            on advance => emit continued()
+            text &body("A message", w: 160px, h: 32px, hit: .opaque) as part text
+            row(w: 120px, h: 36px) as part advance {
+                text &label("Advance", w: 84px, h: 28px)
+            }
+            frame &outside(w: 160px, h: 48px, hit: .opaque)
+        }
+    }"#;
+    for key in ["label", "body"] {
+        let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+        let root = mounted.root();
+        let point = |key| crate::common::center(&tree, mounted.named_node(key).unwrap());
+        let inside = point(key);
+        let outside = point("outside");
+        let delta = [outside[0] - inside[0], outside[1] - inside[1]];
+        let pointer = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        let [press, release] = crate::common::click_events(inside);
+        for expected in ["revealed", "continued"] {
+            for event in [
+                release.clone(),
+                press.clone(),
+                InputEvent::PointerMove {
+                    id: pointer,
+                    point: outside,
+                    delta,
+                },
+                InputEvent::PointerUp {
+                    id: pointer,
+                    button,
+                    point: outside,
+                },
+            ] {
+                send(&mut runtime, &mut tree, &mut store, root, event);
+            }
+            let batch = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+            assert!(
+                batch.actions.is_empty(),
+                "{key} before {expected}: {:?}",
+                batch.actions
+            );
+
+            for event in [press.clone(), release.clone()] {
+                send(&mut runtime, &mut tree, &mut store, root, event);
+            }
+            let actions: Vec<_> = store
+                .publish_frame(&mut tree, [&mut mounted])
+                .unwrap()
+                .into_actions()
+                .collect();
+            let [UiAction::Trigger { action, .. }] = actions.as_slice() else {
+                panic!("{key}: expected {expected} once, got {actions:?}");
+            };
+            assert_eq!(store.action_interner().resolve(*action), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn slot_transfer_uses_raw_numpad_enter_for_pickup_and_placement() {
+    let source = r#"@fret(1)
+    struct Transfer { from: String; to: String }
+    action moved(Transfer)
+    export component Main() wraps headless::SlotTransfer {
+        row &inventory {
+            on transfer(from: source, to: destination) => emit moved({ from: source, to: destination })
+            frame &left(item_key: "shield", w: 40px, h: 40px) as part slot
+            frame &right(item_key: "sword", w: 40px, h: 40px) as part slot
+        }
+    }"#;
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let root = mounted.root();
+    let inventory = runtime
+        .control(mounted.named_node("inventory").unwrap())
+        .unwrap();
+    let left = mounted.named_node("left").unwrap();
+    let right = mounted.named_node("right").unwrap();
+    let enter = crate::common::key_down(KeyCode::NumpadEnter);
+    assert!(tree.set_focus_in(root, left));
+    assert!(send(&mut runtime, &mut tree, &mut store, root, enter.clone()).consumed);
+    assert_eq!(runtime.slot_transfer_picked_key(inventory), Some("shield"));
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mounted])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    assert!(tree.set_focus_in(root, right));
+    assert!(send(&mut runtime, &mut tree, &mut store, root, enter).consumed);
+    assert_eq!(runtime.slot_transfer_picked_key(inventory), None);
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .into_actions()
+        .collect();
+    assert!(
+        matches!(actions.as_slice(), [
+        UiAction::Trigger { payload: Some(UiValue::Object(request)), source_kind: fret_core::ChangeSource::Keyboard, .. }
+    ] if request["from"].as_str() == Some("shield") && request["to"].as_str() == Some("sword")),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn keybind_capture_arms_on_raw_numpad_enter_without_recording_it() {
+    let source = r#"@fret(1)
+    extern binding: String
+    export component Main() wraps headless::InputCapture {
+        col &capture(value <=> binding) {
+            row &trigger(w: 120px, h: 32px) as export part trigger {
+                text("Capture")
+            }
+        }
+    }"#;
+    let mut store = DataStore::new();
+    let path = store.path("binding");
+    assert!(store.set(path, "Key(E)".into()));
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base_with_store(source, store);
+    let root = mounted.root();
+    runtime.sync_layout(&mut tree);
+    let capture = runtime
+        .control(mounted.named_node("capture").unwrap())
+        .unwrap();
+    let trigger = mounted.named_node("trigger").unwrap();
+    assert!(tree.set_focus_in(root, trigger));
+    for event in [
+        crate::common::key_down(KeyCode::NumpadEnter),
+        InputEvent::KeyUp {
+            stroke: KeyStroke::logical(KeyCode::NumpadEnter, Default::default()),
+        },
+    ] {
+        let response = send(&mut runtime, &mut tree, &mut store, root, event);
+        assert!(
+            response.consumed,
+            "capture trigger {trigger:?}: {:?}",
+            runtime.state(capture)
+        );
+    }
+    assert!(runtime.input_capture_is_armed(capture));
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mounted])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        crate::common::key_down(KeyCode::Character("r".into())),
+    );
+    assert!(!runtime.input_capture_is_armed(capture));
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .into_actions()
+        .collect();
+    assert!(
+        matches!(actions.as_slice(), [
+        UiAction::SetPath { tx: begin, phase: fret_core::EditPhase::Begin, .. },
+        UiAction::SetPath { path: edited, tx, phase: fret_core::EditPhase::Commit, mode: fret_core::EditMode::Absolute(UiValue::Str(chord)), .. },
+    ] if begin == tx && *edited == path && chord.as_ref() == "Key(R)"),
+        "{actions:?}"
+    );
 }
 
 #[test]

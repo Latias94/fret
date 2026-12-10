@@ -269,11 +269,14 @@ fn inspect_focus_frame(
 
 /// Companion check for `FRT-RT-009` after disabling a settled high-contrast control.
 /// Supply aligned RGBA8 samples of the same control on the same backdrop, with all
-/// other states held constant. Include the border, surface, and label in the crop.
+/// other states held constant, including the control's opacity. Include the border,
+/// surface, and label in the crop. `enabled_opacity` is the resolved opacity of
+/// the enabled control when sampled.
 /// Samples can come from either renderer, including a surface with author-defined paint.
 pub fn inspect_high_contrast_disabled(
     tree: &UiTree,
     node: NodeId,
+    enabled_opacity: f32,
     enabled: &[[u8; 4]],
     disabled: &[[u8; 4]],
 ) -> OracleFinding {
@@ -284,6 +287,9 @@ pub fn inspect_high_contrast_disabled(
     let opacity = tree.style(node).map(|style| style.opacity);
     if !tree.is_painted(node) || opacity == Some(0.0) {
         guards.push("disabled_control_hidden".into());
+    }
+    if opacity != Some(enabled_opacity) {
+        guards.push("disabled_samples_require_equal_opacity".into());
     }
     if enabled.is_empty() || enabled.len() != disabled.len() {
         guards.push("incomparable_control_samples".into());
@@ -298,7 +304,7 @@ pub fn inspect_high_contrast_disabled(
     let (verdict, message) = if guards.is_empty() {
         (
             OracleVerdict::Pass,
-            "High-contrast disabled paint differs from the enabled state",
+            "High-contrast disabled paint differs at equal opacity",
         )
     } else {
         (

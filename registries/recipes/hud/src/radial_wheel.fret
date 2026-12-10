@@ -1,7 +1,7 @@
 @fret(1)
 import { GameTokens, HudButton, HudFocusSkin, hud_fade_in, hud_fade_out } from "@fret_ui/game"
 
-import { HudCueProfile, HudCueTokens } from "./cue_profiles.fret"
+export import { HudCueProfile, HudCueTokens, HudFeedback, accessible } from "./cue_profiles.fret"
 
 export struct RadialItem {
     id: String
@@ -34,6 +34,7 @@ component RadialMenuSurface(
     start_angle: Int,
     drag_through: Bool,
     confirm_radius: Number?,
+    feedback: HudFeedback?,
 ) {
     event change(String?)
 
@@ -53,6 +54,8 @@ component RadialMenuSurface(
         start_angle: start_angle,
         drag_through: drag_through,
         confirm_radius: confirm_radius,
+        cue_asset: feedback?.asset,
+        cue_haptic: feedback?.haptic ?? "light",
     )
         @animation(frames: hud_fade_in, track: "arrival", duration: 140ms, phase: .enter)
         @animation(
@@ -77,6 +80,7 @@ component RadialMenuView(
     drag_through: Bool,
     confirm_radius: Number?,
     cue: HudCueProfile?,
+    feedback: HudFeedback?,
 ) wraps headless::RadialMenu {
     event change(String?)
 
@@ -88,6 +92,7 @@ component RadialMenuView(
         start_angle: start_angle,
         drag_through: drag_through,
         confirm_radius: confirm_radius,
+        feedback: feedback,
     ) as export part wheel = wheel: Skin<Paint, Typography, Motion> {
         on change(id) => emit self::change(id)
         fill {
@@ -136,6 +141,7 @@ export component RadialWheel(
     confirm_radius: Number? = null,
     show_cancel: Bool = false,
     cue: HudCueProfile? = null,
+    feedback: HudFeedback? = null,
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
     event select(String)
@@ -154,6 +160,7 @@ export component RadialWheel(
             drag_through: drag_through,
             confirm_radius: confirm_radius,
             cue: cue,
+            feedback: feedback,
         ) as export part wheel = wheel: Skin<Paint, Typography, Motion> {
             on change(id) => {
                 if let selected = id {

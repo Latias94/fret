@@ -1,10 +1,19 @@
 @fret(1)
-
 action pick() = "fret.devtools.pick"
 
-struct Numeric { value: Number }
-struct Accessibility { role: String; numeric: Numeric? = null }
-struct Elements { accessibility: Accessibility? = null }
+struct Numeric {
+    value: Number
+}
+
+struct Accessibility {
+    role: String;
+    numeric: Numeric? = null
+}
+
+struct Elements {
+    accessibility: Accessibility? = null
+}
+
 struct Inactive {}
 
 export component Panel() {
@@ -25,7 +34,9 @@ export component Panel() {
                     on click => emit pick()
                     text("Pick")
                 }
-                host_slot &rows(key: "rows", axis: .y, w: 180dp, h: 64dp) as part element_rows
+                scroll_view &rows(key: "rows", w: 180dp, h: 64dp, axis: .y) {
+                    host_slot(key: "element_rows", w: .fill, h: .fit) as part element_rows
+                }
                 col &details(h: 20dp) as part accessibility_details {
                     text(elements?.accessibility?.role ?? "")
                 }
@@ -46,5 +57,7 @@ export component Row() {
     state branch: Bool = false
     state expanded: Bool = false
     state selected: Bool = false
-    devtools_element(h: 20dp) { text(label) as part item }
+    devtools_element(h: 20dp) {
+        text(label) as part item
+    }
 }

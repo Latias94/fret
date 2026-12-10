@@ -375,11 +375,11 @@ impl BaseRuntime {
                 }) => {
                     if let Some((contact, mut press)) = handoff {
                         if tree.semantics_id(target.trigger) == target.trigger_identity
-                            && let Some(owner) = self.part_owner(target.trigger)
-                            && self.menu_trigger_enabled(tree, owner.control, target.trigger)
+                            && let Some(id) = self.menu_trigger_owner(tree, target.trigger)
+                            && self.menu_trigger_enabled(tree, id, target.trigger)
                             && press.lease.transfer_popup_press(tree, target.trigger, true)
                         {
-                            press.menu = owner.control;
+                            press.menu = id;
                             press.trigger = target.trigger;
                             press.identity = target.trigger_identity;
                             press.panel = None;

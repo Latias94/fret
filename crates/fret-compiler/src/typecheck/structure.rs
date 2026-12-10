@@ -222,7 +222,7 @@ fn capabilities(
 pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
     match property {
         "bg" | "bg_image" | "outline" | "opacity" | "fill" | "fit" | "sampling" | "pixel_snap"
-        | "cursor" | "visible" => CAP_PAINT,
+        | "cursor" | "visible" | "border_style" => CAP_PAINT,
         "backdrop_blur" | "box_shadow" | "clip_path" | "blend_mode" | "isolation" => CAP_COMPOSITE,
         "color" | "font_family" | "font_size" | "font_weight" | "line_height" | "text_align"
         | "font_style" | "font_numeric" | "letter_spacing" | "lang" | "overflow_wrap"
@@ -1483,7 +1483,7 @@ fn animatable(property: &str) -> bool {
             | "line_height"
             | "text_outline"
             | "text_shadow"
-    ) || property.starts_with("border_")
+    ) || property.starts_with("border_") && property != "border_style"
         || property.starts_with("radius")
         || property.starts_with("pad_")
         || property.starts_with("gap_")

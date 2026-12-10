@@ -315,6 +315,7 @@ pub struct BaseRuntime {
     menu_alt_presses: FxHashMap<(NodeId, SeatId), fret_core::SeatStamp>,
     armed_captures: FxHashMap<(NodeId, SeatId), ControlId>,
     menu_bar_presses: FxHashMap<(NodeId, PointerContact), menus::MenuBarPress>,
+    wrapped_menu_triggers: FxHashMap<NodeId, ControlId>,
     menu_pointer_focus: menus::MenuPointerFocusTable,
     delegated_menu_closes: Vec<menus::MenuSwitch>,
     range_drags: FxHashMap<PointerContact, ControlId>,
@@ -323,6 +324,7 @@ pub struct BaseRuntime {
     menu_radio_groups: FxHashMap<menus::RadioGroupId, menus::RadioGroup>,
     authored_read_only: FxHashSet<NodeId>,
     delta: BaseDelta,
+    authored_cues: FxHashMap<ControlId, (OccupantId, fret_core::CueTrigger)>,
 }
 
 impl BaseRuntime {
@@ -901,6 +903,20 @@ impl BaseRuntime {
             }
         }
         affected.extend(parts_dirty.iter().copied());
+        for &node in delta
+            .dirty_parents
+            .iter()
+            .chain(&delta.spawned)
+            .chain(&delta.parts_changed)
+            .chain(&delta.props_changed)
+            .chain(&delta.sessions_reset)
+        {
+            if let Some(id) = self.enclosing_menu_trigger(tree, node)
+                && self.control_owned_by(id, instance)
+            {
+                affected.push(id);
+            }
+        }
         affected.sort_unstable();
         affected.dedup();
         for id in affected {
@@ -908,6 +924,29 @@ impl BaseRuntime {
                 continue;
             };
             let root = control.root;
+            let cue_target = match control.spec.kind {
+                crate::ControlKind::Button => Some((
+                    control.part(registry::TRIGGER).unwrap_or(root),
+                    fret_core::CueTrigger::Click,
+                )),
+                crate::ControlKind::RadialMenu => Some((root, fret_core::CueTrigger::ValueChange)),
+                _ => None,
+            };
+            if let Some((target, trigger)) = cue_target {
+                let next = tree
+                    .occupant_id(target)
+                    .zip(mount.authored_cue(store, root));
+                if let Some((old, old_trigger)) = self.authored_cues.remove(&id)
+                    && next.as_ref().is_none_or(|(target, _)| *target != old)
+                    && tree.kind(old.node).is_some()
+                {
+                    tree.set_cue(old.node, old_trigger, None);
+                }
+                if let Some((target, cue)) = next {
+                    tree.set_cue(target.node, trigger, Some(cue));
+                    self.authored_cues.insert(id, (target, trigger));
+                }
+            }
             control.has_value_output = control
                 .spec
                 .value_port()
@@ -1242,6 +1281,11 @@ impl BaseRuntime {
         removed: &mut SmallVec<[PartBinding; 8]>,
     ) {
         self.retire_control_lifecycle(tree, store, id, LifecycleRetire::Unmount);
+        if let Some((target, trigger)) = self.authored_cues.remove(&id)
+            && tree.kind(target.node).is_some()
+        {
+            tree.set_cue(target.node, trigger, None);
+        }
         self.picked_transfers.remove(&id);
         let control = self.controls.remove(id).expect("attached control");
         self.roots.remove(&control.root);
@@ -1405,8 +1449,13 @@ impl BaseRuntime {
             self.sync_sibling_tooltips(tree, id);
         } else {
             self.project_decorator_anchor(tree, control.root);
+            self.project_wrapped_menu_trigger(tree, control.root);
             for part in &control.parts {
                 self.project_decorator_anchor(tree, part.node);
+                self.project_wrapped_menu_trigger(tree, part.node);
+            }
+            if let Some(trigger) = self.menu_trigger(id) {
+                self.project_wrapped_menu_trigger(tree, trigger);
             }
         }
     }

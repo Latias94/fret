@@ -1,7 +1,7 @@
 @fret(1)
 
 import "@fret-ui/game/tokens.fret"
-import "cue_profiles.fret"
+export import "cue_profiles.fret"
 
 @layer(components)
 
@@ -149,8 +149,8 @@ export template QuestTracker {
                     }
                     if (show_track) {
                         let tracked = quest.tracked ?? false
-                        button &quest_track {
-                            class: f"hud-quest-action {cue ?? ""}"
+                        button &quest_track @class(hud-cue-click, cue != null) {
+                            class: "hud-quest-action"
                             aria-label: f"{track_label}: {quest.label}"
                             label: tracked ? tracked_label : track_label
                             selected: tracked

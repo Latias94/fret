@@ -20,6 +20,8 @@ export component MinimapFrame(
     event zoom_in()
     event zoom_out()
 
+    let disabled_opacity = $env.prefers_high_contrast ? ratio(1.0) : $GameTokens.disabled_opacity
+
     col &minimap(
         skin: HudPanelSkin,
         w: clamp(0dp, 100%, 254dp * $GameViewportTokens.scale),
@@ -73,6 +75,9 @@ export component MinimapFrame(
                     accessible_label: zoom_out_label,
                     disabled: !can_zoom_out,
                     w: 44dp * $GameViewportTokens.scale,
+                    border_style: can_zoom_out ? .solid : .dashed,
+                    color: can_zoom_out ? $GameTokens.ink : $GameTokens.muted,
+                    opacity: can_zoom_out ? ratio(1.0) : disabled_opacity,
                 ) as export part zoom_out = trigger: Skin<Paint, Typography, Motion> {
                     on press => emit self::zoom_out()
                 }
@@ -81,6 +86,9 @@ export component MinimapFrame(
                     accessible_label: zoom_in_label,
                     disabled: !can_zoom_in,
                     w: 44dp * $GameViewportTokens.scale,
+                    border_style: can_zoom_in ? .solid : .dashed,
+                    color: can_zoom_in ? $GameTokens.ink : $GameTokens.muted,
+                    opacity: can_zoom_in ? ratio(1.0) : disabled_opacity,
                 ) as export part zoom_in = trigger: Skin<Paint, Typography, Motion> {
                     on press => emit self::zoom_in()
                 }

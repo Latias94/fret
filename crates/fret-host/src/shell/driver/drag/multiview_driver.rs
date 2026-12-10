@@ -87,9 +87,7 @@ impl<A: HostApp> Driver<A> {
         let (ui, _) = host.surfaces.get(&surface)?;
         // A drag can move inside the overlay where it started.
         if host.drag.for_press(press).is_some_and(|drag| {
-            drag.is_attached()
-                && (drag.window, drag.surface) == (id, surface)
-                && ui.tree.transfer_drag(press).is_some()
+            drag.is_at_origin(id, surface) && ui.tree.transfer_drag(press).is_some()
         }) {
             return Some((surface, local));
         }
@@ -197,7 +195,12 @@ impl<A: HostApp> Driver<A> {
             .as_ref()
             .and_then(ActiveDrag::press)
         {
-            self.route_transfer_for(event_loop, press, event, hit);
+            if matches!(event, Mouse::Up(_)) {
+                let id = hit.map_or(HostWindowId::PRIMARY, |(id, _)| id);
+                self.release_drag(event_loop, press, id, hit);
+            } else {
+                self.route_transfer_for(event_loop, press, event, hit);
+            }
         }
     }
 

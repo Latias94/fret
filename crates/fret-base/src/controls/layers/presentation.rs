@@ -186,8 +186,14 @@ impl Layers {
             layer.initial_focus_or_root = alert;
             layer.occlude = self.interactive;
             layer.safe_corridor = self.kind == ControlKind::Popover;
-            layer.managed_dismissal = true;
-            layer.click_through_dismiss = kind == LayerKind::Popover;
+            crate::overlay::apply_managed_layer_policy(
+                layer,
+                if kind == LayerKind::Popover {
+                    crate::overlay::OverlayDismissMode::ClickThroughOutsidePress
+                } else {
+                    crate::overlay::OverlayDismissMode::SwallowOutsidePress
+                },
+            );
             if self.kind == ControlKind::Popover {
                 layer.placement_size = PlacementSize::FIT_AVAILABLE_MAIN;
             }

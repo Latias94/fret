@@ -40,7 +40,7 @@ nullable mount-local record initialized to `null`. The controller sets `view` to
 
 | Part | Model | Authored controls |
 | --- | --- | --- |
-| `elements` | `elements` | Bind a text input to `element_query`. Place a vertical scrolling `host_slot` with `as part element_rows` inside this part. |
+| `elements` | `elements` | Bind a text input to `element_query`. Put `host_slot as part element_rows` directly inside a vertical `scroll_view` in this pane. |
 | `style` | `style` | Each entry in `style.properties` has a property name, its active value, its origin (`skin`, `inline`, `caller`, or `mod`), and its reactive dependencies. |
 | `store` | `store_model` | Bind text inputs to `store_query` and `store_draft`. Render path rows, selected value, `reactive_edges`, and validation feedback. |
 | `events` | `events` | Render `events.rows` and expose pause, filter, and dropped-event status. Why-Not models include `input_trace`, `layout_blame`, `container_diagnostics`, and `node_dependencies`. |
@@ -56,9 +56,10 @@ high-contrast theme tokens.
 The standalone [Observatory skin](tests/fixtures/observatory.fret) shows the full mount contract.
 
 Each input trace row includes the hit path, scroll candidates, final target, outcome, and
-`blocked_by`, with the recorded `reason` and a readable `explanation`. `blocker_exiting` marks
-recorded blockers and skipped hits in a currently exiting branch. Node IDs use the same
-representation as the other models. Axis pairs are horizontal then vertical. A zero scroll
+`blocked_by`, with the recorded `reason` and an `explanation` based on the recorded decisions.
+`blocker_exiting` separately marks recorded blockers and skipped hits in a currently exiting
+branch. Node IDs use the same representation as the other models. Axis pairs are horizontal
+then vertical. A zero scroll
 range can explain why a candidate passed the delta. Ctrl+Wheel can bypass default scrolling
 without a node blocker. Layout bounds are `[x, y, width, height]` in logical layout pixels.
 

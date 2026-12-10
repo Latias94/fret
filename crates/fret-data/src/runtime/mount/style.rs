@@ -10,10 +10,10 @@ use fret_core::{
     text::{EnterKeyHint, ImePurpose, InputMode, TextEditConfig},
 };
 use fret_loader::{
-    EXTERN_FLAG_CONTAINS_SECRET, EXTERN_FLAG_IS_OUTER_SECRET, MountProfile, OP_CONST_SCALAR,
-    OP_IS_PROVIDED, OP_LOAD_CONTAINER, OP_LOAD_CONTEXT, OP_LOAD_EXTERN, OP_LOAD_I18N,
-    OP_LOAD_PARAM, OP_LOAD_PSEUDO_STATE, OP_LOAD_STATE, OP_LOAD_TOKEN, TAINT_CONTAINS_SECRET,
-    TAINT_OUTER_SECRET, TAINT_PUBLIC, blake3_64,
+    EXTERN_FLAG_CONTAINS_SECRET, EXTERN_FLAG_IS_OUTER_SECRET, MountProfile, NULLABLE_TYPE_BIT,
+    OP_CONST_SCALAR, OP_IS_PROVIDED, OP_LOAD_CONTAINER, OP_LOAD_CONTEXT, OP_LOAD_EXTERN,
+    OP_LOAD_I18N, OP_LOAD_PARAM, OP_LOAD_PSEUDO_STATE, OP_LOAD_STATE, OP_LOAD_TOKEN,
+    TAINT_CONTAINS_SECRET, TAINT_OUTER_SECRET, TAINT_PUBLIC, TY_NULL_LITERAL, blake3_64,
 };
 
 use crate::{PathPrivacy, UiValue, motion::Effects, patch::configuration::DragConfig};
@@ -1802,15 +1802,30 @@ impl<'a> Projection<'a> {
         let Some(count) = value.len().filter(|n| *n <= 129) else {
             return Ok(());
         };
-        if let Some(id) = value
-            .field(0)
-            .and_then(|v| v.as_u64())
-            .and_then(|id| u32::try_from(id).ok())
+        if count % 2 == 1
+            && let Some(id) = value
+                .field(0)
+                .and_then(|v| v.as_u64())
+                .and_then(|id| u32::try_from(id).ok())
+            && input.mount.rom.skins.get(&id).is_some_and(|skin| {
+                // Skin applications carry typed index/argument pairs. A list may also start with a skin ID.
+                (1..count).step_by(2).all(|i| {
+                    value
+                        .field(i)
+                        .and_then(|index| index.as_u64())
+                        .and_then(|index| skin.parameters.get(index as usize))
+                        .zip(value.field(i + 1))
+                        .is_some_and(|(parameter, value)| {
+                            let actual = value.ty();
+                            actual == parameter.ty
+                                || ((parameter.ty & NULLABLE_TYPE_BIT) != 0
+                                    && (actual == TY_NULL_LITERAL
+                                        || actual == (parameter.ty & !NULLABLE_TYPE_BIT)))
+                        })
+                })
+            })
         {
             let mut params = smallvec::SmallVec::<[(usize, UiValue); 8]>::new();
-            if count % 2 == 0 {
-                return Err(rom::INVALID.into());
-            }
             for i in (1..count).step_by(2) {
                 let index = value
                     .field(i)
@@ -1826,10 +1841,7 @@ impl<'a> Projection<'a> {
             return self.skin(id, &params, input, node, tree, 0);
         }
         for i in 0..count {
-            if let Some(choice) = value
-                .field(i)
-                .filter(|choice| choice.len().is_none_or(|n| n < count))
-            {
+            if let Some(choice) = value.field(i) {
                 self.skin_value(choice, input, node, tree)?;
             }
         }
@@ -2530,6 +2542,16 @@ pub(super) fn project_layout_and_paint(
         "border_color" => {
             if let Some(color) = value.as_color() {
                 style.border_color = color;
+            }
+        }
+        "border_style" => {
+            let dashed = variant(value, "dashed");
+            if dashed || style.decoration.is_some() {
+                style.decoration.get_or_insert_default().border_style = if dashed {
+                    fret_render::BorderStyle::Dashed
+                } else {
+                    fret_render::BorderStyle::Solid
+                };
             }
         }
         "border_width" => {

@@ -11,7 +11,7 @@ import {
 
 import { HudActionSkin, HudFill } from "@fret_ui/game/components/primitives.fret"
 
-import { HudCueProfile, HudCueTokens } from "./cue_profiles.fret"
+export import { HudCueProfile, HudCueTokens, HudFeedback, accessible } from "./cue_profiles.fret"
 
 export struct HotbarSlot {
     id: RowKey
@@ -24,7 +24,7 @@ export struct HotbarSlot {
     insufficient_resource: Bool = false
 }
 
-component HotbarTrigger(label: String, disabled: Bool, selected: Bool) wraps headless::Button {
+component HotbarTrigger(label: String, disabled: Bool, selected: Bool, feedback: HudFeedback?) wraps headless::Button {
     event press()
 
     col &trigger(
@@ -38,6 +38,8 @@ component HotbarTrigger(label: String, disabled: Bool, selected: Bool) wraps hea
         a11y_label: label,
         selected: selected,
         disabled: disabled,
+        cue_asset: feedback?.asset,
+        cue_haptic: feedback?.haptic ?? "light",
     ) as export part trigger: Skin<Paint, Typography, Motion> {
         on press => emit self::press()
         slot {}
@@ -49,6 +51,7 @@ export component Hotbar(
     current: RowKey? = null,
     label: String = "Hotbar",
     cue: HudCueProfile? = null,
+    feedback: HudFeedback? = null,
     allow_cooldown_queue: Bool = false,
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
@@ -79,6 +82,7 @@ export component Hotbar(
                 label: activation.label == "" ? item.label : f"{item.label}, {activation.label}{detail}",
                 selected: item.id == current,
                 disabled: !activation.enabled,
+                feedback: feedback,
             ) as export part slot = trigger: Skin<Paint, Typography, Motion> {
                 on press => {
                     if activation.enabled {

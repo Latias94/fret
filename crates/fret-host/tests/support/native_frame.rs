@@ -1305,17 +1305,22 @@ mod live {
     use super::{super::Driver, *};
     use crate::HostWindowId;
     use crate::session::{
-        HostBackend, HostCommand, HostConfig, HostEvent, HostEventProxy, HostSession,
+        HostBackend, HostCommand, HostConfig, HostEvent, HostEventProxy, HostSession, NativeKey,
+        docking::DockChromeAction,
     };
     use accesskit::{Action, ActionRequest};
-    use dockspace::{Axis, DockLayout, DockNode, ItemId};
-    use fret_core::{ActionId, UiAction, UiScalePolicy, behaviors::KeepLifecycle};
+    use dockspace::{Axis, DockLayout, DockNode, ItemId, TabKey};
+    use fret_core::{
+        ActionId, InputDeviceId, KeyCode, Modifiers, PointerButton, UiAction, UiScalePolicy,
+        behaviors::KeepLifecycle,
+    };
     use winit::application::ApplicationHandler;
     use winit::dpi::PhysicalPosition;
     use winit::event::{
         ButtonSource, ElementState, FingerId, MouseButton, PointerSource, WindowEvent,
     };
     use winit::event_loop::{ActiveEventLoop, EventLoop, run_on_demand::EventLoopExtRunOnDemand};
+    use winit::keyboard::{Key, NamedKey};
 
     const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
     const SIBLING: SurfaceId = SurfaceId(2);
@@ -1338,6 +1343,10 @@ mod live {
                 decorated_window_dock_bounds_start_inside_the_outer_frame(events);
                 confined_scrub_delivers_only_the_captured_mouse_motion(events, &proxy);
                 dropped_dock_frame_keeps_pointer_and_accessibility_routes(events, &proxy);
+                dock_tab_activation_routes_keys_to_the_last_presented_pane(events, &proxy);
+                docked_middle_drag_keeps_its_pane_through_an_interleaved_primary_click(
+                    events, &proxy,
+                );
                 modal_sibling_retires_captured_touch_before_deferred_blur(events, &proxy);
                 Driver::<()>::native_dock_escape(events, &proxy);
                 Driver::<()>::native_drag_across_panes(events, &proxy);
@@ -1345,6 +1354,9 @@ mod live {
                 Driver::<()>::native_modal_blocks_background_close(events, &proxy);
                 Driver::<()>::native_dock_ime(events, &proxy);
                 Driver::<()>::native_popup_retry(events, &proxy);
+                raw_release_split_by_redraw_preserves_window_release_and_cancels_when_lost(
+                    events, &proxy,
+                );
                 events.exit();
             }
 
@@ -1424,13 +1436,7 @@ mod live {
             proxy: &HostEventProxy,
         ) -> Self {
             session.proxy = Some(proxy.clone());
-            let mut driver = Self {
-                session,
-                app,
-                check_popup_lifetimes: false,
-                #[cfg(feature = "backend-wgpu")]
-                gpu_recovery: Default::default(),
-            };
+            let mut driver = Self::new(session, app);
             driver.can_create_surfaces(events);
             assert!(driver.session.fatal.is_none(), "{:?}", driver.session.fatal);
             driver
@@ -1480,6 +1486,15 @@ mod live {
             events: &dyn ActiveEventLoop,
             state: ElementState,
         ) {
+            self.native_test_mouse_button(events, MouseButton::Left, state);
+        }
+
+        fn native_test_mouse_button(
+            &mut self,
+            events: &dyn ActiveEventLoop,
+            button: MouseButton,
+            state: ElementState,
+        ) {
             let position = self.session.windows[&PRIMARY].cursor.unwrap_or_default();
             self.native_test_event(
                 events,
@@ -1489,7 +1504,7 @@ mod live {
                     state,
                     position,
                     primary: true,
-                    button: ButtonSource::Mouse(MouseButton::Left),
+                    button: ButtonSource::Mouse(button),
                     is_macos_activation_click: false,
                 },
             );
@@ -1652,6 +1667,233 @@ mod live {
         driver.native_test_button(events, ElementState::Released);
     }
 
+    fn raw_release_split_by_redraw_preserves_window_release_and_cancels_when_lost(
+        events: &dyn ActiveEventLoop,
+        proxy: &HostEventProxy,
+    ) {
+        use winit::event::{DeviceEvent, DeviceId};
+        use winit::event_loop::ControlFlow;
+
+        const RAW_RELEASE_UI: &str = r#"@fret(1)
+extern selected: String?
+template Main {
+    state clicks: Int = 0
+    row {
+        width: 400px; height: 300px; gap: 16px; padding: 12px
+        select {
+            key: "quality"; width: 160px; value <=> selected
+            button("Quality") @part(trigger) { key: "trigger"; width: 160px; height: 32px }
+            col @part(content) {
+                key: "popup"
+                text("Balanced") @part(option) { key: "balanced"; height: 24px }
+                text("High") @part(option) { key: "high"; height: 24px }
+            }
+        }
+        button("+") {
+            key: "outside_plus"; width: 80px; height: 32px
+            on click => set clicks = clicks + 1
+        }
+        text(f"{clicks}") { key: "clicks_label"; width: 40px; height: 32px }
+    }
+}
+"#;
+        let program = fret_data::parse_blueprint(RAW_RELEASE_UI).unwrap();
+        let mut tree = UiTree::new();
+        let mut store = fret_data::DataStore::new();
+        let selected = store.path("selected");
+        assert!(store.set(selected, fret_data::UiValue::Str("balanced".into())));
+        let mut controls = fret_base::BaseRuntime::default();
+        let mount = controls
+            .mount(&mut tree, &mut store, program, "Main", Default::default())
+            .unwrap();
+        let root = mount.root();
+        let ui = HostedSurface::new(tree, store, controls, root);
+
+        struct RawReleaseApp(fret_data::patch::MountedBlueprint);
+        impl HostApp for RawReleaseApp {
+            fn frame_mounts(
+                &mut self,
+                _: SurfaceId,
+            ) -> impl Iterator<Item = &mut fret_data::patch::MountedBlueprint> {
+                std::iter::once(&mut self.0)
+            }
+        }
+
+        let mut driver = Driver::open_native_test_window(
+            Driver::<RawReleaseApp>::native_test_session(ui),
+            RawReleaseApp(mount),
+            events,
+            proxy,
+        );
+        driver.native_test_event(events, PRIMARY, WindowEvent::Focused(true));
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+
+        let center_of = |driver: &Driver<RawReleaseApp>, key: &str| {
+            let ui = &driver.session.surfaces[&SurfaceId::ROOT].0;
+            let node = ui.tree.find_by_key(ui.root, key).unwrap();
+            let rect = ui.tree.visual_bounds(node).unwrap();
+            [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
+        };
+
+        // 1. Open the Quality select dropdown.
+        let trigger_pos = center_of(&driver, "trigger");
+        driver.native_test_move(events, trigger_pos);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.native_test_button(events, ElementState::Released);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        assert_eq!(
+            driver.session.surfaces[&SurfaceId::ROOT]
+                .0
+                .tree
+                .layers()
+                .paint_order()
+                .count(),
+            1,
+            "Select dropdown must be open"
+        );
+
+        // 2. Click outside `+`, splitting WM_INPUT (DeviceEvent::Button Released) and
+        //    WM_LBUTTONUP (WindowEvent::PointerButton Released) across RedrawRequested + about_to_wait!
+        let plus_pos = center_of(&driver, "outside_plus");
+        driver.native_test_move(events, plus_pos);
+        driver.native_test_button(events, ElementState::Pressed);
+        let raw_button = if cfg!(target_os = "linux") { 1 } else { 0 };
+        driver.route_device_event(
+            events,
+            Some(DeviceId::from_raw(42)),
+            DeviceEvent::Button {
+                button: raw_button,
+                state: ElementState::Released,
+            },
+        );
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        driver.about_to_wait(events);
+
+        // Redraw interruption must request one immediate Poll pass instead of cancelling the press!
+        assert_eq!(events.control_flow(), ControlFlow::Poll);
+        assert!(
+            driver
+                .session
+                .drag
+                .native
+                .primary_press(InputDeviceId::DEFAULT)
+                .is_some(),
+            "in-window primary press must survive RedrawRequested + about_to_wait"
+        );
+
+        // Next pump delivers WM_LBUTTONUP -> Select closes cleanly (first outside click swallowed)!
+        driver.native_test_button(events, ElementState::Released);
+        driver.about_to_wait(events);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+
+        assert!(driver.pending_raw_releases.is_empty());
+        let ui = &driver.session.surfaces[&SurfaceId::ROOT].0;
+        let label = ui.tree.find_by_key(ui.root, "clicks_label").unwrap();
+        assert!(matches!(
+            ui.tree.kind(label),
+            Some(NodeKind::Text(text)) if text.as_str() == "0"
+        ));
+        assert_eq!(
+            ui.tree.layers().paint_order().count(),
+            0,
+            "Select dropdown must close once WM_LBUTTONUP arrives"
+        );
+
+        // 2b. Second click on `+` (even split by WM_INPUT + RedrawRequested) activates the button!
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.route_device_event(
+            events,
+            Some(DeviceId::from_raw(42)),
+            DeviceEvent::Button {
+                button: raw_button,
+                state: ElementState::Released,
+            },
+        );
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        driver.about_to_wait(events);
+        assert_eq!(events.control_flow(), ControlFlow::Poll);
+        driver.native_test_button(events, ElementState::Released);
+        driver.about_to_wait(events);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        assert!(driver.pending_raw_releases.is_empty());
+        let ui = &driver.session.surfaces[&SurfaceId::ROOT].0;
+        let label = ui.tree.find_by_key(ui.root, "clicks_label").unwrap();
+        assert!(matches!(
+            ui.tree.kind(label),
+            Some(NodeKind::Text(text)) if text.as_str() == "1"
+        ));
+
+        // 3. Fast flick outside window: WM_INPUT arrives BEFORE PointerLeft (no WM_LBUTTONUP ever comes).
+        //    Once PointerLeft sets cursor_outside, about_to_wait immediately reconciles and cancels (0 leak).
+        driver.native_test_move(events, plus_pos);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.route_device_event(
+            events,
+            Some(DeviceId::from_raw(42)),
+            DeviceEvent::Button {
+                button: raw_button,
+                state: ElementState::Released,
+            },
+        );
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        driver.about_to_wait(events);
+        assert!(
+            driver
+                .session
+                .drag
+                .native
+                .primary_press(InputDeviceId::DEFAULT)
+                .is_some()
+        );
+        driver.native_test_event(
+            events,
+            PRIMARY,
+            WindowEvent::PointerLeft {
+                device_id: None,
+                position: None,
+                primary: true,
+                kind: PointerSource::Mouse.into(),
+            },
+        );
+        driver.about_to_wait(events);
+        assert!(
+            driver
+                .session
+                .drag
+                .native
+                .primary_press(InputDeviceId::DEFAULT)
+                .is_none(),
+            "raw release must not leak once the cursor leaves the window"
+        );
+        assert!(driver.pending_raw_releases.is_empty());
+
+        // 4. Even if neither WM_LBUTTONUP nor PointerLeft ever arrives, the bounded grace deadline cancels.
+        driver.native_test_move(events, plus_pos);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.route_device_event(
+            events,
+            Some(DeviceId::from_raw(42)),
+            DeviceEvent::Button {
+                button: raw_button,
+                state: ElementState::Released,
+            },
+        );
+        driver.about_to_wait(events);
+        assert_eq!(driver.pending_raw_releases.len(), 1);
+        driver.pending_raw_releases[0].observed_at -= std::time::Duration::from_millis(32);
+        driver.about_to_wait(events);
+        assert!(
+            driver
+                .session
+                .drag
+                .native
+                .primary_press(InputDeviceId::DEFAULT)
+                .is_none(),
+            "raw release must reconcile after bounded grace window even without PointerLeft"
+        );
+        assert!(driver.pending_raw_releases.is_empty());
+    }
+
     fn modal_sibling_retires_captured_touch_before_deferred_blur(
         events: &dyn ActiveEventLoop,
         proxy: &HostEventProxy,
@@ -1778,6 +2020,54 @@ mod live {
         }
     }
 
+    fn access_chrome(
+        driver: &mut Driver<App>,
+        events: &dyn ActiveEventLoop,
+        action: DockChromeAction,
+    ) {
+        let target_node = driver
+            .session
+            .dock
+            .as_ref()
+            .unwrap()
+            .a11y
+            .published_chrome_node(action)
+            .expect("published dock action");
+        access_event(
+            driver,
+            events,
+            accesskit_xplat::WindowEvent::ActionRequested(ActionRequest {
+                action: Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node,
+                data: None,
+            }),
+        );
+    }
+
+    fn press_native_key(
+        driver: &mut Driver<App>,
+        events: &dyn ActiveEventLoop,
+        key: Key,
+        modifiers: Modifiers,
+    ) {
+        driver.route_key(
+            events,
+            PRIMARY,
+            NativeKey {
+                key: &key,
+                key_without_modifiers: None,
+                physical_key: None,
+                state: ElementState::Pressed,
+                repeat: false,
+                text: None,
+                modifiers,
+                right_alt: false,
+                is_synthetic: false,
+            },
+        );
+    }
+
     fn dropped_dock_frame_keeps_pointer_and_accessibility_routes(
         events: &dyn ActiveEventLoop,
         proxy: &HostEventProxy,
@@ -1808,6 +2098,16 @@ mod live {
 
         let dock = driver.session.dock.as_ref().unwrap();
         let pane = dock.placement(SURFACE).unwrap();
+        let tabs_node = dock
+            .presented
+            .as_ref()
+            .unwrap()
+            .surface
+            .layout()
+            .all_tabs()
+            .next()
+            .unwrap()
+            .node;
         let point = [pane.layout_bounds.x + 20.0, pane.layout_bounds.y + 20.0];
         let mapping = driver.session.windows[&PRIMARY].input_mapping();
         assert!(mapping.physical_content_rect().y > 0.0);
@@ -1834,6 +2134,18 @@ mod live {
         );
         assert_eq!(driver.app.presentations, 1);
         assert_eq!(driver.session.windows[&PRIMARY].input_mapping(), mapping);
+        access_chrome(
+            &mut driver,
+            events,
+            DockChromeAction::ActivateTab {
+                tabs_node,
+                key: TabKey::Item(document),
+            },
+        );
+        assert_eq!(
+            driver.session.dock.as_ref().unwrap().pending_focus,
+            Some(sibling)
+        );
         let [x, y] = mapping.physical_point(point);
         driver.native_test_event(
             events,
@@ -1880,6 +2192,341 @@ mod live {
         assert_eq!(driver.app.clicks, [SURFACE, SURFACE, UTILITY, SIBLING]);
         access_event(&mut driver, events, ActionRequested(sibling_focus));
         assert_eq!(driver.session.windows[&PRIMARY].active, Some(SIBLING));
+    }
+
+    fn dock_tab_activation_routes_keys_to_the_last_presented_pane(
+        events: &dyn ActiveEventLoop,
+        proxy: &HostEventProxy,
+    ) {
+        #[derive(Clone, Copy, Debug)]
+        enum Activation {
+            Accessibility,
+            Overflow,
+            CtrlTab,
+        }
+
+        for activation in [
+            Activation::Accessibility,
+            Activation::Overflow,
+            Activation::CtrlTab,
+        ] {
+            let mut session = Driver::<App>::native_test_session(button());
+            assert!(session.add_tab(SIBLING, button(), KeepLifecycle::Keep));
+            let [visible, hidden] = [SURFACE, SIBLING].map(|surface| ItemId::new(surface.0));
+            session
+                .set_dockspace(DockLayout::single(DockNode::tabs([visible, hidden])))
+                .unwrap();
+            let dock = session.dock.as_mut().unwrap();
+            dock.chrome.strip_config.min_tab_width = 600.0;
+            dock.chrome.strip_config.max_tab_width = 600.0;
+            let mut driver =
+                Driver::open_native_test_window(session, App::default(), events, proxy);
+            access_event(
+                &mut driver,
+                events,
+                accesskit_xplat::WindowEvent::InitialTreeRequested,
+            );
+            driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+            driver.native_test_event(events, PRIMARY, WindowEvent::Focused(true));
+            let dock = driver.session.dock.as_ref().unwrap();
+            assert!(dock.placement(SURFACE).is_some());
+            assert!(dock.placement(SIBLING).is_none());
+            let tabs_node = dock
+                .presented
+                .as_ref()
+                .unwrap()
+                .surface
+                .layout()
+                .all_tabs()
+                .next()
+                .unwrap()
+                .node;
+            match activation {
+                Activation::Accessibility => access_chrome(
+                    &mut driver,
+                    events,
+                    DockChromeAction::ActivateTab {
+                        tabs_node,
+                        key: TabKey::Item(hidden),
+                    },
+                ),
+                Activation::Overflow => {
+                    access_chrome(
+                        &mut driver,
+                        events,
+                        DockChromeAction::ToggleOverflow { tabs_node },
+                    );
+                    driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+                    press_native_key(
+                        &mut driver,
+                        events,
+                        Key::Named(NamedKey::ArrowDown),
+                        Modifiers::default(),
+                    );
+                    press_native_key(
+                        &mut driver,
+                        events,
+                        Key::Named(NamedKey::Enter),
+                        Modifiers::default(),
+                    );
+                }
+                Activation::CtrlTab => press_native_key(
+                    &mut driver,
+                    events,
+                    Key::Named(NamedKey::Tab),
+                    Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                ),
+            }
+            assert_eq!(
+                driver.session.dock.as_ref().unwrap().pending_focus,
+                Some(hidden),
+                "{activation:?}"
+            );
+            let check_key = |driver: &mut Driver<App>, expected| {
+                assert_eq!(
+                    driver.session.windows[&PRIMARY].active,
+                    Some(expected),
+                    "{activation:?}"
+                );
+                driver.app.input.clear();
+                press_native_key(
+                    driver,
+                    events,
+                    Key::Character("x".into()),
+                    Modifiers::default(),
+                );
+                assert!(
+                    matches!(driver.app.input.as_slice(), [(surface, InputEvent::KeyDown { stroke, .. })]
+                    if *surface == expected && matches!(&stroke.key, KeyCode::Character(text) if text == "x")),
+                    "{activation:?}: {:?}",
+                    driver.app.input
+                );
+            };
+            check_key(&mut driver, SURFACE);
+            assert_eq!(driver.drop_native_dock_candidate(events), [SIBLING]);
+            check_key(&mut driver, SURFACE);
+            driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+            check_key(&mut driver, SIBLING);
+        }
+    }
+
+    fn docked_middle_drag_keeps_its_pane_through_an_interleaved_primary_click(
+        events: &dyn ActiveEventLoop,
+        proxy: &HostEventProxy,
+    ) {
+        let mut session = Driver::<App>::native_test_session(button());
+        assert!(session.add_tab(SIBLING, button(), KeepLifecycle::Keep));
+        let layout = DockNode::equal_split(
+            Axis::Horizontal,
+            [SURFACE, SIBLING].map(|surface| DockNode::pane(ItemId::new(surface.0))),
+        )
+        .unwrap();
+        session.set_dockspace(DockLayout::single(layout)).unwrap();
+        let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        let dock = driver.session.dock.as_ref().unwrap();
+        let [origin, adjacent] =
+            [SURFACE, SIBLING].map(|surface| dock.placement(surface).unwrap().layout_bounds);
+        let start = [origin.x + 20.0, origin.y + 20.0];
+        let splitter = [(origin.x + origin.width).midpoint(adjacent.x), start[1]];
+        let end = [adjacent.x + 20.0, adjacent.y + 20.0];
+        let contact = (InputDeviceId::DEFAULT, PointerId::Mouse);
+
+        driver.native_test_move(events, start);
+        driver.native_test_mouse_button(events, MouseButton::Middle, ElementState::Pressed);
+        driver.native_test_move(events, splitter);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.native_test_button(events, ElementState::Released);
+        let capture = &driver.session.dock.as_ref().unwrap().captures[&contact];
+        assert_eq!(capture.pane.placement.item, ItemId::new(SURFACE.0));
+        assert!(capture.owns(PointerButton::Middle));
+        assert!(!capture.owns(PointerButton::Primary));
+
+        driver.app.input.clear();
+        driver.native_test_move(events, end);
+        driver.native_test_mouse_button(events, MouseButton::Middle, ElementState::Released);
+        assert!(
+            matches!(
+                driver.app.input.as_slice(),
+                [(SURFACE, InputEvent::PointerMove { .. }), (SURFACE, InputEvent::PointerUp {
+                    button: PointerButton::Middle, point, ..
+                })] if point[0] > origin.width
+            ),
+            "{:?}",
+            driver.app.input
+        );
+        assert!(
+            !driver
+                .session
+                .dock
+                .as_ref()
+                .unwrap()
+                .captures
+                .contains_key(&contact)
+        );
+        driver.app.input.clear();
+        driver.native_test_move(events, [end[0] + 1.0, end[1]]);
+        assert!(driver.app.input.iter().any(|(surface, event)| {
+            *surface == SIBLING && matches!(event, InputEvent::PointerMove { .. })
+        }));
+    }
+}
+
+mod dock_routing {
+    use super::*;
+    use crate::session::{
+        HostSession, SurfaceCoordinates,
+        docking::{DockA11yChrome, DockChromeAction},
+    };
+    use accesskit::{Action, ActionRequest};
+    use dockspace::{Axis, DockLayout, DockNode, ItemId, TabKey};
+    use fret_core::{ActionId, InputDeviceId, PointerButton, behaviors::KeepLifecycle};
+
+    const SIBLING: SurfaceId = SurfaceId(2);
+
+    fn session(layout: DockNode) -> HostSession {
+        let button = || {
+            let mut tree = UiTree::new();
+            let root = tree.spawn(
+                NodeKind::Box,
+                NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+            );
+            tree.set_click_action(root, Some(ActionId(7)));
+            HostedSurface::new(tree, Default::default(), Default::default(), root)
+        };
+        let mut host = HostSession::new_with_fonts(
+            Default::default(),
+            button(),
+            crate::FontPolicy::BundledOnly,
+        );
+        assert!(host.add_tab(SIBLING, button(), KeepLifecycle::Keep));
+        host.set_dockspace(DockLayout::single(layout)).unwrap();
+        host
+    }
+
+    fn publish_accessibility(host: &mut HostSession, focused: SurfaceId) {
+        let dock = host.dock.as_mut().unwrap();
+        let frame = dock.presented.as_ref().unwrap();
+        let panes: Vec<_> = frame
+            .surface
+            .panes()
+            .iter()
+            .map(|&pane| (dock.surface(pane.item), pane))
+            .collect();
+        dock.a11y.publish_with_chrome(
+            (
+                &panes,
+                Some(DockA11yChrome {
+                    surface: &frame.surface,
+                    dock: &dock.dock,
+                    bindings: &dock.bindings,
+                }),
+            ),
+            Some(focused),
+            frame.mapping,
+            (&mut host.surfaces, &mut host.text, &mut ()),
+            std::time::Instant::now(),
+            |_| {},
+        );
+    }
+
+    #[test]
+    fn dropped_candidate_preserves_published_pane_routes_and_defers_focus() {
+        let [visible, hidden] = [SURFACE, SIBLING].map(|surface| ItemId::new(surface.0));
+        let mut host = session(DockNode::tabs([visible, hidden]));
+        let [old_tree, new_tree] =
+            [SURFACE, SIBLING].map(|surface| host.surfaces[&surface].0.tree_id);
+        let mapping = SurfaceCoordinates::new([800, 600], 1.0, 1.0).mapping();
+        let dock = host.dock.as_mut().unwrap();
+        let first = dock
+            .prepare(&(), &mut host.text, mapping.logical_size(), 1.0)
+            .unwrap();
+        let tabs_node = first.layout().all_tabs().next().unwrap().node;
+        dock.commit_presentation(first, mapping);
+        dock.a11y.set_active(true);
+        publish_accessibility(&mut host, SURFACE);
+
+        let dock = host.dock.as_mut().unwrap();
+        let action = DockChromeAction::ActivateTab {
+            tabs_node,
+            key: TabKey::Item(hidden),
+        };
+        let chrome_node = dock.a11y.published_chrome_node(action).unwrap();
+        assert_eq!(dock.published_chrome_action(chrome_node), Some(action));
+        assert_eq!(dock.published_pane(old_tree, &host.surfaces), Some(SURFACE));
+
+        dock.show(SIBLING).unwrap();
+        let candidate = dock
+            .prepare(&(), &mut host.text, mapping.logical_size(), 1.0)
+            .unwrap();
+        assert!(candidate.placement(hidden).is_some());
+        assert!(candidate.placement(visible).is_none());
+        assert_eq!(dock.pending_focus, Some(hidden));
+        assert_eq!(dock.presented_focus_request(), None);
+        assert_eq!(dock.published_chrome_action(chrome_node), None);
+        assert_eq!(dock.published_pane(old_tree, &host.surfaces), Some(SURFACE));
+        assert_eq!(dock.published_pane(new_tree, &host.surfaces), None);
+
+        let (ui, _) = host.surfaces.get_mut(&SURFACE).unwrap();
+        let bridge = &dock.a11y.panes[&SURFACE].bridge;
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: old_tree,
+            target_node: bridge.published_id(ui.root).unwrap(),
+            data: None,
+        };
+        assert!(ui.accessibility_action(SURFACE, &mut (), bridge, request));
+
+        let next = dock
+            .prepare(&(), &mut host.text, mapping.logical_size(), 1.0)
+            .unwrap();
+        dock.commit_presentation(next, mapping);
+        assert_eq!(dock.presented_focus_request(), Some(SIBLING));
+        assert_eq!(dock.published_pane(old_tree, &host.surfaces), None);
+        assert_eq!(dock.published_pane(new_tree, &host.surfaces), None);
+        publish_accessibility(&mut host, SIBLING);
+        let dock = host.dock.as_ref().unwrap();
+        assert_eq!(dock.published_pane(new_tree, &host.surfaces), Some(SIBLING));
+    }
+
+    #[test]
+    fn middle_pane_capture_survives_primary_and_other_device_releases() {
+        let [origin, adjacent] = [SURFACE, SIBLING].map(|surface| ItemId::new(surface.0));
+        let mut host = session(
+            DockNode::equal_split(Axis::Horizontal, [origin, adjacent].map(DockNode::pane))
+                .unwrap(),
+        );
+        let mapping = SurfaceCoordinates::new([800, 600], 1.0, 1.0).mapping();
+        let dock = host.dock.as_mut().unwrap();
+        let frame = dock
+            .prepare(&(), &mut host.text, mapping.logical_size(), 1.0)
+            .unwrap();
+        let placement = frame.placement(origin).unwrap();
+        let adjacent_bounds = frame.placement(adjacent).unwrap().layout_bounds;
+        dock.commit_presentation(frame, mapping);
+        let contact = (InputDeviceId(1), PointerId::Mouse);
+        let other_device = (InputDeviceId(2), PointerId::Mouse);
+        let primary = Some(PointerButton::Primary);
+        let middle = Some(PointerButton::Middle);
+
+        dock.update_pane_capture(contact, origin, [20.0, 20.0], middle);
+        assert!(dock.release_pane_capture(contact, primary).is_none());
+        assert!(dock.release_pane_capture(other_device, middle).is_none());
+
+        let point = [adjacent_bounds.x + 20.0, adjacent_bounds.y + 20.0];
+        assert_eq!(dock.mouse_pane_hit(point).unwrap().0, SIBLING);
+        let local = placement.captured_point(point);
+        dock.update_pane_capture(contact, origin, local, primary);
+        let primary_capture = dock.release_pane_capture(contact, primary).unwrap();
+        assert_eq!(primary_capture.placement, placement);
+        assert!(dock.captures[&contact].owns(PointerButton::Middle));
+        let middle_capture = dock.release_pane_capture(contact, middle).unwrap();
+        assert_eq!(middle_capture.placement, placement);
+        assert_eq!(middle_capture.local, local);
+        assert!(!dock.captures.contains_key(&contact));
     }
 }
 
@@ -2895,17 +3542,17 @@ fn f12_is_opt_in_and_closing_the_inspector_restores_the_application_observer() {
         repeat,
     };
     assert!(
-        !ui.inspector_input(SURFACE, &mut app, false, &key(false))
+        !ui.inspector_input(SURFACE, &mut app, false, Default::default(), &key(false))
             .unwrap()
     );
     assert_eq!(ui.tree.surface_layers(ui.root).count(), 0);
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &key(false))
+        ui.inspector_input(SURFACE, &mut app, true, Default::default(), &key(false))
             .unwrap()
     );
     assert!(ui.inspector.is_open());
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &key(true))
+        ui.inspector_input(SURFACE, &mut app, true, Default::default(), &key(true))
             .unwrap()
     );
     assert!(ui.inspector.is_open());
@@ -2914,7 +3561,7 @@ fn f12_is_opt_in_and_closing_the_inspector_restores_the_application_observer() {
         .unwrap();
     assert_eq!(frames.load(Ordering::Relaxed), 1);
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &key(false))
+        ui.inspector_input(SURFACE, &mut app, true, Default::default(), &key(false))
             .unwrap()
     );
     assert_eq!(ui.tree.surface_layers(ui.root).count(), 0);
@@ -2946,7 +3593,10 @@ fn devtools_detaches_when_the_surface_tree_or_store_is_replaced() {
             let mut text = TextLayoutCache::new();
             let observer: Arc<dyn UiObserver> = Arc::new(Observer);
             ui.tree.set_observer(Some(observer.clone()));
-            assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+            assert!(
+                ui.inspector_input(SURFACE, &mut app, true, Default::default(), &f12)
+                    .unwrap()
+            );
             let pick = ui.tree.find_by_key(ui.root, "pick").unwrap();
             let node_count = ui.tree.len();
             if replace_tree {
@@ -2960,7 +3610,10 @@ fn devtools_detaches_when_the_surface_tree_or_store_is_replaced() {
                 ui.step_with_app(SURFACE, input, &mut text, &mut app)
                     .unwrap();
             } else {
-                assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+                assert!(
+                    ui.inspector_input(SURFACE, &mut app, true, Default::default(), &f12)
+                        .unwrap()
+                );
             }
             assert!(!ui.inspector.is_open());
             assert!(Arc::ptr_eq(ui.tree.observer().unwrap(), &observer));
@@ -2969,7 +3622,10 @@ fn devtools_detaches_when_the_surface_tree_or_store_is_replaced() {
                 assert!(ui.tree.kind(pick).is_none());
                 assert!(ui.tree.len() < node_count);
             }
-            assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+            assert!(
+                ui.inspector_input(SURFACE, &mut app, true, Default::default(), &f12)
+                    .unwrap()
+            );
             assert!(ui.inspector.is_open());
             ui.step_with_app(SURFACE, input, &mut text, &mut app)
                 .unwrap();
@@ -3001,7 +3657,10 @@ fn devtools_pick_is_clickable_above_a_modal() {
         stroke: KeyStroke::logical(KeyCode::Function(12), Default::default()),
         repeat: false,
     };
-    assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+    assert!(
+        ui.inspector_input(SURFACE, &mut app, true, Default::default(), &f12)
+            .unwrap()
+    );
     let input = SurfaceFrameInput::new(
         ui.root,
         ViewportMetrics::new([640.0, 480.0]),
@@ -3037,11 +3696,14 @@ fn devtools_pick_is_clickable_above_a_modal() {
     }
     let select = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [1.0, 1.0]);
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &select)
+        ui.inspector_input(SURFACE, &mut app, true, Default::default(), &select)
             .unwrap()
     );
     assert_eq!(ui.tree.layer_surface(top.root), Some(ui.root));
-    assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+    assert!(
+        ui.inspector_input(SURFACE, &mut app, true, Default::default(), &f12)
+            .unwrap()
+    );
     assert_eq!(
         ui.tree
             .surface_layers(ui.root)

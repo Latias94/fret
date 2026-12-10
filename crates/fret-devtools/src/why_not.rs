@@ -44,16 +44,7 @@ impl<'a> InputDiagnostic<'a> {
         Self {
             sequence,
             route,
-            explanation: match (route.reason, blocked_by_exit, skipped_exit) {
-                (RoutingReason::SwallowingUntilEnded, true, _) => {
-                    "The scroll owner is exiting. The gesture is swallowed until it ends."
-                }
-                (_, true, _) => {
-                    "The recorded blocker belongs to an exiting subtree that is retiring input."
-                }
-                (_, false, true) => "Hit-testing skipped a candidate in an exiting subtree.",
-                _ => explain_route(route),
-            },
+            explanation: explain_route(route),
             blocker_pointer_filter: blocker.and_then(|id| Some(tree.style(id)?.pointer_filter)),
             blocker_clip_axes: blocker
                 .filter(|&id| tree.kind(id).is_some())
@@ -137,6 +128,18 @@ fn exiting_in_route(tree: &UiTree, surface: NodeId, node: NodeId) -> bool {
 
 fn explain_route(route: &RoutingTraceEntry) -> &'static str {
     use RoutingReason as R;
+    if route.event == RoutingEvent::Pointer
+        && matches!(route.reason, R::Routed | R::NoTarget | R::NoHandler)
+        && let Some(explanation) = route.skipped_hits.iter().find_map(|hit| match hit.reason {
+            R::PointerFilter => {
+                Some("Hit-testing skipped a candidate rejected by a pointer filter.")
+            }
+            R::Clip => Some("Hit-testing skipped a candidate outside its clip."),
+            _ => None,
+        })
+    {
+        return explanation;
+    }
     match route.reason {
         R::Routed => "Input reached its target.",
         R::NoTarget => "No eligible target was found.",

@@ -248,6 +248,106 @@ fn combat_feed_detach_clears_active_and_expired_slots() {
     assert!(!mount.project_combat_feed(&mut ui.tree, &feed, lane, format));
 }
 
+#[test]
+fn vacant_combat_feed_slots_leave_accesskit_without_losing_layout_or_occupancy() {
+    let mut ui = pooled_text_hud("game_combat_feed");
+    let carrier = node(&ui, "faded");
+    let text = node(&ui, "faded-text");
+    let unused = node(&ui, "unused");
+    let bounds = ui.tree.bounds(carrier).unwrap();
+    let occupant = ui.tree.occupant_id(carrier).unwrap();
+    let mount = attach(&mut ui, "pool");
+    let lane = FeedLane::Regular;
+    let mut feed = CombatFeed::new(2, 0);
+    let format = |entry: &fret_game::combat::FeedEntry<i32, &str>, buffer: &mut [u8; 64]| {
+        let bytes = entry.payload.as_bytes();
+        buffer[..bytes.len()].copy_from_slice(bytes);
+        bytes.len()
+    };
+    let root = ui.root();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut layout = TextLayoutCache::new();
+    let graft = GraftTarget {
+        tree_id: accesskit::TreeId::ROOT,
+        scale: 1.0,
+    };
+    let initial = bridge.update(&ui.tree, root, &mut layout, graft);
+    let mut initial = initial.into_iter();
+    let mut consumer = Tree::new(initial.next().unwrap(), true);
+    let mut changes = Changes::default();
+    for update in initial {
+        consumer.update_and_process_changes(update, &mut changes);
+    }
+    assert!(bridge.published_id(unused).is_none());
+    assert!(bridge.published_id(text).is_none());
+
+    assert!(feed.record(lane, 1, "Loot", 1, 2.0));
+    for (key, label) in [(2, "Assist"), (3, "Shield")] {
+        assert!(feed.record(lane, key, label, 1, 0.25));
+        assert!(mount.project_combat_feed(&mut ui.tree, &feed, lane, format));
+        for update in bridge.update(&ui.tree, root, &mut layout, graft) {
+            consumer.update_and_process_changes(update, &mut changes);
+        }
+        let live_id = bridge.published_id(text).unwrap();
+        assert!(
+            consumer
+                .state()
+                .node_by_tree_local_id(live_id, accesskit::TreeId::ROOT)
+                .is_some()
+        );
+        assert_eq!(ui.tree.kind(text), Some(&NodeKind::Text(label.into())));
+        feed.tick(0.25);
+        assert!(mount.project_combat_feed(&mut ui.tree, &feed, lane, format));
+        for update in bridge.update(&ui.tree, root, &mut layout, graft) {
+            consumer.update_and_process_changes(update, &mut changes);
+        }
+        assert!(
+            consumer
+                .state()
+                .node_by_tree_local_id(live_id, accesskit::TreeId::ROOT)
+                .is_none()
+        );
+        assert_eq!(ui.tree.bounds(carrier), Some(bounds));
+        assert!(occupant.is_live_in(&ui.tree));
+    }
+}
+
+#[test]
+fn resource_bar_mirrors_all_four_physical_intervals_in_rtl() {
+    let mut bar = ResourceBar::new(
+        0.75,
+        1.0,
+        TrailDecay::Linear {
+            units_per_second: 1.0,
+        },
+    );
+    bar.set_current(0.5);
+    bar.set_preview_delta(-0.25);
+    bar.set_shield(0.125);
+    let (mut ui, _) = hud(&bar);
+    let mount = attach(&mut ui, "health");
+    let nodes = ["current", "ghost", "preview", "shield"].map(|key| node(&ui, key));
+    let health = node(&ui, "health");
+    assert!(mount.project_resource(&mut ui.tree, bar.project()));
+    ui.pump(Duration::ZERO).unwrap();
+    let ltr = nodes.map(|node| ui.tree.paint_bounds(node).unwrap());
+    ui.tree
+        .set_root_language(fret_core::layout::Direction::Rtl, None);
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(mount.project_resource(&mut ui.tree, bar.project()));
+    ui.pump(Duration::ZERO).unwrap();
+    let root = ui.tree.bounds(health).unwrap();
+    for (node, bounds) in nodes.into_iter().zip(ltr) {
+        let rtl = ui.tree.paint_bounds(node).unwrap();
+        assert_eq!(rtl.width, bounds.width);
+        assert_eq!(
+            rtl.x - root.x,
+            root.width - (bounds.x - root.x + bounds.width)
+        );
+    }
+}
+
 fn forward(yaw: f32) -> [f32; 3] {
     let (sin, cos) = yaw.to_radians().sin_cos();
     [sin, 0.0, -cos]

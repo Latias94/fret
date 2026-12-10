@@ -612,7 +612,7 @@ export component ColorPickerPopover(
                         } else {
                             // The local picker publishes its Hex value to this writable port.
                             PickerHexField(
-                                value <=>? hex ?? controller_hex,
+                                value <=> controller_hex,
                                 invalid: view.invalid_part == "hex",
                                 disabled: disabled,
                                 read_only: read_only,

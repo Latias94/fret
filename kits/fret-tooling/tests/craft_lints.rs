@@ -334,7 +334,7 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
         ("@fret-ui/game", "fret-ui-game"),
         ("@fret-ui/icons", "fret-ui-icons"),
         ("@fret-ui/stories", "stories"),
-        ("@fret-ui/hud", "../kits/fret-ui-assets/assets/fret-ui-hud"),
+        ("@fret-ui/hud", "recipes/hud"),
     ];
     let mut roots = PackageRoots::new();
     for (package, _) in packages {
@@ -356,10 +356,7 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
                     provider
                         .insert(&uri, AssetBytes::Shared(Arc::from(fs::read(path).unwrap())))
                         .unwrap();
-                    if matches!(
-                        package,
-                        "@fret-ui/app" | "@fret-ui/studio" | "@fret-ui/game" | "@fret-ui/icons"
-                    ) {
+                    if package != "@fret-ui/stories" {
                         entries.push(uri);
                     }
                 }

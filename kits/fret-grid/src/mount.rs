@@ -6,7 +6,7 @@ use fret_base::{
 };
 use fret_core::{
     ChangeReason, ChangeSource, EditPhase, InputEvent, InputResponse, NodeId, RemovalCursor,
-    SeatId, SeatSelectionCursor, TransactionId, TreeId, UiAction, UiTree, UiValue,
+    SeatId, SeatSelectionCursor, SeatStamp, TransactionId, TreeId, UiAction, UiTree, UiValue,
     layout::Length,
     semantics::{SemanticActionRequest, SemanticsRole},
 };
@@ -70,11 +70,21 @@ struct Entry {
     parts: MountedParts,
     selection: ControlledPort,
     pending: Option<PendingSelection>,
+    queued: Option<SelectionIntent>,
 }
 
 #[derive(Debug)]
 struct PendingSelection {
     key: EditKey,
+    value: UiValue,
+    cursor: SeatSelectionCursor<RowKey>,
+}
+
+#[derive(Debug)]
+struct SelectionIntent {
+    origin: EditOrigin,
+    seat: SeatStamp,
+    reason: ChangeReason,
     value: UiValue,
     cursor: SeatSelectionCursor<RowKey>,
 }
@@ -101,11 +111,15 @@ impl Entry {
                 .cloned()
                 .unwrap_or_default()
         });
-        self.grid.reset_selection_delta();
-        if !edit(&mut self.grid, tree) {
-            return false;
-        }
-        if let Some(previous) = previous.filter(|_| self.grid.selection_changed()) {
+        self.grid.reset_selection_intent();
+        let handled = edit(&mut self.grid, tree);
+        if let Some(previous) = previous.filter(|_| {
+            handled
+                && self.grid.selection_intended()
+                && (self.grid.selection_changed()
+                    || self.pending.is_some()
+                    || self.queued.is_some())
+        }) {
             let cursor = self
                 .grid
                 .selected()
@@ -113,26 +127,60 @@ impl Entry {
                 .cloned()
                 .unwrap_or_default();
             self.grid.set_selection_anchor(seat, previous);
-            let value = self.grid.selection_value();
-            let origin = EditOrigin {
-                target: node,
-                surface: tree.interaction_root(node),
-                seat,
-                source,
-            };
-            if let Some(key) = self.selection.commit_once(
-                tree,
-                store,
-                &self.parts,
-                origin,
-                EditProposal::absolute(value.clone(), EditPhase::Commit, reason),
-            ) {
-                self.pending = Some(PendingSelection { key, value, cursor });
-            }
+            self.queued = Some(SelectionIntent {
+                origin: EditOrigin {
+                    target: node,
+                    surface: tree.interaction_root(node),
+                    seat,
+                    source,
+                },
+                seat: tree.seat_stamp(seat),
+                reason,
+                value: self.grid.selection_value(),
+                cursor,
+            });
             self.read_selection(tree);
-        } else {
+        } else if handled {
             self.grid.publish_selection(tree, node);
         }
+        self.flush_selection_intent(tree, store);
+        handled
+    }
+
+    fn flush_selection_intent(&mut self, tree: &mut UiTree, store: &mut DataStore) -> bool {
+        if self.selection.edit_key().is_some() {
+            return false;
+        }
+        let Some(SelectionIntent {
+            origin,
+            seat,
+            reason,
+            value,
+            cursor,
+        }) = self.queued.take()
+        else {
+            return false;
+        };
+        if !self.parts.owns(tree, origin.target) || !tree.is_seat_stamp_live(seat) {
+            return false;
+        }
+        if self.grid.selection_matches(&value) {
+            self.grid
+                .settle_selection_cursor(tree, origin.seat, cursor, &value);
+            self.grid.publish_selection(tree, self.parts.root());
+            return false;
+        }
+        let Some(key) = self.selection.commit_once(
+            tree,
+            store,
+            &self.parts,
+            origin,
+            EditProposal::absolute(value.clone(), EditPhase::Commit, reason),
+        ) else {
+            return false;
+        };
+        self.pending = Some(PendingSelection { key, value, cursor });
+        self.read_selection(tree);
         true
     }
 
@@ -144,9 +192,13 @@ impl Entry {
         delta: &MountDelta,
     ) {
         let projector = ControlProjector::with_channel(tree, "fret.grid");
-        self.parts.sync(tree, mounted, delta, &projector);
+        let previous_port = self.queued.is_some().then(|| self.selection.port().clone());
+        let rebound = self.parts.sync(tree, mounted, delta, &projector);
         if !self.selection.sync(tree, store, mounted, &self.parts) {
             return;
+        }
+        if rebound || previous_port.is_some_and(|previous| previous != *self.selection.port()) {
+            self.queued = None;
         }
         let bound = self.selection.port().mode() != PortMode::Local;
         self.grid.configure_selection(self.multiple, bound);
@@ -154,6 +206,7 @@ impl Entry {
             self.read_selection(tree);
         } else {
             self.pending = None;
+            self.queued = None;
             self.grid.publish_selection(tree, self.parts.root());
         }
     }
@@ -276,6 +329,7 @@ impl GridMounts {
     }
 
     /// Settles a selection using the host's canonical readback or rejection.
+    /// Call [`Self::flush_selection_intent`] with the live store to submit any queued selection.
     pub fn acknowledge_selection_write(
         &mut self,
         tree: &mut UiTree,
@@ -314,6 +368,35 @@ impl GridMounts {
         true
     }
 
+    /// Settles a host receipt and immediately submits any newer selection intent.
+    pub fn acknowledge_selection_write_with_store(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        node: NodeId,
+        key: EditKey,
+        outcome: WriteOutcome,
+    ) -> bool {
+        if !self.acknowledge_selection_write(tree, node, key, outcome) {
+            return false;
+        }
+        self.flush_selection_intent(tree, store, node);
+        true
+    }
+
+    /// Submits the latest queued selection once an in-flight receipt has settled.
+    /// Use this after the read-only [`Self::apply_delta`] or a host receipt.
+    pub fn flush_selection_intent(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        node: NodeId,
+    ) -> bool {
+        self.entries
+            .get_mut(&node)
+            .is_some_and(|entry| entry.flush_selection_intent(tree, store))
+    }
+
     /// Applies a source `DragEnd` between grid roots. Pass the same root for a local reorder.
     pub fn apply_drop(
         &mut self,
@@ -340,6 +423,7 @@ impl GridMounts {
     /// Applies a shared delta after a mount, patch, or binding flush. Pass `None` for the
     /// final delta from `unmount`. Invalid runtime props leave the previous grid in effect.
     /// `on_remove` receives each retired slot before deletion if it is still in the tree.
+    /// Use [`Self::apply_delta_with_store`] to also submit intents unblocked by a settlement.
     pub fn apply_delta(
         &mut self,
         tree: &mut UiTree,
@@ -373,6 +457,7 @@ impl GridMounts {
                     .selection
                     .cancel(tree, ChangeReason::Programmatic, true);
                 entry.pending = None;
+                entry.queued = None;
             }
         }
         let mut errors = Vec::new();
@@ -407,6 +492,34 @@ impl GridMounts {
                 && !delta.props_changed.contains(&node)
             {
                 entry.sync_selection(tree, store, mounted, delta);
+            }
+        }
+        for (&node, entry) in &mut self.entries {
+            if entry.pending.is_some()
+                && !delta.spawned.contains(&node)
+                && !delta.props_changed.contains(&node)
+                && !delta.sessions_reset.contains(&node)
+                && mounted.tag(node) == Some(DATA_GRID_TAG.tag)
+            {
+                entry.sync_selection(tree, store, mounted, delta);
+            }
+        }
+        errors
+    }
+
+    /// Observes store settlements and submits the latest intent for each available selection port.
+    pub fn apply_delta_with_store(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounted: Option<&MountedBlueprint>,
+        delta: &MountDelta,
+        on_remove: impl FnMut(&UiTree, NodeId),
+    ) -> Vec<(NodeId, GridError)> {
+        let errors = self.apply_delta(tree, store, mounted, delta, on_remove);
+        if mounted.is_some() {
+            for entry in self.entries.values_mut() {
+                entry.flush_selection_intent(tree, store);
             }
         }
         errors
@@ -475,6 +588,7 @@ impl GridMounts {
                     .selection
                     .cancel(tree, ChangeReason::Programmatic, true);
                 entry.pending = None;
+                entry.queued = None;
             }
             entry.multiple = multiple;
             entry.sync_selection(tree, store, mounted, delta);
@@ -489,6 +603,7 @@ impl GridMounts {
                 parts: MountedParts::new(tree, mounted, node, &DATA_GRID_TAG),
                 selection: ControlledPort::new(node, SELECTION, UiValue::Null),
                 pending: None,
+                queued: None,
             };
             entry.sync_selection(tree, store, mounted, delta);
             self.removals

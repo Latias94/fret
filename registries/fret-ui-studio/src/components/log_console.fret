@@ -57,50 +57,60 @@ skin LogTimeSkin {
 }
 
 export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y>) {
+    let meta_width = max(58dp, 3.625rem)
     col(w: 1fr, pad_x: $StudioTokens.space.sm, ...root) as export part entry: Skin<Paint> {
-        row(
-            w: 1fr,
-            h: clamp($StudioDensityTokens.density.row, .fit, 64dp),
-            align_y: .center,
-            gap: $StudioTokens.space.md,
-        ) {
-            text(
+        flow(w: 1fr, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+            text &time(
                 entry.time,
-                w: clamp(64dp, 6rem - 32dp, 128dp),
+                w: clamp(0dp, max(64dp, 6rem - 32dp), 100%),
+                h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
                 skin: LogTimeSkin,
                 color: $StudioTokens.text.secondary,
-                truncate: true,
+                overflow_wrap: .anywhere,
                 selectable: true,
             ) as export part time: Skin<Paint, Typography>
             text(
                 entry.level_label ?? level_caption(entry.level),
-                w: clamp(58dp, 3.625rem, 116dp),
+                w: clamp(0dp, meta_width, 100%),
+                h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
                 color: level_ink(entry.level),
-                truncate: true,
+                overflow_wrap: .anywhere,
                 selectable: false,
             ) as export part severity: Skin<Paint, Typography>
-            text(entry.message, w: 1fr, truncate: true, selectable: true)
-                as export part message: Skin<Paint, Typography>
-            if entry.repeats > 1 {
-                text(
-                    f"×{entry.repeats}",
-                    w: clamp(58dp, 3.625rem, 116dp),
-                    skin: LogTimeSkin,
-                    color: $StudioTokens.text.secondary,
-                    text_align: .end,
-                    selectable: true,
-                ) as export part repeats: Skin<Paint, Typography>
+            col(w: clamp(0dp, 1fr, 100%)) {
+                flow(w: 100%, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+                    text &message(
+                        entry.message,
+                        w: clamp(0dp, 1fr, 100%),
+                        h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
+                        line_height: 1.4x,
+                        overflow_wrap: .anywhere,
+                        selectable: true,
+                    ) as export part message: Skin<Paint, Typography>
+                    if entry.repeats > 1 {
+                        text &repeats(
+                            f"×{entry.repeats}",
+                            w: clamp(0dp, meta_width, 100%),
+                            h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
+                            skin: LogTimeSkin,
+                            color: $StudioTokens.text.secondary,
+                            text_align: .end,
+                            overflow_wrap: .anywhere,
+                            selectable: true,
+                        ) as export part repeats: Skin<Paint, Typography>
+                    }
+                }
+                if entry.detail != "" {
+                    text(
+                        entry.detail,
+                        w: 100%,
+                        pad_bottom: $StudioTokens.space.sm,
+                        color: $StudioTokens.text.secondary,
+                        overflow_wrap: .anywhere,
+                        selectable: true,
+                    ) as export part detail: Skin<Paint, Typography>
+                }
             }
-        }
-        if entry.detail != "" {
-            text(
-                entry.detail,
-                w: 1fr,
-                pad_bottom: $StudioTokens.space.sm,
-                color: $StudioTokens.text.secondary,
-                overflow_wrap: .anywhere,
-                selectable: true,
-            ) as export part detail: Skin<Paint, Typography>
         }
     }
 }

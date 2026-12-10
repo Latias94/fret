@@ -455,7 +455,7 @@ pub(super) struct Skin {
 #[derive(Debug)]
 pub(super) struct SkinParameter {
     pub(super) slot: u16,
-    ty: u16,
+    pub(super) ty: u16,
     cases: u16,
 }
 

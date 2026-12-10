@@ -25,7 +25,7 @@ export skin HudFocusSkin {
     }
 }
 
-export skin HudActionSkin {
+export skin HudActionSkin(high_contrast: Bool = false) {
     ...HudTypography
     ...HudFocusSkin
     h: clamp(44dp * $GameViewportTokens.scale, .fit, .unbounded)
@@ -44,7 +44,7 @@ export skin HudActionSkin {
     }
     when .selected { border_color: $GameTokens.accent }
     when .disabled {
-        opacity: $GameTokens.disabled_opacity
+        opacity: high_contrast ? ratio(1.0) : $GameTokens.disabled_opacity
         cursor: .auto
     }
 }
@@ -54,17 +54,21 @@ export component HudButton(
     accessible_label: String? = null,
     disabled: Bool = false,
     selected: Bool = false,
+    cue_asset: AssetRef<Cue>? = null,
+    cue_haptic: String = "light",
     ...root: Props<Layout, Paint, Typography, A11y, Motion>,
 ) wraps headless::Button {
     event press()
 
     row &trigger(
-        skin: HudActionSkin,
+        skin: HudActionSkin(high_contrast: $env.prefers_high_contrast),
         align_x: .center,
         align_y: .center,
         role: .button,
         disabled: disabled,
         selected: selected,
+        cue_asset: cue_asset,
+        cue_haptic: cue_haptic,
         a11y_label: accessible_label ?? label,
         ...root,
     ) as export part trigger: Skin<Paint, Typography, Motion> {

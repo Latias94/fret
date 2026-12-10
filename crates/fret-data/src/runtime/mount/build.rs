@@ -1164,20 +1164,38 @@ impl Build<'_> {
                             theme_parent: site.parent,
                         });
                 }
-            } else if record.tag == rom::PART && record.flags == 0 {
-                let name = self
-                    .mount
-                    .bundle
-                    .string(record.symbol)
-                    .ok_or(rom::INVALID)?;
-                for endpoint in endpoints {
-                    self.mount.nodes[endpoint].part_name = Some(SmolStr::new(name));
-                }
             } else {
-                self.public_parts
-                    .entry((site.instance, record.symbol))
-                    .or_default()
-                    .extend(endpoints);
+                if record.tag == rom::PART {
+                    let name = self
+                        .mount
+                        .bundle
+                        .string(record.symbol)
+                        .ok_or(rom::INVALID)?;
+                    let callee_is_controller = self
+                        .controller(self.mount.instances[callee].owner)
+                        .is_some();
+                    for &endpoint in &endpoints {
+                        if !style::gates_pass(
+                            self.mount,
+                            &self.mount.nodes[endpoint].gates,
+                            self.store,
+                            self.tree,
+                            endpoint,
+                        ) {
+                            continue;
+                        }
+                        let node = &mut self.mount.nodes[endpoint];
+                        if record.flags == 0 || !callee_is_controller || endpoint == root {
+                            node.part_name = Some(SmolStr::new(name));
+                        }
+                    }
+                }
+                if record.tag != rom::PART || record.flags != 0 {
+                    self.public_parts
+                        .entry((site.instance, record.symbol))
+                        .or_default()
+                        .extend(endpoints);
+                }
             }
         }
         Ok(())
@@ -1292,9 +1310,7 @@ impl Build<'_> {
         if actual.flags & 3 == 3 {
             match self.actual_source(instance, actual.value) {
                 Some((OP_LOAD_PARAM, slot, _)) => {
-                    return self.mount.instances[instance]
-                        .parameters
-                        .contains_key(&slot);
+                    return self.mount.instances[instance].provided.contains(&slot);
                 }
                 Some((OP_LOAD_CONTEXT, slot, _)) => {
                     return self.mount.instances[instance].provided.contains(&slot);

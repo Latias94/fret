@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fret_core::{
-    DirtyFlags, EditPhase, InputEvent, InputResponse, KeyCode, Modifiers, NodeId, TreeId, UiCue,
-    UiTree,
+    DirtyFlags, EditPhase, InputDeviceId, InputEvent, InputResponse, KeyCode, Modifiers, NodeId,
+    OccupantId, TreeError, UiCue, UiTree,
     behaviors::{Layer, LayerKind},
     observe::UiObserver,
 };
@@ -25,7 +25,7 @@ pub(super) struct HostInspector {
 }
 
 struct InspectorOwner {
-    tree: TreeId,
+    root: OccupantId,
     store: StoreId,
     previous: Option<Arc<dyn UiObserver>>,
     installed: Option<Arc<dyn UiObserver>>,
@@ -34,7 +34,7 @@ struct InspectorOwner {
 impl std::fmt::Debug for InspectorOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InspectorOwner")
-            .field("tree", &self.tree)
+            .field("root", &self.root)
             .field("store", &self.store)
             .finish_non_exhaustive()
     }
@@ -46,11 +46,16 @@ impl HostedSurface {
         surface: SurfaceId,
         app: &mut impl HostApp,
         enabled: bool,
+        device: InputDeviceId,
         event: &InputEvent,
     ) -> Result<bool, DevToolsError> {
-        let detached = self
-            .inspector
-            .detach_if_foreign(&mut self.tree, &self.store);
+        let detached = self.inspector.detach_if_foreign(
+            &mut self.tree,
+            &mut self.store,
+            self.root,
+            app,
+            surface,
+        );
         if enabled
             && matches!(event,
                 InputEvent::KeyDown { stroke, .. } | InputEvent::KeyUp { stroke }
@@ -75,11 +80,12 @@ impl HostedSurface {
         if self.inspector.tools.is_open() {
             mounts.extend(app.frame_mounts(surface));
         }
-        let consumed = self.inspector.tools.pick_input(
+        let consumed = self.inspector.tools.pick_input_for_device(
             &mut self.tree,
             &mut self.store,
             &mut mounts,
             self.root,
+            device,
             event,
         )?;
         self.inspector.present(&mut self.tree, self.root)?;
@@ -95,7 +101,7 @@ impl HostedSurface {
         actions: &mut Vec<PublishedAction>,
     ) -> Result<(), DevToolsError> {
         self.inspector
-            .detach_if_foreign(&mut self.tree, &self.store);
+            .detach_if_foreign(&mut self.tree, &mut self.store, self.root, app, surface);
         let origin = self.surface_origin();
         let Some(tap) = self.inspector.tools.event_tap() else {
             return Ok(());
@@ -201,11 +207,12 @@ impl HostInspector {
         store: &mut DataStore,
         root: NodeId,
     ) -> Result<(), DevToolsError> {
+        let occupant = tree.occupant_id(root).ok_or(TreeError::MissingNode)?;
         let previous = tree.observer().cloned();
         self.tools
             .open(tree, store, root, root, &devtools_skin::skin()?)?;
         self.owner = Some(InspectorOwner {
-            tree: tree.id(),
+            root: occupant,
             store: store.id(),
             previous,
             installed: tree.observer().cloned(),
@@ -228,13 +235,27 @@ impl HostInspector {
         Ok(())
     }
 
-    pub(super) fn detach_if_foreign(&mut self, tree: &mut UiTree, store: &DataStore) -> bool {
+    pub(super) fn detach_if_foreign(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        root: NodeId,
+        app: &mut impl HostApp,
+        surface: SurfaceId,
+    ) -> bool {
         let Some(owner) = self.owner.as_ref() else {
             return false;
         };
-        let same_tree = owner.tree == tree.id();
+        let same_tree = owner.root.tree == tree.id();
         if same_tree && owner.store == store.id() {
-            return false;
+            if tree.occupant_id(root) == Some(owner.root) {
+                return false;
+            }
+            let mut mounts: Vec<_> = app.frame_mounts(surface).collect();
+            if self.tools.close(tree, store, &mut mounts).is_ok() {
+                *self = Self::default();
+                return true;
+            }
         }
         if same_tree {
             if owner
@@ -352,6 +373,63 @@ mod tests {
 
         fn on_error(&mut self, _: HostWindowId, error: &str) {
             panic!("{error}");
+        }
+    }
+
+    #[test]
+    fn replacing_the_presenting_root_detaches_the_inspector_in_the_same_tree_and_store() {
+        struct Observer;
+        impl UiObserver for Observer {
+            fn on_frame(&self, _: fret_core::observe::CoreFrameStats) {}
+        }
+
+        for remove_old_root in [false, true] {
+            let mut tree = UiTree::new();
+            let old_root = tree.spawn(fret_core::NodeKind::Box, Default::default());
+            let new_root = tree.spawn(fret_core::NodeKind::Box, Default::default());
+            let observer: Arc<dyn UiObserver> = Arc::new(Observer);
+            tree.set_observer(Some(observer.clone()));
+            let mut ui = HostedSurface::new(tree, DataStore::new(), Default::default(), old_root);
+            ui.inspector
+                .open(&mut ui.tree, &mut ui.store, old_root)
+                .unwrap();
+            let panel = ui.inspector.tools.root().unwrap();
+            assert_eq!(ui.tree.layer_surface(panel), Some(old_root));
+
+            ui.root = new_root;
+            if remove_old_root {
+                assert!(ui.tree.remove_subtree(old_root));
+            }
+            let mut text = TextLayoutCache::new();
+            let input =
+                SurfaceFrameInput::new(new_root, ViewportMetrics::new([640.0, 480.0]), 1.0, 0.0);
+            ui.step_with_app(SurfaceId::ROOT, input, &mut text, &mut ())
+                .unwrap();
+            assert!(!ui.inspector.is_open());
+            assert!(ui.tree.kind(panel).is_none());
+            assert_eq!(ui.tree.kind(old_root).is_none(), remove_old_root);
+            assert!(Arc::ptr_eq(ui.tree.observer().unwrap(), &observer));
+
+            let toggle = InputEvent::KeyDown {
+                stroke: fret_core::KeyStroke {
+                    key: KeyCode::Function(12),
+                    modifiers: Modifiers::default(),
+                    physical_key: None,
+                },
+                repeat: false,
+            };
+            assert!(
+                ui.inspector_input(
+                    SurfaceId::ROOT,
+                    &mut (),
+                    true,
+                    InputDeviceId::DEFAULT,
+                    &toggle
+                )
+                .unwrap()
+            );
+            let panel = ui.inspector.tools.root().unwrap();
+            assert_eq!(ui.tree.layer_surface(panel), Some(new_root));
         }
     }
 

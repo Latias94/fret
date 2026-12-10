@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use fret_base::{DraftPhase, EditKey, WriteOutcome, WriteRejection};
 use fret_core::{
-    EditMode, EditPhase, InputEvent, PointerButton, PointerId, UiAction, WakeDemand,
-    input::PointerPhase,
+    ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, Modifiers, NavDirection,
+    PointerButton, PointerId, UiAction, WakeDemand, input::PointerPhase,
 };
 use fret_data::UiValue;
 
@@ -78,6 +78,47 @@ fn up(scene: &mut Scene, key: &str) {
 fn assert_parked(scene: &Scene, ms: u64) {
     assert_eq!(scene.wake(ms), WakeDemand::Parked);
     assert_eq!(scene.tree.pointer_capture(PointerId::Mouse), None);
+}
+
+#[test]
+fn drag_number_ctrl_arrows_snap_and_each_key_commits_once() {
+    let source = r#"@fret(1)
+extern remote_count: Number
+export component Main() wraps headless::DragNumber {
+    row(value <=> remote_count, soft_min: 0, soft_max: 30, step: 1, snap_step: 5) {
+        text_input(key: "editor", w: 130px, h: 30px) as export part input
+    }
+}
+"#;
+    for (direction, ctrl, expected) in [
+        (NavDirection::Up, false, 13.4),
+        (NavDirection::Up, true, 15.0),
+        (NavDirection::Down, true, 10.0),
+    ] {
+        let mut scene = Scene::new(source, &[("remote_count", 12.4.into())]);
+        let editor = scene.node("editor");
+        let path = scene.store.path("remote_count");
+        assert!(scene.tree.set_focus_in(scene.mount.root(), editor));
+        assert!(
+            scene
+                .send(crate::common::modified_key_down(
+                    KeyCode::Arrow(direction),
+                    Modifiers {
+                        ctrl,
+                        ..Default::default()
+                    },
+                ))
+                .consumed
+        );
+        let actions = scene.actions();
+        assert!(
+            matches!(actions.as_slice(), [
+            UiAction::SetPath { tx: begin, phase: EditPhase::Begin, .. },
+            UiAction::SetPath { path: edited, tx, phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::F64(value)), source_kind: ChangeSource::Keyboard, reason: ChangeReason::StepKey, .. },
+        ] if begin == tx && *edited == path && *value == expected),
+            "{direction:?} ctrl={ctrl}: {actions:?}"
+        );
+    }
 }
 
 #[test]
