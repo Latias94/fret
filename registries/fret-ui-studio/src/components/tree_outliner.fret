@@ -154,8 +154,11 @@ export component TreeOutliner(
                         }
                     }
                 }
+            } else if content_key == "outline-content" {
+                host_slot &outline_content(w: 1fr, h: .fit, key: "outline-content")
+                    as export part content: Skin<Layout, Paint>
             } else {
-                host_slot &outliner_content(w: 1fr, h: .fit, key: content_key)
+                host_slot &outliner_content(w: 1fr, h: .fit, key: "outliner-content")
                     as export part content: Skin<Layout, Paint>
             }
         }

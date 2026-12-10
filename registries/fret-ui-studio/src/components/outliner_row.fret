@@ -52,7 +52,7 @@ export component OutlinerRow(
         a11y_label: label,
         disabled: disabled,
     ) as export part item: Skin<Paint> {
-        frame(w: indent, h: 1fr, hit: .none, a11y: .decorative) as export part indent: Skin<Paint> {
+        row(w: indent, h: 1fr, hit: .none, a11y: .decorative) as export part indent: Skin<Paint> {
             slot guides
         }
         if pooled || branch {

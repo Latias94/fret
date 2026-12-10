@@ -141,7 +141,7 @@ export component DataTable(
                                 skin: TableCellSkin,
                                 font_weight: 500,
                                 item_key: column.id,
-                                role: .column_header,
+                                role: .columnheader,
                                 a11y_label: column.label,
                                 selectable: false,
                                 truncate: true,

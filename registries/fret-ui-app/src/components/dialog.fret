@@ -14,11 +14,13 @@ import {
 
 export enum DialogPresentation { Modal, Embedded }
 
+export enum DialogRole { Dialog, AlertDialog }
+
 export component Dialog(
     inout open: Bool = false,
     presentation: DialogPresentation = .Modal,
     modal: Bool = true,
-    role: String = "dialog",
+    role: DialogRole = .Dialog,
     title: String = "Project settings",
     description: String = "",
     trigger_label: String = "Open settings",
@@ -154,7 +156,7 @@ export component Dialog(
 component DialogPanel(
     title: String,
     description: String,
-    role: String,
+    role: DialogRole,
     ...root: Props<Layout, Paint, Typography, Transform, Motion, A11y>,
 ) {
     event close()
@@ -166,7 +168,7 @@ component DialogPanel(
         gap: $AppTokens.space.md,
         radius: $AppTokens.radius.xl,
         ...root,
-        role: role,
+        role: match role { .Dialog => .dialog, .AlertDialog => .alertdialog },
         a11y_label: title,
     ) as export part content: Skin<Paint, Typography> {
         on dismiss => emit self::dismiss()

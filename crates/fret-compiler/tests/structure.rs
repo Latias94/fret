@@ -651,3 +651,24 @@ export component ScopedGridHints(
         "E205",
     );
 }
+
+#[test]
+fn struct_literal_fields_do_not_trigger_style_property_validators() {
+    clean(&app(r#"struct SwatchSpec {
+    color: Color,
+    display: Color,
+    role: String,
+    cursor: String,
+}
+
+export component App() {
+    let swatch: SwatchSpec = {
+        color: #80ACDE,
+        display: #80ACDE,
+        role: "accent",
+        cursor: "pointer",
+    }
+    text(f"{swatch.role}:{swatch.cursor}", color: swatch.display)
+}
+"#));
+}

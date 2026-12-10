@@ -7,11 +7,13 @@ export(package) skin CanvasFocusSkin {
     when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
 }
 
+export(package) enum CanvasCursor { Auto, Crosshair, ColResize }
+
 export(package) component StudioCanvas(
     label: String,
     focusable: Bool = true,
     mount_key: String? = null,
-    canvas_cursor: String? = null,
+    canvas_cursor: CanvasCursor = .Auto,
     ...root: Props<Layout, Paint, A11y>,
 ) {
     stack(w: 1fr, h: 1fr, bg: $StudioTokens.surface.input, overflow: .clip, ...root)
@@ -24,7 +26,11 @@ export(package) component StudioCanvas(
                 hit: focusable ? .opaque : .none,
                 a11y_label: label,
                 key: mount_key,
-                cursor: canvas_cursor,
+                cursor: match canvas_cursor {
+                    .Auto => .auto,
+                    .Crosshair => .crosshair,
+                    .ColResize => .col_resize,
+                },
             ) as export part canvas: Skin<Paint>
         }
         slot overlay
@@ -58,7 +64,7 @@ export component CanvasEditors(...root: Props<Layout, Paint, A11y>) {
                     label: "Curve",
                     h: 92dp,
                     mount_key: "curve-plot",
-                    canvas_cursor: "crosshair",
+                    canvas_cursor: .Crosshair,
                 ) as export part curve = canvas: Skin<Paint>
             }
         }
@@ -74,7 +80,7 @@ export component CanvasEditors(...root: Props<Layout, Paint, A11y>) {
                     label: "Gradient",
                     h: 92dp,
                     mount_key: "gradient-ramp",
-                    canvas_cursor: "col-resize",
+                    canvas_cursor: .ColResize,
                 ) as export part gradient = canvas: Skin<Paint>
             }
         }

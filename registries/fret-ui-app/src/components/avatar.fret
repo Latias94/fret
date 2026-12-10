@@ -17,7 +17,7 @@ export component Avatar(
         radius: $AppTokens.radius.pill,
         overflow: .clip,
         ...root,
-        role: .image,
+        role: .img,
         a11y_label: label,
     ) as export part root: Skin<Paint> {
         text(

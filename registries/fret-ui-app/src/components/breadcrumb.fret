@@ -46,7 +46,7 @@ export component Breadcrumb(
                     label: item.label,
                     variant: .Ghost,
                     size: .Xs,
-                    role: "link",
+                    role: .Link,
                     disabled: item.disabled,
                 ) as export part segment = trigger {
                     on activate => emit self::select(item.id)

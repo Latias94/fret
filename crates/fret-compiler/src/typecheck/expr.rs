@@ -1437,7 +1437,11 @@ impl Checker<'_> {
                         .as_ref()
                         .and_then(|members| members.iter().find(|f| f.0 == name).map(|f| f.1));
                     let ast = field.value()?;
-                    let value = self.property_expr(site, env, &name, ast, hint, public_fields)?;
+                    let value = if public_fields {
+                        self.property_expr(site, env, &name, ast, hint, true)?
+                    } else {
+                        self.expr(site, env, ast, hint)?
+                    };
                     if fields.insert(name, value).is_some() {
                         self.error(site, field.syntax(), "E205", "duplicate record field");
                     }
@@ -1612,6 +1616,7 @@ impl Checker<'_> {
         restrict: bool,
     ) -> Option<Expr> {
         let node = ast.syntax().clone();
+        let raw_hint = hint;
         let hint = hint.or_else(|| property_type(n));
         // Check the taint of the assembled value as well as its leaves. This
         // includes composite style sinks such as transform and background image.
@@ -1666,6 +1671,7 @@ impl Checker<'_> {
             );
         }
         if n == "display"
+            && raw_hint.is_none()
             && (value.ty != TY_U64_ID
                 || scalar(&value).is_some_and(|bits| {
                     !["auto", "none", "contents"]

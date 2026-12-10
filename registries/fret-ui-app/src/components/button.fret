@@ -9,6 +9,8 @@ export enum ButtonVariant { Solid, Secondary, Outline, Ghost, Destructive, Destr
 
 export enum ButtonSize { Xs, Sm, Md, Lg, Xl, Icon }
 
+export enum ButtonRole { Auto, Button, Link, MenuItem, Tab }
+
 export(package) skin FocusSkin {
     when .focus_visible {
         outline: { width: 2px, offset: 2px, color: $AppTokens.border.focus }
@@ -153,7 +155,7 @@ component PressButton(
     pending: Bool,
     aria_invalid: Bool,
     selected: Bool,
-    role: String?,
+    role: ButtonRole,
     test_id: String?,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Button {
@@ -170,7 +172,13 @@ component PressButton(
         aria_invalid: aria_invalid,
         aria_busy: loading || pending,
         a11y_label: label,
-        role: role,
+        role: match role {
+            .Button => .button,
+            .Link => .link,
+            .MenuItem => .menuitem,
+            .Tab => .tab,
+            .Auto => .auto,
+        },
         test_id: test_id,
     ) as export part trigger: Skin<Paint, Typography> {
         on press => emit self::activate()
@@ -192,7 +200,7 @@ export component HoldButton(
     variant: ButtonVariant = .Solid,
     size: ButtonSize = .Md,
     selected: Bool = false,
-    role: String? = null,
+    role: ButtonRole = .Auto,
     test_id: String? = null,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::HoldButton {
@@ -210,7 +218,13 @@ export component HoldButton(
         aria_busy: loading || pending,
         selected: selected,
         a11y_label: label,
-        role: role,
+        role: match role {
+            .Button => .button,
+            .Link => .link,
+            .MenuItem => .menuitem,
+            .Tab => .tab,
+            .Auto => .auto,
+        },
         test_id: test_id,
     ) as export part trigger: Skin<Paint, Typography> {
         on press => emit self::activate()
@@ -232,7 +246,7 @@ export component Button(
     pending: Bool = false,
     aria_invalid: Bool = false,
     selected: Bool = false,
-    role: String? = null,
+    role: ButtonRole = .Auto,
     test_id: String? = null,
     hold_ms: Int? = null,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
