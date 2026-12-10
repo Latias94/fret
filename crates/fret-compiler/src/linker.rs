@@ -27,6 +27,7 @@ pub(crate) struct LinkedProgram {
     scopes: Vec<Scope>,
     facades: Vec<BTreeMap<String, usize>>,
     emission: Vec<usize>,
+    pub(crate) partial_host_libraries: FxHashSet<usize>,
 }
 
 #[derive(Debug)]
@@ -321,6 +322,7 @@ fn link_with_hash(
             scopes: Vec::new(),
             facades: Vec::new(),
             emission: Vec::new(),
+            partial_host_libraries: FxHashSet::default(),
         },
         package_ids: FxHashMap::default(),
         dependencies: Vec::new(),
@@ -334,7 +336,7 @@ fn link_with_hash(
         linker.check_package_cycles();
         linker.load_modules();
         if let Some(order) = linker.module_order() {
-            linker.program.emission = linker.emission_order(&order);
+            linker.collect_emission_modules(&order);
             linker.bind_modules(&order);
             linker.check_roles();
             linker.check_diamonds();
@@ -798,24 +800,49 @@ impl Linker<'_> {
         }
     }
 
-    fn emission_order(&self, dependency_order: &[usize]) -> Vec<usize> {
-        let root = &self.program.packages[self.program.root];
+    fn module_closure(&self, package: usize) -> FxHashSet<usize> {
+        let root = &self.program.packages[package];
         let mut reached = FxHashSet::default();
         let mut pending: Vec<_> = root
             .entry
             .into_iter()
-            .chain(self.program.facades[self.program.root].values().copied())
+            .chain(self.program.facades[package].values().copied())
             .collect();
         while let Some(module) = pending.pop() {
             if Some(self.program.modules[module].package) != root.target && reached.insert(module) {
                 pending.extend(self.imports[module].iter().map(|edge| edge.module));
             }
         }
-        dependency_order
+        reached
+    }
+
+    fn collect_emission_modules(&mut self, dependency_order: &[usize]) {
+        let emitted = self.module_closure(self.program.root);
+        self.program.emission = dependency_order
             .iter()
             .copied()
-            .filter(|module| reached.contains(module))
-            .collect()
+            .filter(|module| emitted.contains(module))
+            .collect();
+        if let Some(target) = self.program.packages[self.program.root].target {
+            let host_libraries: FxHashSet<_> = self
+                .module_closure(target)
+                .into_iter()
+                .map(|id| self.program.modules[id].package)
+                .filter(|&package| {
+                    self.program.packages[package].manifest.role == PackageRole::Library
+                })
+                .collect();
+            self.program.partial_host_libraries = self
+                .program
+                .modules
+                .iter()
+                .enumerate()
+                .filter(|(id, module)| {
+                    host_libraries.contains(&module.package) && !emitted.contains(id)
+                })
+                .map(|(_, module)| module.package)
+                .collect();
+        }
     }
 
     fn bind_modules(&mut self, order: &[usize]) {

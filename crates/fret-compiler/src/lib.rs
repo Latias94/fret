@@ -166,12 +166,16 @@ pub fn compile_package(
     if let Some(usage) = checked.usage.get(program.root) {
         output.usage = usage.clone();
     }
-    for (package, usage) in program.packages.iter().zip(&checked.usage) {
+    for (index, (package, usage)) in program.packages.iter().zip(&checked.usage).enumerate() {
         let path = manifest_path(&package.root);
         if package.manifest.role != PackageRole::App || root.manifest.role != PackageRole::Mod {
-            output
-                .diagnostics
-                .extend(lint_manifest(&package.manifest, usage, &path));
+            // An omitted host subpath can itself reference a package-wide asset glob.
+            let check_unused_asset_globs = !program.partial_host_libraries.contains(&index);
+            output.diagnostics.extend(
+                lint_manifest(&package.manifest, usage, &path)
+                    .into_iter()
+                    .filter(|d| check_unused_asset_globs || d.code != "unused_asset_glob"),
+            );
         }
     }
     if output

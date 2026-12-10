@@ -78,6 +78,19 @@ pub(crate) struct Expr {
 }
 
 impl Expr {
+    pub(crate) fn size_clamp(&self) -> Option<&[Expr; 3]> {
+        if self.ty == TY_SIZE_SPEC_ID
+            && let ExprKind::Apply {
+                opcode: OP_CONSTRUCT_SIZE | OP_PURE_CLAMP,
+                args,
+                ..
+            } = &self.kind
+        {
+            return args.as_slice().try_into().ok();
+        }
+        None
+    }
+
     pub(crate) fn preorder(&self) -> impl Iterator<Item = &Self> {
         use ExprKind::*;
 
@@ -1076,7 +1089,7 @@ fn lifted_result(types: &EncodedTypes, operands: [Option<u16>; 3], result: u16) 
 /// Verifies the serialized section using the exact type graph and resolved
 /// constant/source tables. The loader owns register liveness, opcode admission,
 /// and taint enforcement. The callbacks resolve operands in the bundle's scope.
-pub(crate) fn verify(
+fn verify(
     encoded: &EncodedDags,
     types: &EncodedTypes,
     role: BundleRole,

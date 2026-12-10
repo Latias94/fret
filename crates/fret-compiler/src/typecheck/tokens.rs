@@ -12,6 +12,11 @@ type SchemaKey = (usize, u32);
 pub(crate) const TEXT_STYLE_TAG: u8 = 12;
 pub(crate) const IMPORTED_SCHEMA_ID: u16 = 2;
 
+// RawTokenTables theme flags.
+const DIFF_PAINT: u8 = 1;
+const DIFF_METRICS: u8 = 2;
+const DIFF_LAYOUT: u8 = 4;
+
 #[derive(Debug, Default)]
 pub(crate) struct TokenTables {
     pub(crate) definitions: BTreeMap<SchemaKey, TokenSchema>,
@@ -65,7 +70,14 @@ pub(crate) struct ThemeTable {
 #[derive(Default)]
 pub(super) struct TokenEval {
     overlay: Option<(SchemaKey, ThemeFields)>,
-    values: BTreeMap<(SchemaKey, String), Expr>,
+    values: BTreeMap<(SchemaKey, String), EvaluatedToken>,
+    affected: Vec<bool>,
+}
+
+#[derive(Clone)]
+struct EvaluatedToken {
+    value: Expr,
+    affected: bool,
 }
 
 type ThemeFields = BTreeMap<String, (usize, ast::Expr)>;
@@ -102,7 +114,7 @@ impl Checker<'_> {
                     && let Some(schema) = self.checked.tokens.definitions.get_mut(&schema)
                     && let Some(slot) = schema.fields.get_mut(&key)
                 {
-                    slot.value = Some(value);
+                    slot.value = Some(value.value);
                 }
             }
         }
@@ -299,15 +311,19 @@ impl Checker<'_> {
         }
         let schema = self.resolve_schema(site, &n, ast.syntax())?;
         if self.token_eval.is_some() {
-            return self.evaluate_token(schema, &key).or_else(|| {
+            let Some(token) = self.evaluate_token(schema, &key) else {
                 self.error(
                     site,
                     ast.syntax(),
                     "E413",
                     format!("failed to evaluate token `${n}{key}`"),
                 );
-                None
-            });
+                return None;
+            };
+            if let Some(affected) = self.token_eval.as_mut()?.affected.last_mut() {
+                *affected |= token.affected;
+            }
+            return Some(token.value);
         }
         let slot = self
             .checked
@@ -376,7 +392,7 @@ impl Checker<'_> {
         Some((IMPORTED_SCHEMA_ID, index))
     }
 
-    fn evaluate_token(&mut self, schema: SchemaKey, key: &str) -> Option<Expr> {
+    fn evaluate_token(&mut self, schema: SchemaKey, key: &str) -> Option<EvaluatedToken> {
         let cache_key = (schema, key.to_owned());
         if let Some(cached) = self.token_eval.as_ref()?.values.get(&cache_key) {
             return Some(cached.clone());
@@ -389,15 +405,17 @@ impl Checker<'_> {
             .fields
             .get(key)?;
         let expected = slot.ty;
-        let (module, expr) = self
+        let typographic = slot.abi.slot_type_tag == TEXT_STYLE_TAG;
+        let override_ = self
             .token_eval
             .as_ref()?
             .overlay
             .as_ref()
             .filter(|(s, _)| *s == schema)
             .and_then(|(_, fields)| fields.get(key))
-            .cloned()
-            .unwrap_or_else(|| (schema.0, slot.expr.clone()));
+            .cloned();
+        let affected = override_.is_some();
+        let (module, expr) = override_.unwrap_or_else(|| (schema.0, slot.expr.clone()));
         let site = Site {
             module,
             owner: 0,
@@ -418,21 +436,13 @@ impl Checker<'_> {
             return None;
         }
         let syntax = expr.syntax().clone();
-        let typographic = self
-            .checked
-            .tokens
-            .definitions
-            .get(&schema)?
-            .fields
-            .get(key)?
-            .abi
-            .slot_type_tag
-            == TEXT_STYLE_TAG;
+        self.token_eval.as_mut()?.affected.push(affected);
         let value = if typographic && let ast::Expr::Record(record) = &expr {
             self.record(site, &Env::default(), record, Some(expected), true)
         } else {
             self.expr(site, &Env::default(), expr, Some(expected))
         };
+        let affected = self.token_eval.as_mut()?.affected.pop()?;
         self.token_active
             .remove(&(schema.0, schema.1, key.to_owned()));
         let value = value?;
@@ -460,11 +470,12 @@ impl Checker<'_> {
             );
             return None;
         }
+        let token = EvaluatedToken { value, affected };
         self.token_eval
             .as_mut()?
             .values
-            .insert(cache_key, value.clone());
-        Some(value)
+            .insert(cache_key, token.clone());
+        Some(token)
     }
 
     fn compile_theme(&mut self, module: usize, theme: &ast::Theme) -> Option<()> {
@@ -591,7 +602,7 @@ impl Checker<'_> {
             if imported && !override_keys.contains(&key) {
                 continue;
             }
-            if let Some(value) = self.evaluate_token(schema_id, &key) {
+            if let Some(EvaluatedToken { value, affected }) = self.evaluate_token(schema_id, &key) {
                 if imported {
                     self.token_operand(site, theme.syntax(), schema_id, &key);
                 }
@@ -602,12 +613,9 @@ impl Checker<'_> {
                     .get(&schema_id)?
                     .fields
                     .get(&key)?;
-                if slot.value.as_ref() != Some(&value) {
-                    diff_mask |= match slot.abi.slot_type_tag {
-                        TEXT_STYLE_TAG => 2,
-                        1 => 4,
-                        _ => 1,
-                    };
+                // A theme stack must replace each affected slot, even at its schema baseline.
+                if affected || slot.value.as_ref() != Some(&value) {
+                    diff_mask |= slot_diff_mask(slot);
                     values.insert(key, value);
                 }
             }
@@ -621,6 +629,22 @@ impl Checker<'_> {
             values,
         });
         Some(())
+    }
+}
+
+fn slot_diff_mask(slot: &TokenSlot) -> u8 {
+    if slot.abi.slot_type_tag == TEXT_STYLE_TAG {
+        return DIFF_PAINT | DIFF_METRICS | DIFF_LAYOUT;
+    }
+    match slot.ty {
+        TY_SIZE_SPEC_ID | TY_TRACK_SIZE_ID => DIFF_LAYOUT,
+        TY_LENGTH_ID | TY_RATIO_SCALE_ID | TY_ASSET_FONT_ID => DIFF_LAYOUT | DIFF_METRICS,
+        // Scalars can reach paint, geometry (e.g. a viewport multiplier),
+        // and typography (e.g. a font family or a formatted text run).
+        TY_NUMBER_ID | TY_INT_ID | TY_RATIO_ID | TY_STRING_ID => {
+            DIFF_PAINT | DIFF_METRICS | DIFF_LAYOUT
+        }
+        _ => DIFF_PAINT,
     }
 }
 
@@ -819,7 +843,28 @@ pub(crate) fn fold(mut value: Expr) -> Expr {
     value
 }
 
-fn fold_apply(ty: Ty, opcode: u8, mode: u16, args: &[Expr]) -> Option<Expr> {
+pub(super) fn fold_unary(mode: u16, value: &Expr) -> Option<u64> {
+    use crate::emit::dag::*;
+
+    let bits = scalar(value)?;
+    Some(match (mode, value.ty) {
+        (ARITH_NOT, TY_BOOL_ID) => u64::from(bits == 0),
+        (ARITH_NEG, TY_INT_ID) => (bits as i64).checked_neg()? as u64,
+        (ARITH_NEG, TY_LENGTH_ID) => {
+            let (tag, bits) = length_parts(bits);
+            length_bits(tag, -f32::from_bits(bits))
+        }
+        (ARITH_NEG, TY_NUMBER_ID | TY_ANGLE_ID | TY_DURATION_ID) => {
+            (-f64::from_bits(bits)).to_bits()
+        }
+        (ARITH_NUMBER, TY_INT_ID) => (bits as i64 as f64).to_bits(),
+        (ARITH_NUMBER, TY_RATIO_ID) => bits,
+        (ARITH_LENGTH_TO_SIZE | ARITH_LENGTH_TO_TRACK, TY_LENGTH_ID) => bits,
+        _ => return None,
+    })
+}
+
+pub(super) fn fold_apply(ty: Ty, opcode: u8, mode: u16, args: &[Expr]) -> Option<Expr> {
     use crate::emit::dag::*;
 
     let number = |expr: &Expr| {
@@ -953,7 +998,13 @@ fn fold_color(mode: u16, args: &[Expr], number: impl Fn(&Expr) -> Option<f64>) -
     })
 }
 
-fn fold_binary(out: Ty, opcode: u8, mode: u16, left: &Expr, right: &Expr) -> Option<u64> {
+pub(super) fn fold_binary(
+    out: Ty,
+    opcode: u8,
+    mode: u16,
+    left: &Expr,
+    right: &Expr,
+) -> Option<u64> {
     use crate::emit::dag::{
         ARITH_ADD, ARITH_DIV, ARITH_GE, ARITH_GT, ARITH_LE, ARITH_LT, ARITH_MUL, ARITH_REM,
         ARITH_SUB,
@@ -974,6 +1025,30 @@ fn fold_binary(out: Ty, opcode: u8, mode: u16, left: &Expr, right: &Expr) -> Opt
             ARITH_REM => (a as i64).checked_rem(b as i64)?,
             _ => return None,
         } as u64);
+    }
+    if left.ty == TY_U64_ID && right.ty == TY_U64_ID {
+        return Some(match mode {
+            ARITH_ADD => a.checked_add(b)?,
+            ARITH_SUB => a.checked_sub(b)?,
+            ARITH_MUL => a.checked_mul(b)?,
+            ARITH_DIV => a.checked_div(b)?,
+            ARITH_REM => a.checked_rem(b)?,
+            ARITH_LT => u64::from(a < b),
+            ARITH_LE => u64::from(a <= b),
+            ARITH_GT => u64::from(a > b),
+            ARITH_GE => u64::from(a >= b),
+            _ => return None,
+        });
+    }
+    if out == TY_BOOL_ID && left.ty == TY_INT_ID && right.ty == TY_INT_ID {
+        let (a, b) = (a as i64, b as i64);
+        return Some(u64::from(match mode {
+            ARITH_LT => a < b,
+            ARITH_LE => a <= b,
+            ARITH_GT => a > b,
+            ARITH_GE => a >= b,
+            _ => return None,
+        }));
     }
     let (ax, bx) = if matches!(left.ty, TY_LENGTH_ID) && matches!(right.ty, TY_LENGTH_ID) {
         let (atag, ax) = length_parts(a);

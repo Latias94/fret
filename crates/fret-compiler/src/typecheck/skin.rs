@@ -75,7 +75,7 @@ impl Checker<'_> {
             return None;
         }
         let variants = self.skin_choice_variants(site, env, source)?;
-        self.skin_variant_budget(site, &node, variants)?;
+        let variants = self.skin_variant_budget(site, &node, variants)?;
         Some((value, variants))
     }
 
@@ -83,24 +83,29 @@ impl Checker<'_> {
         &mut self,
         site: Site,
         node: &SyntaxNode,
-        count: u16,
-    ) -> Option<()> {
-        if count > MAX_VARIANTS {
+        count: u64,
+    ) -> Option<u16> {
+        if count > u64::from(MAX_VARIANTS) {
+            let count = if count == u64::MAX {
+                format!("at least {count}")
+            } else {
+                count.to_string()
+            };
             self.error(
                 site,
                 node,
                 "E416",
-                "skin parameter product exceeds 64 variants",
+                format!("skin parameter combinations require {count} variants (limit {MAX_VARIANTS} variants)"),
             );
             return None;
         }
-        Some(())
+        u16::try_from(count).ok()
     }
 
-    fn skin_choice_variants(&mut self, site: Site, env: &Env, expr: ast::Expr) -> Option<u16> {
+    fn skin_choice_variants(&mut self, site: Site, env: &Env, expr: ast::Expr) -> Option<u64> {
         let syntax = expr.syntax().clone();
         let mut pending = vec![expr];
-        let mut variants = 0u16;
+        let mut variants = 0u64;
         while let Some(expr) = pending.pop() {
             let symbol = match expr {
                 ast::Expr::Name(value) => value.name(),
@@ -145,7 +150,7 @@ impl Checker<'_> {
                 );
                 return None;
             };
-            let mut product = 1u16;
+            let mut product = 1u64;
             for parameter in skin.parameters() {
                 let ty = self.ty(
                     Site { module, ..site },
@@ -161,7 +166,7 @@ impl Checker<'_> {
                     );
                     return None;
                 };
-                product = product.saturating_mul(cases.saturating_add(u16::from(optional(ty))));
+                product = product.saturating_mul(u64::from(cases) + u64::from(optional(ty)));
             }
             variants = variants.saturating_add(product);
         }
@@ -198,15 +203,12 @@ impl Checker<'_> {
         parameters: Vec<Parameter>,
         first_binding: usize,
     ) {
-        let variants = parameters.iter().fold(1u16, |count, parameter| {
-            count.saturating_mul(parameter.cardinality())
+        let variants = parameters.iter().fold(1u64, |count, parameter| {
+            count.saturating_mul(u64::from(parameter.cardinality()))
         });
-        if self
-            .skin_variant_budget(site, skin.syntax(), variants)
-            .is_none()
-        {
+        let Some(variants) = self.skin_variant_budget(site, skin.syntax(), variants) else {
             return;
-        }
+        };
         let bindings = self
             .checked
             .bindings
@@ -254,11 +256,15 @@ impl Checker<'_> {
         let states = 1usize << pseudo_mask.count_ones();
         let entry_count = usize::from(variants) * states;
         if entry_count > MAX_ENTRIES {
+            let axes = skin
+                .parameters()
+                .zip(&parameters)
+                .map(|(decl, param)| (decl_name(decl.syntax()), param.cardinality()));
             self.error(
                 site,
                 skin.syntax(),
                 "E416",
-                "skin pseudo-state LUT exceeds 512 entries",
+                lut_overflow(&decl_name(skin.syntax()), entry_count, axes, pseudo_mask),
             );
             return;
         }
@@ -274,6 +280,28 @@ impl Checker<'_> {
             ),
         );
     }
+}
+
+fn lut_overflow(
+    skin: &str,
+    entries: usize,
+    axes: impl Iterator<Item = (String, u16)>,
+    pseudo_mask: u16,
+) -> String {
+    let axes = axes
+        .chain(
+            super::expr::PSEUDO_STATES
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| pseudo_mask & (1 << index) != 0)
+                .map(|(_, state)| (format!(".{state}"), 2)),
+        )
+        .map(|(name, cases)| format!("{name} ({cases})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "skin `{skin}` pseudo-state LUT requires {entries} entries (limit {MAX_ENTRIES} entries) across {axes}"
+    )
 }
 
 struct Guard<'a> {

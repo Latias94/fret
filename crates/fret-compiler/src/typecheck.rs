@@ -4,12 +4,14 @@
 mod body;
 pub(crate) mod expr;
 pub(crate) mod i18n;
+mod nodes;
 mod pattern;
 pub(crate) mod resources;
 pub(crate) mod skin;
 pub(crate) mod structure;
 pub(crate) mod tokens;
 pub(crate) mod types;
+mod values;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -141,6 +143,10 @@ struct Env {
     subst: Substitution,
     parent_axes: body::Axes,
     secret_host_root: Option<(u32, bool)>,
+    wrapped_root: Option<(u32, nodes::RootController)>,
+    root_native_inputs: nodes::NativeInputs,
+    node_properties: Option<nodes::NodeProperties>,
+    native_events: nodes::NativeEvents,
     attached_component: Option<(u16, body::Axes)>,
 }
 
@@ -210,6 +216,7 @@ pub(crate) struct Owner {
 pub(crate) struct ValueBinding {
     pub(crate) owner: u16,
     pub(crate) span: u32,
+    end: u32,
     pub(crate) name: String,
     pub(crate) dag: u32,
     pub(crate) slot: Option<u16>,
@@ -238,7 +245,7 @@ pub(crate) struct Checked {
     pub(crate) context_records: BTreeMap<(u16, u32), (u16, Option<u16>)>,
     pub(crate) choreography_states: BTreeMap<(u16, u32), Vec<u32>>,
     pub(crate) emit_targets: BTreeMap<(u16, u32), String>,
-    pub(crate) event_bindings: BTreeMap<(u16, u32), (u16, u16)>,
+    pub(crate) event_bindings: BTreeMap<(u16, u32), EventBinding>,
     pub(crate) event_signatures: BTreeMap<(u16, u32), PortArguments>,
     pub(crate) named_emits: BTreeSet<(u16, u32)>,
     pub(crate) skin_ids: BTreeMap<(usize, u32), u32>,
@@ -274,8 +281,10 @@ struct Checker<'a> {
     usage: Vec<ManifestUsageReport>,
     diagnostics: Vec<CompilerDiagnostic>,
     globals: BTreeMap<(usize, u32), Expr>,
+    immutable_values: BTreeMap<u16, u32>,
     active_values: BTreeSet<(usize, u32)>,
-    components: BTreeMap<(usize, u32, Vec<Ty>), u16>,
+    components: BTreeMap<ComponentSpecialization, u16>,
+    native_node_inputs: BTreeMap<(u16, u32), nodes::NativeInputs>,
     secret_layout_requirements: BTreeMap<u16, (bool, bool)>,
     events: BTreeMap<(u16, String), PortArguments>,
     slots: BTreeMap<(u16, String), SlotSignature>,
@@ -288,7 +297,21 @@ struct Checker<'a> {
     next_context: u16,
 }
 
+type ComponentSpecialization = (
+    usize,
+    u32,
+    Vec<Ty>,
+    Option<nodes::RootController>,
+    nodes::NativeInputs,
+);
 type PortArguments = Vec<(Option<String>, Ty)>;
+
+#[derive(Debug)]
+pub(crate) struct EventBinding {
+    pub(crate) field: u16,
+    pub(crate) slot: u16,
+    pub(crate) native_name: Option<String>,
+}
 
 struct SlotSignature {
     fields: PortArguments,
@@ -356,8 +379,10 @@ pub(crate) fn check(
             structure,
         },
         globals: BTreeMap::new(),
+        immutable_values: BTreeMap::new(),
         active_values: BTreeSet::new(),
         components: BTreeMap::new(),
+        native_node_inputs: BTreeMap::new(),
         secret_layout_requirements: BTreeMap::new(),
         events: BTreeMap::new(),
         slots: BTreeMap::new(),
@@ -372,6 +397,7 @@ pub(crate) fn check(
     checker.load_resources();
     checker.collect_tokens();
     checker.check_all();
+    checker.check_library_dags();
     checker.check_output_cycles();
     checker.finish_resources();
     CheckOutput {
@@ -382,6 +408,59 @@ pub(crate) fn check(
 }
 
 impl Checker<'_> {
+    fn check_library_dags(&mut self) {
+        if self.role != PackageRole::Library
+            || self
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+        {
+            return;
+        }
+        let types = match self.checked.types.encode(BundleRole::App) {
+            Ok(types) => types,
+            Err(error) => {
+                if let Some(package) = self.program.packages.get(self.program.root) {
+                    self.diagnostics.push(CompilerDiagnostic::error(
+                        error.diagnostic_code(),
+                        crate::manifest_path(&package.root),
+                        None,
+                        format!("failed to encode library types: {error}"),
+                    ));
+                }
+                return;
+            }
+        };
+        let verify = |dag: &Dag| {
+            crate::emit::dag::encode(
+                std::slice::from_ref(dag),
+                &types,
+                BundleRole::App,
+                self.profile.allow_mod_hdr_headroom,
+            )
+        };
+        let limits = format!("{MAX_DAG_LEN} operations, {MAX_BRANCH_DEPTH} nested branches");
+        for binding in &self.checked.bindings {
+            let Some(dag) = self.checked.dags.get(binding.dag as usize) else {
+                continue;
+            };
+            let Some(owner) = self.checked.owners.get(usize::from(binding.owner)) else {
+                continue;
+            };
+            if let Err(error) = verify(dag) {
+                self.diagnostics.push(CompilerDiagnostic::error(
+                    "E611",
+                    self.path(owner.module),
+                    Some((binding.span, binding.end)),
+                    format!(
+                        "expression for `{}` cannot lower to an ABI v1 DAG ({limits}): {error}",
+                        binding.name
+                    ),
+                ));
+            }
+        }
+    }
+
     fn path(&self, module: usize) -> &str {
         self.program
             .modules
@@ -544,9 +623,15 @@ impl Checker<'_> {
             owner_id: site.owner,
             root: expr,
         });
+        if let Some(slot) = slot
+            && matches!(node.kind(), K::Let | K::Computed | K::Out)
+        {
+            self.immutable_values.insert(slot, dag);
+        }
         self.checked.bindings.push(ValueBinding {
             owner: site.owner,
             span: node.range().start,
+            end: node.range().start + node.text().trim_end().len() as u32,
             name: name.to_owned(),
             dag,
             slot,

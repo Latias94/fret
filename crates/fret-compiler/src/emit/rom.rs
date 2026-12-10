@@ -591,13 +591,17 @@ impl<'a> Tree<'a> {
         if !is_rom_node(node) {
             return Ok(0);
         }
-        let symbol = self
-            .checked
-            .emit_targets
-            .get(&(self.owner, node.range().start))
-            .filter(|_| node.kind() == K::EmitOp)
-            .cloned()
-            .or_else(|| node_symbol(node));
+        let site = (self.owner, node.range().start);
+        let symbol = match node.kind() {
+            K::EmitOp => self.checked.emit_targets.get(&site).cloned(),
+            K::BindField => self
+                .checked
+                .event_bindings
+                .get(&site)
+                .and_then(|binding| binding.native_name.clone()),
+            _ => None,
+        }
+        .or_else(|| node_symbol(node));
         let handle = ast::child::<ast::Ref>(node).and_then(|r| r.name());
         let refs = self
             .bindings_by_span
@@ -735,12 +739,12 @@ impl<'a> Tree<'a> {
                 0
             }
             K::BindField => {
-                if let Some(&(field, slot)) = self
+                if let Some(binding) = self
                     .checked
                     .event_bindings
                     .get(&(self.owner, node.range().start))
                 {
-                    payload.extend([u32::from(field), u32::from(slot)]);
+                    payload.extend([u32::from(binding.field), u32::from(binding.slot)]);
                 }
                 0
             }
