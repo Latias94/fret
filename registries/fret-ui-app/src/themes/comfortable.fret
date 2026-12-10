@@ -1,0 +1,18 @@
+@fret(1)
+export tokens AppDensityTokens as app_density {
+    control {
+        height: Length = 32px
+        height_xs: Length = 24px
+        height_sm: Length = 28px
+        height_md: Length = 32px
+        height_lg: Length = 36px
+        height_xl: Length = 40px
+        row_height: Length = 28px
+    }
+}
+
+export theme comfortable for AppDensityTokens {
+    control {
+        height = 36px
+    }
+}

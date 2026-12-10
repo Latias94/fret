@@ -1,6 +1,0 @@
-// Import inside a named theme using the same alias as the App components.
-@fret(1)
-
-@tokens {
-    export control.height: Int = 36
-}

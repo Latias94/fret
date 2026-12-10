@@ -1,0 +1,136 @@
+@fret(1)
+export tokens StudioTokens as studio {
+    surface {
+        viewport: Color = #111111
+        track: Color = #141414
+        input: Color = #171717
+        frame: Color = #1B1B1B
+        panel: Color = #212121
+        section: Color = #272727
+        control: Color = #2E2E2E
+        hover: Color = #383838
+        pressed: Color = #292929
+        overlay: Color = #303030
+        base: Color = $studio.surface.frame
+        raised: Color = $studio.surface.panel
+        elevated: Color = $studio.surface.section
+        selected_secondary: Color = #1D3740
+    }
+    text {
+        primary: Color = #ECECEC
+        secondary: Color = #B4B4B4
+        muted: Color = #9C9C9C
+        disabled: Color = #616161
+        on_accent: Color = #FFFFFF
+    }
+    accent {
+        primary: Color = #2E6FD8
+        hover: Color = #3273DC
+        active: Color = #255DB8
+        text: Color = #7CB4FF
+        subtle: Color = #1E2634
+    }
+    scrub {
+        fill: Color = #252F3E
+    }
+    border {
+        hairline: Color = #2C2C2C
+        subtle: Color = #333333
+        separator: Color = #393939
+        default: Color = #434343
+        control: Color = #797979
+        strong: Color = #8C8C8C
+        focus: Color = #66A6FF
+    }
+    rim {
+        highlight: Color = #FFFFFF0F
+    }
+    picker {
+        marker_light: Color = #FFFFFF
+        marker_dark: Color = #111111
+    }
+    scrim {
+        modal: Color = #0000008C
+    }
+    shadow {
+        overlay: Color = #00000066
+    }
+    status {
+        info: Color = #96C2F4
+        success: Color = #94CD9E
+        warning: Color = #E7C380
+        danger: Color = #FFA9AD
+        info_tint: Color = #243144
+        success_tint: Color = #28382C
+        warning_tint: Color = #352F25
+        danger_tint: Color = #3A292C
+    }
+    signal {
+        hdr {
+            accent: Color = #5AA8FF
+            warning: Color = #FFB84D
+            clip: Color = #FF5252
+        }
+    }
+    axis {
+        x {
+            base: Color = #EF7676
+            ink: Color = #FE8786
+            fill: Color = #EF767638
+        }
+        y {
+            base: Color = #6FD078
+            ink: Color = #6ACA74
+            fill: Color = #6FD07833
+        }
+        z {
+            base: Color = #60A7FA
+            ink: Color = #5DAAFD
+            fill: Color = #60A7FA38
+        }
+        w {
+            base: Color = #B18CF2
+            ink: Color = #BC99FE
+            fill: Color = #B18CF238
+        }
+    }
+    override {
+        bar: Color = #65D6D0
+    }
+    keyframe {
+        none: Color = $studio.text.secondary
+        keyed: Color = #F2C077
+        animated: Color = #77C9FF
+        driven: Color = #D2A6FF
+    }
+    dirty {
+        indicator: Color = #FFAA90
+    }
+    space {
+        xs: Length = 2px
+        sm: Length = 4px
+        md: Length = 6px
+        lg: Length = 8px
+        xl: Length = 12px
+    }
+    radius {
+        xs: Length = 2px
+        sm: Length = 3px
+        md: Length = 4px
+        lg: Length = 6px
+        pill: Length = 999px
+    }
+    font {
+        sans: String = "Inter Variable, Inter, Noto Sans, system-ui, sans-serif"
+        ui: String = $studio.font.sans
+        mono: String = "JetBrains Mono, ui-monospace, monospace"
+        size_2xs: Length = 0.6875rem
+        size_sm: Length = 0.6875rem
+        size_md: Length = 0.75rem
+        size_lg: Length = 1rem
+        line_height: RatioScale = 1.4x
+        body: TextStyle = { font_size: $studio.font.size_md, line_height: $studio.font.line_height }
+    }
+}
+
+export theme studio_dark for StudioTokens {}
