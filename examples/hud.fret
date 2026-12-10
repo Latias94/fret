@@ -1,231 +1,137 @@
 @fret(1)
+export import { HudTokens, amber } from "./hud_theme.fret"
 
-import "hud_theme.fret"
+extern readonly atlas: AssetRef<Image> = "hud.atlas"
 
-extern readonly atlas: Texture = "hud.atlas"
-extern readonly panel_uv: Vec4 = "hud.panel_uv"
-extern readonly panel_insets: Vec4 = "hud.panel_insets"
+extern readonly panel_uv: (Number, Number, Number, Number) = "hud.panel_uv"
+
+extern readonly panel_insets: (Length, Length, Length, Length) = "hud.panel_insets"
+
 extern status: String = "hud.status"
 
 action hud_pulse() = "hud.pulse"
+
 action hud_repair() = "hud.repair"
+
 action hud_scan() = "hud.scan"
+
 action hud_shield() = "hud.shield"
 
-@tokens {
-    text: #eff6fc
-    muted: #9ab0c4
-    accent: #77f5df
-    focus: #19594f
-}
-state crew_note: String = "Crew note"
-style (text) {
-    color: $(text)
-}
-style (.screen) {
-    width: 100vw
-    height: 100vh
-    align-items: "center"
-    justify-content: "center"
-}
-style (.panel) {
-    width: 552px
-    padding: 20px
-    gap: 8px
-    flex-direction: "column"
-}
-style (.eyebrow) {
-    height: 20px
-    font-size: 13px
-    color: $(accent)
-}
-style (.title) {
-    height: 44px
-    font-size: 34px
-    font-weight: 700
-}
-style (.summary) {
-    height: 128px
-    gap: 20px
-    align-items: "center"
-}
-style (.details) {
-    width: 320px
-    gap: 6px
-}
-style (.subtle) {
-    height: 24px
-    font-size: 14px
-    color: $(muted)
-}
-style (.status) {
-    height: 30px
-    color: $(accent)
-    font-size: 21px
-}
-style (.row) {
-    gap: 12px
-}
-style (.log) {
-    width: 220px
-    height: 48px
-    padding: 6px
-    flex-direction: "column"
-    bg: #132332
-    radius: 6
-}
-style (.log-line) {
-    height: 18px
-    flex-shrink: 0
-    font-size: 12px
-    color: $(muted)
-}
-style (.note) {
-    flex-grow: 1
-    height: 48px
-    padding: 10px
-    font-size: 14px
-    color: $(text)
-    bg: #132332
-    border-width: 1
-    border-color: #354f66
-    radius: 6
-}
-style (.note:focus) {
-    border-color: $(accent)
-}
-style (.skill) {
-    flex-grow: 1
-    width: 0px
-    height: 52px
-    border-width: 2
-    border-color: #354f66
-    radius: 9
+skin HudSkill {
+    w: 1fr
+    h: clamp(52px, .fit, 72px)
+    align_x: .center
+    align_y: .center
+    border: { width: 2px, color: #354f66 }
+    radius: 9px
     bg: #172c3c
-    color: $(text)
-    font-size: 16px
-    text-align: "center"
-    vertical-align: "center"
-    text-box-trim: "cap-alphabetic"
+    color: $HudTokens.text
+    font_size: 16px
+    text_align: .center
+    when .hover { bg: #244154 }
+    when .pressed { bg: #0e594f }
+    when .focused { border_color: $HudTokens.accent }
+    when .focus_visible { bg: $HudTokens.focus }
 }
-style (.skill:hover) {
-    bg: #244154
+
+skin CrewNote {
+    w: 1fr
+    h: clamp(48px, .fit, 72px)
+    pad: 10px
+    font_size: 14px
+    color: $HudTokens.text
+    bg: #132332
+    border: { width: 1px, color: #354f66 }
+    radius: 6px
+    when .focused { border_color: $HudTokens.accent }
 }
-style (.skill:active) {
-    bg: #0e594f
+
+skin LogLine {
+    h: 18px
+    font_size: 12px
+    color: $HudTokens.muted
 }
-style (.skill:focus) {
-    border-color: $(accent)
-}
-style (.skill:focus-visible) {
-    bg: $(focus)
-}
-export template PlayerHud {
-    box &screen {
-        key: "screen"
-        class: "screen"
-        nine_slice &panel {
-            key: "panel"
-            class: "panel"
-            texture: atlas
-            uv: panel_uv
-            nine-slice: panel_insets
-            text {
-                class: "eyebrow"
-                value: "ORBITAL STATION / 07"
-            }
-            text &title {
-                key: "title"
-                class: "title"
-                value: "Field operations"
-            }
-            row {
-                class: "summary"
-                custom &cooldown {
-                    key: "cooldown"
+
+export component PlayerHud() {
+    state crew_note: String = "Crew note"
+
+    stack &screen(key: "screen", w: 100vw, h: 100vh, color: $HudTokens.text) {
+        col &panel(
+            key: "panel",
+            anchor: .center,
+            w: clamp(0px, 100%, 552px),
+            pad: 20px,
+            gap: 8px,
+            bg: #182637,
+            bg_image: {
+                src: atlas,
+                slice: {
+                    top: panel_insets.2,
+                    bottom: panel_insets.3,
+                    start: panel_insets.0,
+                    end: panel_insets.1,
+                },
+            },
+        ) {
+            text("ORBITAL STATION / 07", h: 20px, font_size: 13px, color: $HudTokens.accent)
+            text &title(
+                "Field operations",
+                key: "title",
+                h: 44px,
+                font_size: 34px,
+                font_weight: 700,
+            )
+            row(h: 128px, gap: 20px, align_y: .center) {
+                frame &cooldown(key: "cooldown", w: 128px, h: 128px, hit: .none)
                     @material("hud_glow.wgsl")
-                    width: 128px
-                    height: 128px
-                }
-                col {
-                    class: "details"
-                    text {
-                        class: "subtle"
-                        value: "SYSTEM COOLDOWN"
-                    }
-                    text {
-                        class: "status"
-                        value: status
-                    }
+                col(w: 1fr, gap: 6px) {
+                    text("SYSTEM COOLDOWN", h: 24px, font_size: 14px, color: $HudTokens.muted)
+                    text(status, h: 30px, color: $HudTokens.accent, font_size: 21px)
                 }
             }
-            row &upper {
-                key: "upper"
-                class: "row"
-                button &shield {
-                    key: "shield"
-                    class: "skill"
-                    label: "Shield"
+            row &upper(key: "upper", gap: 12px) {
+                button &shield(key: "shield", skin: HudSkill, a11y_label: "Shield") {
                     on click => emit hud_shield()
+                    text("Shield", selectable: false)
                 }
-                button &pulse {
-                    key: "pulse"
-                    class: "skill"
-                    label: "Pulse"
+                button &pulse(key: "pulse", skin: HudSkill, a11y_label: "Pulse") {
                     on click => emit hud_pulse()
+                    text("Pulse", selectable: false)
                 }
             }
-            row &lower {
-                key: "lower"
-                class: "row"
-                button &repair {
-                    key: "repair"
-                    class: "skill"
-                    label: "Repair"
+            row &lower(key: "lower", gap: 12px) {
+                button &repair(key: "repair", skin: HudSkill, a11y_label: "Repair") {
                     on click => emit hud_repair()
+                    text("Repair", selectable: false)
                 }
-                button &scan {
-                    key: "scan"
-                    class: "skill"
-                    label: "Scan"
+                button &scan(key: "scan", skin: HudSkill, a11y_label: "Scan") {
                     on click => emit hud_scan()
+                    text("Scan", selectable: false)
                 }
             }
-            row &log_and_note {
-                key: "log-and-note"
-                class: "row"
-                scroll_view &log {
-                    key: "log"
-                    class: "log"
-                    focusable: false
-                    text {
-                        class: "log-line"
-                        value: "08:41  Dock link established"
-                    }
-                    text {
-                        class: "log-line"
-                        value: "08:43  Shield array online"
-                    }
-                    text {
-                        class: "log-line"
-                        value: "08:46  Pulse reactor charged"
-                    }
-                    text {
-                        class: "log-line"
-                        value: "08:49  Sweep complete"
-                    }
+            row &log_and_note(key: "log-and-note", gap: 12px) {
+                scroll_view &log(
+                    key: "log",
+                    w: 220px,
+                    h: 48px,
+                    pad: 6px,
+                    bg: #132332,
+                    radius: 6px,
+                    focusable: false,
+                ) {
+                    text("08:41  Dock link established", skin: LogLine)
+                    text("08:43  Shield array online", skin: LogLine)
+                    text("08:46  Pulse reactor charged", skin: LogLine)
+                    text("08:49  Sweep complete", skin: LogLine)
                 }
-                text_input &note {
-                    key: "note"
-                    class: "note"
-                    aria-label: "Crew note"
-                    value <=> crew_note using enter
-                }
+                text_input &note(
+                    key: "note",
+                    skin: CrewNote,
+                    a11y_label: "Crew note",
+                    value <=> crew_note using .enter,
+                )
             }
-            text {
-                class: "log-line"
-                value: "Arrows / D-pad     Enter / A     F2 Theme     F12 Inspector"
-            }
+            text("Arrows / D-pad     Enter / A     F2 Theme     F12 Inspector", skin: LogLine)
         }
     }
 }

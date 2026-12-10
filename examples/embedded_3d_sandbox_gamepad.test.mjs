@@ -111,7 +111,16 @@ function key(demo, key, code, extra = {}) {
 }
 
 test('DOM key events select text with the runtime shortcut platform and physical fallback', async (t) => {
-  const source = 'template SandboxHud { box { text_input value="abc" width=200 height=35; }; }';
+  const source = `@fret(1)
+
+export component SandboxHud() {
+    state draft: String = "abc"
+
+    frame {
+        text_input(w: 200px, h: 35px, value <=> draft)
+    }
+}
+`;
   for (const [platform, primary, other] of [
     ['MacIntel', {metaKey: true}, {ctrlKey: true}],
     ['Win32', {ctrlKey: true}, {metaKey: true}],
@@ -132,13 +141,31 @@ test('DOM key events select text with the runtime shortcut platform and physical
 });
 
 test('sandbox frame steps deliver a declarative timeline cue at its marker', async (t) => {
-  const demo = await probe(t, `
-    keyframes pulse { at 0.35 { cue "sandbox/marker" param=0.75; }; }
-    style ".pulse" { animation pulse "1s"; }
-    template SandboxHud { box class=pulse; }
-  `);
+  // Resolving the marker requires a package containing the cue asset.
+  const demo = await probe(t, `@fret(1)
+
+export component SandboxHud() {
+    state playing: Bool = false
+
+    choreography pulse(playing) {
+        from false -> true {
+            cue(asset("sandbox/marker"), param: 0.75) at 350ms
+        }
+    }
+
+    button(label: "Play pulse", w: 120px, h: 40px) {
+        on click => set playing = true
+    }
+}
+`);
   const delivered = [];
   const gamepads = new GamepadAdapter(demo, (cue) => delivered.push(cue));
+  assert.ok(key(demo, 'Tab', 'Tab'));
+  assert.ok(key(demo, 'Enter', 'Enter'));
+  routeKeyboardEvent(demo, {
+    type: 'keyup', key: 'Enter', code: 'Enter', repeat: false, preventDefault() {},
+  });
+  demo.frame(0);
   for (let frame = 1; frame <= 3; frame++) {
     demo.frame(.1);
     gamepads.deliverCues(frame * 100);

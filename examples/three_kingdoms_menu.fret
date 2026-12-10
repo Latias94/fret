@@ -1,1094 +1,1035 @@
 @fret(1)
-
-@tokens {
-    ink: #0f0a14
-    ivory: #faf5e8
-    gold: #f4c858
-    crimson: #de163d
-    crimson-deep: #b80f30
-    sub-muted: #c9bfc4
+tokens KingdomsInk as tk {
+    ink: Color = #0f0a14
+    ivory: Color = #faf5e8
+    gold: Color = #f4c858
+    crimson: Color = #de163d
+    crimson_deep: Color = #b80f30
+    sub_muted: Color = #c9bfc4
 }
 
 // ── Screen & Choreography State ──────────────────────────────────────────
 extern readonly show_overworld: Bool = "tk.show_overworld"
+
 extern readonly show_opening_callout: Bool = "tk.show_opening_callout"
+
 extern readonly show_hero: Bool = "tk.show_hero"
+
 extern readonly show_main_menu: Bool = "tk.show_main_menu"
+
 extern readonly show_subscreen: Bool = "tk.show_subscreen"
+
 extern readonly sub_is_equip: Bool = "tk.sub_is_equip"
+
 extern readonly sub_is_skills: Bool = "tk.sub_is_skills"
+
 extern readonly sub_is_items: Bool = "tk.sub_is_items"
+
 extern readonly sub_is_status: Bool = "tk.sub_is_status"
 
 extern readonly callout_opacity: Number = "tk.callout_opacity"
+
 extern readonly callout_quote: String = "tk.callout_quote"
+
 extern readonly slowmo_badge: String = "tk.slowmo_badge"
 
 // ── Dynamic Hero Sprite Camera Transform ─────────────────────────────────
-extern readonly hero_texture: Texture = "tk.hero_texture"
-extern readonly hero_inspect_texture: Texture = "tk.hero_inspect_texture"
-extern readonly hero_crest_texture: Texture = "tk.hero_crest_texture"
+extern readonly hero_texture: AssetRef<Image> = "tk.hero_texture"
+
+extern readonly hero_inspect_texture: AssetRef<Image> = "tk.hero_inspect_texture"
+
+extern readonly hero_crest_texture: AssetRef<Image> = "tk.hero_crest_texture"
+
 extern readonly hero_silhouette: Bool = "tk.hero_silhouette"
-extern readonly hero_left: Length = "tk.hero_left" @codec("logical-px")
-extern readonly hero_top: Length = "tk.hero_top" @codec("logical-px")
-extern readonly hero_width: Length = "tk.hero_width" @codec("logical-px")
-extern readonly hero_height: Length = "tk.hero_height" @codec("logical-px")
+
+extern readonly hero_left: Number = "tk.hero_left"
+
+extern readonly hero_top: Number = "tk.hero_top"
+
+extern readonly hero_width: Number = "tk.hero_width"
+
+extern readonly hero_height: Number = "tk.hero_height"
+
 extern readonly hero_scale: Number = "tk.hero_scale"
+
 extern readonly hero_rot: Number = "tk.hero_rot"
 
 // ── P5R v5 Staggered Slide-In & Spring Offsets ───────────────────────────
-extern readonly header_dx: Length = "tk.header_dx" @codec("logical-px")
-extern readonly item0_dx: Length = "tk.item0_dx" @codec("logical-px")
-extern readonly item1_dx: Length = "tk.item1_dx" @codec("logical-px")
-extern readonly item2_dx: Length = "tk.item2_dx" @codec("logical-px")
-extern readonly item3_dx: Length = "tk.item3_dx" @codec("logical-px")
+extern readonly header_dx: Number = "tk.header_dx"
+
+extern readonly item0_dx: Number = "tk.item0_dx"
+
+extern readonly item1_dx: Number = "tk.item1_dx"
+
+extern readonly item2_dx: Number = "tk.item2_dx"
+
+extern readonly item3_dx: Number = "tk.item3_dx"
+
 extern readonly item0_opacity: Number = "tk.item0_opacity"
+
 extern readonly item1_opacity: Number = "tk.item1_opacity"
+
 extern readonly item2_opacity: Number = "tk.item2_opacity"
+
 extern readonly item3_opacity: Number = "tk.item3_opacity"
+
 extern readonly active_scale: Number = "tk.active_scale"
-extern readonly nameplate_dx: Length = "tk.nameplate_dx" @codec("logical-px")
-extern readonly party_dy: Length = "tk.party_dy" @codec("logical-px")
-extern readonly footer_dy: Length = "tk.footer_dy" @codec("logical-px")
+
+extern readonly nameplate_dx: Number = "tk.nameplate_dx"
+
+extern readonly party_dy: Number = "tk.party_dy"
+
+extern readonly footer_dy: Number = "tk.footer_dy"
 
 extern readonly is_sel0: Bool = "tk.is_sel0"
+
 extern readonly is_sel1: Bool = "tk.is_sel1"
+
 extern readonly is_sel2: Bool = "tk.is_sel2"
+
 extern readonly is_sel3: Bool = "tk.is_sel3"
 
 // ── Party & Hero Info ────────────────────────────────────────────────────
 extern readonly hero_en_name: String = "tk.hero_en_name"
+
 extern readonly hero_cn_title: String = "tk.hero_cn_title"
+
 extern readonly hero_cn_name: String = "tk.hero_cn_name"
+
 extern readonly hero_role: String = "tk.hero_role"
+
 extern readonly hero_bio: String = "tk.hero_bio"
+
 extern readonly hero_hp_text: String = "tk.hero_hp_text"
+
 extern readonly hero_sp_text: String = "tk.hero_sp_text"
-extern readonly hero_hp_bar: Length = "tk.hero_hp_bar" @codec("length-text")
-extern readonly hero_sp_bar: Length = "tk.hero_sp_bar" @codec("length-text")
+
+extern readonly hero_hp_bar: Length = "tk.hero_hp_bar"
+
+extern readonly hero_sp_bar: Length = "tk.hero_sp_bar"
+
 extern readonly footer_quote: String = "tk.footer_quote"
 
 extern readonly hero0_active: Bool = "tk.hero0_active"
+
 extern readonly hero1_active: Bool = "tk.hero1_active"
+
 extern readonly hero2_active: Bool = "tk.hero2_active"
+
 extern readonly hero3_active: Bool = "tk.hero3_active"
 
-extern readonly avatar0: Texture = "tk.avatar0"
-extern readonly avatar1: Texture = "tk.avatar1"
-extern readonly avatar2: Texture = "tk.avatar2"
-extern readonly avatar3: Texture = "tk.avatar3"
-extern readonly crown_texture: Texture = "tk.crown_texture"
-extern readonly ribbon_texture: Texture = "tk.ribbon_texture"
-extern readonly stamp_texture: Texture = "tk.stamp_texture"
+extern readonly avatar0: AssetRef<Image> = "tk.avatar0"
+
+extern readonly avatar1: AssetRef<Image> = "tk.avatar1"
+
+extern readonly avatar2: AssetRef<Image> = "tk.avatar2"
+
+extern readonly avatar3: AssetRef<Image> = "tk.avatar3"
+
+extern readonly crown_texture: AssetRef<Image> = "tk.crown_texture"
+
+extern readonly ribbon_texture: AssetRef<Image> = "tk.ribbon_texture"
+
+extern readonly stamp_texture: AssetRef<Image> = "tk.stamp_texture"
 
 // ── Sub-Screen Dynamic Entries (4 rows per screen, zero-alloc live swap) ─
 extern readonly sub_title_cn: String = "tk.sub_title_cn"
+
 extern readonly sub_title_en: String = "tk.sub_title_en"
+
 extern readonly sub_notice: String = "tk.sub_notice"
 
 extern readonly row0_name: String = "tk.row0_name"
+
 extern readonly row0_meta: String = "tk.row0_meta"
+
 extern readonly row0_desc: String = "tk.row0_desc"
-extern readonly row0_icon: Texture = "tk.row0_icon"
+
+extern readonly row0_icon: AssetRef<Image> = "tk.row0_icon"
+
 extern readonly row0_selected: Bool = "tk.row0_selected"
+
 extern readonly row0_equipped: Bool = "tk.row0_equipped"
 
 extern readonly row1_name: String = "tk.row1_name"
+
 extern readonly row1_meta: String = "tk.row1_meta"
+
 extern readonly row1_desc: String = "tk.row1_desc"
-extern readonly row1_icon: Texture = "tk.row1_icon"
+
+extern readonly row1_icon: AssetRef<Image> = "tk.row1_icon"
+
 extern readonly row1_selected: Bool = "tk.row1_selected"
+
 extern readonly row1_equipped: Bool = "tk.row1_equipped"
 
 extern readonly row2_name: String = "tk.row2_name"
+
 extern readonly row2_meta: String = "tk.row2_meta"
+
 extern readonly row2_desc: String = "tk.row2_desc"
-extern readonly row2_icon: Texture = "tk.row2_icon"
+
+extern readonly row2_icon: AssetRef<Image> = "tk.row2_icon"
+
 extern readonly row2_selected: Bool = "tk.row2_selected"
+
 extern readonly row2_equipped: Bool = "tk.row2_equipped"
 
 extern readonly row3_name: String = "tk.row3_name"
+
 extern readonly row3_meta: String = "tk.row3_meta"
+
 extern readonly row3_desc: String = "tk.row3_desc"
-extern readonly row3_icon: Texture = "tk.row3_icon"
+
+extern readonly row3_icon: AssetRef<Image> = "tk.row3_icon"
+
 extern readonly row3_selected: Bool = "tk.row3_selected"
+
 extern readonly row3_equipped: Bool = "tk.row3_equipped"
 
 // ── 5 Warlord Attributes (Status & Equipment Diff) ───────────────────────
 extern readonly stat0_val: String = "tk.stat0_val"
+
 extern readonly stat1_val: String = "tk.stat1_val"
+
 extern readonly stat2_val: String = "tk.stat2_val"
+
 extern readonly stat3_val: String = "tk.stat3_val"
+
 extern readonly stat4_val: String = "tk.stat4_val"
-extern readonly stat0_bar: Length = "tk.stat0_bar" @codec("length-text")
-extern readonly stat1_bar: Length = "tk.stat1_bar" @codec("length-text")
-extern readonly stat2_bar: Length = "tk.stat2_bar" @codec("length-text")
-extern readonly stat3_bar: Length = "tk.stat3_bar" @codec("length-text")
-extern readonly stat4_bar: Length = "tk.stat4_bar" @codec("length-text")
+
+extern readonly stat0_bar: Length = "tk.stat0_bar"
+
+extern readonly stat1_bar: Length = "tk.stat1_bar"
+
+extern readonly stat2_bar: Length = "tk.stat2_bar"
+
+extern readonly stat3_bar: Length = "tk.stat3_bar"
+
+extern readonly stat4_bar: Length = "tk.stat4_bar"
+
 extern readonly stat_delta_hint: String = "tk.stat_delta_hint"
 
 // ── Actions ──────────────────────────────────────────────────────────────
 action open_menu() = "tk.open_menu"
+
 action close_menu() = "tk.close_menu"
+
 action replay_opening() = "tk.replay_opening"
+
 action toggle_slowmo() = "tk.toggle_slowmo"
+
 action back_to_main() = "tk.back_to_main"
 
 action menu_pick_0() = "tk.menu.0"
+
 action menu_pick_1() = "tk.menu.1"
+
 action menu_pick_2() = "tk.menu.2"
+
 action menu_pick_3() = "tk.menu.3"
 
 action hero_pick_0() = "tk.hero.0"
+
 action hero_pick_1() = "tk.hero.1"
+
 action hero_pick_2() = "tk.hero.2"
+
 action hero_pick_3() = "tk.hero.3"
 
 action sub_pick_0() = "tk.sub.0"
+
 action sub_pick_1() = "tk.sub.1"
+
 action sub_pick_2() = "tk.sub.2"
+
 action sub_pick_3() = "tk.sub.3"
+
 action sub_confirm() = "tk.sub.confirm"
 
-// ── Typography & P5R v5 Styles ───────────────────────────────────────────
-style (text) {
-    color: $(ivory)
-    font-family: "Noto Sans"
-    wrap: false
+skin FloatingLabel {
+    font_size: 46px
+    font_weight: 900
+    color: $tk.ivory
+    text_outline: { width: 2.3px, color: $tk.ink }
+    text_shadow: { offset_x: 3px, offset_y: 3px, color: $tk.ink, blur: 0px }
 }
 
-style (.floating-label) {
-    font-size: 46px
-    font-weight: 900
-    color: $(ivory)
-    text-stroke-width: 2.3
-    text-stroke-color: $(ink)
-    text-shadow-offset-x: 3
-    text-shadow-offset-y: 3
-    text-shadow-color: $(ink)
-}
-
-style (.micro-tag) {
+skin MicroTag {
     bg: #0f0c14
-    padding-left: 6px
-    padding-right: 6px
-    padding-top: 2px
-    padding-bottom: 2px
-    clip-path: polygon([6%, 0%], [100%, 4%], [94%, 100%], [0%, 96%])
+    pad_x: 6px
+    pad_y: 2px
 }
 
-style (.hero-card) {
-    width: 96px
-    height: 44px
+skin HeroCard(active: Bool) {
+    w: 96px
+    h: clamp(44px, .fit, 64px)
+    pad: 2px
     bg: #100c17
-    border-width: 1
-    border-color: #5a4c56
-    padding: 2px
-    gap: 5px
-    align-items: "center"
+    border: { width: 1px, color: #5a4c56 }
+    when .hover {
+        border_color: $tk.ivory
+        bg: #241628
+    }
+    when active {
+        bg: #16101f
+        border: { width: 2px, color: $tk.gold }
+    }
 }
 
-style (.hero-card:hover) {
-    border-color: $(ivory)
-    bg: #241628
-}
-
-style (.hero-card-active) {
-    width: 96px
-    height: 44px
-    bg: #16101f
-    border-width: 2
-    border-color: $(gold)
-    padding: 2px
-    gap: 5px
-    align-items: "center"
-}
-
-style (.sub-row) {
-    width: 100%
-    height: 76px
+skin MenuRow(active: Bool) {
+    w: .fill
+    h: clamp(76px, .fit, 112px)
     bg: #17101f
-    border-width: 1
-    border-color: #462436
-    padding-left: 16px
-    padding-right: 16px
-    align-items: "center"
-    gap: 14px
-    clip-path: polygon([1.5%, 0%], [100%, 0%], [98.5%, 100%], [0%, 100%])
+    border: { width: 1px, color: #462436 }
+    pad_x: 16px
+    when .hover {
+        bg: #29182f
+        border_color: $tk.crimson
+    }
+    when active {
+        h: clamp(78px, .fit, 112px)
+        bg: $tk.ivory
+        border: { width: 2px, color: $tk.crimson }
+    }
 }
 
-style (.sub-row:hover) {
-    bg: #29182f
-    border-color: $(crimson)
-}
-
-style (.sub-row-active) {
-    width: 100%
-    height: 78px
-    bg: $(ivory)
-    border-width: 2
-    border-color: $(crimson)
-    padding-left: 16px
-    padding-right: 16px
-    align-items: "center"
-    gap: 14px
-    clip-path: polygon([1.5%, 0%], [97.5%, 0%], [100%, 50%], [97.5%, 100%], [0%, 100%])
-}
-
-style (.hud-btn) {
+skin HudButton {
+    h: clamp(32px, .fit, 48px)
     bg: #120e1a
-    border-width: 1
-    border-color: #7a6a74
-    padding-left: 12px
-    padding-right: 12px
-    height: 32px
-    align-items: "center"
-    justify-content: "center"
+    border: { width: 1px, color: #7a6a74 }
+    pad_x: 12px
+    when .hover {
+        bg: $tk.crimson
+        border_color: $tk.ivory
+    }
 }
 
-style (.hud-btn:hover) {
-    bg: $(crimson)
-    border-color: $(ivory)
+component MenuButton(...root: Props<Layout, Paint, A11y>) wraps headless::Button {
+    event press()
+
+    stack(...root, hit: .opaque) as part trigger {
+        on press => emit self::press()
+        slot
+    }
 }
 
-// ── Reusable P5R v5 Menu Item (Active Double-Notched Swallowtail vs Naked Floating Text!) ─
-template P5RMenuItem {
-    param num: String
-    param label: String
-    param sub: String
-    param is_active: Bool
-    param top_y: Length
-    param left_x: Length
-    param tilt: Number
-    param slide_dx: Length
-    param item_alpha: Number
-    param pop_scale: Number
+component PartyMenuItem(
+    num: String,
+    label: String,
+    sub: String,
+    is_active: Bool,
+    top_y: Length,
+    left_x: Length,
+    tilt: Angle,
+    slide_dx: Number,
+    item_alpha: Number,
+    pop_scale: Number,
+) wraps headless::Button {
     event pick()
 
-    base_button {
-        position: "absolute"
-        inset-left: left_x
-        inset-top: top_y
-        width: 380px
-        height: 82px
-        translate-x: slide_dx
-        rotation: tilt
-        scale-x: is_active ? pop_scale : 1.0
-        scale-y: is_active ? pop_scale : 1.0
-        opacity: item_alpha
-        z-index: is_active ? 20 : 10
+    stack(
+        w: 380px,
+        h: 82px,
+        offset_x: left_x,
+        offset_y: top_y,
+        x: 1px * slide_dx,
+        rotate: tilt,
+        scale: is_active ? pop_scale : 1.0,
+        opacity: item_alpha,
+        z_index: is_active ? 20 : 10,
+        a11y_label: label,
+        hit: .opaque,
+    ) as part trigger {
         on press => emit self::pick()
 
-        if (is_active) {
-            box {
-                position: "absolute"
-                inset-left: 0px
-                inset-top: 2px
-                width: 368px
-                height: 76px
-                pointer-filter: "ignore-tree"
-
-                // Layer 1: Restrained subtle dark-ink offset paper shadow (~6px down-left, 1.2deg counter-tilt — NEVER a bloated slab!)
-                sprite {
-                    position: "absolute"
-                    inset-left: -6px
-                    inset-top: 6px
-                    width: 364px
-                    height: 74px
-                    rotation: 1.2deg
-                    texture: ribbon_texture
-                    tint: #0f0c14
+        if is_active {
+            stack(w: 368px, h: 76px, offset_y: 2px, hit: .none) {
+                image(
+                    ribbon_texture,
+                    w: 364px,
+                    h: 74px,
+                    offset_x: -6px,
+                    offset_y: 6px,
+                    rotate: 1.2deg,
+                    tint: #0f0c14,
+                )
+                image(ribbon_texture, w: 362px, h: 76px, offset_x: -4px, tint: $tk.crimson)
+                image(
+                    ribbon_texture,
+                    w: 344px,
+                    h: 64px,
+                    offset_x: 4px,
+                    offset_y: 6px,
+                    tint: $tk.ivory,
+                )
+                row(w: 300px, h: 64px, offset_x: 18px, offset_y: 6px, align_y: .center, gap: 12px) {
+                    text(num, font_size: 16px, font_weight: 900, color: $tk.crimson)
+                    text(label, font_size: 52px, font_weight: 900, color: $tk.ink)
+                    text(sub, font_size: 15px, font_weight: 800, color: #241e29)
                 }
-
-                // Layer 2: Sleek ~7px vivid crimson double-notched swallowtail mid-layer
-                sprite {
-                    position: "absolute"
-                    inset-left: -4px
-                    inset-top: 0px
-                    width: 362px
-                    height: 76px
-                    texture: ribbon_texture
-                    tint: $(crimson)
-                }
-
-                // Layer 3: Pure warm-ivory double-notched swallowtail top banner (ZERO black border!)
-                sprite {
-                    position: "absolute"
-                    inset-left: 4px
-                    inset-top: 6px
-                    width: 344px
-                    height: 64px
-                    texture: ribbon_texture
-                    tint: $(ivory)
-                }
-
-                row {
-                    position: "absolute"
-                    inset-left: 18px
-                    inset-top: 6px
-                    width: 300px
-                    height: 64px
-                    align-items: "center"
-                    gap: 12px
-
-                    text(num) {
-                        font-size: 16px
-                        font-weight: 900
-                        color: $(crimson)
-                    }
-                    text(label) {
-                        font-size: 52px
-                        font-weight: 900
-                        color: $(ink)
-                    }
-                    text(sub) {
-                        font-size: 15px
-                        font-weight: 800
-                        color: #241e29
-                    }
-                }
-
-                // Minimalist flat golden 2D vector crown perched crisply on the upper-left red edge!
-                sprite {
-                    position: "absolute"
-                    inset-left: 24px
-                    inset-top: -26px
-                    width: 56px
-                    height: 43px
-                    rotation: -5deg
-                    texture: crown_texture
-                }
+                image(
+                    crown_texture,
+                    w: 56px,
+                    h: 43px,
+                    offset_x: 24px,
+                    offset_y: -26px,
+                    rotate: -5deg,
+                )
             }
         } else {
-            // Unselected item: Pure airy floating warm-ivory bold manga typography!
-            // ZERO clunky black boxes — ONLY tiny tight micro-tags hugging `02` and `SKILLS`!
-            row {
-                position: "absolute"
-                inset-left: 8px
-                inset-top: 10px
-                height: 60px
-                align-items: "center"
-                gap: 12px
-                pointer-filter: "ignore-tree"
-
-                box {
-                    class: "micro-tag"
-                    text(num) {
-                        font-size: 13px
-                        font-weight: 800
-                        color: $(ivory)
-                    }
-                }
-                text(label) {
-                    class: "floating-label"
-                }
-                box {
-                    class: "micro-tag"
-                    text(sub) {
-                        font-size: 12px
-                        font-weight: 800
-                        color: $(ivory)
-                    }
-                }
+            row(h: 60px, offset_x: 8px, offset_y: 10px, align_y: .center, gap: 12px, hit: .none) {
+                text(num, skin: MicroTag, font_size: 13px, font_weight: 800)
+                text(label, skin: FloatingLabel)
+                text(sub, skin: MicroTag, font_size: 12px, font_weight: 800)
             }
         }
     }
 }
 
-export template ThreeKingdomsMenu {
-    box &root_stage {
-        width: 100vw
-        height: 100vh
-        clip-children: true
-        pointer-filter: "ignore-self"
+component HeroCardButton(
+    label: String,
+    portrait: AssetRef<Image>,
+    active: Bool,
+    portrait_size: Length = 38px,
+    label_size: Length = 13px,
+) wraps headless::Button {
+    event pick()
 
-        // 0. Live Fullscreen GPU Stylized Stage (Overworld Map / Crimson Speedlines / Glass Shatter / Sub-screen Split)
-        render_slot &gpu_stage {
-            key: "gpu-stage"
-            position: "absolute"
-            inset-left: 0px
-            inset-top: 0px
-            width: 100%
-            height: 100%
-            id: 12
-            pointer-filter: "ignore-tree"
+    row(skin: HeroCard(active: active), align_y: .center, gap: 5px, a11y_label: label)
+        as part trigger {
+        on press => emit self::pick()
+        image(portrait, size: portrait_size, hit: .none)
+        text(label, font_size: label_size, font_weight: 800, color: active ? $tk.gold : $tk.ivory)
+    }
+}
+
+component SubMenuRow(
+    label: String,
+    meta: String,
+    description: String,
+    icon: AssetRef<Image>,
+    active: Bool,
+    equipped: Bool,
+) wraps headless::Button {
+    event pick()
+
+    row(skin: MenuRow(active: active), align_y: .center, gap: 14px, a11y_label: label)
+        as part trigger {
+        on press => emit self::pick()
+        image(icon, size: 40px, hit: .none)
+        col(w: 1fr, gap: 3px) {
+            text(label, font_size: 20px, font_weight: 900, color: active ? $tk.ink : $tk.ivory)
+            text(
+                description,
+                font_size: 13px,
+                font_weight: 600,
+                color: active ? #3c2b35 : $tk.sub_muted,
+            )
         }
+        text(meta, font_size: 14px, font_weight: 900, color: active ? $tk.crimson : $tk.gold)
+        if equipped {
+            image(stamp_texture, size: 34px, hit: .none)
+        }
+    }
+}
 
-        // 1. Overworld Map HUD Overlay
-        if (show_overworld) {
-            box {
-                position: "absolute"
-                inset-left: 0px
-                inset-top: 0px
-                width: 100%
-                height: 100%
-                pointer-filter: "ignore-self"
+component StatMeter(label: String, value: String, bar: Length, ink: Color) {
+    row(align_y: .center, gap: 14px) {
+        text(label, w: 92px, font_size: 14px, font_weight: 800, color: $tk.gold)
+        frame(w: 1fr, h: 14px, bg: #26182c) {
+            frame(w: bar, h: .fill, bg: ink)
+        }
+        text(value, w: 40px, font_size: 16px, font_weight: 900, text_align: .end)
+    }
+}
 
-                box {
-                    position: "absolute"
-                    inset-left: 26px
-                    inset-top: 24px
-                    width: 340px
-                    height: 78px
-                    bg: #14101c
-                    border-width: 1
-                    border-color: #7c5c3e
-                    padding-left: 18px
-                    padding-top: 14px
-                    clip-path: polygon([0%, 0%], [100%, 0%], [96%, 100%], [0%, 100%])
-
-                    col {
-                        gap: 6px
-                        text("长坂坡北道 · 军令") {
-                            font-size: 15px
-                            font-weight: 800
-                            color: $(gold)
-                        }
-                        text("前往中军大营整备兵装  [按 M / 点击军议]") {
-                            font-size: 14px
-                            font-weight: 600
-                            color: $(ivory)
-                        }
+export component ThreeKingdomsMenu() {
+    hud_layer &root_stage(
+        color: $tk.ivory,
+        w: 100vw,
+        h: 100vh,
+        overflow: .clip,
+        hit: .passthrough,
+    ) {
+        // The host inserts the fullscreen stage pass here.
+        render_slot &gpu_stage(key: "gpu-stage", w: .fill, h: .fill, id: 12, hit: .none)
+        // Overworld controls
+        if show_overworld {
+            stack(w: .fill, h: .fill, hit: .passthrough) {
+                frame(
+                    w: 340px,
+                    h: 78px,
+                    bg: #14101c,
+                    border_width: 1px,
+                    border_color: #7c5c3e,
+                    pad_start: 18px,
+                    pad_top: 14px,
+                    offset_x: 26px,
+                    offset_y: 24px,
+                ) {
+                    col(gap: 6px) {
+                        text("长坂坡北道 · 军令", font_size: 15px, font_weight: 800, color: $tk.gold)
+                        text(
+                            "前往中军大营整备兵装  [按 M / 点击军议]",
+                            font_size: 14px,
+                            font_weight: 600,
+                            color: $tk.ivory,
+                        )
                     }
                 }
-
-                base_button &overworld_open_btn {
-                    key: "overworld-open"
-                    position: "absolute"
-                    inset-right: 26px
-                    inset-top: 24px
-                    width: 244px
-                    height: 40px
-                    bg: #14101c
-                    border-width: 2
-                    border-color: $(crimson)
-                    align-items: "center"
-                    justify-content: "center"
-                    clip-path: polygon([6%, 0%], [100%, 0%], [94%, 100%], [0%, 100%])
+                MenuButton &overworld_open_btn(
+                    key: "overworld-open",
+                    w: 244px,
+                    h: 40px,
+                    bg: #14101c,
+                    border_width: 2px,
+                    border_color: $tk.crimson,
+                    align_y: .center,
+                    align_x: .center,
+                    a11y_label: "开启军议",
+                    anchor: .top_end,
+                    offset_x: -26px,
+                    offset_y: 24px,
+                ) {
                     on press => emit open_menu()
-
-                    text("先遣：赵云  |  开启军议 [M]") {
-                        font-size: 14px
-                        font-weight: 800
-                        color: $(ivory)
+                    fill {
+                        text(
+                            "先遣：赵云  |  开启军议 [M]",
+                            anchor: .center,
+                            font_size: 14px,
+                            font_weight: 800,
+                            color: $tk.ivory,
+                        )
                     }
                 }
             }
         }
-
-        // 2. Opening F1-F3 Tilted Callout ("MENU / 一枪破阵，常山赵子龙。")
-        if (show_opening_callout) {
-            col {
-                position: "absolute"
-                inset-left: 56px
-                inset-top: 86px
-                rotation: -7.5deg
-                opacity: callout_opacity
-                gap: 6px
-                pointer-filter: "ignore-tree"
-
-                text("MENU") {
-                    font-size: 82px
-                    font-weight: 900
-                    color: $(ivory)
-                    text-shadow-offset-x: 4
-                    text-shadow-offset-y: 4
-                    text-shadow-color: $(ink)
-                }
-                text(callout_quote) {
-                    font-size: 22px
-                    font-weight: 800
-                    color: $(ivory)
-                }
+        // Opening callout
+        if show_opening_callout {
+            col(
+                rotate: -7.5deg,
+                opacity: callout_opacity,
+                gap: 6px,
+                hit: .none,
+                offset_x: 56px,
+                offset_y: 86px,
+            ) {
+                text(
+                    "MENU",
+                    font_size: 82px,
+                    font_weight: 900,
+                    color: $tk.ivory,
+                    text_shadow: { offset_x: 4px, offset_y: 4px, color: $tk.ink, blur: 0px },
+                )
+                text(callout_quote, font_size: 22px, font_weight: 800, color: $tk.ivory)
             }
         }
-
-        // 3. Full-Bleed Die-Cut Hero Key Art Layer (drives silhouette zoom -> F1 -> F2 -> F3 -> F4 -> Hero Switch!)
-        if (show_hero) {
-            sprite &hero_sprite {
-                key: "hero-sprite"
-                position: "absolute"
-                inset-left: hero_left
-                inset-top: hero_top
-                width: hero_width
-                height: hero_height
-                scale-x: hero_scale
-                scale-y: hero_scale
-                rotation: hero_rot
-                texture: hero_texture
-                tint: hero_silhouette ? #0a080d : #ffffff
-                fit: "contain"
-                pointer-filter: "ignore-tree"
-            }
+        // Fullscreen hero art with the host-driven camera transform
+        if show_hero {
+            image &hero_sprite(
+                hero_texture,
+                key: "hero-sprite",
+                w: 1px * hero_width,
+                h: 1px * hero_height,
+                rotate: 1rad * hero_rot,
+                tint: hero_silhouette ? #0a080d : #ffffff,
+                fit: .contain,
+                hit: .none,
+                offset_x: 1px * hero_left,
+                offset_y: 1px * hero_top,
+                scale: hero_scale,
+            )
         }
-
-        // 4. P5R v5 Main Party Menu Layer
-        if (show_main_menu) {
-            box {
-                position: "absolute"
-                inset-left: 0px
-                inset-top: 0px
-                width: 100%
-                height: 100%
-                pointer-filter: "ignore-self"
-
-                // 4A. Top-Left Sweeping Clean Cream Diagonal Paper Cut + Giant PARTY Title (ZERO dirty shadow blob!)
-                box {
-                    position: "absolute"
-                    inset-left: -16px
-                    inset-top: 0px
-                    width: 440px
-                    height: 170px
-                    translate-x: header_dx
-                    pointer-filter: "ignore-tree"
-
-                    // Pure warm-cream diagonal cut
-                    box {
-                        position: "absolute"
-                        inset-left: 0px
-                        inset-top: 0px
-                        width: 430px
-                        height: 162px
-                        bg: $(ivory)
-                        clip-path: polygon([0%, 0%], [100%, 0%], [60%, 100%], [0%, 82%])
+        // Party menu
+        if show_main_menu {
+            stack(w: .fill, h: .fill, hit: .passthrough) {
+                // Party heading
+                stack(w: 440px, h: 170px, x: 1px * header_dx, hit: .none, offset_x: -16px) {
+                    frame(w: 430px, h: 162px, bg: $tk.ivory)
+                    stack(w: 360px, h: 42px, bg: $tk.ink, offset_x: 8px) {
+                        text(
+                            "三国志 · 军议",
+                            font_size: 16px,
+                            font_weight: 800,
+                            color: $tk.ivory,
+                            offset_x: 28px,
+                            offset_y: 10px,
+                        )
                     }
-
-                    // Top sharp black trapezoid header strip
-                    box {
-                        position: "absolute"
-                        inset-left: 8px
-                        inset-top: 0px
-                        width: 360px
-                        height: 42px
-                        bg: $(ink)
-                        clip-path: polygon([0%, 0%], [94%, 0%], [100%, 86%], [0%, 100%])
-
-                        text("三国志 · 军议") {
-                            position: "absolute"
-                            inset-left: 28px
-                            inset-top: 10px
-                            font-size: 16px
-                            font-weight: 800
-                            color: $(ivory)
-                        }
-                    }
-
-                    // Giant tilted PARTY + crimson MENU
-                    col {
-                        position: "absolute"
-                        inset-left: 44px
-                        inset-top: 48px
-                        rotation: -7deg
-                        gap: 0px
-
-                        text("PARTY") {
-                            font-size: 62px
-                            font-weight: 900
-                            color: $(ink)
-                        }
-                        text("MENU") {
-                            font-size: 15px
-                            font-weight: 900
-                            letter-spacing: 2px
-                            color: $(crimson)
-                        }
+                    col(rotate: -7deg, gap: 0px, offset_x: 44px, offset_y: 48px) {
+                        text("PARTY", font_size: 62px, font_weight: 900, color: $tk.ink)
+                        text(
+                            "MENU",
+                            font_size: 15px,
+                            font_weight: 900,
+                            letter_spacing: 2px,
+                            color: $tk.crimson,
+                        )
                     }
                 }
-
-                // 4B. 4 P5R v5 Menu Items (Left-to-Right Staggered Spring Slide-In + Independent Tilts!)
-                P5RMenuItem(
-                    num: "01", label: "兵装", sub: "EQUIPMENT",
-                    is_active: is_sel0, top_y: 166px, left_x: 42px, tilt: -0.1257,
-                    slide_dx: item0_dx, item_alpha: item0_opacity, pop_scale: active_scale
+                // Menu choices with individual slide offsets and tilts
+                PartyMenuItem(
+                    num: "01",
+                    label: "兵装",
+                    sub: "EQUIPMENT",
+                    is_active: is_sel0,
+                    top_y: 166px,
+                    left_x: 42px,
+                    tilt: -7.2deg,
+                    slide_dx: item0_dx,
+                    item_alpha: item0_opacity,
+                    pop_scale: active_scale,
                 ) {
                     on pick => emit menu_pick_0()
                 }
-                P5RMenuItem(
-                    num: "02", label: "战法", sub: "SKILLS",
-                    is_active: is_sel1, top_y: 256px, left_x: 62px, tilt: -0.0733,
-                    slide_dx: item1_dx, item_alpha: item1_opacity, pop_scale: active_scale
+                PartyMenuItem(
+                    num: "02",
+                    label: "战法",
+                    sub: "SKILLS",
+                    is_active: is_sel1,
+                    top_y: 256px,
+                    left_x: 62px,
+                    tilt: -4.2deg,
+                    slide_dx: item1_dx,
+                    item_alpha: item1_opacity,
+                    pop_scale: active_scale,
                 ) {
                     on pick => emit menu_pick_1()
                 }
-                P5RMenuItem(
-                    num: "03", label: "军备", sub: "ITEMS",
-                    is_active: is_sel2, top_y: 342px, left_x: 42px, tilt: -0.0384,
-                    slide_dx: item2_dx, item_alpha: item2_opacity, pop_scale: active_scale
+                PartyMenuItem(
+                    num: "03",
+                    label: "军备",
+                    sub: "ITEMS",
+                    is_active: is_sel2,
+                    top_y: 342px,
+                    left_x: 42px,
+                    tilt: -2.2deg,
+                    slide_dx: item2_dx,
+                    item_alpha: item2_opacity,
+                    pop_scale: active_scale,
                 ) {
                     on pick => emit menu_pick_2()
                 }
-                P5RMenuItem(
-                    num: "04", label: "武将", sub: "STATUS",
-                    is_active: is_sel3, top_y: 426px, left_x: 58px, tilt: -0.0663,
-                    slide_dx: item3_dx, item_alpha: item3_opacity, pop_scale: active_scale
+                PartyMenuItem(
+                    num: "04",
+                    label: "武将",
+                    sub: "STATUS",
+                    is_active: is_sel3,
+                    top_y: 426px,
+                    left_x: 58px,
+                    tilt: -3.8deg,
+                    slide_dx: item3_dx,
+                    item_alpha: item3_opacity,
+                    pop_scale: active_scale,
                 ) {
                     on pick => emit menu_pick_3()
                 }
-
-                // 4C. Top-Right 4-Hero Party Switcher
-                row {
-                    position: "absolute"
-                    inset-right: 16px
-                    inset-top: 14px
-                    translate-y: party_dy
-                    gap: 8px
-
-                    base_button &hero_btn_0 {
-                        class: hero0_active ? "hero-card-active" : "hero-card"
-                        on press => emit hero_pick_0()
-                        row {
-                            align-items: "center"
-                            gap: 6px
-                            sprite { width: 38px; height: 38px; texture: avatar0 }
-                            text("赵云") { font-size: 13px; font-weight: 800; color: hero0_active ? $(gold) : $(ivory) }
-                        }
+                // Party switcher
+                row(
+                    y: 1px * party_dy,
+                    gap: 8px,
+                    anchor: .top_end,
+                    offset_x: -16px,
+                    offset_y: 14px,
+                ) {
+                    HeroCardButton &hero_btn_0(
+                        label: "赵云",
+                        portrait: avatar0,
+                        active: hero0_active,
+                    ) {
+                        on pick => emit hero_pick_0()
                     }
-                    base_button &hero_btn_1 {
-                        class: hero1_active ? "hero-card-active" : "hero-card"
-                        on press => emit hero_pick_1()
-                        row {
-                            align-items: "center"
-                            gap: 6px
-                            sprite { width: 38px; height: 38px; texture: avatar1 }
-                            text("吕布") { font-size: 13px; font-weight: 800; color: hero1_active ? $(gold) : $(ivory) }
-                        }
+                    HeroCardButton &hero_btn_1(
+                        label: "吕布",
+                        portrait: avatar1,
+                        active: hero1_active,
+                    ) {
+                        on pick => emit hero_pick_1()
                     }
-                    base_button &hero_btn_2 {
-                        class: hero2_active ? "hero-card-active" : "hero-card"
-                        on press => emit hero_pick_2()
-                        row {
-                            align-items: "center"
-                            gap: 6px
-                            sprite { width: 38px; height: 38px; texture: avatar2 }
-                            text("诸葛亮") { font-size: 12px; font-weight: 800; color: hero2_active ? $(gold) : $(ivory) }
-                        }
+                    HeroCardButton &hero_btn_2(
+                        label: "诸葛亮",
+                        portrait: avatar2,
+                        active: hero2_active,
+                        label_size: 12px,
+                    ) {
+                        on pick => emit hero_pick_2()
                     }
-                    base_button &hero_btn_3 {
-                        class: hero3_active ? "hero-card-active" : "hero-card"
-                        on press => emit hero_pick_3()
-                        row {
-                            align-items: "center"
-                            gap: 6px
-                            sprite { width: 38px; height: 38px; texture: avatar3 }
-                            text("貂蝉") { font-size: 13px; font-weight: 800; color: hero3_active ? $(gold) : $(ivory) }
-                        }
+                    HeroCardButton &hero_btn_3(
+                        label: "貂蝉",
+                        portrait: avatar3,
+                        active: hero3_active,
+                    ) {
+                        on pick => emit hero_pick_3()
                     }
                 }
-
-                // 4D. Bottom-Left Skewed Dark Context Quote & Key Hints
-                box {
-                    position: "absolute"
-                    inset-left: 0px
-                    inset-bottom: 0px
-                    width: 492px
-                    height: 86px
-                    translate-y: footer_dy
-                    bg: #0f0c16
-                    clip-path: polygon([0%, 0%], [95%, 10%], [100%, 100%], [0%, 100%])
-
-                    col {
-                        position: "absolute"
-                        inset-left: 22px
-                        inset-top: 18px
-                        gap: 8px
-
-                        text(footer_quote) {
-                            font-size: 15px
-                            font-weight: 800
-                            color: $(ivory)
-                        }
-                        text("↑↓ SELECT  |  ENTER 决定  |  Q/E 换将  |  R 重播  |  M/ESC 舆图") {
-                            font-size: 12px
-                            font-weight: 800
-                            color: #ec3f5c
-                        }
+                // Context quote and keyboard shortcuts
+                stack(w: 492px, h: 86px, y: 1px * footer_dy, bg: #0f0c16, anchor: .bottom_start) {
+                    col(gap: 8px, offset_x: 22px, offset_y: 18px) {
+                        text(footer_quote, font_size: 15px, font_weight: 800, color: $tk.ivory)
+                        text(
+                            "↑↓ SELECT  |  ENTER 决定  |  Q/E 换将  |  R 重播  |  M/ESC 舆图",
+                            font_size: 12px,
+                            font_weight: 800,
+                            color: #ec3f5c,
+                        )
                     }
                 }
-
-                // 4E. Bottom-Right Razor-Clean Tilted Crimson Nameplate (UNIFIED -6.8deg tilt for BOTH title & subtitle!)
-                box {
-                    position: "absolute"
-                    inset-right: 0px
-                    inset-bottom: 0px
-                    width: 540px
-                    height: 156px
-                    translate-x: nameplate_dx
-
-                    // Pure razor-clean crimson parallelogram (ZERO heavy black slab!)
-                    box {
-                        position: "absolute"
-                        inset-left: 0px
-                        inset-top: 0px
-                        width: 540px
-                        height: 156px
-                        bg: $(crimson)
-                        clip-path: polygon([4%, 42%], [100%, 0%], [99%, 100%], [7%, 100%])
-                        clip-children: true
-                        pointer-filter: "ignore-tree"
-
+                // Hero nameplate
+                stack(w: 540px, h: 156px, x: 1px * nameplate_dx, anchor: .bottom_end) {
+                    stack(w: 540px, h: 156px, bg: $tk.crimson, overflow: .clip, hit: .none) {
                         // Subtle transparent hero crest watermark inside crimson nameplate
-                        sprite {
-                            position: "absolute"
-                            inset-right: 16px
-                            inset-top: 6px
-                            width: 170px
-                            height: 170px
-                            opacity: 0.17
-                            texture: hero_crest_texture
-                        }
+                        image(
+                            hero_crest_texture,
+                            w: 170px,
+                            h: 170px,
+                            opacity: 0.17,
+                            anchor: .top_end,
+                            offset_x: -16px,
+                            offset_y: 6px,
+                            hit: .none,
+                        )
                     }
-
-                    // Unified -6.8deg tilt group: BOTH English name AND Chinese title rotate together cleanly!
-                    col {
-                        position: "absolute"
-                        inset-left: 44px
-                        inset-top: 52px
-                        rotation: -6.8deg
-                        gap: 2px
-                        pointer-filter: "ignore-tree"
-
-                        text(hero_en_name) {
-                            font-size: 50px
-                            font-weight: 900
-                            color: $(ivory)
-                            text-stroke-width: 2.4
-                            text-stroke-color: $(ink)
-                            text-shadow-offset-x: 3
-                            text-shadow-offset-y: 3
-                            text-shadow-color: $(ink)
-                        }
-                        text(hero_cn_title) {
-                            font-size: 15px
-                            font-weight: 800
-                            color: $(ivory)
-                        }
+                    col(rotate: -6.8deg, gap: 2px, hit: .none, offset_x: 44px, offset_y: 52px) {
+                        text(
+                            hero_en_name,
+                            font_size: 50px,
+                            font_weight: 900,
+                            color: $tk.ivory,
+                            text_outline: { width: 2.4px, color: $tk.ink },
+                            text_shadow: { offset_x: 3px, offset_y: 3px, color: $tk.ink, blur: 0px },
+                        )
+                        text(hero_cn_title, font_size: 15px, font_weight: 800, color: $tk.ivory)
                     }
-
-                    // Return to Overworld button
-                    base_button &return_map_btn {
-                        key: "return-map"
-                        class: "hud-btn"
-                        position: "absolute"
-                        inset-right: 14px
-                        inset-bottom: 12px
+                    MenuButton &return_map_btn(
+                        key: "return-map",
+                        a11y_label: "返回舆图",
+                        anchor: .bottom_end,
+                        offset_x: -14px,
+                        offset_y: -12px,
+                        skin: HudButton,
+                    ) {
                         on press => emit close_menu()
-                        text("返回舆图 / Esc") {
-                            font-size: 13px
-                            font-weight: 800
-                            color: $(ivory)
+                        fill {
+                            text(
+                                "返回舆图 / Esc",
+                                anchor: .center,
+                                font_size: 13px,
+                                font_weight: 800,
+                                color: $tk.ivory,
+                            )
                         }
                     }
                 }
             }
         }
-
-        // 5. Interactive Sub-Screens (01 兵装 / 02 战法 / 03 军备 / 04 武将)
-        if (show_subscreen) {
-            box {
-                position: "absolute"
-                inset-left: 0px
-                inset-top: 0px
-                width: 100%
-                height: 100%
-                pointer-filter: "ignore-self"
-
+        // Equipment, skills, items and status
+        if show_subscreen {
+            stack(w: .fill, h: .fill, hit: .passthrough) {
                 // Left Hero Showcase Column (Hero Crest + Inspect Key Art + Name Footer)
-                box {
-                    position: "absolute"
-                    inset-left: 0px
-                    inset-top: 0px
-                    width: 450px
-                    height: 100%
-                    pointer-filter: "ignore-tree"
-
-                    sprite {
-                        position: "absolute"
-                        inset-left: 70px
-                        inset-top: 120px
-                        width: 290px
-                        height: 290px
-                        opacity: 0.16
-                        texture: hero_crest_texture
-                    }
-
-                    sprite {
-                        position: "absolute"
-                        inset-left: 28px
-                        inset-top: 90px
-                        width: 400px
-                        height: 520px
-                        texture: hero_inspect_texture
-                        fit: "contain"
-                    }
-
+                stack(w: 450px, h: .fill, hit: .none) {
+                    image(
+                        hero_crest_texture,
+                        w: 290px,
+                        h: 290px,
+                        opacity: 0.16,
+                        offset_x: 70px,
+                        offset_y: 120px,
+                        hit: .none,
+                    )
+                    image(
+                        hero_inspect_texture,
+                        w: 400px,
+                        h: 520px,
+                        fit: .contain,
+                        offset_x: 28px,
+                        offset_y: 90px,
+                    )
                     // Top-left Sub-screen Title
-                    col {
-                        position: "absolute"
-                        inset-left: 24px
-                        inset-top: 16px
-                        rotation: -4deg
-                        z-index: 30
-                        gap: 0px
-
-                        text(sub_title_cn) {
-                            font-size: 46px
-                            font-weight: 900
-                            color: $(ivory)
-                            text-stroke-width: 2.2
-                            text-stroke-color: $(ink)
-                            text-shadow-offset-x: 3
-                            text-shadow-offset-y: 3
-                            text-shadow-color: $(ink)
-                        }
-                        text(sub_title_en) {
-                            font-size: 13px
-                            font-weight: 900
-                            letter-spacing: 3px
-                            color: $(gold)
-                            text-stroke-width: 1.5
-                            text-stroke-color: $(ink)
-                        }
+                    col(rotate: -4deg, z_index: 30, gap: 0px, offset_x: 24px, offset_y: 16px) {
+                        text(
+                            sub_title_cn,
+                            font_size: 46px,
+                            font_weight: 900,
+                            color: $tk.ivory,
+                            text_outline: { width: 2.2px, color: $tk.ink },
+                            text_shadow: { offset_x: 3px, offset_y: 3px, color: $tk.ink, blur: 0px },
+                        )
+                        text(
+                            sub_title_en,
+                            font_size: 13px,
+                            font_weight: 900,
+                            letter_spacing: 3px,
+                            color: $tk.gold,
+                            text_outline: { width: 1.5px, color: $tk.ink },
+                        )
                     }
-
                     // Bottom-left Hero Summary Strip
-                    box {
-                        position: "absolute"
-                        inset-left: 0px
-                        inset-bottom: 0px
-                        width: 400px
-                        height: 82px
-                        bg: #0f0b16
-                        clip-path: polygon([0%, 0%], [92%, 12%], [100%, 100%], [0%, 100%])
-
-                        col {
-                            position: "absolute"
-                            inset-left: 22px
-                            inset-top: 14px
-                            gap: 4px
-                            row {
-                                gap: 12px
-                                align-items: "center"
-                                text(hero_cn_name) { font-size: 24px; font-weight: 900; color: $(ivory) }
-                                text(hero_role) { font-size: 13px; font-weight: 800; color: $(gold) }
+                    stack(w: 400px, h: 82px, bg: #0f0b16, anchor: .bottom_start) {
+                        col(gap: 4px, offset_x: 22px, offset_y: 14px) {
+                            row(gap: 12px, align_y: .center) {
+                                text(
+                                    hero_cn_name,
+                                    font_size: 24px,
+                                    font_weight: 900,
+                                    color: $tk.ivory,
+                                )
+                                text(hero_role, font_size: 13px, font_weight: 800, color: $tk.gold)
                             }
-                            row {
-                                gap: 18px
-                                text(hero_hp_text) { font-size: 13px; font-weight: 800; color: #7ef2a6 }
-                                text(hero_sp_text) { font-size: 13px; font-weight: 800; color: #78c8ff }
+                            row(gap: 18px) {
+                                text(
+                                    hero_hp_text,
+                                    font_size: 13px,
+                                    font_weight: 800,
+                                    color: #7ef2a6,
+                                )
+                                text(
+                                    hero_sp_text,
+                                    font_size: 13px,
+                                    font_weight: 800,
+                                    color: #78c8ff,
+                                )
                             }
                         }
                     }
                 }
-
                 // Top-Right Sub-Screen Navigation Bar (4 Hero Switcher + Back Button)
-                row {
-                    position: "absolute"
-                    inset-right: 28px
-                    inset-top: 18px
-                    gap: 8px
-                    align-items: "center"
-
-                    base_button {
-                        class: hero0_active ? "hero-card-active" : "hero-card"
-                        on press => emit hero_pick_0()
-                        row { align-items: "center"; gap: 5px; sprite { width: 34px; height: 34px; texture: avatar0 }; text("赵云") { font-size: 12px; font-weight: 800; color: hero0_active ? $(gold) : $(ivory) } }
+                row(gap: 8px, align_y: .center, anchor: .top_end, offset_x: -28px, offset_y: 18px) {
+                    HeroCardButton(
+                        label: "赵云",
+                        portrait: avatar0,
+                        active: hero0_active,
+                        portrait_size: 34px,
+                        label_size: 12px,
+                    ) {
+                        on pick => emit hero_pick_0()
                     }
-                    base_button {
-                        class: hero1_active ? "hero-card-active" : "hero-card"
-                        on press => emit hero_pick_1()
-                        row { align-items: "center"; gap: 5px; sprite { width: 34px; height: 34px; texture: avatar1 }; text("吕布") { font-size: 12px; font-weight: 800; color: hero1_active ? $(gold) : $(ivory) } }
+                    HeroCardButton(
+                        label: "吕布",
+                        portrait: avatar1,
+                        active: hero1_active,
+                        portrait_size: 34px,
+                        label_size: 12px,
+                    ) {
+                        on pick => emit hero_pick_1()
                     }
-                    base_button {
-                        class: hero2_active ? "hero-card-active" : "hero-card"
-                        on press => emit hero_pick_2()
-                        row { align-items: "center"; gap: 5px; sprite { width: 34px; height: 34px; texture: avatar2 }; text("诸葛亮") { font-size: 11px; font-weight: 800; color: hero2_active ? $(gold) : $(ivory) } }
+                    HeroCardButton(
+                        label: "诸葛亮",
+                        portrait: avatar2,
+                        active: hero2_active,
+                        portrait_size: 34px,
+                        label_size: 11px,
+                    ) {
+                        on pick => emit hero_pick_2()
                     }
-                    base_button {
-                        class: hero3_active ? "hero-card-active" : "hero-card"
-                        on press => emit hero_pick_3()
-                        row { align-items: "center"; gap: 5px; sprite { width: 34px; height: 34px; texture: avatar3 }; text("貂蝉") { font-size: 12px; font-weight: 800; color: hero3_active ? $(gold) : $(ivory) } }
+                    HeroCardButton(
+                        label: "貂蝉",
+                        portrait: avatar3,
+                        active: hero3_active,
+                        portrait_size: 34px,
+                        label_size: 12px,
+                    ) {
+                        on pick => emit hero_pick_3()
                     }
-                    base_button &sub_back_btn {
-                        key: "sub-back"
-                        class: "hud-btn"
+                    MenuButton &sub_back_btn(
+                        key: "sub-back",
+                        a11y_label: "返回主菜单",
+                        skin: HudButton,
+                    ) {
                         on press => emit back_to_main()
-                        text("返回主菜单 [Esc]") { font-size: 13px; font-weight: 800; color: $(ivory) }
+                        fill {
+                            text(
+                                "返回主菜单 [Esc]",
+                                anchor: .center,
+                                font_size: 13px,
+                                font_weight: 800,
+                                color: $tk.ivory,
+                            )
+                        }
                     }
                 }
-
                 // Right Workspace Panel: Interactive List (Equip / Skills / Items) OR Warlord Dossier (Status)
-                col {
-                    position: "absolute"
-                    inset-left: 492px
-                    inset-top: 84px
-                    inset-right: 48px
-                    inset-bottom: 24px
-                    gap: 14px
-
-                    if (sub_is_status) {
+                col(gap: 14px, w: 100% - 540px, h: 100% - 108px, offset_x: 492px, offset_y: 84px) {
+                    if sub_is_status {
                         // 04 武将 — 5-Attribute Slanted Warlord Dossier
-                        box {
-                            width: 100%
-                            padding: 20px
-                            bg: #16101e
-                            border-width: 1
-                            border-color: #54283c
-                            clip-path: polygon([0%, 0%], [100%, 0%], [98%, 100%], [0%, 100%])
-
-                            col {
-                                gap: 10px
-                                text(hero_cn_title) { font-size: 20px; font-weight: 900; color: $(gold) }
-                                text(hero_bio) { font-size: 14px; font-weight: 600; color: $(ivory); wrap: true; line-height: 22px }
+                        frame(
+                            w: .fill,
+                            pad: 20px,
+                            bg: #16101e,
+                            border_width: 1px,
+                            border_color: #54283c,
+                        ) {
+                            col(gap: 10px) {
+                                text(
+                                    hero_cn_title,
+                                    font_size: 20px,
+                                    font_weight: 900,
+                                    color: $tk.gold,
+                                )
+                                text(
+                                    hero_bio,
+                                    font_size: 14px,
+                                    font_weight: 600,
+                                    color: $tk.ivory,
+                                    line_height: 1.571x,
+                                )
                             }
                         }
-
                         // HP & SP Bars
-                        row {
-                            width: 100%
-                            gap: 16px
-                            col {
-                                flex-grow: 1
-                                gap: 6px
-                                text(hero_hp_text) { font-size: 14px; font-weight: 800; color: #7ef2a6 }
-                                box {
-                                    width: 100%; height: 14px; bg: #24192b; skew-x: -16deg
-                                    box { width: hero_hp_bar; height: 100%; bg: #38d97c }
+                        row(w: .fill, gap: 16px) {
+                            col(gap: 6px, w: 1fr) {
+                                text(
+                                    hero_hp_text,
+                                    font_size: 14px,
+                                    font_weight: 800,
+                                    color: #7ef2a6,
+                                )
+                                frame(w: .fill, h: 14px, bg: #24192b) {
+                                    frame(w: hero_hp_bar, h: 100%, bg: #38d97c)
                                 }
                             }
-                            col {
-                                flex-grow: 1
-                                gap: 6px
-                                text(hero_sp_text) { font-size: 14px; font-weight: 800; color: #78c8ff }
-                                box {
-                                    width: 100%; height: 14px; bg: #24192b; skew-x: -16deg
-                                    box { width: hero_sp_bar; height: 100%; bg: #48a9ff }
+                            col(gap: 6px, w: 1fr) {
+                                text(
+                                    hero_sp_text,
+                                    font_size: 14px,
+                                    font_weight: 800,
+                                    color: #78c8ff,
+                                )
+                                frame(w: .fill, h: 14px, bg: #24192b) {
+                                    frame(w: hero_sp_bar, h: 100%, bg: #48a9ff)
                                 }
                             }
                         }
-
                         // 5 Warlord Attributes (武力 / 统帅 / 智力 / 速度 / 魅力)
-                        col {
-                            width: 100%
-                            gap: 12px
-                            padding: 18px
-                            bg: #130d1b
-                            border-width: 1
-                            border-color: #462436
-
-                            row { align-items: "center"; gap: 14px; text("武力  STR") { width: 92px; font-size: 14px; font-weight: 800; color: $(gold) }; box { flex-grow: 1; height: 14px; bg: #26182c; skew-x: -16deg; box { width: stat0_bar; height: 100%; bg: $(crimson) } }; text(stat0_val) { width: 40px; font-size: 16px; font-weight: 900; text-align: "right" } }
-                            row { align-items: "center"; gap: 14px; text("统帅  LDR") { width: 92px; font-size: 14px; font-weight: 800; color: $(gold) }; box { flex-grow: 1; height: 14px; bg: #26182c; skew-x: -16deg; box { width: stat1_bar; height: 100%; bg: #e84b3c } }; text(stat1_val) { width: 40px; font-size: 16px; font-weight: 900; text-align: "right" } }
-                            row { align-items: "center"; gap: 14px; text("智力  INT") { width: 92px; font-size: 14px; font-weight: 800; color: $(gold) }; box { flex-grow: 1; height: 14px; bg: #26182c; skew-x: -16deg; box { width: stat2_bar; height: 100%; bg: #4ea8ff } }; text(stat2_val) { width: 40px; font-size: 16px; font-weight: 900; text-align: "right" } }
-                            row { align-items: "center"; gap: 14px; text("速度  AGI") { width: 92px; font-size: 14px; font-weight: 800; color: $(gold) }; box { flex-grow: 1; height: 14px; bg: #26182c; skew-x: -16deg; box { width: stat3_bar; height: 100%; bg: #3cd69b } }; text(stat3_val) { width: 40px; font-size: 16px; font-weight: 900; text-align: "right" } }
-                            row { align-items: "center"; gap: 14px; text("魅力  CHA") { width: 92px; font-size: 14px; font-weight: 800; color: $(gold) }; box { flex-grow: 1; height: 14px; bg: #26182c; skew-x: -16deg; box { width: stat4_bar; height: 100%; bg: $(gold) } }; text(stat4_val) { width: 40px; font-size: 16px; font-weight: 900; text-align: "right" } }
+                        col(
+                            w: .fill,
+                            gap: 12px,
+                            pad: 18px,
+                            bg: #130d1b,
+                            border_width: 1px,
+                            border_color: #462436,
+                        ) {
+                            StatMeter(
+                                label: "武力  STR",
+                                value: stat0_val,
+                                bar: stat0_bar,
+                                ink: $tk.crimson,
+                            )
+                            StatMeter(
+                                label: "统帅  LDR",
+                                value: stat1_val,
+                                bar: stat1_bar,
+                                ink: #e84b3c,
+                            )
+                            StatMeter(
+                                label: "智力  INT",
+                                value: stat2_val,
+                                bar: stat2_bar,
+                                ink: #4ea8ff,
+                            )
+                            StatMeter(
+                                label: "速度  AGI",
+                                value: stat3_val,
+                                bar: stat3_bar,
+                                ink: #3cd69b,
+                            )
+                            StatMeter(
+                                label: "魅力  CHA",
+                                value: stat4_val,
+                                bar: stat4_bar,
+                                ink: $tk.gold,
+                            )
                         }
                     } else {
                         // 01 兵装 / 02 战法 / 03 军备 — 4 Interactive P5R Rows
-                        base_button {
-                            class: row0_selected ? "sub-row-active" : "sub-row"
-                            on press => emit sub_pick_0()
-                            row {
-                                width: 100%; align-items: "center"; gap: 14px
-                                sprite { width: 40px; height: 40px; texture: row0_icon }
-                                col {
-                                    flex-grow: 1; gap: 3px
-                                    text(row0_name) { font-size: 20px; font-weight: 900; color: row0_selected ? $(ink) : $(ivory) }
-                                    text(row0_desc) { font-size: 13px; font-weight: 600; color: row0_selected ? #3c2b35 : $(sub-muted) }
-                                }
-                                text(row0_meta) { font-size: 14px; font-weight: 900; color: row0_selected ? $(crimson) : $(gold) }
-                                if (row0_equipped) {
-                                    sprite { width: 34px; height: 34px; texture: stamp_texture }
-                                }
-                            }
+                        SubMenuRow(
+                            label: row0_name,
+                            meta: row0_meta,
+                            description: row0_desc,
+                            icon: row0_icon,
+                            active: row0_selected,
+                            equipped: row0_equipped,
+                        ) {
+                            on pick => emit sub_pick_0()
                         }
-
-                        base_button {
-                            class: row1_selected ? "sub-row-active" : "sub-row"
-                            on press => emit sub_pick_1()
-                            row {
-                                width: 100%; align-items: "center"; gap: 14px
-                                sprite { width: 40px; height: 40px; texture: row1_icon }
-                                col {
-                                    flex-grow: 1; gap: 3px
-                                    text(row1_name) { font-size: 20px; font-weight: 900; color: row1_selected ? $(ink) : $(ivory) }
-                                    text(row1_desc) { font-size: 13px; font-weight: 600; color: row1_selected ? #3c2b35 : $(sub-muted) }
-                                }
-                                text(row1_meta) { font-size: 14px; font-weight: 900; color: row1_selected ? $(crimson) : $(gold) }
-                                if (row1_equipped) {
-                                    sprite { width: 34px; height: 34px; texture: stamp_texture }
-                                }
-                            }
+                        SubMenuRow(
+                            label: row1_name,
+                            meta: row1_meta,
+                            description: row1_desc,
+                            icon: row1_icon,
+                            active: row1_selected,
+                            equipped: row1_equipped,
+                        ) {
+                            on pick => emit sub_pick_1()
                         }
-
-                        base_button {
-                            class: row2_selected ? "sub-row-active" : "sub-row"
-                            on press => emit sub_pick_2()
-                            row {
-                                width: 100%; align-items: "center"; gap: 14px
-                                sprite { width: 40px; height: 40px; texture: row2_icon }
-                                col {
-                                    flex-grow: 1; gap: 3px
-                                    text(row2_name) { font-size: 20px; font-weight: 900; color: row2_selected ? $(ink) : $(ivory) }
-                                    text(row2_desc) { font-size: 13px; font-weight: 600; color: row2_selected ? #3c2b35 : $(sub-muted) }
-                                }
-                                text(row2_meta) { font-size: 14px; font-weight: 900; color: row2_selected ? $(crimson) : $(gold) }
-                                if (row2_equipped) {
-                                    sprite { width: 34px; height: 34px; texture: stamp_texture }
-                                }
-                            }
+                        SubMenuRow(
+                            label: row2_name,
+                            meta: row2_meta,
+                            description: row2_desc,
+                            icon: row2_icon,
+                            active: row2_selected,
+                            equipped: row2_equipped,
+                        ) {
+                            on pick => emit sub_pick_2()
                         }
-
-                        base_button {
-                            class: row3_selected ? "sub-row-active" : "sub-row"
-                            on press => emit sub_pick_3()
-                            row {
-                                width: 100%; align-items: "center"; gap: 14px
-                                sprite { width: 40px; height: 40px; texture: row3_icon }
-                                col {
-                                    flex-grow: 1; gap: 3px
-                                    text(row3_name) { font-size: 20px; font-weight: 900; color: row3_selected ? $(ink) : $(ivory) }
-                                    text(row3_desc) { font-size: 13px; font-weight: 600; color: row3_selected ? #3c2b35 : $(sub-muted) }
-                                }
-                                text(row3_meta) { font-size: 14px; font-weight: 900; color: row3_selected ? $(crimson) : $(gold) }
-                                if (row3_equipped) {
-                                    sprite { width: 34px; height: 34px; texture: stamp_texture }
-                                }
-                            }
+                        SubMenuRow(
+                            label: row3_name,
+                            meta: row3_meta,
+                            description: row3_desc,
+                            icon: row3_icon,
+                            active: row3_selected,
+                            equipped: row3_equipped,
+                        ) {
+                            on pick => emit sub_pick_3()
                         }
-
                         // Action Footer Bar inside Sub-screen
-                        row {
-                            width: 100%
-                            height: 54px
-                            bg: #130d1b
-                            border-width: 1
-                            border-color: #462436
-                            padding-left: 16px
-                            padding-right: 14px
-                            align-items: "center"
-                            justify-content: "space-between"
-
-                            col {
-                                gap: 2px
-                                text(stat_delta_hint) { font-size: 14px; font-weight: 800; color: $(gold) }
-                                text(sub_notice) { font-size: 12px; font-weight: 700; color: $(sub-muted) }
+                        row(
+                            w: .fill,
+                            h: 54px,
+                            bg: #130d1b,
+                            border_width: 1px,
+                            border_color: #462436,
+                            pad_start: 16px,
+                            pad_end: 14px,
+                            align_y: .center,
+                            align_x: .space_between,
+                        ) {
+                            col(gap: 2px) {
+                                text(
+                                    stat_delta_hint,
+                                    font_size: 14px,
+                                    font_weight: 800,
+                                    color: $tk.gold,
+                                )
+                                text(
+                                    sub_notice,
+                                    font_size: 12px,
+                                    font_weight: 700,
+                                    color: $tk.sub_muted,
+                                )
                             }
-
-                            base_button &sub_confirm_btn {
-                                key: "sub-confirm"
-                                width: 158px
-                                height: 38px
-                                bg: $(crimson)
-                                border-width: 1
-                                border-color: $(ivory)
-                                align-items: "center"
-                                justify-content: "center"
-                                clip-path: polygon([6%, 0%], [100%, 0%], [94%, 100%], [0%, 100%])
+                            MenuButton &sub_confirm_btn(
+                                key: "sub-confirm",
+                                w: 158px,
+                                h: 38px,
+                                bg: $tk.crimson,
+                                border_width: 1px,
+                                border_color: $tk.ivory,
+                                align_y: .center,
+                                align_x: .center,
+                                a11y_label: sub_is_equip ? "换装" : (sub_is_skills ? "演武演示" : "使用军备"),
+                            ) {
                                 on press => emit sub_confirm()
-
-                                text(sub_is_equip ? "换装 [Enter]" : (sub_is_skills ? "演武演示 [Enter]" : "使用军备 [Enter]")) {
-                                    font-size: 14px
-                                    font-weight: 900
-                                    color: $(ivory)
+                                fill {
+                                    text(
+                                        sub_is_equip ? "换装 [Enter]" : (
+                                            sub_is_skills ? "演武演示 [Enter]" : "使用军备 [Enter]"
+                                        ),
+                                        anchor: .center,
+                                        font_size: 14px,
+                                        font_weight: 900,
+                                        color: $tk.ivory,
+                                    )
                                 }
                             }
                         }
@@ -1096,26 +1037,22 @@ export template ThreeKingdomsMenu {
                 }
             }
         }
-
-        // 6. Optional Slow-Mo Review Badge (toggled via [S])
-        if (slowmo_badge != "") {
-            box {
-                position: "absolute"
-                inset-left: 16px
-                inset-bottom: 92px
-                bg: #0f0b14
-                border-width: 1
-                border-color: $(gold)
-                padding-left: 10px
-                padding-right: 10px
-                padding-top: 4px
-                padding-bottom: 4px
-                pointer-filter: "ignore-tree"
-                text(slowmo_badge) {
-                    font-size: 12px
-                    font-weight: 800
-                    color: $(gold)
-                }
+        // Slow-motion indicator
+        if slowmo_badge != "" {
+            frame(
+                bg: #0f0b14,
+                border_width: 1px,
+                border_color: $tk.gold,
+                pad_start: 10px,
+                pad_end: 10px,
+                pad_top: 4px,
+                pad_bottom: 4px,
+                hit: .none,
+                anchor: .bottom_start,
+                offset_x: 16px,
+                offset_y: -92px,
+            ) {
+                text(slowmo_badge, font_size: 12px, font_weight: 800, color: $tk.gold)
             }
         }
     }
