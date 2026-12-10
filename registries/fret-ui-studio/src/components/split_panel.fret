@@ -1,0 +1,59 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+export enum SplitOrientation { Horizontal, Vertical }
+
+skin SplitHandleSkin {
+    bg: $StudioTokens.border.separator
+    border: { width: 1px, color: $StudioTokens.border.separator }
+    @transition(prop: .bg, duration: 90ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $StudioTokens.border.control }
+    when (.pressed || .active) && !.disabled {
+        bg: $StudioTokens.accent.active
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+}
+
+export component SplitPanel(
+    inout value: Number = 0.5,
+    reset_ratio: Number = 0.5,
+    orientation: SplitOrientation = .Horizontal,
+    min_first: Number = 0,
+    min_second: Number = 0,
+    max_first: Number? = null,
+    max_second: Number? = null,
+    label: String = "Resize panes",
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::SplitPane {
+    let vertical = orientation == .Vertical
+
+    flow &split(
+        w: 1fr,
+        h: 1fr,
+        ...root,
+        dir: vertical ? .col : .row,
+        wrap: false,
+        orientation: vertical ? .vertical : .horizontal,
+        value <=>? value,
+        reset_ratio: reset_ratio,
+        min_first: min_first,
+        min_second: min_second,
+        max_first: max_first,
+        max_second: max_second,
+    ) {
+        col(w: 1fr, h: 1fr, overflow: .clip) as export part first: Skin<Paint> {
+            slot first
+        }
+        frame(
+            w: vertical ? 1fr : 6dp,
+            h: vertical ? 6dp : 1fr,
+            cursor: vertical ? .row_resize : .col_resize,
+            a11y_label: label,
+            skin: SplitHandleSkin,
+        ) as export part handle: Skin<Paint> {}
+        col(w: 1fr, h: 1fr, overflow: .clip) as export part second: Skin<Paint> {
+            slot second
+        }
+    }
+}

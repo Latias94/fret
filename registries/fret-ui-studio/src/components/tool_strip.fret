@@ -1,0 +1,122 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+export struct ToolItem {
+    id: RowKey
+    label: String
+    icon: AssetRef<Icon>?
+    shortcut: String?
+    checked: Bool?
+    disabled: Bool = false
+}
+
+skin ToolItemSkin(selected: Bool = false) {
+    w: clamp($StudioDensityTokens.density.chrome, .fit, 200dp)
+    h: clamp($StudioDensityTokens.density.chrome, .fit, 56dp)
+    pad_start: $StudioTokens.space.sm
+    pad_end: $StudioTokens.space.sm
+    gap: $StudioTokens.space.xs
+    radius: $StudioTokens.radius.xs
+    bg: $StudioTokens.surface.frame
+    color: $StudioTokens.text.secondary
+    when selected {
+        bg: $StudioTokens.accent.subtle
+        color: $StudioTokens.accent.text
+    }
+    when .hover && !.disabled && !selected { bg: $StudioTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $StudioTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+    when .disabled { color: $StudioTokens.text.disabled }
+}
+
+component ToolCaption(item: ToolItem) {
+    if let icon = item.icon {
+        icon(icon, size: 14dp, a11y: .decorative) as part glyph: Skin<Paint>
+    }
+    text(item.label, truncate: true, selectable: false)
+    if let shortcut = item.shortcut {
+        text(shortcut, color: $StudioTokens.text.muted, selectable: false)
+    }
+}
+
+component ToolButton(item: ToolItem, selected: Bool, ...root: Props<Layout, Paint, A11y>) wraps headless::Button {
+    event activate()
+
+    row(
+        w: .fit,
+        align_y: .center,
+        item_key: item.id,
+        skin: ToolItemSkin(selected: selected),
+        ...root,
+        disabled: item.disabled,
+        a11y_label: item.label,
+        a11y_keyshortcuts: item.shortcut,
+    ) as export part trigger: Skin<Paint> {
+        on press => emit self::activate()
+        ToolCaption(item: item)
+    }
+}
+
+component ToolToggle(
+    item: ToolItem,
+    selected: Bool,
+    checked: Bool,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Toggle {
+    event activate()
+
+    col(w: .fit, ...root, item_key: item.id, value: checked, disabled: item.disabled) {
+        on change => emit self::activate()
+        row(
+            w: .fit,
+            align_y: .center,
+            skin: ToolItemSkin(selected: selected || checked),
+            a11y_label: item.label,
+            a11y_keyshortcuts: item.shortcut,
+        ) as export part trigger: Skin<Paint> {
+            ToolCaption(item: item)
+        }
+    }
+}
+
+export component ToolStrip(
+    label: String = "Viewport tools",
+    tools: List<ToolItem> = [],
+    active_key: RowKey? = null,
+    vertical: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Toolbar {
+    event activate(RowKey)
+
+    col &toolbar(
+        w: 1fr,
+        h: .fit,
+        gap: $StudioTokens.space.xs,
+        a11y_label: label,
+        ...root,
+        orientation: vertical ? .vertical : .horizontal,
+    ) as export part toolbar: Skin<Layout, Paint, A11y> {
+        flow(w: 1fr, h: .fit, dir: vertical ? .col : .row, wrap: true, gap: $StudioTokens.space.xs)
+            as export part tools: Skin<Layout> {
+            for item in tools key item.id {
+                let selected = item.id == active_key
+                if let checked = item.checked {
+                    ToolToggle(item: item, selected: selected, checked: checked)
+                        as part item = trigger: Skin<Paint> {
+                        on activate => emit self::activate(item.id)
+                    }
+                } else {
+                    ToolButton(item: item, selected: selected) as part item = trigger: Skin<Paint> {
+                        on activate => emit self::activate(item.id)
+                    }
+                }
+            }
+        }
+        slot trailing
+    }
+}

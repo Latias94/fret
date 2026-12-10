@@ -1,0 +1,39 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { MenuItem, MenuCheckRequest, StudioBarMenu } from "./context_menu.fret"
+
+export component MenuBar(
+    label: String = "Main menu",
+    group: String = "studio_menu_bar",
+    menus: List<MenuItem> = [],
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::MenuBar {
+    event select(key: RowKey)
+    event check(request: MenuCheckRequest)
+
+    flow(
+        w: 1fr,
+        h: clamp($StudioDensityTokens.density.chrome, .fit, 112dp),
+        wrap: true,
+        align_y: .center,
+        pad_x: $StudioTokens.space.sm,
+        gap: $StudioTokens.space.xs,
+        bg: $StudioTokens.surface.frame,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        border_bottom_width: 1px,
+        border_bottom_color: $StudioTokens.border.subtle,
+        ...root,
+        a11y_label: label,
+    ) as export part menu_bar: Skin<Paint> {
+        for item in menus key item.id {
+            StudioBarMenu(item: item, menu_group: group) as part entry {
+                on select(key) => emit self::select(key)
+                on check(request) => emit self::check(request)
+            }
+        }
+    }
+}

@@ -1,0 +1,168 @@
+@fret(1)
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { IconButton, StudioButtonSkin, StudioSelectionSkin } from "./icon_button.fret"
+
+import { StudioInputSkin } from "./scrub_number.fret"
+
+export(package) skin StudioPopupSkin {
+    bg: $StudioTokens.surface.overlay
+    color: $StudioTokens.text.primary
+    text_style: $StudioTokens.font.body
+    radius: $StudioTokens.radius.lg
+    border: { width: 1px, color: $StudioTokens.border.control }
+    pad: $StudioTokens.space.sm
+    gap: $StudioTokens.space.sm
+}
+
+export struct AssetPickerItem {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+}
+
+export component AssetPickerRow(
+    row_key: RowKey = 0u64,
+    label: String = "Asset",
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: StudioSelectionSkin,
+        ...root,
+        item_key: row_key,
+        disabled: disabled,
+        a11y_label: label,
+    ) as export part item: Skin<Paint> {
+        text(label, w: 1fr, truncate: true, selectable: false)
+            as export part label: Skin<Paint, Typography>
+    }
+}
+
+export(package) component AssetPickerPoolRow() {
+    state row_key: RowKey = 0u64
+    state label: String = ""
+
+    AssetPickerRow(row_key: row_key, label: label) as export part item = item: Skin<Paint> {
+        export part label = label: Skin<Paint, Typography>
+    }
+}
+
+component AssetPickerResults(windowed: Bool, hidden: Bool) wraps headless::TreeView {
+    event activate(key: RowKey)
+
+    col &asset_picker_results(
+        w: 1fr,
+        key: "asset_picker_results",
+        display: hidden ? .none : .auto,
+        row_template: windowed ? "AssetPickerPoolRow" : null,
+        row_height: $StudioDensityTokens.density.row,
+        indentation: 0,
+        selection_mode: .single,
+        activate_on_click: true,
+        a11y_label: "Matching assets",
+    ) {
+        when .focus_visible {
+            outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus }
+        }
+        scroll_view(w: 1fr, h: clamp(32dp, .fit, 168dp), axis: .y, focusable: false)
+            as export part viewport: Skin<Layout, Paint> {
+            if windowed {
+                host_slot &asset_picker_content(w: 1fr, h: .fit, key: "asset-picker-content")
+                    as export part content: Skin<Layout, Paint>
+            }
+            slot
+        }
+    }
+}
+
+export component AssetPickerPopover(
+    inout open: Bool = false,
+    inout query: String = "",
+    items: List<AssetPickerItem>? = null,
+    empty: Bool = false,
+    label: String = "Asset",
+    reference: String = "",
+    can_clear: Bool = true,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Popover {
+    event open()
+    event dismiss()
+    event pick(key: RowKey)
+    event clear()
+    event search(query: String)
+
+    col(w: 1fr, ...root, open <=>? open) {
+        row(w: 1fr, align_y: .center, skin: StudioButtonSkin, a11y_label: f"Choose {label}")
+            as export part trigger: Skin<Paint> {
+            on press => emit self::open()
+            slot trigger {
+                Icon(glyph: $Icons.folder, size: 14dp, a11y: .decorative)
+                text(
+                    reference == "" ? f"Choose {label}…" : reference,
+                    w: 1fr,
+                    truncate: true,
+                    selectable: false,
+                )
+            }
+        }
+        col(
+            w: 288dp,
+            h: clamp(0dp, .fit, 264dp),
+            skin: StudioPopupSkin,
+            a11y_label: f"Choose {label}",
+            key: "asset-picker-panel",
+        ) as export part content: Skin<Paint> {
+            on dismiss => emit self::dismiss()
+            row(w: 1fr, gap: $StudioTokens.space.sm, align_y: .center) {
+                text_input(
+                    w: 1fr,
+                    skin: StudioInputSkin,
+                    value <=>? query using .change,
+                    a11y_label: "Search assets",
+                    placeholder: "Search assets…",
+                ) as export part search: Skin<Paint, Typography> {
+                    on change => emit self::search(query)
+                }
+                IconButton(label: f"Clear {label}", icon: $Icons.close, disabled: !can_clear) {
+                    on activate => emit self::clear()
+                }
+            }
+            if empty {
+                text(
+                    "No matching assets",
+                    color: $StudioTokens.text.secondary,
+                    selectable: false,
+                    a11y_role: .status,
+                    a11y_live: .polite,
+                )
+            }
+            AssetPickerResults(windowed: items == null, hidden: empty)
+                as export part results = content: Skin<Layout, Paint> {
+                on activate(key) => {
+                    emit write_intent(open, false)
+                    emit self::pick(key)
+                }
+                fill {
+                    slot results {
+                        if let inline_items = items {
+                            for item in inline_items key item.id {
+                                AssetPickerRow(
+                                    row_key: item.id,
+                                    label: item.label,
+                                    disabled: item.disabled,
+                                ) as part item = item
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

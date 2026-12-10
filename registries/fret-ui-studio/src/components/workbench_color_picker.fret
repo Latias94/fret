@@ -1,0 +1,152 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioAction } from "./icon_button.fret"
+
+import {
+    ColorChannel,
+    ColorPickerPopover,
+    ColorPickerSwatches,
+    ColorPickerView,
+    ColorPlaneMode,
+    ColorReadout,
+} from "./color_picker_popover.fret"
+
+export component WorkbenchColorPicker(
+    color: Color? = null,
+    label: String = "Color",
+    inout picker_view: ColorPickerView = {},
+    confirmed_view: ColorPickerView? = null,
+    inout swatches: ColorPickerSwatches = {},
+    inout open: Bool = false,
+    inout hex: String,
+    read_only: Bool = false,
+    disabled: Bool = false,
+    mixed: Bool = false,
+    row: RowKey? = null,
+    sample_scope: String? = null,
+    reason: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event open(row: RowKey?)
+    event dismiss()
+    event preview(color: Color)
+    event commit(color: Color)
+    event plane_mode_change(mode: ColorPlaneMode)
+    event readout_change(mode: ColorReadout)
+    event channel_change(channel: ColorChannel, value: Number)
+    event hex_change(hex: String)
+    event save_swatch()
+    event eyedropper()
+    event cancel_eyedropper()
+    event choose(color: Color)
+
+    let locked = read_only || disabled
+    let view = confirmed_view ?? picker_view
+
+    ColorPickerPopover(
+        open <=>? open,
+        hex <=>? hex,
+        label: label,
+        reason: reason,
+        picker_view <=>? picker_view,
+        confirmed_view: confirmed_view,
+        swatches <=>? swatches,
+        sample_scope: sample_scope,
+        disabled: disabled,
+        read_only: read_only,
+        mixed: mixed,
+        hdr: true,
+        ...root,
+    ) as export part panel = content: Skin<Paint> {
+        export part trigger = trigger: Skin<Paint>
+        export part plane = plane: Skin<Paint>
+        export part hex = hex: Skin<Paint, Typography>
+        on open => emit self::open(row)
+        on dismiss => emit self::dismiss()
+        on preview(color) => emit self::preview(color)
+        on commit(color) => emit self::commit(color)
+        on channel_change(channel, value) => emit self::channel_change(channel, value)
+        on hex_change(value) => emit self::hex_change(value)
+        on save_swatch => emit self::save_swatch()
+        on eyedropper => emit self::eyedropper()
+        on cancel_eyedropper => emit self::cancel_eyedropper()
+        on saved_swatch(color) => {
+            emit self::choose(color)
+            emit self::commit(color)
+        }
+        on recent_swatch(color) => {
+            emit self::choose(color)
+            emit self::commit(color)
+        }
+        fill trigger {
+            slot trigger {
+                frame(
+                    w: 24dp,
+                    h: 14dp,
+                    bg: color ?? $StudioTokens.accent.primary,
+                    radius: $StudioTokens.radius.xs,
+                    border: { width: 1px, color: $StudioTokens.border.control },
+                    hit: .none,
+                    a11y: .decorative,
+                ) {}
+                text(
+                    mixed ? "Mixed colors" : "Edit color",
+                    w: 1fr,
+                    truncate: true,
+                    selectable: false,
+                )
+                text(
+                    f"{view.ev:.1} EV",
+                    color: $StudioTokens.signal.hdr.accent,
+                    font_numeric: .tabular,
+                    direction: .ltr,
+                    selectable: false,
+                )
+            }
+        }
+        fill plane {
+            slot plane
+        }
+        fill tools(view: view) {
+            flow(w: 1fr, wrap: true, align_y: .center, gap: $StudioTokens.space.xs) {
+                StudioAction(
+                    label: "HSV",
+                    disabled: locked,
+                    bg: view.plane_mode == 0.0 ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
+                ) {
+                    on activate => emit self::plane_mode_change(.Hsv)
+                }
+                StudioAction(
+                    label: "OKHSL",
+                    disabled: locked,
+                    bg: view.plane_mode == 1.0 ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
+                ) {
+                    on activate => emit self::plane_mode_change(.Okhsl)
+                }
+                StudioAction(
+                    label: "Linear",
+                    disabled: locked,
+                    bg: view.readout == "linear" ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
+                ) {
+                    on activate => emit self::readout_change(.Linear)
+                }
+                StudioAction(
+                    label: "sRGB",
+                    disabled: locked,
+                    bg: view.readout == "srgb" ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
+                ) {
+                    on activate => emit self::readout_change(.Srgb)
+                }
+                StudioAction(
+                    label: "Hex",
+                    disabled: locked,
+                    bg: view.readout == "hex" ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
+                ) {
+                    on activate => emit self::readout_change(.Hex)
+                }
+                slot actions(chosen: view.linear, locked: locked)
+            }
+        }
+    }
+}
