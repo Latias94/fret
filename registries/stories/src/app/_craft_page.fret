@@ -1,0 +1,236 @@
+@fret(1)
+import "@fret_ui/app" as app
+
+import {
+    GalleryCopySkin,
+    GalleryHeading,
+    GalleryMonoSkin,
+    GalleryNoteSkin,
+    GalleryPageSkin,
+} from "./_page_styles.fret"
+
+extern readonly workspace_tab_items: List<app::TabItem>? = "gallery.tabs"
+
+extern readonly export_option_items: List<app::AccordionItem>? = "gallery.accordion"
+
+extern readonly workspace_menu_items: List<app::MenuItem>? = "gallery.menu_items"
+
+extern readonly motion_playing: Bool? = "showcase.motion_playing"
+
+extern readonly motion_ms: Int? = "showcase.motion_ms"
+
+extern readonly motion_progress: Number? = "showcase.motion_progress"
+
+extern readonly motion_target: Number? = "showcase.motion_target"
+
+action gallery_menu_select(RowKey) = "gallery.menu.select"
+
+action gallery_toast_preview() = "gallery.toast.preview"
+
+action gallery_motion_play() = "gallery.motion.play"
+
+action gallery_motion_reverse() = "gallery.motion.reverse"
+
+action gallery_motion_step() = "gallery.motion.step"
+
+action gallery_motion_sample(String) = "gallery.motion.sample"
+
+const default_tabs: List<app::TabItem> = [
+    { id: 1u64, label: "Overview", content: "Review workspace settings." },
+    { id: 2u64, label: "Output", content: "Review export options." },
+]
+
+const default_accordion: List<app::AccordionItem> = [
+    { id: 3u64, label: "Preview", content: "Export the approved preview." },
+    { id: 4u64, label: "Metadata", content: "Include the current project metadata." },
+]
+
+const default_menu: List<app::MenuItem> = [
+    { id: 1u64, label: "Duplicate", shortcut: "D" },
+    { id: 2u64, separator: true },
+    { id: 3u64, label: "Include grid", default_checked: false },
+    { id: 4u64, label: "Export", items: [{ id: 5u64, label: "PNG" }, { id: 6u64, label: "JPEG" }] },
+    { id: 7u64, label: "Archive", disabled: true },
+]
+
+export component CraftPage() {
+    state draft_open: Bool = false
+    state sheet_open: Bool = false
+    state drawer_open: Bool = false
+    state details_open: Bool = false
+    state menu_selection: RowKey? = 4u64
+    state workspace_tab: RowKey? = 1u64
+    state accordion_expanded: RowKey? = 3u64
+    state transfer_active: Bool = false
+    state include_metadata: Bool = true
+    col &craft_page(key: "craft_page", skin: GalleryPageSkin) {
+        GalleryHeading(
+            title: "Control craft and overlays",
+            description: "Compare control sizes and inspect overlay transitions at a fixed time.",
+        )
+        flow(wrap: true, w: 100%, gap: $app::AppTokens.space.lg, align_y: .start) {
+            col(w: clamp(370dp, 1.35fr, 740dp), gap: $app::AppTokens.space.md) {
+                app::CardFrame &state_board(title: "Control states") {
+                    row(w: 100%, gap: $app::AppTokens.space.lg, align_y: .start) {
+                        DensitySample &density_28(size: .Sm, label: "28 px")
+                        DensitySample &density_32(size: .Md, label: "32 px")
+                        DensitySample &density_36(size: .Lg, label: "36 px")
+                    }
+                }
+                app::Card &disclosure_card(title: "Disclosure and feedback") {
+                    app::Tabs &workspace_tabs(
+                        items: workspace_tab_items ?? default_tabs,
+                        selected <=> workspace_tab,
+                    )
+                    app::Accordion::<RowKey?> &export_options(
+                        items: export_option_items ?? default_accordion,
+                        expanded <=> accordion_expanded,
+                    )
+                    app::Collapsible &more_details(
+                        open <=> details_open,
+                        label: "Color management",
+                    ) {
+                        text(
+                            "Exports use the current display profile.",
+                            skin: GalleryNoteSkin,
+                            selectable: true,
+                        )
+                    }
+                    app::ProgressBar(label: "Preview export", value: 64.0)
+                    app::Meter(label: "Preview cache", value: 72.0)
+                    app::Switch &transfer_activity(
+                        label: "Show transfer activity",
+                        checked <=> transfer_active,
+                    )
+                    if transfer_active {
+                        app::Spinner(label: "Preparing preview", show_label: true)
+                    }
+                }
+            }
+            col(w: clamp(300dp, 1fr, 540dp), gap: $app::AppTokens.space.md) {
+                app::CardFrame &overlay_lab(title: "Overlay lab") {
+                    flow(wrap: true, align_y: .center, gap: $app::AppTokens.space.sm) {
+                        app::Popover &draft_popover(
+                            open <=> draft_open,
+                            trigger_label: "Draft details",
+                            title: "Live draft",
+                            description: "Edits stay in this workspace until you export.",
+                        )
+                        app::Tooltip &preview_help(
+                            trigger_label: "Preview help",
+                            message: "Changes appear in the next preview.",
+                        )
+                    }
+                    app::Menu &workspace_menu(
+                        title: "Workspace actions",
+                        trigger_label: "Actions",
+                        items: workspace_menu_items ?? default_menu,
+                        selected: menu_selection,
+                    ) {
+                        on select(key) => {
+                            set menu_selection = key
+                            emit gallery_menu_select(key)
+                        }
+                    }
+                    flow(wrap: true, align_y: .center, gap: $app::AppTokens.space.sm) {
+                        app::Sheet &side_sheet(
+                            open <=> sheet_open,
+                            title: "Export details",
+                            trigger_label: "Sheet",
+                        ) {
+                            text(
+                                "PNG / sRGB / 1920 × 1080",
+                                skin: GalleryCopySkin,
+                                selectable: true,
+                            )
+                        }
+                        app::Drawer &bottom_drawer(
+                            open <=> drawer_open,
+                            title: "Output options",
+                            trigger_label: "Drawer",
+                        ) {
+                            app::Switch(label: "Embed metadata", checked <=> include_metadata)
+                        }
+                        app::HoverCard &profile_preview(
+                            trigger_label: "Profile",
+                            title: "Atlas workspace",
+                            description: "The current preview profile is sRGB.",
+                        )
+                    }
+                    app::Alert(
+                        title: "Local preview",
+                        description: "Exports use the current display profile.",
+                        tone: .Info,
+                    )
+                    app::Button(label: "Send sample notification", size: .Sm, variant: .Outline) {
+                        on activate => emit gallery_toast_preview()
+                    }
+                }
+                app::CardFrame &motion_lab(title: "Motion preview") {
+                    row(w: 100%, gap: $app::AppTokens.space.md, align_y: .center) {
+                        text("Entrance and exit", w: 1fr, skin: GalleryNoteSkin, selectable: false)
+                        text &motion_time(
+                            f"{motion_ms ?? 200} / 200 ms",
+                            skin: GalleryMonoSkin,
+                            role: .status,
+                            selectable: false,
+                        )
+                    }
+                    stack(
+                        w: 100%,
+                        h: 102dp,
+                        pad: $app::AppTokens.space.md,
+                        bg: $app::AppTokens.surface.elevated,
+                        radius: $app::AppTokens.radius.md,
+                    ) {
+                        frame &motion_sample(
+                            anchor: .center,
+                            w: clamp(154dp, .fit, .unbounded),
+                            skin: app::OverlaySurfaceSkin,
+                            pad: $app::AppTokens.space.md,
+                            hit: .none,
+                            opacity: $env.prefers_reduced_motion ? motion_target ?? 1.0 : motion_progress ?? 1.0,
+                            scale: $env.prefers_reduced_motion ? 1.0 : 0.97 + 0.03 * (
+                                motion_progress ?? 1.0
+                            ),
+                        ) {
+                            app::Badge(label: "Preview ready", tone: .Success)
+                        }
+                    }
+                    flow(wrap: true, gap: $app::AppTokens.space.sm) {
+                        app::Button(
+                            label: motion_playing == true ? "Pause" : "Play",
+                            size: .Sm,
+                            variant: .Outline,
+                        ) {
+                            on activate => emit gallery_motion_play()
+                        }
+                        app::Button(label: "Reverse", size: .Sm, variant: .Outline) {
+                            on activate => emit gallery_motion_reverse()
+                        }
+                        app::Button(label: "Next frame", size: .Sm, variant: .Ghost) {
+                            on activate => emit gallery_motion_step()
+                        }
+                    }
+                    flow(wrap: true, gap: $app::AppTokens.space.sm) {
+                        for time in ["0", "16", "75", "150", "200"] key time {
+                            app::Button(label: f"{time} ms", size: .Xs, variant: .Ghost) {
+                                on activate => emit gallery_motion_sample(time)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component DensitySample(size: app::ButtonSize, label: String) {
+    col(w: 1fr, gap: $app::AppTokens.space.sm) {
+        text(label, skin: GalleryMonoSkin, selectable: false)
+        app::Button(size: size, label: "Solid", w: 100%)
+        app::Button(size: size, label: "Outline", variant: .Outline, w: 100%)
+        app::Button(size: size, label: "Unavailable", disabled: true, w: 100%)
+        app::Button(size: size, label: "Ghost", variant: .Ghost, disabled: true, w: 100%)
+    }
+}

@@ -1,0 +1,362 @@
+// fret-story {"schema": 1, "id": "app.workspace", "title": "Project workspace", "symbols": ["Frame", "FramePanel", "Form", "Field", "NumberField", "Select", "Slider", "Fieldset", "Checkbox", "Switch", "Button", "Card", "TextArea", "Separator", "PasswordInput", "ConfirmDialog", "CardFrame", "SearchInput", "EmptyState", "Dialog", "SegmentedControl", "RadioGroup", "Combobox", "Badge"], "viewport": [1220, 990], "fixture": "app.workspace"}
+@fret(1)
+@story("app.workspace")
+
+import "@fret_ui/app" as app
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import {
+    GalleryCopySkin,
+    GalleryMonoSkin,
+    GalleryPageSkin,
+    GalleryTitleSkin,
+} from "./_page_styles.fret"
+
+export import "./_themes.fret"
+
+extern readonly quality_options: List<app::ChoiceItem>? = "gallery.quality_options"
+
+action gallery_apply() = "gallery.apply"
+
+action gallery_password_submit() = "gallery.password.submit"
+
+action gallery_confirm_open() = "gallery.confirm.open"
+
+action gallery_confirm_cancel() = "gallery.confirm.cancel"
+
+action gallery_confirm_apply() = "gallery.confirm.apply"
+
+action gallery_export() = "gallery.export"
+
+action gallery_export_cancel() = "gallery.export.cancel"
+
+action gallery_export_confirm() = "gallery.export.confirm"
+
+const default_quality: List<app::ChoiceItem> = [
+    { id: 1u64, label: "Draft" },
+    { id: 2u64, label: "Balanced" },
+    { id: 3u64, label: "High" },
+    { id: 4u64, label: "Ultra", disabled: true },
+]
+
+export struct WorkspaceExport {
+    id: RowKey
+    name: String
+    detail: String
+    label: String
+    tone: app::StatusTone
+}
+
+const recent_exports: List<WorkspaceExport> = [
+    { id: 1u64, name: "Review.png", detail: "PNG · 1920 × 1080", label: "Ready", tone: .Success },
+    { id: 2u64, name: "Draft.jpeg", detail: "JPEG / 960 × 540", label: "Saved", tone: .Neutral },
+]
+
+skin RenderQualityOptionSkin {
+    ...app::ButtonSkin(variant: .Outline)
+    ...app::ButtonSizeSkin(size: .Sm)
+    when .checked {
+        bg: $app::AppTokens.accent.selection_subtle
+        border_color: $app::AppTokens.accent.selection
+    }
+    when .focus_visible {
+        outline: { width: 2px, offset: 2px, color: $app::AppTokens.border.focus }
+    }
+}
+
+export component Story() {
+    col(w: 100%, h: clamp(100vh, .fit, .unbounded), bg: $app::AppTokens.surface.base) {
+        WorkspacePage()
+    }
+}
+
+export component WorkspacePage(
+    inout selected_render_quality: String? = null,
+    inout search_query: String = "png",
+    export_matches: List<WorkspaceExport>? = null,
+) {
+    state project_name: String = "Atlas"
+    state samples: Number? = 8.0
+    state show_grid: Bool? = false
+    state autosave: Bool = true
+    state preview_scale: Number = 50.0
+    state quality: RowKey? = 2u64
+    state password: Secret<String> = ""
+    state export_open: Bool = false
+    state confirm_open: Bool = false
+    state workspace_notes: String = "Keep a copy of the approved preview."
+    state preview_mode: RowKey? = 4u64
+    state render_quality: String? = "Balanced"
+    state asset_choice: RowKey? = 1u64
+    state file_search: String = "png"
+    col &workspace_page(key: "workspace_page", skin: GalleryPageSkin) @container(axis: .inline) {
+        col(gap: $app::AppTokens.space.xs) {
+            text &gallery_title(
+                "Project workspace",
+                key: "gallery_title",
+                skin: GalleryTitleSkin,
+                role: .heading,
+                selectable: false,
+            )
+            text &gallery_subtitle(
+                "Configure the Atlas preview and review its recent exports.",
+                skin: GalleryCopySkin,
+                selectable: true,
+            )
+        }
+        flow &workspace_columns(
+            dir: .row,
+            w: 100%,
+            gap: $app::AppTokens.space.lg,
+            align_y: .start,
+        ) {
+            when container.w < 840dp { dir: .col }
+            col &settings_column(w: clamp(320dp, 1.35fr, 740dp), gap: $app::AppTokens.space.md) {
+                when container.w < 840dp { w: 100% }
+                app::Frame &workspace_frame(title: "Project settings") {
+                    app::FramePanel &workspace_card() {
+                        app::Form &workspace_form(
+                            w: 100%,
+                            gap: $app::AppTokens.space.md,
+                            show_submit: true,
+                            submit_label: "Apply settings",
+                            label: "Project settings",
+                        ) {
+                            on submit => emit gallery_apply()
+                            app::Field &workspace_name_field(
+                                label: "Project name",
+                                description: "Shown on exported previews.",
+                                required: true,
+                                required_message: "Enter a project name.",
+                            ) {
+                                fill(label_ref, description_ref, invalid) {
+                                    text_input &workspace_name(
+                                        key: "workspace_name",
+                                        skin: app::FieldSkin,
+                                        w: 100%,
+                                        labelled_by: label_ref,
+                                        described_by: description_ref,
+                                        aria_invalid: invalid,
+                                        value <=> project_name using .change,
+                                    )
+                                }
+                            }
+                            row(w: 100%, align_y: .center, gap: $app::AppTokens.space.md) {
+                                app::NumberField &sample_count(
+                                    label: "Samples",
+                                    value <=> samples,
+                                    min: 1,
+                                    max: 64,
+                                    w: 1fr,
+                                )
+                                app::Select::<RowKey> &quality_select(
+                                    label: "Quality",
+                                    value <=> quality,
+                                    options: quality_options ?? default_quality,
+                                    w: 1fr,
+                                )
+                            }
+                            app::Slider::<Number> &preview_slider(
+                                label: "Preview scale",
+                                value <=> preview_scale,
+                                min: 25.0,
+                                max: 100.0,
+                            )
+                            app::Fieldset() {
+                                flow(
+                                    wrap: true,
+                                    w: 100%,
+                                    gap: $app::AppTokens.space.md,
+                                    align_y: .center,
+                                ) {
+                                    app::Checkbox &grid_toggle(
+                                        label: "Show grid",
+                                        checked <=> show_grid,
+                                    )
+                                    app::Switch &autosave_toggle(
+                                        label: "Auto-save",
+                                        checked <=> autosave,
+                                    )
+                                }
+                            }
+                            app::Button(label: "Publish preview", variant: .Outline, disabled: true)
+                        }
+                    }
+                }
+                app::Card &editing_staples(title: "Review settings") {
+                    app::TextArea &workspace_notes_field(
+                        value <=> workspace_notes,
+                        label: "Review notes",
+                    )
+                    app::Separator(label: "Access")
+                    app::PasswordInput(
+                        value <=> password,
+                        label: "Preview password",
+                        show_submit: true,
+                    ) {
+                        on submit => emit gallery_password_submit()
+                    }
+                    ClearNotesDialog(open <=> confirm_open, notes <=> workspace_notes)
+                }
+            }
+            col &output_column(w: clamp(280dp, 1fr, 560dp), gap: $app::AppTokens.space.md) {
+                when container.w < 840dp { w: 100% }
+                app::CardFrame &recent_exports(title: "Recent exports") {
+                    fill footer {
+                        ExportDialog(open <=> export_open)
+                    }
+                    if let matches = export_matches {
+                        app::SearchInput(
+                            query <=>? search_query ?? file_search,
+                            label: "Find exports",
+                            match_count: len(matches),
+                        )
+                        for entry in matches key entry.id {
+                            RecentExport(
+                                entry: entry,
+                                last: entry.id == matches[len(matches) - 1].id,
+                            )
+                        }
+                        if len(matches) == 0 {
+                            app::EmptyState(title: "No matching exports")
+                        }
+                    } else {
+                        ExportSearch(query <=>? search_query ?? file_search)
+                    }
+                }
+                app::Card &choice_staples(title: "Preview choices") {
+                    app::SegmentedControl &preview_segments(
+                        items: [{ id: 4u64, label: "Overview" }, { id: 5u64, label: "History" }],
+                        selected <=> preview_mode,
+                        label: "Preview view",
+                    )
+                    RenderQuality(
+                        items: quality_options ?? default_quality,
+                        selected <=>? selected_render_quality ?? render_quality,
+                    )
+                    app::Combobox(
+                        items: quality_options ?? default_quality,
+                        value <=> asset_choice,
+                        label: "Preview quality",
+                    )
+                }
+            }
+        }
+    }
+}
+
+component ClearNotesDialog(inout! open: Bool, inout! notes: String) {
+    app::ConfirmDialog &clear_notes_dialog(
+        open <=> open,
+        title: "Clear review notes?",
+        description: "This removes the notes in this workspace.",
+        trigger_label: "Clear notes",
+        request_open: true,
+        request_cancel: true,
+        confirm_label: "Clear notes",
+        destructive: true,
+    ) {
+        on open => {
+            emit write_intent(open, true)
+            emit gallery_confirm_open()
+        }
+        on cancel => {
+            emit write_intent(open, false)
+            emit gallery_confirm_cancel()
+        }
+        on confirm => {
+            emit write_intent(notes, "")
+            emit write_intent(open, false)
+            emit gallery_confirm_apply()
+        }
+    }
+}
+
+component ExportDialog(inout! open: Bool) {
+    app::Dialog &export_dialog(
+        open <=> open,
+        title: "Export project",
+        trigger_label: "Export project…",
+        description: "Create a snapshot for review.",
+        confirm_label: "Export",
+        request_open: true,
+        request_close: true,
+        request_dismiss: true,
+        show_cancel: true,
+        show_confirm: true,
+    ) {
+        on open => {
+            emit write_intent(open, true)
+            emit gallery_export()
+        }
+        on close => {
+            emit write_intent(open, false)
+            emit gallery_export_cancel()
+        }
+        on dismiss => {
+            emit write_intent(open, false)
+            emit gallery_export_cancel()
+        }
+        on confirm => {
+            emit write_intent(open, false)
+            emit gallery_export_confirm()
+        }
+    }
+}
+
+// Standalone previews use the controller's case-insensitive subsequence filter.
+// A host can publish substring matches through WorkspacePage.export_matches.
+component ExportSearch(inout query: String = "") wraps headless::CommandPalette {
+    col(w: 100%, query: query, open: true, presentation: "embedded", authored_results: true) {
+        col(w: 100%, gap: $app::AppTokens.space.sm) as part content {
+            app::SearchInput(query <=>? query, label: "Find exports") as part input = input
+            for entry in recent_exports key entry.id {
+                RecentExport(entry: entry, last: entry.id == 2u64) as part option = option
+            }
+            app::EmptyState(title: "No matching exports") as part empty = root
+        }
+    }
+}
+
+component RecentExport(entry: WorkspaceExport, last: Bool) {
+    row(
+        w: 100%,
+        gap: $app::AppTokens.space.md,
+        align_y: .center,
+        pad: $app::AppTokens.space.sm,
+        border_bottom: { width: last ? 0px : 1px, color: $app::AppTokens.border.subtle },
+        item_key: entry.id,
+        a11y_label: entry.name,
+    ) as export part option: Skin<Paint> {
+        Icon(glyph: $Icons.file, size: 20dp, color: $app::AppTokens.text.muted, a11y: .decorative)
+        col(w: 1fr, gap: $app::AppTokens.space.xs) {
+            text(entry.name, skin: GalleryCopySkin, selectable: true)
+            text(entry.detail, skin: GalleryMonoSkin, selectable: true)
+        }
+        app::Badge(label: entry.label, tone: entry.tone)
+    }
+}
+
+// The gallery's host setting uses the quality names as its keys.
+component RenderQuality(items: List<app::ChoiceItem>, inout selected: String? = null) wraps headless::RadioGroup {
+    col(
+        w: 100%,
+        gap: $app::AppTokens.space.xs,
+        value <=>? selected,
+        a11y_label: "Render quality",
+        orientation: "vertical",
+    ) {
+        text("Render quality", font_weight: 500, selectable: false)
+        for item in items key item.label {
+            row(
+                skin: RenderQualityOptionSkin,
+                item_key: item.label,
+                a11y_label: item.label,
+                disabled: item.disabled,
+            ) as part item {
+                text(item.label, selectable: false)
+            }
+        }
+    }
+}

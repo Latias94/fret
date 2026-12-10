@@ -1,0 +1,2 @@
+@fret(1)
+export { AppTokens } from "@fret_ui/app/themes/light.fret"

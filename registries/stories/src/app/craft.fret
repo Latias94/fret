@@ -1,0 +1,15 @@
+// fret-story {"schema": 1, "id": "app.craft", "title": "Control craft and overlays", "symbols": ["Card", "CardFrame", "Button", "Tabs", "Accordion", "Collapsible", "ProgressBar", "Meter", "Switch", "Spinner", "Popover", "Tooltip", "Menu", "Sheet", "Drawer", "HoverCard", "Alert", "Badge"], "viewport": [1220, 860], "fixture": "app.craft"}
+@fret(1)
+@story("app.craft")
+
+import { CraftPage } from "./_craft_page.fret"
+
+import { AppTokens } from "./_gallery_palette.fret"
+
+export import "./_themes.fret"
+
+export component Story() {
+    col(w: 100%, h: clamp(100vh, .fit, .unbounded), bg: $AppTokens.surface.base) {
+        CraftPage()
+    }
+}

@@ -1,0 +1,54 @@
+@fret(1)
+import { AppTokens, CommandItem, CommandPalette, Kbd } from "@fret_ui/app"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+extern readonly palette_visible: Bool? = "showcase.palette_open"
+
+extern readonly palette_shortcut: String? = "showcase.palette_shortcut"
+
+extern readonly palette_results: List<CommandItem>? = "showcase.palette_results"
+
+action showcase_palette_open() = "showcase.palette.open"
+
+action showcase_palette_dismiss() = "showcase.palette.dismiss"
+
+action showcase_palette_pick(RowKey) = "showcase.palette.pick"
+
+keymap GalleryShortcuts {
+    @shortcut("Primary+Shift+P", showcase_palette_open)
+}
+
+export component GalleryCommandPalette(show_trigger: Bool = false) {
+    state palette_query: String = ""
+    CommandPalette &showcase_command_palette(
+        query <=> palette_query,
+        open: palette_visible ?? false,
+        items: [],
+        matches: palette_results,
+        results_height: 160,
+        show_close: true,
+        presentation: "modal",
+        trigger_label: "Commands",
+        w: .fit,
+    ) {
+        override part trigger {
+            visible: show_trigger
+        }
+        on open => emit showcase_palette_open()
+        on dismiss => emit showcase_palette_dismiss()
+        on select(key) => emit showcase_palette_pick(key)
+        fill trigger {
+            Icon(
+                glyph: $Icons.search,
+                size: 14dp,
+                color: $AppTokens.text.secondary,
+                a11y: .decorative,
+            )
+            text("Commands", selectable: false)
+            if $view.w >= 448dp {
+                Kbd(label: palette_shortcut ?? "Ctrl+Shift+P")
+            }
+        }
+    }
+}

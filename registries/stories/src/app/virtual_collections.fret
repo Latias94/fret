@@ -1,0 +1,87 @@
+// fret-story {"schema": 1, "id": "app.virtual_collections", "title": "Windowed option lists", "symbols": ["Combobox", "Autocomplete", "Select", "CommandPalette"], "viewport": [480, 420]}
+@fret(1)
+@story("app.virtual_collections")
+
+import "@fret_ui/app" as app
+
+export import "./_themes.fret"
+
+// Enable this host path when all four option adapters and their collection models are supplied.
+extern readonly windowed: Bool? = "virtual_collections.enabled"
+
+extern readonly combobox_adapter: VirtualAdapter<app::ChoiceItem>? = "combobox.options"
+
+extern readonly autocomplete_adapter: VirtualAdapter<app::ChoiceItem>? = "autocomplete.options"
+
+extern readonly select_adapter: VirtualAdapter<app::ChoiceItem>? = "select.options"
+
+extern readonly command_palette_adapter: VirtualAdapter<app::CommandItem>? = "command-palette.options"
+
+const choices: List<app::ChoiceItem> = [
+    { id: 1u64, label: "Design" },
+    { id: 2u64, label: "Archive", disabled: true },
+    { id: 3u64, label: "Research" },
+]
+
+const commands: List<app::CommandItem> = [
+    { id: 1u64, label: "Open design", shortcut: "Ctrl+D" },
+    { id: 2u64, label: "Open archive", disabled: true },
+    { id: 3u64, label: "Open research", shortcut: "Ctrl+R" },
+]
+
+export component Story() {
+    state project: RowKey? = null
+    state search: RowKey? = null
+    state workspace: RowKey? = null
+    state palette_open: Bool = false
+    state command: RowKey? = null
+    let use_window = windowed ?? false
+    col(
+        w: 100%,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: 24dp,
+        gap: 16dp,
+        bg: $app::AppTokens.surface.base,
+        text_style: $app::AppTokens.font.body,
+        color: $app::AppTokens.text.primary,
+    ) {
+        app::Combobox(
+            label: "Project",
+            items: use_window ? [] : choices,
+            value <=> project,
+            virtualized: use_window,
+            adapter: combobox_adapter,
+        )
+        app::Autocomplete(
+            label: "Find a project",
+            items: use_window ? [] : choices,
+            value <=> search,
+            virtualized: use_window,
+            adapter: autocomplete_adapter,
+        )
+        app::Select::<RowKey>(
+            label: "Workspace",
+            options: use_window ? [] : choices,
+            value <=> workspace,
+            virtualized: use_window,
+            adapter: select_adapter,
+        )
+        app::CommandPalette(
+            trigger_label: "Open project commands",
+            open <=> palette_open,
+            virtualized: use_window,
+            adapter: command_palette_adapter,
+            items: use_window ? null : commands,
+        ) {
+            on open => set palette_open = true
+            on dismiss => set palette_open = false
+            on select(key) => {
+                set command = key
+                set palette_open = false
+            }
+        }
+        if let selected = command {
+            text(f"Last command: {selected}", role: .status, selectable: true)
+        }
+    }
+}

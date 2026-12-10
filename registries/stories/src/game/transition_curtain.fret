@@ -1,0 +1,11 @@
+// fret-story {"schema": 1, "id": "game.transition-curtain", "title": "Loading the next scene", "symbols": ["TransitionCurtain"], "viewport": [640, 360]}
+@fret(1)
+@story("game.transition-curtain")
+
+import { TransitionCurtain } from "@fret_ui/game/components/transition_curtain.fret"
+
+export component Story() {
+    stack(w: 100%, h: 100vh) {
+        TransitionCurtain(covered: true, loading_text: "Loading checkpoint")
+    }
+}
