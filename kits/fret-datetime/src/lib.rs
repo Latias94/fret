@@ -22,7 +22,7 @@ pub use calendar::{
     DateValidationError, MonthGrid, WeekStart,
 };
 pub use date_field::{DateFieldOptions, DateFieldState, DateSegment, DateSegmentValue};
-pub use date_picker::{DatePickerState, DatePickerValidation};
+pub use date_picker::{DatePickerOpenRequest, DatePickerState, DatePickerValidation};
 pub use date_time_picker::{DateTimePickerError, DateTimePickerState};
 pub use edit::{PickerEdit, PickerEditKey, PickerUpdate};
 pub use format::{

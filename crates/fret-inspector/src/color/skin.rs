@@ -1,9 +1,10 @@
 use std::{collections::BTreeMap, iter::successors};
 
 use fret_core::{
-    CommitPolicy, EditMode, EditPhase, EventKind, FocusMode, InputDeviceId, InputEvent,
-    InputResponse, KeyCode, NavDirection, NodeId, OccupantId, PointerButton, PointerId, SeatId,
-    TransactionId, TreeId, UiAction, UiTree, WriterAuthority,
+    ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, FocusMode, InputDeviceId,
+    InputEvent, InputResponse, InputRoutingVerdict, KeyCode, NavDirection, NodeId, OccupantId,
+    PointerButton, PointerId, SeatId, SeatStamp, SurfaceOrigin, TransactionId, TreeId, UiAction,
+    UiTree, ValueEdit, WriterAuthority,
     behaviors::Interaction,
     input::{AuthoredActionStamp, ControlKeys, PointerCapture},
     layout::Length,
@@ -23,7 +24,7 @@ use fret_render::Color;
 
 use super::{
     ColorNumber, ColorPicker, ColorPlane, ColorReadout, ColorValueError, EV_SOFT_RANGE, EV_STEP,
-    WorkingColor, validate_color,
+    HexChannels, WorkingColor, validate_color,
 };
 
 const VIEW: &str = "picker-view";
@@ -362,6 +363,8 @@ pub enum ColorEditKind {
     Session,
     Eyedropper,
     OneShot,
+    /// Sets RGB in a single commit while preserving each target's alpha.
+    RgbOnly,
     /// Sets only alpha. `session` is true for a continuous track edit.
     Alpha {
         session: bool,
@@ -396,12 +399,45 @@ pub struct ColorPickerController {
     picker: ColorPicker,
     open: bool,
     action_floor: u64,
-    sample: Option<EyedropperRequest>,
+    sample: Option<SamplingSession>,
     gesture: Option<Gesture>,
     invalid: Option<TextPort>,
     pending_text_commits: Vec<PendingTextCommit>,
     pending_commit: Option<(TransactionId, OccupantId)>,
     events: Vec<ColorPickerEvent>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SamplingSession {
+    request: EyedropperRequest,
+    seat: SeatStamp,
+    mount: OccupantId,
+    picker: OccupantId,
+    surface: OccupantId,
+    plane: OccupantId,
+    opening: Option<(NodeId, u64)>,
+}
+
+impl SamplingSession {
+    fn eligible(self, tree: &UiTree) -> bool {
+        self.mount.is_live_in(tree)
+            && self.picker.is_live_in(tree)
+            && self.surface.is_live_in(tree)
+            && self.plane.is_live_in(tree)
+            && tree.is_seat_stamp_live(self.seat)
+            && self.opening.is_none_or(|(layer, generation)| {
+                tree.layer_open_generation(layer) == Some(generation)
+            })
+            && !tree
+                .semantic_flags(self.picker.node)
+                .intersects(SemanticsFlags::READ_ONLY | SemanticsFlags::DISABLED)
+            && tree.can_interact_for_seat(
+                self.surface.node,
+                self.seat.seat,
+                self.plane.node,
+                Interaction::Edit,
+            )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -499,6 +535,7 @@ impl ColorPickerController {
         mount: &MountedBlueprint,
         delta: &MountDelta,
     ) -> Result<(), ColorSkinError> {
+        self.cancel_ineligible_sample(tree, store)?;
         let relevant = |node| {
             node == self.parts.root()
                 || self.parts.tracks.iter().any(|&(_, part)| part == node)
@@ -661,7 +698,11 @@ impl ColorPickerController {
         request: EyedropperRequest,
         color: Option<Color>,
     ) -> Result<bool, ColorSkinError> {
-        if !self.open || self.sample != Some(request) || !self.parts.live(tree, store) {
+        if !self.sample.is_some_and(|sample| sample.request == request)
+            || tree.id() != self.parts.tree
+            || store.id() != self.parts.store
+            || self.cancel_ineligible_sample(tree, store)?
+        {
             return Ok(false);
         }
         if let Some(color) = color {
@@ -899,15 +940,7 @@ impl ColorPickerController {
             let Some(text) = store.public_value(port.path).and_then(UiValue::as_str) else {
                 continue;
             };
-            if let Some(before) = self.apply_text_value(tree, port, commit.seat, text) {
-                self.commit(
-                    tree,
-                    port.field
-                        .edit_kind(self.picker.exposure().ev() - before.exposure.ev()),
-                    commit.tx,
-                    before.linear,
-                );
-            }
+            self.commit_text_value(tree, port, commit.seat, text, commit.tx);
             handled = true;
         }
         if handled {
@@ -924,27 +957,27 @@ impl ColorPickerController {
             .copied()
     }
 
-    fn apply_text_value(
+    fn commit_text_value(
         &mut self,
         tree: &mut UiTree,
         port: TextPort,
         seat: SeatId,
         text: &str,
-    ) -> Option<WorkingColor> {
+        tx: TransactionId,
+    ) {
         let before = self.picker.working;
-        if port.field.apply(&mut self.picker, text).is_err() {
+        let Ok(kind) = port.field.apply(&mut self.picker, text) else {
             self.invalid = Some(port);
             if tree.focused_for_seat(seat) == Some(port.node) {
                 tree.set_text_editing(port.node, true);
             }
-            return None;
-        }
+            return;
+        };
         self.invalid = None;
         self.cancel_sample();
-        let kind = port
-            .field
-            .edit_kind(self.picker.exposure().ev() - before.exposure.ev());
-        self.color_changed(before, kind).then_some(before)
+        if kind == (ColorEditKind::Alpha { session: false }) || self.color_changed(before, kind) {
+            self.commit(tree, kind, tx, before.linear);
+        }
     }
 
     /// Routes part actions delivered by [`DataStore::publish_frame`]. Returns whether this
@@ -993,15 +1026,7 @@ impl ColorPickerController {
                         && let EditMode::Absolute(value) = mode
                         && let Some(text) = value.as_str()
                     {
-                        if let Some(before) = self.apply_text_value(tree, port, *seat, text) {
-                            self.commit(
-                                tree,
-                                port.field
-                                    .edit_kind(self.picker.exposure().ev() - before.exposure.ev()),
-                                *tx,
-                                before.linear,
-                            );
-                        }
+                        self.commit_text_value(tree, port, *seat, text, *tx);
                         self.publish(tree, store)?;
                     }
                 }
@@ -1032,7 +1057,11 @@ impl ColorPickerController {
                         Interaction::Activate,
                     )
                 {
-                    self.command(tree, store, command, payload.as_ref(), *tx)?;
+                    if matches!(command, Command::Sample) {
+                        self.start_sample(tree, store, mount, surface, *seat)?;
+                    } else {
+                        self.command(tree, store, command, payload.as_ref(), *tx)?;
+                    }
                 }
             }
             _ => return Ok(false),
@@ -1111,6 +1140,7 @@ impl ColorPickerController {
         if surface != tree.interaction_root(self.parts.root) {
             return Ok(());
         }
+        self.queue_unchanged_alpha_commit(tree, store, surface, event, response);
         let was_sampling = self.sample.is_some();
         if escape || matches!(event, InputEvent::WindowFocus(false)) {
             self.cancel_sample();
@@ -1209,6 +1239,69 @@ impl ColorPickerController {
         self.publish(tree, store)
     }
 
+    fn queue_unchanged_alpha_commit(
+        &self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        response: &InputResponse,
+    ) {
+        let InputEvent::KeyDown {
+            stroke,
+            repeat: false,
+        } = event
+        else {
+            return;
+        };
+        if !matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter)
+            || stroke.modifiers.shortcut() && !tree.shortcut_platform().is_primary(stroke.modifiers)
+            || response.seat != SeatId::PRIMARY
+            || response.verdict != InputRoutingVerdict::ControlDefault
+            || !response.consumed
+            || response.ime_owned
+            || tree.input_keymap_claimed()
+        {
+            return;
+        }
+        let Some(port) = self.parts.editors.iter().find(|port| {
+            port.field == TextField::Number(ColorNumber::Alpha)
+                && Some(port.node) == response.target
+        }) else {
+            return;
+        };
+        if tree.focused_for_seat(response.seat) != Some(port.node)
+            || tree.is_text_editing(port.node)
+            || !tree.can_interact_for_seat(surface, response.seat, port.node, Interaction::Edit)
+            || tree.pending_actions().iter().any(|action| {
+                matches!(action, UiAction::SetPath { source, path, phase: EditPhase::Commit, .. }
+                    if *source == port.node && *path == port.path)
+            })
+        {
+            return;
+        }
+        let Some(value) = store.public_value(port.path).filter(|value| {
+            value.as_str().is_some_and(|text| {
+                tree.text_edit(port.node)
+                    .is_some_and(|edit| edit.draft() == text)
+            })
+        }) else {
+            return;
+        };
+        let _ = tree.with_input_origin(surface, response.seat, |tree| {
+            tree.edit_bound_value(
+                port.node,
+                "value",
+                ValueEdit {
+                    mode: EditMode::Absolute(value.clone()),
+                    phase: EditPhase::Commit,
+                    trigger: CommitPolicy::Enter,
+                    source_kind: ChangeSource::Keyboard,
+                },
+            )
+        });
+    }
+
     fn color_changed(&self, before: WorkingColor, kind: ColorEditKind) -> bool {
         match kind {
             ColorEditKind::Exposure { stops, .. } => stops != 0.0,
@@ -1257,18 +1350,61 @@ impl ColorPickerController {
                     self.commit(tree, ColorEditKind::OneShot, tx, before);
                 }
             }
-            Command::Sample => {
-                if self.sample.is_none() {
-                    let request = EyedropperRequest {
-                        id: TransactionId::allocate(),
-                    };
-                    self.sample = Some(request);
-                    self.events
-                        .push(ColorPickerEvent::EyedropperRequested(request));
-                }
-            }
+            Command::Sample => return Ok(()),
         }
         self.publish(tree, store)
+    }
+
+    fn start_sample(
+        &mut self,
+        tree: &UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+        surface: SurfaceOrigin,
+        seat: SeatId,
+    ) -> Result<(), ColorSkinError> {
+        if self.sample.is_some() || self.gesture.is_some() {
+            return Ok(());
+        }
+        let Some(plane) = self
+            .parts
+            .tracks
+            .iter()
+            .find_map(|&(track, node)| (track == Track::Plane).then_some(node))
+        else {
+            return Ok(());
+        };
+        let opening = successors(Some(plane), |&node| tree.parent(node)).find_map(|node| {
+            tree.layer_open_generation(node)
+                .map(|generation| (node, generation))
+        });
+        let (Some(mount), Some(picker), Some(surface), Some(plane)) = (
+            tree.occupant_id(mount.root()),
+            tree.occupant_id(self.parts.root),
+            tree.occupant_id(surface.root),
+            tree.occupant_id(plane),
+        ) else {
+            return Ok(());
+        };
+        let request = EyedropperRequest {
+            id: TransactionId::allocate(),
+        };
+        let sample = SamplingSession {
+            request,
+            seat: tree.seat_stamp(seat),
+            mount,
+            picker,
+            surface,
+            plane,
+            opening,
+        };
+        if sample.eligible(tree) {
+            self.sample = Some(sample);
+            self.publish_sampling(store)?;
+            self.events
+                .push(ColorPickerEvent::EyedropperRequested(request));
+        }
+        Ok(())
     }
 
     fn require_live(&self, tree: &UiTree, store: &DataStore) -> Result<(), ColorSkinError> {
@@ -1340,10 +1476,39 @@ impl ColorPickerController {
     }
 
     fn cancel_sample(&mut self) {
-        if let Some(request) = self.sample.take() {
+        if let Some(sample) = self.sample.take() {
             self.events
-                .push(ColorPickerEvent::EyedropperCancelled(request));
+                .push(ColorPickerEvent::EyedropperCancelled(sample.request));
         }
+    }
+
+    fn cancel_ineligible_sample(
+        &mut self,
+        tree: &UiTree,
+        store: &mut DataStore,
+    ) -> Result<bool, ColorSkinError> {
+        if tree.id() != self.parts.tree
+            || store.id() != self.parts.store
+            || !self.sample.is_some_and(|sample| {
+                !self.open || !self.parts.live(tree, store) || !sample.eligible(tree)
+            })
+        {
+            return Ok(false);
+        }
+        self.cancel_sample();
+        self.publish_sampling(store)?;
+        Ok(true)
+    }
+
+    fn publish_sampling(&self, store: &mut DataStore) -> Result<(), ColorSkinError> {
+        if let Some(UiValue::Object(mut view)) = store.public_value(self.parts.view).cloned() {
+            std::sync::Arc::make_mut(&mut view)
+                .insert("sampling".into(), self.sample.is_some().into());
+            store
+                .commit_local_value(self.parts.view, UiValue::Object(view))
+                .ok_or(ColorSkinError::Port(VIEW))?;
+        }
+        Ok(())
     }
 
     fn cancel_text(&mut self, tree: &mut UiTree) {
@@ -1701,13 +1866,6 @@ enum TextField {
 }
 
 impl TextField {
-    fn edit_kind(self, stops: f64) -> ColorEditKind {
-        match self {
-            Self::Number(field) => Track::for_number(field).edit_kind(false, stops),
-            Self::Hex => ColorEditKind::OneShot,
-        }
-    }
-
     const FIELDS: [Self; 9] = {
         use ColorNumber::*;
         [
@@ -1741,16 +1899,22 @@ impl TextField {
         }
     }
 
-    fn apply(self, picker: &mut ColorPicker, text: &str) -> Result<(), ColorValueError> {
-        match self {
-            Self::Hex => picker.commit_hex(text),
-            Self::Number(field) => picker.set_number(
-                field,
-                text.trim()
+    fn apply(self, picker: &mut ColorPicker, text: &str) -> Result<ColorEditKind, ColorValueError> {
+        Ok(match self {
+            Self::Hex => match picker.apply_hex(text)? {
+                HexChannels::Rgb => ColorEditKind::RgbOnly,
+                HexChannels::Rgba => ColorEditKind::OneShot,
+            },
+            Self::Number(field) => {
+                let before_ev = picker.exposure().ev();
+                let value = text
+                    .trim()
                     .parse()
-                    .map_err(|_| ColorValueError::InvalidNumber)?,
-            ),
-        }
+                    .map_err(|_| ColorValueError::InvalidNumber)?;
+                picker.set_number(field, value)?;
+                Track::for_number(field).edit_kind(false, picker.exposure().ev() - before_ev)
+            }
+        })
     }
 }
 

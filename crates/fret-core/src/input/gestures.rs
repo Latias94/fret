@@ -229,7 +229,7 @@ impl UiTree {
             .sequence(id)
             .ok_or(GestureAdmissionError::Unavailable)?;
         if self.occupant_epoch(owner.node) != Some(owner.occupant)
-            || self.input_route_policy(sequence.surface, owner.node)
+            || self.input_route_policy_for_seat(sequence.surface, sequence.seat, owner.node)
                 == crate::InputRoutePolicy::EngineOnly
             || !self.can_interact_for_seat(
                 sequence.surface,
@@ -349,8 +349,11 @@ impl UiTree {
             tree.is_available(sequence.surface)
                 && (foreign
                     || tree.occupant_epoch(owner.node) == Some(owner.occupant)
-                        && tree.input_route_policy(sequence.surface, owner.node)
-                            != crate::InputRoutePolicy::EngineOnly
+                        && tree.input_route_policy_for_seat(
+                            sequence.surface,
+                            sequence.seat,
+                            owner.node,
+                        ) != crate::InputRoutePolicy::EngineOnly
                         && tree.can_interact_for_seat(
                             sequence.surface,
                             sequence.seat,

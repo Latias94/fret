@@ -1347,10 +1347,12 @@ impl MountedTable {
         {
             return false;
         }
-        let (direction, extend) = match event {
+        let (direction, page, extend) = match event {
             InputEvent::KeyDown { stroke, .. } if !stroke.modifiers.shortcut() => {
-                match stroke.key {
-                    KeyCode::Arrow(direction) => (direction, stroke.modifiers.shift),
+                let (direction, page) = match stroke.key {
+                    KeyCode::Arrow(direction) => (direction, false),
+                    KeyCode::PageUp => (NavDirection::Up, true),
+                    KeyCode::PageDown => (NavDirection::Down, true),
                     KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
                         return self.select_cell_for_seat(
                             access,
@@ -1359,9 +1361,10 @@ impl MountedTable {
                         );
                     }
                     _ => return false,
-                }
+                };
+                (direction, page, stroke.modifiers.shift)
             }
-            InputEvent::Navigate { direction, .. } => (*direction, false),
+            InputEvent::Navigate { direction, .. } => (*direction, false, false),
             _ => return false,
         };
         if extend {
@@ -1394,34 +1397,64 @@ impl MountedTable {
                 }
             }
             NavDirection::Up | NavDirection::Down => {
-                let Some(&(_, index)) = self.table.order.positions.get(&key.row) else {
+                let Some(&(projected_index, data_index)) = self.table.order.positions.get(&key.row)
+                else {
                     return false;
                 };
-                let rows = &self.table.order.selectable;
-                let candidates = if direction == NavDirection::Up {
-                    &rows[..index]
-                } else {
-                    &rows[index + 1..]
+                let forward = direction == NavDirection::Down;
+                let eligible = |row: &RowKey| {
+                    access.allows(
+                        &self.rows,
+                        &TableRowKey::Data(row.clone()),
+                        Interaction::Activate,
+                    ) && access.allows(
+                        &self.cells,
+                        &CellKey {
+                            row: row.clone(),
+                            column: key.column.clone(),
+                        },
+                        Interaction::Activate,
+                    )
                 };
-                if let Some(row) = navigate_indexed(
-                    candidates.iter(),
-                    |row| {
-                        access.allows(
-                            &self.rows,
-                            &TableRowKey::Data(row.clone()),
-                            Interaction::Activate,
-                        ) && access.allows(
-                            &self.cells,
-                            &CellKey {
-                                row: row.clone(),
-                                column: key.column.clone(),
-                            },
-                            Interaction::Activate,
-                        )
-                    },
-                    direction,
-                ) {
+                let next = if page {
+                    let Some(next) = self.table.page_row(
+                        projected_index,
+                        window.viewport[1] - window.sticky_inset,
+                        forward,
+                    ) else {
+                        return false;
+                    };
+                    let rows = &self.table.order.rows;
+                    let Some(last) = rows.len().checked_sub(1) else {
+                        return false;
+                    };
+                    let next = next.min(last);
+                    let candidates = if forward {
+                        &rows[next..]
+                    } else {
+                        &rows[..=next]
+                    };
+                    navigate_indexed(
+                        candidates.iter().filter_map(|row| match &row.key {
+                            TableRowKey::Data(key) => Some(key),
+                            TableRowKey::Group { .. } => None,
+                        }),
+                        eligible,
+                        direction,
+                    )
+                } else {
+                    let rows = &self.table.order.selectable;
+                    let candidates = if forward {
+                        &rows[data_index + 1..]
+                    } else {
+                        &rows[..data_index]
+                    };
+                    navigate_indexed(candidates.iter(), eligible, direction)
+                };
+                if let Some(row) = next {
                     key.row = row;
+                } else if page {
+                    return true;
                 }
             }
             _ => return false,

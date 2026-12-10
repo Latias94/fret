@@ -5,7 +5,8 @@
 
 use fret_core::{
     ChangeReason, ChangeSource, FocusMode, InputDeviceId, InputEvent, InputResponse,
-    InputRoutingVerdict, NodeId, OccupantId, PseudoState as P, SeatId, SeatStamp, UiTree,
+    InputRoutePolicy, InputRoutingVerdict, NodeId, OccupantId, PseudoState as P, SeatId, SeatStamp,
+    UiTree,
     behaviors::Interaction,
     input::{ControlKeys, GamepadAxis, KeyCode, NavDirection, PointerButton},
     semantics::SemanticsRole as R,
@@ -70,6 +71,25 @@ impl ArmedCapture {
 
     fn key(self) -> (NodeId, SeatId) {
         (self.surface, self.seat_stamp.seat)
+    }
+
+    fn is_live(self, tree: &UiTree, target: NodeId, root: NodeId) -> bool {
+        self.trigger.node == target
+            && self.trigger.is_live_in(tree)
+            && tree.is_seat_stamp_live(self.seat_stamp)
+            && tree.focus_surface(self.seat()) == Some(self.surface)
+            && capture_route_allowed(tree, self.surface, self.seat(), target)
+            && tree.can_interact_for_seat(self.surface, self.seat(), target, Interaction::Edit)
+            && tree.focused_for_seat(self.seat()).is_some_and(|focused| {
+                within(tree, focused, root)
+                    && capture_route_allowed(tree, self.surface, self.seat(), focused)
+                    && tree.can_interact_for_seat(
+                        self.surface,
+                        self.seat(),
+                        focused,
+                        Interaction::Focus,
+                    )
+            })
     }
 }
 
@@ -205,22 +225,17 @@ impl InputCapture {
             return None;
         };
 
-        let still_focused = armed.trigger.node == target
-            && armed.trigger.is_live_in(tree)
-            && tree.is_seat_stamp_live(armed.seat_stamp)
-            && writable
-            && tree.focused_for_seat(armed.seat()).is_some_and(|focused| {
-                focused == armed.trigger.node || crate::runtime::within(tree, focused, root)
-            })
-            && tree.can_interact_for_seat(
-                armed.surface,
-                armed.seat(),
-                armed.trigger.node,
-                Interaction::Focus,
-            );
-        if !still_focused {
+        if !writable || !armed.is_live(tree, target, root) {
             Self::disarm_and_cancel(runtime, tree, id, target, ChangeSource::Programmatic);
             return None;
+        }
+
+        if let InputEvent::PointerDown { point, .. } = event {
+            let hit = tree.hit_test(surface, *point).unwrap_or(surface);
+            if tree.input_route_policy_for_seat(surface, seat, hit) == InputRoutePolicy::EngineOnly
+            {
+                return None;
+            }
         }
 
         let consumed = match event {
@@ -420,7 +435,10 @@ impl InputCapture {
         }) else {
             return false;
         };
-        if !writable || !tree.can_interact_for_seat(surface, seat, trigger, Interaction::Activate) {
+        if !writable
+            || !capture_route_allowed(tree, surface, seat, trigger)
+            || !tree.can_interact_for_seat(surface, seat, trigger, Interaction::Edit)
+        {
             return false;
         }
         let Some(trigger_occupant) = tree.occupant_id(trigger) else {
@@ -482,6 +500,15 @@ impl InputCapture {
         }
         let arm_trigger = match input.event {
             InputEvent::Confirm { .. } => true,
+            InputEvent::GamepadButton {
+                button: KeyCode::GamepadSouth,
+                pressed: true,
+                repeat: false,
+                ..
+            } => input
+                .tree
+                .input_activation()
+                .is_some_and(|target| within(input.tree, target, runtime.controls[id].root)),
             InputEvent::KeyDown {
                 stroke,
                 repeat: false,
@@ -496,7 +523,7 @@ impl InputCapture {
             } => {
                 let control = &runtime.controls[id];
                 let trigger = control.part(TRIGGER);
-                input.target.is_some_and(|target| {
+                input.tree.input_activation().is_some_and(|target| {
                     trigger.is_some_and(|node| within(input.tree, target, node))
                         || target == control.root
                 })
@@ -517,13 +544,21 @@ impl InputCapture {
             .values()
             .filter_map(|&id| {
                 let (target, armed) = Self::armed_state(runtime, id)?;
-                (!tree.is_seat_stamp_live(armed.seat_stamp)).then_some((id, target))
+                let control = &runtime.controls[id];
+                (!control.writable() || !armed.is_live(tree, target, control.root))
+                    .then_some((id, target))
             })
             .collect();
         for (id, target) in retired {
             Self::disarm_and_cancel(runtime, tree, id, target, ChangeSource::Programmatic);
         }
     }
+}
+
+fn capture_route_allowed(tree: &UiTree, surface: NodeId, seat: SeatId, target: NodeId) -> bool {
+    tree.interaction_root(target) == surface
+        && tree.window_has_focus(surface)
+        && tree.input_route_policy_for_seat(surface, seat, target) != InputRoutePolicy::EngineOnly
 }
 
 fn format_key_chord(stroke: &fret_core::input::KeyStroke, allow_modifiers: bool) -> SmolStr {

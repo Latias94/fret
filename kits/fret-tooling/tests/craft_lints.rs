@@ -394,6 +394,7 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
                     | "W145_SELECTABLE_IN_STYLE_RULE"
                     | "W146_NODE_ONLY_PROP_IN_STYLE_RULE"
                     | "W147_PROGRESS_FRACTIONAL_VALUE"
+                    | "W153_RTL_NUMERIC_DIRECTION"
             ) || item.message.starts_with("unused file-private style ")
         })
         .map(|item| item.compact())

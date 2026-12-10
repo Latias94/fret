@@ -113,11 +113,12 @@ impl UiTree {
     fn pointer_route_policy_at(
         &self,
         root: NodeId,
+        seat: SeatId,
         target: Option<NodeId>,
         point: [f32; 2],
     ) -> InputRoutePolicy {
         if let Some(target) = target {
-            return self.input_route_policy(root, target);
+            return self.input_route_policy_for_seat(root, seat, target);
         }
         if point.into_iter().all(f32::is_finite)
             && self.is_available(root)
@@ -125,7 +126,7 @@ impl UiTree {
                 !mapping.has_letterbox() || mapping.contains_logical_point(point)
             })
         {
-            self.input_route_policy(root, root)
+            self.input_route_policy_for_seat(root, seat, root)
         } else {
             InputRoutePolicy::UiThenEngine
         }
@@ -134,12 +135,14 @@ impl UiTree {
     pub(crate) fn wheel_hits_engine_only(
         &self,
         root: NodeId,
+        seat: SeatId,
         point: [f32; 2],
         filter: Option<&super::HitFilter<'_>>,
     ) -> bool {
         let (hit, shield) = self.layer_hit::<false>(root, point, filter);
         (hit.is_some() || shield.is_none())
-            && self.input_route_policy(root, hit.unwrap_or(root)) == InputRoutePolicy::EngineOnly
+            && self.input_route_policy_for_seat(root, seat, hit.unwrap_or(root))
+                == InputRoutePolicy::EngineOnly
     }
 
     /// Whether a retired target still owns precise wheel samples on this surface.
@@ -208,8 +211,9 @@ impl UiTree {
         }
         let hit =
             hit.or_else(|| shield.and_then(|menu| self.hit_below_menu(root, menu, point, filter)));
+        let seat = self.pointer_device_seat(self.scroll_sample_device());
         if hit.is_some_and(|target| {
-            self.input_route_policy(root, target) == InputRoutePolicy::EngineOnly
+            self.input_route_policy_for_seat(root, seat, target) == InputRoutePolicy::EngineOnly
         }) {
             return false;
         }
@@ -219,10 +223,37 @@ impl UiTree {
 
     /// Reports whether a held outside press has armed or already requested dismissal.
     pub fn has_pending_outside_press(&self, root: NodeId) -> bool {
-        let generation = self.layer_open_generation(root);
         self.input.outside_presses.iter().any(|press| {
-            matches!(press.kind, PointerPressKind::Dismiss(dismiss)
-                if dismiss.root == root && Some(dismiss.generation) == generation)
+            let PointerPressKind::Dismiss(dismiss) = press.kind else {
+                return false;
+            };
+            if self.layer_open_generation(dismiss.root) != Some(dismiss.generation) {
+                return false;
+            }
+            if dismiss.root == root
+                || self
+                    .logical_layer_ancestors(dismiss.root)
+                    .any(|ancestor| ancestor == root)
+            {
+                return true;
+            }
+            let mut current = dismiss.root;
+            for _ in 0..self.scope_tree.len() {
+                let Some(opener) = self.layer_logical_opener(current) else {
+                    break;
+                };
+                if opener.node == root || self.is_within(opener.node, root) {
+                    return true;
+                }
+                let Some(enclosing) = self.containing_layer(opener.node) else {
+                    break;
+                };
+                if enclosing == current {
+                    break;
+                }
+                current = enclosing;
+            }
+            false
         })
     }
 
@@ -389,6 +420,13 @@ impl UiTree {
                 return None;
             }
             _ => {}
+        }
+        if let Some(focused) = self.focused_for_seat(self.event_seat())
+            && path
+                .iter()
+                .any(|&node| self.text_clear_target(node) == Some(focused))
+        {
+            return None;
         }
         let focus = viewport
             .filter(|&id| self.accepts_pointer_focus(id))
@@ -1129,16 +1167,68 @@ impl UiTree {
         self.cancel_target_input(root, true);
     }
 
-    pub(crate) fn reconcile_input_route_policy(&mut self) {
-        let blocked =
-            |tree: &Self, surface, target| !tree.input_route_policy(surface, target).allows_ui();
-        while let Some(capture) = self
+    pub(super) fn retire_seat_pointers(&mut self, seat: SeatId) {
+        let captures: smallvec::SmallVec<[(InputDeviceId, PointerId, PointerButton); 4]> = self
             .input
             .captures
             .iter()
-            .copied()
-            .find(|capture| blocked(self, capture.surface, capture.spec.target))
-        {
+            .filter(|capture| self.pointer_device_seat(capture.device) == seat)
+            .map(|capture| (capture.device, capture.spec.id, capture.spec.button))
+            .collect();
+        for (device, id, button) in captures {
+            let _ = self.cancel_pointer_routes(device, id, Some(button), ChangeReason::CaptureLost);
+        }
+        self.cancel_transfers_where(|_, transfer| transfer.session.seat() == seat);
+        self.retire_seat_drag_sources(seat);
+        self.cancel_sequences_where(|_, _, sequence| sequence.seat == seat);
+        let outside: smallvec::SmallVec<[(NodeId, InputDeviceId, PointerId, PointerButton); 4]> =
+            self.input
+                .outside_presses
+                .iter()
+                .filter(|press| self.pointer_device_seat(press.device) == seat)
+                .map(|press| (press.surface, press.device, press.pointer, press.button))
+                .collect();
+        for (surface, device, pointer, button) in outside {
+            self.break_pointer_clicks(surface, device, pointer, Some(button));
+            self.retire_button_for(device, pointer, button);
+        }
+        let pointer_seats = &self.input.pointer_seats;
+        self.input.outside_presses.retain(|press| {
+            pointer_seats
+                .get(&press.device)
+                .copied()
+                .unwrap_or_default()
+                != seat
+        });
+        type LiveButton = (Option<NodeId>, InputDeviceId, PointerId, PointerButton);
+        let live_buttons: smallvec::SmallVec<[LiveButton; 4]> = self
+            .input
+            .buttons
+            .iter()
+            .filter(|press| {
+                self.pointer_device_seat(press.device) == seat
+                    && press.state != ButtonState::AwaitRelease
+            })
+            .map(|press| (press.surface, press.device, press.key.0, press.key.1))
+            .collect();
+        for (surface, device, pointer, button) in live_buttons {
+            if let Some(surface) = surface {
+                self.break_pointer_clicks(surface, device, pointer, Some(button));
+            }
+            self.retire_button_for(device, pointer, button);
+        }
+    }
+
+    pub(crate) fn reconcile_input_route_policy(&mut self) {
+        let blocked = |tree: &Self, surface, seat, target| {
+            !tree
+                .input_route_policy_for_seat(surface, seat, target)
+                .allows_ui()
+        };
+        while let Some(capture) = self.input.captures.iter().copied().find(|capture| {
+            let seat = self.pointer_device_seat(capture.device);
+            blocked(self, capture.surface, seat, capture.spec.target)
+        }) {
             self.cancel_pointer_routes(
                 capture.device,
                 capture.spec.id,
@@ -1152,11 +1242,11 @@ impl UiTree {
             } else {
                 transfer.over.map_or(transfer.root, |(target, _)| target)
             };
-            blocked(tree, transfer.root, target)
+            blocked(tree, transfer.root, transfer.session.seat(), target)
         });
         self.retire_engine_only_drag_sources();
         self.revoke_gestures_where(|tree, sequence, owner, foreign| {
-            !foreign && blocked(tree, sequence.surface, owner.node)
+            !foreign && blocked(tree, sequence.surface, sequence.seat, owner.node)
         });
         self.retire_unavailable_wheel_targets();
         self.retire_engine_only_scroll_tracks();
@@ -1296,7 +1386,8 @@ impl UiTree {
             self.route_pointer::<TRACE>(root, event, path, filters)
         } else {
             let (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
-            let policy = self.pointer_route_policy_at(root, hit.or(shield), point);
+            let seat = self.pointer_device_seat(device);
+            let policy = self.pointer_route_policy_at(root, seat, hit.or(shield), point);
             if (hit.is_some() || shield.is_none()) && !policy.allows_ui() {
                 self.pass_engine_pointer(root, device, event)
             } else {
@@ -1535,7 +1626,8 @@ impl UiTree {
             let (WheelRoute::Locked(target)
             | WheelRoute::Exhausted(target)
             | WheelRoute::Number(target)) = route;
-            let policy = self.input_route_policy(root, target);
+            let seat = self.pointer_device_seat(device);
+            let policy = self.input_route_policy_for_seat(root, seat, target);
             if !policy.allows_ui() {
                 return self.pass_engine_pointer(root, device, event);
             }
@@ -1655,9 +1747,10 @@ impl UiTree {
             }
         }
         let routed = capture.map(|capture| capture.target).or(hit);
+        let seat = self.pointer_device_seat(device);
         if (routed.is_some() || shield.is_none())
             && !self
-                .pointer_route_policy_at(root, routed, point)
+                .pointer_route_policy_at(root, seat, routed, point)
                 .allows_ui()
         {
             if track_position {
@@ -1868,7 +1961,7 @@ impl UiTree {
         if TRACE && let Some(capture) = capture {
             self.trace_gesture_owner(capture.target);
         }
-        let policy = self.pointer_route_policy_at(root, target, point);
+        let policy = self.pointer_route_policy_at(root, seat, target, point);
         if !policy.allows_ui() {
             if track_position {
                 self.hover_at_for(key, point, None);
@@ -2208,8 +2301,8 @@ impl UiTree {
         if let Some((press, hit)) = press.zip(hit)
             && (!matches!(id, PointerId::Pen(_))
                 || within_pointer_slop(press.point, point, PEN_TAP_SLOP))
-            && self.can_interact_in(root, hit, Interaction::Pointer)
-            && self.input_route_policy(root, hit) != InputRoutePolicy::EngineOnly
+            && self.can_interact_for_seat(root, seat, hit, Interaction::Pointer)
+            && self.input_route_policy_for_seat(root, seat, hit) != InputRoutePolicy::EngineOnly
         {
             path.clear();
             self.route(root, hit, path);

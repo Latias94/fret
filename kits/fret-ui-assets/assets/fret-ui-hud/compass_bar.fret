@@ -65,6 +65,7 @@ export template CompassBar {
                 padding-top: $(hud.space-xs) * $(view.scale)
                 color: $(hud.accent)
                 font-weight: 700
+                text-direction: "ltr"
                 font-variant-numeric: "tabular"
             }
         }

@@ -169,7 +169,9 @@ impl BaseRuntime {
                 range_reveal_pending = true;
                 request.key.clone()
             } else {
-                view.active_entry(&control.accepted, seat)?.key.clone()
+                view.active_entry(tree, &control.accepted, seat)?
+                    .key
+                    .clone()
             }
         } else {
             view.row_typed_key(target)?.clone()
@@ -220,7 +222,7 @@ impl BaseRuntime {
                 };
                 if !range_reveal_pending {
                     view.cancel_focus_request(seat);
-                    view.focus_requests.set_cursor(seat, key.clone());
+                    view.land_cursor(tree.seat_stamp(seat), key.clone());
                 }
                 let proposal = view.select_value(
                     tree,
@@ -473,7 +475,7 @@ impl BaseRuntime {
                     .is_some();
                 if let Some(view) = self.tree_view_mut(id) {
                     view.cancel_focus_request(seat);
-                    view.focus_requests.set_cursor(seat, key);
+                    view.land_cursor(input.tree.seat_stamp(seat), key);
                 }
                 if !swiping {
                     self.arm_tree_drag(
@@ -568,7 +570,7 @@ impl BaseRuntime {
                 .collect();
             if !had_selection
                 && view.focus_request(seat).is_none()
-                && let Some(entry) = view.active_entry(&control.accepted, seat)
+                && let Some(entry) = view.active_entry(input.tree, &control.accepted, seat)
                 && topology.focusable(&entry.key)
             {
                 keys.push(entry.key.to_value());
@@ -589,7 +591,11 @@ impl BaseRuntime {
                     )
                     .is_some();
         }
-        self.navigate_tree_view(input, id, node, &key)
+        let navigated = self.navigate_tree_view(input, id, node, &key);
+        if navigated && let Some(view) = self.tree_view_mut(id) {
+            view.active_cursor_seat = Some(input.tree.seat_stamp(seat));
+        }
+        navigated
     }
 
     fn select_all_tree(&mut self, input: &mut RoutedInput<'_>, id: ControlId) -> bool {
@@ -609,7 +615,7 @@ impl BaseRuntime {
         let (value, cursor) = {
             let topology = view.topology(input.tree);
             let cursor = view
-                .active_entry(&control.value_state.accepted, seat)
+                .active_entry(input.tree, &control.value_state.accepted, seat)
                 .filter(|entry| topology.focusable(&entry.key))
                 .map(|entry| SeatSelectionCursor {
                     anchor: Some(entry.key.clone()),
@@ -659,7 +665,7 @@ impl BaseRuntime {
             return false;
         };
         let seat = input.seat;
-        let Some(entry) = view.active_entry(&control.value_state.accepted, seat) else {
+        let Some(entry) = view.active_entry(input.tree, &control.value_state.accepted, seat) else {
             return false;
         };
         let siblings = entry

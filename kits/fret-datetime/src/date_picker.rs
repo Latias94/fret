@@ -19,6 +19,20 @@ pub enum DatePickerValidation {
     Invalid(DateValidationError),
 }
 
+/// A single-use request to change the host-controlled popup's open state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatePickerOpenRequest {
+    id: TransactionId,
+    open: bool,
+    revert: bool,
+}
+
+impl DatePickerOpenRequest {
+    pub fn open(self) -> bool {
+        self.open
+    }
+}
+
 #[derive(Debug)]
 pub struct DatePickerState {
     calendar: CalendarState,
@@ -27,6 +41,8 @@ pub struct DatePickerState {
     draft_is_text: bool,
     focused: bool,
     open: bool,
+    open_binding: Option<TransactionId>,
+    open_request: Option<DatePickerOpenRequest>,
     preedit: Option<(SmolStr, bool)>,
     validation: DatePickerValidation,
     edit: PickerSession<CalendarSelection>,
@@ -46,6 +62,8 @@ impl DatePickerState {
             draft_is_text: false,
             focused: false,
             open: false,
+            open_binding: None,
+            open_request: None,
             preedit: None,
             validation: DatePickerValidation::Valid,
             edit: PickerSession::new(value),
@@ -72,6 +90,64 @@ impl DatePickerState {
         self.open
     }
 
+    pub fn open_request(&self) -> Option<DatePickerOpenRequest> {
+        self.open_request
+    }
+
+    pub(crate) fn bind_open(&mut self, binding: TransactionId) {
+        if self.open_binding != Some(binding) {
+            self.open_binding = Some(binding);
+            self.open_request = None;
+        }
+    }
+
+    pub(crate) fn open_binding(&self) -> Option<TransactionId> {
+        self.open_binding
+    }
+
+    pub(crate) fn sync_open(&mut self, open: bool) {
+        self.open = open;
+        self.open_request = None;
+        if !open {
+            self.calendar.hover_date(None);
+        }
+    }
+
+    fn request_open(&mut self, open: bool, revert: bool) {
+        if self.open != open
+            && self
+                .open_request
+                .is_none_or(|request| request.revert != revert)
+        {
+            self.open_request = Some(DatePickerOpenRequest {
+                id: TransactionId::allocate(),
+                open,
+                revert,
+            });
+        }
+    }
+
+    pub(crate) fn settle_open(
+        &mut self,
+        request: DatePickerOpenRequest,
+        accept: bool,
+    ) -> Option<PickerUpdate<CalendarSelection>> {
+        if self.open_request != Some(request) {
+            return None;
+        }
+        self.open_request = None;
+        if accept {
+            if request.open {
+                self.apply_open();
+            } else if request.revert {
+                return Some(self.accept_dismissal());
+            } else {
+                self.apply_closed();
+            }
+        }
+        Some(PickerUpdate::handled())
+    }
+
     pub fn is_composing(&self) -> bool {
         self.preedit.is_some()
     }
@@ -91,12 +167,19 @@ impl DatePickerState {
     /// Reports loss of focus from the entire picker, including its popup.
     pub fn blur(&mut self) -> PickerUpdate<CalendarSelection> {
         self.focused = false;
+        if self.open && self.open_binding.is_some() {
+            return PickerUpdate::handled();
+        }
         self.cancel_composition();
         if !self.open
             && !self.edit.session().is_active()
             && self.draft_is_text
             && matches!(self.validation, DatePickerValidation::Invalid(_))
         {
+            return PickerUpdate::handled();
+        }
+        if self.is_browsing() {
+            self.close_calendar();
             return PickerUpdate::handled();
         }
         match self.candidate() {
@@ -163,15 +246,35 @@ impl DatePickerState {
         if self.is_composing() {
             return PickerUpdate::ignored();
         }
-        let mut update = PickerUpdate::handled();
-        self.open = true;
-        self.edit.begin(&mut update);
+        let update = PickerUpdate::handled();
+        if self.open_binding.is_some() {
+            self.request_open(true, false);
+        } else {
+            self.apply_open();
+        }
         update
     }
 
+    fn apply_open(&mut self) {
+        self.open = true;
+    }
+
     fn close_calendar(&mut self) {
+        if self.open && self.open_binding.is_some() {
+            self.request_open(false, false);
+        } else {
+            self.apply_closed();
+        }
+    }
+
+    fn apply_closed(&mut self) {
         self.open = false;
+        self.open_request = None;
         self.calendar.hover_date(None);
+    }
+
+    fn is_browsing(&self) -> bool {
+        self.open && !self.draft_is_text && !self.edit.session().is_active()
     }
 
     /// Keyboard handling while the text input or popup trigger owns focus.
@@ -187,7 +290,14 @@ impl DatePickerState {
             KeyCode::Arrow(NavDirection::Down) if modifiers.alt && !modifiers.shift => {
                 self.open_calendar()
             }
-            KeyCode::Escape if !modifiers.alt => self.revert(),
+            KeyCode::Escape if !modifiers.alt => {
+                if self.open && self.open_binding.is_some() {
+                    // Core routes Escape to the topmost eligible layer and issues the receipt.
+                    PickerUpdate::handled()
+                } else {
+                    self.revert()
+                }
+            }
             KeyCode::Enter | KeyCode::NumpadEnter if !modifiers.alt && !modifiers.shift => {
                 self.commit()
             }
@@ -212,9 +322,6 @@ impl DatePickerState {
     }
 
     pub fn click_date(&mut self, date: Date) -> PickerUpdate<CalendarSelection> {
-        if !self.open || self.is_composing() {
-            return PickerUpdate::ignored();
-        }
         self.apply_calendar(|calendar| calendar.click_date(date))
     }
 
@@ -239,6 +346,10 @@ impl DatePickerState {
         if self.is_composing() {
             return PickerUpdate::ignored();
         }
+        if self.is_browsing() {
+            self.close_calendar();
+            return PickerUpdate::handled();
+        }
         match self.candidate() {
             Ok(selection) => self.finish(selection),
             Err(error) => {
@@ -249,18 +360,27 @@ impl DatePickerState {
     }
 
     pub fn revert(&mut self) -> PickerUpdate<CalendarSelection> {
+        if self.open && self.open_binding.is_some() {
+            self.request_open(false, true);
+            return PickerUpdate::handled();
+        }
         if !self.open
             && !self.draft_is_text
             && !self.is_composing()
             && !self.edit.session().is_active()
         {
+            self.open_request = None;
             return PickerUpdate::ignored();
         }
+        self.accept_dismissal()
+    }
+
+    pub(crate) fn accept_dismissal(&mut self) -> PickerUpdate<CalendarSelection> {
         let mut update = PickerUpdate::handled();
         self.edit.cancel(&mut update);
         self.calendar.restore_selection(self.edit.displayed());
         self.reset_draft();
-        self.close_calendar();
+        self.apply_closed();
         update
     }
 
@@ -304,7 +424,7 @@ impl DatePickerState {
         if self.edit.bind(binding, &mut update) {
             self.restore_display_selection();
             self.reset_draft();
-            self.close_calendar();
+            self.apply_closed();
         }
         update
     }
@@ -349,8 +469,10 @@ impl DatePickerState {
             Err(error) => {
                 self.draft = SmolStr::new(text);
                 if self.open {
+                    let mut update = PickerUpdate::handled();
+                    self.edit.begin(&mut update);
                     self.validation = DatePickerValidation::Invalid(error);
-                    PickerUpdate::handled()
+                    update
                 } else {
                     self.reject_draft(error)
                 }
@@ -482,7 +604,11 @@ impl DatePickerState {
         {
             return;
         }
-        self.restore_display_selection();
+        if self.open {
+            self.calendar.replace_selection(self.edit.displayed());
+        } else {
+            self.restore_display_selection();
+        }
         if !self.is_composing() {
             self.reset_draft();
         }

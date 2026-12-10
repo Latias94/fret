@@ -1219,3 +1219,176 @@ fn single_line_enter_submits_with_lock_keys_but_not_shift() {
         );
     }
 }
+
+#[test]
+fn read_only_toggle_resumes_text_editing_on_focused_editor_without_reviving_ime() {
+    // Case 1: active composition cancelled by READ_ONLY stays guarded against stale commits,
+    // while fresh composition and keyboard typing immediately work after READ_ONLY clears.
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "hello", false);
+    assert!(tree.set_focus_in(id, id));
+    preedit(&mut tree, id, "あ");
+    let stale_ime = tree.capture_ime_commit(id).expect("preedit token");
+
+    tree.set_pseudo_state(id, fret_core::PseudoState::READ_ONLY, true);
+    assert!(!tree.is_text_editing(id));
+    assert_eq!(tree.focused(), Some(id));
+
+    tree.set_pseudo_state(id, fret_core::PseudoState::READ_ONLY, false);
+    assert_eq!(tree.focused(), Some(id));
+    assert!(tree.is_text_editing(id));
+    assert!(!tree.commit_ime_text(id, stale_ime, "あ", ChangeSource::Keyboard));
+    assert!(
+        !tree
+            .dispatch(
+                id,
+                InputEvent::TextCommit("stale".into()),
+                Default::default()
+            )
+            .consumed
+    );
+
+    preedit(&mut tree, id, "漢");
+    assert_eq!(draft(&tree, id), "hello漢");
+    commit(&mut tree, id, "漢");
+    assert_eq!(draft(&tree, id), "hello漢");
+
+    // Case 2: non-composing focused editor immediately accepts direct TextCommit after READ_ONLY clears.
+    let mut plain = UiTree::new();
+    let plain_id = field(&mut plain, "hi", false);
+    assert!(plain.set_focus_in(plain_id, plain_id));
+    plain.set_pseudo_state(plain_id, fret_core::PseudoState::READ_ONLY, true);
+    assert!(!plain.is_text_editing(plain_id));
+    plain.set_pseudo_state(plain_id, fret_core::PseudoState::READ_ONLY, false);
+    assert!(plain.is_text_editing(plain_id));
+    commit(&mut plain, plain_id, "!");
+    assert_eq!(draft(&plain, plain_id), "hi!");
+}
+
+#[test]
+fn change_and_unbound_text_editors_keep_accepting_typing_and_ime_after_enter() {
+    for policy in [Some(CommitPolicy::Change), Some(CommitPolicy::Enter), None] {
+        let mut tree = UiTree::new();
+        let id = field(&mut tree, "abc", false);
+        if let Some(policy) = policy {
+            bind(&mut tree, id, policy);
+        }
+        assert!(tree.set_focus_in(id, id));
+        press(&mut tree, id, KeyCode::Enter);
+        assert_eq!(tree.focused(), Some(id));
+        assert_eq!(
+            tree.is_text_editing(id),
+            policy == Some(CommitPolicy::Change)
+        );
+
+        commit(&mut tree, id, "d");
+        assert!(tree.is_text_editing(id));
+        assert_eq!(draft(&tree, id), "abcd");
+
+        preedit(&mut tree, id, "漢");
+        assert_eq!(draft(&tree, id), "abcd漢");
+    }
+}
+
+#[test]
+fn earlier_change_writeback_preserves_newer_draft_undo_and_ime() {
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "a", false);
+    bind(&mut tree, id, CommitPolicy::Change);
+    assert!(tree.set_focus_in(id, id));
+
+    commit(&mut tree, id, "b");
+    commit(&mut tree, id, "c");
+    assert_eq!(draft(&tree, id), "abc");
+    preedit(&mut tree, id, "漢");
+    assert_eq!(draft(&tree, id), "abc漢");
+
+    // Host publishes accepted value from the first commit ("ab") while "abc" is still in flight.
+    assert!(
+        !tree
+            .node_mut(id)
+            .unwrap()
+            .apply_property("value", &"ab".into())
+    );
+    assert_eq!(draft(&tree, id), "abc漢");
+    assert!(tree.marked_range_utf16(id).is_some());
+
+    // Finish IME, then verify undo history is still intact and a fresh authoritative write replaces it.
+    commit(&mut tree, id, "字");
+    assert_eq!(draft(&tree, id), "abc字");
+    undo(&mut tree, id);
+    assert_eq!(draft(&tree, id), "abc");
+
+    // A genuinely external value not in pending echoes still replaces authoritatively.
+    assert!(
+        tree.node_mut(id)
+            .unwrap()
+            .apply_property("value", &"server".into())
+    );
+    assert_eq!(draft(&tree, id), "server");
+}
+
+#[test]
+fn clear_linked_text_preserves_ime_and_focus_revision_when_already_focused() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let editor = field(&mut tree, "query", false);
+    // Match SearchInput's clear_hit wrapper: non-focusable pointer target linked via clear-text.
+    let clear = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.append_child(root, editor).unwrap();
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 200.0, 40.0))
+        .unwrap();
+    tree.node_mut(editor)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 140.0, 40.0))
+        .unwrap();
+    tree.node_mut(clear)
+        .unwrap()
+        .set_bounds(Rect::new(150.0, 0.0, 40.0, 40.0))
+        .unwrap();
+    tree.set_text_clear_target(clear, Some(editor));
+    assert!(tree.set_focus_in(root, editor));
+
+    preedit(&mut tree, root, "漢");
+    let token = tree.capture_ime_commit(editor).expect("ime token");
+    let rev_before = tree.focus_revision_for_seat(fret_core::SeatId::PRIMARY);
+
+    let click_clear = |tree: &mut UiTree| {
+        let down = InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [170.0, 20.0],
+        };
+        let up = InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [170.0, 20.0],
+        };
+        let _ = tree.dispatch(root, down, Default::default());
+        let _ = tree.dispatch(root, up, Default::default());
+    };
+    click_clear(&mut tree);
+
+    // During IME composition, clicking the clear button must keep the marked text and IME token valid.
+    assert_eq!(tree.focused(), Some(editor));
+    assert_eq!(
+        tree.focus_revision_for_seat(fret_core::SeatId::PRIMARY),
+        rev_before
+    );
+    assert!(tree.marked_range_utf16(editor).is_some());
+    assert!(tree.commit_ime_text(root, token, "漢字", ChangeSource::Keyboard));
+    assert_eq!(draft(&tree, editor), "query漢字");
+
+    // Once composition settles, clicking clear clears the draft without disturbing focus_revision.
+    click_clear(&mut tree);
+    assert_eq!(draft(&tree, editor), "");
+    assert_eq!(tree.focused(), Some(editor));
+    assert_eq!(
+        tree.focus_revision_for_seat(fret_core::SeatId::PRIMARY),
+        rev_before
+    );
+}

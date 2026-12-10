@@ -429,24 +429,7 @@ fn paper_doll_bounds_zoom_and_cancels_only_the_owner_drag() {
 
 #[test]
 fn paper_doll_mounted_drag_isolates_two_mice_on_the_same_seat() {
-    let source = r#"@fret(1)
-    template Stage {
-        viewport {
-            key: "doll"
-            width: 160px
-            height: 100px
-            interactive: true
-        }
-    }
-    "#;
-    let mut ui = FretTester::mount(
-        parse_blueprint(source).unwrap(),
-        "Stage",
-        (160.0, 100.0),
-        &[],
-    )
-    .unwrap();
-    ui.pump(Duration::ZERO).unwrap();
+    let mut ui = paper_doll_viewport();
     let root = ui.root();
     let viewport = ui.tree.find_by_key(root, "doll").unwrap();
     let mut stage = PaperDollStage::new(0.5, 2.0, 0.125).unwrap();
@@ -502,6 +485,66 @@ fn paper_doll_mounted_drag_isolates_two_mice_on_the_same_seat() {
     assert!(send(&mut stage, peer, cancel));
     assert_eq!(stage.active_pointer(), None);
     assert_eq!(stage.yaw_rad(), 1.25);
+}
+
+fn paper_doll_viewport() -> FretTester {
+    let source = r#"@fret(1)
+    template Stage {
+        viewport {
+            key: "doll"
+            width: 160px
+            height: 100px
+            interactive: true
+        }
+    }
+    "#;
+    let mut ui = FretTester::mount(
+        parse_blueprint(source).unwrap(),
+        "Stage",
+        (160.0, 100.0),
+        &[],
+    )
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    ui
+}
+
+#[test]
+fn paper_doll_window_blur_restores_yaw_and_refocus_allows_a_fresh_drag() {
+    let mut ui = paper_doll_viewport();
+    let viewport = ui.tree.find_by_key(ui.root(), "doll").unwrap();
+    let mut stage = PaperDollStage::new(0.5, 2.0, 0.125).unwrap();
+    let mouse = PointerId::Mouse;
+    let at = |phase: PointerPhase, x| phase.at(mouse, [x, 20.0]);
+    let mut send = |stage: &mut PaperDollStage, event: InputEvent| {
+        let response = ui.dispatch(event.clone());
+        stage.handle_input(viewport, &event, &response)
+    };
+    let down = PointerPhase::Down(PointerButton::Primary);
+    let up = PointerPhase::Up(PointerButton::Primary);
+    let move_right = PointerPhase::Move([8.0, 0.0]);
+
+    assert!(send(&mut stage, at(down, 16.0)));
+    assert!(send(&mut stage, at(move_right, 24.0)));
+    assert!(send(&mut stage, at(up, 24.0)));
+    assert_eq!(stage.yaw_rad(), 1.0);
+
+    assert!(send(&mut stage, at(down, 40.0)));
+    assert!(send(&mut stage, at(move_right, 48.0)));
+    assert_eq!(stage.yaw_rad(), 2.0);
+    assert!(send(&mut stage, InputEvent::WindowFocus(false)));
+    assert_eq!(stage.active_pointer(), None);
+    assert_eq!(stage.yaw_rad(), 1.0);
+
+    assert!(!send(&mut stage, InputEvent::WindowFocus(true)));
+    assert!(!send(&mut stage, at(move_right, 56.0)));
+    assert_eq!(stage.yaw_rad(), 1.0);
+    assert!(send(&mut stage, at(down, 80.0)));
+    assert_eq!(stage.yaw_rad(), 1.0);
+    assert!(send(&mut stage, at(move_right, 88.0)));
+    assert!(send(&mut stage, at(up, 88.0)));
+    assert_eq!(stage.active_pointer(), None);
+    assert_eq!(stage.yaw_rad(), 2.0);
 }
 
 #[test]

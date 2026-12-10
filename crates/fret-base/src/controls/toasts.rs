@@ -1741,11 +1741,16 @@ impl BaseRuntime {
         }
     }
 
-    pub(super) fn route_feedback(&mut self, input: &mut RoutedInput<'_>) -> bool {
+    pub(super) fn route_feedback(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        escape_handled: bool,
+    ) -> bool {
         super::carousel::Carousel::cancel_swipes_for_seat(self, input);
         let mut consumed = false;
         let now = self.timed.now(input.tree);
-        let escape = !input.cleanup_only
+        let escape = !escape_handled
+            && !input.cleanup_only
             && !input.composing
             && !input.confirmed_field_edit
             && matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }

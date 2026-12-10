@@ -2950,3 +2950,225 @@ fn devtools_pick_is_clickable_above_a_modal() {
         [modal]
     );
 }
+
+#[test]
+fn dock_chrome_publishes_tablist_tabs_close_and_overflow_actions() {
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    use accesskit::Role;
+    use dockspace::{
+        DockLayout, DockNode, DockPolicy, Dockspace, ItemId, LayoutDirection, LogicalRect,
+    };
+    use fret_core::behaviors::KeepLifecycle;
+    use fret_dockspace::{DockChromeState, StaticMetrics, TabLabelMeasurer, TabTextNodes};
+
+    use crate::session::{
+        SurfaceCoordinates, Surfaces,
+        docking::{DockA11yChrome, DockAccessibility, DockChromeAction},
+    };
+
+    let s1 = SurfaceId(10);
+    let s2 = SurfaceId(11);
+    let s3 = SurfaceId(12);
+    let s4 = SurfaceId(13);
+    let items = [s1, s2, s3, s4].map(|s| ItemId::new(s.0));
+    let dock = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs(items)),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut chrome = DockChromeState::new();
+    chrome.strip_config.min_tab_width = 120.0;
+    chrome.strip_config.max_tab_width = 120.0;
+    let mut text = TextLayoutCache::new();
+    let mut titles = TabTextNodes::new();
+    let text_style = fret_core::text::TextStyle::default();
+    let style = text_style.resolve(fret_core::layout::Direction::Ltr, None, 14.0);
+    let mut measurer = TabLabelMeasurer::new(&mut text, &mut titles, style, 1.0);
+    // Narrow 260px viewport forces tabs 3..4 to overflow and exposes the overflow trigger button.
+    let solved = chrome
+        .solve(
+            &dock,
+            dock.primary_surface(),
+            LogicalRect::new(0.0, 0.0, 260.0, 200.0).unwrap(),
+            LayoutDirection::Ltr,
+            &StaticMetrics::default(),
+            &mut measurer,
+        )
+        .unwrap();
+
+    let empty_surface = || {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        HostedSurface::new(
+            tree,
+            fret_data::DataStore::new(),
+            fret_base::BaseRuntime::default(),
+            root,
+        )
+    };
+    let mut surfaces = Surfaces::from([
+        (s1, (Box::new(empty_surface()), KeepLifecycle::Keep)),
+        (s2, (Box::new(empty_surface()), KeepLifecycle::Keep)),
+        (s3, (Box::new(empty_surface()), KeepLifecycle::Keep)),
+        (s4, (Box::new(empty_surface()), KeepLifecycle::Keep)),
+    ]);
+    let panes: Vec<_> = solved
+        .panes()
+        .iter()
+        .copied()
+        .map(|pane| (SurfaceId(pane.item.get()), pane))
+        .collect();
+    let mapping = SurfaceCoordinates::new([260, 200], 1.0, 1.0).mapping();
+    let bindings = HashMap::new();
+    let mut a11y = DockAccessibility::default();
+    a11y.set_active(true);
+    let mut updates = Vec::new();
+    a11y.publish_with_chrome(
+        (
+            &panes,
+            Some(DockA11yChrome {
+                surface: &solved,
+                dock: &dock,
+                bindings: &bindings,
+            }),
+        ),
+        Some(s1),
+        mapping,
+        (&mut surfaces, &mut text, &mut ()),
+        Instant::now(),
+        |update| updates.push(update),
+    );
+
+    let root_update = updates
+        .iter()
+        .find(|u| u.tree_id == accesskit::TreeId::ROOT && !u.nodes.is_empty())
+        .expect("root accesskit update with dock chrome");
+    let tablists: Vec<_> = root_update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == Role::TabList)
+        .collect();
+    let tabs: Vec<_> = root_update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == Role::Tab)
+        .collect();
+    let buttons: Vec<_> = root_update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == Role::Button)
+        .collect();
+
+    assert_eq!(tablists.len(), 1);
+    assert_eq!(
+        tabs.len(),
+        4,
+        "all tabs including overflowed members must be exposed to AT"
+    );
+    assert!(
+        tabs.iter()
+            .any(|(_, node)| node.is_selected() == Some(true))
+    );
+    assert!(tabs.iter().all(|(id, _)| matches!(
+        a11y.chrome_action(*id),
+        Some(DockChromeAction::ActivateTab { .. })
+    )));
+    assert!(buttons.iter().any(|(id, node)| {
+        node.label() == Some("More tabs")
+            && matches!(
+                a11y.chrome_action(*id),
+                Some(DockChromeAction::ToggleOverflow { .. })
+            )
+    }));
+    assert!(buttons.iter().any(|(id, _)| {
+        matches!(
+            a11y.chrome_action(*id),
+            Some(DockChromeAction::CloseTab { .. })
+        )
+    }));
+}
+
+#[test]
+fn dock_container_show_reveals_clipped_tab_via_ensure_tab_visible() {
+    use dockspace::{DockLayout, DockNode, ItemId, LayoutDirection, LogicalRect};
+    use fret_core::behaviors::KeepLifecycle;
+    use fret_dockspace::{StaticMetrics, TabLabelMeasurer, TabTextNodes};
+
+    use crate::session::HostSession;
+
+    let empty_surface = || {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        HostedSurface::new(
+            tree,
+            fret_data::DataStore::new(),
+            fret_base::BaseRuntime::default(),
+            root,
+        )
+    };
+    let s1 = SurfaceId::ROOT;
+    let s2 = SurfaceId(21);
+    let s3 = SurfaceId(22);
+    let s4 = SurfaceId(23);
+    let mut session = HostSession::new(crate::HostConfig::default(), empty_surface());
+    for s in [s2, s3, s4] {
+        assert!(session.add_tab(s, empty_surface(), KeepLifecycle::Keep));
+    }
+    session
+        .set_dockspace(DockLayout::single(DockNode::tabs([
+            ItemId::new(s1.0),
+            ItemId::new(s2.0),
+            ItemId::new(s3.0),
+            ItemId::new(s4.0),
+        ])))
+        .unwrap();
+
+    let dock = session.dock.as_mut().unwrap();
+    dock.chrome.strip_config.min_tab_width = 120.0;
+    dock.chrome.strip_config.max_tab_width = 120.0;
+    let mut text = TextLayoutCache::new();
+    let mut titles = TabTextNodes::new();
+    let text_style = fret_core::text::TextStyle::default();
+    let style = text_style.resolve(fret_core::layout::Direction::Ltr, None, 14.0);
+    let bounds = LogicalRect::new(0.0, 0.0, 260.0, 200.0).unwrap();
+
+    // First solve shows tab 1 (scroll_offset == 0); tab 4 is clipped off the right edge.
+    let initial = {
+        let mut measurer = TabLabelMeasurer::new(&mut text, &mut titles, style, 1.0);
+        dock.chrome
+            .solve(
+                &dock.dock,
+                dock.dock.primary_surface(),
+                bounds,
+                LayoutDirection::Ltr,
+                &StaticMetrics::default(),
+                &mut measurer,
+            )
+            .unwrap()
+    };
+    let tabs_node = initial.layout().all_tabs().next().unwrap().node;
+    assert_eq!(initial.strip(tabs_node).unwrap().scroll_offset, 0.0);
+
+    // Programmatically activating clipped tab 4 marks pending_reveal and scrolls it into view on prepare.
+    dock.show(s4).unwrap();
+    assert_eq!(dock.pending_reveal, Some(ItemId::new(s4.0)));
+    let empty_app = ();
+    let prepared = dock
+        .prepare(&empty_app, &mut text, [260.0, 200.0], 1.0)
+        .unwrap();
+    assert_eq!(dock.pending_reveal, None);
+    let strip = prepared.strip(tabs_node).unwrap();
+    assert!(
+        strip.scroll_offset > 0.0,
+        "ensure_tab_visible must advance strip scroll_offset to reveal clipped tab"
+    );
+    assert!(
+        strip
+            .tabs
+            .iter()
+            .any(|tab| tab.key == dockspace::TabKey::Item(ItemId::new(s4.0))),
+        "activated tab must appear in visible strip tabs after reveal"
+    );
+}

@@ -195,14 +195,12 @@ impl Collection {
         accepted: &UiValue,
         seat: SeatId,
     ) -> Option<usize> {
-        let index = self.current_index(tree, accepted, seat);
-        if self.kind == ControlKind::Select {
-            index
-                .filter(|&index| self.enabled_live(tree, index))
-                .or_else(|| self.active.filter(|&index| self.enabled_live(tree, index)))
-        } else {
-            index
-        }
+        self.current_index(tree, accepted, seat)
+            .filter(|&index| self.eligibility(tree, index).is_selectable())
+            .or_else(|| {
+                self.active
+                    .filter(|&index| self.eligibility(tree, index).is_selectable())
+            })
     }
 
     pub(super) fn cursor_index(
@@ -357,11 +355,20 @@ impl Collection {
     }
 
     pub(super) fn typeahead_match(&self, tree: &UiTree, current: Option<usize>) -> Option<usize> {
+        self.match_typeahead(tree, current, &self.typeahead)
+    }
+
+    pub(super) fn match_typeahead(
+        &self,
+        tree: &UiTree,
+        current: Option<usize>,
+        buffer: &Typeahead,
+    ) -> Option<usize> {
         let topology = OptionsTopology::new(self, tree);
         let from = current
             .and_then(|index| self.items.get(index))
             .map(|item| &item.key);
-        let key = self.typeahead.find_key(tree, &topology, from, |key| {
+        let key = buffer.find_key(tree, &topology, from, |key| {
             self.indices
                 .get(key)
                 .map(|&index| self.items[index].label.as_str())

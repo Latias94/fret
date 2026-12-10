@@ -587,7 +587,12 @@ impl UiTree {
         if (sample.phase == ScrollPhase::Started) == prior.is_some() {
             let consumed = prior.is_some()
                 || sample.phase == ScrollPhase::Moved
-                    && !self.wheel_hits_engine_only(root, sample.point, options.hit_filter);
+                    && !self.wheel_hits_engine_only(
+                        root,
+                        self.pointer_device_seat(self.scroll_sample_device()),
+                        sample.point,
+                        options.hit_filter,
+                    );
             return self.finish_input_dispatch(
                 root,
                 SeatId::PRIMARY,

@@ -26,10 +26,7 @@ use crate::{
     controls::{
         Behavior,
         pointer_lease::PointerLease,
-        tabs::{
-            FallbackRequest, QueuedActivation, TabActivation, TabTopology, Tabs, nearby_tabs,
-            sync_panel_focus,
-        },
+        tabs::{FallbackRequest, TabTopology, Tabs, nearby_tabs, sync_panel_focus},
     },
     logical_axis::{is_inline_forward, is_rtl},
     port::WriteRoute,
@@ -518,21 +515,8 @@ impl BaseRuntime {
         }
         let tab = tabs.tabs.iter().find(|tab| tab.header == origin.target)?;
         if let Some(after) = pending {
-            let queued = QueuedActivation::new(
-                tree,
-                after,
-                origin.surface,
-                tab.header,
-                origin.seat,
-                TabActivation {
-                    source: origin.source,
-                    row_key: tab.row_key.clone(),
-                    focus_revision: tree.focus_revision_for_seat(origin.seat),
-                },
-            )?;
             tabs.queued_activations
-                .retain(|previous| previous.seat() != origin.seat && previous.is_live(tree));
-            tabs.queued_activations.push(queued);
+                .queue(tree, after, origin, tab.row_key.clone());
             return None;
         }
         let value = tab.row_key.to_value();
@@ -552,35 +536,20 @@ impl BaseRuntime {
         let Behavior::Tabs(tabs) = &mut control.behavior else {
             return;
         };
-        let next = if tabs.automatic
+        let may_resume = tabs.automatic
             && matches!(
                 outcome,
                 SettlementOutcome::Applied { .. } | SettlementOutcome::Rejected
-            ) {
-            tabs.queued_activations.iter().rposition(|queued| {
-                let seat = queued.seat();
-                let target = queued.target.node;
-                queued.matches_key(&settled)
-                    && queued.is_live(tree)
-                    && tree.focus_revision_for_seat(seat) == queued.payload.focus_revision
-                    && tree.focused_for_seat(seat) == Some(target)
-                    && tree.can_interact_for_seat(
-                        queued.surface.node,
-                        seat,
-                        target,
-                        Interaction::Edit,
-                    )
+            );
+        let activation = tabs
+            .queued_activations
+            .settle(tree, settled, |target, key| {
+                may_resume
                     && tabs
                         .tabs
                         .iter()
-                        .any(|tab| tab.header == target && tab.row_key == queued.payload.row_key)
-            })
-        } else {
-            None
-        };
-        let activation = next.map(|index| tabs.queued_activations.remove(index));
-        tabs.queued_activations
-            .retain(|queued| !queued.matches_key(&settled));
+                        .any(|tab| tab.header == target && &tab.row_key == key)
+            });
         let fallback_waiting = tabs
             .fallback_request
             .as_ref()
@@ -594,19 +563,8 @@ impl BaseRuntime {
         {
             self.cancel_edit(tree, settled.control, false, ChangeReason::StepKey);
         }
-        if let Some(queued) = activation {
-            self.select_focused_tab(
-                tree,
-                store,
-                settled.control,
-                EditOrigin {
-                    target: queued.target.node,
-                    surface: queued.surface.node,
-                    seat: queued.seat(),
-                    source: queued.payload.source,
-                },
-                ChangeReason::StepKey,
-            );
+        if let Some(origin) = activation {
+            self.select_focused_tab(tree, store, settled.control, origin, ChangeReason::StepKey);
         }
     }
 

@@ -105,7 +105,7 @@ export template MinimapFrame {
             class: "hud-minimap-footer"
             if (coordinates != "") {
                 HudLabel(label: coordinates) {
-                    root { font-variant-numeric: "tabular"; color: $(hud.muted) }
+                    root { font-variant-numeric: "tabular"; text-direction: "ltr"; color: $(hud.muted) }
                 }
             }
             row {

@@ -5,7 +5,7 @@ use fret_core::{
 };
 use fret_data::{
     BlueprintError,
-    frame::{PublishedAction, SurfaceFrame, SurfaceFrameInput},
+    frame::{PublishedAction, PublishedBatch, SurfaceFrame, SurfaceFrameInput},
     patch::MountedBlueprint,
 };
 use fret_render::DrawList;
@@ -149,25 +149,33 @@ impl PreviewProbe<'_> {
     }
 
     pub(super) fn key(&mut self, code: KeyCode) -> Result<(), BlueprintError> {
+        self.dispatch_key(code);
+        self.publish()?;
+        Ok(())
+    }
+
+    pub(super) fn dispatch_key(&mut self, code: KeyCode) {
         let stroke = KeyStroke::logical(code, Default::default());
         self.dispatch(InputEvent::KeyDown {
             stroke: stroke.clone(),
             repeat: false,
         });
         self.dispatch(InputEvent::KeyUp { stroke });
-        self.publish()?;
-        Ok(())
     }
 
     pub(super) fn publish(&mut self) -> Result<Vec<PublishedAction>, BlueprintError> {
-        let batch = Self::surface_runtime(&mut self.runtime, self.base)
+        Ok(self.publish_batch()?.actions)
+    }
+
+    pub(super) fn publish_batch(&mut self) -> Result<PublishedBatch, BlueprintError> {
+        let mut batch = Self::surface_runtime(&mut self.runtime, self.base)
             .publish([&mut *self.mounted], |_, _, _, _| {})?;
-        for request in batch.confirmations {
+        for request in batch.confirmations.drain(..) {
             self.runtime
                 .store
                 .resolve_confirmation(self.runtime.tree, request, false);
         }
-        Ok(batch.actions)
+        Ok(batch)
     }
 
     pub(super) fn dispatch(&mut self, event: InputEvent) -> InputResponse {

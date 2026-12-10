@@ -26,7 +26,7 @@ use fret_data::{
     patch::MountOptions,
 };
 use fret_game::{
-    combat::{DamageNumberEvent, DamageNumberMotion, DamageNumberPool},
+    combat::{CombatFeed, DamageNumberEvent, DamageNumberMotion, DamageNumberPool, FeedLane},
     compass::CompassTape,
     hud_root::HudRoot,
     mount::{GAME_TAGS, GameHudMount, HudMountError, ResourceBarPaths},
@@ -107,6 +107,145 @@ fn attach(ui: &mut FretTester, key: &str) -> GameHudMount {
     ui.with_mount(|tree, store, _, mount| GameHudMount::attach(tree, store, mount, node))
         .unwrap()
         .unwrap()
+}
+
+fn pooled_text_hud(tag: &str) -> FretTester {
+    let source = format!(
+        r#"@fret(1)
+style (.hidden) {{ opacity: 0 }}
+template Main {{
+    {tag} {{
+        key: "pool"
+        text("") @part(slot) {{
+            key: "active"; item-key: "0"; width: 120px; height: 24px
+            clip-children: true; white-space: "nowrap"; class: "hidden"
+        }}
+        box @part(slot) {{
+            key: "faded"; item-key: "1"; width: 120px; height: 24px; opacity: 0.25
+            text("") {{
+                key: "faded-text"; width: 120px; height: 24px
+                clip-children: true; white-space: "nowrap"
+            }}
+        }}
+        text("Placeholder") @part(slot) {{
+            key: "unused"; item-key: "2"; width: 120px; height: 24px; class: "hidden"
+        }}
+    }}
+}}"#,
+    );
+    let mut ui = FretTester::mount_with_options(
+        parse_blueprint(&source).unwrap(),
+        "Main",
+        SIZE,
+        GAME_TAGS,
+        DataStore::new(),
+        MountOptions {
+            track_changes: true,
+            ..MountOptions::default()
+        },
+    )
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    ui
+}
+
+#[test]
+fn damage_numbers_detach_clears_active_and_expired_slots() {
+    let mut ui = pooled_text_hud("game_damage_numbers");
+    let mut mount = attach(&mut ui, "pool");
+    let active = node(&ui, "active");
+    let faded = node(&ui, "faded");
+    let faded_text = node(&ui, "faded-text");
+    let unused = node(&ui, "unused");
+    let active_bounds = ui.tree.paint_bounds(active).unwrap();
+
+    let mut pool = DamageNumberPool::new(2);
+    let critical = DamageNumberEvent {
+        critical: true,
+        ..DAMAGE
+    };
+    assert_eq!(pool.spawn_at(critical, MOTION, [8.0, 12.0]), Some(0));
+    assert_eq!(
+        pool.spawn(
+            DAMAGE,
+            DamageNumberMotion {
+                duration: 0.25,
+                ..MOTION
+            }
+        ),
+        Some(1)
+    );
+    assert!(mount.project_damage(&mut ui.tree, &pool));
+    assert_eq!(ui.tree.style(faded).unwrap().opacity, 1.0);
+    pool.tick(0.25);
+    assert!(mount.project_damage(&mut ui.tree, &pool));
+    assert_eq!(ui.tree.kind(active), Some(&NodeKind::Text("18!".into())));
+    assert_eq!(ui.tree.kind(faded_text), Some(&NodeKind::Text("18".into())));
+    assert!(ui.tree.style(active).unwrap().opacity > 0.0);
+    assert_eq!(ui.tree.style(faded).unwrap().opacity, 0.0);
+    assert_eq!(ui.tree.state_attr(active, "data-critical"), Some("true"));
+    assert_ne!(ui.tree.paint_bounds(active).unwrap(), active_bounds);
+
+    mount.detach(&mut ui.tree);
+
+    assert_eq!(ui.tree.kind(active), Some(&NodeKind::Text("".into())));
+    assert_eq!(ui.tree.kind(faded_text), Some(&NodeKind::Text("".into())));
+    assert_eq!(
+        ui.tree.kind(unused),
+        Some(&NodeKind::Text("Placeholder".into()))
+    );
+    assert_eq!(ui.tree.style(active).unwrap().opacity, 0.0);
+    assert_eq!(ui.tree.style(faded).unwrap().opacity, 0.25);
+    assert_eq!(ui.tree.state_attr(active, "data-critical"), None);
+    assert_eq!(ui.tree.paint_bounds(active).unwrap(), active_bounds);
+    assert!(!mount.project_damage(&mut ui.tree, &pool));
+}
+
+#[test]
+fn combat_feed_detach_clears_active_and_expired_slots() {
+    let mut ui = pooled_text_hud("game_combat_feed");
+    let mut mount = attach(&mut ui, "pool");
+    let active = node(&ui, "active");
+    let faded = node(&ui, "faded");
+    let faded_text = node(&ui, "faded-text");
+    let unused = node(&ui, "unused");
+
+    let lane = FeedLane::Regular;
+    let mut feed = CombatFeed::new(2, 0);
+    assert!(feed.record(lane, 1, "Loot", 1, 2.0));
+    assert!(feed.record(lane, 2, "Assist", 1, 0.25));
+    let format = |entry: &fret_game::combat::FeedEntry<i32, &str>, buffer: &mut [u8; 64]| {
+        let bytes = entry.payload.as_bytes();
+        buffer[..bytes.len()].copy_from_slice(bytes);
+        bytes.len()
+    };
+    assert!(mount.project_combat_feed(&mut ui.tree, &feed, lane, format));
+    assert_eq!(ui.tree.state_attr(faded, "data-state"), Some("active"));
+    feed.tick(0.25);
+    assert!(mount.project_combat_feed(&mut ui.tree, &feed, lane, format));
+    assert_eq!(ui.tree.kind(active), Some(&NodeKind::Text("Loot".into())));
+    assert_eq!(
+        ui.tree.kind(faded_text),
+        Some(&NodeKind::Text("Assist".into()))
+    );
+    assert_eq!(ui.tree.style(active).unwrap().opacity, 1.0);
+    assert_eq!(ui.tree.style(faded).unwrap().opacity, 0.0);
+    assert_eq!(ui.tree.state_attr(active, "data-state"), Some("active"));
+    assert_eq!(ui.tree.state_attr(faded, "data-state"), Some("vacant"));
+
+    mount.detach(&mut ui.tree);
+
+    assert_eq!(ui.tree.kind(active), Some(&NodeKind::Text("".into())));
+    assert_eq!(ui.tree.kind(faded_text), Some(&NodeKind::Text("".into())));
+    assert_eq!(
+        ui.tree.kind(unused),
+        Some(&NodeKind::Text("Placeholder".into()))
+    );
+    assert_eq!(ui.tree.style(active).unwrap().opacity, 0.0);
+    assert_eq!(ui.tree.style(faded).unwrap().opacity, 0.25);
+    assert_eq!(ui.tree.state_attr(active, "data-state"), None);
+    assert_eq!(ui.tree.state_attr(faded, "data-state"), None);
+    assert!(!mount.project_combat_feed(&mut ui.tree, &feed, lane, format));
 }
 
 fn forward(yaw: f32) -> [f32; 3] {

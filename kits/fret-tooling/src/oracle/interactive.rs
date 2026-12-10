@@ -5,7 +5,8 @@
 
 use fret_base::{BaseRuntime, ControlKind, PartId};
 use fret_core::{
-    EditMode, EditPhase, NodeId, OccupantId, PseudoState, SeatId, UiAction, UiTree,
+    EditMode, EditPhase, NodeId, OccupantId, PointerId, PseudoState, ScopeExtent, SeatId, UiAction,
+    UiTree,
     behaviors::{Interaction, LayerKind},
     paint::PaintCache,
     semantics::{SemanticsFlags, SemanticsRole},
@@ -13,7 +14,7 @@ use fret_core::{
 use fret_render::{ClipPolygon, ClipShape, Color, DrawCmd, DrawList, Rect};
 
 use super::{
-    CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict,
+    CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict, valid_bounds,
     visual::{background, contrast_ratio, over},
     wake::WakeObservation,
 };
@@ -885,6 +886,73 @@ fn modal_exit_finding(
     .at(tree, modal)
 }
 
+/// Opening generations captured during an intentional mouse outside-press replay.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayOutsidePressReplay {
+    pub opening: u64,
+    pub after_inside_release: Option<u64>,
+    pub after_outside_down: Option<u64>,
+}
+
+/// Checks a settled inside-down/outside-up followed by an outside-down/outside-up.
+/// Callers select the points and dispatch the primary mouse events on the same opening.
+pub fn inspect_overlay_outside_press(
+    tree: &UiTree,
+    surface: NodeId,
+    overlay: NodeId,
+    replay: OverlayOutsidePressReplay,
+) -> OracleFinding {
+    let mut guards = Vec::new();
+    if replay.after_inside_release != Some(replay.opening) {
+        guards.push("inside_down_outside_up_did_not_preserve_opening".into());
+    }
+    if replay.after_outside_down != Some(replay.opening) {
+        guards.push("outside_down_did_not_preserve_opening_until_release".into());
+    }
+    if tree.layer_open_generation(overlay).is_some()
+        || tree.layer_surface(overlay).is_some() && !tree.is_exiting_subtree(overlay)
+    {
+        guards.push("outside_down_outside_up_did_not_close_overlay".into());
+    }
+    if tree
+        .scope_tree()
+        .presentation_scope(overlay)
+        .is_some_and(|scope| scope.active)
+    {
+        guards.push("closed_overlay_retains_active_scope".into());
+    }
+    if tree.focused_seats().any(|(seat, node)| {
+        tree.focus_surface(seat) == Some(surface) && within_node(tree, node, overlay)
+    }) {
+        guards.push("focus_remains_inside_closed_overlay".into());
+    }
+    if tree
+        .pointer_capture(PointerId::Mouse)
+        .is_some_and(|capture| within_node(tree, capture.target, overlay))
+    {
+        guards.push("closed_overlay_retains_mouse_capture".into());
+    }
+    const RULE: &str = "overlay-outside-press";
+    let finding = if guards.is_empty() && tree.layer_surface(overlay) == Some(surface) {
+        OracleFinding::new(
+            RULE,
+            OracleVerdict::NeedsReview,
+            OracleStatus::Measured,
+            "The overlay exit is still animating",
+            Measurements::Constraints { guards },
+        )
+        .limited(CoverageLimit::UnsettledMotion)
+    } else {
+        super::constraint_finding(
+            RULE,
+            guards,
+            "The overlay survived an inside-origin press and dismissed cleanly on an outside release",
+            "The overlay did not preserve or dismiss its opening at the expected pointer phase",
+        )
+    };
+    finding.at(tree, overlay)
+}
+
 /// Expected state of one rectangular pane in a settled dual-seat replay frame.
 #[derive(Debug, Clone, Copy)]
 pub struct SeatModalProbe {
@@ -906,12 +974,56 @@ pub fn inspect_dual_seat_modals(
     actions: &[UiAction],
     expected_action_seat: Option<SeatId>,
 ) -> OracleFinding {
+    let expected = panes.map(|pane| tree.box_model(pane.panel).map(|boxes| boxes.padding));
+    inspect_seat_modal_frame(
+        tree,
+        surface,
+        panes,
+        actions,
+        expected_action_seat,
+        expected,
+        None,
+    )
+}
+
+/// Uses fixture-defined pane bounds in surface coordinates and checks the settled
+/// scrim draw commands. Use disjoint rectangular panes and scrim colors that are
+/// distinct from unrelated fills so the commands can be attributed to the modals.
+pub fn inspect_dual_seat_modal_geometry(
+    tree: &UiTree,
+    surface: NodeId,
+    panes: [SeatModalProbe; 2],
+    actions: &[UiAction],
+    expected_action_seat: Option<SeatId>,
+    expected_pane_bounds: [Rect; 2],
+    draw: &DrawList,
+) -> OracleFinding {
+    inspect_seat_modal_frame(
+        tree,
+        surface,
+        panes,
+        actions,
+        expected_action_seat,
+        expected_pane_bounds.map(Some),
+        Some(draw),
+    )
+}
+
+fn inspect_seat_modal_frame(
+    tree: &UiTree,
+    surface: NodeId,
+    panes: [SeatModalProbe; 2],
+    actions: &[UiAction],
+    expected_action_seat: Option<SeatId>,
+    expected_bounds: [Option<Rect>; 2],
+    draw: Option<&DrawList>,
+) -> OracleFinding {
     let mut guards = Vec::new();
     let [first, second] = panes;
     if first.seat == second.seat || first.panel == second.panel || first.modal == second.modal {
         guards.push("distinct_panes_and_seats_required".into());
     }
-    for (index, pane) in panes.into_iter().enumerate() {
+    for (index, (pane, bounds)) in panes.into_iter().zip(expected_bounds).enumerate() {
         if tree.input_seat_generation(pane.seat) != pane.seat_generation {
             guards.push(format!("pane_{index}_seat_generation"));
         }
@@ -933,8 +1045,38 @@ pub fn inspect_dual_seat_modals(
         {
             guards.push(format!("pane_{index}_open_generation"));
         }
-        if !panel_shield_matches(tree, surface, pane) {
+        let pane_bounds_match = bounds.is_some_and(|expected| {
+            valid_bounds(expected)
+                && expected.width > 1.0
+                && expected.height > 1.0
+                && tree
+                    .box_model(pane.panel)
+                    .is_some_and(|actual| close_rect(actual.padding, expected))
+        });
+        if !pane_bounds_match {
+            guards.push(format!("pane_{index}_host_bounds"));
+        }
+        if !bounds.is_some_and(|bounds| panel_shield_matches(tree, surface, pane, bounds)) {
             guards.push(format!("pane_{index}_shield_bounds"));
+        }
+        if pane.open_generation.is_some() {
+            if !tree
+                .portal_host(pane.modal)
+                .is_some_and(|host| host.panel() == pane.panel && host.is_live(tree))
+                || !tree
+                    .scope_tree()
+                    .presentation_scope(pane.modal)
+                    .is_some_and(|scope| {
+                        scope.active && scope.scope_extent == ScopeExtent::LocalPanel
+                    })
+            {
+                guards.push(format!("pane_{index}_portal_host"));
+            }
+            if let (Some(draw), Some(bounds)) = (draw, bounds)
+                && !panel_scrim_matches(tree, surface, pane.modal, bounds, draw)
+            {
+                guards.push(format!("pane_{index}_scrim_bounds"));
+            }
         }
     }
     let action_matches = match (expected_action_seat, actions) {
@@ -960,13 +1102,15 @@ pub fn inspect_dual_seat_modals(
     .at(tree, surface)
 }
 
-fn panel_shield_matches(tree: &UiTree, surface: NodeId, pane: SeatModalProbe) -> bool {
-    let Some(bounds) = tree
-        .visual_bounds(pane.panel)
-        .filter(|rect| rect.width > 1.0 && rect.height > 1.0)
-    else {
+fn panel_shield_matches(
+    tree: &UiTree,
+    surface: NodeId,
+    pane: SeatModalProbe,
+    bounds: Rect,
+) -> bool {
+    if !valid_bounds(bounds) || bounds.width <= 1.0 || bounds.height <= 1.0 {
         return false;
-    };
+    }
     let Rect {
         x,
         y,
@@ -1002,6 +1146,32 @@ fn panel_shield_matches(tree: &UiTree, surface: NodeId, pane: SeatModalProbe) ->
         ]
         .into_iter()
         .all(|point| shield_at(point) != Some(pane.modal))
+}
+
+fn panel_scrim_matches(
+    tree: &UiTree,
+    surface: NodeId,
+    modal: NodeId,
+    expected: Rect,
+    draw: &DrawList,
+) -> bool {
+    let Some(layer) = tree
+        .surface_layers(surface)
+        .find(|layer| layer.root == modal)
+    else {
+        return false;
+    };
+    let opacity = tree
+        .style(modal)
+        .map_or(0.0, |style| style.opacity.clamp(0.0, 1.0));
+    let fill = layer
+        .scrim_color
+        .modulate_alpha(opacity * layer.scrim_opacity.clamp(0.0, 1.0));
+    fill.a <= 0.0
+        || draw.commands().iter().any(|cmd| {
+            matches!(cmd, DrawCmd::SdfQuad { bounds, fill: actual, paint: None, opacity, .. }
+            if close_color(actual.modulate_alpha(*opacity), fill) && close_rect(*bounds, expected))
+        })
 }
 
 /// A settled form sample. The numeric value belongs to the public field under test.

@@ -312,3 +312,76 @@ ToolStrip(active_key: active, tools: [
     assert!(ui.tree.pseudo_state(rotate).contains(PseudoState::SELECTED));
     assert!(ui.take_output().actions.is_empty());
 }
+
+#[test]
+fn narrow_rtl_dock_reveals_the_last_tab_and_preserves_the_insertion_edge_on_close_veto() {
+    let mut ui = mount(
+        r#"
+import "@fret-ui/studio/components/dock_tab_bar.fret"
+extern active: RowKey?
+action close_tab(TabCloseRequest)
+"#,
+        r#"
+DockTabBar(active <=> active, tabs: [
+    { id: "scene", label: "Scene overview" },
+    { id: "materials", label: "Material library" },
+    { id: "animation", label: "Animation", closable: true, reorder_target: "before" },
+]) {
+    root { width: 184px }
+    on close(request) => emit close_tab(request)
+}
+"#,
+        &[("active", "scene".into())],
+    );
+
+    let first = labelled_role(&ui, "Scene overview", Some(SemanticsRole::Tab));
+    let last = labelled_role(&ui, "Animation", Some(SemanticsRole::Tab));
+    let strip = keyed(&ui, "dock_strip");
+    assert!(ui.tree.scroll_limit(strip)[0] > 0.0);
+    assert!(ui.tree.set_focus_in(ui.root(), first));
+    press(&mut ui, KeyCode::End);
+    assert_eq!(ui.tree.focused(), Some(last));
+    let tab_bounds = ui.tree.bounds(last).unwrap();
+    let visible = ui.tree.visual_bounds(last).unwrap();
+    assert!((visible.width - tab_bounds.width).abs() <= 1.0);
+    let write = commit(&mut ui, "active");
+    assert!(super::reject(&mut ui, &write));
+    tick(&mut ui);
+    ui.store.set_system_locale(Some("ar"), Direction::Rtl);
+    tick(&mut ui);
+    assert_eq!(ui.tree.focused(), Some(last));
+    let tab_bounds = ui.tree.visual_bounds(last).unwrap();
+    let marker = ui
+        .tree
+        .children(last)
+        .iter()
+        .copied()
+        .find(|&child| {
+            ui.tree
+                .bounds(child)
+                .is_some_and(|bounds| bounds.width == 2.0)
+        })
+        .expect("2px reorder marker");
+    let bounds = ui.tree.visual_bounds(marker).unwrap();
+    assert!(
+        (bounds.x + bounds.width - tab_bounds.x - tab_bounds.width).abs() <= 1.0,
+        "marker {bounds:?}, tab {tab_bounds:?}"
+    );
+    let hit = ui
+        .tree
+        .hit_test(ui.root(), [bounds.x + 1.0, bounds.y + 2.0]);
+    assert!(hit.is_some());
+    assert_ne!(hit, Some(marker));
+    let close_button = labelled_role(&ui, "Close Animation", Some(SemanticsRole::Button));
+    click(&mut ui, close_button);
+    assert!(ui.take_output().actions.iter().any(|action| matches!(action,
+        UiAction::Trigger { action, .. } if ui.store.action_interner().resolve(*action) == Some("close_tab"))));
+    tick(&mut ui);
+    let native = AccessFrame::read(&ui);
+    assert_eq!(native.node(first).is_selected(), Some(true));
+    assert_eq!(native.node(last).is_selected(), Some(false));
+    assert_eq!(
+        labelled_role(&ui, "Animation", Some(SemanticsRole::Tab)),
+        last
+    );
+}

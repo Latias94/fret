@@ -1594,7 +1594,7 @@ impl UiTree {
             return false;
         };
         let edit = &mut self.text_edits[id];
-        if edit.is_controlled_text_echo(&next) {
+        if edit.consume_controlled_text_echo(&next) {
             return false;
         }
         edit.sync_external_authoritative(next);

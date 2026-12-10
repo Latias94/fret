@@ -814,6 +814,7 @@ impl<'a> SkinLint<'a> {
                 if !parse.is_ok() {
                     continue;
                 }
+                let fragment_start = self.selector_fragment_start(entry, fragment);
                 for attr_node in parse
                     .root()
                     .descendants()
@@ -868,8 +869,13 @@ impl<'a> SkinLint<'a> {
                         ),
                         None => format!("use one of the valid values: {valid_list}"),
                     };
+                    let (_, range) = trimmed(&attr_node);
                     let item = self.warning(
-                        entry.span,
+                        SourceSpan {
+                            start: fragment_start + range.start as usize,
+                            len: range.len() as usize,
+                            ..entry.span
+                        },
                         "W136_RUNTIME_DATA_SELECTOR_VARIANT",
                         format!(
                             "selector predicate `[{attr_name}={expected}]` does not match any valid value of `{type_label}`"
@@ -880,6 +886,18 @@ impl<'a> SkinLint<'a> {
                 }
             }
         }
+    }
+
+    fn selector_fragment_start(&self, entry: &BlueprintEntry, fragment: &str) -> usize {
+        let span = entry.span;
+        self.blueprint
+            .source_snapshot(span.file_id)
+            .and_then(|source| source.bytes().get(span.start..span.start + span.len))
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .filter(|source| source.trim() == fragment)
+            .map_or(span.start, |source| {
+                span.start + source.len() - source.trim_start().len()
+            })
     }
 }
 

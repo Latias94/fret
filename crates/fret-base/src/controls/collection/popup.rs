@@ -38,6 +38,17 @@ impl CollectionOpenRequest {
                 .as_ref()
                 .is_none_or(|context| context.is_valid_in(tree))
     }
+
+    pub(super) fn typeahead_focus_is_current(&self, tree: &UiTree) -> bool {
+        self.focus_is_current(tree) && tree.window_has_focus(self.origin.surface.node)
+    }
+
+    pub(super) fn has_typeahead(&self) -> bool {
+        matches!(
+            &self.origin.payload,
+            Some(CollectionOpenIntent::Typeahead { .. })
+        )
+    }
 }
 
 impl Collection {
@@ -643,6 +654,7 @@ impl BaseRuntime {
                 && request.origin.seat() == seat
                 && request.origin.is_on_surface(surface)
                 && request.is_live(tree, trigger)
+                && (!request.has_typeahead() || request.typeahead_focus_is_current(tree))
         }) {
             return true;
         }

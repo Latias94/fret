@@ -1004,3 +1004,227 @@ fn cancel_and_escape_only_release_pointer_captures_for_their_own_seat() {
     );
     assert_eq!(response.target, Some(first));
 }
+
+#[test]
+fn secondary_mouse_uses_its_own_seat_active_stack_policy_independently_of_primary() {
+    use fret_core::input::PointerDispatchOptions;
+    use fret_core::{InputRoutePolicy, InputRoutingVerdict};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 100.0, 40.0))
+        .unwrap();
+    let btn = child(&mut tree, root, 0.0);
+    tree.set_event_actions(btn, &[(EventKind::Click, ActionId(701))]);
+    tree.set_active_stack_scope(root, Some(InputRoutePolicy::UiThenEngine));
+    let p1_mouse = InputDeviceId(71);
+    let p2_mouse = InputDeviceId(72);
+    tree.set_pointer_device_seat(p1_mouse, P1);
+    tree.set_pointer_device_seat(p2_mouse, P2);
+
+    // P1 = EngineOnly, P2 = UiOnly: P2 click must hit UI and fire action on P2, while P1 passes to engine.
+    assert!(tree.set_active_stack_policy_for_seat(root, P1, Some(InputRoutePolicy::EngineOnly)));
+    assert!(tree.set_active_stack_policy_for_seat(root, P2, Some(InputRoutePolicy::UiOnly)));
+
+    let p1_down = tree.dispatch_with_pointer_options(
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [10.0, 10.0],
+        },
+        Default::default(),
+        PointerDispatchOptions {
+            device: Some(p1_mouse),
+            ..Default::default()
+        },
+    );
+    assert_eq!(p1_down.verdict, InputRoutingVerdict::PassToEngine);
+
+    for ev in [
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [10.0, 10.0],
+        },
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [10.0, 10.0],
+        },
+    ] {
+        let resp = tree.dispatch_with_pointer_options(
+            root,
+            ev,
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(p2_mouse),
+                ..Default::default()
+            },
+        );
+        assert_ne!(resp.verdict, InputRoutingVerdict::PassToEngine);
+    }
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        fret_core::UiAction::Trigger {
+            action: ActionId(701),
+            seat,
+            ..
+        } if *seat == P2
+    )));
+
+    // Reverse: P1 = UiOnly, P2 = EngineOnly; switching P1 must NOT cancel an active P2 hold when P2 is UiOnly.
+    assert!(tree.set_active_stack_policy_for_seat(root, P1, Some(InputRoutePolicy::UiOnly)));
+    assert!(tree.set_active_stack_policy_for_seat(root, P2, Some(InputRoutePolicy::EngineOnly)));
+    let p2_down = tree.dispatch_with_pointer_options(
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [10.0, 10.0],
+        },
+        Default::default(),
+        PointerDispatchOptions {
+            device: Some(p2_mouse),
+            ..Default::default()
+        },
+    );
+    assert_eq!(p2_down.verdict, InputRoutingVerdict::PassToEngine);
+}
+
+#[test]
+fn retiring_seat_cancels_held_pointer_press_without_falling_back_to_primary() {
+    use fret_core::input::PointerDispatchOptions;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 100.0, 40.0))
+        .unwrap();
+    let btn = child(&mut tree, root, 0.0);
+    tree.set_event_actions(btn, &[(EventKind::Click, ActionId(702))]);
+    let p2_mouse = InputDeviceId(88);
+    tree.set_pointer_device_seat(p2_mouse, P2);
+
+    let _ = tree.dispatch_with_pointer_options(
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [10.0, 10.0],
+        },
+        Default::default(),
+        PointerDispatchOptions {
+            device: Some(p2_mouse),
+            ..Default::default()
+        },
+    );
+    tree.retire_input_seat(P2);
+
+    // Stale trailing PointerUp from disconnected P2 mouse must NOT activate btn as P1!
+    let _ = tree.dispatch_with_pointer_options(
+        root,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [10.0, 10.0],
+        },
+        Default::default(),
+        PointerDispatchOptions {
+            device: Some(p2_mouse),
+            ..Default::default()
+        },
+    );
+    assert!(tree.drain_actions().next().is_none());
+}
+
+#[test]
+fn clearing_seat_default_scope_preserves_independent_active_stack_policy() {
+    use fret_core::InputRoutePolicy;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let pane = child(&mut tree, root, 0.0);
+    tree.set_active_stack_scope(root, Some(InputRoutePolicy::UiThenEngine));
+    assert!(tree.set_seat_default_scope(P2, Some(pane)));
+    assert!(tree.set_active_stack_policy_for_seat(root, P2, Some(InputRoutePolicy::EngineOnly)));
+    assert_eq!(
+        tree.input_route_policy_for_seat(root, P2, pane),
+        InputRoutePolicy::EngineOnly
+    );
+
+    // Clearing P2's default scope must NOT wipe P2's independent ActiveStack policy!
+    assert!(tree.set_seat_default_scope(P2, None));
+    assert_eq!(
+        tree.input_route_policy_for_seat(root, P2, pane),
+        InputRoutePolicy::EngineOnly
+    );
+}
+
+#[test]
+fn nested_popover_pending_outside_press_shields_ancestor_layer_from_blur_dismiss() {
+    use fret_core::behaviors::OutsidePressPolicy;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 400.0, 300.0))
+        .unwrap();
+    let dialog_btn = child(&mut tree, root, 260.0);
+    let parent_pop = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(parent_pop)
+        .unwrap()
+        .set_bounds(Rect::new(10.0, 10.0, 200.0, 160.0))
+        .unwrap();
+    let child_trigger = child(&mut tree, parent_pop, 20.0);
+    let child_pop = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(child_pop)
+        .unwrap()
+        .set_bounds(Rect::new(40.0, 40.0, 120.0, 80.0))
+        .unwrap();
+    let child_btn = child(&mut tree, child_pop, 50.0);
+
+    tree.open_layer(
+        root,
+        Layer::new(parent_pop, LayerKind::Popover).with(|l| {
+            l.dismiss_on_backdrop = true;
+            l.managed_dismissal = true;
+            l.outside_press = OutsidePressPolicy::Intentional;
+        }),
+    )
+    .unwrap();
+    tree.open_layer(
+        root,
+        Layer::new(child_pop, LayerKind::Popover).with(|l| {
+            l.anchor = Some(child_trigger);
+            l.parent_layer = Some(parent_pop);
+            l.dismiss_on_backdrop = true;
+            l.managed_dismissal = true;
+            l.outside_press = OutsidePressPolicy::Intentional;
+        }),
+    )
+    .unwrap();
+    assert!(tree.set_focus_in(root, child_btn));
+
+    // Press down on dialog_btn outside both popovers (holding before releasing inside child_pop).
+    let _ = tree.dispatch(
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [265.0, 5.0],
+        },
+        Default::default(),
+    );
+    assert!(tree.has_pending_outside_press(child_pop));
+    assert!(
+        tree.has_pending_outside_press(parent_pop),
+        "ancestor popover must see the nested child's pending outside press"
+    );
+    let _ = dialog_btn;
+}

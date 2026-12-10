@@ -205,7 +205,7 @@ fn commit(ui: &mut FretTester, name: &str, proposed: UiValue) -> UiAction {
         panic!("expected one absolute host commit for {name}, got {actions:?}");
     };
     assert_eq!(*target, path);
-    assert!(*value == proposed, "unexpected proposed value for {name}");
+    assert_eq!(*value, proposed, "unexpected proposed value for {name}");
     (*action).clone()
 }
 

@@ -945,7 +945,7 @@ impl TimelineController {
         direction: TimelineDirection,
     ) -> Result<(), TimelineError> {
         self.ensure_idle()?;
-        self.snapshot.apply_transaction(transaction, direction)?;
+        self.snapshot.replay_transaction(transaction, direction)?;
         if transaction.edit().changes_key_membership() {
             self.prune_key_selection();
         }

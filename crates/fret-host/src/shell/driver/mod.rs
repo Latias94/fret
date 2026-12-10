@@ -1048,6 +1048,114 @@ impl<A: HostApp> Driver<A> {
                             {
                                 return;
                             }
+                            if request.target_tree == accesskit::TreeId::ROOT {
+                                let Some(action) = dock.a11y.chrome_action(request.target_node)
+                                else {
+                                    return;
+                                };
+                                if self.session.dock_modal_pane().is_some() {
+                                    return;
+                                }
+                                let dock = self.session.dock.as_mut().expect("dock window");
+                                match (action, request.action) {
+                                    (
+                                        super::docking::DockChromeAction::ActivateTab {
+                                            tabs_node,
+                                            key,
+                                        },
+                                        accesskit::Action::Click | accesskit::Action::Focus,
+                                    ) => {
+                                        if dock.dock.select_tab(tabs_node, key).is_err() {
+                                            return;
+                                        }
+                                        if let Some(strip) = dock
+                                            .presented
+                                            .as_ref()
+                                            .and_then(|frame| frame.surface.strip(tabs_node))
+                                        {
+                                            dock.chrome.ensure_tab_visible(tabs_node, key, strip);
+                                        }
+                                        dock.chrome.close_popup();
+                                        dock.popup_highlight = None;
+                                        dock.pending_focus = key.item();
+                                        dock.pending_reveal = key.item();
+                                        let target_surface =
+                                            key.item().map(|item| dock.surface(item));
+                                        let effects = dock.dock.drain_effects();
+                                        self.run_dock_effects(event_loop, effects);
+                                        if let Some(surface) = target_surface {
+                                            let previous = self.session.active_document_context();
+                                            self.change_dock_focus(event_loop, Some(surface));
+                                            self.publish_document_change(previous);
+                                        }
+                                        self.request_dock_redraw();
+                                    }
+                                    (
+                                        super::docking::DockChromeAction::CloseTab { key },
+                                        accesskit::Action::Click,
+                                    ) => {
+                                        let scope = match key {
+                                            dockspace::TabKey::Item(item) => {
+                                                dockspace::CloseScope::Item(item)
+                                            }
+                                            dockspace::TabKey::Layout(node) => {
+                                                dockspace::CloseScope::Node(node)
+                                            }
+                                        };
+                                        if let Err(error) = dock.request_close_scope(scope) {
+                                            self.app.on_error(id, &error.to_string());
+                                            return;
+                                        }
+                                        dock.chrome.close_popup();
+                                        dock.popup_highlight = None;
+                                        if let Err(error) = self.approve_dock_closes(event_loop) {
+                                            self.app.on_error(id, &error.to_string());
+                                        }
+                                        self.request_dock_redraw();
+                                    }
+                                    (
+                                        super::docking::DockChromeAction::ToggleOverflow {
+                                            tabs_node,
+                                        },
+                                        accesskit::Action::Click,
+                                    ) => {
+                                        if dock.chrome.open_popup_node() == Some(tabs_node) {
+                                            dock.chrome.close_popup();
+                                            dock.popup_highlight = None;
+                                        } else if let Some(frame) = dock.presented.as_ref()
+                                            && let Some(anchor) = frame
+                                                .surface
+                                                .strip(tabs_node)
+                                                .and_then(|strip| strip.overflow_menu)
+                                                .or_else(|| {
+                                                    frame
+                                                        .surface
+                                                        .layout()
+                                                        .all_tabs()
+                                                        .find(|tabs| tabs.node == tabs_node)
+                                                        .and_then(|tabs| tabs.header_bounds)
+                                                })
+                                        {
+                                            dock.chrome.open_popup(tabs_node, anchor);
+                                            dock.popup_highlight = frame
+                                                .surface
+                                                .layout()
+                                                .all_tabs()
+                                                .find(|tabs| tabs.node == tabs_node)
+                                                .and_then(|tabs| {
+                                                    tabs.members
+                                                        .iter()
+                                                        .find(|m| m.selected)
+                                                        .or_else(|| tabs.members.first())
+                                                        .map(|m| m.key)
+                                                });
+                                        }
+                                        self.request_dock_redraw();
+                                    }
+                                    _ => {}
+                                }
+                                return;
+                            }
                             let target =
                                 dock.a11y.panes.keys().copied().find(|surface| {
                                     dock.placement(*surface).is_some()

@@ -187,7 +187,7 @@ impl Collection {
             .cursors()
             .any(|(seat, _)| seat != SeatId::PRIMARY)
         {
-            self.cursor_index(tree, &control.accepted, SeatId::PRIMARY)
+            self.activation_index(tree, &control.accepted, SeatId::PRIMARY)
                 .and_then(|index| self.eligible_bound_node(tree, index))
         } else {
             self.active_node(tree)

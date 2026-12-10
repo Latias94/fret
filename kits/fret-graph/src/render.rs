@@ -569,7 +569,7 @@ fn prepare_ports(
         .connection_preview()
         .and_then(|preview| preview.target.as_ref());
     let radius = pane.port_radius;
-    if !pane.tier.shows_ports() {
+    if !pane.port_details_visible {
         // Keyboard ports remain visible when the camera is too far out for pointer port targets.
         for (reference, color) in graph
             .focused_port()

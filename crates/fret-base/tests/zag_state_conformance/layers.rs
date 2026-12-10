@@ -520,6 +520,201 @@ fn disabling_an_automatic_hover_overlay_settles_open_before_reenable() {
 }
 
 #[test]
+fn rejected_unavailable_close_recovers_when_the_original_trigger_reenables() {
+    for kind in ["tooltip", "hover_card"] {
+        let mut scene = hover(
+            kind,
+            r#"open: shown; on open_change(value) => emit change_open(value)"#,
+        );
+        motion(&mut scene, 0, "trigger");
+        scene.advance_to(20);
+        let open = hover_receipt(&mut scene, true);
+        accept_hover(&mut scene, open, true);
+        assert!(opening(&scene).is_some(), "{kind}");
+
+        let disabled = scene.store.path("disabled_trigger");
+        assert!(scene.store.set(disabled, true.into()));
+        scene.flush();
+        scene.advance_to(21);
+        assert_eq!(opening(&scene), None);
+        let close = hover_receipt(&mut scene, false);
+        assert!(scene.base.acknowledge_write(
+            &mut scene.tree,
+            &mut scene.store,
+            close,
+            WriteOutcome::Rejected(WriteRejection {
+                code: "busy".into(),
+                message: "Keep open".into(),
+            }),
+        ));
+        assert_eq!(opening(&scene), None);
+        assert!(scene.store.set(disabled, false.into()));
+        scene.flush();
+        assert!(opening(&scene).is_some(), "{kind}");
+        assert_eq!(
+            scene.state("overlay").accepted_value().as_bool(),
+            Some(true)
+        );
+        assert!(scene.actions().is_empty());
+    }
+}
+
+#[test]
+fn warm_group_waits_for_controlled_close_and_exit_after_dwell() {
+    let mut scene = Scene::new(
+        r#"@fret(1)
+        extern shown: Bool
+        action change_open(Bool) = "change_open"
+        template Main {
+            col {
+                tooltip { delay-ms: 20; close-delay: 100; warm-group: "help"
+                    open: shown; on open_change(value) => emit change_open(value)
+                    button @part(trigger) { key: "a"; width: 80px; height: 25px }
+                    text("A") @part(content) { key: "tip-a"; width: 30px; height: 18px }
+                }
+                tooltip { delay-ms: 20; warm-group: "help"
+                    button @part(trigger) { key: "b"; width: 80px; height: 25px }
+                    text("B") @part(content) { key: "tip-b"; width: 30px; height: 18px }
+                }
+            }
+        }"#,
+        &[("shown", false.into())],
+    );
+    let first = scene.node("tip-a");
+    let second = scene.node("tip-b");
+    scene.tree.set_exit_transition(first, true);
+    motion(&mut scene, 0, "a");
+    scene.advance_to(20);
+    let open = hover_receipt(&mut scene, true);
+    accept_hover(&mut scene, open, true);
+    let generation = scene.tree.layer_open_generation(first).unwrap();
+
+    motion(&mut scene, 30, "b");
+    let close = hover_receipt(&mut scene, false);
+    scene.advance_to(100);
+    assert_eq!(scene.tree.layer_open_generation(first), Some(generation));
+    assert_eq!(scene.tree.layer_open_generation(second), None);
+    assert!(scene.actions().is_empty());
+
+    accept_hover(&mut scene, close, false);
+    assert!(
+        scene
+            .tree
+            .pseudo_state(first)
+            .contains(PseudoState::EXITING)
+    );
+    scene.advance_to(110);
+    assert_eq!(scene.tree.layer_open_generation(second), None);
+    scene.tree.finish_exit_transition(first);
+    let _ = scene.tree.tick_animations(0.1);
+    scene.advance_to(120);
+    scene.advance_to(121);
+    assert_eq!(scene.tree.layer_open_generation(first), None);
+    assert!(scene.tree.layer_open_generation(second).is_some());
+}
+
+#[test]
+fn custom_trigger_relations_follow_the_focusable_slot_child_and_retire() {
+    use fret_core::behaviors::PlacementTarget;
+
+    for kind in ["popover", "tooltip"] {
+        let source = r#"@fret(1)
+        extern replacement: Bool
+        extern mounted: Bool
+        template Main {
+            col { if (mounted) {
+                @KIND@ { trigger-wrapper: true; default-open: true
+                    box @part(trigger) { key: "wrapper"; width: 80px; height: 30px
+                        button { key: "first"; width: 80px; height: 30px; disabled: replacement }
+                        if (replacement) {
+                            button { key: "second"; width: 80px; height: 30px }
+                        }
+                    }
+                    box @part(content) { key: "panel"; width: 100px; height: 50px }
+                }
+            } }
+        }"#;
+        let mut scene = Scene::new(
+            &source.replace("@KIND@", kind),
+            &[("replacement", false.into()), ("mounted", true.into())],
+        );
+        let panel = scene.node("panel");
+        let wrapper = scene.node("wrapper");
+        let first = scene.node("first");
+        assert_eq!(
+            scene.tree.layer_placement(panel).unwrap().target,
+            PlacementTarget::Anchor(wrapper)
+        );
+        let related = |scene: &Scene, node| {
+            let semantic = scene.tree.semantic_node(node).unwrap();
+            if kind == "tooltip" {
+                semantic
+                    .described_by_targets()
+                    .any(|target| target == panel)
+            } else {
+                semantic.has_popup.is_some() && semantic.controls.contains(&panel)
+            }
+        };
+        assert!(related(&scene, first), "{kind}");
+        assert!(!related(&scene, wrapper), "{kind}");
+        let replacement = scene.store.path("replacement");
+        assert!(scene.store.set(replacement, true.into()));
+        scene.flush();
+        let second = scene.node("second");
+        assert!(!related(&scene, first), "{kind}");
+        assert!(related(&scene, second), "{kind}");
+        let mounted = scene.store.path("mounted");
+        assert!(scene.store.set(mounted, false.into()));
+        scene.flush();
+        assert_eq!(scene.tree.layer_open_generation(panel), None);
+        assert!(scene.tree.semantic_node(second).is_none());
+    }
+}
+
+#[test]
+fn escape_inside_dialog_with_focused_toast_queues_only_the_dialog_close() {
+    use fret_base::Toast;
+
+    let mut scene = Scene::new(
+        r#"@fret(1)
+        extern shown: Bool
+        action change_open(Bool) = "change_open"
+        template Main {
+            col {
+                dialog { open: shown; on open_change(value) => emit change_open(value)
+                    button @part(trigger) { width: 80px; height: 30px }
+                    col @part(content) { key: "dialog"; width: 220px; height: 120px
+                        button @part(close) { width: 80px; height: 30px }
+                        toast_viewport { key: "deck"; width: 160px; height: 40px
+                            box @part(item) { width: 160px; height: 40px
+                                button @part(dismiss) { key: "dismiss"; width: 60px; height: 30px }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#,
+        &[("shown", true.into())],
+    );
+    let deck = scene.control("deck");
+    scene
+        .base
+        .push_toast(&mut scene.tree, deck, Toast::new("Ready", None))
+        .unwrap();
+    scene.layout();
+    scene.focus("dismiss");
+    assert!(scene.key(KeyCode::Escape).consumed);
+    assert!(
+        scene
+            .tree
+            .layer_open_generation(scene.node("dialog"))
+            .is_some()
+    );
+    let _close = hover_receipt(&mut scene, false);
+    assert_eq!(scene.base.toast_presentations(deck).count(), 1);
+}
+
+#[test]
 fn negative_hover_close_delay_behaves_like_zero() {
     let mut scene = hover("tooltip", "close-delay: -10");
     motion(&mut scene, 0, "trigger");

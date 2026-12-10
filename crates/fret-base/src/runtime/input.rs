@@ -1104,8 +1104,9 @@ impl BaseRuntime {
             | self.route_disclosure(&mut input)
             | self.route_menus(&mut input);
         let (layer_routed, click_through_dismissed) = self.route_layers(&mut input);
+        let escape_handled = response.consumed || routed || layer_routed;
         routed |= layer_routed
-            | self.route_feedback(&mut input)
+            | self.route_feedback(&mut input, escape_handled)
             | self.route_tree_view(&mut input)
             | self.route_leaf(&mut input);
         let confirmed_field_edit = input.confirmed_field_edit;
@@ -1297,7 +1298,7 @@ impl BaseRuntime {
             consumed |= self.route_menus(&mut input);
             let (layer_routed, click_through_dismissed) = self.route_layers(&mut input);
             consumed |= layer_routed || click_through_dismissed;
-            self.route_feedback(&mut input);
+            self.route_feedback(&mut input, consumed);
             self.route_tree_view(&mut input);
             self.route_collection(&mut input);
         }

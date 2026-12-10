@@ -115,14 +115,6 @@ fn definite(matches: bool) -> Match {
     }
 }
 
-fn atoms_match(atoms: &[Atom], node: &BlueprintNode) -> Match {
-    atoms
-        .iter()
-        .map(|atom| atom.matches(node))
-        .min()
-        .unwrap_or(Match::Certain)
-}
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct Selector {
     endpoint: Option<(String, String)>,
@@ -316,7 +308,25 @@ impl Selector {
     }
 
     fn matches(&self, node: &BlueprintNode) -> Match {
-        let mut result = atoms_match(&self.positive, node);
+        self.matches_with(node, |atom| atom.matches(node))
+    }
+
+    fn matches_in_rtl(&self, node: &BlueprintNode) -> Match {
+        self.matches_with(node, |atom| match atom {
+            Atom::State(name) if name == "rtl" => Match::Certain,
+            _ => atom.matches(node),
+        })
+    }
+
+    fn matches_with(&self, node: &BlueprintNode, atom_match: impl Fn(&Atom) -> Match) -> Match {
+        let atoms_match = |atoms: &[Atom]| {
+            atoms
+                .iter()
+                .map(&atom_match)
+                .min()
+                .unwrap_or(Match::Certain)
+        };
+        let mut result = atoms_match(&self.positive);
         if let Some((_, name)) = &self.endpoint {
             if node.prop(&format!("@export-part:{name}")).is_none() {
                 return Match::Never;
@@ -326,13 +336,13 @@ impl Selector {
         for arms in &self.any_of {
             let matched = arms
                 .iter()
-                .map(|arm| atoms_match(arm, node))
+                .map(|arm| atoms_match(arm))
                 .max()
                 .unwrap_or(Match::Never);
             result = result.min(matched);
         }
         for excluded in &self.excluded {
-            result = result.min(match atoms_match(excluded, node) {
+            result = result.min(match atoms_match(excluded) {
                 Match::Certain => Match::Never,
                 Match::Possible => Match::Possible,
                 Match::Never => Match::Certain,
@@ -778,11 +788,35 @@ impl<'a> NodeStyles<'a, '_> {
         self.property_in_pose(name, None)
     }
 
+    pub(super) fn property_in_rtl(&self, name: &str) -> Option<&'a BlueprintEntry> {
+        if let Some(fixed) = fixed_property(self.node, name) {
+            return Some(fixed);
+        }
+        winning_property(|| {
+            self.matching(|rule| rule.property(name))
+                .filter_map(|(rank, _, entry, selector)| {
+                    let matches = selector.matches_in_rtl(self.node);
+                    (matches != Match::Never).then_some((
+                        rank,
+                        rank.1 != 1 && matches == Match::Certain,
+                        entry,
+                    ))
+                })
+        })
+    }
+
+    pub(super) fn could_supply_in_rtl(&self, name: &str) -> bool {
+        self.has_fixed_property(name)
+            || self
+                .matching(|rule| rule.property(name))
+                .any(|(_, _, _, selector)| selector.matches_in_rtl(self.node) != Match::Never)
+    }
+
     fn property_in_pose(&self, name: &str, pose: Option<&Selector>) -> Option<&'a BlueprintEntry> {
         if let Some(fixed) = fixed_property(self.node, name) {
             return Some(fixed);
         }
-        let properties = || {
+        winning_property(|| {
             self.matching(|rule| rule.property(name)).filter_map(
                 |(rank, matches, entry, selector)| {
                     let mut certain = matches == Match::Certain;
@@ -793,13 +827,7 @@ impl<'a> NodeStyles<'a, '_> {
                     Some((rank, certain, entry))
                 },
             )
-        };
-        let (rank, _, winner) = properties()
-            .filter(|(_, certain, _)| *certain)
-            .max_by_key(|(rank, _, _)| *rank)?;
-        properties()
-            .all(|(other, _, entry)| other <= rank || entry.value == winner.value)
-            .then_some(winner)
+        })
     }
 
     pub(super) fn rtl_rotation_rules(&self) -> impl Iterator<Item = &'a BlueprintEntry> + '_ {
@@ -854,6 +882,18 @@ impl<'a> NodeStyles<'a, '_> {
         };
         animated && candidates().all(|(other, _, animated)| other <= rank || animated)
     }
+}
+
+fn winning_property<'a, I>(properties: impl Fn() -> I) -> Option<&'a BlueprintEntry>
+where
+    I: Iterator<Item = (Rank, bool, &'a BlueprintEntry)>,
+{
+    let (rank, _, winner) = properties()
+        .filter(|(_, certain, _)| *certain)
+        .max_by_key(|(rank, _, _)| *rank)?;
+    properties()
+        .all(|(other, _, entry)| other <= rank || entry.value == winner.value)
+        .then_some(winner)
 }
 
 fn positive_transition(node: &BlueprintNode, name: &str) -> Option<bool> {

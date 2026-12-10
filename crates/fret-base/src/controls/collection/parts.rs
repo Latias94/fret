@@ -133,6 +133,7 @@ impl BaseRuntime {
         if collection.external && !collection.authored_virtual {
             return;
         }
+        let was_authored_palette = collection.authored_palette;
         if collection.palette() && !collection.external {
             collection.authored_palette =
                 control.parts.iter().any(|part| {
@@ -309,6 +310,25 @@ impl BaseRuntime {
         if let Some(previous) = previous {
             collection.items_replaced(tree, &previous);
         }
+        if was_authored_palette && collection.registered_palette() {
+            collection.items.clear();
+            collection.indices.clear();
+            collection.deferred_items = None;
+            collection.visible = None;
+            collection.positions.clear();
+            collection.focus.clear();
+            collection.focus.clear_cursors();
+            collection.active = None;
+            collection.explicit_highlight = false;
+            collection.result_offset = 0;
+            collection.wheel_remainder = 0.0;
+            if collection.open.presented
+                && collection.content == collection.parts.content
+                && !collection.sync_bound_query(tree)
+            {
+                collection.refresh_commands(tree);
+            }
+        }
     }
 
     pub(in crate::runtime) fn sync_collection(&mut self, tree: &mut UiTree, id: ControlId) {
@@ -356,6 +376,7 @@ impl BaseRuntime {
             .unwrap_or(control.root);
         if collection.open_request.as_ref().is_some_and(|request| {
             (!collection.palette() || !request.open) && !request.is_live(tree, trigger)
+                || request.has_typeahead() && !request.typeahead_focus_is_current(tree)
         }) {
             collection.open_request = None;
         }

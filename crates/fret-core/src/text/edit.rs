@@ -62,6 +62,7 @@ impl TextEditState {
             editor_incarnation: identity,
             config: None,
             original: None,
+            pending_change_echoes: std::collections::VecDeque::new(),
             selectable: false,
             selection_gesture: None,
             preferred_x: None,
@@ -103,6 +104,7 @@ impl TextEditState {
             EditSelection::at(text.len())
         };
         self.document.history.clear();
+        self.pending_change_echoes.clear();
         let changed = self.draft() != text.as_str();
         self.apply_document(changed.then_some(text), selection);
         if !changed {
@@ -122,6 +124,29 @@ impl TextEditState {
         self.secret_baseline = None;
         self.published = false;
         self.viewport = EditViewport::default();
+    }
+
+    pub(super) fn record_change_echo(&mut self, draft: SmolStr) {
+        const MAX_PENDING_ECHOES: usize = 64;
+        if self.pending_change_echoes.len() >= MAX_PENDING_ECHOES {
+            self.pending_change_echoes.pop_front();
+        }
+        self.pending_change_echoes.push_back(draft);
+    }
+
+    pub(crate) fn consume_controlled_text_echo(&mut self, text: &str) -> bool {
+        if !self.is_editing() {
+            return false;
+        }
+        if let Some(pos) = self
+            .pending_change_echoes
+            .iter()
+            .position(|entry| entry.as_str() == text)
+        {
+            self.pending_change_echoes.drain(..=pos);
+            return true;
+        }
+        self.original.as_deref() == Some(text)
     }
 
     accessors! {
@@ -150,7 +175,6 @@ impl TextEditState {
         pub fn config(&self) -> Option<TextEditConfig> = self.config;
         /// Reports whether a draft edit session is open.
         pub fn is_editing(&self) -> bool = self.original.is_some();
-        pub(crate) fn is_controlled_text_echo(&self, text: &str) -> bool = self.original.as_deref() == Some(text);
         /// Returns the selection's focus endpoint as a UTF-8 byte offset.
         pub fn caret(&self) -> usize = self.document.selection.bytes[1];
         /// Returns the selection's focus endpoint as a UTF-16 code-unit offset.
@@ -524,6 +548,12 @@ impl UiTree {
             edit.retire_pending_ime();
         }
         edit.document.history.stop_coalescing();
+        if discard
+            || binding.is_none_or(|b| b.commit != CommitPolicy::Change)
+            || commit == Some(CommitPolicy::Blur)
+        {
+            edit.pending_change_echoes.clear();
+        }
         edit.reset_reveal();
         let enabled = edit.config.is_some() || edit.selectable;
         let published = std::mem::take(&mut edit.published);
@@ -622,8 +652,16 @@ impl UiTree {
         let root = self.interaction_root(control);
         if !self.can_interact_in(root, control, Interaction::Activate)
             || !self.can_interact_in(root, id, Interaction::Edit)
-            || !self.set_focus_in(root, id)
         {
+            return false;
+        }
+        if self
+            .active_text_edit(id)
+            .is_some_and(TextEditState::composing)
+        {
+            return true;
+        }
+        if self.focused() != Some(id) && !self.set_focus_in(root, id) {
             return false;
         }
         self.clear_text(root, id, source);
@@ -649,7 +687,7 @@ impl UiTree {
     }
 
     accessors! {
-        pub(super) fn begin_text(&mut self, root: NodeId, id: NodeId) -> bool = {
+        pub(crate) fn begin_text(&mut self, root: NodeId, id: NodeId) -> bool = {
             if !matches!(self.kind(id), Some(NodeKind::Text(_))) || !self.can_interact_in(root, id, Interaction::Edit) { return false; }
             let Some(edit) = self.text_state_mut(id) else { return false; };
             if edit.selectable && edit.config.is_none() { return false; }
@@ -677,6 +715,7 @@ impl UiTree {
                 Change => {
                     let draft = edit.document.draft.clone();
                     edit.original = Some(draft.clone());
+                    edit.record_change_echo(draft.clone());
                     self.text_action(id, binding, EditPhase::Commit, source, reason, draft);
                 }
                 Session => {
@@ -988,9 +1027,10 @@ impl UiTree {
                 if mods.shortcut() && !primary {
                     return false;
                 }
-                let blur_bound = self
+                let policy = self
                     .write_binding(id, "value")
-                    .is_some_and(|binding| binding.commit == CommitPolicy::Blur);
+                    .map(|binding| binding.commit);
+                let blur_bound = policy == Some(CommitPolicy::Blur);
                 let handled = blur_bound && !explicit_submit
                     || self.finish_text(
                         id,
@@ -1010,6 +1050,12 @@ impl UiTree {
                 }
                 let submit = (mods.without_locks() == Modifiers::default() || explicit_submit)
                     && self.trigger(id, &EventKind::Submit, source);
+                if handled
+                    && matches!(policy, Some(CommitPolicy::Change | CommitPolicy::Blur))
+                    && self.focused() == Some(id)
+                {
+                    let _ = self.begin_text(root, id);
+                }
                 return handled || submit;
             }
             Backspace | Delete if edit.is_editing() => {

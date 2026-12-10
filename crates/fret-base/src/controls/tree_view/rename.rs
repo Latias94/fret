@@ -113,7 +113,7 @@ impl BaseRuntime {
         {
             if let Some(view) = self.tree_view_mut(id) {
                 view.focus_requests.cancel(seat);
-                view.focus_requests.set_cursor(seat, key.clone());
+                view.land_cursor(tree.seat_stamp(seat), key.clone());
             }
             return self.start_tree_rename(tree, surface, id, &key, seat);
         }
@@ -125,7 +125,7 @@ impl BaseRuntime {
         }
         let Some(key) = self
             .tree_view(id)
-            .and_then(|view| view.active_entry(&self.controls[id].accepted, seat))
+            .and_then(|view| view.active_entry(tree, &self.controls[id].accepted, seat))
             .map(|entry| entry.key.clone())
         else {
             return false;
@@ -153,7 +153,7 @@ impl BaseRuntime {
         let Some(entry) = view
             .model
             .get(key)
-            .filter(|_| view.focus_requests.cursor(seat) == Some(key))
+            .filter(|_| view.focus_requests.cursor(tree.seat_stamp(seat)) == Some(key))
         else {
             return false;
         };

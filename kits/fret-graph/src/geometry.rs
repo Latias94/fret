@@ -256,6 +256,7 @@ pub(crate) struct PaneGeometry<'a> {
     pub(crate) geometry: &'a GraphGeometry,
     pub(crate) viewport: Rect,
     pub(crate) tier: GraphLodTier,
+    pub(crate) port_details_visible: bool,
     pub(crate) port_radius: f32,
 }
 
@@ -357,8 +358,7 @@ impl<'a> PaneGeometry<'a> {
         region: Rect,
         padding: f32,
     ) -> impl DoubleEndedIterator<Item = (&'a GraphNode, &'a PortSpec, PortAnchor)> + 'a {
-        self.tier
-            .shows_ports()
+        self.port_details_visible
             .then(|| {
                 let all = snapshot
                     .nodes()

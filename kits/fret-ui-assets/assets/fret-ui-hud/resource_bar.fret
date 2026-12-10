@@ -54,7 +54,7 @@ export template ResourceBar {
             HudLabel(label: label) { root { font-weight: 700 } }
             if (readout != "") {
                 HudLabel(label: readout, budget: 14) {
-                    root { color: $(hud.muted); font-variant-numeric: "tabular" }
+                    root { color: $(hud.muted); font-variant-numeric: "tabular"; text-direction: "ltr" }
                 }
             }
         }

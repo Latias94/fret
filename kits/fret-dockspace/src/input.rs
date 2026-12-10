@@ -179,14 +179,13 @@ impl DockInputController {
         let routed: Result<_, DockError> = match hit {
             SurfaceHit::PopupRow { tabs_node, key } => {
                 let changed = dock.select_tab(tabs_node, key)?;
-                if let Some(strip) = surface.strip(tabs_node) {
+                if !changed && let Some(strip) = surface.strip(tabs_node) {
                     chrome.ensure_tab_visible(tabs_node, key, strip);
                 }
                 chrome.close_popup();
                 outcome.repaint = true;
                 outcome.take_effects(dock);
                 outcome.focus_item = outcome.focus_item.or_else(|| key.item());
-                let _ = changed;
                 Ok((PointerRoute::Dock, outcome))
             }
             SurfaceHit::PopupBody { .. } => Ok((PointerRoute::Dock, outcome)),
@@ -285,9 +284,10 @@ impl DockInputController {
                 TabStripHit::TabBody(key) => {
                     chrome.close_popup();
                     let changed = dock.select_tab(tabs_node, key)?;
-                    let scrolled = surface
-                        .strip(tabs_node)
-                        .is_some_and(|strip| chrome.ensure_tab_visible(tabs_node, key, strip));
+                    let scrolled = !changed
+                        && surface
+                            .strip(tabs_node)
+                            .is_some_and(|strip| chrome.ensure_tab_visible(tabs_node, key, strip));
                     let grab_offset = surface
                         .strip(tabs_node)
                         .and_then(|s| s.tabs.iter().find(|t| t.key == key))

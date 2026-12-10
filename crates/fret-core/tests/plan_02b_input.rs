@@ -1144,10 +1144,13 @@ fn hostless_clipboard_validates_ime_readonly_secrets_and_the_request_editor() {
         assert!(key(&mut tree, "X", false).clipboard.is_none());
         assert!(key(&mut tree, "V", false).clipboard.is_none());
         tree.set_pseudo_state(root, PseudoState::READ_ONLY, false);
-        let _ = tree
-            .node_mut(root)
+        assert!(tree.is_text_editing(root));
+        tree.node_mut(root)
             .unwrap()
-            .apply_property("secret", &true.into());
+            .set_semantics(Some(fret_core::semantics::SemanticsNode::default().with(
+                |node| node.flags = fret_core::semantics::SemanticsFlags::SECRET,
+            )))
+            .unwrap();
         assert!(tree.set_text_selection_utf16(root, [0, 4]));
         assert!(key(&mut tree, "C", false).clipboard.is_none());
         assert!(key(&mut tree, "X", false).clipboard.is_none());
