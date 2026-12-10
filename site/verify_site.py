@@ -13,10 +13,12 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+README = Path(__file__).resolve().parent.parent / "README.md"
 CORE_DOCS = (
     "docs/architecture.md",
     "docs/contracts.md",
     "docs/fret-language-spec.md",
+    "docs/fret-pkg-abi-spec.md",
     "docs/ebnf-quickref.md",
 )
 REQUIRED_FILES = (
@@ -78,6 +80,7 @@ WASM_BUNDLES = {
 BUILD_FLAG = {b"export const hasWasm = false;\n": False, b"export const hasWasm = true;\n": True}
 WASM_HEADER = b"\0asm\x01\x00\x00\x00"
 INDEX_LINK = re.compile(r"^\s*[-+*]\s+\[[^\]]+\]\(\s*(?:<([^>]+)>|([^()\s]+))\s*\)")
+FRET_EXAMPLE = re.compile(r"^```fret[ \t]*\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
 
 
 class Page(HTMLParser):
@@ -85,6 +88,8 @@ class Page(HTMLParser):
         super().__init__()
         self.anchors: set[str] = set()
         self.links: list[tuple[int, str]] = []
+        self.fret_snippets: list[tuple[str, list[str]]] = []
+        self.in_fret_snippet = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         line, _ = self.getpos()
@@ -93,6 +98,10 @@ class Page(HTMLParser):
                 continue
             if attr == "id" or (tag == "a" and attr == "name"):
                 self.anchors.add(value)
+                if attr == "id" and value == "fret-snippet":
+                    self.fret_snippets.append((tag, []))
+                    if tag == "code":
+                        self.in_fret_snippet = True
             elif attr in {"href", "src", "poster"}:
                 self.links.append((line, value))
             elif attr == "srcset":
@@ -104,6 +113,14 @@ class Page(HTMLParser):
                     remaining = tail[0] if tail else ""
                     if not url.endswith(","):
                         remaining = remaining.partition(",")[2]
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "code":
+            self.in_fret_snippet = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_fret_snippet and self.fret_snippets:
+            self.fret_snippets[-1][1].append(data)
 
 
 def link_error(
@@ -226,6 +243,15 @@ def verify(dist: Path, require_wasm: bool) -> list[str]:
     for name in REQUIRED_FILES:
         if name not in files or files[name].stat().st_size == 0:
             errors.append(f"missing or empty required file {name}")
+
+    if landing := pages.get("index.html"):
+        if len(landing.fret_snippets) != 1 or landing.fret_snippets[0][0] != "code":
+            errors.append("index.html must contain exactly one <code id=\"fret-snippet\"> element")
+        else:
+            snippet = "".join(landing.fret_snippets[0][1]).rstrip("\n")
+            examples = FRET_EXAMPLE.findall(README.read_text(encoding="utf-8"))
+            if not snippet or not any(snippet == example.rstrip("\n") for example in examples):
+                errors.append("index.html #fret-snippet must match a fenced Fret example in README.md")
 
     links = [(source, line, target) for source, page in pages.items() for line, target in page.links]
     if "llms.txt" in files:

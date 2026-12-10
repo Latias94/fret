@@ -1,110 +1,134 @@
 @fret(1)
+export tokens FlightTokens as hud {
+    surface: Color = #0c1820
+    panel: Color = #142630
+    track: Color = #2f4651
+    border: Color = #35535c
+    ink: Color = #e0f6f2
+    muted: Color = #9ac1c6
+    accent: Color = #57d4b7
+    hover: Color = #244653
+    pressed: Color = #1b3540
+    focus: Color = #f4c887
+}
+
+export theme light for FlightTokens {
+    surface = #dce7ea
+    panel = #f6fafb
+    track = #bdd0d8
+    border = #577984
+    ink = #19323d
+    muted = #365563
+    accent = #007f6b
+    hover = #d6e8ec
+    pressed = #bfd8de
+    focus = #894a0c
+}
+
+export theme high_contrast for FlightTokens {
+    surface = #000
+    panel = #000
+    track = #545454
+    border = #fff
+    ink = #fff
+    muted = #fff
+    hover = #263342
+    pressed = #17212b
+    focus = #ffdf6b
+}
 
 extern readonly shield_max: Int = "demo.shield_max"
-state callsign: String = "Rook"
-state pulses: Int = 0
 
-computed shield_sample: Int = shield_max == 0 ? 0 : 68
-computed shield_label: String = ((shield_sample / shield_max) recover -1) < 0 ? "FAULT · FALLBACK" : "68 / 100"
+const shield_sample: Int = 68
 
-style (.hud) {
-    height: 100%
-    width: 100%
-    padding: 20px
-    gap: 14px
-    bg: $(env.high-contrast) ? #000 : ($(env.color-scheme) == "light" ? #dce7ea : #0c1820)
-}
-style (.readout) {
-    gap: 6px
-    padding: 10px
-    flex-grow: 1
-    width: 0px
-    min-width: 0px
-    bg: #142630
-    border-width: 1
-    border-color: #35535c
-    radius: 5px
-}
-style (.label) {
-    font-family: "JetBrains Mono"
-    font-size: 11px
-    color: #9ac1c6
-}
-style (.edit, .pulse) {
-    height: 39px
-    padding-inline: 12px
-    vertical-align: "center"
-    align-items: "center"
-    bg: #142630
-    color: #e0f6f2
-    border-width: 1
-    border-color: #35535c
-    radius: 5px
-    :focus-visible { ring-width: 2; ring-offset: -2px; ring-color: #f4c887 }
-    :hover { border-color: #76d8c8 }
+computed shield_reading: String = shield_max > 0 ? f"{shield_sample} / {shield_max}" : "FAULT · FALLBACK"
+
+computed shield_fill: Length = pct(shield_max > 0 ? ratio(shield_sample / shield_max) * 100.0 : 0.0)
+
+skin ConsoleControl {
+    h: clamp(44dp, .fit, 72dp)
+    pad_x: 12dp
+    radius: 5dp
+    bg: $hud.panel
+    border: { width: 1px, color: $hud.border }
+    when .hover && !.disabled { bg: $hud.hover }
+    when .pressed && !.disabled { bg: $hud.pressed }
+    when .focus_visible { outline: { width: 2dp, color: $hud.focus } }
 }
 
-// The scoped meter handles keep their identities when reordered.
-template Meter {
-    param label: String
-    param reading: String
-    param tint: Color
-    param fill: Size
-    col {
-        class: "readout"
-        text(label) { class: "label" }
-        text(reading) { color: #e0f6f2; font-size: 13px }
-        box {
-            height: 5px
-            bg: #2f4651
-            radius: 2px
-            box { width: fill; height: 100%; bg: tint; radius: 2px }
+component Meter(label: String, reading: String, tint: Color, level: Size) {
+    col(w: 1fr, pad: 10dp, gap: 6dp, bg: $hud.panel, radius: 5dp)
+        as export part surface: Skin<Paint> {
+        text(label, color: $hud.muted, font_size: 0.75rem, selectable: false)
+        text(reading, w: .fill, truncate: true, selectable: false)
+        frame(w: .fill, h: 5dp, bg: $hud.track, radius: 2dp, a11y: .decorative) {
+            frame(w: level, h: .fill, bg: tint, radius: 2dp)
         }
     }
 }
 
-export template Demo {
-    col &hud {
-        key: "game-hud"
-        class: "hud"
-        row &header {
-            align-items: "center"
-            gap: 9px
-            box { width: 8px; height: 8px; radius: 4px; bg: #57d4b7 }
-            text("FLIGHT TELEMETRY") { font-family: "JetBrains Mono"; color: #42a994; font-size: 11px }
+component CallsignInput(inout! value: String) wraps headless::TextInput {
+    frame(w: .fill, align_y: .center, skin: ConsoleControl, a11y_label: "Squad callsign")
+        as export part field: Skin<Paint> {
+        text(value, w: .fill, truncate: true, selectable: false)
+    }
+}
+
+component PulseButton(label: String) wraps headless::Button {
+    event press()
+
+    row(skin: ConsoleControl, align_y: .center, a11y_label: label)
+        as export part trigger: Skin<Paint> {
+        text(label, selectable: false)
+    }
+}
+
+export component Demo(is_light: Bool = false) {
+    state callsign: String = "Rook"
+    state pulses: Int = 0
+
+    col &hud(
+        w: .fill,
+        h: .fill,
+        pad: 20dp,
+        gap: 14dp,
+        bg: $hud.surface,
+        color: $hud.ink,
+        line_height: 1.4x,
+    ) @theme(apply: $env.prefers_high_contrast ? high_contrast : is_light ? light : FlightTokens) {
+        row(gap: 9dp, align_y: .center) {
+            frame(w: 8dp, h: 8dp, radius: 4dp, bg: $hud.accent, a11y: .decorative)
+            text("FLIGHT TELEMETRY", font_size: 0.75rem, color: $hud.muted, selectable: false)
         }
-        text("Orbital Relay") {
-            color: $(env.color-scheme) == "light" ? #1a303b : #edf9ef
-            font-weight: 700
-            font-size: 26px
-        }
-        row &meters {
-            gap: 8px
+        text("Orbital Relay", font_size: 1.625rem, font_weight: 700, selectable: false)
+        row &meters(w: .fill, gap: 8dp) {
             // Meter order begins.
-            Meter &shield(label: "SHIELD", reading: shield_label, tint: #57d4b7, fill: 68%)
-            Meter &reactor(label: "REACTOR", reading: "84 / 100", tint: #f4c887, fill: 84%)
+            Meter &shield(
+                label: "SHIELD",
+                reading: shield_reading,
+                tint: $hud.accent,
+                level: shield_fill,
+            )
+            Meter &reactor(label: "REACTOR", reading: "84 / 100", tint: #f4c887, level: 84%)
             // Meter order ends.
         }
-        // This raw sample keeps its last good opacity on a Fault.
-        box &signal {
-            width: 100%
-            height: 2px
-            bg: #57d4b7
-            opacity: shield_sample / shield_max
-        }
-        text("SQUAD CALLSIGN · ENTER TO COMMIT") { class: "label" }
-        text_input &callsign {
-            key: "callsign"
-            class: "edit"
-            width: 100%
-            aria-label: "Squad callsign"
-            value <=> callsign using enter
-        }
-        base_button &ping {
-            class: "pulse"
-            aria-label: "Send pulse"
+        // At zero capacity this sample records a fault while the readout uses its fallback.
+        frame &signal(
+            w: .fill,
+            h: 2dp,
+            bg: $hud.accent,
+            opacity: (shield_max == 0 ? 0 : shield_sample) / shield_max,
+            a11y: .decorative,
+        )
+        text(
+            "SQUAD CALLSIGN · ENTER TO COMMIT",
+            color: $hud.muted,
+            font_size: 0.75rem,
+            selectable: false,
+        )
+        CallsignInput &callsign(value <=> callsign using .enter)
+        PulseButton &ping(label: f"Send pulse  /  {pulses}") {
             on press => set pulses = pulses + 1
-            text(f"Send pulse  /  {pulses}") { color: #e0f6f2; font-size: 13px }
         }
         // Guard test anchor.
     }

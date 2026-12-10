@@ -72,7 +72,7 @@
           <div class="kpi">
             <div class="kpi-val">0 B</div>
             <div class="kpi-label">Warmed no-op allocation</div>
-            <p class="kpi-note">The mounted-template fixture checks zero heap allocation on warmed flushes.</p>
+            <p class="kpi-note">The retained UI fixture checks zero heap allocation on warmed flushes.</p>
           </div>
           <div class="kpi">
             <div class="kpi-val">0 B</div>
@@ -100,27 +100,65 @@
         <div class="code-grid">
           <div class="code-panel">
             <div class="code-bar">
-              <span><span class="code-filename">hud.fret</span> <span class="code-file-type">· @fret(1)</span></span>
+              <span><span class="code-filename">src/hud.fret</span> <span class="code-file-type">· @fret(1)</span></span>
               <button class="copy-btn" data-copy="fret-snippet" type="button" aria-label="Copy Fret snippet" hidden>Copy</button>
             </div>
             <pre tabindex="0" aria-label="Fret HUD source"><code id="fret-snippet"><span class="code-keyword">@fret(1)</span>
-<span class="code-keyword">extern</span> mana: Int = <span class="code-lit">"player.mana"</span>
+
+<span class="code-keyword">extern readonly</span> mana: Int = <span class="code-lit">"player.mana"</span>
 <span class="code-keyword">action</span> cast(u64) = <span class="code-lit">"hud.cast"</span>
 
-<span class="code-keyword">style</span> (.cast-btn) {
-    padding-inline: 14px
-    bg: oklch(0.55, 0.18, 250deg)
-    :hover:not(:disabled) {
-        bg: oklch(0.65, 0.20, 250deg)
+<span class="code-keyword">export tokens</span> HudTokens <span class="code-keyword">as</span> hud {
+    button: Color = #244986
+    hover: Color = #2e5da6
+    focus: Color = #a6caff
+}
+
+<span class="code-keyword">export theme</span> high_contrast <span class="code-keyword">for</span> HudTokens {
+    button = #000
+    hover = #292929
+    focus = #ffdf6b
+}
+
+<span class="code-keyword">skin</span> CastButtonSkin {
+    h: clamp(44dp, .fit, 72dp)
+    pad_x: 14dp
+    radius: 6dp
+    bg: $hud.button
+    color: #fff
+    <span class="code-keyword">when</span> .hover &amp;&amp; !.disabled { bg: $hud.hover }
+    <span class="code-keyword">when</span> .focus_visible {
+        outline: { width: 2dp, color: $hud.focus }
+    }
+    <span class="code-keyword">when</span> .disabled { opacity: 0.5 }
+}
+
+<span class="code-keyword">component</span> CastButton(label: String, disabled: Bool)
+<span class="code-keyword">wraps</span> headless::Button {
+    <span class="code-keyword">event</span> press()
+
+    row(
+        skin: CastButtonSkin,
+        disabled: disabled,
+        align_y: .center,
+        a11y_label: label,
+    ) <span class="code-keyword">as export part</span> trigger: Skin&lt;Paint&gt; {
+        text(label, selectable: false)
     }
 }
 
-<span class="code-keyword">export template</span> SkillBar {
-    base_button &amp;trigger {
-        class: <span class="code-lit">"cast-btn"</span>
-        disabled: mana &lt; 25
-        <span class="code-keyword">on</span> press =&gt; <span class="code-keyword">emit</span> cast(1u64)
-        text(<span class="code-lit">f"Cast Rift ({mana} MP)"</span>)
+<span class="code-keyword">export component</span> SkillBar() {
+    row <span class="code-keyword">@theme</span>(
+        apply: $env.prefers_high_contrast ?
+            high_contrast : HudTokens,
+    ) {
+        CastButton &amp;rift(
+            label: <span class="code-lit">f"Cast Rift ({mana} MP)"</span>,
+            disabled: mana &lt; 25,
+        ) {
+            <span class="code-keyword">export part</span> cast_trigger = trigger
+            <span class="code-keyword">on</span> press =&gt; <span class="code-keyword">emit</span> cast(1u64)
+        }
     }
 }</code></pre>
           </div>
@@ -181,7 +219,7 @@ renderer.render_screen(&amp;pass_state, &amp;mut ui_pass)?;</code></pre>
           </article>
           <article class="card">
             <h3>Layout and presentation</h3>
-            <p>Write skins over headless controllers. Style predicates match a single node, while 1D and 2D collections recycle rows as the visible window moves.</p>
+            <p>Write skins over headless controllers. Skin predicates match a single node, while 1D and 2D collections recycle rows as the visible window moves.</p>
           </article>
           <article class="card">
             <h3>Live reload and asset admission</h3>
@@ -229,7 +267,7 @@ renderer.render_screen(&amp;pass_state, &amp;mut ui_pass)?;</code></pre>
         <dl class="topology">
           <div>
             <dt>Hostless kernel <span><code>fret-core</code> <code>fret-data</code> <code>fret-render</code></span></dt>
-            <dd>Retained tree, incremental layout and text, reactive data, compiled asset admission, and the shared paint ABI.</dd>
+            <dd>Retained tree, incremental layout and text, reactive data, and the shared paint ABI.</dd>
           </div>
           <div>
             <dt>Controls and workbench <span><code>fret-base</code> <code>fret-canvas</code> <code>fret-inspector</code> <code>fret-devtools</code> <code>fret-dockspace</code></span></dt>
@@ -244,11 +282,15 @@ renderer.render_screen(&amp;pass_state, &amp;mut ui_pass)?;</code></pre>
             <dd><code>winit</code> windows, native accessibility adapters, clipboard, and asset watching.</dd>
           </div>
           <div>
-            <dt>Authoring tools <span><code>fret-syntax</code> <code>fret-lsp</code> <code>fret-bindgen</code> <code>fret-cli</code> <code>fret-test</code></span></dt>
-            <dd>Lossless source parsing, editor support, generated Rust bindings, conformance checks, and test harnesses.</dd>
+            <dt>Language and ABI <span><code>fret-syntax</code> <code>fret-compiler</code> <code>fret-loader</code></span></dt>
+            <dd>Parse, format, and compile <code>@fret(1)</code> packages and verify <code>.fretb</code> assets before mounting.</dd>
           </div>
           <div>
-            <dt>Source registries <span><code>@fret-ui/app</code> <code>@fret-ui/studio</code> <code>@fret-ui/icons</code></span></dt>
+            <dt>Authoring tools <span><code>fret-lsp</code> <code>fret-bindgen</code> <code>fret-cli</code> <code>fret-test</code></span></dt>
+            <dd>Editor support, generated Rust bindings, conformance checks, and test harnesses.</dd>
+          </div>
+          <div>
+            <dt>Source registries <span>App, Studio, Icons</span></dt>
             <dd>Reusable skins for desktop applications and dense studio tools, plus shared icons.</dd>
           </div>
         </dl>
@@ -305,6 +347,7 @@ renderer.render_screen(&amp;pass_state, &amp;mut ui_pass)?;</code></pre>
             <h3>Markdown references</h3>
             <ul class="doc-links">
               <li><a href="./docs/fret-language-spec.md"><code>@fret(1)</code> language specification</a></li>
+              <li><a href="./docs/fret-pkg-abi-spec.md">Package and binary ABI specification</a></li>
               <li><a href="./docs/contracts.md">Core contracts and runtime budgets</a></li>
               <li><a href="./docs/architecture.md">Architecture and ownership</a></li>
               <li><a href="./docs/engine-integration.md">Embedding Fret in a wgpu engine</a></li>

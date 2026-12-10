@@ -1,40 +1,159 @@
 @fret(1)
+@story("app")
 
-import "@fret-ui/app/components/field.fret"
-import "@fret-ui/app/components/button.fret"
-import "@fret-ui/app/components/toggle.fret"
-import "@fret-ui/app/components/slider.fret"
-import "@fret-ui/app/themes/dark.fret"
+export tokens SettingsTokens as app {
+    surface: Color = #182437
+    field: Color = #233450
+    hover: Color = #304768
+    border: Color = #6e85a5
+    ink: Color = #eef5ff
+    muted: Color = #b0c3df
+    focus: Color = #a5caff
+    accent: Color = #7db8fd
+}
 
-theme dark @theme(palette: "dark") { import "@fret-ui/app/themes/dark.fret" }
-theme light @theme(palette: "light") { import "@fret-ui/app/themes/light.fret" }
-theme high_contrast @theme(contrast: true) { import "@fret-ui/app/themes/high_contrast.fret" }
+export theme light for SettingsTokens {
+    surface = #edf3fb
+    field = #fff
+    hover = #ddeafa
+    border = #647b98
+    ink = #152942
+    muted = #3c536e
+    focus = #1d5da2
+    accent = #2466ad
+}
 
-state title: String = "Atlas"
-state guides: Bool = true
-state samples: List<Number> = [25, 75]
-state saves: Int = 0
+export theme high_contrast for SettingsTokens {
+    surface = #000
+    field = #000
+    hover = #292929
+    border = #fff
+    ink = #fff
+    muted = #fff
+    focus = #ffdf6b
+    accent = #ffdf6b
+}
 
-export template Demo {
-    col &app_story {
-        key: "app-story"
-        height: 100%
-        padding: $(space.xl)
-        gap: $(space.lg)
-        bg: $(surface.base)
-        text("Project settings") { color: $(text.primary); font-family: $(font.ui); font-size: 24px; font-weight: 650 }
-        Input &title_field(label: "Project name", value <=> title)
-        Toggle &guides_switch(checked <=> guides, label: "Show guides")
-        col &range {
-            gap: $(space.sm)
-            text("Sample window") { color: $(text.secondary); font-family: $(font.ui) }
-            RangeSlider &sample_range(value <=> samples)
+skin SettingsControl {
+    h: clamp(44dp, .fit, 72dp)
+    pad_x: 12dp
+    bg: $app.field
+    radius: 6dp
+    border: { width: 1px, color: $app.border }
+    when .hover && !.disabled { bg: $app.hover }
+    when .focus_visible { outline: { width: 2dp, color: $app.focus } }
+}
+
+component ProjectInput(inout! value: String) wraps headless::TextInput {
+    frame(w: .fill, skin: SettingsControl, align_y: .center, a11y_label: "Project name")
+        as export part field: Skin<Paint> {
+        text(value, w: .fill, truncate: true, selectable: false)
+    }
+}
+
+component GuideSwitch(inout! value: Bool) wraps headless::Toggle {
+    row(skin: SettingsControl, align_y: .center, gap: 8dp, a11y_label: "Show guides")
+        as export part trigger: Skin<Paint> {
+        frame(
+            w: 10dp,
+            h: 10dp,
+            radius: 5dp,
+            bg: value ? $app.accent : $app.border,
+            a11y: .decorative,
+        )
+        text(value ? "Guides on" : "Guides off", selectable: false)
+    }
+}
+
+skin RangeThumb {
+    w: 16dp
+    h: 20dp
+    radius: 4dp
+    bg: $app.accent
+    when .focus_visible { outline: { width: 2dp, color: $app.focus } }
+}
+
+component SampleRange(inout! value: List<Number>, min: Number = 0.0, max: Number = 100.0) wraps headless::Slider {
+    stack(w: .fill, h: 44dp, a11y_label: "Sample window") as export part track: Skin<Paint> {
+        frame(
+            w: .fill,
+            h: 4dp,
+            bg: $app.border,
+            radius: 2dp,
+            anchor: .center,
+            hit: .none,
+            a11y: .decorative,
+        )
+        frame &lower(
+            skin: RangeThumb,
+            self_align_x: .start,
+            self_align_y: .center,
+            a11y_label: "Minimum samples",
+        ) as export part thumb: Skin<Paint>
+        frame &upper(
+            skin: RangeThumb,
+            self_align_x: .end,
+            self_align_y: .center,
+            a11y_label: "Maximum samples",
+        ) as export part thumb: Skin<Paint>
+    }
+}
+
+component SaveButton() wraps headless::Button {
+    event press()
+
+    row(skin: SettingsControl, align_y: .center) as export part trigger: Skin<Paint> {
+        text("Save settings", selectable: false)
+    }
+}
+
+export component Demo(is_light: Bool = false) {
+    state title: String = "Atlas"
+    state guides: Bool = true
+    state samples: List<Number> = [25.0, 75.0]
+    state saves: Int = 0
+    state pairing_code: Secret<String> = "DEMO-42"
+
+    col &settings(
+        w: .fill,
+        h: .fill,
+        pad: 20dp,
+        gap: 12dp,
+        bg: $app.surface,
+        color: $app.ink,
+        line_height: 1.4x,
+    )
+        @theme(
+            apply: $env.prefers_high_contrast ? high_contrast : is_light ? light : SettingsTokens,
+        ) {
+        text("Project settings", font_size: 1.5rem, font_weight: 650, selectable: false)
+        grid(w: .fill, cols: [.fit, 1fr], gap: 12dp, align_y: .center) {
+            text("Project name", color: $app.muted, selectable: false)
+            ProjectInput &title_field(value <=> title)
+            text("Pairing code", color: $app.muted, selectable: false)
+            text(
+                pairing_code,
+                w: 104dp,
+                h: 1.4rem,
+                truncate: true,
+                overflow: .clip,
+                selectable: false,
+            )
         }
-        row &actions {
-            gap: $(space.md)
-            align-items: "center"
-            Button &save_button(label: "Save settings") { on activate => set saves = saves + 1 }
-            text(f"Saved {saves} times") { color: $(text.muted); font-family: $(font.ui) }
+        GuideSwitch &guides_switch(value <=> guides)
+        col(w: .fill, gap: 4dp) {
+            text(
+                f"Sample window · {samples[0]:.0}–{samples[1]:.0}",
+                color: $app.muted,
+                selectable: false,
+            )
+            SampleRange &sample_range(value <=> samples)
+        }
+        flow(dir: .row, wrap: true, gap: 10dp, align_y: .center) {
+            SaveButton &save_button() {
+                on press => set saves = saves + 1
+            }
+            text(f"Saved {saves} times", color: $app.muted, selectable: false)
         }
     }
 }

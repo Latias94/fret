@@ -1,48 +1,82 @@
 @fret(1)
+export tokens GlassTokens as optics {
+    surface: Color = #10192c
+    ink: Color = #eff5f9
+    control: Color = #294166
+    hover: Color = #385582
+    focus: Color = #a5caff
+    backdrop: Color = oklch(0.36, 0.14, 248deg)
+    cool: Color = oklch(0.74, 0.19, 173deg)
+    warm: Color = oklch(0.76, 0.21, 40deg)
+}
 
-state frosted: Bool = true
+skin BlurButtonSkin {
+    h: clamp(44dp, .fit, 72dp)
+    pad_x: 12dp
+    radius: 5dp
+    bg: $optics.control
+    when .hover && !.disabled { bg: $optics.hover }
+    when .focus_visible { outline: { width: 2dp, color: $optics.focus } }
+}
 
-export template Demo {
-    col &optics {
-        key: "optics"
-        height: 100%
-        padding: 20px
-        gap: 12px
-        bg: #10192c
-        text("Color & glass") { color: #eff5f9; font-size: 24px; font-weight: 700 }
-        box &sample {
-            height: 208px
-            width: 100%
-            position: "relative"
-            bg: oklch(0.36, 0.14, 248deg)
-            radius: 10px
-            box { position: "absolute"; inset-left: 12%; inset-top: 18px; width: 40%; height: 135px; radius: 16px; bg: oklch(0.74, 0.19, 173deg) }
-            box { position: "absolute"; inset-right: 7%; inset-top: 70px; width: 52%; height: 113px; radius: 16px; bg: oklch(0.76, 0.21, 40deg) }
-            col &glass {
-                position: "absolute"
-                inset-left: 18%
-                inset-right: 18%
-                inset-top: 59px
-                padding: 14px
-                gap: 6px
-                radius: 8px
-                bg: #0b182c75
-                border-width: 1
-                border-color: #ffffff70
-                backdrop-blur: frosted ? 12px : 0px
-                text("OPTICAL SAMPLE") { color: #fff; font-family: "JetBrains Mono"; font-size: 12px }
-                text(frosted ? "12 px blur" : "Clear glass") { color: #fff; font-size: 18px }
+component BlurButton() wraps headless::Button {
+    event press()
+
+    row(skin: BlurButtonSkin, align_y: .center) as export part trigger: Skin<Paint> {
+        text("Toggle blur", selectable: false)
+    }
+}
+
+export component Demo() {
+    state frosted: Bool = true
+
+    col &optics(
+        w: .fill,
+        h: .fill,
+        pad: 20dp,
+        gap: 12dp,
+        bg: $optics.surface,
+        color: $optics.ink,
+        line_height: 1.4x,
+    ) {
+        text("Color & glass", font_size: 1.5rem, font_weight: 700, selectable: false)
+        stack &sample(w: .fill, h: 208dp, bg: $optics.backdrop, radius: 10dp, overflow: .clip) {
+            frame(
+                w: 40%,
+                h: 135dp,
+                anchor: .top_start,
+                offset_x: 24dp,
+                offset_y: 18dp,
+                radius: 16dp,
+                bg: $optics.cool,
+                a11y: .decorative,
+            )
+            frame(
+                w: 52%,
+                h: 113dp,
+                anchor: .bottom_end,
+                offset_x: -16dp,
+                offset_y: -24dp,
+                radius: 16dp,
+                bg: $optics.warm,
+                a11y: .decorative,
+            )
+            col &glass(
+                w: 64%,
+                anchor: .center,
+                pad: 14dp,
+                gap: 6dp,
+                radius: 8dp,
+                bg: #0b182caa,
+                border: { width: 1px, color: #ffffff70 },
+                backdrop_blur: frosted ? 12dp : 0dp,
+            ) as export part glass: Skin<Paint> {
+                text("OPTICAL SAMPLE", font_size: 0.75rem, selectable: false)
+                text(frosted ? "12 dp blur" : "Clear glass", font_size: 1.125rem, selectable: false)
             }
         }
-        base_button &switch {
-            height: 38px
-            padding-left: 12px
-            padding-right: 12px
-            align-items: "center"
-            radius: 5px
-            bg: #294166
+        BlurButton &blur_switch() {
             on press => set frosted = !frosted
-            text("Toggle blur") { color: #f5f7ff }
         }
     }
 }

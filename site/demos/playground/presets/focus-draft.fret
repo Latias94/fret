@@ -1,46 +1,82 @@
 @fret(1)
-
-state note: String = "Hold position"
-state count: Int = 0
-
-style (.field) {
-    width: 100%
-    height: 44px
-    padding-inline: 14px
-    vertical-align: "center"
-    bg: #233247
-    color: #f0f5fe
-    caret-color: #8fd6ff
-    selection-color: #508acb77
-    radius: 6px
-    :focus-visible { ring-width: 2; ring-offset: -2px; ring-color: #8fd6ff }
+export tokens DispatchTokens as desk {
+    surface: Color = #152033
+    control: Color = #233247
+    hover: Color = #31465f
+    ink: Color = #f0f5fe
+    muted: Color = #a5c8ed
+    focus: Color = #8fd6ff
 }
 
-export template Demo {
-    col &desk {
-        key: "edit-desk"
-        height: 100%
-        padding: 20px
-        gap: 14px
-        bg: $(env.high-contrast) ? #000 : ($(env.color-scheme) == "light" ? #e8eff6 : #152033)
-        text("Dispatch note") {
-            color: $(env.color-scheme) == "light" ? #1b334e : #f0f5fe
-            font-size: 23px
-        }
-        text_input &draft {
-            key: "draft"
-            class: "field"
-            value <=> note using enter
-            aria-label: "Dispatch note"
-        }
-        text(f"Committed: {note}") {
-            color: $(env.color-scheme) == "light" ? #244c77 : #a5c8ed
-        }
-        base_button &counter {
-            class: "field"
-            align-items: "center"
+export theme light for DispatchTokens {
+    surface = #e8eff6
+    control = #fff
+    hover = #dce9f6
+    ink = #1b334e
+    muted = #244c77
+    focus = #215f9d
+}
+
+export theme high_contrast for DispatchTokens {
+    surface = #000
+    control = #1a1a1a
+    hover = #343434
+    ink = #fff
+    muted = #fff
+    focus = #ffdf6b
+}
+
+skin DispatchControl {
+    h: clamp(44dp, .fit, 72dp)
+    pad_x: 14dp
+    bg: $desk.control
+    radius: 6dp
+    when .hover && !.disabled { bg: $desk.hover }
+    when .focus_visible { outline: { width: 2dp, color: $desk.focus } }
+}
+
+component DispatchInput(inout! value: String) wraps headless::TextInput {
+    frame(w: .fill, skin: DispatchControl, align_y: .center, a11y_label: "Dispatch note")
+        as export part field: Skin<Paint> {
+        text(value, w: .fill, truncate: true, selectable: false)
+    }
+}
+
+component AcknowledgeButton(count: Int) wraps headless::Button {
+    event press()
+
+    row(skin: DispatchControl, align_y: .center) as export part trigger: Skin<Paint> {
+        text(f"Acknowledge   {count}", selectable: false)
+    }
+}
+
+export component Demo(is_light: Bool = false) {
+    state note: String = "Hold position"
+    state count: Int = 0
+
+    col &desk(
+        w: .fill,
+        h: .fill,
+        pad: 20dp,
+        gap: 14dp,
+        bg: $desk.surface,
+        color: $desk.ink,
+        line_height: 1.4x,
+    )
+        @theme(
+            apply: $env.prefers_high_contrast ? high_contrast : is_light ? light : DispatchTokens,
+        ) {
+        text("Dispatch note", font_size: 1.4375rem, font_weight: 650, selectable: false)
+        DispatchInput &draft(value <=> note using .enter)
+        text(
+            f"Committed: {note}",
+            w: .fill,
+            color: $desk.muted,
+            overflow_wrap: .anywhere,
+            selectable: true,
+        )
+        AcknowledgeButton &counter(count: count) {
             on press => set count = count + 1
-            text(f"Acknowledge   {count}") { color: #f0f5fe }
         }
     }
 }

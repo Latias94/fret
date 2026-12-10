@@ -161,21 +161,22 @@ function save() {
 }
 
 function reorderMeters(text) {
-  return text.replace(/( +\/\/ Meter order begins\.\n)([^\n]+)\n([^\n]+)\n(?= +\/\/ Meter order ends\.)/,
-    (_block, beginning, first, second) => `${beginning}${second}\n${first}\n`);
+  const meters = /(^[ \t]+\/\/ Meter order begins\.\n)([ \t]+Meter &[\s\S]+?\n)([ \t]+Meter &[\s\S]+?\n)(?=[ \t]+\/\/ Meter order ends\.$)/m;
+  return text.replace(meters, (_block, beginning, first, second) => `${beginning}${second}${first}`);
 }
 
 function guardCandidate(text, kind) {
   const anchor = '        // Guard test anchor.';
   if (!text.includes(anchor)) throw new Error('The preset’s guard test anchor has been removed.');
   if (kind === 'gpu') {
-    const level = 'box { width: 100%; height: 100%; backdrop-blur: 18px\n';
-    const nested = Array.from({length: 16}, (_, i) => `${'  '.repeat(i + 4)}${level}`).join('');
-    const close = Array.from({length: 16}, (_, i) => `${'  '.repeat(19 - i)}}\n`).join('');
+    const indent = (depth) => '    '.repeat(depth + 2);
+    const nested = Array.from({length: 16}, (_, depth) =>
+      `${indent(depth)}frame(w: .fill, h: .fill, backdrop_blur: 18dp) {\n`).join('');
+    const close = Array.from({length: 16}, (_, depth) => `${indent(15 - depth)}}\n`).join('');
     return text.replace(anchor, `${nested}${close}${anchor}`);
   }
-  return text.replace(/(@fret\(1\)[^\S\n]*\n)/, '$1extern readonly secret private_gauge: Int = "demo.private_gauge"\n')
-    .replace(anchor, `        box &private_probe { width: private_gauge * 1px; height: 8px; bg: #fa0 }\n${anchor}`);
+  return text.replace(/(@fret\(1\)[^\S\n]*\n)/, '$1\nextern readonly private_gauge: Secret<Int> = "demo.private_gauge"\n')
+    .replace(anchor, `        frame &private_probe(w: private_gauge * 1dp, h: 8dp, bg: #fa0)\n${anchor}`);
 }
 
 async function main() {
@@ -296,8 +297,10 @@ async function main() {
             guardStatus.textContent = 'Unexpected acceptance. Apply the source to restore the HUD.';
             return;
           }
-          const expected = kind === 'gpu' ? /BackdropBlurs|NestingDepth|OffscreenSamples/ : /secret.*(layout|observable|geometry)/i;
-          guardStatus.textContent = result.diagnostics.some((entry) => expected.test(entry.message))
+          const rejected = result.diagnostics.some(({code, message}) => kind === 'gpu'
+            ? /BackdropBlurs|NestingDepth|OffscreenSamples/.test(message)
+            : code === 'E501' || /secret.*(layout|observable|geometry)/i.test(message));
+          guardStatus.textContent = rejected
             ? kind === 'gpu'
               ? 'Phase A rejected the blur stack. The running HUD stays mounted.'
               : 'Privacy proof rejected the width binding before publication.'
@@ -319,7 +322,7 @@ async function main() {
     if (faultCheck) {
       const faults = view.player.zero_divisor_faults() - faultCheck.previous;
       guardStatus.textContent = faults > 0
-        ? `${faults} ZeroDivisor Fault recorded. Shield shows recover fallback. The callsign and pulse controls remain live.`
+        ? `The runtime recorded ${faults} ZeroDivisor faults. The shield shows its fallback. The callsign and pulse controls remain live.`
         : 'The current source did not report a ZeroDivisor Fault.';
       faultCheck = null;
     }

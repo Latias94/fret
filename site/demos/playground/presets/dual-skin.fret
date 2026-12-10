@@ -1,24 +1,83 @@
 @fret(1)
+export tokens StudioTokens as studio {
+    surface: Color = #18202d
+    status: Color = #232e40
+    ink: Color = #e6edf7
+    muted: Color = #a9b9ce
+}
 
-import { Input, NumberField } from "@fret-ui/app/components/field.fret"
-import { StatusBar } from "@fret-ui/studio/components/status_bar.fret"
+export tokens AppTokens as app {
+    surface: Color = #222f40
+    field: Color = #182537
+    ink: Color = #edf5ff
+    border: Color = #657c97
+    focus: Color = #a5caff
+}
 
-import "@fret-ui/app/themes/dark.fret" as app
-import "@fret-ui/studio/themes/dark.fret" as studio
+export theme light for AppTokens {
+    surface = #e8eff9
+    field = #fff
+    ink = #172c44
+    border = #687d95
+    focus = #235f9d
+}
 
-state project: String = "Atlas"
-state samples: Number = 8.0
+skin AppField {
+    h: clamp(44dp, .fit, 72dp)
+    pad_x: 10dp
+    bg: $app.field
+    color: $app.ink
+    radius: 6dp
+    border: { width: 1px, color: $app.border }
+    when .focus_visible { outline: { width: 2dp, color: $app.focus } }
+}
 
-export template Demo {
-    col &workspace {
-        key: "workspace"
-        height: 100%
-        padding: $(studio::space.xl)
-        gap: $(studio::space.md)
-        bg: $(studio::surface.base)
-        text("Two registries, one surface") { font-size: 22px; color: $(studio::text.primary) }
-        StatusBar(label: project, metric: f"{samples} samples")
-        Input(label: "Project name", value <=> project)
-        NumberField(label: "Samples", value <=> samples, min: 1, max: 64)
+component ProjectInput(inout! value: String) wraps headless::TextInput {
+    frame(w: .fill, align_y: .center, skin: AppField, a11y_label: "Project name")
+        as export part field: Skin<Paint> {
+        text(value, w: .fill, truncate: true, selectable: false)
+    }
+}
+
+component SampleNumber(inout! value: Number, min: Number = 1.0, max: Number = 64.0) wraps headless::ScrubNumber {
+    row(w: .fill, align_y: .center, skin: AppField, a11y_label: "Samples")
+        as export part field: Skin<Paint> {
+        text(f"{value:.0}", selectable: false)
+    }
+}
+
+export component Demo() {
+    state project: String = "Atlas"
+    state samples: Number = 8.0
+
+    col &workspace(
+        w: .fill,
+        h: .fill,
+        pad: 20dp,
+        gap: 12dp,
+        bg: $studio.surface,
+        color: $studio.ink,
+        line_height: 1.4x,
+    ) {
+        text("Two skins, one surface", font_size: 1.375rem, font_weight: 650, selectable: false)
+        row(w: .fill, pad: 10dp, gap: 8dp, align_y: .center, bg: $studio.status, radius: 6dp) {
+            text(project, w: 1fr, truncate: true, selectable: false)
+            text(f"{samples:.0} samples", color: $studio.muted, selectable: false)
+        }
+        grid(
+            w: .fill,
+            cols: [.fit, 1fr],
+            pad: 12dp,
+            gap: 10dp,
+            align_y: .center,
+            bg: $app.surface,
+            color: $app.ink,
+            radius: 8dp,
+        ) @theme(apply: light) {
+            text("Project name", selectable: false)
+            ProjectInput &project_name(value <=> project)
+            text("Samples", selectable: false)
+            SampleNumber &sample_count(value <=> samples)
+        }
     }
 }
