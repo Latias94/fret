@@ -4,12 +4,13 @@ mod pipeline;
 use bitflags::bitflags;
 use fret_render::Rect;
 
-#[cfg(any(test, feature = "test-support"))]
-use crate::layout::AnchorGeometry;
-
-#[cfg(any(test, feature = "test-support"))]
-use super::Layer;
-use crate::{AttrChannel, DirtyFlags, NodeId, UiTree, layout::ArrowLayout, tree::LayerProjection};
+use super::LayerStack;
+use crate::{
+    AttrChannel, DirtyFlags, NodeId, UiTree,
+    layout::{ArrowLayout, PlacementDependencies},
+    tree::LayerProjection,
+};
+use geometry::ReferenceClipping;
 
 pub use geometry::{
     FitPlan, FitStatus, FloatingEngine, GeometryInput, PlacementOutcome, PlacementStatus,
@@ -93,13 +94,6 @@ pub struct PlacedLayer {
     transform_origin: [f32; 2],
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct LayerFit {
-    plan: FitPlan,
-    pub(crate) constraints: PlacementConstraints,
-}
-
 /// Border-box constraints in the popup's local layout units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlacementConstraints {
@@ -107,16 +101,6 @@ pub struct PlacementConstraints {
     pub max: [Option<f32>; 2],
     /// Width requested by matching or raising the intrinsic width to the reference width.
     pub width: Option<f32>,
-}
-
-impl PlacementConstraints {
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn base(placement: Placement, viewport: Rect) -> Self {
-        Self {
-            max: placement.max_size(viewport),
-            width: None,
-        }
-    }
 }
 
 /// Physical side of the placement reference on which the layer opens.
@@ -333,7 +317,23 @@ impl UiTree {
     }
 
     pub(crate) fn geometric_anchor(&self, root: NodeId) -> Option<NodeId> {
-        self.layers.placement_dependencies(root)[2]
+        self.layers.placement_dependencies(root, None)[2]
+    }
+
+    pub(crate) fn positioned_layer_dependencies(
+        &self,
+    ) -> impl Iterator<Item = (NodeId, PlacementDependencies)> + '_ {
+        self.layers
+            .entries()
+            .filter(|entry| self.layers.entry_is_positioned(entry))
+            .map(|entry| {
+                let root = entry.layer.root;
+                (
+                    root,
+                    self.layers
+                        .entry_dependencies(entry, self.layer_mount(root)),
+                )
+            })
     }
 
     pub(crate) fn placement_measurement(&self, root: NodeId) -> Option<PlacementMeasurement> {
@@ -348,6 +348,18 @@ impl UiTree {
         if let Some(entry) = self.layers.open_layer_mut(root) {
             entry.measurement = Some(measurement);
         }
+    }
+
+    pub(crate) fn invalidate_layer_measurement(&mut self, root: NodeId) {
+        if let Some(entry) = self.layers.open_layer_mut(root) {
+            entry.measurement = None;
+        }
+    }
+
+    pub(crate) fn clear_layer_placement_metrics(&mut self, root: NodeId) -> bool {
+        self.layers
+            .open_layer_mut(root)
+            .is_some_and(|entry| entry.available_size.take().is_some())
     }
 
     pub(crate) fn retain_detached_placement(&self, root: NodeId) -> bool {
@@ -366,34 +378,33 @@ impl UiTree {
         let entry = self.layers.open_layer(root)?;
         let surface = entry.surface;
         let layer = entry.layer;
-        let portal = self.portal_positioning(root);
-        let panel = portal.map(|(host, _, _)| host.panel());
-        let overlay = portal.is_some_and(|(_, overlay, _)| overlay);
+        let dependencies = self
+            .layers
+            .entry_dependencies(entry, self.layer_mount(root));
+        let [_, panel, anchor, mount] = dependencies;
+        let overlay = self.layers.overlay_panel(root).is_some();
         let surface_view = self.placement_viewport(surface)?;
         let inner = if overlay {
             Some(self.local_content_bounds(panel?)?)
         } else {
             None
         };
-        let viewport = if let Some(panel) = panel.filter(|_| !overlay) {
+        let panel_local = panel.filter(|_| !overlay);
+        let viewport = if let Some(panel) = panel_local {
             let bounds = self.local_bounds(panel)?;
             Rect::new(0.0, 0.0, bounds.width, bounds.height)
-        } else if let Some(mount) = self.layer_mount(root).filter(|&mount| mount != root) {
+        } else if let Some(mount) = mount {
             surface_view.intersection(self.mount_interaction_bounds(mount)?)?
         } else {
             surface_view
         };
-        let domain = self
-            .portal_domain_hit(root)
-            .filter(|_| entry.floating.is_none());
-        let legacy = layer.position();
+        let explicit =
+            LayerStack::explicit_placement_target(layer, entry.floating, panel.is_some());
+        let domain = self.portal_domain_hit(root).filter(|_| explicit.is_none());
+        let target = explicit.or_else(|| anchor.map(PlacementTarget::Anchor));
         let unanchored =
-            overlay && entry.floating.is_none() && legacy.is_none() && domain.is_none();
-        let target = entry
-            .floating
-            .map(|spec| spec.target)
-            .or_else(|| legacy.map(|(target, _)| target))
-            .unwrap_or(PlacementTarget::Point([0.0; 2]));
+            overlay && target.is_none() && domain.is_none() && layer.placement.is_none();
+        let target = target.unwrap_or(PlacementTarget::Point([0.0; 2]));
         let mut input = GeometryInput::new(surface, target, viewport, [0.0; 2]);
         input.surface_viewport = Some(surface_view);
         input.rtl = matches!(
@@ -406,52 +417,44 @@ impl UiTree {
         } else {
             input.collision_to_surface = panel_projection;
         }
-        let reference = if portal.is_some_and(|(_, _, legacy_reference)| legacy_reference)
-            && entry.floating.is_none()
-        {
-            self.portal_placement(root)
-                .and_then(|(_, anchor)| anchor)
-                .map(|(rect, rtl)| (rect, rect.width, rtl))
-        } else if let PlacementTarget::Anchor(anchor) = target {
-            self.floating_anchor_geometry(
-                surface,
-                anchor,
-                viewport,
-                panel.filter(|_| !overlay),
-                &mut input,
-            )
-        } else if let Some(hit) = domain.filter(|_| overlay) {
+        let mut clipping = ReferenceClipping::default();
+        let reference = if let PlacementTarget::Anchor(anchor) = target {
+            self.floating_anchor_geometry(&mut input, anchor, &mut clipping)
+        } else if let Some(hit) = domain {
             hit.panel_rect().and_then(|rect| {
-                let bounds = panel_projection?.bounds(rect)?;
-                Some((
-                    bounds,
-                    rect.width,
-                    self.resolved_layout_direction(panel?).is_rtl(),
-                ))
+                let bounds = if overlay {
+                    panel_projection?.bounds(rect)?
+                } else {
+                    rect
+                };
+                Some((bounds, self.resolved_layout_direction(panel?).is_rtl()))
             })
         } else {
             None
         };
-        if let Some((bounds, width, rtl)) = reference {
+        if let Some((bounds, rtl)) = reference {
             input.reference = Some(bounds);
-            input.reference_layout_width = Some(width);
+            input.reference_layout_width = geometry::measured_reference_width(&input, bounds.width);
             input.rtl = rtl;
         }
-        let anchor = self.geometric_anchor(root);
         let reference_required = anchor.is_some() || domain.is_some();
         let projectable = panel.is_none_or(|_| panel_projection.is_some())
             && (!reference_required || reference.is_some())
-            && [panel, anchor]
+            && dependencies
                 .into_iter()
                 .flatten()
-                .all(|node| self.placement_dependency_settled(node));
+                .all(|node| node == root || self.placement_dependency_settled(node));
         let mut pipeline = if let Some(spec) = entry.floating {
             input.placement = spec.placement;
             spec.pipeline
                 .for_floating(spec.placement, layer.placement_size)
-        } else if let Some((target, rule)) = legacy {
+        } else if !unanchored {
             let anchored = reference_required || matches!(target, PlacementTarget::Rect(_));
-            PlacementPipeline::from_legacy_placement(rule, layer.placement_size, anchored)
+            PlacementPipeline::from_legacy_placement(
+                layer.placement.unwrap_or_default(),
+                layer.placement_size,
+                anchored,
+            )
         } else {
             PlacementPipeline::default()
         };
@@ -468,6 +471,7 @@ impl UiTree {
             unanchored,
             allow_fit,
             projectable,
+            clipping,
             panel_rtl: panel.is_some_and(|panel| self.resolved_layout_direction(panel).is_rtl()),
         })
     }
@@ -479,33 +483,48 @@ impl UiTree {
 
     fn floating_anchor_geometry(
         &self,
-        surface: NodeId,
-        anchor: NodeId,
-        viewport: Rect,
-        panel: Option<NodeId>,
         input: &mut GeometryInput,
-    ) -> Option<(Rect, f32, bool)> {
-        if !self.anchor_presents_on(surface, anchor) || !self.is_available(anchor) {
+        anchor: NodeId,
+        clipping: &mut ReferenceClipping,
+    ) -> Option<(Rect, bool)> {
+        if !self.anchor_presents_on(input.surface, anchor) || !self.is_available(anchor) {
             return None;
         }
         let rtl = self.resolved_layout_direction(anchor).is_rtl();
-        if let Some(panel) = panel {
+        if let Some(panel) = input.collision_to_surface {
             let bounds = self.local_bounds(anchor)?;
-            let inverse = self.world_homography(panel)?.inverse()?;
+            let inverse = panel.inverse()?;
             let to_panel = inverse.compose(self.world_homography(anchor)?);
-            let bounds = to_panel.bounds(Rect::new(0.0, 0.0, bounds.width, bounds.height))?;
-            return Some((bounds, bounds.width, rtl));
+            let local = Rect::new(0.0, 0.0, bounds.width, bounds.height);
+            let bounds = if local.width == 0.0 && local.height == 0.0 {
+                let [x, y] = to_panel.point([0.0; 2])?;
+                Rect::new(x, y, 0.0, 0.0)
+            } else {
+                to_panel.bounds(local)?
+            };
+            input.reference_clip = input
+                .surface_viewport
+                .and_then(|view| inverse.bounds(view))
+                .and_then(|view| view.intersection(input.viewport))
+                .and_then(|view| self.clip_in_plane(anchor, view, Some(inverse.into())));
+            input.visible_reference = input
+                .reference_clip
+                .and_then(|clip| geometry::overlap(bounds, clip));
+            clipping.empty = input.reference_clip.is_none();
+            return Some((bounds, rtl));
         }
         let layout = self.bounds(anchor)?;
-        let bounds = self.visual_bounds(anchor)?;
-        input.visible_reference = self.visible_anchor_rect(anchor, layout, viewport);
-        input.reference_clip = self.clip_in_surface(anchor);
-        let width = if input.local_to_collision.is_some() {
-            layout.width
+        let bounds = if layout.width == 0.0 && layout.height == 0.0 {
+            let [x, y] = self.world_space(anchor)?.point([0.0; 2])?;
+            Rect::new(x, y, 0.0, 0.0)
         } else {
-            bounds.width
+            self.visual_bounds(anchor)?
         };
-        Some((bounds, width, rtl))
+        input.visible_reference = self.visible_anchor_rect(anchor, layout, input.viewport);
+        input.reference_clip = self.clip_in_plane(anchor, input.viewport, None);
+        clipping.empty = input.reference_clip.is_none();
+        clipping.hidden = input.visible_reference.is_none();
+        Some((bounds, rtl))
     }
 
     pub(crate) fn settle_layer_geometry(
@@ -518,17 +537,30 @@ impl UiTree {
         let Some(bounds) = self.local_bounds(root) else {
             return self.clear_overlay_placement(root, PlacementStatus::Unprojectable);
         };
-        let placed = if let Some(plan) = plan {
-            FloatingEngine::finish(&plan, size).placed()
-        } else {
-            geometry
-                .filter(|geometry| geometry.unanchored)
-                .and_then(|geometry| geometry.place_at_panel_start(size))
-        };
+        let placed = geometry.and_then(|geometry| geometry.place(plan, size));
         if let Some(placed) = placed {
             return self.publish_overlay_placement(root, placed, placed.projection(bounds));
         }
         self.clear_overlay_placement(root, PlacementStatus::Unprojectable)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_clean_placement(&mut self, root: NodeId, placed: Option<PlacedLayer>) {
+        self.write_placement_status(
+            root,
+            placed.map_or(PlacementStatus::Unprojectable, PlacementStatus::Placed),
+        );
+        if let Some((placed, bounds)) = placed.zip(self.local_bounds(root)) {
+            self.layer_projections
+                .insert(root, placed.projection(bounds));
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn write_placement_status(&mut self, root: NodeId, status: PlacementStatus) {
+        if let Some(entry) = self.layers.open_layer_mut(root) {
+            entry.placement = status;
+        }
     }
 
     pub(crate) fn publish_overlay_placement(
@@ -545,6 +577,8 @@ impl UiTree {
                 PlacementStatus::Placed(previous) => Some(previous),
                 _ => None,
             };
+        let metrics_changed =
+            entry.available_size.replace(placed.available_size) != Some(placed.available_size);
         self.set_layer_projection(root, Some(projection));
         if previous.map(|placed| (placed.side, placed.align)) != Some((placed.side, placed.align)) {
             for (key, value) in [
@@ -557,7 +591,7 @@ impl UiTree {
         if previous.is_none() {
             self.start_deferred_animation(root);
         }
-        previous.map(|placed| placed.available_size) != Some(placed.available_size)
+        metrics_changed
     }
 
     pub(crate) fn clear_overlay_placement(
@@ -570,6 +604,8 @@ impl UiTree {
         };
         let modal = entry.layer.kind == super::LayerKind::Modal;
         let previous = std::mem::replace(&mut entry.placement, status);
+        let metrics_changed =
+            status != PlacementStatus::Pending && entry.available_size.take().is_some();
         let fallback = if modal && status == PlacementStatus::Unprojectable {
             self.modal_placement_fallback(root)
         } else {
@@ -584,7 +620,7 @@ impl UiTree {
             self.set_state_attr(root, AttrChannel::PLACEMENT, "data-align", None);
             self.mark_dirty(root, DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y);
         }
-        matches!(previous, PlacementStatus::Placed(_))
+        metrics_changed
     }
 
     fn modal_placement_fallback(&self, root: NodeId) -> Option<LayerProjection> {
@@ -639,6 +675,7 @@ pub(crate) struct LayerGeometry {
     unanchored: bool,
     allow_fit: bool,
     projectable: bool,
+    clipping: ReferenceClipping,
     panel_rtl: bool,
 }
 
@@ -655,8 +692,13 @@ impl LayerGeometry {
     }
 
     pub(crate) fn plan(self, size: [f32; 2]) -> Option<FitPlan> {
-        (self.projectable && !self.unanchored)
-            .then(|| FloatingEngine::resolve(self.sized_input(size), &self.pipeline))
+        (self.projectable && !self.unanchored).then(|| {
+            FloatingEngine::resolve_with_clipping(
+                self.sized_input(size),
+                &self.pipeline,
+                self.clipping,
+            )
+        })
     }
 
     pub(crate) fn constraints(
@@ -687,58 +729,15 @@ impl LayerGeometry {
         input.target = PlacementTarget::Point(input.local_origin);
         FloatingEngine::place_at_local_origin(input, [inner.width, inner.height]).placed()
     }
-}
 
-#[cfg(any(test, feature = "test-support"))]
-impl LayerFit {
-    pub(crate) fn resolve(
-        surface: NodeId,
-        layer: Layer,
-        viewport: Rect,
-        natural: [f32; 2],
-        point_rtl: bool,
-        anchor_geometry: impl FnOnce(NodeId) -> Option<AnchorGeometry>,
-    ) -> Option<Self> {
-        let anchor = match layer.position()?.0 {
-            PlacementTarget::Anchor(anchor) => Some(anchor_geometry(anchor)?),
-            _ => None,
-        };
-        Self::resolve_geometry(surface, layer, viewport, natural, point_rtl, anchor)
-    }
-
-    fn resolve_geometry(
-        surface: NodeId,
-        layer: Layer,
-        viewport: Rect,
-        natural: [f32; 2],
-        point_rtl: bool,
-        anchor: Option<AnchorGeometry>,
-    ) -> Option<Self> {
-        let (target, rule) = layer.position()?;
-        if anchor.is_none() && matches!(target, PlacementTarget::Anchor(_)) {
-            return None;
-        }
-        let mut input = GeometryInput::new(surface, target, viewport, natural);
-        if let Some(anchor) = &anchor {
-            input.reference = Some(anchor.bounds);
-            input.reference_layout_width = Some(anchor.unclipped_width);
-            input.rtl = anchor.rtl;
+    pub(crate) fn place(self, plan: Option<FitPlan>, size: [f32; 2]) -> Option<PlacedLayer> {
+        if let Some(plan) = plan {
+            FloatingEngine::finish(&plan, size).placed()
+        } else if self.unanchored {
+            self.place_at_panel_start(size)
         } else {
-            input.rtl =
-                matches!(target, PlacementTarget::Rect(_) | PlacementTarget::Point(_)) && point_rtl;
+            None
         }
-        let anchored = anchor.is_some() || matches!(target, PlacementTarget::Rect(_));
-        let pipeline =
-            PlacementPipeline::from_legacy_placement(rule, layer.placement_size, anchored);
-        let plan = FloatingEngine::resolve(input, &pipeline);
-        Some(Self {
-            constraints: plan.constraints(),
-            plan,
-        })
-    }
-
-    pub(crate) fn place(self, size: [f32; 2]) -> PlacementOutcome {
-        FloatingEngine::finish(&self.plan, size)
     }
 }
 

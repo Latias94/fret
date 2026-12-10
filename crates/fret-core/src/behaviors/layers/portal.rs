@@ -3,7 +3,7 @@ use std::sync::{Arc, Weak};
 use fret_render::{ClipBox, Homography2d, Rect};
 
 use super::{
-    FloatingSpec, Layer, LayerKind, OpenPresentation, PlacementStatus, PlacementTarget,
+    FloatingSpec, Layer, LayerKind, OpenLayer, OpenPresentation, PlacementStatus, PlacementTarget,
     PresentationSource, authored_within,
 };
 use crate::{NodeId, OccupantId, SeatId, TreeError, UiTree, UiValue, spatial::TransformSpace};
@@ -145,7 +145,6 @@ pub(super) struct Presentation {
     pub(super) opener: Option<OccupantId>,
     pub(super) hit: Option<DomainHit>,
     pub(super) overlay: bool,
-    pub(super) legacy_reference: bool,
 }
 
 impl Presentation {
@@ -155,7 +154,6 @@ impl Presentation {
             opener: None,
             hit: None,
             overlay,
-            legacy_reference: false,
         }
     }
 
@@ -352,14 +350,21 @@ impl UiTree {
     }
 
     pub(crate) fn portal_is_live(&self, root: NodeId) -> bool {
+        !self.layers.portals.contains_key(&root)
+            || self
+                .layers
+                .open_layer(root)
+                .is_some_and(|entry| self.portal_entry_is_live(entry))
+    }
+
+    pub(super) fn portal_entry_is_live(&self, entry: &OpenLayer) -> bool {
+        let root = entry.layer.root;
         self.layers.portals.get(&root).is_none_or(|portal| {
-            let Some(entry) = self.layers.open_layer(root) else {
-                return false;
-            };
             let anchored = entry.layer.anchor.is_some();
+            let [_, _, anchor, _] = self.layers.entry_dependencies(entry, None);
             portal.is_live(self)
                 && entry.seat.is_some_and(|seat| self.is_seat_stamp_live(seat))
-                && self.geometric_anchor(root).is_none_or(|anchor| {
+                && anchor.is_none_or(|anchor| {
                     self.is_available(anchor) && portal.host.admits(self, anchor)
                 })
                 && portal.host.admits(self, root)
@@ -384,14 +389,6 @@ impl UiTree {
         {
             self.retire_detached_layers(None);
         }
-    }
-
-    pub(in crate::behaviors) fn portal_positioning(
-        &self,
-        root: NodeId,
-    ) -> Option<(PortalHost, bool, bool)> {
-        let portal = self.layers.portals.get(&root)?;
-        Some((portal.host, portal.overlay, portal.legacy_reference))
     }
 
     pub(crate) fn portal_space(&self, root: NodeId) -> Option<(TransformSpace, Option<ClipBox>)> {
@@ -446,10 +443,8 @@ impl UiTree {
             })
     }
 
-    pub(in crate::behaviors) fn portal_placement(
-        &self,
-        root: NodeId,
-    ) -> Option<(Rect, Option<(Rect, bool)>)> {
+    #[cfg(test)]
+    fn portal_placement(&self, root: NodeId) -> Option<(Rect, Option<(Rect, bool)>)> {
         let portal = self.layers.portals.get(&root)?;
         let panel = portal.host.panel();
         let bounds = self.local_bounds(panel)?;

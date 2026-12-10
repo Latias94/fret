@@ -119,6 +119,13 @@ pub struct FitPlan {
     available_size: [f32; 2],
     constraints: PlacementConstraints,
     fit_status: FitStatus,
+    clipping: ReferenceClipping,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ReferenceClipping {
+    pub(super) empty: bool,
+    pub(super) hidden: bool,
 }
 
 impl FitPlan {
@@ -164,17 +171,6 @@ impl PlacementOutcome {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn projection(self, layout: Rect) -> crate::tree::LayerProjection {
-        self.placed().map_or(
-            crate::tree::LayerProjection {
-                offset: [0.0; 2],
-                origin: [0.5; 2],
-            },
-            |placed| placed.projection(layout),
-        )
-    }
-
     fn from_placed(placed: Option<PlacedLayer>) -> Self {
         Self {
             status: placed.map_or(PlacementStatus::Unprojectable, PlacementStatus::Placed),
@@ -204,7 +200,15 @@ impl FloatingEngine {
     }
 
     /// Selects an attachment with the natural size and returns local measurement constraints.
-    pub fn resolve(mut input: GeometryInput, pipeline: &PlacementPipeline) -> FitPlan {
+    pub fn resolve(input: GeometryInput, pipeline: &PlacementPipeline) -> FitPlan {
+        Self::resolve_with_clipping(input, pipeline, ReferenceClipping::default())
+    }
+
+    pub(super) fn resolve_with_clipping(
+        mut input: GeometryInput,
+        pipeline: &PlacementPipeline,
+        clipping: ReferenceClipping,
+    ) -> FitPlan {
         input.viewport = clean_rect(input.viewport);
         input.target = clean_target(input.target);
         input.natural_local = cap_size(input.natural_local, [None; 2]);
@@ -224,6 +228,9 @@ impl FloatingEngine {
         let [inline, block] = pipeline.reference_offset;
         let offset = [if input.rtl { -inline } else { inline }, block];
         let visible = raw.and_then(|raw| {
+            if clipping.empty || clipping.hidden {
+                return None;
+            }
             input.visible_reference.map(clean_rect).or_else(|| {
                 if legacy {
                     None
@@ -282,6 +289,7 @@ impl FloatingEngine {
             available_size,
             constraints,
             fit_status,
+            clipping,
         }
     }
 
@@ -424,13 +432,16 @@ impl FitPlan {
         let visibility = if pipeline.stages.contains(Stage::HIDE) {
             let clip = reference_clip(input);
             PlacementVisibility {
-                reference_hidden: input
-                    .reference
-                    .is_none_or(|reference| overlap(reference, clip).is_none()),
-                escaped: quad.map_or_else(
-                    || overlap(bounds, clip).is_none(),
-                    |quad| !quad.intersects(clip, local),
-                ),
+                reference_hidden: self.clipping.empty
+                    || self.clipping.hidden
+                    || input
+                        .reference
+                        .is_none_or(|reference| overlap(reference, clip).is_none()),
+                escaped: self.clipping.empty
+                    || quad.map_or_else(
+                        || overlap(bounds, clip).is_none(),
+                        |quad| !quad.intersects(clip, local),
+                    ),
             }
         } else {
             PlacementVisibility::default()
@@ -916,12 +927,21 @@ fn reference_width(input: &GeometryInput, axes: Option<FitAxes>) -> Option<f32> 
     input
         .reference_layout_width
         .map(|width| finite(width).max(0.0))
-        .or_else(|| match (input.target, axes?) {
-            (PlacementTarget::Rect(rect), [(0, scale), _]) => {
-                Some(local_length(finite(rect.width).max(0.0), scale))
-            }
+        .or_else(|| match input.target {
+            PlacementTarget::Rect(rect) => collision_width_in_layout(rect.width, axes),
             _ => None,
         })
+}
+
+pub(super) fn measured_reference_width(input: &GeometryInput, width: f32) -> Option<f32> {
+    collision_width_in_layout(width, measurement_axes(input))
+}
+
+fn collision_width_in_layout(width: f32, axes: Option<FitAxes>) -> Option<f32> {
+    let [(0, scale), _] = axes? else {
+        return None;
+    };
+    Some(local_length(finite(width).max(0.0), scale))
 }
 
 fn local_length(length: f32, scale: f64) -> f32 {
@@ -953,7 +973,7 @@ fn fit_axes(transform: Homography2d) -> Option<FitAxes> {
         .then_some(axes)
 }
 
-fn overlap(subject: Rect, clip: Rect) -> Option<Rect> {
+pub(super) fn overlap(subject: Rect, clip: Rect) -> Option<Rect> {
     let subject_axes = rect_axes(subject);
     let clip_axes = rect_axes(clip);
     let closed = subject.width == 0.0 || subject.height == 0.0;

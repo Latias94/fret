@@ -190,6 +190,7 @@ pub(super) struct OpenLayer {
     pub(super) floating: Option<FloatingSpec>,
     pub(super) measurement: Option<PlacementMeasurement>,
     pub(super) placement: PlacementStatus,
+    pub(super) available_size: Option<[f32; 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -346,13 +347,7 @@ impl LayerStack {
 
     accessors! {
         pub(crate) fn len(&self) -> usize = self.open.len();
-        #[cfg(any(test, feature = "test-support"))]
-        pub(crate) fn entry(&self, index: usize) -> (NodeId, Layer) = (self.open[index].surface, self.open[index].layer);
-        #[cfg(any(test, feature = "test-support"))]
-        pub(crate) fn placement(&self, root: NodeId) -> Option<(NodeId, Placement)> = {
-            let entry = self.open_layer(root)?;
-            Some((entry.surface, entry.layer.position()?.1))
-        };
+        pub(super) fn entries(&self) -> impl Iterator<Item = &OpenLayer> + '_ = self.open.iter();
         pub(super) fn open_layer(&self, root: NodeId) -> Option<&OpenLayer> = self.open.iter().find(|entry| entry.layer.root == root);
         pub(super) fn return_target(&self, tree: &UiTree, root: NodeId, seat: SeatId) -> Option<NodeId> =
             self.open_layer(root)?.return_focus.iter().find(|focus| focus.seat == seat)?.live_target(tree);
@@ -382,6 +377,8 @@ impl LayerStack {
             self.is_closed(root) || self.is_positioned(root);
         pub(crate) fn is_positioned(&self, root: NodeId) -> bool = self.portals.contains_key(&root)
             || self.open_layer(root).is_some_and(|entry| entry.layer.position().is_some() || entry.floating.is_some());
+        pub(super) fn entry_is_positioned(&self, entry: &OpenLayer) -> bool =
+            entry.floating.is_some() || entry.layer.position().is_some() || self.portals.contains_key(&entry.layer.root);
         pub(crate) fn overlay_panel(&self, root: NodeId) -> Option<NodeId> = {
             let portal = self.portals.get(&root)?;
             portal.overlay.then_some(portal.host.panel())
@@ -843,10 +840,11 @@ impl UiTree {
             .collect();
         let presentation_parent = self.state_parent(root);
         let positioned = self.layers.is_positioned(root);
+        self.request_placement_refresh(surface);
         let OpenLayer {
             layer,
             return_focus,
-            placement,
+            available_size,
             menu_group,
             ..
         } = self.layers.open.remove(index);
@@ -858,8 +856,8 @@ impl UiTree {
             scope.overlays -= 1;
         }
         self.layers.roots.insert(root, None);
-        if matches!(placement, PlacementStatus::Placed(_)) {
-            self.publish_placement_metrics_change();
+        if available_size.is_some() {
+            self.publish_placement_metrics_change(surface);
         }
         self.clear_state_attr_channel(root, AttrChannel::PLACEMENT);
         if let std::collections::hash_map::Entry::Occupied(mut roots) =
@@ -1662,6 +1660,24 @@ impl UiTree {
     }
 
     pub(crate) fn retire_detached_layers(&mut self, changed_subtree: Option<NodeId>) {
+        self.retire_detached_layers_matching(changed_subtree, |_, _| true, true);
+    }
+
+    pub(crate) fn retire_invalid_layer_sources(
+        &mut self,
+        includes: impl Fn(&Self, NodeId) -> bool,
+    ) {
+        if !self.layers.portals.is_empty() || !self.layers.world_overlay_hosts.is_empty() {
+            self.retire_detached_layers_matching(None, includes, false);
+        }
+    }
+
+    pub(crate) fn retire_detached_layers_matching(
+        &mut self,
+        changed_subtree: Option<NodeId>,
+        includes: impl Fn(&Self, NodeId) -> bool,
+        check_detached: bool,
+    ) {
         let check_world_host = !self.layers.world_overlay_hosts.is_empty();
         let detached: SmallVec<[_; 4]> = self
             .layers
@@ -1669,18 +1685,20 @@ impl UiTree {
             .iter()
             .filter(|entry| {
                 check_world_host
-                    || entry.layer.hide_when_detached
+                    || check_detached && entry.layer.hide_when_detached
                     || self.layers.portals.contains_key(&entry.layer.root)
             })
+            .filter(|entry| includes(self, entry.surface))
             .filter(|entry| changed_subtree.is_some() || !self.layer_is_retiring(entry.layer.root))
             .filter(|entry| self.exit_snapshot_portal_space(entry.layer.root).is_none())
             .filter_map(|entry| {
                 if !self.open_layer_stays_in_overlay_host(entry.surface, entry.layer)
-                    || !self.portal_is_live(entry.layer.root)
+                    || !self.portal_entry_is_live(entry)
                 {
                     return Some(entry.layer.root);
                 }
-                if !entry.layer.hide_when_detached
+                if !check_detached
+                    || !entry.layer.hide_when_detached
                     || entry.layer.kind == LayerKind::Modal
                         && self.portal_parent(entry.layer.root).is_some()
                 {
@@ -1693,11 +1711,9 @@ impl UiTree {
                                 || !self.anchor_presents_on(entry.surface, opener.node)
                         });
                 let check_visibility = changed_subtree.is_none()
-                    && (entry.measurement.is_some()
-                        || !self.layers.is_positioned(entry.layer.root));
-                let anchor = self
-                    .geometric_anchor(entry.layer.root)
-                    .or(entry.layer.placement_anchor());
+                    && (entry.measurement.is_some() || !self.layers.entry_is_positioned(entry));
+                let [_, _, anchor, _] = self.layers.entry_dependencies(entry, None);
+                let anchor = anchor.or(entry.layer.placement_anchor());
                 let lost_anchor = anchor.is_some_and(|anchor| {
                     if check_visibility {
                         self.visible_anchor_bounds(entry.surface, anchor).is_none()
@@ -1739,6 +1755,18 @@ impl UiTree {
     }
 
     fn close_layer_set(
+        &mut self,
+        closing: SmallVec<[NodeId; 4]>,
+        editing: LayerClose,
+        normal_exit: Option<NodeId>,
+        keep_visible: Option<NodeId>,
+    ) -> LayerRecoveries {
+        self.with_layout_publication(|tree| {
+            tree.close_layer_set_inner(closing, editing, normal_exit, keep_visible)
+        })
+    }
+
+    fn close_layer_set_inner(
         &mut self,
         mut closing: SmallVec<[NodeId; 4]>,
         editing: LayerClose,

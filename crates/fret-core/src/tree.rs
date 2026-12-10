@@ -1058,6 +1058,7 @@ impl UiTree {
         pub(crate) fn set_bounds(&mut self, id: NodeId, rect: Rect) -> () = {
             let local = self.relative_bounds(id, rect);
             if self.write_local_bounds(id, local) {
+                self.request_placement_refresh(id);
                 self.dirty_visuals = true;
                 self.layout.dirty_surface(id, &self.layers);
                 self.invalidate_pointer_geometry();
@@ -1853,6 +1854,9 @@ impl UiTree {
             {
                 self.mark_semantics(id);
             }
+            if flags.contains(Dirty::STYLE | Dirty::LAYOUT) {
+                self.invalidate_authored_direction(id);
+            }
             self.layout.invalidate(id, flags);
             if flags.contains(DirtyFlags::HIT) {
                 self.invalidate_pointer_geometry();
@@ -2430,7 +2434,7 @@ impl UiTree {
         changed
     }
 
-    fn publish_spatial_change(&mut self, id: NodeId) {
+    pub(crate) fn publish_spatial_change(&mut self, id: NodeId) {
         self.invalidate_affines();
         self.mark_semantic_geometry(id);
         self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);

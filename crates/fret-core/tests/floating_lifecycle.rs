@@ -5,15 +5,15 @@ use std::sync::Arc;
 use allocation_counter::measure;
 use fret_core::behaviors::scope::ScopeRecord;
 use fret_core::behaviors::{
-    Animation, DismissAttempt, DismissReason, FloatingSpec, Layer, LayerKind, OpenPresentation,
-    OpeningId, OutsidePressPolicy, Placement, PlacementPipeline, PlacementSize, PlacementStatus,
-    PlacementStep, PlacementTarget, PortalClip, PortalHost, PortalModal, PresentationDestination,
-    PresentationSource, PresentationUpdate,
+    Animation, Curve, DismissAttempt, DismissReason, FloatingSpec, Layer, LayerKind,
+    OpenPresentation, OpeningId, OutsidePressPolicy, Placement, PlacementPipeline, PlacementSize,
+    PlacementStatus, PlacementStep, PlacementTarget, PortalClip, PortalHost, PortalModal,
+    PresentationDestination, PresentationSource, PresentationUpdate, TransitionSpec,
 };
 use fret_core::input::PointerPhase;
 use fret_core::layout::{
     AnchorPlacement, AnchorPlacementSpec, AxisSizing, ContainerTopology, LayoutPass, Length,
-    RootSizing, ViewportMetrics,
+    Overflow, Position, RootSizing, ViewportMetrics,
 };
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::SemanticsFlags;
@@ -29,6 +29,10 @@ const VIEW: [f32; 2] = [240.0, 180.0];
 
 fn pass<'a>(surface: NodeId) -> LayoutPass<'a> {
     LayoutPass::new(ViewportMetrics::new(VIEW)).for_root(surface, RootSizing::Surface)
+}
+
+fn full_pass() -> LayoutPass<'static> {
+    LayoutPass::new(ViewportMetrics::new(VIEW))
 }
 
 fn fixed([x, y, width, height]: [f32; 4]) -> NodeStyle {
@@ -77,6 +81,60 @@ fn floating(target: NodeId) -> FloatingSpec {
         PlacementTarget::Anchor(target),
         AnchorPlacement::BottomStart,
     )
+}
+
+fn floating_layer(surface: NodeId, layer: Layer, spec: FloatingSpec) -> OpenPresentation<'static> {
+    let mut request = OpenPresentation::surface(surface, layer);
+    request.floating = Some(spec);
+    request
+}
+
+fn positioned_layer(root: NodeId, kind: LayerKind, target: PlacementTarget) -> Layer {
+    Layer::new(root, kind).with(|layer| layer.placement_target = Some(target))
+}
+
+fn match_width(rect: Rect) -> FloatingSpec {
+    let mut spec = FloatingSpec::new(PlacementTarget::Rect(rect), AnchorPlacement::BottomStart);
+    spec.pipeline = PlacementPipeline::try_from_steps(&[PlacementStep::Size(
+        PlacementSize::MATCH_ANCHOR_WIDTH,
+    )])
+    .unwrap();
+    spec
+}
+
+fn matched_popup(tree: &mut UiTree, surface: NodeId) -> (NodeId, OpeningId) {
+    let popup = child(tree, surface, [0.0, 0.0, 17.0, 12.0]);
+    let opening = tree
+        .open_presentation(floating_layer(
+            surface,
+            Layer::new(popup, LayerKind::Persistent),
+            match_width(Rect::new(20.0, 20.0, 30.0, 10.0)),
+        ))
+        .unwrap();
+    (popup, opening)
+}
+
+fn set_matched_reference(tree: &mut UiTree, opening: OpeningId, rect: Rect) {
+    tree.update_presentation(
+        opening,
+        PresentationUpdate {
+            floating: Some(Some(match_width(rect))),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+fn anchored_popup(tree: &mut UiTree, surface: NodeId) -> (NodeId, NodeId) {
+    let anchor = child(tree, surface, [20.0, 20.0, 30.0, 10.0]);
+    let popup = child(tree, surface, [0.0, 0.0, 16.0, 12.0]);
+    tree.open_presentation(floating_layer(
+        surface,
+        Layer::new(popup, LayerKind::Persistent),
+        floating(anchor),
+    ))
+    .unwrap();
+    (anchor, popup)
 }
 
 fn move_node(tree: &mut UiTree, node: NodeId, translate: [f32; 2]) {
@@ -130,6 +188,681 @@ fn paint_fills(tree: &UiTree, surface: NodeId, fill: Color) -> usize {
         .iter()
         .filter(|command| matches!(command, DrawCmd::SdfQuad { fill: color, .. } if *color == fill))
         .count()
+}
+
+#[test]
+fn warmed_overlay_remeasures_on_a_fresh_thread() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let (popup, opening) = matched_popup(&mut tree, root);
+    tree.layout(full_pass());
+    assert_eq!(tree.local_bounds(popup).unwrap().width, 30.0);
+
+    std::thread::spawn(move || {
+        set_matched_reference(&mut tree, opening, Rect::new(20.0, 20.0, 60.0, 10.0));
+        tree.layout(full_pass());
+        assert_eq!(tree.local_bounds(popup).unwrap().width, 60.0);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn unscoped_layout_requests_remeasurement_but_translation_reuses_measurement() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let (popup, opening) = matched_popup(&mut tree, root);
+    tree.layout(full_pass());
+    assert!(!tree.needs_layout(&full_pass()));
+    assert_eq!(tree.local_bounds(popup).unwrap().width, 30.0);
+
+    tree.track_layout_solves(true);
+    set_matched_reference(&mut tree, opening, Rect::new(20.0, 20.0, 60.0, 10.0));
+    assert!(tree.needs_layout(&full_pass()));
+    tree.reconcile_pointer_hover(root);
+    assert!(tree.needs_layout(&full_pass()));
+    assert_eq!(tree.layout_solve_count(), 0);
+    tree.layout(full_pass());
+    assert!(tree.layout_root_solve_count(popup) > 0);
+    assert_eq!(tree.local_bounds(popup).unwrap().width, 60.0);
+
+    tree.track_layout_solves(true);
+    set_matched_reference(&mut tree, opening, Rect::new(26.0, 24.0, 60.0, 10.0));
+    tree.reconcile_pointer_hover(root);
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(26.0, 34.0, 60.0, 12.0))
+    );
+    tree.layout(full_pass());
+    assert_eq!(tree.layout_solve_count(), 0);
+    assert!(!tree.needs_layout(&full_pass()));
+}
+
+#[test]
+fn width_only_remeasure_advances_settlement_without_publishing_new_metrics() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let (popup, opening) = matched_popup(&mut tree, root);
+    tree.layout(full_pass());
+    let before = tree.layer_placement(popup).unwrap();
+    assert_eq!(before.bounds.width, 30.0);
+    assert_eq!(before.available_size, [220.0, 150.0]);
+    let settled = tree.settled_layout_revision();
+    let metrics = tree.placement_metrics_revision();
+
+    set_matched_reference(&mut tree, opening, Rect::new(20.0, 20.0, 60.0, 10.0));
+    tree.layout(full_pass());
+    let after = tree.layer_placement(popup).unwrap();
+    assert_eq!(after.bounds.width, 60.0);
+    assert_eq!(after.available_size, before.available_size);
+    assert!(tree.settled_layout_revision() > settled);
+    assert_eq!(tree.placement_metrics_revision(), metrics);
+}
+
+#[test]
+fn placement_metrics_from_layout_feedback_do_not_rearm_feedback() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let (anchor, popup) = anchored_popup(&mut tree, root);
+    tree.layout(full_pass());
+    let before = tree.layer_placement(popup).unwrap().available_size;
+    let settled = tree.settled_layout_revision();
+    let metrics = tree.placement_metrics_revision();
+    let feedback = tree.layout_feedback_revision();
+
+    tree.with_layout_feedback(|tree| move_node(tree, anchor, [0.0, 12.0]));
+    tree.layout(full_pass());
+    let updated = tree.layer_placement(popup).unwrap().available_size;
+    assert_eq!(updated, [before[0], before[1] - 12.0]);
+    assert!(tree.settled_layout_revision() > settled);
+    assert_eq!(tree.placement_metrics_revision(), metrics + 1);
+    assert_eq!(tree.layout_feedback_revision(), feedback);
+
+    move_node(&mut tree, anchor, [0.0, 20.0]);
+    tree.layout(full_pass());
+    assert_eq!(
+        tree.layer_placement(popup).unwrap().available_size,
+        [before[0], before[1] - 20.0]
+    );
+    assert!(tree.layout_feedback_revision() > feedback);
+}
+
+#[test]
+fn manual_anchor_bounds_refresh_placement_during_hover_reconciliation() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let (anchor, popup) = anchored_popup(&mut tree, root);
+    tree.layout(full_pass());
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(20.0, 30.0, 16.0, 12.0))
+    );
+    tree.track_layout_solves(true);
+
+    tree.node_mut(anchor)
+        .unwrap()
+        .set_bounds(Rect::new(48.0, 36.0, 30.0, 10.0))
+        .unwrap();
+    tree.reconcile_pointer_hover(root);
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(48.0, 46.0, 16.0, 12.0))
+    );
+    assert_eq!(tree.layout_solve_count(), 0);
+}
+
+#[test]
+fn flip_samples_refresh_an_overlay_anchored_to_the_animated_node() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let (anchor, popup) = anchored_popup(&mut tree, root);
+    tree.layout(full_pass());
+    tree.set_layout_transition(
+        anchor,
+        Some(TransitionSpec {
+            duration: 1.0,
+            curve: Curve::Linear,
+        }),
+    );
+    tree.node_mut(anchor)
+        .unwrap()
+        .set_style(fixed([60.0, 20.0, 30.0, 10.0]))
+        .unwrap();
+    tree.layout(full_pass());
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(20.0, 30.0, 16.0, 12.0))
+    );
+    tree.track_layout_solves(true);
+
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(
+        tree.visual_bounds(anchor),
+        Some(Rect::new(40.0, 20.0, 30.0, 10.0))
+    );
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(40.0, 30.0, 16.0, 12.0))
+    );
+    assert_eq!(tree.layout_solve_count(), 0);
+}
+
+#[test]
+fn mount_clipped_popover_follows_its_persistent_layer_in_the_same_pass() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let anchor = child(&mut tree, root, [20.0, 20.0, 20.0, 10.0]);
+    let persistent = child(&mut tree, root, [0.0, 0.0, 100.0, 80.0]);
+    let mount = child(&mut tree, persistent, [10.0, 8.0, 60.0, 40.0]);
+    let popup = child(&mut tree, mount, [0.0, 0.0, 20.0, 12.0]);
+    let lifetime = Arc::new(());
+    tree.set_mount_interaction_limits(mount, Arc::downgrade(&lifetime), 2, 0)
+        .unwrap();
+    tree.open_presentation(floating_layer(
+        root,
+        Layer::new(persistent, LayerKind::Persistent),
+        floating(anchor),
+    ))
+    .unwrap();
+    tree.layout(full_pass());
+    tree.open_presentation(floating_layer(
+        root,
+        Layer::new(popup, LayerKind::Popover),
+        FloatingSpec::new(PlacementTarget::ViewportCenter, AnchorPlacement::Bottom),
+    ))
+    .unwrap();
+    tree.layout(full_pass());
+    let paint: Vec<_> = tree
+        .layers()
+        .paint_order()
+        .map(|layer| layer.root)
+        .collect();
+    assert_eq!(paint, [popup, persistent]);
+    assert_eq!(tree.layer_logical_opener(popup), None);
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(50.0, 52.0, 20.0, 12.0))
+    );
+
+    move_node(&mut tree, anchor, [80.0, 30.0]);
+    tree.layout(full_pass());
+    assert_eq!(
+        tree.visual_bounds(mount),
+        Some(Rect::new(110.0, 68.0, 60.0, 40.0))
+    );
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(130.0, 82.0, 20.0, 12.0))
+    );
+}
+
+#[test]
+fn opening_rejects_a_cycle_through_a_mount_clip() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let persistent = child(&mut tree, root, [10.0, 10.0, 100.0, 80.0]);
+    let mount = child(&mut tree, persistent, [10.0, 8.0, 60.0, 40.0]);
+    let popup = child(&mut tree, mount, [0.0, 0.0, 20.0, 12.0]);
+    let bridge = child(&mut tree, root, [0.0, 0.0, 12.0, 8.0]);
+    let lifetime = Arc::new(());
+    tree.set_mount_interaction_limits(mount, Arc::downgrade(&lifetime), 2, 0)
+        .unwrap();
+    tree.layout(full_pass());
+    tree.open_presentation(floating_layer(
+        root,
+        Layer::new(popup, LayerKind::Popover),
+        FloatingSpec::new(PlacementTarget::ViewportCenter, AnchorPlacement::Bottom),
+    ))
+    .unwrap();
+    tree.open_presentation(floating_layer(
+        root,
+        Layer::new(bridge, LayerKind::Persistent),
+        floating(popup),
+    ))
+    .unwrap();
+    tree.layout(full_pass());
+    assert!(tree.layer_placement(popup).is_some());
+    assert!(tree.layer_placement(bridge).is_some());
+
+    let before = snapshot(&tree);
+    assert_eq!(
+        tree.open_presentation(floating_layer(
+            root,
+            Layer::new(persistent, LayerKind::Persistent),
+            floating(bridge),
+        )),
+        Err(TreeError::InvalidLayer)
+    );
+    assert_eq!(snapshot(&tree), before);
+}
+
+#[test]
+fn portal_panel_uses_explicit_geometry_with_a_live_domain_invocation() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let panel = child(&mut tree, root, [40.0, 30.0, 140.0, 120.0]);
+    let canvas = child(&mut tree, panel, [0.0, 0.0, 130.0, 110.0]);
+    let rejected = child(&mut tree, panel, [0.0, 0.0, 18.0, 10.0]);
+    tree.layout(pass(root));
+    let host = host(&tree, root, panel);
+    let registration = tree
+        .register_domain_hit(
+            host,
+            canvas,
+            42_i64.into(),
+            1,
+            Rect::new(12.0, 14.0, 8.0, 6.0),
+        )
+        .unwrap();
+    let hit = registration.hit();
+    let seat = tree.seat_stamp(SeatId::PRIMARY);
+    let request = |popup, target| {
+        let mut request = OpenPresentation::portal_panel(
+            host,
+            positioned_layer(popup, LayerKind::Persistent, target),
+            seat,
+        );
+        request.source = PresentationSource::DomainHit(&hit);
+        request
+    };
+    for (target, bounds) in [
+        (
+            PlacementTarget::Point([58.0, 35.0]),
+            Rect::new(58.0, 35.0, 18.0, 10.0),
+        ),
+        (
+            PlacementTarget::Rect(Rect::new(72.0, 42.0, 9.0, 6.0)),
+            Rect::new(72.0, 48.0, 18.0, 10.0),
+        ),
+    ] {
+        let popup = child(&mut tree, panel, [0.0, 0.0, 18.0, 10.0]);
+        tree.open_presentation(request(popup, target)).unwrap();
+        tree.layout(pass(root));
+        let placed = tree.layer_placement(popup).unwrap();
+        assert_eq!(placed.target, target);
+        assert_eq!(placed.bounds, bounds);
+        assert_eq!(
+            tree.visual_bounds(popup),
+            Some(bounds.translated([40.0, 30.0]))
+        );
+        assert_eq!(tree.layer_logical_opener(popup), tree.occupant_id(canvas));
+    }
+
+    drop(registration);
+    assert_eq!(
+        tree.open_presentation(request(rejected, PlacementTarget::Point([30.0, 30.0]))),
+        Err(TreeError::InvalidLayer)
+    );
+    assert!(tree.opening_id(rejected).is_none());
+}
+
+#[test]
+fn legacy_portal_reference_update_supersedes_the_opener_or_domain_hit() {
+    for domain in [false, true] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let panel = child(&mut tree, root, [50.0, 35.0, 140.0, 120.0]);
+        let invoker = child(&mut tree, panel, [12.0, 14.0, 50.0, 24.0]);
+        let popup = child(&mut tree, panel, [0.0, 0.0, 20.0, 10.0]);
+        tree.layout(pass(root));
+        let host = host(&tree, root, panel);
+        let registration = tree
+            .register_domain_hit(
+                host,
+                invoker,
+                42_i64.into(),
+                1,
+                Rect::new(36.0, 20.0, 20.0, 12.0),
+            )
+            .unwrap();
+        let hit = registration.hit();
+        tree.open_portal(
+            host,
+            Layer::new(popup, LayerKind::Persistent),
+            (!domain).then_some(invoker),
+            domain.then_some(&hit),
+            SeatId::PRIMARY,
+        )
+        .unwrap();
+        tree.layout(pass(root));
+        let before = if domain {
+            Rect::new(36.0, 32.0, 20.0, 10.0)
+        } else {
+            Rect::new(12.0, 38.0, 20.0, 10.0)
+        };
+        assert_eq!(tree.layer_placement(popup).unwrap().bounds, before);
+        let opening = tree.opening_id(popup).unwrap();
+        let target = PlacementTarget::Rect(Rect::new(72.0, 42.0, 9.0, 6.0));
+        tree.update_presentation(
+            opening,
+            PresentationUpdate {
+                placement_target: Some(Some(target)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tree.layout(pass(root));
+        let placed = tree.layer_placement(popup).unwrap();
+        assert_eq!(placed.target, target);
+        assert_eq!(placed.bounds, Rect::new(72.0, 48.0, 20.0, 10.0));
+        assert_eq!(
+            tree.visual_bounds(popup),
+            Some(Rect::new(122.0, 83.0, 20.0, 10.0))
+        );
+        assert_eq!(tree.opening_id(popup), Some(opening));
+        assert_eq!(tree.layer_logical_opener(popup), tree.occupant_id(invoker));
+
+        let origin = PlacementTarget::Point([0.0, 0.0]);
+        for (target, expected) in [
+            (Some(origin), Rect::new(0.0, 0.0, 20.0, 10.0)),
+            (None, before),
+        ] {
+            tree.update_presentation(
+                opening,
+                PresentationUpdate {
+                    placement_target: Some(target),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            tree.layout(pass(root));
+            let placed = tree.layer_placement(popup).unwrap();
+            assert_eq!(placed.bounds, expected);
+            if let Some(target) = target {
+                assert_eq!(placed.target, target);
+            }
+        }
+    }
+}
+
+#[test]
+fn placement_cycles_isolate_their_dependents_without_blocking_another_surface() {
+    let mut tree = UiTree::new();
+    let first = surface(&mut tree);
+    let second = surface(&mut tree);
+    let anchor = child(&mut tree, first, [10.0, 10.0, 20.0, 10.0]);
+    let left = child(&mut tree, first, [0.0, 0.0, 40.0, 30.0]);
+    let left_child = child(&mut tree, left, [4.0, 5.0, 12.0, 8.0]);
+    let right = child(&mut tree, first, [0.0, 0.0, 40.0, 30.0]);
+    let dependent = child(&mut tree, first, [0.0, 0.0, 12.0, 8.0]);
+    let independent = child(&mut tree, second, [0.0, 0.0, 20.0, 10.0]);
+    for (popup, reference) in [(left, anchor), (right, left_child)] {
+        tree.open_presentation(floating_layer(
+            first,
+            Layer::new(popup, LayerKind::Persistent),
+            floating(reference),
+        ))
+        .unwrap();
+    }
+    tree.layout(full_pass());
+    for popup in [left, right] {
+        assert!(tree.layer_placement(popup).is_some());
+    }
+    tree.append_child(right, anchor).unwrap();
+    tree.layout(full_pass());
+    for popup in [left, right] {
+        assert_eq!(
+            tree.placement_status(popup),
+            Some(PlacementStatus::Unprojectable)
+        );
+    }
+
+    tree.open_layer(
+        second,
+        positioned_layer(
+            independent,
+            LayerKind::Persistent,
+            PlacementTarget::ViewportCenter,
+        ),
+    )
+    .unwrap();
+    tree.layout(full_pass());
+    assert_eq!(
+        tree.visual_bounds(independent),
+        Some(Rect::new(110.0, 85.0, 20.0, 10.0))
+    );
+    for popup in [left, right] {
+        assert_eq!(
+            tree.placement_status(popup),
+            Some(PlacementStatus::Unprojectable)
+        );
+    }
+    assert_eq!(
+        tree.open_presentation(floating_layer(
+            first,
+            Layer::new(dependent, LayerKind::Persistent),
+            floating(left_child),
+        )),
+        Err(TreeError::InvalidLayer)
+    );
+    assert!(tree.opening_id(dependent).is_none());
+}
+
+#[test]
+fn a_retained_popup_keeps_its_projection_when_detached_and_remeasures_when_reattached() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let anchor = child(&mut tree, root, [20.0, 20.0, 30.0, 10.0]);
+    let popup = child(&mut tree, root, [0.0, 0.0, 17.0, 12.0]);
+    tree.open_layer(
+        root,
+        Layer::new(popup, LayerKind::Persistent).with(|layer| {
+            layer.anchor = Some(anchor);
+            layer.placement = Some(Placement::default());
+        }),
+    )
+    .unwrap();
+    tree.layout(full_pass());
+    let before = tree.layer_placement(popup).unwrap();
+    assert_eq!(before.bounds, Rect::new(20.0, 30.0, 17.0, 12.0));
+    let opening = tree.opening_id(popup).unwrap();
+
+    tree.detach_subtree(anchor).unwrap();
+    tree.node_mut(popup)
+        .unwrap()
+        .edit_style(|style| style.w = Some(AxisSizing::Fixed(Length::Px(54.0))))
+        .unwrap();
+    tree.layout(full_pass());
+    assert_eq!(tree.layer_placement(popup), Some(before));
+    assert_eq!(tree.opening_id(popup), Some(opening));
+
+    tree.append_child(root, anchor).unwrap();
+    tree.layout(full_pass());
+    assert_eq!(tree.local_bounds(popup).unwrap().width, 54.0);
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(20.0, 30.0, 54.0, 12.0))
+    );
+    assert_eq!(tree.opening_id(popup), Some(opening));
+}
+
+#[test]
+fn legacy_pending_updates_publish_only_final_placement_metrics() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let popup = child(&mut tree, root, [0.0, 0.0, 17.0, 12.0]);
+    let layer = |x, y| {
+        positioned_layer(
+            popup,
+            LayerKind::Persistent,
+            PlacementTarget::Rect(Rect::new(x, y, 30.0, 10.0)),
+        )
+    };
+    tree.open_layer(root, layer(20.0, 20.0)).unwrap();
+    tree.layout(full_pass());
+    let before = tree.layer_placement(popup).unwrap();
+    let revision = tree.placement_metrics_revision();
+
+    assert!(tree.update_open_layer(root, layer(45.0, 20.0)).unwrap());
+    assert_eq!(tree.placement_status(popup), Some(PlacementStatus::Pending));
+    assert_eq!(tree.placement_metrics_revision(), revision);
+    tree.layout(full_pass());
+    let translated = tree.layer_placement(popup).unwrap();
+    assert_eq!(translated.bounds, Rect::new(45.0, 30.0, 17.0, 12.0));
+    assert_eq!(translated.available_size, before.available_size);
+    assert_eq!(tree.placement_metrics_revision(), revision);
+
+    assert!(tree.update_open_layer(root, layer(45.0, 40.0)).unwrap());
+    assert_eq!(tree.placement_status(popup), Some(PlacementStatus::Pending));
+    tree.layout(full_pass());
+    let translated = tree.layer_placement(popup).unwrap();
+    assert_eq!(translated.bounds, Rect::new(45.0, 50.0, 17.0, 12.0));
+    assert_ne!(translated.available_size, before.available_size);
+    assert_eq!(tree.placement_metrics_revision(), revision + 1);
+}
+
+#[test]
+fn retiring_two_overlays_at_one_detached_anchor_publishes_metrics_once() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let anchor = child(&mut tree, root, [20.0, 20.0, 30.0, 10.0]);
+    let popups = std::array::from_fn::<_, 2, _>(|_| {
+        let popup = child(&mut tree, root, [0.0, 0.0, 17.0, 12.0]);
+        let layer = positioned_layer(
+            popup,
+            LayerKind::Persistent,
+            PlacementTarget::Anchor(anchor),
+        )
+        .with(|layer| layer.hide_when_detached = true);
+        tree.open_layer(root, layer).unwrap();
+        popup
+    });
+    tree.layout(full_pass());
+    for popup in popups {
+        assert!(tree.layer_placement(popup).is_some());
+    }
+    let revision = tree.placement_metrics_revision();
+
+    move_node(&mut tree, anchor, [VIEW[0], 0.0]);
+    tree.layout(full_pass());
+    for popup in popups {
+        assert!(tree.opening_id(popup).is_none());
+    }
+    assert_eq!(tree.placement_metrics_revision(), revision + 1);
+}
+
+#[test]
+fn scoped_layout_leaves_other_surfaces_placement_pending_during_hover_refresh() {
+    let mut tree = UiTree::new();
+    let first = surface(&mut tree);
+    let second = surface(&mut tree);
+    let (anchor_a, popup_a) = anchored_popup(&mut tree, first);
+    let (anchor_b, popup_b) = anchored_popup(&mut tree, second);
+    tree.layout(pass(first));
+    tree.layout(pass(second));
+    let before_b = tree.layer_placement(popup_b).unwrap();
+    let revision = tree.placement_metrics_revision();
+
+    move_node(&mut tree, anchor_a, [0.0, 12.0]);
+    move_node(&mut tree, anchor_b, [0.0, 20.0]);
+    assert!(tree.has_pending_pointer_hover());
+    tree.layout(pass(first));
+    assert_eq!(
+        tree.visual_bounds(popup_a),
+        Some(Rect::new(20.0, 42.0, 16.0, 12.0))
+    );
+    assert_eq!(tree.layer_placement(popup_b), Some(before_b));
+    assert_eq!(tree.placement_metrics_revision(), revision + 1);
+    assert!(tree.needs_layout(&pass(second)));
+
+    tree.layout(pass(second));
+    assert_eq!(
+        tree.visual_bounds(popup_b),
+        Some(Rect::new(20.0, 50.0, 16.0, 12.0))
+    );
+    assert_eq!(tree.placement_metrics_revision(), revision + 2);
+}
+
+#[test]
+fn clean_pass_with_a_hundred_positioned_surface_layers_allocates_and_solves_nothing() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let popups = std::array::from_fn::<_, 100, _>(|index| {
+        let popup = child(&mut tree, root, [0.0, 0.0, 10.0, 6.0]);
+        let point = [
+            10.0 + (index % 10) as f32 * 16.0,
+            10.0 + (index / 10) as f32 * 14.0,
+        ];
+        tree.open_layer(
+            root,
+            positioned_layer(popup, LayerKind::Persistent, PlacementTarget::Point(point)),
+        )
+        .unwrap();
+        (popup, Rect::new(point[0], point[1], 10.0, 6.0))
+    });
+    tree.layout(full_pass());
+    tree.layout(full_pass());
+    for (popup, expected) in popups {
+        assert_eq!(tree.visual_bounds(popup), Some(expected));
+    }
+    tree.track_layout_solves(true);
+    let revisions = (
+        tree.settled_layout_revision(),
+        tree.placement_metrics_revision(),
+    );
+    let allocations = measure(|| {
+        for _ in 0..16 {
+            assert!(!tree.needs_layout(&full_pass()));
+            tree.layout(full_pass());
+        }
+    });
+    assert_eq!(tree.layout_solve_count(), 0);
+    assert_eq!(tree.settled_layout_revision(), revisions.0);
+    assert_eq!(tree.placement_metrics_revision(), revisions.1);
+    assert_eq!(allocations.count_total, 0, "{allocations:?}");
+    assert_eq!(allocations.bytes_total, 0, "{allocations:?}");
+}
+
+#[test]
+fn warmed_overlay_remeasurement_with_ten_active_sticky_nodes_is_allocation_free() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let scroller = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            fixed([0.0, 0.0, 100.0, 60.0]).with(|style| style.overflow_y = Overflow::Scroll),
+        )
+        .unwrap();
+    let section = child(&mut tree, scroller, [0.0, 0.0, 90.0, 140.0]);
+    let sticky = std::array::from_fn::<_, 10, _>(|index| {
+        tree.spawn_child(
+            section,
+            NodeKind::Box,
+            fixed([index as f32 * 8.0, 20.0, 8.0, 10.0]).with(|style| {
+                style.position = Position::Sticky;
+                style.inset.top = Length::Px(3.0);
+            }),
+        )
+        .unwrap()
+    });
+    let (popup, opening) = matched_popup(&mut tree, root);
+    tree.layout(full_pass());
+    assert!(tree.set_scroll_offset(scroller, [0.0, 40.0]));
+    for node in sticky {
+        assert_eq!(tree.local_bounds(node).unwrap().y, 20.0);
+        assert_eq!(tree.visual_bounds(node).unwrap().y, 3.0);
+    }
+    tree.track_layout_solves(true);
+    let remeasure = |tree: &mut UiTree, width| {
+        set_matched_reference(tree, opening, Rect::new(20.0, 20.0, width, 10.0));
+        tree.layout(full_pass());
+        assert_eq!(tree.local_bounds(popup).unwrap().width, width);
+        tree.clear_dirty();
+    };
+    for width in [60.0, 30.0, 60.0, 30.0] {
+        remeasure(&mut tree, width);
+    }
+    tree.track_layout_solves(true);
+    let allocations = measure(|| {
+        for _ in 0..8 {
+            remeasure(&mut tree, 60.0);
+            remeasure(&mut tree, 30.0);
+        }
+    });
+    assert!(tree.layout_root_solve_count(popup) > 0);
+    assert_eq!(allocations.count_total, 0, "{allocations:?}");
+    assert_eq!(allocations.bytes_total, 0, "{allocations:?}");
 }
 
 #[test]

@@ -30,15 +30,13 @@ pub use motion::{
     FlipState, KeyframeError, KeyframeTrack, MarkerEvent, MaterialParam, MotionProperty,
     SpringState, TransitionSpec,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use placement::LayerFit;
 pub use placement::{
     FallbackStrategy, FitPlan, FitStatus, FloatingEngine, GeometryInput, PlacedLayer, Placement,
     PlacementAdjustments, PlacementAlign, PlacementConfigError, PlacementConstraints,
     PlacementOutcome, PlacementPipeline, PlacementSide, PlacementSize, PlacementStatus,
     PlacementStep, PlacementTarget, PlacementVisibility, compute_placement,
 };
-pub(crate) use placement::{PlacementMeasure, PlacementMeasurement};
+pub(crate) use placement::{LayerGeometry, PlacementMeasure, PlacementMeasurement};
 pub use scope::{
     FocusScopeBranch, InputRoutePolicy, PopupHopCredential, RoutingVerdict, ScopeExtent, ScopeId,
     ScopeKind, ScopePolicy, ScopeTree,

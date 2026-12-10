@@ -465,11 +465,8 @@ impl UiTree {
             return Ok(false);
         };
         layer.parent_layer = entry.layer.parent_layer;
-        if let Some(portal) = self.layers.portals.get(&root) {
+        if self.layers.portals.contains_key(&root) {
             layer.anchor = layer.anchor.or(entry.layer.anchor);
-            if portal.legacy_reference && layer.placement_target.is_none() {
-                layer.placement_target = entry.layer.placement_target;
-            }
         }
         self.apply_presentation_update(root, layer, entry.floating, false, true)?;
         Ok(true)
@@ -584,12 +581,6 @@ impl UiTree {
                     .opener
                     .map(|opener| opener.node)
                     .or_else(|| portal.hit.as_ref().and(layer.anchor));
-            }
-            if entry_point == EntryPoint::Legacy
-                || !portal.overlay && floating.is_none() && layer.position().is_none()
-            {
-                portal.legacy_reference = true;
-                layer.placement_target = Some(PlacementTarget::Point([0.0; 2]));
             }
             if entry_point == EntryPoint::LegacyOverlay {
                 layer.anchor = None;
@@ -778,6 +769,7 @@ impl UiTree {
             layer,
             request.floating,
             request.portal.as_ref(),
+            mount,
         );
         if dependencies
             .into_iter()
@@ -995,6 +987,7 @@ impl UiTree {
             floating,
             measurement: None,
             placement: PlacementStatus::Pending,
+            available_size: None,
         };
         if let Some(owner) = mount
             && let Some(scope) = self.layers.mounts.get_mut(&owner)
@@ -1117,9 +1110,7 @@ impl UiTree {
                 layer.placement_target = Some(floating.target);
             }
         });
-        let target = floating
-            .map(|spec| spec.target)
-            .or_else(|| layer.position().map(|(target, _)| target));
+        let target = LayerStack::explicit_placement_target(layer, floating, portal.is_some());
         if !self.layer_stays_in_overlay_host(
             surface,
             geometry_layer,
@@ -1130,9 +1121,7 @@ impl UiTree {
             || layer
                 .anchor
                 .is_some_and(|anchor| self.kind(anchor).is_none())
-            || layer.placement.is_some()
-                && target.is_none()
-                && !portal.is_some_and(|portal| portal.overlay)
+            || layer.placement.is_some() && target.is_none() && portal.is_none()
             || layer.hide_when_detached
                 && Self::overlay_anchor(layer).is_some_and(|anchor| !valid_anchor(anchor))
             || target.is_some_and(|target| match target {
@@ -1207,7 +1196,6 @@ impl UiTree {
         let mut portal = previous_portal.cloned();
         if overlay_plane && let Some(portal) = &mut portal {
             portal.overlay = true;
-            portal.legacy_reference = false;
         }
         let dismiss_open_target = self.capture_dismiss_open_target(layer, mount)?;
         if layer.dismiss_open_target == old.dismiss_open_target
@@ -1227,15 +1215,18 @@ impl UiTree {
         )?;
         let previous = self.layers.is_positioned(root);
         let positioned = portal.is_some() || floating.is_some() || layer.position().is_some();
-        let geometry_changed = old.position() != layer.position()
+        let geometry_changed = old.placement_target != layer.placement_target
+            || old.position() != layer.position()
             || old.placement_size != layer.placement_size
             || entry.floating != floating
             || portal.as_ref() != previous_portal;
-        let dependencies = LayerStack::dependencies(surface, layer, floating, portal.as_ref());
+        let dependencies =
+            LayerStack::dependencies(surface, layer, floating, portal.as_ref(), mount);
         let scope_changed = old != layer;
         let portal_kind_changed = portal.as_ref().map(|portal| portal.overlay)
             != previous_portal.map(|portal| portal.overlay);
-        if dependencies != self.layers.placement_dependencies(root) || previous != positioned {
+        if dependencies != self.layers.placement_dependencies(root, mount) || previous != positioned
+        {
             self.validate_placement_graph(root, dependencies, &[])?;
         }
         let Some(entry) = self.layers.open_layer_mut(root) else {
@@ -1255,10 +1246,11 @@ impl UiTree {
             self.layers.portals.insert(root, portal);
         }
         if geometry_changed {
-            if (legacy || !positioned)
-                && self.clear_overlay_placement(root, PlacementStatus::Pending)
-            {
-                self.publish_placement_metrics_change();
+            if legacy || !positioned {
+                self.clear_overlay_placement(root, PlacementStatus::Pending);
+            }
+            if !positioned && self.clear_layer_placement_metrics(root) {
+                self.publish_placement_metrics_change(surface);
             }
             if previous != positioned {
                 let parent = (!positioned).then(|| self.parent(root)).flatten();
@@ -1270,7 +1262,7 @@ impl UiTree {
             if portal_kind_changed {
                 self.mark_dirty(root, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
             }
-            self.request_placement_refresh(root);
+            self.request_layer_placement_update(root);
         }
         if scope_changed {
             self.update_layer_scope(layer);
@@ -1304,14 +1296,40 @@ impl UiTree {
 }
 
 impl LayerStack {
-    pub(crate) fn placement_dependencies(&self, root: NodeId) -> PlacementDependencies {
-        self.open_layer(root).map_or([None; 3], |entry| {
-            Self::dependencies(
-                entry.surface,
-                entry.layer,
-                entry.floating,
-                self.portals.get(&root),
-            )
+    pub(in crate::behaviors) fn placement_dependencies(
+        &self,
+        root: NodeId,
+        mount: Option<NodeId>,
+    ) -> PlacementDependencies {
+        self.open_layer(root)
+            .map_or([None; 4], |entry| self.entry_dependencies(entry, mount))
+    }
+
+    pub(in crate::behaviors) fn entry_dependencies(
+        &self,
+        entry: &OpenLayer,
+        mount: Option<NodeId>,
+    ) -> PlacementDependencies {
+        Self::dependencies(
+            entry.surface,
+            entry.layer,
+            entry.floating,
+            self.portals.get(&entry.layer.root),
+            mount,
+        )
+    }
+
+    pub(in crate::behaviors) fn explicit_placement_target(
+        layer: Layer,
+        floating: Option<FloatingSpec>,
+        portal: bool,
+    ) -> Option<PlacementTarget> {
+        floating.map(|spec| spec.target).or_else(|| {
+            if portal {
+                layer.placement_target
+            } else {
+                layer.position().map(|(target, _)| target)
+            }
         })
     }
 
@@ -1320,21 +1338,23 @@ impl LayerStack {
         layer: Layer,
         floating: Option<FloatingSpec>,
         portal: Option<&portal::Presentation>,
+        mount: Option<NodeId>,
     ) -> PlacementDependencies {
-        let reference = floating
-            .map(|spec| spec.target)
-            .or_else(|| layer.position().map(|(target, _)| target));
-        let anchor = if let Some(PlacementTarget::Anchor(node)) = reference {
-            Some(node)
-        } else {
-            portal
-                .filter(|portal| portal.legacy_reference && floating.is_none())
-                .and(layer.anchor)
+        let reference = Self::explicit_placement_target(layer, floating, portal.is_some());
+        let anchor = match reference {
+            Some(PlacementTarget::Anchor(node)) => Some(node),
+            None if portal.is_some_and(|portal| portal.hit.is_none()) => layer.anchor,
+            _ => None,
         };
         [
             Some(surface),
             portal.map(|portal| portal.host.panel()),
             anchor,
+            mount.filter(|&mount| {
+                mount != layer.root
+                    && portal.is_none_or(|portal| portal.overlay)
+                    && (portal.is_some() || reference.is_some())
+            }),
         ]
     }
 }

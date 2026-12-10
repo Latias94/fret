@@ -15,6 +15,13 @@ pub(super) struct ScrollAnchor {
     offset: [f32; 2],
 }
 
+#[derive(Debug, Default)]
+pub(super) struct LayoutPublication {
+    settled: bool,
+    placement_metrics: bool,
+    external: bool,
+}
+
 impl UiTree {
     /// Returns the settled border-box and content extents in logical pixels, in that order.
     /// Content includes scrollable overflow and the full measured extent of a revealed box.
@@ -54,11 +61,51 @@ impl UiTree {
         self.layout.placement_metrics_revision
     }
 
-    pub(crate) fn publish_placement_metrics_change(&mut self) {
-        self.layout.placement_metrics_revision =
-            self.layout.placement_metrics_revision.wrapping_add(1);
-        self.layout.settled_revision = self.layout.settled_revision.wrapping_add(1);
-        self.layout.feedback_revision = self.layout.feedback_revision.wrapping_add(1);
+    pub(crate) fn publish_placement_metrics_change(&mut self, surface: NodeId) {
+        self.publish_layout_change(LayoutPublication {
+            settled: true,
+            placement_metrics: true,
+            external: self.placement_input_is_external(surface),
+        });
+    }
+
+    pub(super) fn publish_settled_layout(&mut self, external: bool) {
+        self.publish_layout_change(LayoutPublication {
+            settled: true,
+            external,
+            ..LayoutPublication::default()
+        });
+    }
+
+    fn publish_layout_change(&mut self, change: LayoutPublication) {
+        if let Some(pending) = &mut self.layout.publication {
+            pending.settled |= change.settled;
+            pending.placement_metrics |= change.placement_metrics;
+            pending.external |= change.external;
+            return;
+        }
+        if change.placement_metrics {
+            self.layout.placement_metrics_revision =
+                self.layout.placement_metrics_revision.wrapping_add(1);
+        }
+        if change.settled {
+            self.layout.settled_revision = self.layout.settled_revision.wrapping_add(1);
+        }
+        if change.external {
+            self.layout.feedback_revision = self.layout.feedback_revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn with_layout_publication<T>(&mut self, publish: impl FnOnce(&mut Self) -> T) -> T {
+        if self.layout.publication.is_some() {
+            return publish(self);
+        }
+        self.layout.publication = Some(LayoutPublication::default());
+        let result = publish(self);
+        if let Some(change) = self.layout.publication.take() {
+            self.publish_layout_change(change);
+        }
+        result
     }
 
     /// Applies changes derived from settled layout metrics without rearming layout feedback.
@@ -143,32 +190,51 @@ impl UiTree {
     }
 
     pub(crate) fn refresh_sticky_offsets(&mut self) {
+        self.refresh_sticky_offsets_in(None, |tree, node| {
+            tree.spatial_changed(node, true);
+        });
+    }
+
+    pub(super) fn refresh_layout_sticky_offsets(&mut self, root: Option<NodeId>) {
+        self.refresh_sticky_offsets_in(root, Self::publish_spatial_change);
+    }
+
+    pub(super) fn refresh_sticky_offsets_in(
+        &mut self,
+        root: Option<NodeId>,
+        mut changed: impl FnMut(&mut Self, NodeId),
+    ) {
         if !self.has_sticky_nodes() {
             return;
         }
-        let mut ordered = SmallVec::<[_; 8]>::from_iter(
-            self.layout
-                .sticky_nodes
-                .keys()
-                .filter(|&id| !self.layout.is_exiting(id))
-                .map(|id| {
-                    let mut depth = 0;
-                    let mut next = self.layout.parent(id);
-                    while let Some(parent) = next {
-                        depth += 1;
-                        next = self.layout.parent(parent);
-                    }
-                    (depth, id)
-                }),
-        );
+        let mut ordered = std::mem::take(&mut self.layout.sticky_order);
+        let live = self.layout.sticky_nodes.len();
+        let retained = live.max(super::WARM_SCRATCH_CAPACITY);
+        if ordered.capacity() > retained.saturating_mul(2) {
+            ordered.shrink_to(retained);
+        }
+        ordered.extend(self.layout.sticky_nodes.keys().filter_map(|id| {
+            if self.layout.is_exiting(id) {
+                return None;
+            }
+            let mut depth = 0;
+            let mut ancestor = id;
+            while let Some(parent) = self.layout.parent(ancestor) {
+                depth += 1;
+                ancestor = parent;
+            }
+            root.is_none_or(|root| root == ancestor)
+                .then_some((depth, id))
+        }));
         ordered.sort_unstable();
-        for (_, id) in ordered {
+        for (_, id) in ordered.drain(..) {
             let next = self.compute_sticky_offset(id).unwrap_or_default();
             if next != self.layout.sticky_nodes[id] {
                 self.layout.sticky_nodes[id] = next;
-                self.spatial_changed(id, true);
+                changed(self, id);
             }
         }
+        self.layout.sticky_order = ordered;
     }
 
     fn compute_sticky_offset(&self, id: NodeId) -> Option<[f32; 2]> {

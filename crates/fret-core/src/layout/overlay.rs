@@ -132,7 +132,7 @@ pub struct AnchorPlacementSpec {
     pub clamp_to_viewport: bool,
 }
 
-pub(crate) type PlacementDependencies = [Option<NodeId>; 3];
+pub(crate) type PlacementDependencies = [Option<NodeId>; 4];
 
 #[derive(Debug, Default)]
 pub(super) struct PlacementGraph {
@@ -140,11 +140,14 @@ pub(super) struct PlacementGraph {
     nodes: Vec<PendingPlacement>,
     edges: Vec<Dependent>,
     ordered: Vec<usize>,
+    #[cfg(test)]
+    pub(super) order_count: usize,
 }
 
 #[derive(Debug)]
 struct PendingPlacement {
     root: NodeId,
+    dependencies: PlacementDependencies,
     incoming: usize,
     first_dependent: Option<usize>,
 }
@@ -156,33 +159,26 @@ struct Dependent {
 }
 
 impl PlacementGraph {
-    pub(super) fn insert(&mut self, root: NodeId) {
+    pub(super) fn insert(&mut self, root: NodeId, dependencies: PlacementDependencies) {
         self.indices.insert(root, self.nodes.len());
         self.nodes.push(PendingPlacement {
             root,
+            dependencies,
             incoming: 0,
             first_dependent: None,
         });
     }
 
-    pub(super) fn order(
-        &mut self,
-        tree: &UiTree,
-        proposed: Option<(NodeId, PlacementDependencies)>,
-    ) {
+    pub(super) fn order(&mut self, tree: &UiTree, proposed: Option<NodeId>) {
+        #[cfg(test)]
+        {
+            self.order_count += 1;
+        }
         for index in 0..self.nodes.len() {
-            let root = self.nodes[index].root;
-            let dependencies = proposed.filter(|(node, _)| *node == root).map_or_else(
-                || tree.layers.placement_dependencies(root),
-                |(_, dependencies)| dependencies,
-            );
-            for target in dependencies.into_iter().flatten() {
+            for target in self.nodes[index].dependencies.into_iter().flatten() {
                 // The proposal establishes a routing boundary before its first commit.
-                let dependency =
-                    std::iter::successors(Some(target), |&id| tree.parent(id)).find(|&id| {
-                        tree.layers.is_layer_root(id)
-                            || proposed.is_some_and(|(root, _)| root == id)
-                    });
+                let dependency = std::iter::successors(Some(target), |&id| tree.parent(id))
+                    .find(|&id| tree.layers.is_layer_root(id) || proposed == Some(id));
                 let Some(&dependency) = dependency.and_then(|node| self.indices.get(&node)) else {
                     continue;
                 };
@@ -256,17 +252,17 @@ impl UiTree {
         evicted: &[NodeId],
     ) -> Result<(), TreeError> {
         let mut graph = std::mem::take(&mut self.layout.placement_graph);
-        for layer in self.layers.paint_order() {
-            if layer.root != root
-                && !evicted.contains(&layer.root)
-                && !self.layout.is_exiting(layer.root)
+        for (candidate, dependencies) in self.positioned_layer_dependencies() {
+            if candidate != root
+                && !evicted.contains(&candidate)
+                && !self.layout.is_exiting(candidate)
             {
-                graph.insert(layer.root);
+                graph.insert(candidate, dependencies);
             }
         }
-        graph.insert(root);
-        graph.order(self, Some((root, dependencies)));
-        let cyclic = graph.unresolved().next().is_some();
+        graph.insert(root, dependencies);
+        graph.order(self, Some(root));
+        let cyclic = graph.unresolved().any(|candidate| candidate == root);
         graph.clear();
         self.layout.placement_graph = graph;
         if cyclic {

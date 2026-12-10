@@ -759,6 +759,57 @@ fn hide_rejects_a_clip_in_the_empty_corner_of_a_projected_bounds() {
 }
 
 #[test]
+fn tree_adapter_distinguishes_disjoint_ancestor_clips_from_no_clip() {
+    use fret_core::layout::{AxisSizing, ContainerTopology};
+
+    let mut tree = UiTree::new();
+    let box_style = |left, top, width, height| {
+        NodeStyle::default().with(|style| {
+            style.topology = Some(ContainerTopology::Stack);
+            style.offset_x = Some(Length::Px(left));
+            style.offset_y = Some(Length::Px(top));
+            style.w = Some(AxisSizing::Fixed(Length::Px(width)));
+            style.h = Some(AxisSizing::Fixed(Length::Px(height)));
+        })
+    };
+    let surface = tree.spawn(NodeKind::Box, box_style(0.0, 0.0, 100.0, 100.0));
+    let left = tree
+        .spawn_child(
+            surface,
+            NodeKind::Box,
+            box_style(0.0, 0.0, 30.0, 80.0).with(|style| style.clip_children = true),
+        )
+        .unwrap();
+    let right = tree
+        .spawn_child(
+            left,
+            NodeKind::Box,
+            box_style(40.0, 0.0, 30.0, 80.0).with(|style| style.clip_children = true),
+        )
+        .unwrap();
+    let caret = tree
+        .spawn_child(right, NodeKind::Box, box_style(5.0, 15.0, 0.0, 10.0))
+        .unwrap();
+    let popup = tree.spawn(NodeKind::Box, box_style(0.0, 0.0, 16.0, 10.0));
+    let mut request = OpenPresentation::surface(surface, Layer::new(popup, LayerKind::Persistent));
+    request.floating = Some(FloatingSpec {
+        pipeline: pipeline(&[Hide]),
+        ..FloatingSpec::new(PlacementTarget::Anchor(caret), A::BottomStart)
+    });
+    tree.open_presentation(request).unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0; 2])));
+
+    assert_eq!(
+        tree.visual_bounds(caret),
+        Some(Rect::new(45.0, 15.0, 0.0, 10.0))
+    );
+    let placed = tree.layer_placement(popup).unwrap();
+    assert!(placed.visibility().reference_hidden);
+    assert!(placed.visibility().escaped);
+    assert!(!placed.overflowed_viewport());
+}
+
+#[test]
 fn surface_projection_uses_only_the_four_true_collision_corners() {
     let mut input = diamond_input();
     input.collision_to_surface = Some(Homography2d([

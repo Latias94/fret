@@ -105,6 +105,157 @@ impl TransformSpace {
     }
 }
 
+impl From<Homography2d> for TransformSpace {
+    fn from(Homography2d([horizontal, vertical, offset]): Homography2d) -> Self {
+        let column =
+            |[horizontal, vertical, divisor]: [f32; 3]| [horizontal, vertical, 0.0, divisor];
+        let space = Self::Projective([
+            column(horizontal),
+            column(vertical),
+            [0.0, 0.0, 1.0, 0.0],
+            column(offset),
+        ]);
+        space.snap_affine().map_or(space, Self::Affine)
+    }
+}
+
+fn snap_world((scale, origin): (f32, [f32; 2]), world: Affine2d) -> Option<PixelSnap> {
+    let world = if origin == [0.0; 2] {
+        world
+    } else {
+        Affine2d::translation(origin.map(|pixel| pixel / scale)).compose(world)
+    };
+    PixelSnap::new(scale, world)
+}
+
+fn clip_overlap(subject: Rect, clip: Rect, closed: bool) -> Option<Rect> {
+    if !closed {
+        return subject.intersection(clip);
+    }
+    if ![
+        subject.x,
+        subject.y,
+        subject.width,
+        subject.height,
+        clip.x,
+        clip.y,
+        clip.width,
+        clip.height,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+    {
+        return None;
+    }
+    let left = subject.x.max(clip.x);
+    let top = subject.y.max(clip.y);
+    let width = (subject.x + subject.width).min(clip.x + clip.width) - left;
+    let height = (subject.y + subject.height).min(clip.y + clip.height) - top;
+    (width >= 0.0 && height >= 0.0).then_some(Rect::new(left, top, width, height))
+}
+
+fn contour_overlaps(contour: ClipContour<'_>, part: Rect, closed: bool) -> bool {
+    if !closed || part.width > 0.0 && part.height > 0.0 {
+        return contour.intersects_rect(part);
+    }
+    let start = [part.x, part.y];
+    let end = [part.x + part.width, part.y + part.height];
+    if contour.contains(start) || contour.contains(end) {
+        return true;
+    }
+    if start == end {
+        return false;
+    }
+    let expand = |start: f32, extent: f32| {
+        if extent == 0.0 {
+            (start.next_down(), start.next_up() - start.next_down())
+        } else {
+            (start, extent)
+        }
+    };
+    let (left, width) = expand(part.x, part.width);
+    let (top, height) = expand(part.y, part.height);
+    contour.intersects_rect(Rect::new(left, top, width, height))
+}
+
+fn projected_clip(view: Rect, contour: ClipContour<'_>, space: TransformSpace) -> Option<Rect> {
+    if contour.is_empty() {
+        return None;
+    }
+    if contour.axes == [true; 2] {
+        return view.intersection(space.contour_bounds(contour)?);
+    }
+    if let Some(affine) = space.snap_affine() {
+        let bounds = contour.coarse_bounds(affine);
+        if bounds != ClipContour::UNBOUNDED {
+            return view.intersection(bounds);
+        }
+    }
+
+    let axis = usize::from(contour.axes[1]);
+    let [min, size] = if axis == 0 {
+        [contour.bounds.x, contour.bounds.width]
+    } else {
+        [contour.bounds.y, contour.bounds.height]
+    }
+    .map(f64::from);
+    let inverse = space.homography().inverse()?.0;
+    let divisor = inverse.map(|column| f64::from(column[2]));
+    let position = inverse.map(|column| f64::from(column[axis]));
+    let lower = std::array::from_fn(|axis| position[axis] - min * divisor[axis]);
+    let upper = std::array::from_fn(|axis| (min + size) * divisor[axis] - position[axis]);
+    let near = [
+        -divisor[0],
+        -divisor[1],
+        f64::from(1.0e-4_f32).recip() - divisor[2],
+    ];
+    let [left, top, width, height] = [view.x, view.y, view.width, view.height].map(f64::from);
+    let (right, bottom) = (left + width, top + height);
+    let mut polygon = [[0.0; 2]; 7];
+    polygon[..4].copy_from_slice(&[[left, top], [right, top], [right, bottom], [left, bottom]]);
+    let mut len = 4_usize;
+    for [nx, ny, offset] in [lower, upper, near] {
+        let distance = |[horizontal, vertical]: [f64; 2]| nx * horizontal + ny * vertical + offset;
+        let mut clipped = [[0.0; 2]; 7];
+        let mut count = 0;
+        let mut from = *polygon.get(len.checked_sub(1)?)?;
+        let mut start = distance(from);
+        for &to in &polygon[..len] {
+            let end = distance(to);
+            if start < 0.0 && end > 0.0 || start > 0.0 && end < 0.0 {
+                let weight = start / (start - end);
+                *clipped.get_mut(count)? = [
+                    from[0] + weight * (to[0] - from[0]),
+                    from[1] + weight * (to[1] - from[1]),
+                ];
+                count += 1;
+            }
+            if end >= 0.0 {
+                *clipped.get_mut(count)? = to;
+                count += 1;
+            }
+            from = to;
+            start = end;
+        }
+        polygon = clipped;
+        len = count;
+    }
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for point in &polygon[..len] {
+        for axis in 0..2 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    view.intersection(Rect::new(
+        min[0] as f32,
+        min[1] as f32,
+        (max[0] - min[0]) as f32,
+        (max[1] - min[1]) as f32,
+    ))
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SpatialCache {
     bounds: DenseColumn<Rect>,
@@ -260,6 +411,8 @@ impl UiTree {
         parent: Option<NodeId>,
         effect: impl FnOnce(&Self, NodeId, Rect) -> Option<TransformSpace>,
     ) -> Option<TransformSpace> {
+        #[cfg(test)]
+        tests::PARENT_SPACE_VISITS.set(tests::PARENT_SPACE_VISITS.get() + 1);
         let local = self.local_bounds(id)?;
         let position = if parent == self.layout.parent(id) {
             local
@@ -311,12 +464,15 @@ impl UiTree {
     }
 
     pub(crate) fn world_space(&self, id: NodeId) -> Option<TransformSpace> {
-        if !self.spatial.dirty_transforms
-            && let Some(&cached) = self.spatial.transformed.get(id)
-        {
-            return Some(cached);
+        self.cached_world_space(id)
+            .or_else(|| self.compute_world_space(id))
+    }
+
+    fn cached_world_space(&self, id: NodeId) -> Option<TransformSpace> {
+        if self.spatial.dirty_transforms {
+            return None;
         }
-        self.compute_world_space(id)
+        self.spatial.transformed.get(id).copied()
     }
 
     fn compute_world_space(&self, id: NodeId) -> Option<TransformSpace> {
@@ -487,13 +643,7 @@ impl UiTree {
     }
 
     pub(crate) fn clip_snap(&self, id: NodeId, world: Affine2d) -> Option<PixelSnap> {
-        let (scale, origin) = self.screen_snap(id)?;
-        let world = if origin == [0.0; 2] {
-            world
-        } else {
-            Affine2d::translation(origin.map(|pixel| pixel / scale)).compose(world)
-        };
-        PixelSnap::new(scale, world)
+        snap_world(self.screen_snap(id)?, world)
     }
 
     pub(crate) fn clip_in_surface(&self, id: NodeId) -> Option<Rect> {
@@ -505,63 +655,141 @@ impl UiTree {
         id: NodeId,
         except: impl Fn(NodeId) -> bool,
     ) -> Option<Rect> {
-        self.clip_surface_rect(id, ClipContour::UNBOUNDED, except, |_, _| true)
+        self.clip_surface_rect(id, ClipContour::UNBOUNDED, false, except, |_, _| true)
+    }
+
+    /// Bounds the collision viewport after projecting each ancestor contour into its plane.
+    /// A missing transform uses surface coordinates. A missing result indicates no visible area.
+    pub(crate) fn clip_in_plane(
+        &self,
+        id: NodeId,
+        viewport: Rect,
+        surface_to_plane: Option<TransformSpace>,
+    ) -> Option<Rect> {
+        viewport.intersection(viewport)?;
+        let mut clip = viewport;
+        self.visit_clip_contours(
+            id,
+            false,
+            |_| false,
+            |contour, world| {
+                let space = surface_to_plane.map_or(world, |plane| plane.compose(world));
+                clip = projected_clip(clip, contour, space)?;
+                Some(())
+            },
+        )?;
+        Some(clip)
     }
 
     fn clip_surface_rect(
         &self,
         id: NodeId,
         mut clip: Rect,
+        closed: bool,
         except: impl Fn(NodeId) -> bool,
         mut intersects: impl FnMut(ClipContour<'_>, TransformSpace) -> bool,
     ) -> Option<Rect> {
+        self.visit_clip_contours(id, true, except, |contour, world| {
+            clip = clip_overlap(clip, world.contour_bounds(contour)?, closed)?;
+            intersects(contour, world).then_some(())
+        })?;
+        Some(clip)
+    }
+
+    fn visit_clip_contours(
+        &self,
+        id: NodeId,
+        clip_to_portal_viewport: bool,
+        except: impl Fn(NodeId) -> bool,
+        mut visit: impl FnMut(ClipContour<'_>, TransformSpace) -> Option<()>,
+    ) -> Option<()> {
+        self.local_bounds(id)?;
         let root = self.routed_root(id);
         if let Some(map) = self.surface_mapping(id).filter(|map| map.has_letterbox()) {
             let [width, height] = map.logical_size();
-            clip = clip.intersection(Rect::new(0.0, 0.0, width, height))?;
+            let view = ClipBox::rect(Rect::new(0.0, 0.0, width, height));
+            visit(view.resolve(None), TransformSpace::IDENTITY)?;
         }
-        if let Some((space, panel)) = self.portal_space(root) {
-            let surface = self.layer_surface(root)?;
-            clip = clip.intersection(self.placement_viewport(surface)?)?;
+        let portal = self.portal_space(root);
+        if let Some((space, panel)) = portal {
+            if clip_to_portal_viewport {
+                let view = ClipBox::rect(self.placement_viewport(self.layer_surface(root)?)?);
+                visit(view.resolve(None), TransformSpace::IDENTITY)?;
+            }
             if let Some(panel) = panel {
-                let contour = panel.resolve(self.space_snap(root, space));
-                clip = clip.intersection(space.contour_bounds(contour)?)?;
-                if !intersects(contour, space) {
-                    return None;
-                }
+                visit(panel.resolve(self.space_snap(root, space)), space)?;
             }
         }
-        for node in self.ancestors(id) {
+        let Some(deepest_clip) = self.ancestors(id).find(|&node| {
+            self.styles.box_clip_path(node).is_some()
+                || node != id && self.styles.clip_axes(node) != [false; 2]
+        }) else {
+            return Some(());
+        };
+        let base = match (portal, self.portal_parent(root)) {
+            (Some((space, _)), _) => space,
+            (None, Some(panel)) => self.world_space(panel)?,
+            (None, None) => TransformSpace::IDENTITY,
+        };
+        let snap = self.screen_snap(id);
+        self.visit_clip_ancestry(deepest_clip, self.len(), base, &mut |node, world| {
             if except(node) {
-                continue;
+                return Some(());
             }
             let local = self.local_bounds(node)?;
             let bounds = Rect::new(0.0, 0.0, local.width, local.height);
-            let authored = self.styles.box_clip_path(node);
-            let shape = (node != id)
-                .then(|| self.child_clip_shape(node, bounds))
-                .flatten();
-            if authored.is_none() && shape.is_none() {
-                continue;
-            }
-            let world = self.world_space(node)?;
-            if let Some(authored) = authored {
+            if let Some(authored) = self.styles.box_clip_path(node) {
                 let polygon = authored.resolve(bounds)?;
-                let contour = polygon.contour();
-                clip = clip.intersection(world.contour_bounds(contour)?)?;
-                if !intersects(contour, world) {
-                    return None;
-                }
+                visit(polygon.contour(), world)?;
             }
-            if let Some(shape) = shape {
-                let contour = shape.resolve(self.space_snap(id, world));
-                clip = clip.intersection(world.contour_bounds(contour)?)?;
-                if !intersects(contour, world) {
-                    return None;
-                }
+            if node != id
+                && let Some(shape) = self.child_clip_shape(node, bounds)
+            {
+                let snap = world
+                    .snap_affine()
+                    .and_then(|affine| snap_world(snap?, affine));
+                visit(shape.resolve(snap), world)?;
             }
+            Some(())
+        })?;
+        Some(())
+    }
+
+    fn visit_clip_ancestry(
+        &self,
+        id: NodeId,
+        mut remaining: usize,
+        base: TransformSpace,
+        visit: &mut impl FnMut(NodeId, TransformSpace) -> Option<()>,
+    ) -> Option<TransformSpace> {
+        let mut path = [id; 64];
+        let mut len = 0;
+        let mut parent = Some(id);
+        for slot in &mut path {
+            let Some(node) = parent else {
+                break;
+            };
+            remaining = remaining.checked_sub(1)?;
+            *slot = node;
+            len += 1;
+            parent = self.route_parent(node);
         }
-        Some(clip)
+        let mut world = if let Some(parent) = parent {
+            self.visit_clip_ancestry(parent, remaining, base, visit)?
+        } else {
+            base
+        };
+        for &node in path[..len].iter().rev() {
+            world = if let Some(cached) = self.cached_world_space(node) {
+                cached
+            } else {
+                let parent_world = parent.map_or(world, |parent| self.child_space(parent, world));
+                parent_world.compose(self.parent_space(node, parent)?)
+            };
+            visit(node, world)?;
+            parent = Some(node);
+        }
+        Some(world)
     }
 
     pub(crate) fn visible_anchor_rect(
@@ -571,7 +799,18 @@ impl UiTree {
         viewport: Rect,
     ) -> Option<Rect> {
         let transform = self.node_to_surface(id)?;
-        let bounds_in_view = transform.bounds(bounds)?.intersection(viewport)?;
+        let closed = bounds.width == 0.0 || bounds.height == 0.0;
+        if closed {
+            viewport.intersection(viewport)?;
+        }
+        let point = bounds.width == 0.0 && bounds.height == 0.0;
+        let projected = if point {
+            let [left, top] = transform.point([bounds.x, bounds.y])?;
+            Rect::new(left, top, 0.0, 0.0)
+        } else {
+            transform.bounds(bounds)?
+        };
+        let bounds_in_view = clip_overlap(projected, viewport, closed)?;
         let shaped = |contour: ClipContour<'_>, world| {
             world != TransformSpace::IDENTITY
                 || contour.radii != [0.0; 4]
@@ -581,6 +820,7 @@ impl UiTree {
         let clipped = self.clip_surface_rect(
             id,
             bounds_in_view,
+            closed,
             |_| false,
             |contour, world| {
                 needs_precision |= shaped(contour, world);
@@ -593,24 +833,34 @@ impl UiTree {
         self.clip_surface_rect(
             id,
             clipped,
+            closed,
             |_| false,
             |contour, world| {
                 if !shaped(contour, world) {
                     return true;
                 }
+                if point {
+                    return world
+                        .unproject([projected.x, projected.y])
+                        .is_some_and(|local| contour.contains(local));
+                }
                 let part = match (world.affine(), transform.affine()) {
                     (Some(world), Some(transform)) => world.inverse(1e-6).and_then(|inverse| {
-                        inverse
-                            .bounds(clipped)
-                            .intersection(inverse.compose(transform).bounds(bounds))
+                        clip_overlap(
+                            inverse.bounds(clipped),
+                            inverse.compose(transform).bounds(bounds),
+                            closed,
+                        )
                     }),
                     _ => world.homography().inverse().and_then(|inverse| {
-                        inverse
-                            .bounds(clipped)?
-                            .intersection(inverse.compose(transform.homography()).bounds(bounds)?)
+                        clip_overlap(
+                            inverse.bounds(clipped)?,
+                            inverse.compose(transform.homography()).bounds(bounds)?,
+                            closed,
+                        )
                     }),
                 };
-                part.is_some_and(|part| contour.intersects_rect(part))
+                part.is_some_and(|part| contour_overlaps(contour, part, closed))
             },
         )
     }
@@ -619,5 +869,170 @@ impl UiTree {
         self.node_to_surface(id)?
             .bounds(bounds)?
             .intersection(self.clip_in_surface(id)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::{NodeKind, NodeStyle, Transform2d, layout::Overflow};
+
+    thread_local! {
+        pub(super) static PARENT_SPACE_VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn deep_clips_compose_uncached_ancestor_spaces_linearly() {
+        for depth in [20, 70] {
+            let mut tree = UiTree::new();
+            let clip_style = NodeStyle::default().with(|style| style.clip_children = true);
+            let root = tree.spawn(NodeKind::Box, clip_style.clone());
+            let extent = 3.0 * depth as f32 + 4.0;
+            tree.set_bounds(root, Rect::new(0.0, 0.0, extent, extent));
+            let mut ancestor = root;
+            for level in 1..depth {
+                ancestor = tree
+                    .spawn_child(ancestor, NodeKind::Box, clip_style.clone())
+                    .unwrap();
+                let origin = 2.0 * level as f32;
+                tree.set_bounds(ancestor, Rect::new(origin, origin, extent, extent));
+                tree.set_transform(
+                    ancestor,
+                    Transform2d {
+                        translate: [1.0; 2],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            let anchor = tree
+                .spawn_child(ancestor, NodeKind::Box, NodeStyle::default())
+                .unwrap();
+            let origin = 2.0 * depth as f32;
+            let bounds = Rect::new(origin, origin, 40.0, 40.0);
+            tree.set_bounds(anchor, bounds);
+            tree.refresh_affines();
+            tree.set_transform(
+                root,
+                Transform2d {
+                    translate: [2.0; 2],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(tree.spatial.dirty_transforms);
+
+            PARENT_SPACE_VISITS.set(0);
+            let viewport = Rect::new(0.0, 0.0, 400.0, 400.0);
+            let offset = 3.0 * depth as f32 + 1.0;
+            assert_eq!(
+                tree.visible_anchor_rect(anchor, bounds, viewport),
+                Some(Rect::new(offset, offset, 5.0, 5.0)),
+            );
+            let visits = PARENT_SPACE_VISITS.get();
+            assert!(
+                (depth..=3 * (depth + 1)).contains(&visits),
+                "{visits} visits"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_anchor_accepts_carets_but_not_area_only_touching_an_edge() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.clip_children = true),
+        );
+        tree.set_bounds(root, Rect::new(0.0, 0.0, 50.0, 40.0));
+        tree.set_transform(
+            root,
+            Transform2d {
+                translate: [5.0, 0.0],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let anchor = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let viewport = Rect::new(0.0, 0.0, 55.0, 80.0);
+        for (bounds, visible) in [
+            (
+                Rect::new(20.0, 12.0, 0.0, 8.0),
+                Some(Rect::new(25.0, 12.0, 0.0, 8.0)),
+            ),
+            (
+                Rect::new(50.0, 38.0, 0.0, 4.0),
+                Some(Rect::new(55.0, 38.0, 0.0, 2.0)),
+            ),
+            (
+                Rect::new(50.0, 40.0, 0.0, 0.0),
+                Some(Rect::new(55.0, 40.0, 0.0, 0.0)),
+            ),
+            (Rect::new(50.0, 38.0, 2.0, 2.0), None),
+            (Rect::new(51.0, 38.0, 0.0, 1.0), None),
+        ] {
+            tree.set_bounds(anchor, bounds);
+            assert_eq!(tree.visible_anchor_rect(anchor, bounds, viewport), visible);
+        }
+    }
+
+    #[test]
+    fn clip_in_plane_projects_the_strip_before_intersecting_the_viewport() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.overflow_x = Overflow::Clip),
+        );
+        tree.set_bounds(root, Rect::new(0.0, 0.0, 40.0, 30.0));
+        tree.set_transform(
+            root,
+            Transform2d {
+                origin: [0.0; 2],
+                rotation: std::f32::consts::FRAC_PI_4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let anchor = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let inverse = tree.world_homography(root).unwrap().inverse().unwrap();
+        let viewport = Rect::new(-10.0, -100.0, 80.0, 200.0);
+        assert_eq!(tree.clip_in_surface(anchor), Some(ClipContour::UNBOUNDED));
+        let surface_clip = tree
+            .clip_in_plane(anchor, Rect::new(0.0, 0.0, 100.0, 100.0), None)
+            .unwrap();
+        let diagonal = 40.0 * std::f32::consts::SQRT_2;
+        assert_eq!((surface_clip.x, surface_clip.y), (0.0, 0.0));
+        assert!(
+            (surface_clip.width - diagonal).abs() < 1e-4,
+            "{surface_clip:?}"
+        );
+        assert!(
+            (surface_clip.height - diagonal).abs() < 1e-4,
+            "{surface_clip:?}"
+        );
+        assert_eq!(
+            tree.clip_in_plane(root, viewport, Some(inverse.into())),
+            Some(viewport),
+        );
+        let clip = tree
+            .clip_in_plane(anchor, viewport, Some(inverse.into()))
+            .unwrap();
+        assert!(clip.x.abs() < 1e-4, "{clip:?}");
+        assert!((clip.width - 40.0).abs() < 1e-4, "{clip:?}");
+        assert_eq!((clip.y, clip.height), (viewport.y, viewport.height));
+        assert_eq!(
+            tree.clip_in_plane(
+                anchor,
+                Rect::new(-20.0, -100.0, 10.0, 200.0),
+                Some(inverse.into()),
+            ),
+            None,
+        );
     }
 }
