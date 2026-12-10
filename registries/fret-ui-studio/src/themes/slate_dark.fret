@@ -1,0 +1,35 @@
+@fret(1)
+import { StudioTokens } from "./dark.fret"
+
+export theme slate_dark for StudioTokens {
+    surface {
+        viewport = #111112
+        track = #141416
+        input = #171719
+        frame = #1B1B1E
+        panel = #212125
+        section = #27272B
+        control = #2E2E33
+        hover = #38383D
+        pressed = #29292E
+        overlay = #303035
+        selected_secondary = #1D3741
+    }
+    text {
+        primary = #ECECF0
+        secondary = #B2B4BE
+        muted = #9A9CA8
+        disabled = #60626E
+    }
+    border {
+        hairline = #2C2C31
+        subtle = #333339
+        separator = #393940
+        default = #43434B
+        control = #797984
+        strong = #8C8C98
+    }
+    picker {
+        marker_dark = #111214
+    }
+}

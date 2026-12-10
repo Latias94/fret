@@ -1,0 +1,11 @@
+[package]
+name = "@fret_ui/game"
+version = "1.0.0"
+role = "library"
+
+[exports]
+"./themes/desktop.fret" = "src/themes/desktop.fret"
+"./themes/handheld.fret" = "src/themes/handheld.fret"
+"./themes/high_contrast.fret" = "src/themes/high_contrast.fret"
+"./themes/tv.fret" = "src/themes/tv.fret"
+"./tokens.fret" = "src/tokens.fret"

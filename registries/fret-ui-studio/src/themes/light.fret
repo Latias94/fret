@@ -1,0 +1,98 @@
+@fret(1)
+import { StudioTokens } from "./dark.fret"
+
+export theme studio_light for StudioTokens {
+    surface {
+        viewport = #D4D4D8
+        track = #E4E4E8
+        input = #FFFFFF
+        frame = #DFDFE3
+        panel = #ECECEF
+        section = #F4F4F6
+        control = #FFFFFF
+        hover = #E2E2E7
+        pressed = #D5D5DC
+        overlay = #FBFBFD
+        selected_secondary = #DCEAEF
+    }
+    text {
+        primary = #1B1B1E
+        secondary = #52525B
+        muted = #686873
+        disabled = #9898A3
+    }
+    accent {
+        primary = #2563D1
+        hover = #1C52B8
+        active = #194AA7
+        text = #1C52B8
+        subtle = #DCE7F5
+    }
+    scrub {
+        fill = #DEE9F8
+    }
+    border {
+        hairline = #E0E0E5
+        subtle = #D4D4DB
+        separator = #CDCDD6
+        default = #C2C2CC
+        control = #868692
+        strong = #666672
+        focus = #1F6FEB
+    }
+    rim {
+        highlight = #FFFFFFCC
+    }
+    picker {
+        marker_dark = #111214
+    }
+    shadow {
+        overlay = #09090B29
+    }
+    status {
+        info = #2455B2
+        success = #166534
+        warning = #92400E
+        danger = #A8282F
+        info_tint = #DFEAF8
+        success_tint = #E4F0E5
+        warning_tint = #F4ECDD
+        danger_tint = #F7E9E9
+    }
+    signal {
+        hdr {
+            accent = #1F6FEB
+            warning = #D97706
+            clip = #DC2626
+        }
+    }
+    axis {
+        x {
+            ink = #962A30
+            fill = #EF767630
+        }
+        y {
+            ink = #016B1A
+            fill = #6FD07830
+        }
+        z {
+            ink = #0156A4
+            fill = #60A7FA30
+        }
+        w {
+            ink = #633F9A
+            fill = #B18CF230
+        }
+    }
+    override {
+        bar = #125D63
+    }
+    keyframe {
+        keyed = #7E4B08
+        animated = #1D54A1
+        driven = #693D99
+    }
+    dirty {
+        indicator = #943920
+    }
+}

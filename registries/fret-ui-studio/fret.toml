@@ -1,0 +1,11 @@
+[package]
+name = "@fret_ui/studio"
+version = "1.0.0"
+role = "library"
+
+[exports]
+"./themes/dark.fret" = "src/themes/dark.fret"
+"./themes/density.fret" = "src/themes/density.fret"
+"./themes/high_contrast.fret" = "src/themes/high_contrast.fret"
+"./themes/light.fret" = "src/themes/light.fret"
+"./themes/slate_dark.fret" = "src/themes/slate_dark.fret"

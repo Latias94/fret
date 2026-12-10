@@ -1,0 +1,14 @@
+[package]
+name = "@fret_ui/app"
+version = "1.0.0"
+role = "library"
+
+[exports]
+"./themes/comfortable.fret" = "src/themes/comfortable.fret"
+"./themes/dark.fret" = "src/themes/dark.fret"
+"./themes/high_contrast.fret" = "src/themes/high_contrast.fret"
+"./themes/light.fret" = "src/themes/light.fret"
+
+[fonts.families]
+"Inter Variable" = { files = ["fonts/InterVariable.ttf"], fallback = ["Inter", "Noto Sans", "system-ui", "sans-serif"] }
+"JetBrains Mono" = { files = ["fonts/JetBrainsMonoVariable.ttf"], fallback = ["ui-monospace", "monospace"] }
